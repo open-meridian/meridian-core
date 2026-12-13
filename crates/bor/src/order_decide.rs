@@ -42,7 +42,7 @@ use meridian_domain::v1::{
 use meridian_pb::v1::RefusalReason;
 
 use crate::book::{Book, Key};
-use crate::decide::{attributes_of, first_attributes, made, Context, Draft, Made};
+use crate::decide::{attributes_of, first_attributes, subject_of, Context, Draft, Made};
 use crate::ids;
 use crate::journal::Body;
 use crate::numbers;
@@ -569,6 +569,12 @@ pub(crate) struct Plan {
     /// takes against these, and a booking's pending marker.
     pub(crate) clearing: Vec<MovementLine>,
     pub(crate) pending: Vec<(String, String, String)>,
+    /// M8 4.3 rule 1: the lines among `lines` its sum leaves out, never
+    /// recorded apart: sources of value from outside (in v32, an
+    /// allocation's accrued interest, paid to or by the street) and a
+    /// version reversed with its own clearing lines, which balanced as it
+    /// was made (rule 1 checks the new version's part, M8 4.2).
+    pub(crate) outside: Vec<MovementLine>,
 }
 
 impl Plan {
@@ -583,6 +589,7 @@ impl Plan {
             effective_date: String::new(),
             clearing: Vec::new(),
             pending: Vec::new(),
+            outside: Vec::new(),
         }
     }
 
@@ -656,6 +663,7 @@ fn settle(book: &Book, acts: Vec<Act>) -> Result<Vec<Act>> {
 pub(crate) fn finish(book: &Book, head: u64, ctx: &Context, mut plan: Plan) -> Result<Made> {
     let acts = settle(book, std::mem::take(&mut plan.acts))?;
     plan.lines = landed(book, std::mem::take(&mut plan.lines));
+    let outside = landed(book, std::mem::take(&mut plan.outside));
     let trade = !plan.lines.is_empty();
     let first = first_attributes(book) && is_account(&book.account_id);
     let draft = Draft {
@@ -681,7 +689,7 @@ pub(crate) fn finish(book: &Book, head: u64, ctx: &Context, mut plan: Plan) -> R
             ..Default::default()
         },
     };
-    made(book, head, ctx, draft)
+    crate::decide::made_with(book, head, ctx, draft, &outside)
 }
 
 /// Each line naming a replaced record lands on the record it became
@@ -1909,6 +1917,65 @@ pub fn record_check(
 
 // ── W11.5: approval ─────────────────────────────────────────────────────────
 
+/// M8 8.2 rule 2: with the firm's second pair of eyes on, an approval or an
+/// override is refused `MAKER_IS_CHECKER` when its actor made the order
+/// version it decides -- proposed the order, or requested the change that
+/// last set its terms -- or required the approval. Both actors are the
+/// book's own records: the order's `entered_by` and the change's entry.
+fn checker_not_maker(book: &Book, ctx: &Context, order: &OrderHeld, what: &str) -> Result<()> {
+    if !ctx.second_pair || ctx.acting_for.is_empty() {
+        return Ok(());
+    }
+    let proposer = order
+        .order
+        .person_roles
+        .as_ref()
+        .and_then(|roles| roles.entered_by.as_ref());
+    let changer = order
+        .change_requests
+        .iter()
+        .rev()
+        .filter_map(|id| book.ledger.changes.get(id))
+        .find(|request| sets_terms(request))
+        .and_then(|request| request.entry.as_ref())
+        .and_then(|entry| entry.actor.as_ref());
+    let requirer = order
+        .conditions
+        .get(&(OrderCondition::ApprovalRequired as i32))
+        .and_then(|standing| standing.actor.as_ref());
+    let made_by = |actor: Option<&Actor>| actor.map(subject_of) == Some(ctx.acting_for.as_str());
+    let role = if made_by(proposer) {
+        "proposed the order"
+    } else if made_by(changer) {
+        "requested the change that made its version"
+    } else if made_by(requirer) {
+        "required its approval"
+    } else {
+        return Ok(());
+    };
+    Err(StoreError::refused(
+        RefusalReason::MakerIsChecker,
+        format!(
+            "{} {role}: under the firm's second pair of eyes someone else makes {what} of order \
+             {}",
+            ctx.acting_for, order.order.order_id
+        ),
+    ))
+}
+
+/// Whether a change request applied new terms to its order: an amendment or
+/// a quantity change, at the order, applied.
+fn sets_terms(request: &ChangeRequest) -> bool {
+    request.placement_id.is_empty()
+        && request.outcome == ChangeRequestOutcome::Applied as i32
+        && matches!(
+            &request.change,
+            Some(change_request::Change::OrderChange(change))
+                if change.kind == OrderChangeKind::Amend as i32
+                    || change.kind == OrderChangeKind::Quantity as i32
+        )
+}
+
 pub fn decide_approval(
     book: &Book,
     head: u64,
@@ -1940,6 +2007,7 @@ pub fn decide_approval(
         }
         ApprovalDecision::Approve => {
             person_required(ctx, "an approval")?;
+            checker_not_maker(book, ctx, order, "an approval")?;
             command_from("2", state, "an approval")?;
             (
                 "2",
@@ -1956,6 +2024,7 @@ pub fn decide_approval(
         }
         ApprovalDecision::Override => {
             person_required(ctx, "an override")?;
+            checker_not_maker(book, ctx, order, "an override")?;
             if request.reason.trim().is_empty() {
                 return Err(StoreError::refused(
                     RefusalReason::ReasonRequired,

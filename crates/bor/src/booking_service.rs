@@ -272,14 +272,18 @@ pub fn local_record_orders_setting(bus: &Bus, store: &dyn Store) -> LocalRecordO
 
 const NOTHING_OWED: &str = "the child entry was made already";
 
-/// With more than one partition, the partition each account a booking
-/// allocates to is in, read before the lock (step 3d; section 6.3); `None`
-/// with one, and the booking is as it always was.
+/// The partition each account a booking allocates to is in, read before the
+/// lock (step 3d; section 6.3): in every profile (M8 4.2, K7), so a leg to
+/// another account balances through `~clearing/<partition>` -- with one
+/// partition, that partition's own -- and the booking posts once each child
+/// is journalled. Never `None`.
 pub fn clearing_partitions(
     store: &dyn Store,
     accounts: impl IntoIterator<Item = String>,
 ) -> Option<BTreeMap<String, String>> {
-    if store.partition_count() < 2 {
+    let accounts: Vec<String> = accounts.into_iter().collect();
+    #[cfg(test)]
+    if crate::conservation::before_clearing(&accounts) {
         return None;
     }
     Some(
@@ -424,7 +428,9 @@ pub fn make_children_lost(
     };
     for (account, booking_id, allocation_id) in withdrawals {
         let key = format!("allocation-out:{booking_id}:{allocation_id}");
+        let mut at: crate::conservation::DecidedAt = None;
         let acted = store.act(account, "", &key, key.as_bytes(), &mut |book, head| {
+            at = Some((book.partition.clone(), head));
             match booking::withdraw_allocation_because(
                 book,
                 head,
@@ -437,6 +443,7 @@ pub fn make_children_lost(
                 None => Err(StoreError::Invalid(NOTHING_OWED.into())),
             }
         });
+        let acted = crate::conservation::kept_if_unbalanced(store, &at, &key, acted, now);
         made += said(bus, acted, correlation, causation);
     }
     for moved in moves {
@@ -444,16 +451,21 @@ pub fn make_children_lost(
             "allocation-in:{}:{}",
             moved.booking_id, moved.allocation.allocation_id
         );
+        let mut at: crate::conservation::DecidedAt = None;
         let acted = store.act(
             &moved.allocation.account_id,
             "",
             &key,
             key.as_bytes(),
-            &mut |book, head| match booking::receive_allocation(book, head, &ctx, moved)? {
-                Some(made) => Ok(crate::service::decided(made, Vec::new())),
-                None => Err(StoreError::Invalid(NOTHING_OWED.into())),
+            &mut |book, head| {
+                at = Some((book.partition.clone(), head));
+                match booking::receive_allocation(book, head, &ctx, moved)? {
+                    Some(made) => Ok(crate::service::decided(made, Vec::new())),
+                    None => Err(StoreError::Invalid(NOTHING_OWED.into())),
+                }
             },
         );
+        let acted = crate::conservation::kept_if_unbalanced(store, &at, &key, acted, now);
         let journalled = match &acted {
             Ok(_) => true,
             Err(StoreError::Invalid(said)) => said == NOTHING_OWED,

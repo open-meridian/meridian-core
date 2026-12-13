@@ -902,6 +902,21 @@ pub trait Store: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// An `IntegrityFinding` kept beside the journal where this member
+    /// writes (`book_integrity_finding`), once by its (partition, sequence,
+    /// words), for the control journal to record (M8 4.3): what the
+    /// conservation check found. A store that keeps none says so.
+    fn keep_finding(
+        &self,
+        finding: &meridian_changes::integrity::Finding,
+        found_at_ns: i64,
+    ) -> Result<()> {
+        let _ = (finding, found_at_ns);
+        Err(StoreError::Unavailable(
+            "this store keeps no integrity finding".into(),
+        ))
+    }
+
     /// A record owed to `~control` kept where this member writes, by its
     /// key, for the control partition's group to journal (step 3d;
     /// `book_control_owed`, approved 2026-11-14): this member does not write

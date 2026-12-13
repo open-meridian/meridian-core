@@ -45,6 +45,10 @@ pub struct MemoryStore {
     /// Its partitions (step 3d): a new account placed over them by its ID,
     /// as a test double places it; the owner label is the writer's to read.
     partitions: u32,
+    /// The integrity findings kept beside the journal (M8 4.3), each once,
+    /// with when each was found: `book_integrity_finding`, as Postgres keeps
+    /// it, owed to `~control` until journalled.
+    findings: Mutex<Vec<(meridian_changes::integrity::Finding, i64)>>,
     /// A test's crash (step 3d's property test): an act it names, by its
     /// account and idempotency key, fails as a writer gone mid-way would.
     #[cfg(test)]
@@ -134,6 +138,7 @@ impl MemoryStore {
             fence: meridian_changes::Fence::new(),
             shards: Default::default(),
             partitions: 1,
+            findings: Mutex::new(Vec::new()),
             #[cfg(test)]
             crash: Mutex::new(None),
             #[cfg(test)]
@@ -334,6 +339,46 @@ impl MemoryStore {
 impl Store for MemoryStore {
     fn partition_count(&self) -> u32 {
         self.partitions
+    }
+
+    fn keep_finding(
+        &self,
+        finding: &meridian_changes::integrity::Finding,
+        found_at_ns: i64,
+    ) -> Result<()> {
+        let mut kept = self.findings.lock().expect("unpoisoned");
+        // Once by its partition and words (M8 4.3): an act refused again at
+        // a later sequence is the same finding.
+        let same = |held: &meridian_changes::integrity::Finding| {
+            (&held.partition, &held.what) == (&finding.partition, &finding.what)
+        };
+        if !kept.iter().any(|(held, _)| same(held)) {
+            kept.push((finding.clone(), found_at_ns));
+        }
+        Ok(())
+    }
+
+    /// Each finding kept, by its place in the list, as Postgres owes each by
+    /// its row; the control journal's own key makes it once.
+    fn control_records_owed(&self) -> Result<Vec<crate::control::Owed>> {
+        use prost::Message;
+        let kept = self.findings.lock().expect("unpoisoned");
+        Ok(kept
+            .iter()
+            .enumerate()
+            .map(|(row, (found, found_at_ns))| crate::control::Owed {
+                key: format!("control-record:finding:{}", row + 1),
+                kind: meridian_changes::records::FINDING,
+                body: meridian_changes::records::finding(
+                    "bor",
+                    crate::conservation::check_of(&found.what),
+                    found,
+                    *found_at_ns,
+                )
+                .encode_to_vec(),
+                reason: format!("an integrity finding: {}", found.what),
+            })
+            .collect())
     }
 
     fn partition_of(&self, account_id: &str) -> Option<String> {

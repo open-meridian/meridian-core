@@ -33,6 +33,7 @@
 //!   (`what_a_failed_async_test_made_is_dropped_as_it_unwinds`); these do
 //!   not yet, test by test.
 
+use meridian_bor::conservation::Running;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -13176,4 +13177,314 @@ fn the_gates_control_read_fails_closed_with_the_control_head_missing() {
     drop(client);
     let read = read_control(store.as_ref());
     assert!(matches!(read, ControlRead::Unreadable(_)), "{read:?}");
+}
+
+// ── M8 section 8: the second pair of eyes ──
+
+/// T24's PR half on Postgres (8.2 rule 3): a gated entry's preparer is kept
+/// and read back from the journal; an entry with the gate off records none.
+#[test]
+fn a_gated_entry_keeps_its_preparer_in_postgres() {
+    use meridian_bor::decide::{set_attribute, Context};
+    use meridian_bor::store::Decided;
+    let store = store();
+    let preparer = Actor {
+        kind: Some(actor::Kind::Person(PersonActor {
+            subject: "local|preparer".into(),
+            ..Default::default()
+        })),
+    };
+    let act = |account: &str, second_pair: bool| {
+        let request = SetAccountAttributeRequest {
+            account_id: account.into(),
+            attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
+            reason: "the second pair of eyes' test".into(),
+            idempotency_key: String::new(),
+        };
+        let ctx = Context {
+            acting_for: PERSON.into(),
+            second_pair,
+            preparer: Some(preparer.clone()),
+            ..Default::default()
+        };
+        Store::act(
+            store.as_ref(),
+            account,
+            "",
+            &format!("{account}-key"),
+            &request.encode_to_vec(),
+            &mut |book, head| {
+                let made = set_attribute(book, head, &ctx, &request)?;
+                Ok(Decided {
+                    entry: made.entry,
+                    book: made.book,
+                    changes: made.changes,
+                    reply: Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+        Store::journal(store.as_ref(), account)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .meta
+            .preparer
+    };
+    let (gated, open) = (unique("ACC-gated"), unique("ACC-open"));
+    assert_eq!(act(&gated, true), Some(preparer.clone()));
+    assert_eq!(act(&open, false), None);
+}
+
+/// One booking leg planted in `account`'s journal as the book's own act,
+/// past rule 1 at decide, as a defect building it would leave it (M8 4.3;
+/// T12): an entry of `kind` with `acts` and `clearing`.
+fn planted_leg(
+    store: &PostgresStore,
+    account: &str,
+    kind: &str,
+    acts: Vec<meridian_bor::orders::Act>,
+    clearing: Vec<MovementLine>,
+) {
+    let key = format!("t12-leg:{}", unique(kind));
+    store
+        .act(account, "", &key, key.as_bytes(), &mut |book, head| {
+            let entry_id = unique("ENT");
+            Ok(meridian_bor::store::Decided {
+                entry: meridian_bor::journal::Entry {
+                    entry_id: entry_id.clone(),
+                    account_id: book.account_id.clone(),
+                    partition: book.partition.clone(),
+                    first_sequence: head + 1,
+                    last_sequence: head + 1,
+                    message_id: String::new(),
+                    idempotency_key: key.clone(),
+                    meta: EntryMeta {
+                        entry_id,
+                        kind: kind.into(),
+                        reason: "planted by T12".into(),
+                        idempotency_key: key.clone(),
+                        ..Default::default()
+                    },
+                    cause: ChangeCause {
+                        committed_at_ns: meridian_changes::now_ns(),
+                        ..Default::default()
+                    },
+                    body: meridian_bor::journal::Body {
+                        acts: acts.clone(),
+                        clearing: clearing.clone(),
+                        ..Default::default()
+                    },
+                    previous_digest: Vec::new(),
+                    digest: Vec::new(),
+                },
+                book: book.clone(),
+                changes: Default::default(),
+                reply: Vec::new(),
+            })
+        })
+        .unwrap();
+}
+
+fn cleared(quantity: &str) -> Vec<MovementLine> {
+    vec![MovementLine {
+        instrument_id: "INS-AAPL".into(),
+        bucket: SettlementBucket::Settled as i32,
+        value_date: "2026-12-14".into(),
+        quantity: d(quantity),
+        ..Default::default()
+    }]
+}
+
+fn booking_opened(booking_id: &str) -> meridian_bor::orders::Act {
+    meridian_bor::orders::Act::BookingOpened {
+        booking: Booking {
+            booking_id: booking_id.into(),
+            ..Default::default()
+        },
+        lines: (0, 0),
+    }
+}
+
+fn allocation_received(booking_id: &str, from: &str) -> meridian_bor::orders::Act {
+    meridian_bor::orders::Act::AllocationReceived {
+        booking_id: booking_id.into(),
+        from_account: from.into(),
+        allocation: Allocation {
+            allocation_id: unique("ALC"),
+            ..Default::default()
+        },
+        member_order_id: String::new(),
+        lines: (0, 0),
+        factor: String::new(),
+        factor_month_awaited: String::new(),
+    }
+}
+
+/// Review F11: the Postgres read takes the entries the memory read takes,
+/// any entry carrying clearing lines whatever its kind: a clearing line
+/// planted on an entry naming no booking is found at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduled_check_finds_a_clearing_line_on_any_kind_of_entry() {
+    let (_url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
+    let account = unique("ACC-F11");
+    open(&bus, &account, "INS-AAPL").await;
+    blocking(|| planted_leg(&store, &account, "execution", Vec::new(), cleared("4")));
+    let stores = vec![store.clone()];
+    let mut running = Running::default();
+    let found = blocking(|| {
+        PostgresStore::conservation_run(&stores, &mut running, meridian_changes::now_ns(), 500)
+    })
+    .unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].what.contains("names no booking"), "{found:?}");
+    drop(bus);
+}
+
+/// Review F5: rule 3 reads in bounded pages, and after its first full pass
+/// only the entries past the heads it last read, its fold kept between runs
+/// (open bookings only, never the history).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduled_check_reads_in_pages_and_then_only_what_is_new() {
+    let (_url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
+    let block = unique("ACC-F5-BLOCK");
+    open(&bus, &block, "INS-AAPL").await;
+    for _ in 0..3 {
+        let booking = unique("BKG-F5");
+        blocking(|| {
+            planted_leg(
+                &store,
+                &block,
+                "booking-booked",
+                vec![booking_opened(&booking)],
+                cleared("4"),
+            );
+            planted_leg(
+                &store,
+                &block,
+                "booking-posted",
+                vec![meridian_bor::orders::Act::BookingPosted {
+                    booking_id: booking.clone(),
+                }],
+                cleared("-4"),
+            );
+        });
+    }
+    let stores = vec![store.clone()];
+    let mut running = Running::default();
+    let now = meridian_changes::now_ns;
+    let found =
+        blocking(|| PostgresStore::conservation_run(&stores, &mut running, now(), 2)).unwrap();
+    assert_eq!(found, Vec::new());
+    assert!(
+        running.read >= 6,
+        "the first run reads everything: {}",
+        running.read
+    );
+    assert_eq!(running.largest_page, 2, "in pages of at most two");
+    blocking(|| PostgresStore::conservation_run(&stores, &mut running, now(), 2)).unwrap();
+    assert_eq!(running.read, 0, "nothing new, nothing read");
+    let lost = unique("BKG-F5-LOST");
+    blocking(|| {
+        planted_leg(
+            &store,
+            &block,
+            "booking-booked",
+            vec![booking_opened(&lost)],
+            cleared("6"),
+        )
+    });
+    let past = now() + meridian_bor::booking::PENDING_BOUND_NS + 60_000_000_000;
+    let found =
+        blocking(|| PostgresStore::conservation_run(&stores, &mut running, past, 2)).unwrap();
+    assert_eq!(running.read, 1, "only the new entry read");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].what.contains(&lost), "{found:?}");
+    drop(bus);
+}
+
+/// M8 4.3 rule 3 (T12): the scheduled check over two databases, at one
+/// vector of their heads read with no lock. A booking whose parent is in
+/// one database and whose child is in the other nets to zero: nothing is
+/// found. A booking whose child never landed is found once its clearing
+/// balance has been open past the pending bound -- not before -- kept as an
+/// `IntegrityFinding` in database 0, and owed to `~control` as the
+/// conservation check's.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
+    use meridian_bor::conservation::{check_of, FOUND};
+    let (_zero_url, zero) = blocking(isolated);
+    let (_one_url, one) = blocking(isolated);
+    let (bus_zero, zero) = wired_with(zero);
+    let (bus_one, one) = wired_with(one);
+    let (block, fund) = (unique("ACC-T12-BLOCK"), unique("ACC-T12-FUND"));
+    open(&bus_zero, &block, "INS-AAPL").await;
+    open(&bus_one, &fund, "INS-AAPL").await;
+    let stores = vec![zero.clone(), one.clone()];
+    let mut running = Running::default();
+    let past =
+        || meridian_changes::now_ns() + meridian_bor::booking::PENDING_BOUND_NS + 60_000_000_000;
+
+    // A clean booking: the parent's clearing line in database 0, its
+    // child's reversing it in database 1.
+    let clean = unique("BKG-CLEAN");
+    blocking(|| {
+        planted_leg(
+            &zero,
+            &block,
+            "booking-booked",
+            vec![booking_opened(&clean)],
+            cleared("4"),
+        );
+        planted_leg(
+            &one,
+            &fund,
+            "allocation-moved",
+            vec![allocation_received(&clean, &block)],
+            cleared("-4"),
+        );
+    });
+    let found =
+        blocking(|| PostgresStore::conservation_run(&stores, &mut running, past(), 500)).unwrap();
+    assert_eq!(found, Vec::new(), "a clean run finds nothing");
+
+    // A child lost: the parent's line alone.
+    let lost = unique("BKG-LOST");
+    blocking(|| {
+        planted_leg(
+            &zero,
+            &block,
+            "booking-booked",
+            vec![booking_opened(&lost)],
+            cleared("6"),
+        )
+    });
+    let now = meridian_changes::now_ns();
+    assert_eq!(
+        blocking(|| PostgresStore::conservation_run(&stores, &mut running, now, 500)).unwrap(),
+        Vec::new(),
+        "inside the pending bound, nothing"
+    );
+    let found =
+        blocking(|| PostgresStore::conservation_run(&stores, &mut running, past(), 500)).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].what.starts_with(FOUND) && found[0].what.contains(&lost),
+        "{found:?}"
+    );
+    // Kept in database 0 once, however often the check runs, and owed to
+    // `~control` as the conservation check's finding.
+    blocking(|| PostgresStore::conservation_run(&stores, &mut running, past(), 500)).unwrap();
+    let owed: Vec<IntegrityFinding> = blocking(|| zero.control_records_owed())
+        .unwrap()
+        .into_iter()
+        .filter(|owed| owed.kind == meridian_changes::records::FINDING)
+        .map(|owed| IntegrityFinding::decode(owed.body.as_slice()).unwrap())
+        .collect();
+    assert_eq!(owed.len(), 1, "{owed:?}");
+    assert_eq!(owed[0].check, IntegrityCheck::Conservation as i32);
+    assert_eq!(check_of(&owed[0].detail), IntegrityCheck::Conservation);
+    drop((bus_zero, bus_one));
 }

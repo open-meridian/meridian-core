@@ -4408,3 +4408,8 @@ async fn an_unplaced_charge_re_sent_under_its_key_posts_once() {
 
 #[path = "fill_key_tests.rs"]
 mod fill_key_tests;
+
+// ── M8 section 8: the second pair of eyes ───────────────────────────────────
+
+#[path = "second_pair_tests.rs"]
+mod second_pair_tests;

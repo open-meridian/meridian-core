@@ -544,7 +544,7 @@ pub struct BookingHeld {
     pub booked_at: u64,
     /// Step 3d (section 6.3): where the current version's clearing lines
     /// are -- the entry, the first, how many -- which a cancel or a replace
-    /// reverses; none with one partition.
+    /// reverses; none on a booking made with one partition before M8 4.2.
     pub clearing: (String, usize, usize),
     /// The children in other accounts the current version awaits (its
     /// pending marker): the account, the allocation, the partition.

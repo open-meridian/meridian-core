@@ -302,6 +302,9 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         acting_through_delegation: meta.acting_through_delegation,
         acting_through_client: meta.acting_through_client,
         prepared_call_id: meta.prepared_call_id,
+        // INTERIM(v32): the firm's second pair of eyes reads off and no preparer is named, so the book's maker-is-not-checker rules (M8 8.2) refuse nothing, until v32 item 8 has the book verify the act assertion (`acting_for_assertion`) and take both from its claims
+        second_pair: false,
+        preparer: None,
         acting_for_kind: meta.acting_for_kind,
         owner_subject: meta.owner_subject,
         algorithm_id: meta.algorithm_id,
@@ -696,6 +699,7 @@ pub(crate) fn command_store(
         crate::store::ShardStamp::of(&meta.publisher_instance_id, meta.shard, meta.shard_epoch)
     });
     let caller = crate::store::Caller::of(&ctx);
+    let mut at: crate::conservation::DecidedAt = None;
     let acted = store.act_stamped(
         account_id,
         &ctx.message_id,
@@ -704,10 +708,19 @@ pub(crate) fn command_store(
         &caller,
         shard.as_ref(),
         &mut |book, head| {
+            at = Some((book.partition.clone(), head));
             let (made, reply) = decide(book, head, &ctx)?;
             Ok(decided(made, reply))
         },
     );
+    // An entry refused unbalanced is a book defect: its finding kept (M8 4.3).
+    let act = if idempotency_key.is_empty() {
+        ctx.message_id.as_str()
+    } else {
+        idempotency_key
+    };
+    let acted =
+        crate::conservation::kept_if_unbalanced(store, &at, act, acted, bus.clock().now_ns());
     let acted = match acted {
         // A venue's fact already applied: answered as it stands.
         Err(StoreError::Repeated(reply)) => return Ok((reply_type.to_string(), reply)),

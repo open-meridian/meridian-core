@@ -811,6 +811,15 @@ impl Store for Spread {
         self.own().owe_control(record, kept_at_ns)
     }
 
+    fn keep_finding(
+        &self,
+        finding: &meridian_changes::integrity::Finding,
+        found_at_ns: i64,
+    ) -> Result<()> {
+        // Beside this member's own database's journal, where it decided.
+        self.own().keep_finding(finding, found_at_ns)
+    }
+
     fn placement_needed(&self, account_id: &str) -> Result<bool> {
         if self.partition_of(account_id).is_some() {
             return Ok(false);
