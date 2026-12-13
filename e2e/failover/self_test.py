@@ -1017,6 +1017,54 @@ class TakeoversAreSeatsTaken(unittest.TestCase):
                       run.takeover_faults({0: []}, [(0, 2, 6, False), (0, 1, 9, False)]))
 
 
+class TakeoversAreOrderedByWhatTheirStampsShow(unittest.TestCase):
+    """PR CI 49168594006, reconfigure, the second move to ha: the ha
+    member won its lease while the database was still switching, and its
+    takeover is stamped there (`at_ns` is when a take began); its take
+    through the record and its store's raise waited for the database. The
+    tolerant member still running reached the new timeline inside that
+    wait and raised its own epoch, one past its head. The store recorded
+    (3, 16) and then (5, 44); by their stamps they read the other way
+    round: "the takeover at epoch 16 of generation 3 after one at epoch 44
+    of generation 5"."""
+
+    # The config store's rows of that run: generation, epoch, at_ns, member.
+    SEATS = [(0, 3, 15, True), (0, 5, 44, False)]
+    TOOK = {0: [(3, 15, 674_970, "c-tolerant-a"), (5, 44, 888_196, "c-ha"), (3, 16, 889_750, "c-tolerant-b")]}
+
+    def test_a_sole_raise_stamped_after_a_take_began_is_not_after_it(self):
+        self.assertEqual(run.takeover_faults(self.TOOK, self.SEATS, lone=lambda at_ns: True), [])
+
+    def test_and_the_other_way_round(self):
+        """A sole member's raise stamped first and held up, recorded after
+        the seat's take, one past it: stamped before the take, and above it."""
+        took = {0: [(5, 45, 100, "c-tolerant"), (5, 44, 200, "c-ha")]}
+        self.assertEqual(run.takeover_faults(took, [(0, 5, 44, False)], lone=lambda at_ns: True), [])
+
+    def test_a_sole_raise_must_still_be_one_past_and_hold_no_lease(self):
+        """Nothing else is let through: the raise that is not one past the
+        takeover before it, or made where members held leases, is named."""
+        took = {0: [(3, 15, 100, "c-a"), (5, 44, 200, "c-ha"), (3, 18, 300, "c-b")]}
+        self.assertEqual(run.takeover_faults(took, self.SEATS, lone=lambda at_ns: True),
+                         ["the takeover at epoch 18 of generation 3 is no seat taken in the ownership record"])
+        self.assertEqual(run.takeover_faults(self.TOOK, self.SEATS, lone=lambda at_ns: False),
+                         ["the takeover at epoch 16 of generation 3 is no seat taken in the ownership record"])
+
+    def test_seat_takes_stay_ordered_by_their_stamps(self):
+        seats = [(0, 5, 44, False), (0, 5, 47, False)]
+        took = {0: [(5, 47, 100, "c-b"), (5, 44, 200, "c-a")]}
+        self.assertEqual(run.takeover_faults(took, seats),
+                         ["database 0 records c-a's takeover at epoch 44 of generation 5 "
+                          "after one at epoch 47 of generation 5"])
+
+    def test_sole_raises_stay_ordered_by_their_stamps(self):
+        seats = [(0, 3, 14, True)]
+        took = {0: [(3, 16, 100, "c-b"), (3, 15, 200, "c-a")]}
+        self.assertIn("database 0 records c-a's takeover at epoch 15 of generation 3 "
+                      "after one at epoch 16 of generation 3",
+                      run.takeover_faults(took, seats, lone=lambda at_ns: True))
+
+
 class TakesMintAboveEveryHead(unittest.TestCase):
     """PR CI 49152927795, reconfigure (debug-245-r3 cause 2b): the record
     minted at and below epochs its seats had been seeded from, after its

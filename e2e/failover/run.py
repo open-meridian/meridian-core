@@ -5680,9 +5680,25 @@ def takeover_faults(took, seats, lone=held_no_lease):
       leases is a self-minted epoch, named. A seat taken at the same epoch
       and another generation excuses neither;
     - each seat's tokens rising in the record, and each writer group's
-      takeovers rising in the order they were recorded.
+      takeovers rising in the order they were stamped, the seats' takes
+      among themselves and the sole members' raises among themselves.
     A seat taken with no takeover recorded is allowed: the taker ended
-    before its store raised, and the next take is above it."""
+    before its store raised, and the next take is above it.
+
+    A takeover's `at_ns` is when its take began, not when it was recorded,
+    and no store keeps the order it recorded them in. A member that takes
+    its seat stamps where it won its lease, then takes through the record
+    and raises its store; a sole member stamps just before its own raise.
+    Until PR CI 49168594006 every takeover was held to the greatest token
+    stamped before it: there three ha members won their leases while the
+    database was switching and raised their stores 2.4 to 3.3 seconds
+    later, and the tolerant members still running raised theirs, one past
+    their heads, in between -- recorded first and stamped second. So a
+    take and a sole raise are not ordered by their stamps, either way
+    round (a known gap: a sole raise recorded below a take before it is
+    not named here). What still holds of a sole raise is asked above, one
+    past the takeover before it with no lease held, and of its commits by
+    the change log's own order (`properties`)."""
     broken = []
     every = sorted({(generation, epoch) for rows in took.values() for generation, epoch, _, _ in rows})
     epochs = sorted({epoch for _, epoch in every})
@@ -5717,11 +5733,13 @@ def takeover_faults(took, seats, lone=held_no_lease):
         last = {}
         for generation, epoch, _, member in rows:
             token = (generation, epoch)
-            group = group_of.get(token, 0)
-            if token < last.get(group, (0, 0)):
+            # A seat's take by its writer group; a sole member's raise
+            # apart, with the takeovers of a database that holds no record.
+            among = group_of.get(token, "sole")
+            if token < last.get(among, (0, 0)):
                 broken.append(f"database {d} records {member}'s takeover at {token_said(*token)} "
-                              f"after one at {token_said(*last[group])}")
-            last[group] = max(token, last.get(group, (0, 0)))
+                              f"after one at {token_said(*last[among])}")
+            last[among] = max(token, last.get(among, (0, 0)))
     return broken
 
 
