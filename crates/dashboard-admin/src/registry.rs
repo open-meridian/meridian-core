@@ -47,8 +47,9 @@ pub const ACKNOWLEDGE_PULL: &str = "platform.config.command.acknowledge-pull";
 pub const SET_REPORTS_PLUGIN_USAGE: &str = "platform.config.command.set-reports-plugin-usage";
 pub const LIST_PLUGIN_USAGE_REPORTS: &str = "platform.config.query.list-plugin-usage-reports";
 
-/// How long an install or an update may take: a resolution, an image copied
-/// and verified, and for an update the instance made again.
+/// How long an update may take: the version verified again and the instance
+/// made again; and a pack's update, each member's version fetched first
+/// (an install is a job from v32 item 20, [`install_jobs::STARTING`]).
 pub const INSTALLING: Duration = Duration::from_secs(300);
 const READING: Duration = Duration::from_secs(10);
 const PULLING: Duration = Duration::from_secs(60);
@@ -61,6 +62,7 @@ pub fn listing_path(listing: &str) -> String {
     format!("/admin/plugins/registry/{listing}")
 }
 
+pub mod install_jobs;
 pub mod installed;
 pub mod packs;
 
@@ -790,8 +792,9 @@ async fn listing_page(
         .unwrap_or_default();
     let page = format!(
         "<section class=\"admin-section listing-page\"><div class=\"section-head\"><div><h1>{name}</h1></div>{install}</div>\
-         <nav class=\"tabs\" aria-label=\"The listing\">{nav}</nav>{body}</section>",
+         {installs}<nav class=\"tabs\" aria-label=\"The listing\">{nav}</nav>{body}</section>",
         name = escape(&name),
+        installs = install_jobs::status_lines(&listing),
     );
     let page = crate::html::page_with(&name, &page, &chrome(&session, &name));
     if tab == "documentation" {
@@ -1096,7 +1099,9 @@ async fn install(
     if !notice_read(&fields) {
         return back(Err(NOTICE_FIRST.into()), "installed");
     }
-    let done: Result<PluginVersion, String> = ask(
+    // A job (v32 item 20): answered once started; its listing's page
+    // shows when it ends.
+    let started: Result<meridian_domain::v1::PluginInstall, String> = ask(
         &app,
         &session.subject,
         INSTALL_PLUGIN,
@@ -1108,17 +1113,11 @@ async fn install(
             note: field(&fields, "note").into(),
             pack: String::new(),
         },
-        INSTALLING,
+        install_jobs::STARTING,
     )
     .await;
     back(
-        done.map(|v| {
-            let m = v.metadata.unwrap_or_default();
-            format!(
-                "{} {} is installed, verified. Launch it to run it.",
-                m.name, m.version
-            )
-        }),
+        started.and_then(|install| install_jobs::said(&install)),
         "installed",
     )
 }

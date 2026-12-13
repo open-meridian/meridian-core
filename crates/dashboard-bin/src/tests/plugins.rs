@@ -3537,15 +3537,16 @@ fn serving_registries(h: &Harness) -> Asked {
         }
         .encode_to_vec(),
     );
+    // A job (v32 item 20): answered once started.
     keep(
         crate::registry::INSTALL_PLUGIN,
-        "meridian.v1.PluginVersion",
-        meridian_domain::v1::PluginVersion {
-            metadata: Some(meridian_domain::v1::PluginMetadata {
-                name: "open-meridian/snaptrade".into(),
-                version: "1.5.0".into(),
-                ..Default::default()
-            }),
+        "meridian.v1.PluginInstall",
+        meridian_domain::v1::PluginInstall {
+            listing: "open-meridian/snaptrade".into(),
+            version: "1.5.0".into(),
+            registry: "community".into(),
+            state: meridian_domain::v1::PluginInstallState::Installing as i32,
+            started_at_ns: 1,
             ..Default::default()
         }
         .encode_to_vec(),
@@ -3713,7 +3714,14 @@ async fn a_deployment_admin_browses_installs_and_keeps_from_the_plugins_page() {
     let done = post_form_as(&h.app, "/admin/plugins/registry/install", &cookie,
         &format!("form_token={token}&notice=read&listing=open-meridian%2Fsnaptrade&version=1.5.0&registry=community&note=Newer")).await;
     assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
-    assert!(done.headers["location"].to_str().unwrap().contains("done="));
+    assert!(
+        done.headers["location"]
+            .to_str()
+            .unwrap()
+            .contains("done=open-meridian%2Fsnaptrade+1.5.0+is+being+installed"),
+        "{:?}",
+        done.headers["location"]
+    );
     let sent = asked
         .lock()
         .unwrap()

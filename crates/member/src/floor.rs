@@ -1,0 +1,364 @@
+//! The generation floor, and a member's raise of the generation when it
+//! finds the control database on a new timeline (the restore orchestrator
+//! 5.2-5.4; M2 6.4).
+//!
+//! No generation is used until a copy of it is held outside the control
+//! database, where a later raise must read it (M2 10.3). That copy is a
+//! ConfigMap in the release's namespace, `<release>-generation-floor`: the
+//! chart makes it empty and keeps it, and the seat holders may get and
+//! update that one object. A raise reads the floor and the record's row,
+//! takes g' one above the greater, writes g' to the floor conditional on
+//! the `resourceVersion` it read (lost the race: read again), and only then
+//! calls the one raise function with g' as its floor, from the row it read:
+//! one compare-and-set, so where another member's raise landed first this
+//! one is refused and the timeline is raised once. Where the API server
+//! does not answer, the raise waits and says so ([`WAITING`]), failing
+//! closed: no seat is taken at g' until its floor is written.
+//!
+//! The floor's keys: `floor`, the highest generation issued; `deployment`;
+//! `raises`, the newest [`RAISES_KEPT`] raises (generation, cause, at, by)
+//! as JSON. A floor that does not read as one is never taken as 0.
+
+use meridian_changes::generation::{Raise, Session, CONTROL_TIMELINE};
+use meridian_changes::token::next_generation;
+
+use crate::lease::{KubeLeases, Wrote};
+
+/// What a 6.4 raise says while the API server does not answer.
+pub const WAITING: &str = "generation raise waiting for the Kubernetes API";
+
+/// How many raises the floor lists, newest last.
+pub const RAISES_KEPT: usize = 64;
+
+/// How many times a raise reads the floor again after losing the write to
+/// another raise, before it says so and waits.
+const RACES_AT_MOST: usize = 8;
+
+/// The floor as read: its keys, and the version a write is conditional on.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Floor {
+    /// The highest generation issued; 0 where none was written yet.
+    pub floor: u32,
+    pub deployment: String,
+    pub raises: Vec<serde_json::Value>,
+    pub resource_version: String,
+    /// The object's metadata as read, written back with the data.
+    pub metadata: serde_json::Value,
+}
+
+/// The Kubernetes API, as far as the floor needs it. The real one is
+/// [`KubeFloors`]; tests stand one in memory.
+pub trait Floors: Send + Sync {
+    /// The floor, or `None` where the object is not there.
+    fn get(&self) -> impl std::future::Future<Output = Result<Option<Floor>, String>> + Send;
+    /// Replace it, conditional on `floor.resource_version`.
+    fn update(
+        &self,
+        floor: &Floor,
+    ) -> impl std::future::Future<Output = Result<Wrote, String>> + Send;
+}
+
+/// The control database's record, as a raise needs it.
+pub trait ControlRecord: Send {
+    /// The record's generation now.
+    fn generation(&mut self) -> impl std::future::Future<Output = Result<u32, String>> + Send;
+    /// Call the one raise function, cause `control-timeline`, floor g',
+    /// from the generation this raise read (`expected`).
+    fn raise(
+        &mut self,
+        expected: u32,
+        generation: u32,
+    ) -> impl std::future::Future<Output = Raise> + Send;
+    /// Whether a raise to `generation` landed (M2 2.3's read-back).
+    fn landed(
+        &mut self,
+        generation: u32,
+    ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
+}
+
+/// The record through a blocking client, each call on a session of its own
+/// made afresh, off the runtime: the raise runs on the member's runtime,
+/// where a blocking client's every call (its connect and its drop too)
+/// would panic (review-b1-pr1 F2). A call whose outcome is not known is so
+/// read back on a new session, which first ends the session the raise was
+/// sent on (F5). Raises are rare, so a session a call is cheap.
+///
+/// Every call is bounded by its session's own bounds (review-b1-pr1 N2): it
+/// connects within a store's ([`meridian_changes::DATABASE_GIVE_UP`], with
+/// its socket's user timeout and keepalives, so a peer gone mid-call is
+/// noticed), and runs each statement within a serving session's
+/// ([`meridian_changes::serving::STATEMENT_TIMEOUT`]). A call past a bound
+/// is not known and says which statement. No timer of its own is set
+/// around the blocking thread: that would be a second source of time (S12),
+/// and would leave the thread and its session running behind it.
+pub struct Reconnecting {
+    config: postgres::Config,
+    tls: meridian_changes::tls::DatabaseTls,
+    /// The session the last raise was sent on, for its read-back to end.
+    sent: std::sync::Arc<std::sync::Mutex<Sent>>,
+}
+
+/// Where the last raise was sent.
+#[derive(Debug, Default)]
+enum Sent {
+    /// Nowhere yet.
+    #[default]
+    Nothing,
+    /// On this session.
+    On(Session),
+}
+
+impl Reconnecting {
+    /// The record at `url`, through a store's own database configuration
+    /// ([`meridian_changes::database_config`]: its connect timeout, its
+    /// TLS).
+    pub fn at(url: &str) -> Result<Self, String> {
+        Ok(Self {
+            config: meridian_changes::database_config(url)
+                .map_err(|failed| format!("the record's database URL: {failed}"))?,
+            tls: meridian_changes::tls::database_tls()
+                .map_err(|failed| format!("the record's database TLS: {failed}"))?,
+            sent: std::sync::Arc::default(),
+        })
+    }
+
+    /// `op` on a new session, on a blocking thread.
+    async fn off_runtime<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let (config, tls) = (self.config.clone(), self.tls.clone());
+        tokio::task::spawn_blocking(move || op(&mut opened(&config, tls)?))
+            .await
+            .map_err(|failed| format!("the record's call did not finish: {failed}"))?
+    }
+}
+
+/// A session on the record, its statements bounded.
+fn opened(
+    config: &postgres::Config,
+    tls: meridian_changes::tls::DatabaseTls,
+) -> Result<postgres::Client, String> {
+    let mut client = config
+        .connect(tls)
+        .map_err(|failed| format!("the connect to the record: {failed}"))?;
+    client
+        .batch_execute(&format!(
+            "SET statement_timeout = {}",
+            meridian_changes::serving::STATEMENT_TIMEOUT.as_millis()
+        ))
+        .map_err(|failed| format!("the session's SET statement_timeout: {failed}"))?;
+    Ok(client)
+}
+
+impl ControlRecord for Reconnecting {
+    async fn generation(&mut self) -> Result<u32, String> {
+        self.off_runtime(|client| {
+            meridian_changes::generation::generation(client)
+                .map_err(|failed| format!("the read of the record's generation: {failed}"))
+        })
+        .await
+    }
+
+    async fn raise(&mut self, expected: u32, generation: u32) -> Raise {
+        *self.sent.lock().unwrap_or_else(|held| held.into_inner()) = Sent::Nothing;
+        let sent = std::sync::Arc::clone(&self.sent);
+        let raised = self
+            .off_runtime(move |client| {
+                let on = meridian_changes::generation::session(client)?;
+                *sent.lock().unwrap_or_else(|held| held.into_inner()) = Sent::On(on);
+                Ok(meridian_changes::generation::call(
+                    client,
+                    CONTROL_TIMELINE,
+                    None,
+                    expected,
+                    generation,
+                ))
+            })
+            .await;
+        // Not connected, or the call did not finish: not known, and read
+        // back like any other, on a session of its own.
+        raised.unwrap_or_else(Raise::NotKnown)
+    }
+
+    async fn landed(&mut self, generation: u32) -> Result<bool, String> {
+        let lost = match &*self.sent.lock().unwrap_or_else(|held| held.into_inner()) {
+            Sent::On(session) => Some(session.clone()),
+            Sent::Nothing => None,
+        };
+        self.off_runtime(move |client| {
+            meridian_changes::generation::landed(client, generation, lost.as_ref())
+        })
+        .await
+    }
+}
+
+/// How a member's raise ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Raised {
+    /// The record's generation is g' now, read back where the call's outcome
+    /// was not known.
+    Won(u32),
+    /// The function refused it: another raise got there first (the row
+    /// moved from what this one read), its words.
+    Refused(String),
+}
+
+/// A member's raise of the generation on a new control timeline (M2 6.4):
+/// the floor first, then the record. An `Err` holds nothing and says why it
+/// waits: the API server ([`WAITING`]), the record, or a raise not settled.
+pub async fn raise_for_new_timeline(
+    floors: &impl Floors,
+    record: &mut impl ControlRecord,
+    by: &str,
+    at: &str,
+) -> Result<Raised, String> {
+    for _ in 0..RACES_AT_MOST {
+        let Some(mut floor) = floors
+            .get()
+            .await
+            .map_err(|failed| format!("{WAITING}: {failed}"))?
+        else {
+            return Err(format!(
+                "{WAITING}: the generation floor is not there (the chart makes it)"
+            ));
+        };
+        let row = record.generation().await?;
+        let raised = next_generation(floor.floor.max(row)).map_err(|past| past.to_string())?;
+        floor.floor = raised;
+        floor.raises.push(serde_json::json!({
+            "generation": raised, "cause": CONTROL_TIMELINE, "at": at, "by": by,
+        }));
+        let over = floor.raises.len().saturating_sub(RAISES_KEPT);
+        floor.raises.drain(..over);
+        match floors
+            .update(&floor)
+            .await
+            .map_err(|failed| format!("{WAITING}: {failed}"))?
+        {
+            Wrote::Conflict => continue,
+            Wrote::Done(_) => {}
+        }
+        return match record.raise(row, raised).await {
+            Raise::Won(written) => Ok(Raised::Won(written)),
+            Raise::Refused(words) => Ok(Raised::Refused(words)),
+            Raise::NotKnown(why) => match record.landed(raised).await {
+                Ok(true) => Ok(Raised::Won(raised)),
+                // The floor is ahead of the row: harmless, generations may
+                // skip (M2 2.3).
+                Ok(false) => Err(format!("the raise to generation {raised} did not land: {why}")),
+                Err(failed) => Err(format!(
+                    "the raise to generation {raised} is not known ({why}) and was not read back: {failed}"
+                )),
+            },
+        };
+    }
+    Err(format!(
+        "the generation floor was written by another raise {RACES_AT_MOST} times running"
+    ))
+}
+
+/// The floor in a ConfigMap's JSON. A key that is there and does not read
+/// is an error, never 0.
+pub fn floor_of(map: &serde_json::Value) -> Result<Floor, String> {
+    let data = &map["data"];
+    let floor = match data.get("floor").and_then(|v| v.as_str()) {
+        None => 0,
+        Some(said) => said
+            .parse::<u32>()
+            .map_err(|_| format!("the generation floor reads {said:?}, not a generation"))?,
+    };
+    let raises = match data.get("raises").and_then(|v| v.as_str()) {
+        None => Vec::new(),
+        Some(said) => serde_json::from_str(said)
+            .map_err(|failed| format!("the generation floor's raises do not read: {failed}"))?,
+    };
+    let mut metadata = map["metadata"].clone();
+    if let Some(kept) = metadata.as_object_mut() {
+        kept.remove("managedFields");
+    }
+    Ok(Floor {
+        floor,
+        deployment: data
+            .get("deployment")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        raises,
+        resource_version: map["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        metadata,
+    })
+}
+
+/// The ConfigMap's JSON for a floor: its metadata as read, with the version
+/// the write is conditional on.
+pub fn map_of(floor: &Floor, deployment: &str) -> serde_json::Value {
+    let mut metadata = floor.metadata.as_object().cloned().unwrap_or_default();
+    metadata.insert(
+        "resourceVersion".into(),
+        serde_json::json!(floor.resource_version),
+    );
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": metadata,
+        "data": {
+            "floor": floor.floor.to_string(),
+            "deployment": deployment,
+            "raises": serde_json::Value::Array(floor.raises.clone()).to_string(),
+        }
+    })
+}
+
+/// The floor through the API server, by the Leases' client.
+pub struct KubeFloors {
+    pub api: std::sync::Arc<KubeLeases>,
+    /// `<release>-generation-floor`.
+    pub name: String,
+    /// This deployment's ID, written with the floor.
+    pub deployment: String,
+}
+
+impl Floors for KubeFloors {
+    async fn get(&self) -> Result<Option<Floor>, String> {
+        let (status, body) = self
+            .api
+            .core_object(reqwest::Method::GET, "configmaps", &self.name, None)
+            .await?;
+        match status {
+            404 => Ok(None),
+            200..=299 => serde_json::from_str::<serde_json::Value>(&body)
+                .map_err(|failed| format!("the generation floor: {failed}"))
+                .and_then(|map| floor_of(&map).map(Some)),
+            _ => Err(format!("GET the generation floor -> {status}")),
+        }
+    }
+
+    async fn update(&self, floor: &Floor) -> Result<Wrote, String> {
+        let body = map_of(floor, &self.deployment).to_string();
+        let (status, body) = self
+            .api
+            .core_object(reqwest::Method::PUT, "configmaps", &self.name, Some(body))
+            .await?;
+        match status {
+            409 => Ok(Wrote::Conflict),
+            200..=299 => serde_json::from_str::<serde_json::Value>(&body)
+                .map(|map| {
+                    Wrote::Done(
+                        map["metadata"]["resourceVersion"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_string(),
+                    )
+                })
+                .map_err(|failed| format!("the generation floor: {failed}")),
+            _ => Err(format!("PUT the generation floor -> {status}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

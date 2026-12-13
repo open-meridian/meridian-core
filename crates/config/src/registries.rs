@@ -89,22 +89,28 @@ pub trait Registries: Send + Sync {
     /// status.
     fn pull_catalogue(&self, after_sequence: u64) -> Fut<'_, Result<Value, String>>;
     /// DownloadListedVersion: one resolution request, signed as the
-    /// deployment and counted by the platform.
+    /// deployment and counted by the platform; ended by `until_ns` on the
+    /// deployment's clock, the install's bound (review-d4-pr1 F7): each
+    /// attempt within what is left of it, none started past it.
     fn resolve<'a>(
         &'a self,
         listing: &'a str,
         version: &'a str,
         registry: &'a str,
+        until_ns: i64,
     ) -> Fut<'a, Result<Value, String>>;
     /// Copy `pull_from@digest`, with its referrers, into the deployment's
     /// own registry at `repository` (with `token` where the reply carried
-    /// one), answering each referrer's DSSE envelope as JSON.
+    /// one), answering each referrer's DSSE envelope as JSON; ended by
+    /// `until_ns` on the deployment's clock, the install's bound (v32 item
+    /// 20): each request within what is left of it.
     fn copy<'a>(
         &'a self,
         pull_from: &'a str,
         token: &'a str,
         digest: &'a str,
         repository: &'a str,
+        until_ns: i64,
     ) -> Fut<'a, Result<Vec<String>, String>>;
     /// The DSSE envelopes the deployment's own registry holds as referrers
     /// of `repository@digest`, for the verification at launch.
@@ -137,7 +143,16 @@ pub struct Hold {
     /// The registries this deployment takes (`registries.taken`, ruling
     /// 616); empty, every one.
     taken: Vec<String>,
+    /// The longest a whole install may take (v32 item 20):
+    /// [`INSTALL_MOST_SECONDS`], shorter only in a test.
+    install_most: std::time::Duration,
 }
+
+/// The longest a whole install may take, from its start to its end, copy
+/// included (v32 item 20; the record-store spec's section 12, row 27,
+/// provisional): past it the copy in flight is cancelled and the install
+/// ends failed. A product constant, not a setting.
+pub const INSTALL_MOST_SECONDS: u64 = 300;
 
 pub use meridian_domain::semver::{is_prerelease, semver_cmp};
 
@@ -216,7 +231,19 @@ impl Hold {
             clock,
             pulling: tokio::sync::Mutex::new(()),
             taken: Vec::new(),
+            install_most: std::time::Duration::from_secs(INSTALL_MOST_SECONDS),
         }
+    }
+
+    /// An install's bound other than [`INSTALL_MOST_SECONDS`]: a test's.
+    pub fn bounded(mut self, most: std::time::Duration) -> Hold {
+        self.install_most = most;
+        self
+    }
+
+    /// The longest a whole install may take.
+    pub fn install_most(&self) -> std::time::Duration {
+        self.install_most
     }
 
     /// Taking only these registries (`registries.taken`; spec/starter-
@@ -440,12 +467,14 @@ impl Hold {
     }
 
     /// Resolve, pull and verify a listed version (requirements 10, 24, 33),
-    /// answering what to record; nothing is recorded here.
+    /// answering what to record; nothing is recorded here. The copy ends by
+    /// `until_ns`, the deployment's clock (v32 item 20).
     pub async fn fetch(
         &self,
         listing: &str,
         version: &str,
         registry: &str,
+        until_ns: i64,
     ) -> Result<Fetched, String> {
         let held = self.read_held().await?;
         let (_, chosen) = listed_in(held.clone(), listing, version, registry)?;
@@ -465,10 +494,17 @@ impl Hold {
         if let Some(refusal) = self.taken_refused(&chosen.registry) {
             return Err(refusal);
         }
+        // The resolve within the install's bound too (review-d4-pr1 F7):
+        // none starts past it, and each attempt has what is left of it.
+        if until_ns <= self.clock.now_ns() {
+            return Err(
+                "the install passed its bound before its resolve began; nothing was asked".into(),
+            );
+        }
         let reply = wire::resolution(
             &self
                 .upstream
-                .resolve(listing, version, &chosen.registry)
+                .resolve(listing, version, &chosen.registry, until_ns)
                 .await?,
         )?;
         if reply.image_digest != chosen.image_digest {
@@ -501,6 +537,7 @@ impl Hold {
                 &reply.pull_token,
                 &chosen.image_digest,
                 &repository,
+                until_ns,
             )
             .await?;
         let key_status = self.key_status_of(held)?;
