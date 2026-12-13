@@ -4269,3 +4269,30 @@ fn a_writer_whose_seat_was_not_taken_takes_nothing() {
         "no re-take handed on"
     );
 }
+
+/// The coordinator's ruling (2026-12-13): a seat holder that took its lease
+/// with no seat -- the record not named to it -- takes nothing, refused by
+/// name, never reaching the store's self-minted raise; a component that
+/// holds no seat (the launcher) passes on as before.
+#[test]
+fn a_seat_holder_with_a_lease_and_no_seat_takes_nothing() {
+    let holding = |component: &'static str| Holding {
+        elector: None,
+        component,
+        why: "the writer's lease lapsed",
+        previous: String::new(),
+        serving_on: ServingOn::default(),
+        seats: None,
+        holder: "seat-test-b_1".into(),
+    };
+    let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
+    let said = holding("bor")
+        .seated(by.clone())
+        .expect_err("a lease with no seat");
+    assert!(
+        said.contains("bor took nothing") && said.contains("MERIDIAN_RECORD_DATABASE_URL"),
+        "{said}"
+    );
+    let passed = holding("launcher").seated(by).expect("no seat to take");
+    assert_eq!(passed.token, None);
+}

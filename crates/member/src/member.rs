@@ -1088,10 +1088,7 @@ impl Holding {
             at_ns: now_ns(),
             token: None,
         };
-        let by = match &self.seats {
-            None => by,
-            Some(seats) => self.take_seat(seats, by)?,
-        };
+        let by = self.seated(by)?;
         let epoch = take_over(&by)?;
         tracing::info!(
             component = self.component,
@@ -1100,6 +1097,27 @@ impl Holding {
             "took the writer's partitions over: the old writer's commits are refused from here"
         );
         Ok(epoch)
+    }
+
+    /// `by` with its seat's token, for a writer that took its lease: its
+    /// seat taken through the record ([`Self::take_seat`]). A seat holder
+    /// with a lease and no seat -- the record not named to it -- takes
+    /// nothing, refused by name: a store raises itself (captured's `None`
+    /// arm) only for a sole member, which holds no lease (the coordinator's
+    /// ruling, 2026-12-13). A component that holds no seat passes `by` on.
+    fn seated(&self, by: meridian_changes::TookOver) -> Result<meridian_changes::TookOver, String> {
+        match &self.seats {
+            Some(seats) => self.take_seat(seats, by),
+            None if meridian_changes::serving::SEAT_HOLDERS.contains(&self.component) => {
+                Err(format!(
+                    "{} took nothing: it holds a lease but no seat in the ownership record \
+                     ({} unset); a writer that takes over raises only to the record's token",
+                    self.component,
+                    crate::record::URL_VAR
+                ))
+            }
+            None => Ok(by),
+        }
     }
 
     /// Take this writer's seat through the record for `by`, and hand its
