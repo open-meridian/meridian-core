@@ -34,6 +34,13 @@
 --   taker reads first, and reads back after a take whose outcome is not
 --   known (it reads the seat FOR SHARE, so it waits for a take in flight).
 --
+-- The rule 0036 states at the sequence, kept here by both: every
+-- nextval('ownership_epoch') locks ownership_generation first. The take
+-- holds its row FOR SHARE before it mints; the seed holds it FOR UPDATE
+-- across its read of the sequence and its setval, so no mint falls
+-- between them. A later function that mints holds it too (a test reads
+-- every function for it).
+--
 -- What it reads and writes on a database that already has holders: nothing
 -- is cleared or lowered. The migration itself writes no row; the seed rows
 -- come from each store's migrate, which runs after the conductor's.

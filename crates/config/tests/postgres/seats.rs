@@ -689,3 +689,87 @@ fn the_feeds_takes_are_in_the_order_their_epochs_were_minted() {
         "the feed's takes in the order they were minted"
     );
 }
+
+/// The functions of this schema that call `nextval('ownership_epoch')`:
+/// name and body.
+fn minting(client: &mut postgres::Client) -> Vec<(String, String)> {
+    client
+        .query(
+            "SELECT p.proname::text, p.prosrc FROM pg_proc p
+              WHERE p.pronamespace = current_schema()::regnamespace
+                AND p.prosrc ~* 'nextval\\s*\\(\\s*''ownership_epoch'
+              ORDER BY 1",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
+/// Whether a function's body locks `ownership_generation` (FOR SHARE or FOR
+/// UPDATE) in a statement before its first `nextval`; what it does instead.
+fn locks_the_generation_first(body: &str) -> Result<(), String> {
+    let mint = body.find("nextval").ok_or("it mints nothing")?;
+    let from = body[..mint]
+        .find("FROM ownership_generation")
+        .ok_or("it mints before it reads ownership_generation")?;
+    let statement = &body[from..mint];
+    let statement = &statement[..statement.find(';').unwrap_or(statement.len())];
+    if statement.ends_with("FOR SHARE") || statement.ends_with("FOR UPDATE") {
+        Ok(())
+    } else {
+        Err(format!(
+            "it reads ownership_generation before its mint and does not lock it: {statement}"
+        ))
+    }
+}
+
+/// Review-245-r4 finding 2, the rule 0036 states at the sequence: every
+/// `nextval('ownership_epoch')` locks `ownership_generation` first. The
+/// seed's `setval` is safe only while no mint falls between its read and
+/// its set, and it holds that row for both. Read from the schema itself:
+/// every function that mints, whichever migration made it. Two planted
+/// here, one minting with no lock and one reading the row unlocked, are
+/// found and named.
+#[test]
+fn every_function_that_mints_an_epoch_locks_the_generation_first() {
+    let (url, _store) = store_at("own_mint_rule");
+    let mut client = client(&url);
+    let made = minting(&mut client);
+    assert!(
+        made.iter().any(|(name, _)| name == "ownership_take_seat"),
+        "the take mints: {made:?}"
+    );
+    for (name, body) in &made {
+        assert_eq!(locks_the_generation_first(body), Ok(()), "{name}");
+    }
+
+    client
+        .batch_execute(
+            "CREATE FUNCTION planted_mint() RETURNS bigint LANGUAGE plpgsql AS $$
+             BEGIN
+                 RETURN nextval ( 'ownership_epoch' );
+             END $$;
+             CREATE FUNCTION planted_read() RETURNS bigint LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM 1 FROM ownership_generation g;
+                 RETURN nextval('ownership_epoch');
+             END $$;",
+        )
+        .unwrap();
+    let planted: Vec<(String, Result<(), String>)> = minting(&mut client)
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("planted_"))
+        .map(|(name, body)| (name, locks_the_generation_first(&body)))
+        .collect();
+    assert_eq!(planted.len(), 2, "both found: {planted:?}");
+    assert_eq!(
+        planted[0].1,
+        Err("it mints before it reads ownership_generation".to_string())
+    );
+    assert!(
+        matches!(&planted[1].1, Err(said) if said.contains("does not lock it")),
+        "{planted:?}"
+    );
+}
