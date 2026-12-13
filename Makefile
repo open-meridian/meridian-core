@@ -3976,6 +3976,9 @@ chart-check:
 	@# its standby and PodDisruptionBudget; the resilience values carry the
 	@# count; the lake's above 1 with the write-ahead stream on rendered
 	@# from stage H, each group's writer with its own Lease; and 0 refused.
+	@# Each writer group's member is told the count, and apart from them each
+	@# store's migrate container, every database's, which seeds its groups'
+	@# seats at it (M2 2.5).
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
 	one="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>/dev/null)"; \
 	echo "$$one" | grep -q "MERIDIAN_WRITER_GROUP\|-group-[0-9]" \
@@ -3990,8 +3993,15 @@ chart-check:
 		echo "$$two" | grep -q "meridian.dev/component: $$store-group-1$$" \
 			|| { echo "chart-check FAILED: $$store's writer group 1 is not labelled $$store-group-1, apart from group 0's members" >&2; exit 1; }; \
 	done; \
-	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUPS$$' | grep -c 'value: "2"')" = 4 ] \
+	[ "$$(echo "$$two" | awk '/^# Source: /{job = ($$0 ~ /templates\/migrate-job\.yaml$$/)} !job' \
+		| grep -A1 'name: MERIDIAN_WRITER_GROUPS$$' | grep -c 'value: "2"')" = 4 ] \
 		|| { echo "chart-check FAILED: each writer group's member of the lake and the book is not told the count, 2 (MERIDIAN_WRITER_GROUPS)" >&2; exit 1; }; \
+	migrate="$$($(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --set bor.writerGroups=2 --set bor.databases=2 --show-only templates/migrate-job.yaml 2>/dev/null)" \
+		|| { echo "chart-check FAILED: the migrate Job did not render at two writer groups and two databases for the lake and the book" >&2; exit 1; }; \
+	for container in bor lake bor-database-1 lake-database-1; do \
+		echo "$$migrate" | awk -v c="$$container" '/^        - name: /{mine = ($$3 == c)} mine && /name: MERIDIAN_WRITER_GROUPS$$/{getline; if ($$0 ~ /value: "2"$$/) told = 1} END{exit !told}' \
+			|| { echo "chart-check FAILED: the migrate's $$container container is not told the count, 2 (MERIDIAN_WRITER_GROUPS), whose groups' seats it seeds" >&2; exit 1; }; \
+	done; \
 	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUP$$' | grep -c 'value: "1"')" = 2 ] \
 		|| { echo "chart-check FAILED: the lake's and the book's group-1 writers are not told their group, 1 (MERIDIAN_WRITER_GROUP)" >&2; exit 1; }; \
 	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUP$$' | grep -c 'value: "0"')" = 2 ] \
