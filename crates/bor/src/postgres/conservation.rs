@@ -9,7 +9,7 @@ use std::sync::Arc;
 use meridian_changes::integrity::Finding;
 
 use super::{entry_of, transaction, unavailable, PostgresStore, ENTRY_COLUMNS};
-use crate::conservation::{Read, LEG_KINDS};
+use crate::conservation::{read_takes, Read};
 use crate::store::Result;
 
 impl PostgresStore {
@@ -43,36 +43,38 @@ impl PostgresStore {
         Ok(())
     }
 
-    /// Rule 3's read of this database: every entry of a booking's legs
-    /// ([`LEG_KINDS`]) at or below its partition's head here, the heads and
+    /// Rule 3's read of this database: every entry it takes ([`read_takes`]:
+    /// a booking's legs, and any entry carrying clearing lines, as the
+    /// memory read) at or below its partition's head here, the heads and
     /// the rows in one read-only snapshot, holding no lock. An entry an
     /// account moved in from another database brings is of a partition this
     /// one's heads do not name, and is read where its partition is written.
     pub fn conservation_read(&self) -> Result<Vec<Read>> {
         let mut conn = self.conn()?;
-        let kinds: Vec<String> = LEG_KINDS.iter().map(|kind| kind.to_string()).collect();
         transaction::read(&mut conn, unavailable, |tx| {
             meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
             let rows = tx
                 .query(
                     &format!(
                         "SELECT {ENTRY_COLUMNS}, committed_at_ns FROM book_entry
-                          WHERE kind = ANY($1)
-                            AND first_sequence <= (SELECT h.sequence FROM book_partition_head h
+                          WHERE first_sequence <= (SELECT h.sequence FROM book_partition_head h
                                                     WHERE h.partition = book_entry.partition)
                           ORDER BY partition, first_sequence"
                     ),
-                    &[&kinds],
+                    &[],
                 )
                 .map_err(unavailable)?;
-            rows.iter()
-                .map(|row| {
-                    Ok(Read {
-                        entry: entry_of(row)?,
+            let mut reads = Vec::new();
+            for row in &rows {
+                let entry = entry_of(row)?;
+                if read_takes(&entry) {
+                    reads.push(Read {
+                        entry,
                         committed_at_ns: row.get(12),
-                    })
-                })
-                .collect()
+                    });
+                }
+            }
+            Ok(reads)
         })
     }
 

@@ -415,6 +415,14 @@ fn as_now(lines: &[MovementLine]) -> Vec<MovementLine> {
         .collect()
 }
 
+/// Whether rule 3 takes an entry: one of a booking's legs ([`LEG_KINDS`]),
+/// or any entry carrying clearing lines, whatever its kind -- one naming no
+/// booking is a finding. The memory read and the Postgres read take the
+/// same entries.
+pub fn read_takes(entry: &crate::journal::Entry) -> bool {
+    LEG_KINDS.contains(&entry.meta.kind.as_str()) || !entry.body.clearing.is_empty()
+}
+
 /// Every account's leg entries as `store` holds them now, each with its
 /// commit as its cause records it: the fold's input from a store with no
 /// snapshot read (the memory store's tests; a harness replaying a journal).
@@ -422,7 +430,7 @@ pub fn read_of(store: &dyn Store) -> Result<Vec<Read>> {
     let mut reads = Vec::new();
     for account in store.accounts()? {
         for entry in store.journal(&account)? {
-            if LEG_KINDS.contains(&entry.meta.kind.as_str()) || !entry.body.clearing.is_empty() {
+            if read_takes(&entry) {
                 let committed_at_ns = entry.cause.committed_at_ns;
                 reads.push(Read {
                     entry,

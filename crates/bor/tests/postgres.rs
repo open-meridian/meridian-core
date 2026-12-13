@@ -13319,6 +13319,24 @@ fn allocation_received(booking_id: &str, from: &str) -> meridian_bor::orders::Ac
     }
 }
 
+/// Review F11: the Postgres read takes the entries the memory read takes,
+/// any entry carrying clearing lines whatever its kind: a clearing line
+/// planted on an entry naming no booking is found at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_scheduled_check_finds_a_clearing_line_on_any_kind_of_entry() {
+    let (_url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
+    let account = unique("ACC-F11");
+    open(&bus, &account, "INS-AAPL").await;
+    blocking(|| planted_leg(&store, &account, "execution", Vec::new(), cleared("4")));
+    let stores = vec![store.clone()];
+    let found =
+        blocking(|| PostgresStore::conservation_run(&stores, meridian_changes::now_ns())).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].what.contains("names no booking"), "{found:?}");
+    drop(bus);
+}
+
 /// M8 4.3 rule 3 (T12): the scheduled check over two databases, at one
 /// vector of their heads read with no lock. A booking whose parent is in
 /// one database and whose child is in the other nets to zero: nothing is
