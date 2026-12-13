@@ -310,12 +310,18 @@ pub fn judge_memory(
     }
 }
 
-/// Each component's own login (the resilience spec's section 10a): one not
-/// made yet is named with the SQL that makes it. Until it is, that
-/// component connects as the serving role, as before, so this warns and
-/// never blocks: on the database the chart brings this upgrade's migration
-/// makes them; on one somebody else runs, its administrator does.
-pub fn judge_logins(missing: &[String]) -> Finding {
+/// Each component's own login (the resilience spec's section 10a), tried
+/// with the serving role's password and asked its membership, as each
+/// component tries its own: one that does not serve, `missing`, is named
+/// with the SQL that makes it as a member of `serving_role`. On a database
+/// somebody else runs, a seat holder's blocks (the coordinator and the CTO,
+/// 2026-12-13): the serving role holds no seat in the ownership record, so
+/// this upgrade's migrate would stop at its seed, past migrations whose
+/// rollback is itself an interim; here nothing has changed yet. The
+/// dashboard's alone warns: it holds no seat, and connects as the serving
+/// role until it is made. On the database this chart brings (`brought`),
+/// this upgrade's migration makes them, so it warns.
+pub fn judge_logins(missing: &[String], serving_role: &str, brought: bool) -> Finding {
     if missing.is_empty() {
         return finding(
             "database_logins",
@@ -323,17 +329,64 @@ pub fn judge_logins(missing: &[String]) -> Finding {
             "each component connects as its own login",
         );
     }
+    if brought {
+        return finding(
+            "database_logins",
+            Verdict::Warning,
+            format!(
+                "{} not made yet: on the database this chart brings, this upgrade's migration \
+                 makes them",
+                missing.join(", ")
+            ),
+        );
+    }
+    if let Some(refused) = meridian_changes::serving::logins_refused(missing, serving_role) {
+        return finding(
+            "database_logins",
+            Verdict::Blocked,
+            format!("{refused} Then upgrade again."),
+        );
+    }
     finding(
         "database_logins",
         Verdict::Warning,
         format!(
-            "{} not made yet: those components connect as the serving role until they are. \
-             On the database this chart brings, this upgrade's migration makes them; on one \
-             somebody else runs, its administrator makes them: {}",
+            "{} not made yet: the dashboard connects as the serving role until it is. The \
+             database's administrator makes it: {}",
             missing.join(", "),
-            meridian_changes::serving::logins_sql(missing)
+            meridian_changes::serving::logins_sql(missing, serving_role)
         ),
     )
+}
+
+/// [`judge_logins`] for the database `url` reaches, its serving role the
+/// one the URL names; `brought` where it is the database this chart brings.
+fn logins_at(url: &str, brought: bool) -> Finding {
+    let config = match meridian_changes::database_config(url) {
+        Ok(config) => config,
+        Err(failed) => {
+            return finding(
+                "database_logins",
+                Verdict::NotChecked,
+                format!("its URL is unreadable: {}", with_causes(&failed)),
+            )
+        }
+    };
+    let Some(role) = config.get_user().map(str::to_string) else {
+        return finding(
+            "database_logins",
+            Verdict::NotChecked,
+            "its URL names no role",
+        );
+    };
+    match meridian_changes::serving::logins_not_serving(&config, &role) {
+        Some(missing) => judge_logins(&missing, &role, brought),
+        None => finding(
+            "database_logins",
+            Verdict::Ready,
+            format!("each component connects as {role}, which may create: none needs a login of its own"),
+        ),
+    }
 }
 
 /// The table that says a schema holds `store`'s tables, for the stores one
@@ -1017,12 +1070,9 @@ pub fn run(inputs: &Inputs) -> Vec<Finding> {
         };
         if !seen_urls.contains(&url.as_str()) {
             seen_urls.push(url);
-            findings.push(
-                match meridian_changes::serving::missing_logins(&mut client) {
-                    Ok(missing) => judge_logins(&missing),
-                    Err(failed) => finding("database_logins", Verdict::NotChecked, failed),
-                },
-            );
+            // The chart gives the check a volume for the database it
+            // brings, and none for one somebody else runs.
+            findings.push(logins_at(url, inputs.volume.is_some()));
             match client.query_one("SELECT pg_database_size(current_database())", &[]) {
                 Ok(row) => findings.push(judge_disk(
                     row.get::<_, i64>(0).max(0) as u64,
