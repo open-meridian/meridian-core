@@ -702,27 +702,45 @@ def moved_by_the_upgrade(s, before, ask=psql, what=""):
     return {store: (now[store], ask(rollout.migrations_sql(store))) for store in moved}
 
 
-# The generation floor as each arm's write left it, by (namespace, fullname).
+# The generation floor as each arm holds it, by (namespace, fullname)
+# (rollout.FloorHeld): its data at the arm's write, and the config
+# database's identity at each look.
 FLOOR_WRITTEN = {}
 
 
-def floor_held(s, what, written=False, namespace=None, full=None, release=None):
+def control_identity(ask=psql, seconds=60):
+    """The config database's identity as a member's look reads it
+    (rollout.IDENTITY_SQL), asked until it answers one, within `seconds`:
+    "" where it never did (not answering, or in recovery)."""
+    for _ in range(seconds):
+        said = ask(rollout.IDENTITY_SQL)
+        if said:
+            return said
+        time.sleep(1)
+    return ""
+
+
+def floor_held(s, what, written=False, namespace=None, full=None, release=None, ask=psql, rolled_back=False):
     """The generation floor, where this checkout's chart carries it
     (rollout.floor_carried): written now if `written` -- where no member
     with a lease raised it yet; where one did, its raise for the first
-    identity is held to (1 to 2, its first entry) -- and held to standing
-    against what was written, its release's (rollout.floor_stands). Nothing
+    identity is held to (floor 2 with one entry, the config database at one
+    identity) -- and held to standing against what was written, its
+    release's (rollout.floor_stands), with the config database's identity
+    read at each look (`ask`): a raise added names an identity it was seen
+    at since, and where a member with a lease raised, the identity now is
+    one listed while this chart's members run (not `rolled_back`). Nothing
     where the chart has none."""
     if not rollout.floor_carried(CHART):
         return
     where = (namespace or NAMESPACE, full or FULL)
     said = rollout.floor_asked(*where, write=written)
-    left = []
-    if written:
-        FLOOR_WRITTEN[where] = rollout.floor_data(said)[0]
-        if FLOOR_WRITTEN[where] and "raises" in FLOOR_WRITTEN[where]:
-            left += rollout.floor_first_raised(FLOOR_WRITTEN[where])
-    left += rollout.floor_stands(said, release or RELEASE, FLOOR_WRITTEN.get(where))
+    arm = FLOOR_WRITTEN.setdefault(where, rollout.FloorHeld())
+    # A member with a lease started on this chart where the floor the arm
+    # holds lists a raise.
+    data = rollout.floor_data(said)[0] if written else arm.held
+    leased = bool(data and "raises" in data) and not rolled_back
+    left = arm.faults(said, release or RELEASE, control_identity(ask), written, leased)
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
 
@@ -3220,7 +3238,7 @@ def rolled_back_to_published(s, settled, before, schemas, session):
     if back.returncode != 0:
         return
     rolled_back_as_ruled(s, "rolled back to the published chart", moved)
-    floor_held(s, "rolled back")
+    floor_held(s, "rolled back", rolled_back=True)
     # Across a config migration the published release's conductor refuses it,
     # and with one copy none serves (as ruled): its user, its key and the
     # enrolment marker are read again after the second upgrade.
@@ -3581,7 +3599,7 @@ volumeBindingMode: WaitForFirstConsumer
         moved = moved_by_the_upgrade(s, schemas, asked, "host paths: ")
         if moved is None:
             return
-        floor_held(s, "host paths: after the upgrade", True, namespace, full, release)
+        floor_held(s, "host paths: after the upgrade", True, namespace, full, release, asked)
         kubeconfig = os.environ.get("KUBECONFIG") or os.path.expanduser("~/.kube/config")
         images_on_every_node(s, "host paths: before the rollback")
         back = subprocess.run(["docker", "run", "--rm", "--network", "host", "-v", f"{kubeconfig}:/kube/config:ro",
@@ -3607,7 +3625,7 @@ volumeBindingMode: WaitForFirstConsumer
                     f"host paths: meridian rollback-deployment returned it: exit {back.returncode}")
         down = "conductor" in none_serving(moved, namespace)
         settled(conductor=not down)
-        floor_held(s, "host paths: rolled back", False, namespace, full, release)
+        floor_held(s, "host paths: rolled back", False, namespace, full, release, asked, rolled_back=True)
         if down:
             # No conductor serves (as ruled, across a config migration): the
             # rollback changed nothing on disk, read on the node and through
@@ -3635,7 +3653,7 @@ volumeBindingMode: WaitForFirstConsumer
                         and (h := held())[0].startswith("0\n") and h, seconds=300)
         s.check(last == before, f"host paths: kept as root, this chart's conductor reads the same key and its "
                 f"database the same rows ({last})")
-        floor_held(s, "host paths: upgraded again, the floor adopted", False, namespace, full, release)
+        floor_held(s, "host paths: upgraded again, the floor adopted", False, namespace, full, release, asked)
         migrated_nothing(s, "host paths: upgraded again", moved, asked)
         started = wait_for("the edge plugin started", lambda: (p := plugin()).get("state") == "running" and p,
                            seconds=300)

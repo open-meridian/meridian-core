@@ -4399,21 +4399,53 @@ def write_ahead_places():
 # have); held to standing after each (rollout.floor_stands): nothing it
 # listed gone, never lowered, and a raise the moves add only for a control
 # timeline not answered before -- the first identity's where a move first
-# runs a member with a lease (M2 6.4).
-RECONFIGURE_FLOOR = {}
+# runs a member with a lease (M2 6.4) -- and only for an identity the config
+# database was read at since (control_identity); settled in ha, where every
+# seat holder has a lease, the identity it is at is one the floor lists.
+RECONFIGURE_FLOOR = rollout.FloorHeld()
+# How long a look at the floor is made again for, until it stands: a member
+# raises for a timeline at its first take there, not at the promotion, and
+# the config database's primary is not read while one is being promoted.
+FLOOR_WAIT_S = 120
+
+
+def control_identity():
+    """The config database's identity as a member's look reads it
+    (rollout.IDENTITY_SQL), on its primary; "" where it does not answer or
+    is in recovery."""
+    try:
+        return psql(rollout.IDENTITY_SQL, quiet=True)
+    except (Exception, SystemExit):
+        return ""
+
+
+def floor_faults(arm, written=False, leased=False):
+    """Why the generation floor does not stand for `arm`, its
+    rollout.FloorHeld (its `faults`): the floor read, then the config
+    database's identity, so the identity is never older than the floor; read
+    again within FLOOR_WAIT_S until it stands, and what the last look
+    left."""
+    left = []
+
+    def stands():
+        said = rollout.floor_asked(NAMESPACE, FULL, write=written)
+        left[:] = arm.faults(said, RELEASE, control_identity(), written, leased)
+        return not left
+    stands() or happens(stands, FLOOR_WAIT_S)
+    return left
 
 
 def floor_written(s):
-    said = rollout.floor_asked(NAMESPACE, FULL, write=True)
-    RECONFIGURE_FLOOR["held"], _, unread = rollout.floor_data(said)
-    s.check(RECONFIGURE_FLOOR["held"] is not None and "floor" in RECONFIGURE_FLOOR["held"],
-            f"reconfigure: a generation floor written before the moves ({unread or RECONFIGURE_FLOOR['held']})")
+    left = floor_faults(RECONFIGURE_FLOOR, written=True)
+    held = RECONFIGURE_FLOOR.held
+    s.check(held is not None and "floor" in held and not left,
+            f"reconfigure: a generation floor written before the moves ({'; '.join(left) or held})")
 
 
-def floor_stands(s, target):
-    left = rollout.floor_stands(rollout.floor_asked(NAMESPACE, FULL), RELEASE, RECONFIGURE_FLOOR.get("held"))
-    s.check(not left, f"reconfigure: the generation floor stands over the upgrade to {target} "
-            f"({'; '.join(left) or 'as written'})")
+def floor_stands(s, target, settled=False):
+    left = floor_faults(RECONFIGURE_FLOOR, leased=settled and target == "ha")
+    s.check(not left, f"reconfigure: the generation floor stands over the upgrade to {target}"
+            f"{', every member settled' if settled else ''} ({'; '.join(left) or 'as written'})")
 
 
 def reconfigure(s):
@@ -4493,6 +4525,7 @@ def reconfigure(s):
             settled = happens(settled_everywhere, 900, every=5)
             if settled:
                 SHAPES.append((time.time_ns(), target))
+                floor_stands(s, target, settled=True)
             took = time.time() - began
             s.check(settled, f"reconfigure: every member in the {target} shape and ready after the upgrade")
             if not settled:
@@ -8237,27 +8270,29 @@ def still_serving(moved):
             for workload in sorted({rollout.RULED_AHEAD[store] for store in moved} - none) if workload in STORES}
 
 
-# The generation floor as the upgrade arm found it after the upgrade.
-UPGRADE_FLOOR = {}
+# The generation floor as the upgrade arm found it after the upgrade, and the
+# config database's identity read before the upgrade and at each look since.
+UPGRADE_FLOOR = rollout.FloorHeld()
 
 
-def floor_held(s, what, written=False):
+def floor_held(s, what, written=False, rolled_back=False):
     """The generation floor, where this checkout's chart carries it
     (rollout.floor_carried). After the upgrade (`written`): the ha arm's
     members hold leases, so the first to take its seat on this chart raised
     the generation for the control database's first identity, 1 to 2, the
     floor's first entry (M2 6.4; the coordinator and the CTO, 2026-12-13),
-    and it is not written over. Then held to standing against it, its
-    release's (rollout.floor_stands): a start on an identity answered -- the
-    second upgrade's -- raises nothing. Nothing where the chart has none."""
+    and it is not written over: floor 2 with one entry where the config
+    database stayed at one identity, an entry more for each it was read at
+    since before the upgrade (rollout.floor_first_raised). Then held to
+    standing against it, its release's (rollout.floor_stands): a start on
+    an identity answered -- the second upgrade's -- raises nothing, a raise
+    added names an identity the database was at since, and the identity it
+    is at now is one listed -- but not while `rolled_back`, when the members
+    are the published release's and know no floor. Nothing where the chart
+    has none."""
     if not rollout.floor_carried(CHART):
         return
-    said = rollout.floor_asked(NAMESPACE, FULL, write=written)
-    left = []
-    if written:
-        UPGRADE_FLOOR["held"] = rollout.floor_data(said)[0]
-        left += rollout.floor_first_raised(UPGRADE_FLOOR["held"] or {})
-    left += rollout.floor_stands(said, RELEASE, UPGRADE_FLOOR.get("held"))
+    left = floor_faults(UPGRADE_FLOOR, written, leased=not rolled_back)
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
 
@@ -8386,6 +8421,7 @@ def upgraded_from_published(s):
 
     print("U: upgraded in place to this checkout's chart and images", flush=True)
     schemas = schemas_now()
+    UPGRADE_FLOOR.saw(control_identity())
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the upgrade")
@@ -8879,7 +8915,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
                 f"({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
                 + (f", {len(raised)} raise(s) on a new timeline" if raised and not lost else "")
                 + (f"; {'; '.join(lost[:3])}" if lost else "") + ")")
-    floor_held(s, "rolled back")
+    floor_held(s, "rolled back", rolled_back=True)
     if dash:
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)

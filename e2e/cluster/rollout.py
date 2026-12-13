@@ -419,10 +419,51 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
 # through what follows, nothing it lists goes, it is never lowered, and any
 # raise added is for a control timeline not answered before: a second start
 # on an identity answered raises nothing.
+#
+# Held as ruled (condition 2c; review-b1-pr2-r2-b H1), against the config
+# database's own identity, read as a member's look reads it (IDENTITY_SQL)
+# before the upgrade and at every look at the floor:
+# - after the first leased start, floor 2 with one entry, the first
+#   identity's, where the database stayed at one identity; where it was
+#   seen to move since (an ha upgrade rolls the database's set, and each
+#   promotion is a new timeline), one entry more for each identity it was
+#   at, none twice, the floor at the last;
+# - a raise added later names an identity the database was at since the
+#   floor was last held: the second upgrade, on an identity answered,
+#   raises nothing;
+# - where a member with a lease writes on this chart, the identity the
+#   database is at now is one the floor lists.
 FLOOR_TEMPLATE = os.path.join("templates", "generation-floor.yaml")
 FLOOR_HELD = {"floor": "1", "deployment": "DEP-e2e-floor"}
 FIRST_IDENTITY, NEW_TIMELINE = "control-first-identity", "control-timeline"
 FLOOR_KEPT = 64  # the newest raises the floor lists (crates/member/src/floor.rs, RAISES_KEPT)
+# The database's identity, `<system identifier>/<timeline>`, empty on a
+# server in recovery: the statement a member's look reads it with
+# (crates/changes/src/timeline.rs, database_identity).
+IDENTITY_SQL = ("select case when pg_is_in_recovery() then '' else (select system_identifier from "
+                "pg_control_system())::text || '/' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) end")
+
+
+def identities_spanned(seen):
+    """Every identity the database was at across the reads `seen`, oldest
+    first: each one read and, between two reads of one system identifier,
+    every timeline between theirs. A promotion's timeline is one past the
+    one it left, so each between was the database's for a time though no
+    read met it (PR CI 49121789549's ha upgrade crossed three in forty
+    seconds), and a member's look may have. Nothing outside the reads."""
+    spanned, last = [], None
+    for identity in seen:
+        system, _, timeline = (identity or "").partition("/")
+        try:
+            at = (system, int(timeline, 16))
+        except ValueError:
+            at = None
+        if at and last and at[0] == last[0]:
+            spanned += [f"{system}/{between:08X}" for between in range(last[1] + 1, at[1])]
+        if identity:
+            spanned.append(identity)
+        last = at or last
+    return list(dict.fromkeys(spanned))
 
 
 def floor_data(said):
@@ -445,16 +486,45 @@ def floor_raises(data):
     return raises if isinstance(raises, list) else None
 
 
-def floor_first_raised(data):
-    """Why the floor a leased start wrote is not the first identity's raise:
-    1 to 2, the first entry it lists. Nothing when it is."""
+def floor_first_raised(data, seen):
+    """Why the floor a leased start wrote is not as ruled (condition 2c):
+    floor 2 with one entry, the first identity's raise from 1, where the
+    config database stayed at one identity across the reads `seen`, oldest
+    first, from before the upgrade to now. Where it was seen to move, each
+    entry after the first is a control timeline's, for an identity it was
+    at (identities_spanned), none twice, each generation above the one
+    before; the floor is the last entry's generation. Nothing when it is."""
     raises = floor_raises(data)
     if not raises:
         return [f"no raise listed: a member with a lease raises for the first identity before its first take "
                 f"(held {data})"]
+    at = identities_spanned(seen)
+    if not at:
+        return ["the config database's identity was not read: the floor's raises are held against it"]
+    left = []
     first = raises[0]
-    return [] if (first.get("cause"), first.get("generation")) == (FIRST_IDENTITY, 2) and first.get(
-        "database_identity") else [f"the first raise listed is {first}, not the first identity's to generation 2"]
+    if (first.get("cause"), first.get("generation")) != (FIRST_IDENTITY, 2):
+        left.append(f"the first raise listed is {first}, not the first identity's to generation 2")
+    if len(at) == 1 and (str(data.get("floor")), len(raises)) != ("2", 1):
+        left.append(f"floor {data.get('floor')} with {len(raises)} entries, and the config database stayed at "
+                    f"{at[0]}: floor 2 with one entry wanted")
+    listed, last = [], 0
+    for index, raise_ in enumerate(raises):
+        identity, generation = raise_.get("database_identity"), raise_.get("generation")
+        if index and raise_.get("cause") != NEW_TIMELINE:
+            left.append(f"a later raise listed with cause {raise_.get('cause')!r}, {NEW_TIMELINE!r} wanted: {raise_}")
+        if not isinstance(generation, int) or generation <= last:
+            left.append(f"a raise listed at generation {generation!r}, not above {last}, the one before: {raise_}")
+        if identity not in at:
+            left.append(f"a raise listed for {identity!r}, an identity the config database was not seen at "
+                        f"({', '.join(at)}): {raise_}")
+        if identity in listed:
+            left.append(f"raised twice for one identity: {raise_}")
+        listed.append(identity)
+        last = generation if isinstance(generation, int) else last
+    if str(data.get("floor")) != str(last):
+        left.append(f"the generation floor is {data.get('floor')}, and the last raise it lists is to {last}")
+    return left
 
 
 def floor_carried(chart):
@@ -462,14 +532,21 @@ def floor_carried(chart):
     return os.path.exists(os.path.join(chart, FLOOR_TEMPLATE))
 
 
-def floor_stands(said, release, held=None):
+def floor_stands(said, release, held, seen, current=None):
     """Why the floor's ConfigMap, as the API answers it (`said`, its JSON),
     does not stand against `held`, its data when it was written (FLOOR_HELD
     where none): `release`'s by Helm's annotation; never lowered; every
     raise it listed still listed, first; any raise added for a control
     timeline not answered before -- the first identity's only where none was
     listed -- and nothing written where none was added. Nothing when it
-    stands."""
+    stands.
+
+    `seen` is the config database's identity as read when `held` was and at
+    each look since, oldest first: a raise added names an identity the
+    database was at since (identities_spanned), so nothing is raised unless
+    the control timeline moved (M2 6.4), and an identity not read is a
+    fault. `current`, given where a member with a lease writes on this
+    chart, is the identity the database is at now: the floor lists it."""
     data, owner, unread = floor_data(said)
     if data is None:
         return [unread]
@@ -499,9 +576,52 @@ def floor_stands(said, release, held=None):
         if raise_.get("database_identity") in answered:
             left.append(f"raised again for an identity answered already: {raise_}")
         answered.append(raise_.get("database_identity"))
+    at = identities_spanned(seen)
+    if not at:
+        left.append("the config database's identity was not read: the floor's raises are held against it")
+    left += [f"a raise added for {raise_.get('database_identity')!r}, an identity the config database was not seen "
+             f"at since the floor was held ({', '.join(at)}): {raise_}"
+             for raise_ in added if at and raise_.get("database_identity") not in at]
     if raises and floor < max(int(r.get("generation", 0)) for r in raises):
         left.append(f"the generation floor {floor} is below a raise it lists")
+    if current is not None and current not in [r.get("database_identity") for r in raises
+                                               if r.get("cause") in (FIRST_IDENTITY, NEW_TIMELINE)]:
+        left.append(f"the floor lists no raise for {current or 'an identity not read'}, the identity the config "
+                    f"database is at, where a member with a lease writes (listed: "
+                    f"{', '.join(str(r.get('database_identity')) for r in raises) or 'none'})")
     return left
+
+
+class FloorHeld:
+    """A generation floor held through an arm: its data as the arm first
+    held it, and the config database's identity (IDENTITY_SQL's answer) as
+    read before that and at each look since."""
+
+    def __init__(self):
+        self.held, self.before, self.since = None, [], []
+
+    def saw(self, identity):
+        """An identity read between two looks at the floor: before the
+        upgrade, most of all."""
+        if identity:
+            (self.before if self.held is None else self.since).append(identity)
+
+    def faults(self, said, release, identity, written=False, leased=False):
+        """Why the floor, as the API answers it now (`said`) with the config
+        database at `identity`, does not stand (floor_stands). `written`: it
+        is held from now, and, where members with a lease started on this
+        chart (`leased`), is the first leased start's (floor_first_raised).
+        `leased` at any look: the floor lists `identity`. An identity not
+        read ("") is a fault."""
+        left = []
+        if written:
+            self.held, self.since = floor_data(said)[0], []
+        if identity:
+            self.since.append(identity)
+        if written and leased:
+            left += floor_first_raised(self.held or {}, (self.before + self.since) if identity else [])
+        return left + floor_stands(said, release, self.held, self.since if identity else [],
+                                   identity if leased else None)
 
 
 FLOOR_WRITES = 3  # how many times a write refused as a conflict is made again from a new read
@@ -1334,13 +1454,19 @@ def self_test():
         open(os.path.join(chart, FLOOR_TEMPLATE), "w").close()
         holds(floor_carried(chart), True, "a chart with it: the floor is checked")
     kept_floor = {"metadata": {"annotations": {"meta.helm.sh/release-name": "trial"}}, "data": dict(FLOOR_HELD)}
-    holds(floor_stands(json.dumps(kept_floor), "trial"), False, "the floor stands, its data and its release's")
-    holds(bool(floor_stands(json.dumps({**kept_floor, "data": {}}), "trial")), True, "the floor's data gone")
-    holds(bool(floor_stands(json.dumps({**kept_floor, "data": {**FLOOR_HELD, "floor": "0"}}), "trial")), True,
-          "the floor lowered")
-    holds(bool(floor_stands(json.dumps({**kept_floor, "metadata": {}}), "trial")), True, "the floor no release's")
-    holds(bool(floor_stands('Error from server (NotFound): configmaps "x" not found', "trial")), True,
-          "the floor gone")
+    at_one, at_two = "73/00000001", "73/00000002"
+    holds(floor_stands(json.dumps(kept_floor), "trial", None, [at_one]), False,
+          "the floor stands, its data and its release's")
+    holds(bool(floor_stands(json.dumps(kept_floor), "trial", None, [])), True,
+          "the config database's identity not read: the floor is not said to stand")
+    holds(bool(floor_stands(json.dumps({**kept_floor, "data": {}}), "trial", None, [at_one])), True,
+          "the floor's data gone")
+    holds(bool(floor_stands(json.dumps({**kept_floor, "data": {**FLOOR_HELD, "floor": "0"}}), "trial", None,
+                            [at_one])), True, "the floor lowered")
+    holds(bool(floor_stands(json.dumps({**kept_floor, "metadata": {}}), "trial", None, [at_one])), True,
+          "the floor no release's")
+    holds(bool(floor_stands('Error from server (NotFound): configmaps "x" not found', "trial", None, [at_one])),
+          True, "the floor gone")
     ran = []
 
     def asked(data):
@@ -1353,7 +1479,8 @@ def self_test():
             return Answered(json.dumps({**kept_floor, "data": data, "metadata": {
                 **kept_floor["metadata"], "resourceVersion": "7"}}))
         return run
-    holds(floor_stands(floor_asked("ns", "trial-meridian-runtime", write=True, run=asked({})), "trial") == []
+    holds(floor_stands(floor_asked("ns", "trial-meridian-runtime", write=True, run=asked({})), "trial", None,
+                       [at_one]) == []
           and ran == ["get", "patch", "get"], True, f"an empty floor written once, then read, and standing ({ran})")
     holds("not written without one" in floor_asked("ns", "trial-meridian-runtime", write=True, run=lambda *a, **k:
           Answered(json.dumps({**kept_floor, "data": {}}))), True, "a floor read with no version is not written")
@@ -1388,25 +1515,87 @@ def self_test():
     said = floor_asked("ns", "trial-meridian-runtime", write=True, run=asked(leased))
     holds(ran == ["get"], True, "a floor a raise wrote is not written over")
     held = floor_data(said)[0]
-    holds(floor_first_raised(held), False, "the first leased start raised for the first identity, 1 to 2")
-    holds(bool(floor_first_raised({**held, "raises": "[]"})), True, "no raise at a leased start")
-    holds(bool(floor_first_raised({**held, "raises": json.dumps([{**one, "cause": NEW_TIMELINE}])})), True,
+    holds(floor_first_raised(held, [at_one]), False, "the first leased start raised for the first identity, 1 to 2")
+    holds(bool(floor_first_raised({**held, "raises": "[]"}, [at_one])), True, "no raise at a leased start")
+    holds(bool(floor_first_raised({**held, "raises": json.dumps([{**one, "cause": NEW_TIMELINE}])}, [at_one])), True,
           "the first raise said as a timeline's")
-    stands = lambda data: floor_stands(json.dumps({**kept_floor, "data": data}), "trial", held)
+    holds(bool(floor_first_raised(held, [])), True, "the config database's identity not read at a leased start")
+    # review-b1-pr2-r2-b H1: the ruling's own words, floor 2 with one entry,
+    # held against the identity the config database is read at.
+    again = {**one, "generation": 3, "cause": NEW_TIMELINE}
+    twice = {"floor": "3", "deployment": "DEP-1", "raises": json.dumps([one, again])}
+    holds(bool(floor_first_raised(twice, [at_one])), True,
+          "floor 3 with two entries for one identity is not the first leased start's floor 2 with one entry")
+    holds(bool(floor_first_raised(twice, [at_one, at_two])), True, "nor where the database moved: one identity twice")
+    holds(bool(floor_first_raised(held, [at_two])), True,
+          "floor 2 with one entry, for an identity the config database was not at")
+    holds(bool(floor_first_raised({**held, "floor": "3"}, [at_one])), True, "one entry to 2 under a floor at 3")
+    moved = {"floor": "3", "deployment": "DEP-1", "raises": json.dumps([one, {**again, "database_identity": at_two}])}
+    holds(bool(floor_first_raised(moved, [at_one])), True,
+          "two entries where the config database stayed at one identity")
+    holds(floor_first_raised(moved, [at_one, at_two]), False,
+          "the database's set rolled under the upgrade: the first identity's raise, then the new timeline's")
+    holds(floor_first_raised({**moved, "floor": "4", "raises": json.dumps([{**one, "database_identity": at_two}, {
+        **again, "database_identity": "73/00000003"}, {**again, "generation": 4, "database_identity":
+                                                       "73/00000004"}])}, [at_one, "73/00000004"]), False,
+          "a timeline between two reads, which no read met, is one the database was at (PR CI 49121789549)")
+    holds(bool(floor_first_raised(moved, ["74/00000001", at_two])), True,
+          "no timeline is spanned between two systems' identities")
+    holds(bool(floor_first_raised({**moved, "raises": json.dumps([one, {**again, "generation": 2,
+          "database_identity": at_two}])}, [at_one, at_two])), True, "a later raise not above the one before")
+    holds(identities_spanned([at_one, "", "73/00000004", "73/00000004", "x"]) == [
+        at_one, at_two, "73/00000003", "73/00000004", "x"], True, "the identities spanned by the reads, in order")
+    holds(identities_spanned(["73/0000000A", "73/0000000C"])[1] == "73/0000000B", True,
+          "a timeline is said as the database says it: eight hex digits, upper case")
+    stray = {**leased, "floor": "3", "raises": json.dumps([one, {**again, "database_identity": "73/00000009"}])}
+    holds(bool(floor_stands(json.dumps({**kept_floor, "data": stray}), "trial", held, [at_one])), True,
+          "a raise added for an identity the config database was never seen at")
+    holds(bool(floor_stands(json.dumps({**kept_floor, "data": stray}), "trial", held, [at_one, at_two])), True,
+          "nor one past every identity it was seen at")
+
+    def stands(data, seen=(at_one,), current=None):
+        return floor_stands(json.dumps({**kept_floor, "data": data}), "trial", held, list(seen), current)
     holds(stands(leased), False, "the second upgrade on the identity answered raises nothing")
-    newer = {**one, "generation": 3, "cause": NEW_TIMELINE, "database_identity": "73/00000002"}
-    holds(stands({**leased, "floor": "3", "raises": json.dumps([one, newer])}), False,
-          "a raise for a new control timeline since, added")
+    newer = {**one, "generation": 3, "cause": NEW_TIMELINE, "database_identity": at_two}
+    timeline = {**leased, "floor": "3", "raises": json.dumps([one, newer])}
+    holds(stands(timeline, [at_one, at_two]), False, "a raise for a new control timeline seen since, added")
+    holds(bool(stands(timeline)), True, "a raise added and the control timeline not seen to move: raises nothing")
     holds(bool(stands({**leased, "floor": "3", "raises": json.dumps([one, {**newer, "database_identity":
-          "73/00000001"}])})), True, "raised again for the identity answered")
-    holds(bool(stands({**leased, "floor": "3", "raises": json.dumps([one, {**newer, "cause": FIRST_IDENTITY}])})),
-          True, "a second first identity")
-    holds(bool(stands({**leased, "raises": json.dumps([newer])})), True, "the first raise gone")
+          at_one}])})), True, "raised again for the identity answered")
+    holds(bool(stands({**leased, "floor": "3", "raises": json.dumps([one, {**newer, "cause": FIRST_IDENTITY}])},
+                      [at_one, at_two])), True, "a second first identity")
+    holds(bool(stands({**leased, "raises": json.dumps([newer])}, [at_one, at_two])), True, "the first raise gone")
     holds(bool(stands({**leased, "floor": "1"})), True, "lowered below a raise it lists")
     holds(bool(stands({**leased, "deployment": "DEP-2"})), True, "written with no raise added")
+    holds(stands(leased, current=at_one), False, "a member with a lease writes: the identity now is one listed")
+    holds(bool(stands(leased, [at_one, at_two], current=at_two)), True,
+          "a member with a lease writes on a timeline the floor lists no raise for")
+    holds(stands(timeline, [at_one, at_two], current=at_two), False, "and on one it does")
+    holds(bool(stands(leased, [], current="")), True, "the identity now not read")
     holds(floor_stands(json.dumps({**kept_floor, "data": {**FLOOR_HELD, "floor": "2", "deployment": "DEP-1",
-          "raises": json.dumps([one])}}), "trial"), False,
+          "raises": json.dumps([one])}}), "trial", None, [at_one]), False,
           "the harness's floor, then a leased start's first raise, under the first identity")
+    # An arm's floor, held with the identity read before it and at each look.
+    arm = FloorHeld()
+    arm.saw(at_one)
+    after = json.dumps({**kept_floor, "data": timeline})
+    holds(arm.faults(after, "trial", at_two, written=True, leased=True), False,
+          "after an upgrade that rolled the database's set: both identities' raises, the one now listed")
+    holds(arm.faults(after, "trial", at_two), False, "rolled back on the same timeline: nothing added")
+    third = {**newer, "generation": 4, "database_identity": "73/00000003"}
+    rolled = json.dumps({**kept_floor, "data": {**timeline, "floor": "4", "raises": json.dumps([one, newer, third])}})
+    holds(bool(arm.faults(rolled, "trial", at_two)), True, "a raise added with the database still where it was")
+    arm.since.pop()
+    holds(arm.faults(rolled, "trial", "73/00000003", leased=True), False,
+          "upgraded again after the rollback rolled the set: the new timeline's raise, listed")
+    holds(bool(arm.faults(rolled, "trial", "73/00000004", leased=True)), True,
+          "a member with a lease writes at an identity the floor does not list")
+    holds(bool(arm.faults(rolled, "trial", "")), True, "an identity not read at a look")
+    fresh = FloorHeld()
+    holds(fresh.faults(json.dumps({**kept_floor, "data": leased}), "trial", at_one, written=True, leased=True), False,
+          "the first leased start with the database at one identity throughout: floor 2 with one entry")
+    holds(bool(FloorHeld().faults(after, "trial", at_two, written=True, leased=True)), True,
+          "two entries, and the database read at one identity only")
     # Which stores an upgrade moved, from each store's schema version read
     # before and after it (SCHEMAS_SQL's answer, `store|version` a line).
     holds("= 'schema_migration' then 'street'" in SCHEMAS_SQL and "or c.relname = 'schema_migration'" in SCHEMAS_SQL,

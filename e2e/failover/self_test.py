@@ -900,6 +900,39 @@ class TakeoversAreSeatsTaken(unittest.TestCase):
         self.assertEqual(lone, [True, True, True, False, True, True])
         self.assertFalse(run.held_no_lease(50 * s, [(0, "ha")]), "installed ha: every member leased")
 
+    def test_the_floor_is_read_before_the_identity_and_looked_at_again_until_it_stands(self):
+        """review-b1-pr2-r2-b H1: each look at the floor reads the config
+        database's identity after the floor, so a raise is never for an
+        identity newer than the one it is held against; a member with a
+        lease raises at its first take on a timeline, so the look is made
+        again, within its limit, until the identity now is one listed."""
+        one = {"generation": 2, "cause": "control-first-identity", "database_identity": "73/00000001"}
+        two = {"generation": 3, "cause": "control-timeline", "database_identity": "73/00000002"}
+        floors = [[one], [one], [one, two]]
+        order = []
+
+        def floor(*_, **__):
+            order.append("floor")
+            raises = floors.pop(0) if len(floors) > 1 else floors[0]
+            return json.dumps({"metadata": {"annotations": {"meta.helm.sh/release-name": run.RELEASE}},
+                               "data": {"floor": str(raises[-1]["generation"]), "raises": json.dumps(raises)}})
+
+        def identity():
+            order.append("identity")
+            return "73/00000002"
+
+        def soon(ready, seconds, every=2.0):
+            return any(ready() for _ in range(3))
+        arm = rollout.FloorHeld()
+        arm.saw("73/00000001")
+        with mock.patch.object(run.rollout, "floor_asked", floor), \
+                mock.patch.object(run, "control_identity", identity), mock.patch.object(run, "happens", soon):
+            self.assertEqual(run.floor_faults(arm, written=True, leased=True), [])
+            self.assertEqual(order, ["floor", "identity"] * 3)
+            floors[:] = [[one]]
+            left = run.floor_faults(rollout.FloorHeld(), written=True, leased=True)
+        self.assertTrue(any("lists no raise for 73/00000002" in line for line in left), left)
+
     def test_a_database_with_no_record_is_held_to_one_to_an_epoch_rising(self):
         self.assertEqual(run.takeover_faults({0: [(2, 1, "a"), (3, 2, "b")]}, None), [])
         self.assertTrue(run.takeover_faults({0: [(3, 1, "a"), (2, 2, "b")]}, None))
