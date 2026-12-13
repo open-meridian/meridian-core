@@ -4,6 +4,8 @@
 //! its own takeover (A-F2, B-3), the seed's ceiling (A-F8) and a pointer
 //! decided across databases (B-2). Round 2: the generation on every head,
 //! compared before the epoch (A-F1; the CTO's check of 2026-12-13).
+//! Debug-245-r3 cause 2b: the seed writes the sequence each run, and waits
+//! for a take (the last two tests).
 
 use super::ownership::{client, head_epochs, raise, seat_now, seed, take, ExecuteOnly};
 use super::*;
@@ -547,5 +549,88 @@ fn a_login_without_execute_on_the_take_is_not_a_seat_refusal() {
         seat_now(&mut record, "conductor", 0).0,
         None,
         "nothing taken"
+    );
+}
+
+/// The sequence's own row: its value, and how many more it mints before it
+/// next writes itself to the WAL (0 right after a `setval`).
+fn sequence_row(client: &mut postgres::Client) -> (i64, i64) {
+    let row = client
+        .query_one("SELECT last_value, log_cnt FROM ownership_epoch", &[])
+        .unwrap();
+    (row.get(0), row.get(1))
+}
+
+/// M2 2.5, "must not mint below a head", across a switch of the record's
+/// database (PR CI 49152927795, debug-245-r3 cause 2b): a seed below the
+/// sequence's value sets that value again, so it is in the WAL and a
+/// standby promoted after it holds it. One database cannot hold a standby's
+/// lower value; what it shows is the write: the sequence set (nothing left
+/// to mint before its next WAL record), at the greater of the two, never
+/// back.
+#[test]
+fn a_seed_below_the_sequence_still_writes_the_sequences_value() {
+    let (url, _store) = store_at("own_seed_written");
+    let mut client = client(&url);
+    assert_eq!(seed(&mut client, "bor", 1, 0, 7), Ok(7));
+    let (_, taken) = take(&mut client, "bor", 0, 1, (None, 7), "bor-a_1").unwrap();
+    let (value, left) = sequence_row(&mut client);
+    assert_eq!(value, taken);
+    assert!(
+        left > 0,
+        "a mint leaves the sequence ahead in the WAL only: {left} more before its next record"
+    );
+
+    assert_eq!(seed(&mut client, "conductor", 1, 0, 5), Ok(5));
+    assert_eq!(
+        sequence_row(&mut client),
+        (taken, 0),
+        "a seed below the sequence sets it again where it is: written, never back"
+    );
+    let (_, after) = take(&mut client, "conductor", 0, 1, (None, 5), "conductor-a_1").unwrap();
+    assert_eq!(after, taken + 1, "and the next mint is the next number");
+
+    assert_eq!(seed(&mut client, "bor", 1, 0, after), Ok(after));
+    assert_eq!(
+        sequence_row(&mut client),
+        (after, 0),
+        "a seed at the sequence's value sets it again too"
+    );
+}
+
+/// The seed reads the sequence and sets it: no take mints between the two,
+/// or the seed would set the sequence back below that take's epoch. A seed
+/// waits for a take in flight, another store's too (they share the one
+/// sequence), and a take for a seed: here a seed that changes no row, which
+/// would otherwise hold nothing a take holds.
+#[test]
+fn a_seed_waits_for_a_take_in_flight_and_a_take_for_a_seed() {
+    let (url, _store) = store_at("own_seed_waits");
+    let mut taker = client(&url);
+    let mut seeder = client(&url);
+    assert_eq!(seed(&mut seeder, "bor", 1, 0, 7), Ok(7));
+    assert_eq!(seed(&mut seeder, "conductor", 1, 0, 3), Ok(3));
+    seeder.batch_execute("SET lock_timeout = '300ms'").unwrap();
+    taker.batch_execute("SET lock_timeout = '300ms'").unwrap();
+
+    taker.batch_execute("BEGIN").unwrap();
+    let (_, taken) = take(&mut taker, "bor", 0, 1, (None, 7), "bor-a_1").unwrap();
+    let waited = seed(&mut seeder, "conductor", 1, 0, 3)
+        .expect_err("a seed ran beside a take not yet committed");
+    assert!(waited.contains("lock timeout"), "{waited}");
+    taker.batch_execute("COMMIT").unwrap();
+    assert_eq!(seed(&mut seeder, "conductor", 1, 0, 3), Ok(3));
+    assert_eq!(sequence_row(&mut seeder).0, taken, "not set back");
+
+    seeder.batch_execute("BEGIN").unwrap();
+    assert_eq!(seed(&mut seeder, "conductor", 1, 0, 3), Ok(3));
+    let waited = take(&mut taker, "bor", 0, 1, (Some("bor-a_1"), taken), "bor-b_2")
+        .expect_err("a take ran beside a seed not yet committed");
+    assert!(waited.contains("lock timeout"), "{waited}");
+    seeder.batch_execute("COMMIT").unwrap();
+    let (_, after) = take(&mut taker, "bor", 0, 1, (Some("bor-a_1"), taken), "bor-b_2").unwrap();
+    assert!(
+        after > taken,
+        "the take after the seed mints above: {after}"
     );
 }

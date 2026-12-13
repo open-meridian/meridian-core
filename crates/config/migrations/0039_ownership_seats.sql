@@ -11,9 +11,10 @@
 --   the greatest head epoch of that group it finds in any of its databases.
 --   It records the count (numbered again only where it changed), raises the
 --   seat's epoch to the greater of its own and the one given, keeps its
---   holder, and moves the record's sequence past the one given. Re-runnable:
---   it only ever raises, so a rollback to v31 and a second upgrade never
---   mint below a head. One change row, cause `seed`, for each row it
+--   holder, and moves the record's sequence past the one given, leaving
+--   its value in the WAL each run. Re-runnable: it only ever raises, so a
+--   rollback to v31 and a second upgrade never mint below a head, and
+--   neither does a standby promoted after it. One change row, cause `seed`, for each row it
 --   changed. Answers the seat's epoch after. An epoch at the ceiling
 --   (2^63 - 1, M2 3.1) is refused by name, nothing written.
 --   An epoch of -1 says a pointer head in that database and no open head
@@ -72,7 +73,8 @@ DECLARE
     held_by  text;
     held_at  bigint;
     raised      bigint;
-    minted_next bigint;
+    minted_last bigint;
+    called      boolean;
     sequence    bigint;
 BEGIN
     IF store IS NULL OR store = '' THEN
@@ -102,6 +104,12 @@ BEGIN
         RAISE EXCEPTION 'seat seed refused: %''s writer group % would put the record''s epoch at %, at the ceiling 9223372036854775807; an epoch never wraps',
             store, writer_group, epoch;
     END IF;
+
+    -- The generation's row held first, as a raise holds it and before the
+    -- shape and the seat as a take does: no take, of any store, mints
+    -- between the sequence's read and its setval below, and no other seed
+    -- sets it between them, so neither moves it back.
+    PERFORM 1 FROM ownership_generation g FOR UPDATE;
 
     -- The count, numbered again where it changed.
     SELECT s.writer_groups, s.shape_number INTO counted, numbered
@@ -150,10 +158,18 @@ BEGIN
     END IF;
 
     -- The sequence past the epoch given: the next minted is above it.
-    -- Never moved back; stores are stopped while it runs (M2 2.5).
-    SELECT CASE WHEN e.is_called THEN e.last_value + 1 ELSE e.last_value END
-      INTO STRICT minted_next FROM ownership_epoch e;
-    IF epoch >= minted_next THEN
+    -- Never moved back. Where it was called, its value is set again even
+    -- where the epoch given is below it, so the value is in the WAL: the
+    -- value read here can be ahead of the one a standby holds (a server
+    -- that replayed the sequence reads what was logged, up to 32 past the
+    -- last minted; a former primary following again keeps its own, lower),
+    -- and that standby, promoted, would mint at or below this head (PR CI
+    -- 49152927795). Numbers passed over stay unminted: gaps are allowed
+    -- (M2 2.3).
+    SELECT e.last_value, e.is_called INTO STRICT minted_last, called FROM ownership_epoch e;
+    IF called THEN
+        PERFORM setval('ownership_epoch', greatest(epoch, minted_last), true);
+    ELSIF epoch >= minted_last THEN
         PERFORM setval('ownership_epoch', epoch, true);
     END IF;
 
