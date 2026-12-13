@@ -141,6 +141,26 @@ pub fn seed_from_env(
     Ok(())
 }
 
+/// Seed a store's writer groups' seats, the book's or the lake's, at the
+/// count `MERIDIAN_WRITER_GROUPS` says (1 unset): each group's epoch as
+/// `read` finds it in the database this migrate applied, for that count
+/// ([`seed_from_env`]). Each of the store's databases seeds the groups it
+/// holds; the record keeps the greatest. Nothing read where the URL is
+/// unset.
+pub fn seed_groups<F>(component: &str, read: F) -> Result<(), String>
+where
+    F: FnOnce(u32) -> Result<Vec<(u32, i64)>, String>,
+{
+    if crate::var(URL_VAR).is_none() {
+        return seed_from_env(component, 1, &[]);
+    }
+    let count = meridian_changes::groups::Groups::from_env()?.count();
+    let epochs = read(count).map_err(|failed| {
+        format!("{component}'s head epochs could not be read for its seats' seed: {failed}")
+    })?;
+    seed_from_env(component, count, &epochs)
+}
+
 /// Seed a captured store's one seat (writer group 0 of 1) from the greatest
 /// epoch its heads hold at `store_url` ([`seed_from_env`]): the
 /// configuration, instrument and street stores' migrate, last.

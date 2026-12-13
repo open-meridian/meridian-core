@@ -13488,3 +13488,6 @@ async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
     assert_eq!(check_of(&owed[0].detail), IntegrityCheck::Conservation);
     drop((bus_zero, bus_one));
 }
+
+#[path = "postgres/seats.rs"]
+mod seats;

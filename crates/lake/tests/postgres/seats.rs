@@ -60,3 +60,124 @@ fn b12_a_takeover_never_ends_a_session_of_another_database_holding_the_same_key(
         "the takeover ended a session of another database"
     );
 }
+
+fn token(epoch: u64) -> meridian_changes::TookOver {
+    meridian_changes::TookOver {
+        token: Some(meridian_changes::token::Token {
+            generation: 1,
+            epoch,
+        }),
+        ..meridian_changes::TookOver::unnamed("a test")
+    }
+}
+
+/// B1 PR 2, part 4b-iii (M2 4.1 step 2, 3.2, 3.3): the lake's takeover
+/// raises the control head and its ranges to the record's token and mints
+/// none; a token below what they hold is refused, nothing written; a batch
+/// on a range below the writer's token raises it and commits (higher), where
+/// before only the exact epoch passed. Its migrate seeds the seat from the
+/// greatest it holds (2.5).
+#[test]
+fn the_lakes_takeover_and_commits_go_by_the_records_token() {
+    let (url, writer) = isolated("lake-seat-token");
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "a", &subject, "2026-10-01", 1)],
+            10,
+        )
+        .unwrap();
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    assert_eq!(writer.epoch(), 41);
+    let standby = PostgresStore::connect(&url, 1).unwrap();
+    let refused = standby
+        .take_over(&token(7))
+        .expect_err("a token below the heads'");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE lake_partition SET epoch = 30 WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap();
+    writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "b", &subject, "2026-10-02", 2)],
+            20,
+        )
+        .expect("a range below the writer's token is raised, and the batch commits");
+    let held: i64 = admin
+        .query_one(
+            "SELECT epoch FROM lake_partition WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(held, 41);
+    assert_eq!(writer.seed_epochs(1).unwrap(), vec![(0, 41)]);
+}
+
+/// M2 4.6: a new timeline re-takes the lake's seat through the record
+/// before the raise -- to the re-take's token, none minted -- and a re-take
+/// refused raises nothing.
+#[test]
+fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
+    use meridian_changes::timeline::Timeline;
+    let (url, migrated) = isolated("lake-seat-retake");
+    drop(migrated);
+    let writer = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("lake-seat-test-retake");
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::First);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE lake_change_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    meridian_changes::seat::retake_through(
+        "lake-seat-test-retake",
+        std::sync::Arc::new(|_: &meridian_changes::TookOver| {
+            Err("seat take refused: another took it".to_string())
+        }),
+    );
+    assert!(
+        matches!(writer.follow_timeline().unwrap(), Timeline::Unretaken(_)),
+        "a re-take refused"
+    );
+    let held: i64 = admin
+        .query_one(
+            "SELECT epoch FROM lake_change_head WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(held, 41, "nothing raised");
+    let refused = writer
+        .head_epoch()
+        .expect_err("nothing read there unretaken");
+    assert!(refused.to_string().contains("not taken again"), "{refused}");
+    meridian_changes::seat::retake_through(
+        "lake-seat-test-retake",
+        std::sync::Arc::new(|by: &meridian_changes::TookOver| {
+            assert_eq!(by.why, meridian_changes::timeline::DATABASE_TIMELINE);
+            Ok(meridian_changes::token::Token {
+                generation: 1,
+                epoch: 50,
+            })
+        }),
+    );
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::Moved(50));
+    assert_eq!(writer.epoch(), 50);
+}

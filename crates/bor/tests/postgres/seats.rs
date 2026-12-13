@@ -1,0 +1,139 @@
+//! B1 PR 2, part 4b-iii: the book takes its seat through the ownership
+//! record (M2 2.3, 3.3, 4.1, 4.6): its takeover raises to the record's
+//! token and mints none, its commits compare lower / equal / higher under
+//! the head's lock, and a new timeline re-takes the seat.
+
+use super::*;
+use meridian_changes::timeline::Timeline;
+use meridian_changes::token::Token;
+
+fn token(epoch: u64) -> meridian_changes::TookOver {
+    meridian_changes::TookOver {
+        token: Some(Token {
+            generation: 1,
+            epoch,
+        }),
+        ..meridian_changes::TookOver::unnamed("a test")
+    }
+}
+
+/// M2 4.1 step 2, 3.2: a takeover raises every head of its group to the
+/// record's token and mints none; a token below what the heads hold is
+/// refused, nothing written (3.3, lower). Its migrate seeds the seat from
+/// the greatest it holds (2.5).
+#[test]
+fn a_takeover_raises_the_books_heads_to_the_records_token_and_mints_none() {
+    let (url, store) = isolated();
+    assert_eq!(store.adopt().unwrap(), 1);
+    assert_eq!(store.take_over(&token(41)).unwrap(), 41);
+    assert_eq!(store.epoch(), 41);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let below: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM book_partition_head WHERE epoch <> 41",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(below, 0, "every head raised to the token");
+    let standby = PostgresStore::connect(&url, 1).unwrap();
+    let refused = standby
+        .take_over(&token(7))
+        .expect_err("a token below the heads'");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+    assert_eq!(store.head_epoch().unwrap(), 41, "nothing written");
+    assert_eq!(store.seed_epochs(1).unwrap(), vec![(0, 41)]);
+}
+
+/// M2 3.3: a commit under the head's lock -- lower refused, equal passes,
+/// higher raises the head to the writer's token and passes (a head the
+/// takeover did not reach). Before, only the exact epoch passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_raises_a_head_below_its_writers_token_and_passes() {
+    let (url, writer) = blocking(isolated);
+    let (bus, writer) = wired_with(writer);
+    assert_eq!(blocking(|| writer.take_over(&token(41))).unwrap(), 41);
+    blocking(|| {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        admin
+            .execute(
+                "UPDATE book_partition_head SET epoch = 30 WHERE partition <> 'control'",
+                &[],
+            )
+            .unwrap();
+    });
+    open(&bus, &unique("ACC"), &unique("INS")).await;
+    let held: Vec<i64> = blocking(|| {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        admin
+            .query(
+                "SELECT DISTINCT epoch FROM book_partition_head WHERE sequence > 0",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    });
+    assert_eq!(held, vec![41], "the head written was raised to the token");
+}
+
+/// M2 4.6: a new timeline re-takes the seat through the record before the
+/// heads are raised -- to the re-take's token, none minted -- and a re-take
+/// refused raises nothing and commits nothing there.
+#[test]
+fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
+    let (url, migrated) = isolated();
+    drop(migrated);
+    let store = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("bor-seat-test-retake");
+    assert_eq!(store.take_over(&token(41)).unwrap(), 41);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    meridian_changes::seat::retake_through(
+        "bor-seat-test-retake",
+        Arc::new(|_: &meridian_changes::TookOver| {
+            Err("seat take refused: another took it".to_string())
+        }),
+    );
+    assert!(
+        matches!(store.follow_timeline().unwrap(), Timeline::Unretaken(_)),
+        "a re-take refused"
+    );
+    let held: i64 = admin
+        .query_one(
+            "SELECT epoch FROM book_partition_head WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(held, 41, "nothing raised");
+    let refused = store
+        .head_epoch()
+        .expect_err("nothing read there unretaken");
+    assert!(refused.to_string().contains("not taken again"), "{refused}");
+    meridian_changes::seat::retake_through(
+        "bor-seat-test-retake",
+        Arc::new(|by: &meridian_changes::TookOver| {
+            assert_eq!(by.why, meridian_changes::timeline::DATABASE_TIMELINE);
+            Ok(Token {
+                generation: 1,
+                epoch: 50,
+            })
+        }),
+    );
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(50));
+    assert_eq!(store.epoch(), 50);
+    assert_eq!(store.head_epoch().unwrap(), 50);
+}

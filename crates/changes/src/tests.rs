@@ -116,17 +116,17 @@ fn a_log_out_of_order_is_refused_never_inferred_over() {
 }
 
 #[test]
-fn a_fence_admits_its_own_epoch_alone() {
+fn a_fence_admits_its_own_epoch_and_refuses_a_newer_one() {
     let fence = Fence::new();
     assert_eq!(fence.epoch(), 0);
     assert_eq!(fence.adopt_once(3), 3);
     assert_eq!(fence.adopt_once(4), 3, "adopted once, not twice");
-    assert!(fence.admits(3).is_ok());
-    let refused = fence.admits(4).unwrap_err();
+    assert_eq!(fence.compare(3), Ok(crate::Admitted::Held));
+    let refused = fence.compare(4).unwrap_err();
     assert_eq!(refused, Fenced { mine: 3, head: 4 });
     assert!(refused.to_string().starts_with(FENCED));
     fence.adopt(4);
-    assert!(fence.admits(4).is_ok());
+    assert_eq!(fence.compare(4), Ok(crate::Admitted::Held));
 }
 
 /// PR CI 44283011761: a writer's own raise is its epoch while the raise
@@ -139,7 +139,7 @@ fn a_fence_holds_its_own_raise_while_it_commits_and_keeps_its_epoch_where_it_fai
     let held = fence.adopt_committing(4, || Ok::<u64, ()>(fence.epoch()));
     assert_eq!(held, Ok(4), "the raise is the epoch while it commits");
     assert_eq!(fence.epoch(), 4);
-    assert!(fence.admits(4).is_ok());
+    assert_eq!(fence.compare(4), Ok(crate::Admitted::Held));
     assert_eq!(fence.adopt_committing(5, || Err::<(), ()>(())), Err(()));
     assert_eq!(fence.epoch(), 4, "a raise not committed is not the epoch");
     let _ = fence.adopt_committing(6, || {
@@ -341,9 +341,9 @@ async fn a_stores_reads_are_held_to_read_after_by_its_change_logs_heads() {
 fn a_fence_stopped_admits_nothing_and_is_no_deposition() {
     let fence = Fence::new();
     fence.adopt(3);
-    assert!(fence.admits(3).is_ok());
+    assert_eq!(fence.compare(3), Ok(crate::Admitted::Held));
     fence.stop();
-    let refused = fence.admits(3).expect_err("stopped: nothing commits");
+    let refused = fence.compare(3).expect_err("stopped: nothing commits");
     assert_eq!(refused.mine, Fenced::STOPPED);
     assert!(refused.to_string().contains(STOPPED), "{refused}");
     assert_eq!(fence.epoch(), 3, "its epoch as it was: nothing raised");
@@ -456,7 +456,6 @@ fn a_fence_compares_lower_equal_and_higher() {
     assert_eq!(fence.compare(4), Ok(Admitted::Raises(5)));
     assert_eq!(fence.compare(0), Ok(Admitted::Raises(5)));
     assert_eq!(fence.compare(6), Err(Fenced { mine: 5, head: 6 }));
-    assert!(fence.admits(4).is_err(), "admits stays exact");
     fence.stop();
     assert!(fence.compare(4).is_err(), "told to stop");
 }

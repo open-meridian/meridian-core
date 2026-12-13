@@ -148,6 +148,9 @@ pub struct PostgresStore {
     /// section 6.4): it follows that database's timeline, as group 0 does
     /// database 0's.
     leads_database: bool,
+    /// The component its writer's seat is re-taken as on a new database
+    /// timeline (M2 4.6; `meridian_changes::seat::retake_of`): `lake`.
+    retakes_as: &'static str,
     /// Its database's number and the lake's count of databases (step 3d;
     /// section 6.4): a read here answers the ranges whose group writes this
     /// database, so a range moved out of it is read where it went.
@@ -466,7 +469,71 @@ impl PostgresStore {
             stream: std::sync::atomic::AtomicI64::new(0),
             datasets_made: std::sync::Mutex::new(std::collections::HashSet::new()),
             latest_all: std::sync::atomic::AtomicBool::new(false),
+            retakes_as: "lake",
         })
+    }
+
+    /// Each writer group's epoch to seed its seat from, at `count` groups
+    /// (M2 2.5; `ownership_seed`): the greatest of the open ranges the
+    /// group owns in this database (`owned_in_row`), its own row
+    /// (`lake_writer_group`; at one group, every row) and, for group 0, the
+    /// control head. -1 for a group that holds only pointer ranges here and
+    /// no row: a migrate refuses it by name. A group holding nothing here
+    /// is left out: another of the lake's databases seeds it, and the
+    /// record keeps the greatest.
+    pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        let control: Option<i64> = conn
+            .query_opt(
+                "SELECT epoch FROM lake_change_head WHERE partition = 'control'",
+                &[],
+            )
+            .map_err(unavailable)?
+            .map(|row| row.get(0));
+        let ranges = conn
+            .query(
+                "SELECT dataset, writer_group, epoch FROM lake_partition",
+                &[],
+            )
+            .map_err(unavailable)?;
+        let rows: std::collections::HashMap<u32, i64> = conn
+            .query("SELECT writer_group, epoch FROM lake_writer_group", &[])
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| (row.get::<_, i32>(0) as u32, row.get::<_, i64>(1)))
+            .collect();
+        let mut seeds = Vec::new();
+        for group in 0..count {
+            let groups = meridian_changes::groups::Groups::new(group, count)
+                .map_err(StoreError::Unavailable)?;
+            let owned: Vec<i64> = ranges
+                .iter()
+                .filter(|row| owned_in_row(groups, row))
+                .map(|row| row.get::<_, i64>(2))
+                .collect();
+            let open = owned.iter().copied().filter(|epoch| *epoch >= 0).max();
+            let own = if count == 1 {
+                rows.values().copied().max()
+            } else {
+                rows.get(&group).copied().filter(|_| group > 0)
+            };
+            let control = control.filter(|_| group == 0);
+            match (open.max(own).max(control), owned.is_empty()) {
+                (Some(epoch), _) => seeds.push((group, epoch)),
+                (None, false) => seeds.push((group, meridian_changes::moves::POINTER_EPOCH)),
+                (None, true) => {}
+            }
+        }
+        Ok(seeds)
+    }
+
+    /// The same store, its seat re-taken as `component` on a new database
+    /// timeline: what a test registers its own re-take under, apart from
+    /// every other test's.
+    #[doc(hidden)]
+    pub fn retaking_as(mut self, component: &'static str) -> Self {
+        self.retakes_as = component;
+        self
     }
 
     /// Apply every migration not yet recorded, under a lock. Run once per
@@ -561,9 +628,21 @@ impl PostgresStore {
         // A connection opened on a new database timeline: the epoch raised
         // before this one commits anything there (contract v30, stage C).
         if self.watch.moved() {
-            if let Err(failed) = self.follow_on(&mut conn) {
-                self.watch.unsettled();
-                return Err(failed);
+            match self.follow_on(&mut conn) {
+                Err(failed) => {
+                    self.watch.unsettled();
+                    return Err(failed);
+                }
+                // Not taken again through the record: nothing committed on
+                // the new timeline (M2 4.6), and the next connection looks
+                // again.
+                Ok(meridian_changes::timeline::Timeline::Unretaken(why)) => {
+                    return Err(StoreError::Unavailable(format!(
+                        "{}: {why}",
+                        meridian_changes::timeline::UNRETAKEN
+                    )));
+                }
+                Ok(_) => {}
             }
         }
         Ok(conn)
@@ -580,7 +659,7 @@ impl PostgresStore {
         if mine == 0 {
             return Ok(Timeline::Same);
         }
-        let by = meridian_changes::TookOver {
+        let mut by = meridian_changes::TookOver {
             member: meridian_changes::member().to_string(),
             previous: String::new(),
             why: meridian_changes::timeline::DATABASE_TIMELINE.to_string(),
@@ -593,6 +672,30 @@ impl PostgresStore {
         // (step 3d).
         if !self.groups.holds_control() && !self.leads_database {
             return Ok(Timeline::Same);
+        }
+        // Where this process's writer holds its seat through the record, a
+        // new timeline re-takes it there, under a fresh epoch, before the
+        // epoch is raised to it (M2 4.6): read with no lock, before the
+        // store's transaction, none held across the record's call. Not
+        // taken again: nothing raised, nothing settled, and the next look
+        // tries again.
+        if let Some(retake) = meridian_changes::seat::retake_of(self.retakes_as) {
+            let moved = meridian_changes::timeline::moved_from(
+                &mut **conn,
+                "lake_change_head",
+                meridian_changes::CONTROL,
+                mine,
+            )
+            .map_err(unavailable)?;
+            if moved {
+                match retake(&by) {
+                    Ok(token) => by.token = Some(token),
+                    Err(why) => {
+                        self.watch.unsettled();
+                        return Ok(Timeline::Unretaken(why));
+                    }
+                }
+            }
         }
         let mut tx = conn.transaction().map_err(unavailable)?;
         // A group past the first leading its database writes that
@@ -769,6 +872,50 @@ impl PostgresStore {
         })
     }
 
+    /// The compare a commit makes under a head's lock (M2 3.3), this
+    /// writer's epoch against `held`, the epoch the row it holds says:
+    /// lower, refused; equal, it passes; higher -- a head this writer's
+    /// takeover did not reach -- the row raised to this writer's epoch by
+    /// `raise` (`$1` the row's key, `$2` the epoch) in `tx`, and it passes.
+    /// A raise that finds no row refuses, as a head below did before.
+    /// Answers the epoch the row holds now.
+    fn compared(
+        &self,
+        tx: &mut Transaction<'_>,
+        held: i64,
+        raise: &str,
+        key: &(dyn postgres::types::ToSql + Sync),
+    ) -> Result<i64> {
+        match self.fence.compare(held.max(0) as u64)? {
+            meridian_changes::Admitted::Held => Ok(held),
+            meridian_changes::Admitted::Raises(to) => {
+                let to = to as i64;
+                match tx.execute(raise, &[key, &to]).map_err(unavailable)? {
+                    0 => Err(meridian_changes::Fenced {
+                        mine: self.fence.epoch(),
+                        head: held.max(0) as u64,
+                    }
+                    .into()),
+                    _ => Ok(to),
+                }
+            }
+        }
+    }
+
+    /// The compare against a row held shared (M2 3.3): only equal passes. A
+    /// row below this writer's epoch is not raised under a shared lock (3.3,
+    /// "a write never upgrades a lock it holds"), and refuses as before.
+    fn exactly(&self, held: i64) -> Result<()> {
+        match self.fence.compare(held.max(0) as u64)? {
+            meridian_changes::Admitted::Held => Ok(()),
+            meridian_changes::Admitted::Raises(_) => Err(meridian_changes::Fenced {
+                mine: self.fence.epoch(),
+                head: held.max(0) as u64,
+            }
+            .into()),
+        }
+    }
+
     /// Log what is not a dataset's row in the `control` partition, in this
     /// transaction (step 3b): its head taken under its lock, the writer's
     /// epoch checked against it as a batch's is, one change each.
@@ -786,15 +933,22 @@ impl PostgresStore {
                 &[],
             )
             .map_err(unavailable)?;
-        let epoch: i64 = row.get(1);
+        let mut epoch: i64 = row.get(1);
         // The writer's own epoch checked: the control partition's for the
         // group that writes it, else its writer group's own (step 3d; a
         // range split by a group past the first, CI 43615034712), so a
         // group that does not write `control` is fenced by its own epoch,
         // never by another group's.
         if self.groups.mine() == 0 || self.leads_database {
-            self.fence.admits(epoch as u64)?;
+            epoch = self.compared(
+                tx,
+                epoch,
+                "UPDATE lake_change_head SET epoch = $2 WHERE partition = $1",
+                &meridian_changes::CONTROL,
+            )?;
         } else {
+            // Its own row is held shared beside the batches of its group:
+            // compared exactly, never raised under a shared lock.
             let own: i64 = tx
                 .query_opt(
                     "SELECT epoch FROM lake_writer_group WHERE writer_group = $1 FOR SHARE",
@@ -802,7 +956,7 @@ impl PostgresStore {
                 )
                 .map_err(unavailable)?
                 .map_or(0, |row| row.get(0));
-            self.fence.admits(own as u64)?;
+            self.exactly(own)?;
         }
         let mut sequence: i64 = row.get(0);
         for (kind, body, at_ns) in entries {
@@ -908,7 +1062,8 @@ impl PostgresStore {
                 .map_err(unavailable)?
                 .map(|row| row.get(0));
                 let anchor = anchor.unwrap_or(0);
-                self.fence.admits(anchor as u64)?;
+                // Held shared: compared exactly, never raised here.
+                self.exactly(anchor)?;
                 tx.execute(
                     "INSERT INTO lake_partition (dataset, head, epoch, origin) VALUES ($1, 0, $2, $3)
                      ON CONFLICT DO NOTHING",
@@ -942,7 +1097,12 @@ impl PostgresStore {
                 "range {dataset} is moving between databases: ask again in a moment"
             )));
         }
-        self.fence.admits(row.get::<_, i64>(1) as u64)?;
+        self.compared(
+            tx,
+            row.get::<_, i64>(1),
+            "UPDATE lake_partition SET epoch = $2 WHERE dataset = $1",
+            &dataset,
+        )?;
         if row.get::<_, Option<i64>>(2).is_some() {
             // Never reached while the dataset's lock is held: its rows are
             // placed in its open ranges alone.
@@ -3997,7 +4157,12 @@ impl Store for PostgresStore {
                 "range {partition} is moving between databases: ask again in a moment"
             )));
         }
-        self.fence.admits(epoch as u64)?;
+        let epoch = self.compared(
+            &mut tx,
+            epoch,
+            "UPDATE lake_partition SET epoch = $2 WHERE dataset = $1",
+            &partition,
+        )?;
         let closing: i64 = held.get(0);
         let origin: String = held.get(2);
         // The parent closes at N with its rows kept; each child opens naming
@@ -4872,7 +5037,12 @@ impl Store for PostgresStore {
                         continue;
                     }
                 }
-                self.fence.admits(held.get::<_, i64>(1) as u64)?;
+                self.compared(
+                    tx,
+                    held.get::<_, i64>(1),
+                    "UPDATE lake_partition SET epoch = $2 WHERE dataset = $1",
+                    &partition,
+                )?;
                 ours.push(partition);
             }
             if several && ours.is_empty() {
@@ -5848,17 +6018,53 @@ fn raise(
             &[],
         )?
         .get(0);
-    let epoch = control.max(highest) + 1;
-    let datasets: Vec<String> = tx
+    let owned: Vec<(String, i64)> = tx
         .query(
-            "SELECT dataset, writer_group FROM lake_partition ORDER BY dataset FOR UPDATE",
+            "SELECT dataset, writer_group, epoch FROM lake_partition ORDER BY dataset FOR UPDATE",
             &[],
         )?
         .iter()
         .filter(|row| groups.is_none_or(|groups| owned_in_row(groups, row)))
-        .map(|row| row.get::<_, String>(0))
+        .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(2)))
         .collect();
     let holds_control = groups.is_none_or(|groups| groups.holds_control());
+    let epoch = match by.token {
+        // The record's token (M2 2.3, 4.1 step 2): what this raise reaches
+        // -- the control head where it holds it, the group's ranges and its
+        // own row -- raised to its epoch, none minted here. Where they hold
+        // it already they are raised; above it, refused, nothing written
+        // (3.3, lower).
+        Some(token) => {
+            let own: Option<i64> = match groups {
+                Some(groups) if groups.several() && !groups.holds_control() => tx
+                    .query_opt(
+                        "SELECT epoch FROM lake_writer_group WHERE writer_group = $1",
+                        &[&(groups.mine() as i32)],
+                    )?
+                    .map(|row| row.get(0)),
+                Some(groups) if groups.several() => None,
+                _ => tx
+                    .query_one("SELECT max(epoch) FROM lake_writer_group", &[])?
+                    .get(0),
+            };
+            let held = owned
+                .iter()
+                .map(|(_, epoch)| *epoch)
+                .chain(holds_control.then_some(control))
+                .chain(own)
+                .max()
+                .unwrap_or(0);
+            match meridian_changes::captured::to_token(tx, token.epoch, held)? {
+                Some(to) => to,
+                None => return Ok(token.epoch),
+            }
+        }
+        // A sole member's raise on a new timeline (no lease, no seat): past
+        // every epoch the lake holds, as before. No member with a lease
+        // comes here (`Holding::seated`).
+        None => control.max(highest) + 1,
+    };
+    let datasets: Vec<String> = owned.into_iter().map(|(dataset, _)| dataset).collect();
     if holds_control {
         tx.execute(
             "UPDATE lake_change_head SET epoch = $1 WHERE partition = 'control'",

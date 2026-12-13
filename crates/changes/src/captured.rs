@@ -567,7 +567,6 @@ impl Spec {
             // its epoch, none minted here. A head above it refuses, nothing
             // written (3.3, lower); one at it is raised already (equal).
             Some(token) => {
-                let to = i64::try_from(token.epoch).unwrap_or(i64::MAX);
                 let held: i64 = tx
                     .query_one(
                         &format!(
@@ -577,17 +576,9 @@ impl Spec {
                         &[&self.partition],
                     )?
                     .get(0);
-                if held > to {
-                    let fenced = FENCED.replace('\'', "''");
-                    tx.batch_execute(&format!(
-                        "DO $refused$ BEGIN RAISE EXCEPTION USING ERRCODE = '{FENCED_STATE}',
-                            MESSAGE = '{fenced} (this writer''s {to}, the partition''s {held})';
-                         END $refused$"
-                    ))?;
-                }
-                if held == to {
+                let Some(to) = to_token(tx, token.epoch, held)? else {
                     return Ok(token.epoch);
-                }
+                };
                 tx.execute(
                     &format!(
                         "UPDATE {} SET epoch = $2 WHERE partition IN ($1, '{CONTROL}')",
@@ -643,7 +634,31 @@ impl Spec {
         )?;
         Ok(epoch as u64)
     }
+}
 
+/// A raise to the record's token epoch `to` against `held`, the greatest
+/// epoch the heads it raises hold, in `tx` (M2 2.3, 3.3): the epoch to raise
+/// them to where `to` is above; none where they hold it already (raised);
+/// and below, refused as a fenced commit is, nothing written. The raise of
+/// every store that takes its seat through the record: none mints here.
+pub fn to_token(
+    tx: &mut postgres::Transaction<'_>,
+    to: u64,
+    held: i64,
+) -> Result<Option<i64>, postgres::Error> {
+    let to = i64::try_from(to).unwrap_or(i64::MAX);
+    if held > to {
+        let fenced = FENCED.replace('\'', "''");
+        tx.batch_execute(&format!(
+            "DO $refused$ BEGIN RAISE EXCEPTION USING ERRCODE = '{FENCED_STATE}',
+                MESSAGE = '{fenced} (this writer''s {to}, the partition''s {held})';
+             END $refused$"
+        ))?;
+    }
+    Ok((held < to).then_some(to))
+}
+
+impl Spec {
     /// Append one of the store's own records to its `control` partition in
     /// `tx` (contract v30, stage D; [`crate::records`]): the next sequence
     /// from the control head row, under that row's lock and its epoch now,

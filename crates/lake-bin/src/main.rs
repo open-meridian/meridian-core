@@ -87,14 +87,19 @@ fn run() -> Result<(), String> {
                 )
             })
             .map_err(|failed| format!("the lake's schema could not be applied: {failed}"))?;
-            return match var("MERIDIAN_SERVING_DATABASE_URL") {
-                Some(serving) => {
-                    meridian_member::grant_once_it_answers("the lake's database", &url, || {
-                        meridian_member::grant_serving(&url, &serving)
-                    })
-                }
-                None => Ok(()),
-            };
+            if let Some(serving) = var("MERIDIAN_SERVING_DATABASE_URL") {
+                meridian_member::grant_once_it_answers("the lake's database", &url, || {
+                    meridian_member::grant_serving(&url, &serving)
+                })?;
+            }
+            // Its writer groups' seats in the ownership record, seeded last
+            // from this database's heads (M2 2.5): the conductor's migrate,
+            // which made the record's functions, ran before.
+            return meridian_member::record::seed_groups("lake", |count| {
+                PostgresStore::connect(&url, 1)
+                    .and_then(|store| store.seed_epochs(count))
+                    .map_err(|failed| failed.to_string())
+            });
         }
         // One scrub at once, from inside the pod (step 3b): what it found,
         // as JSON.

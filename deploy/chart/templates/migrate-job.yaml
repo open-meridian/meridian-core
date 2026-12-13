@@ -184,6 +184,9 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            # Its writer groups, whose seats it seeds (M2 2.5).
+            - name: MERIDIAN_WRITER_GROUPS
+              value: {{ include "meridian-runtime.writerGroups" (dict "top" $ "component" "bor" "values" $.Values.bor) | quote }}
             # The partitions whose head rows it makes (step 3d).
             - name: MERIDIAN_BOR_PARTITIONS
               value: {{ include "meridian-runtime.borPartitions" $ | quote }}
@@ -222,6 +225,9 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            # Its writer groups, whose seats it seeds (M2 2.5).
+            - name: MERIDIAN_WRITER_GROUPS
+              value: {{ include "meridian-runtime.writerGroups" (dict "top" $ "component" "lake" "values" $.Values.lake) | quote }}
             {{- with (include "meridian-runtime.recordDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_LAKE_DATABASE_URL
               valueFrom:
@@ -276,6 +282,9 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            # Its writer groups, whose seats it seeds (M2 2.5).
+            - name: MERIDIAN_WRITER_GROUPS
+              value: {{ include "meridian-runtime.writerGroups" $context | quote }}
             {{- if eq $component "bor" }}
             - name: MERIDIAN_BOR_PARTITIONS
               value: {{ include "meridian-runtime.borPartitions" $ | quote }}

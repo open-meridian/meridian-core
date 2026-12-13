@@ -675,32 +675,6 @@ impl Fence {
             }
         }
     }
-
-    /// Whether a commit under this fence may proceed against a head row at
-    /// `head_epoch`, its epoch exactly this writer's. A refusal is also said
-    /// to the process ([`fenced_seen`]), whose member steps down (step 3b).
-    /// What the book and the lake ask until their commits raise a head
-    /// below their epoch ([`Fence::compare`], B1 PR 2 part 4b-ii).
-    pub fn admits(&self, head_epoch: u64) -> Result<(), Fenced> {
-        let mine = self.epoch();
-        if self.stopped() {
-            return Err(Fenced {
-                mine: Fenced::STOPPED,
-                head: head_epoch,
-            });
-        }
-        if mine == head_epoch {
-            Ok(())
-        } else {
-            if head_epoch > mine && mine != 0 {
-                FENCED_SEEN.store(true, Ordering::SeqCst);
-            }
-            Err(Fenced {
-                mine,
-                head: head_epoch,
-            })
-        }
-    }
 }
 
 /// How a commit's compare passed ([`Fence::compare`]).

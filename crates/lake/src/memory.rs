@@ -184,7 +184,10 @@ impl MemoryStore {
             held.epoch = 1;
         }
         let epoch = self.fence.adopt_once(held.epoch);
-        self.fence.admits(held.epoch)?;
+        // The compare (M2 3.3): lower refused, equal passes, higher raises.
+        if let meridian_changes::Admitted::Raises(to) = self.fence.compare(held.epoch)? {
+            held.epoch = to;
+        }
         Ok(epoch)
     }
 }
