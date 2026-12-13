@@ -6,6 +6,7 @@ v32	crates/bor/src/postgres.rs	a COMMIT that fails here is answered unavailable,
 v32	crates/bor/src/postgres.rs	asked before every read naming an account only because
 v32	crates/bor/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/bor/src/postgres.rs	no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
+v32	crates/bor/src/service.rs	the firm's second pair of eyes reads off and no preparer is named, so the book's maker-is-not-checker rules (M8 8.2) refuse nothing, until v32 item 8 has the book verify the act assertion (`acting_for_assertion`) and take both from its claims
 v32	crates/bor/src/spread.rs	a stop-gap for a view of the owners read on a timer,
 v32	crates/bor/src/writer.rs	a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
 v32	crates/bus/src/inbox.rs	gives the thread back the asker it held before an answer,

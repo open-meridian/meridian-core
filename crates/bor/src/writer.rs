@@ -369,6 +369,14 @@ impl Store for Writer {
         self.inner.owe_control(record, kept_at_ns)
     }
 
+    fn keep_finding(
+        &self,
+        finding: &meridian_changes::integrity::Finding,
+        found_at_ns: i64,
+    ) -> Result<()> {
+        self.inner.keep_finding(finding, found_at_ns)
+    }
+
     fn placement_needed(&self, account_id: &str) -> Result<bool> {
         self.inner.placement_needed(account_id)
     }
