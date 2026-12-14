@@ -9,11 +9,67 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use meridian_changes::account::Placed;
 use meridian_changes::assignment::Head;
+use meridian_changes::groups::Groups;
+use postgres::GenericClient;
 
-use super::{entry_of, unavailable, PostgresStore, ENTRY_COLUMNS};
-use crate::store::{is_account, Result, CONTROL_PARTITION};
+use super::{entry_of, owned_in_row, unavailable, PostgresStore, ENTRY_COLUMNS};
+use crate::store::{is_account, Result, StoreError, CONTROL_PARTITION};
+
+/// What one of the book's databases holds for the record's seed (M2 2.5):
+/// each writer group's epoch, each item's head, each account's partition.
+#[derive(Debug, Clone, Default)]
+pub struct SeedHeld {
+    pub epochs: Vec<(u32, i64)>,
+    pub heads: Vec<Head>,
+    pub accounts: Vec<Placed>,
+}
 
 impl PostgresStore {
+    /// What this database holds for the record's seed, at `count` writer
+    /// groups, this database `database` of `databases`: [`Self::seed_epochs`],
+    /// [`Self::seed_heads`] and the accounts of the partitions whose head is
+    /// open here ([`Self::seed_accounts`]), read in one `REPEATABLE READ`,
+    /// read-only transaction: one snapshot of the database, so a writer
+    /// committing meanwhile is read wholly or not at all (review-b1-rows-1-2
+    /// F2). Read on a connection as the pool gives it: a look that raises
+    /// nothing.
+    pub fn seed_held(&self, count: u32, database: u32, databases: u32) -> Result<SeedHeld> {
+        self.snapshot(|tx| {
+            let epochs = epochs_in(tx, count)?;
+            meridian_changes::moves::points::reached("book.seed.read", "seed")
+                .map_err(StoreError::Invalid)?;
+            let heads = heads_in(tx, count, database, databases)?;
+            let open: Vec<String> = heads
+                .iter()
+                .filter(|head| head.epoch >= 0)
+                .map(|head| head.item.clone())
+                .collect();
+            let accounts = accounts_in(tx, &open)?;
+            Ok(SeedHeld {
+                epochs,
+                heads,
+                accounts,
+            })
+        })
+    }
+
+    /// `read` in one `REPEATABLE READ`, read-only transaction.
+    fn snapshot<T>(
+        &self,
+        read: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        let mut tx = conn
+            .build_transaction()
+            .isolation_level(postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .map_err(unavailable)?;
+        let held = read(&mut tx)?;
+        tx.commit().map_err(unavailable)?;
+        Ok(held)
+    }
+
     /// This database's heads, as items for the record's seed, at `count`
     /// writer groups, this database `database` of `databases` (M2 2.5):
     /// each partition's group its `writer_group`, else its rendezvous owner
@@ -28,54 +84,7 @@ impl PostgresStore {
     /// head of the item in another database outranks it (v31's furthest
     /// head, `read_owner`). `control` is database 0's alone, group 0's.
     pub fn seed_heads(&self, count: u32, database: u32, databases: u32) -> Result<Vec<Head>> {
-        let mut conn = self.conn()?;
-        let took: HashMap<i64, i64> = conn
-            .query(
-                "SELECT epoch, max(at_ns) FROM book_writer_took_over GROUP BY epoch",
-                &[],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
-        let rows = conn
-            .query(
-                "SELECT partition, writer_group, epoch, sequence FROM book_partition_head
-                  ORDER BY partition",
-                &[],
-            )
-            .map_err(unavailable)?;
-        let mut heads = Vec::new();
-        for row in rows {
-            let partition: String = row.get(0);
-            let named: Option<i32> = row.get(1);
-            let epoch: i64 = row.get(2);
-            let sequence: i64 = row.get(3);
-            let group = if partition == CONTROL_PARTITION {
-                if database != 0 {
-                    continue;
-                }
-                0
-            } else {
-                named
-                    .and_then(|group| u32::try_from(group).ok())
-                    .filter(|group| *group < count)
-                    .unwrap_or_else(|| meridian_changes::groups::owner(&partition, count))
-            };
-            let pointer = epoch == meridian_changes::moves::POINTER_EPOCH;
-            let home = meridian_changes::databases::of_group(group, databases.max(1)) == database;
-            if !pointer && sequence <= 0 && !home && partition != CONTROL_PARTITION {
-                continue;
-            }
-            heads.push(Head {
-                valid_from_ns: (!pointer).then(|| took.get(&epoch).copied()).flatten(),
-                item: partition,
-                writer_group: group,
-                epoch,
-                written: sequence > 0,
-            });
-        }
-        Ok(heads)
+        self.snapshot(|tx| heads_in(tx, count, database, databases))
     }
 
     /// The accounts this database's journals place, for the record's seed
@@ -91,128 +100,236 @@ impl PostgresStore {
     /// to refuse by name; one with two closes opened nowhere here is
     /// refused here, by name: the seed never guesses which is the later.
     pub fn seed_accounts(&self, partitions: &[String]) -> Result<Vec<Placed>> {
-        let mut conn = self.conn()?;
-        // Each account's last entry in each partition, and its first's time.
-        let mut last: BTreeMap<(String, String), String> = BTreeMap::new();
-        for row in conn
-            .query(
-                "SELECT DISTINCT ON (account_id, partition) account_id, partition, entry_id
-                   FROM book_entry WHERE partition = ANY($1)
-                  ORDER BY account_id, partition, first_sequence DESC",
-                &[&partitions],
-            )
-            .map_err(unavailable)?
-        {
-            last.insert((row.get(0), row.get(1)), row.get(2));
-        }
-        let mut first_at: HashMap<(String, String), i64> = HashMap::new();
-        for row in conn
-            .query(
-                "SELECT DISTINCT ON (account_id, partition) account_id, partition, committed_at_ns
-                   FROM book_entry WHERE partition = ANY($1)
-                  ORDER BY account_id, partition, first_sequence",
-                &[&partitions],
-            )
-            .map_err(unavailable)?
-        {
-            first_at.insert((row.get(0), row.get(1)), row.get(2));
-        }
-        // The moves' close and open entries.
-        let mut closes: HashMap<String, (String, String, u64)> = HashMap::new();
-        let mut opens: HashMap<(String, String), (u64, i64)> = HashMap::new();
-        let mut opened: BTreeSet<(String, String, u64)> = BTreeSet::new();
-        for row in conn
-            .query(
-                &format!(
-                    "SELECT {ENTRY_COLUMNS}, committed_at_ns FROM book_entry
-                      WHERE partition = ANY($1) AND kind = $2"
-                ),
-                &[&partitions, &crate::journal::ACCOUNT_MOVED],
-            )
-            .map_err(unavailable)?
-        {
-            let entry = entry_of(&row)?;
-            let at: i64 = row.get(ENTRY_COLUMNS.split(',').count());
-            let Some(moved) = crate::journal::moved_of(&entry) else {
-                continue;
-            };
-            if moved.from_partition == entry.partition {
-                closes.insert(
-                    entry.entry_id.clone(),
-                    (
-                        entry.account_id.clone(),
-                        moved.to_partition.clone(),
-                        moved.closing_sequence,
-                    ),
-                );
-            } else if moved.to_partition == entry.partition {
-                opened.insert((
-                    entry.account_id.clone(),
-                    moved.from_partition.clone(),
-                    moved.closing_sequence,
-                ));
-                let key = (entry.account_id.clone(), entry.partition.clone());
-                let latest = opens.entry(key).or_insert((moved.opening_sequence, at));
-                if moved.opening_sequence >= latest.0 {
-                    *latest = (moved.opening_sequence, at);
-                }
-            }
-        }
-        // By account: where it is open, and its closes not opened here.
-        let mut open_in: BTreeMap<String, Vec<(String, Option<i64>)>> = BTreeMap::new();
-        let mut toward: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for ((account, partition), entry_id) in &last {
-            if !is_account(account) {
-                continue;
-            }
-            match closes.get(entry_id) {
-                None => {
-                    let key = (account.clone(), partition.clone());
-                    let at = opens
-                        .get(&key)
-                        .map(|(_, at)| *at)
-                        .or_else(|| first_at.get(&key).copied());
-                    open_in
-                        .entry(account.clone())
-                        .or_default()
-                        .push((partition.clone(), at));
-                }
-                Some((_, to, closing)) => {
-                    if !opened.contains(&(account.clone(), partition.clone(), *closing)) {
-                        toward.entry(account.clone()).or_default().push(to.clone());
-                    }
-                }
-            }
-        }
-        let mut placed = Vec::new();
-        for (account, open) in &open_in {
-            for (partition, at) in open {
-                placed.push(Placed {
-                    account: account.clone(),
-                    partition: partition.clone(),
-                    valid_from_ns: *at,
-                });
-            }
-        }
-        for (account, targets) in toward {
-            if open_in.contains_key(&account) {
-                continue;
-            }
-            if let [to] = targets.as_slice() {
-                placed.push(Placed {
-                    account,
-                    partition: to.clone(),
-                    valid_from_ns: None,
-                });
-            } else {
-                return Err(crate::store::StoreError::Invalid(format!(
-                    "account seed refused: account {account} is closed toward {} in this \
-                     database's journals and opened in none of them here: the seed never \
-                     guesses which close is the later",
-                    targets.join(" and ")
-                )));
-            }
-        }
-        Ok(placed)
+        self.snapshot(|tx| accounts_in(tx, partitions))
     }
+
+    /// Each writer group's epoch to seed its seat from, at `count` groups
+    /// (M2 2.5; `ownership_seed_seat`): the greatest of the open heads the group
+    /// owns in this database (`owned_in_row`) and its own row
+    /// (`book_writer_group`; group 0's is the control head). -1 for a group
+    /// that holds only pointer heads here and no row: reported, not refused
+    /// here, since the store's last migrate container decides across its
+    /// databases (`ownership_check_seed`). A group holding nothing here is
+    /// left out: another of the book's databases seeds it, and the record
+    /// keeps the greatest.
+    pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
+        self.snapshot(|tx| epochs_in(tx, count))
+    }
+}
+
+fn heads_in(
+    conn: &mut impl GenericClient,
+    count: u32,
+    database: u32,
+    databases: u32,
+) -> Result<Vec<Head>> {
+    let took: HashMap<i64, i64> = conn
+        .query(
+            "SELECT epoch, max(at_ns) FROM book_writer_took_over GROUP BY epoch",
+            &[],
+        )
+        .map_err(unavailable)?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let rows = conn
+        .query(
+            "SELECT partition, writer_group, epoch, sequence FROM book_partition_head
+              ORDER BY partition",
+            &[],
+        )
+        .map_err(unavailable)?;
+    let mut heads = Vec::new();
+    for row in rows {
+        let partition: String = row.get(0);
+        let named: Option<i32> = row.get(1);
+        let epoch: i64 = row.get(2);
+        let sequence: i64 = row.get(3);
+        let group = if partition == CONTROL_PARTITION {
+            if database != 0 {
+                continue;
+            }
+            0
+        } else {
+            named
+                .and_then(|group| u32::try_from(group).ok())
+                .filter(|group| *group < count)
+                .unwrap_or_else(|| meridian_changes::groups::owner(&partition, count))
+        };
+        let pointer = epoch == meridian_changes::moves::POINTER_EPOCH;
+        let home = meridian_changes::databases::of_group(group, databases.max(1)) == database;
+        if !pointer && sequence <= 0 && !home && partition != CONTROL_PARTITION {
+            continue;
+        }
+        heads.push(Head {
+            valid_from_ns: (!pointer).then(|| took.get(&epoch).copied()).flatten(),
+            item: partition,
+            writer_group: group,
+            epoch,
+            written: sequence > 0,
+        });
+    }
+    Ok(heads)
+}
+
+fn accounts_in(conn: &mut impl GenericClient, partitions: &[String]) -> Result<Vec<Placed>> {
+    // Each account's last entry in each partition, and its first's time.
+    let mut last: BTreeMap<(String, String), String> = BTreeMap::new();
+    for row in conn
+        .query(
+            "SELECT DISTINCT ON (account_id, partition) account_id, partition, entry_id
+               FROM book_entry WHERE partition = ANY($1)
+              ORDER BY account_id, partition, first_sequence DESC",
+            &[&partitions],
+        )
+        .map_err(unavailable)?
+    {
+        last.insert((row.get(0), row.get(1)), row.get(2));
+    }
+    let mut first_at: HashMap<(String, String), i64> = HashMap::new();
+    for row in conn
+        .query(
+            "SELECT DISTINCT ON (account_id, partition) account_id, partition, committed_at_ns
+               FROM book_entry WHERE partition = ANY($1)
+              ORDER BY account_id, partition, first_sequence",
+            &[&partitions],
+        )
+        .map_err(unavailable)?
+    {
+        first_at.insert((row.get(0), row.get(1)), row.get(2));
+    }
+    // The moves' close and open entries.
+    let mut closes: HashMap<String, (String, String, u64)> = HashMap::new();
+    let mut opens: HashMap<(String, String), (u64, i64)> = HashMap::new();
+    let mut opened: BTreeSet<(String, String, u64)> = BTreeSet::new();
+    for row in conn
+        .query(
+            &format!(
+                "SELECT {ENTRY_COLUMNS}, committed_at_ns FROM book_entry
+                  WHERE partition = ANY($1) AND kind = $2"
+            ),
+            &[&partitions, &crate::journal::ACCOUNT_MOVED],
+        )
+        .map_err(unavailable)?
+    {
+        let entry = entry_of(&row)?;
+        let at: i64 = row.get(ENTRY_COLUMNS.split(',').count());
+        let Some(moved) = crate::journal::moved_of(&entry) else {
+            continue;
+        };
+        if moved.from_partition == entry.partition {
+            closes.insert(
+                entry.entry_id.clone(),
+                (
+                    entry.account_id.clone(),
+                    moved.to_partition.clone(),
+                    moved.closing_sequence,
+                ),
+            );
+        } else if moved.to_partition == entry.partition {
+            opened.insert((
+                entry.account_id.clone(),
+                moved.from_partition.clone(),
+                moved.closing_sequence,
+            ));
+            let key = (entry.account_id.clone(), entry.partition.clone());
+            let latest = opens.entry(key).or_insert((moved.opening_sequence, at));
+            if moved.opening_sequence >= latest.0 {
+                *latest = (moved.opening_sequence, at);
+            }
+        }
+    }
+    // By account: where it is open, and its closes not opened here.
+    let mut open_in: BTreeMap<String, Vec<(String, Option<i64>)>> = BTreeMap::new();
+    let mut toward: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for ((account, partition), entry_id) in &last {
+        if !is_account(account) {
+            continue;
+        }
+        match closes.get(entry_id) {
+            None => {
+                let key = (account.clone(), partition.clone());
+                let at = opens
+                    .get(&key)
+                    .map(|(_, at)| *at)
+                    .or_else(|| first_at.get(&key).copied());
+                open_in
+                    .entry(account.clone())
+                    .or_default()
+                    .push((partition.clone(), at));
+            }
+            Some((_, to, closing)) => {
+                if !opened.contains(&(account.clone(), partition.clone(), *closing)) {
+                    toward.entry(account.clone()).or_default().push(to.clone());
+                }
+            }
+        }
+    }
+    let mut placed = Vec::new();
+    for (account, open) in &open_in {
+        for (partition, at) in open {
+            placed.push(Placed {
+                account: account.clone(),
+                partition: partition.clone(),
+                valid_from_ns: *at,
+            });
+        }
+    }
+    for (account, targets) in toward {
+        if open_in.contains_key(&account) {
+            continue;
+        }
+        if let [to] = targets.as_slice() {
+            placed.push(Placed {
+                account,
+                partition: to.clone(),
+                valid_from_ns: None,
+            });
+        } else {
+            return Err(crate::store::StoreError::Invalid(format!(
+                "account seed refused: account {account} is closed toward {} in this \
+                 database's journals and opened in none of them here: the seed never \
+                 guesses which close is the later",
+                targets.join(" and ")
+            )));
+        }
+    }
+    Ok(placed)
+}
+
+fn epochs_in(conn: &mut impl GenericClient, count: u32) -> Result<Vec<(u32, i64)>> {
+    let heads = conn
+        .query(
+            "SELECT partition, writer_group, epoch FROM book_partition_head",
+            &[],
+        )
+        .map_err(unavailable)?;
+    let rows: HashMap<u32, i64> = conn
+        .query("SELECT writer_group, epoch FROM book_writer_group", &[])
+        .map_err(unavailable)?
+        .iter()
+        .map(|row| (row.get::<_, i32>(0) as u32, row.get::<_, i64>(1)))
+        .collect();
+    let mut seeds = Vec::new();
+    for group in 0..count {
+        let groups = Groups::new(group, count).map_err(StoreError::Invalid)?;
+        let owned: Vec<i64> = heads
+            .iter()
+            .filter(|row| owned_in_row(groups, row))
+            .map(|row| row.get::<_, i64>(2))
+            .collect();
+        let open = owned.iter().copied().filter(|epoch| *epoch >= 0).max();
+        // At one group every row is the one group's (`raise`).
+        let row = if count == 1 {
+            rows.values().copied().max()
+        } else {
+            rows.get(&group).copied().filter(|_| group > 0)
+        };
+        match (open.max(row), owned.is_empty()) {
+            (Some(epoch), _) => seeds.push((group, epoch)),
+            (None, false) => seeds.push((group, meridian_changes::moves::POINTER_EPOCH)),
+            (None, true) => {}
+        }
+    }
+    Ok(seeds)
 }

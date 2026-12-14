@@ -110,3 +110,50 @@ fn the_lake_seed_takes_each_datasets_open_head_and_stops_at_a_pointer_alone() {
         "{refused}"
     );
 }
+
+/// M2 2.5, review-b1-rows-1-2 F2: what a lake database holds for the seed
+/// is read as one snapshot of it: a writer raising `control` between the
+/// reads is read wholly or not at all.
+#[test]
+fn the_lake_seed_reads_its_database_as_one_snapshot() {
+    let (url, store) = isolated("lake_seed_snapshot");
+    let plant = |url: &Scratch, statements: &str| {
+        postgres::Client::connect(url, postgres::NoTls)
+            .unwrap()
+            .batch_execute(statements)
+            .unwrap();
+    };
+    plant(
+        &url,
+        "UPDATE lake_change_head SET epoch = 5 WHERE partition = 'control'",
+    );
+    let raised = url.clone();
+    meridian_changes::moves::points::arm(
+        "lake.seed.read",
+        "seed",
+        Arc::new(move |_| {
+            plant(
+                &raised,
+                "UPDATE lake_change_head SET epoch = 50 WHERE partition = 'control'",
+            );
+            Ok(())
+        }),
+    );
+    let held = store.seed_held(1, 0, 1);
+    meridian_changes::moves::points::disarm("lake.seed.read", "seed");
+    let held = held.unwrap();
+    let control = held
+        .heads
+        .iter()
+        .find(|head| head.item == meridian_changes::CONTROL)
+        .unwrap();
+    assert_eq!(
+        control.epoch, 5,
+        "one snapshot: control's head as the epochs read it, not the raise after them"
+    );
+    assert!(
+        held.epochs.iter().all(|(_, epoch)| *epoch < 50),
+        "{:?}",
+        held.epochs
+    );
+}

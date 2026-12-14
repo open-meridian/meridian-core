@@ -111,27 +111,15 @@ fn run() -> Result<(), String> {
             // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
             let generation =
                 meridian_member::record::seed_groups("bor", |count, database, databases| {
-                    let store =
-                        PostgresStore::connect(&url, 1).map_err(|failed| failed.to_string())?;
-                    let epochs = store
-                        .seed_epochs(count)
-                        .map_err(|failed| failed.to_string())?;
-                    let heads = store
-                        .seed_heads(count, database, databases)
-                        .map_err(|failed| failed.to_string())?;
-                    // The accounts of the partitions whose head is open here.
-                    let open: Vec<String> = heads
-                        .iter()
-                        .filter(|head| head.epoch >= 0)
-                        .map(|head| head.item.clone())
-                        .collect();
-                    let accounts = store
-                        .seed_accounts(&open)
+                    // One read of this database: its heads, epochs and
+                    // journals as one snapshot (review-b1-rows-1-2 F2).
+                    let held = PostgresStore::connect(&url, 1)
+                        .and_then(|store| store.seed_held(count, database, databases))
                         .map_err(|failed| failed.to_string())?;
                     Ok(meridian_member::record::Found {
-                        epochs,
-                        heads,
-                        accounts,
+                        epochs: held.epochs,
+                        heads: held.heads,
+                        accounts: held.accounts,
                         ..Default::default()
                     })
                 })?;

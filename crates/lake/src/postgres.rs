@@ -25,6 +25,7 @@ use meridian_domain::v1::{
 
 mod moves;
 mod seed;
+pub use seed::SeedHeld;
 pub use moves::{RangeTip, Standing, SwitchTimes, Switched};
 
 use crate::memory::{as_of, number, number_parts, served_of};
@@ -472,62 +473,6 @@ impl PostgresStore {
             latest_all: std::sync::atomic::AtomicBool::new(false),
             retakes_as: "lake",
         })
-    }
-
-    /// Each writer group's epoch to seed its seat from, at `count` groups
-    /// (M2 2.5; `ownership_seed_seat`): the greatest of the open ranges the
-    /// group owns in this database (`owned_in_row`), its own row
-    /// (`lake_writer_group`; at one group, every row) and, for group 0, the
-    /// control head. -1 for a group that holds only pointer ranges here and
-    /// no row: reported, not refused here, since the store's last migrate
-    /// container decides across its databases (`ownership_check_seed`). A
-    /// group holding nothing here
-    /// is left out: another of the lake's databases seeds it, and the
-    /// record keeps the greatest.
-    pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
-        let control: Option<i64> = conn
-            .query_opt(
-                "SELECT epoch FROM lake_change_head WHERE partition = 'control'",
-                &[],
-            )
-            .map_err(unavailable)?
-            .map(|row| row.get(0));
-        let ranges = conn
-            .query(
-                "SELECT dataset, writer_group, epoch FROM lake_partition",
-                &[],
-            )
-            .map_err(unavailable)?;
-        let rows: std::collections::HashMap<u32, i64> = conn
-            .query("SELECT writer_group, epoch FROM lake_writer_group", &[])
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| (row.get::<_, i32>(0) as u32, row.get::<_, i64>(1)))
-            .collect();
-        let mut seeds = Vec::new();
-        for group in 0..count {
-            let groups = meridian_changes::groups::Groups::new(group, count)
-                .map_err(StoreError::Unavailable)?;
-            let owned: Vec<i64> = ranges
-                .iter()
-                .filter(|row| owned_in_row(groups, row))
-                .map(|row| row.get::<_, i64>(2))
-                .collect();
-            let open = owned.iter().copied().filter(|epoch| *epoch >= 0).max();
-            let own = if count == 1 {
-                rows.values().copied().max()
-            } else {
-                rows.get(&group).copied().filter(|_| group > 0)
-            };
-            let control = control.filter(|_| group == 0);
-            match (open.max(own).max(control), owned.is_empty()) {
-                (Some(epoch), _) => seeds.push((group, epoch)),
-                (None, false) => seeds.push((group, meridian_changes::moves::POINTER_EPOCH)),
-                (None, true) => {}
-            }
-        }
-        Ok(seeds)
     }
 
     /// The same store, its seat re-taken as `component` on a new database

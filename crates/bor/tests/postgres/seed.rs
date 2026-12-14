@@ -193,6 +193,41 @@ fn a_written_head_outranks_one_no_one_wrote_in_either_databases_order() {
     }
 }
 
+/// M2 2.5, review-b1-rows-1-2 F2: what a database holds for the seed is
+/// read as one snapshot of it. A writer that commits between the reads --
+/// here a head raised past every epoch read before it -- is read wholly or
+/// not at all: never a group's epoch from before it and a head from after.
+#[test]
+fn the_seed_reads_its_database_as_one_snapshot() {
+    let (url, store) = isolated();
+    store.make_partitions(2).unwrap();
+    plant(
+        &url,
+        "UPDATE book_partition_head SET epoch = 5, sequence = 1 WHERE partition = 'P0'",
+    );
+    let raised = url.clone();
+    meridian_changes::moves::points::arm(
+        "book.seed.read",
+        "seed",
+        Arc::new(move |_| {
+            plant(
+                &raised,
+                "UPDATE book_partition_head SET epoch = 50 WHERE partition = 'P0'",
+            );
+            Ok(())
+        }),
+    );
+    let held = store.seed_held(1, 0, 1);
+    meridian_changes::moves::points::disarm("book.seed.read", "seed");
+    let held = held.unwrap();
+    let p0 = held.heads.iter().find(|head| head.item == "P0").unwrap();
+    assert_eq!(
+        (held.epochs.clone(), p0.epoch),
+        (vec![(0, 5)], 5),
+        "one snapshot: the group's epoch and P0's head as they were together"
+    );
+}
+
 /// M2 2.5 (re-runnable), T23: the seed run again -- after a rollback whose
 /// writer raised a head past the record's sequence -- takes the greatest
 /// again and moves the sequence past it, so the next epoch minted is above

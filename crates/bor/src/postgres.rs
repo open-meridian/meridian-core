@@ -47,6 +47,7 @@ use crate::store::{
 mod conservation;
 mod seed;
 pub use conservation::{conservation_is_on, conservation_once};
+pub use seed::SeedHeld;
 
 thread_local! {
     /// Whether a read on this thread is to say the heads of its own snapshot
@@ -314,53 +315,6 @@ impl PostgresStore {
     pub fn with_partitions(mut self, count: u32) -> Self {
         self.partitions = count.max(1);
         self
-    }
-
-    /// Each writer group's epoch to seed its seat from, at `count` groups
-    /// (M2 2.5; `ownership_seed_seat`): the greatest of the open heads the group
-    /// owns in this database (`owned_in_row`) and its own row
-    /// (`book_writer_group`; group 0's is the control head). -1 for a group
-    /// that holds only pointer heads here and no row: reported, not refused
-    /// here, since the store's last migrate container decides across its
-    /// databases (`ownership_check_seed`). A group holding nothing here is
-    /// left out: another of the book's databases seeds it, and the record
-    /// keeps the greatest.
-    pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
-        let heads = conn
-            .query(
-                "SELECT partition, writer_group, epoch FROM book_partition_head",
-                &[],
-            )
-            .map_err(unavailable)?;
-        let rows: HashMap<u32, i64> = conn
-            .query("SELECT writer_group, epoch FROM book_writer_group", &[])
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| (row.get::<_, i32>(0) as u32, row.get::<_, i64>(1)))
-            .collect();
-        let mut seeds = Vec::new();
-        for group in 0..count {
-            let groups = Groups::new(group, count).map_err(StoreError::Invalid)?;
-            let owned: Vec<i64> = heads
-                .iter()
-                .filter(|row| owned_in_row(groups, row))
-                .map(|row| row.get::<_, i64>(2))
-                .collect();
-            let open = owned.iter().copied().filter(|epoch| *epoch >= 0).max();
-            // At one group every row is the one group's (`raise`).
-            let row = if count == 1 {
-                rows.values().copied().max()
-            } else {
-                rows.get(&group).copied().filter(|_| group > 0)
-            };
-            match (open.max(row), owned.is_empty()) {
-                (Some(epoch), _) => seeds.push((group, epoch)),
-                (None, false) => seeds.push((group, meridian_changes::moves::POINTER_EPOCH)),
-                (None, true) => {}
-            }
-        }
-        Ok(seeds)
     }
 
     /// Whether the migrate has stamped the record's generation on this
