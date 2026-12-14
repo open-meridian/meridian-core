@@ -244,16 +244,33 @@ fn run() -> Result<(), String> {
     meridian_changes::set_clock(clock());
     let member = meridian_member::member::Member::from_env("lake", Some("lake"))?;
     // M2 section 5 rule 5's bound (P-7 (b)): a writer's latest rows and
-    // listings answer from memory only while its database confirmed its
-    // token within one lease duration; a reader's never are held to it.
+    // listings answer from memory only while its databases confirmed its
+    // token within one lease duration, one bound per store database, each
+    // confirmed by the commits that database admitted (review-b2-part1
+    // F5); a reader's never are held to it.
     if !member.is_reader() {
-        let (held, head) = (Arc::clone(&record), Arc::clone(&record));
-        hot.held_to(meridian_changes::held::Bound::new(
-            clock(),
-            meridian_member::member::seen_every_and_within().1,
-            move || held.token(),
-            move |held| head.head_shows(held).map_err(|failed| failed.to_string()),
+        let seat = Arc::new(meridian_changes::held::Seat::new(
+            own as usize,
+            every_database
+                .iter()
+                .map(|store| {
+                    let (held, head) = (Arc::clone(store), Arc::clone(store));
+                    meridian_changes::held::Bound::new(
+                        clock(),
+                        meridian_member::member::seen_every_and_within().1,
+                        move || meridian_lake::Store::token(&*held),
+                        move |token| {
+                            meridian_lake::Store::head_shows(&*head, token)
+                                .map_err(|failed| failed.to_string())
+                        },
+                    )
+                })
+                .collect(),
         ));
+        if let Some(spread) = &spread {
+            spread.held_to(Arc::clone(&seat));
+        }
+        hot.held_to(seat);
     }
     // A reader's record-read replica, made before the runtime and held here,
     // as the primary is, so its blocking client closes its connections after

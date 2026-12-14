@@ -3007,20 +3007,22 @@ async fn a_deposed_writers_held_book_answers_only_within_a_lease_duration_of_its
     };
     let head = Arc::new(std::sync::Mutex::new(held));
     let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
-    writer.held_to(meridian_changes::held::Bound::new(
-        clock.clone() as Arc<dyn meridian_clock::Clock>,
-        std::time::Duration::from_secs(6),
-        move || held,
-        {
-            let head = head.clone();
-            move |held| {
-                Ok(meridian_changes::held::Shown::of(
-                    *head.lock().unwrap(),
-                    held,
-                ))
-            }
-        },
-    ));
+    writer.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn meridian_clock::Clock>,
+            std::time::Duration::from_secs(6),
+            move || held,
+            {
+                let head = head.clone();
+                move |held| {
+                    Ok(meridian_changes::held::Shown::of(
+                        *head.lock().unwrap(),
+                        held,
+                    ))
+                }
+            },
+        ),
+    )));
     serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
     resolving(&bus);
     open(&bus).await;
@@ -3082,16 +3084,18 @@ async fn a_head_read_past_the_bound_never_holds_another_book_read_back() {
     let (let_go, waiting) = std::sync::mpsc::channel::<()>();
     let waiting = std::sync::Mutex::new(waiting);
     let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
-    writer.held_to(meridian_changes::held::Bound::new(
-        clock.clone() as Arc<dyn meridian_clock::Clock>,
-        std::time::Duration::from_secs(6),
-        move || held,
-        move |_| {
-            let _ = under_way.send(());
-            let _ = waiting.lock().unwrap().recv();
-            Ok(meridian_changes::held::Shown::Held)
-        },
-    ));
+    writer.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn meridian_clock::Clock>,
+            std::time::Duration::from_secs(6),
+            move || held,
+            move |_| {
+                let _ = under_way.send(());
+                let _ = waiting.lock().unwrap().recv();
+                Ok(meridian_changes::held::Shown::Held)
+            },
+        ),
+    )));
     serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
     resolving(&bus);
     open(&bus).await;

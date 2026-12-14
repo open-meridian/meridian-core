@@ -19,7 +19,8 @@
 //!   flight, waited on no longer than one lease duration, so an idle writer
 //!   reads its head about once per lease duration.
 //! - **The grain** is the seat and one store database: one `Bound` per
-//!   database a writer's held copy holds items of.
+//!   database, held together as the seat's [`Seat`]; a commit confirms the
+//!   bound of the database that admitted it.
 //!
 //! The bound it gives: after a raise, a deposed writer answers from memory
 //! for less than one lease duration of its own running time. Not zero; the
@@ -238,6 +239,13 @@ impl Bound {
             .map_err(|_| "the head read did not answer within one lease duration".to_string())?
     }
 
+    /// Whether the member committed under the token it holds now at this
+    /// database: one of the databases its held items came from.
+    fn holds(&self) -> bool {
+        let held = (self.held)();
+        !held.epoch_absent() && matches!(*lock(&self.confirmed), Some((token, _)) if token == held)
+    }
+
     /// How many head reads it made past the bound.
     pub fn head_reads(&self) -> u64 {
         self.head_reads.load(Ordering::Relaxed)
@@ -253,6 +261,86 @@ impl Bound {
         };
         let confirmed = *lock(&self.confirmed);
         matches!(confirmed, Some((at, sent)) if at == token && now.saturating_sub(sent) < self.within_ns)
+    }
+}
+
+/// A seat's bounds, one per store database, database 0 first: the grain is
+/// the seat and one store database (M2 section 5 rule 5; review-b2-part1
+/// F5). A commit confirms the bound of the database that admitted it, never
+/// another's. A held copy answers from memory only where its own
+/// database's bound answers so, and so does every other database's it
+/// committed in under the token it holds: a holder that reaches one of them
+/// and not another stops answering from memory one lease duration after its
+/// last confirmation there. Its own database is the one every takeover of
+/// its group raises first, so items read in from another database are
+/// held to it as well.
+pub struct Seat {
+    own: usize,
+    bounds: Vec<Bound>,
+}
+
+impl Seat {
+    /// The bounds of every database, database 0 first; `own` the one its
+    /// group writes.
+    pub fn new(own: usize, bounds: Vec<Bound>) -> Self {
+        assert!(
+            own < bounds.len(),
+            "a seat's own database is one of its databases"
+        );
+        Self { own, bounds }
+    }
+
+    /// A seat over one database.
+    pub fn one(bound: Bound) -> Self {
+        Self::new(0, vec![bound])
+    }
+
+    /// Over more than one database: what admitted a commit is the
+    /// spread's to say, which knows where it sent it.
+    pub fn several(&self) -> bool {
+        self.bounds.len() > 1
+    }
+
+    /// Its own database.
+    pub fn own(&self) -> usize {
+        self.own
+    }
+
+    /// Taken before a statement that may confirm is sent to `database`.
+    pub fn sending(&self, database: usize) -> Option<Sending> {
+        self.bounds.get(database).map(Bound::sending)
+    }
+
+    /// A commit sent at `sending` was admitted at `database`: its bound's.
+    pub fn confirmed(&self, database: usize, sending: Sending) {
+        if let Some(bound) = self.bounds.get(database) {
+            bound.confirmed(sending);
+        }
+    }
+
+    /// What a held copy answers now, the last check before the answer: its
+    /// own database's bound's, then each other's it committed in under the
+    /// token held.
+    pub fn answers(&self) -> Answer {
+        let own = self.bounds[self.own].answers();
+        if own != Answer::Memory {
+            return own;
+        }
+        for (database, bound) in self.bounds.iter().enumerate() {
+            if database == self.own || !bound.holds() {
+                continue;
+            }
+            let there = bound.answers();
+            if there != Answer::Memory {
+                return there;
+            }
+        }
+        Answer::Memory
+    }
+
+    /// How many head reads its bounds made past the bound.
+    pub fn head_reads(&self) -> u64 {
+        self.bounds.iter().map(Bound::head_reads).sum()
     }
 }
 

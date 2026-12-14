@@ -161,7 +161,7 @@ pub struct Writer {
     owners: std::sync::atomic::AtomicU64,
     /// M2 section 5 rule 5's bound on its held books ([`Writer::held_to`]);
     /// unset, unbounded.
-    held_bound: std::sync::OnceLock<meridian_changes::held::Bound>,
+    held_bound: std::sync::OnceLock<Arc<meridian_changes::held::Seat>>,
 }
 
 /// Whether a book writer holds back commands stamped with a plugin shard's
@@ -265,13 +265,15 @@ impl Writer {
         }
     }
 
-    /// Hold its books to M2 section 5 rule 5's bound, its seat's over its
-    /// own database: a book held at its head answers from memory only while
-    /// that database confirmed its token within one lease duration
-    /// ([`meridian_changes::held::Bound`]); each act committed through it
-    /// confirms. Set once; a second is ignored.
-    pub fn held_to(&self, bound: meridian_changes::held::Bound) {
-        let _ = self.held_bound.set(bound);
+    /// Hold its books to M2 section 5 rule 5's bound, its seat's per store
+    /// database: a book held at its head answers from memory only while
+    /// those databases confirmed its token within one lease duration
+    /// ([`meridian_changes::held::Seat`]). Over one database each act
+    /// committed through it confirms; over several, the spread confirms
+    /// the database that admitted each (review-b2-part1 F5), given the
+    /// same seat. Set once; a second is ignored.
+    pub fn held_to(&self, seat: Arc<meridian_changes::held::Seat>) {
+        let _ = self.held_bound.set(seat);
     }
 
     /// Its hold on commands stamped with a plugin shard's epoch.
@@ -313,10 +315,13 @@ impl Store for Writer {
             let key = self.placement_key(account_id)?;
             self.inner.place_first(account_id, &key)?;
         }
+        // Over one database, what this act confirms if committed; over
+        // several, the spread's to confirm where it was admitted.
         let sending = self
             .held_bound
             .get()
-            .map(meridian_changes::held::Bound::sending);
+            .filter(|seat| !seat.several())
+            .and_then(|seat| seat.sending(seat.own()));
         let acted = self.inner.act_stamped(
             account_id,
             message_id,
@@ -327,8 +332,8 @@ impl Store for Writer {
             decide,
         )?;
         if let Acted::Committed(decided) = &acted {
-            if let (Some(bound), Some(sending)) = (self.held_bound.get(), sending) {
-                bound.confirmed(sending);
+            if let (Some(seat), Some(sending)) = (self.held_bound.get(), sending) {
+                seat.confirmed(seat.own(), sending);
             }
             // An account moving away is not held here: its next acts are
             // another partition's, perhaps another group's (step 3d).
@@ -496,11 +501,7 @@ impl Store for Writer {
         let held = self.books().get(account_id);
         if let Some(held) = held {
             use meridian_changes::held::Answer;
-            match self
-                .held_bound
-                .get()
-                .map(meridian_changes::held::Bound::answers)
-            {
+            match self.held_bound.get().map(|seat| seat.answers()) {
                 None | Some(Answer::Memory) => return Ok(held),
                 Some(Answer::Record) => {}
                 // Another holds the seat: no book held is kept

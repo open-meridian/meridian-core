@@ -231,3 +231,27 @@ fn a_head_read_that_does_not_answer_within_its_deadline_sends_the_read_to_the_re
     );
     assert_eq!(bound.head_reads(), 1);
 }
+
+/// review-b2-part1 F5: one bound per seat per store database. A commit
+/// confirms the bound of the database that admitted it, never its own
+/// database's; a held copy answers from memory only while its own
+/// database's bound and every other's it committed in answer so.
+#[test]
+fn a_commit_confirms_only_the_database_that_admitted_it() {
+    let (own, away) = (seat(), seat());
+    let held = super::Seat::new(0, vec![own.bound, away.bound]);
+    let sending = held.sending(1).unwrap();
+    held.confirmed(1, sending);
+    assert_eq!(held.answers(), Answer::Record, "its own database silent");
+    assert_eq!(own.reads.load(Ordering::SeqCst), 1, "its own head was read");
+    // Its own database confirms; the other's bound still runs.
+    let sending = held.sending(0).unwrap();
+    held.confirmed(0, sending);
+    assert_eq!(held.answers(), Answer::Memory);
+    // The other database's bound lapses and it is silent: the record's.
+    own.clock.advance(3 * SECOND);
+    away.clock.advance(6 * SECOND);
+    assert_eq!(held.answers(), Answer::Record);
+    assert_eq!(away.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(held.head_reads(), 2);
+}

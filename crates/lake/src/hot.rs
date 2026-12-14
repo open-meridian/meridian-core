@@ -441,7 +441,7 @@ pub struct HotStore {
     held_at: Mutex<HashMap<String, u64>>,
     /// M2 section 5 rule 5's bound on a writer's held copy
     /// ([`HotStore::held_to`]); unset, as a reader's, unbounded.
-    bound: std::sync::OnceLock<meridian_changes::held::Bound>,
+    bound: std::sync::OnceLock<Arc<meridian_changes::held::Seat>>,
     /// The listing's counts, each read one at a time ([`Count`]), and one
     /// of them at a time ([`Turn`]).
     counts_turn: Arc<Turn>,
@@ -524,31 +524,33 @@ impl HotStore {
     }
 
     /// Hold this writer's copy to M2 section 5 rule 5's bound, its seat's
-    /// over its own database: its latest rows and listings answer from
-    /// memory only while that database confirmed its token within one lease
-    /// duration ([`meridian_changes::held::Bound`]); each commit through it
-    /// confirms. A reader member's layer is never held to one (rules 6 and
-    /// 7). Set once; a second is ignored.
-    pub fn held_to(&self, bound: meridian_changes::held::Bound) {
-        let _ = self.bound.set(bound);
+    /// per store database: its latest rows and listings answer from memory
+    /// only while those databases confirmed its token within one lease
+    /// duration ([`meridian_changes::held::Seat`]). Over one database each
+    /// commit through it confirms; over several, the spread confirms the
+    /// database that admitted each (review-b2-part1 F5), given the same
+    /// seat. A reader member's layer is never held to one (rules 6 and 7).
+    /// Set once; a second is ignored.
+    pub fn held_to(&self, seat: Arc<meridian_changes::held::Seat>) {
+        let _ = self.bound.set(seat);
     }
 
     /// How many reads of its seat's head the bound made.
     pub fn head_reads(&self) -> u64 {
-        self.bound
-            .get()
-            .map_or(0, meridian_changes::held::Bound::head_reads)
+        self.bound.get().map_or(0, |seat| seat.head_reads())
     }
 
-    /// Taken before a commit is sent: what it confirms if it is admitted.
+    /// Taken before a commit is sent: what it confirms if it is admitted,
+    /// where the seat is over one database (over several, the spread's).
     fn sending(&self) -> Option<meridian_changes::held::Sending> {
-        self.bound.get().map(meridian_changes::held::Bound::sending)
+        let seat = self.bound.get().filter(|seat| !seat.several())?;
+        seat.sending(seat.own())
     }
 
     /// A commit sent at `sending` was admitted at this writer's database.
     fn confirmed(&self, sending: Option<meridian_changes::held::Sending>) {
-        if let (Some(bound), Some(sending)) = (self.bound.get(), sending) {
-            bound.confirmed(sending);
+        if let (Some(seat), Some(sending)) = (self.bound.get(), sending) {
+            seat.confirmed(seat.own(), sending);
         }
     }
 
@@ -557,7 +559,7 @@ impl HotStore {
     /// first (review-b2-part1 F3).
     fn answers_from_memory(&self) -> bool {
         use meridian_changes::held::Answer;
-        match self.bound.get().map(meridian_changes::held::Bound::answers) {
+        match self.bound.get().map(|seat| seat.answers()) {
             None | Some(Answer::Memory) => true,
             Some(Answer::Record) => false,
             Some(Answer::Dropped) => {

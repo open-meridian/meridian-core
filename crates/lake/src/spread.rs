@@ -49,6 +49,10 @@ pub struct Spread {
     /// read there from then on, as only a move takes it away -- to another
     /// group, so another owner (step 3d; ruled 2026-11-14).
     settled: std::sync::Mutex<std::collections::BTreeSet<(String, u32)>>,
+    /// M2 section 5 rule 5's bound, per store database
+    /// ([`Spread::held_to`]): each commit confirms the database that
+    /// admitted it.
+    held: std::sync::OnceLock<Arc<meridian_changes::held::Seat>>,
 }
 
 /// What the databases one read asked answered of its datasets' ranges,
@@ -158,7 +162,17 @@ impl Spread {
             stores,
             groups,
             settled: Default::default(),
+            held: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Confirm M2 section 5 rule 5's bound per store database
+    /// ([`meridian_changes::held::Seat`], one bound per database, database
+    /// 0 first): each batch recorded confirms the bound of the database
+    /// that admitted it, never another's (review-b2-part1 F5). The hot
+    /// layer in front holds the same seat. Set once; a second is ignored.
+    pub fn held_to(&self, seat: Arc<meridian_changes::held::Seat>) {
+        let _ = self.held.set(seat);
     }
 
     /// How many databases.
@@ -286,6 +300,7 @@ impl Spread {
         dataset: &str,
         parts: Vec<Vec<Observation>>,
         shards: &[Option<ShardStamp>],
+        confirms: bool,
         write: impl Fn(
             &PostgresStore,
             Vec<Vec<Observation>>,
@@ -317,7 +332,16 @@ impl Spread {
                     .iter()
                     .map(|at| shard_at(shards, *at).cloned())
                     .collect();
+                // What it confirms where it is admitted: database `d`'s
+                // bound, a batch recorded there (review-b2-part1 F5).
+                let seat = self.held.get().filter(|_| confirms);
+                let sending = seat.and_then(|seat| seat.sending(d as usize));
                 let done = write(self.database(d), rows, &stamps);
+                if let (Some(seat), Some(sending)) = (seat, sending) {
+                    if done.iter().any(std::result::Result::is_ok) {
+                        seat.confirmed(d as usize, sending);
+                    }
+                }
                 for ((at, result), rows) in places.into_iter().zip(done).zip(kept) {
                     match result {
                         Err(StoreError::NotOwned { partition, group })
@@ -810,7 +834,7 @@ impl Spread {
 impl Store for Spread {
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
         // Where each range's head is (step 3d; ruled 2026-11-14).
-        self.routed(dataset, vec![rows], &[], |store, mut parts, _| {
+        self.routed(dataset, vec![rows], &[], true, |store, mut parts, _| {
             vec![store.record(dataset, parts.pop().unwrap_or_default(), now_ns)]
         })
         .pop()
@@ -824,7 +848,7 @@ impl Store for Spread {
         shards: &[Option<ShardStamp>],
         now_ns: i64,
     ) -> Vec<Result<Recorded>> {
-        self.routed(dataset, parts, shards, |store, parts, shards| {
+        self.routed(dataset, parts, shards, true, |store, parts, shards| {
             store.record_parts(dataset, parts, shards, now_ns)
         })
     }
@@ -841,6 +865,7 @@ impl Store for Spread {
             dataset,
             vec![rows],
             &[shard.cloned()],
+            false,
             |store, mut parts, shards| {
                 vec![store.serve_unkept(
                     dataset,
@@ -1051,9 +1076,13 @@ impl Store for Spread {
                 here_shards.push(shard);
             } else {
                 answers[at] = self
-                    .routed(&dataset, vec![rows], &[shard], |store, parts, shards| {
-                        store.record_parts(&dataset, parts, shards, now_ns)
-                    })
+                    .routed(
+                        &dataset,
+                        vec![rows],
+                        &[shard],
+                        false,
+                        |store, parts, shards| store.record_parts(&dataset, parts, shards, now_ns),
+                    )
                     .pop();
             }
         }
@@ -1109,9 +1138,13 @@ impl Store for Spread {
                 // Moved home since it was routed: routed again.
                 Err(StoreError::NotOwned { partition, group }) if group == self.groups.mine() => {
                     self.route_again(&partition);
-                    self.routed(&dataset, vec![rows], &[shard], |store, parts, shards| {
-                        store.record_parts(&dataset, parts, shards, now_ns)
-                    })
+                    self.routed(
+                        &dataset,
+                        vec![rows],
+                        &[shard],
+                        false,
+                        |store, parts, shards| store.record_parts(&dataset, parts, shards, now_ns),
+                    )
                     .pop()
                     .unwrap_or_else(|| Ok(Recorded::default()))
                 }

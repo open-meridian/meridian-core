@@ -46,6 +46,10 @@ pub struct Spread {
     /// move to another database waits until every member seen within that
     /// long runs it. None set, nothing is waited on.
     rollout: Option<(String, std::time::Duration, Arc<dyn meridian_clock::Clock>)>,
+    /// M2 section 5 rule 5's bound, per store database
+    /// ([`Spread::held_to`]): each act committed confirms the database
+    /// that admitted it.
+    held: std::sync::OnceLock<Arc<meridian_changes::held::Seat>>,
 }
 
 /// How many times an act is routed again to the database its partition's
@@ -134,7 +138,17 @@ impl Spread {
             groups,
             settled: Default::default(),
             rollout: None,
+            held: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Confirm M2 section 5 rule 5's bound per store database
+    /// ([`meridian_changes::held::Seat`], one bound per database, database
+    /// 0 first): each act committed confirms the bound of the database that
+    /// admitted it, never another's (review-b2-part1 F5). The writer in
+    /// front holds the same seat. Set once; a second is ignored.
+    pub fn held_to(&self, seat: Arc<meridian_changes::held::Seat>) {
+        let _ = self.held.set(seat);
     }
 
     /// An account is moved to another database only once every member of
@@ -677,7 +691,10 @@ impl Store for Spread {
             if crate::moves::is_book_open(idempotency_key, &caller.sender) {
                 self.bring_in(account_id, d)?;
             }
-            match store.act_stamped(
+            // What it confirms where it is admitted: database `d`'s bound,
+            // an act committed there (review-b2-part1 F5).
+            let sending = self.held.get().and_then(|seat| seat.sending(d as usize));
+            let acted = store.act_stamped(
                 account_id,
                 message_id,
                 idempotency_key,
@@ -685,7 +702,13 @@ impl Store for Spread {
                 caller,
                 shard,
                 decide,
-            ) {
+            );
+            if let (Some(seat), Some(sending), Ok(Acted::Committed(_))) =
+                (self.held.get(), sending, &acted)
+            {
+                seat.confirmed(d as usize, sending);
+            }
+            match acted {
                 // Its own group's partition headed elsewhere: moved home, or
                 // not yet -- routed again.
                 Err(StoreError::NotOwned { partition, group }) if group == self.groups.mine() => {

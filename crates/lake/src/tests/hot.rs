@@ -1272,17 +1272,19 @@ fn held_to_a_bound(
     head: Arc<std::sync::Mutex<meridian_changes::token::Token>>,
 ) -> Arc<ManualClock> {
     let clock = Arc::new(ManualClock::at(NOW));
-    hot.held_to(meridian_changes::held::Bound::new(
-        clock.clone() as Arc<dyn Clock>,
-        std::time::Duration::from_secs(6),
-        || HELD,
-        move |held| {
-            Ok(meridian_changes::held::Shown::of(
-                *head.lock().unwrap(),
-                held,
-            ))
-        },
-    ));
+    hot.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || HELD,
+            move |held| {
+                Ok(meridian_changes::held::Shown::of(
+                    *head.lock().unwrap(),
+                    held,
+                ))
+            },
+        ),
+    )));
     clock
 }
 

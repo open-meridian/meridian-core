@@ -221,7 +221,7 @@ fn run() -> Result<(), String> {
     // Its own database's store, and the book over every database.
     let postgres: Arc<PostgresStore> = Arc::clone(&stores[own]);
     let every_database: Vec<Arc<PostgresStore>> = stores.clone();
-    let record: Arc<dyn meridian_bor::Store> = if databases.several() {
+    let spread: Option<Arc<meridian_bor::spread::Spread>> = if databases.several() {
         tracing::info!(
             databases = databases.count(),
             own,
@@ -229,15 +229,19 @@ fn run() -> Result<(), String> {
         );
         // An account moved by hand to another database waits for the
         // rollout, as the sweep's moves home do.
-        Arc::new(
+        Some(Arc::new(
             meridian_bor::spread::Spread::new(stores, groups).waiting_for_rollout(
                 revision.clone(),
                 meridian_member::member::seen_every_and_within().1,
                 clock(),
             ),
-        )
+        ))
     } else {
-        postgres.clone()
+        None
+    };
+    let record: Arc<dyn meridian_bor::Store> = match &spread {
+        Some(spread) => spread.clone(),
+        None => postgres.clone(),
     };
     // The deployment every change is made in, its time, and the writer's
     // epoch, adopted before the first command (step 3a; ruling 1060). Its time
@@ -583,15 +587,36 @@ fn run() -> Result<(), String> {
         let writer =
             meridian_bor::writer::Writer::bounded(record.clone(), bus.clone(), books_bound);
         // M2 section 5 rule 5's bound (P-7 (b)): a book held at its head
-        // answers from memory only while its group's database confirmed the
-        // writer's token within one lease duration.
-        let (held, head) = (record.clone(), record.clone());
-        writer.held_to(meridian_changes::held::Bound::new(
-            clock(),
-            meridian_member::member::seen_every_and_within().1,
-            move || held.token(),
-            move |held| head.head_shows(held).map_err(|failed| failed.to_string()),
+        // answers from memory only while its group's databases confirmed
+        // the writer's token within one lease duration, one bound per store
+        // database, each confirmed by the acts that database admitted
+        // (review-b2-part1 F5).
+        let seat = Arc::new(meridian_changes::held::Seat::new(
+            if spread.is_some() { own } else { 0 },
+            if spread.is_some() {
+                every_database.clone()
+            } else {
+                vec![postgres.clone()]
+            }
+            .into_iter()
+            .map(|store| {
+                let head = Arc::clone(&store);
+                meridian_changes::held::Bound::new(
+                    clock(),
+                    meridian_member::member::seen_every_and_within().1,
+                    move || meridian_bor::Store::token(&*store),
+                    move |token| {
+                        meridian_bor::Store::head_shows(&*head, token)
+                            .map_err(|failed| failed.to_string())
+                    },
+                )
+            })
+            .collect(),
         ));
+        if let Some(spread) = &spread {
+            spread.held_to(Arc::clone(&seat));
+        }
+        writer.held_to(seat);
         let stamped = writer.stamped_held();
         let store: Arc<dyn meridian_bor::Store> = Arc::new(writer);
         // A new database timeline raises the epoch (contract v30, stage C):
