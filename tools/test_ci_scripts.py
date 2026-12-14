@@ -653,6 +653,35 @@ esac
         for line in loads:
             self.assertIn("$(E2E_CHART_IMAGES)", line)
 
+    def test_every_image_the_harness_takes_from_docker_hub_is_handed_to_the_cluster(self):
+        # PR CI 49206071613's k3s v1.33.13 run: the R step's upload copied
+        # busybox:1.36 from Docker Hub inside a pod, every try of the Job was
+        # refused, 429, and the upload never happened. What a pod of
+        # e2e/cluster/run.py runs from Docker Hub is handed over with the
+        # chart's images, and what its crane copies comes from a registry
+        # with no such limit.
+        root = os.path.dirname(TOOLS)
+        with open(os.path.join(E2E, "run.py")) as f:
+            run = f.read()
+        hub = {image for image in re.findall(r"^ +image: ([^\s{]+)$", run, re.M)
+               if "." not in image.split("/")[0] and not image.startswith("localhost")}
+        self.assertIn("curlimages/curl:8.10.1", hub)
+        with open(os.path.join(root, "Makefile")) as f:
+            makefile = f.read()
+        handed = re.search(r"^E2E_HARNESS_IMAGES := (.*)$", makefile, re.M)
+        self.assertIsNotNone(handed, "the Makefile names no E2E_HARNESS_IMAGES")
+        self.assertEqual(set(handed.group(1).split()), hub)
+        recipe = makefile[makefile.index("\ne2e-cluster:"):]
+        load = next(line for line in recipe.splitlines() if "$(E2E_IMAGE_LOAD) " in line)
+        self.assertIn("$(E2E_HARNESS_IMAGES)", load)
+        source = re.search(r'^PUSHED_FROM = "([^"]+)"$', run, re.M)
+        self.assertIsNotNone(source, "run.py names no PUSHED_FROM")
+        host = source.group(1).split("/")[0]
+        self.assertIn(".", host, "the image the registry checks push is Docker Hub's")
+        self.assertNotIn(host, ("docker.io", "index.docker.io", "registry-1.docker.io"))
+        copied = re.findall(r'copy"?, "?--insecure"?, ([^ ]+),', run)
+        self.assertEqual(sorted(copied), ['"{PUSHED_FROM}"', "PUSHED_FROM"], copied)
+
     def test_the_watchdog_s_evidence_says_every_node_container(self):
         with open(os.path.join(TOOLS, "ci-watchdog.sh")) as f:
             watchdog = f.read()

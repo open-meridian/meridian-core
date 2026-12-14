@@ -1099,7 +1099,7 @@ e2e-cluster: network runtime-image analytics-image
 	@# backup and failover runs hand it: a node pulling it from Docker Hub
 	@# itself was refused for the rate limit, 429 for six minutes, and the
 	@# database never came (PR CI 43648472142, k3s v1.33.13).
-	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(RUNTIME_IMAGE) $(ANALYTICS_IMAGE) $(E2E_BROWSER_IMAGE) $(E2E_CHART_IMAGES) $(if $(filter cli,$(E2E_DRIVER)),$(E2E_CLI_IMAGE)),:)
+	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(RUNTIME_IMAGE) $(ANALYTICS_IMAGE) $(E2E_BROWSER_IMAGE) $(E2E_CHART_IMAGES) $(E2E_HARNESS_IMAGES) $(if $(filter cli,$(E2E_DRIVER)),$(E2E_CLI_IMAGE)),:)
 	# A pod calls the platform host.docker.internal, so the platform has to
 	# admit that name and expect it as the audience a deployment signs for.
 	# Django refuses an unlisted Host before any view runs, which is a 400 with
@@ -1495,6 +1495,15 @@ E2E_K3D_WHO_PULLED = echo "e2e-cluster-k3d: who pulled (time, node, pod, message
 # and the run ended in its wait for the servers to form. Held to the chart's
 # values by tools/test_ci_scripts.py.
 E2E_CHART_IMAGES := postgres:16-alpine nats:2.14.10-alpine registry:2.8.3
+
+# The image e2e/cluster/run.py's own pods run from Docker Hub: the one that
+# waits for the registry before an upload. Handed to every node with the
+# chart's, so no node pulls it. PR CI 49206071613's k3s v1.33.13 run: the
+# upload's copy of busybox:1.36 from Docker Hub, inside its pod, was refused,
+# 429, on each of the Job's five tries, and the upload never happened. The
+# copy now reads a mirror with no such limit (run.py's PUSHED_FROM). Held to
+# run.py by tools/test_ci_scripts.py.
+E2E_HARNESS_IMAGES := curlimages/curl:8.10.1
 
 # What Docker says of every node container of a failed run, one that exited
 # among them, and its k3s's last 200 lines (e2e/cluster/node-state.sh), in
