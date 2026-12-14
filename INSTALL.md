@@ -91,9 +91,10 @@ ALTER ROLE meridian_lake SET jit = off;
 -- meridian_conductor and meridian_dashboard
 ```
 
-Grant them nothing else: each upgrade grants what they need. The wizard and
-each upgrade's preflight try every login with the serving role's password and
-membership, and stop with the statement that makes any that fails. The one
+Grant them nothing else: the install and each upgrade grant what they need.
+The wizard and each upgrade's preflight try every login with the serving role's
+password, check that it is a member of the serving role, and stop with the
+statement that makes any that fails. The one
 exception is `meridian_dashboard`: until it is made, the dashboard connects as
 `meridian_app`, and the preflight warns. A database this deployment brings is
 given them for you.

@@ -1393,7 +1393,7 @@ spec:
       containers:
         - name: copy
           image: gcr.io/go-containerregistry/crane:v0.22.1
-          args: [copy, --insecure, "busybox:1.36", "{registry}:5000/e2e/busybox:1"]
+          args: [copy, --insecure, "{PUSHED_FROM}", "{registry}:5000/e2e/busybox:1"]
 """)
     wait_for(
         "the upload",
@@ -3182,6 +3182,11 @@ def backed_up_with_storage(s):
 
 
 REGISTRY = f"{RELEASE}-meridian-runtime-registry"
+# The image the registry's checks push, copied inside a pod: from Google's
+# mirror of Docker Hub's library, which has no pull limit for a pod with no
+# account. Docker Hub itself refused the copy, 429, on every try of the
+# upload's Job (PR CI 49206071613, k3s v1.33.13).
+PUSHED_FROM = "mirror.gcr.io/library/busybox:1.36"
 
 
 def crane(name, *args):
@@ -3252,7 +3257,7 @@ def pushed_before(s):
     print("U: an image pushed to the registry before the upgrade", flush=True)
     wait_for("the registry", lambda: "1/1" in kubectl("get", "statefulset", REGISTRY, "--no-headers"), seconds=300)
     user, _ = registry_said()
-    pushed = crane("e2e-push-before", "copy", "--insecure", "busybox:1.36", f"{REGISTRY}:5000/e2e/busybox:1")
+    pushed = crane("e2e-push-before", "copy", "--insecure", PUSHED_FROM, f"{REGISTRY}:5000/e2e/busybox:1")
     s.check(pushed and user == PUBLISHED_USERS["registry"],
             f"before: e2e/busybox:1 pushed to the registry, which runs as {PUBLISHED_USERS['registry']} ({user})")
 
