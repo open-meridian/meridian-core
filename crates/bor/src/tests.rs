@@ -2983,3 +2983,73 @@ async fn no_caller_sends_as_the_books_own_sender() {
     assert!(refused.contains("`book`"), "{refused}");
     assert!(store.journal(ACC).unwrap().is_empty());
 }
+
+/// M2 section 5 rule 5's bound (P-7 (b)): the writer's book held at its
+/// head answers from memory only within one lease duration of its
+/// database's last confirmation, a commit of its seat counted from its send.
+/// A raise elsewhere and the new owner's act, then the bound passing: the
+/// book is the record's, where the held one answered without limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deposed_writers_held_book_answers_only_within_a_lease_duration_of_its_last_commit() {
+    let clocked = || {
+        Arc::new(Bus::single(
+            "operations-sample-1",
+            Arc::new(MemoryBackend::new()),
+            Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+        ))
+    };
+    let store = Arc::new(MemoryStore::new());
+    let bus = clocked();
+    let writer = Arc::new(crate::writer::Writer::new(store.clone(), bus.clone()));
+    let held = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 5,
+    };
+    let head = Arc::new(std::sync::Mutex::new(held));
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    writer.held_to(meridian_changes::held::Bound::new(
+        clock.clone() as Arc<dyn meridian_clock::Clock>,
+        std::time::Duration::from_secs(6),
+        move || held,
+        {
+            let head = head.clone();
+            move || Ok(*head.lock().unwrap())
+        },
+    ));
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving(&bus);
+    open(&bus).await;
+    let before = Store::book(writer.as_ref(), ACC).unwrap();
+
+    // Another takes the seat, raises the head and acts; this writer heard
+    // of none of it.
+    *head.lock().unwrap() = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 9,
+    };
+    let other = clocked();
+    serve(other.clone(), store.clone(), other.clock());
+    resolving(&other);
+    send(
+        &other,
+        RECORD_BREAK,
+        "meridian.v1.RecordBreakRequest",
+        &aapl_break(),
+        Some(PERSON),
+    )
+    .await
+    .unwrap();
+    clock.advance(6_000_000_000 - 1);
+    assert_eq!(
+        Store::book(writer.as_ref(), ACC).unwrap().entries.len(),
+        before.entries.len(),
+        "within one lease duration of its commit's send: held, M2 6.3's limit"
+    );
+    clock.advance(1);
+    let after = Store::book(writer.as_ref(), ACC).unwrap();
+    assert_eq!(
+        after.breaks.len(),
+        before.breaks.len() + 1,
+        "past it, its head raised: the record's book, with the new owner's act"
+    );
+}

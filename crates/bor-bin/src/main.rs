@@ -582,6 +582,16 @@ fn run() -> Result<(), String> {
         // bor.hotLayer.booksMiB (the hot layer).
         let writer =
             meridian_bor::writer::Writer::bounded(record.clone(), bus.clone(), books_bound);
+        // M2 section 5 rule 5's bound (P-7 (b)): a book held at its head
+        // answers from memory only while its group's database confirmed the
+        // writer's token within one lease duration.
+        let (held, head) = (record.clone(), record.clone());
+        writer.held_to(meridian_changes::held::Bound::new(
+            clock(),
+            meridian_member::member::seen_every_and_within().1,
+            move || held.token(),
+            move || head.head_token().map_err(|failed| failed.to_string()),
+        ));
         let stamped = writer.stamped_held();
         let store: Arc<dyn meridian_bor::Store> = Arc::new(writer);
         // A new database timeline raises the epoch (contract v30, stage C):

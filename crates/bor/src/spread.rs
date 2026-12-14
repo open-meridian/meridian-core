@@ -901,6 +901,14 @@ impl Store for Spread {
         self.own().head_epoch()
     }
 
+    fn token(&self) -> meridian_changes::token::Token {
+        self.own().token()
+    }
+
+    fn head_token(&self) -> Result<meridian_changes::token::Token> {
+        self.own().head_token()
+    }
+
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
         use meridian_changes::timeline::Timeline;
         let mut found = self.own().follow_timeline()?;

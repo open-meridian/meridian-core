@@ -159,6 +159,9 @@ pub struct Writer {
     /// The member's view of the writer groups its books are held under
     /// ([`Store::owner_changes`]): every book is dropped when it changes.
     owners: std::sync::atomic::AtomicU64,
+    /// M2 section 5 rule 5's bound on its held books ([`Writer::held_to`]);
+    /// unset, unbounded.
+    held_bound: std::sync::OnceLock<meridian_changes::held::Bound>,
 }
 
 /// Whether a book writer holds back commands stamped with a plugin shard's
@@ -258,7 +261,17 @@ impl Writer {
             batched,
             stamped: StampedHeld::default(),
             owners,
+            held_bound: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Hold its books to M2 section 5 rule 5's bound, its seat's over its
+    /// own database: a book held at its head answers from memory only while
+    /// that database confirmed its token within one lease duration
+    /// ([`meridian_changes::held::Bound`]); each act committed through it
+    /// confirms. Set once; a second is ignored.
+    pub fn held_to(&self, bound: meridian_changes::held::Bound) {
+        let _ = self.held_bound.set(bound);
     }
 
     /// Its hold on commands stamped with a plugin shard's epoch.
@@ -300,6 +313,10 @@ impl Store for Writer {
             let key = self.placement_key(account_id)?;
             self.inner.place_first(account_id, &key)?;
         }
+        let sending = self
+            .held_bound
+            .get()
+            .map(meridian_changes::held::Bound::sending);
         let acted = self.inner.act_stamped(
             account_id,
             message_id,
@@ -310,6 +327,9 @@ impl Store for Writer {
             decide,
         )?;
         if let Acted::Committed(decided) = &acted {
+            if let (Some(bound), Some(sending)) = (self.held_bound.get(), sending) {
+                bound.confirmed(sending);
+            }
             // An account moving away is not held here: its next acts are
             // another partition's, perhaps another group's (step 3d).
             if crate::journal::closes(&decided.entry).is_some() {
@@ -413,6 +433,14 @@ impl Store for Writer {
         self.inner.head_epoch()
     }
 
+    fn token(&self) -> meridian_changes::token::Token {
+        self.inner.token()
+    }
+
+    fn head_token(&self) -> Result<meridian_changes::token::Token> {
+        self.inner.head_token()
+    }
+
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
         let found = self.inner.follow_timeline()?;
         // The record lost what a book held may hold (contract v30, stage
@@ -458,10 +486,16 @@ impl Store for Writer {
         if !self.inner.writes(account_id) {
             return self.inner.book(account_id);
         }
-        // The book's held copy answers.
-        // INTERIM(v32): a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
+        // The book's held copy answers, within M2 section 5 rule 5's bound,
+        // checked last; past it, the record's.
         if let Some(held) = self.books().get(account_id) {
-            return Ok(held);
+            if self
+                .held_bound
+                .get()
+                .is_none_or(meridian_changes::held::Bound::answers_from_memory)
+            {
+                return Ok(held);
+            }
         }
         let book = self.inner.book(account_id)?;
         // Held only if the view stood while it was read.
