@@ -231,3 +231,40 @@ async fn a_takeover_refused_at_its_own_database_raises_no_other() {
     assert_eq!(away.epoch_in(0), before + 150, "both raised");
     blocking(move || drop(away));
 }
+
+/// verify-b2-part1-fixes V2: an act the spread sends to its own database
+/// confirms that database's bound. Every head silent, the book held after
+/// an act on an account of its own database answers from memory, with no
+/// head read anywhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_book_act_admitted_at_its_own_database_confirms_it() {
+    let away = away().await;
+    let reads: Vec<Arc<AtomicU64>> = (0..2).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let silent = || Err("the database does not answer".to_string());
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    let (writer, bus) = away.writer(
+        &clock,
+        vec![counted(&reads[0], silent()), counted(&reads[1], silent())],
+    );
+    // An account of another of group 1's partitions: none ahead in the
+    // first database, so its acts go to its own.
+    let home = (0..)
+        .map(|k| unique(&format!("ACC-HOME-{k}")))
+        .find(|a| {
+            let placed = meridian_bor::store::placement_of(a, 8);
+            owner(&placed, 2) == 1 && placed != away.partition
+        })
+        .unwrap();
+    blocking(|| away.one.place_first(&home, &home)).unwrap();
+    open(&bus, &home, "INS-AAPL").await;
+    let placed = meridian_bor::store::placement_of(&home, 8);
+    blocking(|| assert!(away.fresh(1).tip(&placed).unwrap().unwrap().head > 0));
+    blocking(|| Store::book(writer.as_ref(), &home)).unwrap();
+    let read = |d: usize| reads[d].load(Ordering::SeqCst);
+    assert_eq!(
+        (read(0), read(1)),
+        (0, 0),
+        "the act confirmed its own database: the book answered from memory, no head read"
+    );
+    blocking(move || drop(away));
+}

@@ -173,3 +173,55 @@ fn a_takeover_refused_at_its_own_database_raises_no_other() {
     Store::take_over(away.one.as_ref(), &took(generation, epoch(150))).unwrap();
     assert_eq!(away.epoch_in(0), before + 150, "both raised");
 }
+
+/// verify-b2-part1-fixes V2: a batch the spread records in its own
+/// database confirms that database's bound. Every head silent, a latest row
+/// of a dataset of its own database, read after the batch, answers from
+/// memory with no head read anywhere.
+#[test]
+fn a_batch_recorded_at_its_own_database_confirms_it() {
+    let away = away();
+    let reads: Vec<Arc<AtomicU64>> = (0..2).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    let seat = Arc::new(Seat::new(
+        1,
+        (0..2)
+            .map(|d| {
+                let (store, reads) = (away.one.database(d as u32).clone(), reads[d].clone());
+                Bound::new(
+                    clock.clone() as Arc<dyn meridian_clock::Clock>,
+                    std::time::Duration::from_secs(6),
+                    move || Store::token(store.as_ref()),
+                    move |_| {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        Err("the database does not answer".to_string())
+                    },
+                )
+            })
+            .collect(),
+    ));
+    let hot = HotStore::new(away.one.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    hot.for_group(Groups::new(1, 2).unwrap());
+    away.one.held_to(seat.clone());
+    hot.held_to(seat);
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:hh{n}")))
+        .find(|d| meridian_changes::groups::owner(d, 2) == 1)
+        .unwrap();
+    hot.record(
+        &dataset,
+        vec![trade(&dataset, "home", &away.subject, 10)],
+        1_000,
+    )
+    .unwrap();
+    let query = latest_query(&dataset, &away.subject, true);
+    assert_eq!(keys_of(&hot.read(&query).unwrap()), vec!["home"]);
+    hot.load_wanted();
+    assert_eq!(keys_of(&hot.read(&query).unwrap()), vec!["home"]);
+    let read = |d: usize| reads[d].load(Ordering::SeqCst);
+    assert_eq!(
+        (read(0), read(1)),
+        (0, 0),
+        "the batch confirmed its own database: the row answered from memory, no head read"
+    );
+}
