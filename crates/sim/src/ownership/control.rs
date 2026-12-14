@@ -76,7 +76,10 @@ impl Ownership {
         if w.unreconciled & (1 << item) == 0 || !w.answering() || w.dbs.iter().any(|d| d.silent) {
             return false;
         }
-        if w.stray_open(ii) {
+        let named = &w.dbs[w.record.place(ii)].heads[ii];
+        let absent = named.state == State::Absent
+            && w.dbs.iter().any(|d| d.heads[ii].state != State::Absent);
+        if w.stray_open(ii) || (self.amended(Amend::AbsentHeadNamed) && absent) {
             // Unserved, named, never guessed (4.7 step 5).
             w.ghost.named |= 1 << item;
         } else {
@@ -86,31 +89,39 @@ impl Ownership {
         true
     }
 
-    /// 4.7 step 1: a backup of the record and every store database.
-    pub(super) fn take_backup(&self, w: &mut World) -> bool {
-        if w.left.backups == 0 || !w.answering() {
+    /// 4.7 step 1: one part of a backup, the record or one store
+    /// database, each by its own step; a backup is whole once each is held.
+    pub(super) fn take_backup(&self, w: &mut World, part: Option<u8>) -> bool {
+        if w.left.backups == 0 {
             return false;
         }
-        w.left.backups -= 1;
-        let mut dbs = w.dbs.clone();
-        for d in &mut dbs {
-            d.silent = false;
+        let mut backup = w.backup.take().map(|b| *b).unwrap_or_default();
+        let taken = match part {
+            None if backup.record.is_none() && !w.ctl_silent => {
+                backup.record = Some(w.record.clone());
+                true
+            }
+            Some(db) if backup.dbs[db as usize].is_none() && !w.dbs[db as usize].silent => {
+                backup.dbs[db as usize] = Some(w.dbs[db as usize].clone());
+                true
+            }
+            _ => false,
+        };
+        if taken && backup.whole() {
+            w.left.backups -= 1;
         }
-        w.backup = Some(Box::new(Backup {
-            record: w.record.clone(),
-            dbs,
-            acked: w.ghost.acked,
-        }));
-        true
+        w.backup = Some(Box::new(backup));
+        taken
     }
 
     /// 4.7 steps 1 to 3a: every database restored to the backup, the
     /// generation raised above the floor, holders cleared, heads stamped.
     pub(super) fn restore(&self, w: &mut World) -> bool {
         let design = self.design;
-        let Some(backup) = w.backup.clone() else {
+        let Some(backup) = w.backup.clone().filter(|b| b.whole()) else {
             return false;
         };
+        let record = backup.record.clone().unwrap();
         if w.left.restores == 0 || w.ctl_silent || w.dbs.iter().any(|d| d.silent) {
             return false;
         }
@@ -120,16 +131,24 @@ impl Ownership {
         w.ghost.required_generation = w.ghost.highest_generation + 1;
         w.ghost.raised_on_64 = false;
         w.ghost.lost = true;
-        w.record = backup.record.clone();
+        w.ghost.restored = true;
+        w.record = record.clone();
         w.standby = None;
         w.new_timeline = false;
-        w.dbs = backup.dbs.clone();
-        w.ghost.acked = backup.acked;
+        w.dbs = backup.dbs.clone().map(Option::unwrap);
+        // What the restore keeps acknowledged: the chain of the head the
+        // restored record names (I7 does not cover a restore; this is what
+        // it checks after one). A cut that is not one time can leave a newer
+        // chain in another database's let-go copy: reconcile passes it, and
+        // only 4.7 step 1's one target time excludes it.
+        for item in 0..ITEMS {
+            w.ghost.acked[item] = w.dbs[w.record.place(item)].heads[item].chain;
+        }
         if design != Design::NoGeneration {
             let base = if design == Design::FloorIgnored {
-                backup.record.generation
+                record.generation
             } else {
-                w.floor.max(backup.record.generation)
+                w.floor.max(record.generation)
             };
             let generation = base + 1;
             w.record.generation = generation;

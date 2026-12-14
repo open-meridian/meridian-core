@@ -35,10 +35,16 @@ pub enum Amend {
     /// honest one, takeovers are at most the grants, which follow only a
     /// lapse or a crash.
     TakeoversPerGrant,
+    /// A candidate, not ruled (a reading of this session, for the
+    /// coordinator): at a new generation, an item whose named head is
+    /// absent while another database holds a copy of it is a mismatch,
+    /// named (4.7 step 5). A head absent at a restore is not stamped (3a
+    /// stamps rows), so an old-generation token would open it.
+    AbsentHeadNamed,
 }
 
 impl Amend {
-    pub const ALL: [Amend; 7] = [
+    pub const ALL: [Amend; 8] = [
         Amend::I9AtRaisedHeads,
         Amend::StaleCountsTakeNothing,
         Amend::LoweringRefusedWhileHeld,
@@ -46,14 +52,15 @@ impl Amend {
         Amend::OwnGroupOnly,
         Amend::I1I2BeforeRaise,
         Amend::TakeoversPerGrant,
+        Amend::AbsentHeadNamed,
     ];
 
-    pub fn bit(self) -> u8 {
-        1 << self as u8
+    pub fn bit(self) -> u16 {
+        1 << self as u16
     }
 
     /// Every amendment on.
-    pub fn all() -> u8 {
+    pub fn all() -> u16 {
         Self::ALL.iter().fold(0, |b, a| b | a.bit())
     }
 }

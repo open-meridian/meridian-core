@@ -223,6 +223,19 @@ fn restore() -> Scope {
     )
 }
 
+/// Review finding 7: the record and each store database backed up by
+/// separate steps, so a restore can leave them disagreeing; reconcile then
+/// names an item (a witness, not an invariant: it is found, or this fails).
+#[test]
+fn a_restore_can_leave_a_mismatch() {
+    let witness = "witness: reconcile names after a restore";
+    let checker = run(Design::Record, restore(), Amend::all(), Some(witness));
+    let path = checker
+        .discovery(witness)
+        .unwrap_or_else(|| panic!("no restore in {} leaves a mismatch", restore().name));
+    eprintln!("{witness}: {}", trace(&path.into_actions()));
+}
+
 /// A backup and two restores to it (4.7; "a restore to before an earlier
 /// restore", I3).
 fn restore_twice() -> Scope {
@@ -348,7 +361,7 @@ fn threads() -> usize {
 fn run(
     design: Design,
     scope: Scope,
-    amends: u8,
+    amends: u16,
     until: Option<&'static str>,
 ) -> impl Checker<Ownership> {
     let start = Instant::now();
@@ -366,7 +379,7 @@ fn run(
     .spawn_bfs()
     .join();
     eprintln!(
-        "ownership {design:?} amends {amends:#05b}, {}: {} states ({} unique), depth {}, {:.1?}",
+        "ownership {design:?} amends {amends:#010b}, {}: {} states ({} unique), depth {}, {:.1?}",
         scope.name,
         checker.state_count(),
         checker.unique_state_count(),
@@ -389,6 +402,7 @@ fn holds_as(design: Design, scope: Scope) {
     let found: Vec<_> = checker
         .discoveries()
         .into_iter()
+        .filter(|(name, _)| !name.starts_with("witness"))
         .map(|(name, path)| format!("{name}: {}", trace(&path.into_actions())))
         .collect();
     assert!(
@@ -645,6 +659,31 @@ fn reading_i2_before_a_64_raise() {
         Amend::I1I2BeforeRaise,
         "I2 no stale write",
         &["TakeSeat", "ReadBack", "CtlFailover", "Serve"],
+    );
+}
+
+/// A new reading (candidate amendment, not ruled): the record backed up
+/// after a move's switch and the target's database before its copy; the
+/// restore leaves the target's head absent, so 3a stamps nothing there, and
+/// reconcile (4.7 step 5, as A5 too: no open head anywhere) passes the
+/// item. A member still holding its old-generation token opens the head
+/// from the let-go source and commits: red on I9 as written.
+#[test]
+fn reading_i9_on_a_head_absent_at_a_restore() {
+    reading(
+        restore(),
+        Amend::AbsentHeadNamed,
+        "I9 the generation",
+        &[
+            "Intent",
+            "TakeBackup(Some",
+            "Copy",
+            "Switch",
+            "TakeBackup(None)",
+            "Restore",
+            "Serve",
+            "Commit",
+        ],
     );
 }
 

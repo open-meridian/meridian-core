@@ -363,6 +363,8 @@ pub struct Ghost {
     pub shape_seen: (u8, u8),
     /// Items reconcile found mismatched, named (4.7 step 5).
     pub named: u8,
+    /// A restore happened (the witness that reconcile can name an item).
+    pub restored: bool,
     /// I10: the generation at which each item's row last passed reconcile.
     pub reconciled: [u8; ITEMS],
     /// I5d: seat takes that fence a live holder, the Lease grants (an
@@ -385,13 +387,19 @@ pub const V_STALE_TAKE: u16 = 1 << 7;
 /// I5c: a head took a token no `change` row gave its item.
 pub const V_RAISE: u16 = 1 << 8;
 
-/// A backup (4.7 step 1): the record, every store database, and what had
-/// been acknowledged by then.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// A backup (4.7 step 1): the record and each store database, each taken
+/// by its own step, so the restored databases need not agree (4.7 step 5:
+/// "the record and the heads can disagree after a restore").
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Backup {
-    pub record: Record,
-    pub dbs: [Db; DBS],
-    pub acked: [u8; ITEMS],
+    pub record: Option<Record>,
+    pub dbs: [Option<Db>; DBS],
+}
+
+impl Backup {
+    fn whole(&self) -> bool {
+        self.record.is_some() && self.dbs.iter().all(Option::is_some)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -446,7 +454,8 @@ pub enum Action {
     RaiseGeneration(Outcome),
     WriteFloor,
     Reconcile(u8),
-    TakeBackup,
+    /// One part of a backup: the record (`None`) or a store database.
+    TakeBackup(Option<u8>),
     Restore,
     NewTimeline(u8, u8),
     SetTarget(u8),
@@ -461,7 +470,7 @@ pub struct Ownership {
     pub design: Design,
     pub scope: Scope,
     /// The amendments on ([`Amend::bit`]); none is M2 as written.
-    pub amends: u8,
+    pub amends: u16,
 }
 
 impl World {
@@ -1014,7 +1023,7 @@ impl Ownership {
             Action::RaiseGeneration(outcome) => return self.raise(w, outcome),
             Action::WriteFloor => return self.write_floor(w),
             Action::Reconcile(item) => return self.reconcile(w, item),
-            Action::TakeBackup => return self.take_backup(w),
+            Action::TakeBackup(part) => return self.take_backup(w, part),
             Action::Restore => return self.restore(w),
             Action::NewTimeline(m, db) => {
                 let mi = m as usize;
@@ -1427,7 +1436,9 @@ impl Model for Ownership {
             Action::RaiseGeneration(Outcome::Won),
             Action::RaiseGeneration(Outcome::NotKnown),
             Action::WriteFloor,
-            Action::TakeBackup,
+            Action::TakeBackup(None),
+            Action::TakeBackup(Some(0)),
+            Action::TakeBackup(Some(1)),
             Action::Restore,
             Action::HandOver,
         ]);
@@ -1497,6 +1508,12 @@ impl Model for Ownership {
                 let groups = shape.current.max(shape.target.unwrap_or(0));
                 g.takeovers <= groups + g.moved
             }),
+            // F7's witness: a restore can leave the record and the heads
+            // disagreeing, and reconcile names the item.
+            Property::sometimes(
+                "witness: reconcile names after a restore",
+                |_, w: &World| w.ghost.restored && w.ghost.named != 0,
+            ),
             Property::always("I7 nothing acknowledged lost", |_, w: &World| {
                 (0..ITEMS).all(|i| {
                     let a = w.record.items[i];
@@ -1507,8 +1524,22 @@ impl Model for Ownership {
                 })
             }),
             Property::always("I8 every move ends", |model: &Self, w: &World| {
-                let two =
-                    (0..ITEMS).any(|i| (0..DBS).all(|d| w.dbs[d].heads[i].state == State::Open));
+                // Two open heads: never, but (A7) where a record commit was
+                // lost and the item is held unserved at this generation, not
+                // yet passed by reconcile or named (a restore from parts taken
+                // apart can leave two).
+                let held = |i: usize| {
+                    model.amended(Amend::HeldNamedWhereLost)
+                        && w.ghost.lost
+                        && (w.unreconciled | w.ghost.named) & (1 << i) != 0
+                        && w.members.iter().all(|x| {
+                            x.held[i].is_none_or(|h| {
+                                !h.served || h.token.generation < w.record.generation
+                            })
+                        })
+                };
+                let two = (0..ITEMS)
+                    .any(|i| !held(i) && (0..DBS).all(|d| w.dbs[d].heads[i].state == State::Open));
                 !two && (model.ended(w) || model.ended(&model.settle(w)))
             }),
             Property::always("I9 the generation", |_, w| bit(w, V_I9)),
