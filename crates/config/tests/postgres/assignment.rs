@@ -1,0 +1,270 @@
+//! The record's items (M2 2.2, 2.3, 2.5; v32 item 1): an item's row seeded
+//! from its store's heads, checked across databases, and its token computed
+//! by the record in one call (configuration migration 0041).
+
+use super::ownership::{client, seed};
+use super::*;
+use meridian_changes::assignment::{self, Assigned, Item, SEED_REFUSED};
+use meridian_changes::token::Token;
+
+pub(super) fn item(store: &str, name: &str) -> Item {
+    Item {
+        store: store.into(),
+        item: name.into(),
+    }
+}
+
+/// The record's change rows after `after`: what, was, became, cause.
+pub(super) fn changed_after(
+    client: &mut postgres::Client,
+    after: i64,
+) -> Vec<(String, Option<String>, String, String)> {
+    client
+        .query(
+            "SELECT what, was, became, cause FROM ownership_change WHERE sequence > $1
+              ORDER BY sequence",
+            &[&after],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
+}
+
+pub(super) fn last_change(client: &mut postgres::Client) -> i64 {
+    client
+        .query_one("SELECT last_sequence FROM ownership_change_head", &[])
+        .unwrap()
+        .get(0)
+}
+
+fn minted_last(client: &mut postgres::Client) -> i64 {
+    client
+        .query_one("SELECT last_value FROM ownership_epoch", &[])
+        .unwrap()
+        .get(0)
+}
+
+/// M2 2.3 (item 4), 2.5: an item's seed names its group and database from
+/// its open head; its token is the record's, the greater of the item's
+/// epoch and its group's seat epoch, under the record's generation; a seed
+/// again at a greater epoch raises the item's, never lowers it.
+#[test]
+fn an_items_token_is_the_greater_of_its_epoch_and_its_seats_under_the_generation() {
+    let (url, _store) = store_at("own_item_token");
+    let mut record = client(&url);
+    seed(&mut record, "bor", 2, 0, 4).unwrap();
+    seed(&mut record, "bor", 2, 1, 9).unwrap();
+    let p1 = item("bor", "P1");
+    assert_eq!(
+        assignment::now(&mut record, &p1).unwrap(),
+        None,
+        "no row yet"
+    );
+
+    assert_eq!(assignment::seed(&mut record, &p1, 1, 0, 5).unwrap(), 5);
+    let token = |epoch| Token {
+        generation: 1,
+        epoch,
+    };
+    assert_eq!(
+        assignment::now(&mut record, &p1).unwrap(),
+        Some(Assigned {
+            writer_group: 1,
+            database: Some(0),
+            moving_to: None,
+            token: token(9),
+        }),
+        "the seat's epoch is the greater"
+    );
+    assert_eq!(assignment::seed(&mut record, &p1, 1, 0, 12).unwrap(), 12);
+    assert_eq!(
+        assignment::now(&mut record, &p1).unwrap().unwrap().token,
+        token(12),
+        "the item's epoch is the greater now"
+    );
+    assert_eq!(
+        assignment::seed(&mut record, &p1, 1, 0, 7).unwrap(),
+        12,
+        "a seed never lowers"
+    );
+    assert_eq!(
+        assignment::now(&mut record, &p1).unwrap().unwrap().token,
+        token(12)
+    );
+}
+
+/// M2 2.5: each epoch seeded at the greatest of the item's head epochs
+/// across databases, and the record's sequence started past it, so the
+/// next epoch minted is above every head; a pointer head reported by
+/// another database raises nothing.
+#[test]
+fn a_seed_keeps_the_greatest_epoch_across_databases_and_moves_the_sequence_past_it() {
+    let (url, _store) = store_at("own_item_sequence");
+    let mut record = client(&url);
+    seed(&mut record, "lake", 1, 0, 2).unwrap();
+    let range = item("lake", "prices/0-32767");
+    assignment::seed(&mut record, &range, 0, 1, 41).unwrap();
+    assert_eq!(
+        assignment::seed(&mut record, &range, 0, 0, -1).unwrap(),
+        41,
+        "a pointer head in database 0 raises nothing"
+    );
+    assert!(minted_last(&mut record) >= 41, "the sequence is past 41");
+    let next: i64 = record
+        .query_one("SELECT nextval('ownership_epoch')", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        next > 41,
+        "the next epoch minted ({next}) is above the head"
+    );
+    let assigned = assignment::now(&mut record, &range).unwrap().unwrap();
+    assert_eq!((assigned.writer_group, assigned.database), (0, Some(1)));
+}
+
+/// M2 2.5: a pointer head (epoch -1) with no open head anywhere stops the
+/// migration with a named refusal, decided by the store's last container
+/// once every database has seeded; an open head found by a later
+/// database's seed names the item's database, and the check passes.
+#[test]
+fn a_pointer_head_with_no_open_head_anywhere_stops_the_seed_by_name() {
+    let (url, _store) = store_at("own_item_pointer");
+    let mut record = client(&url);
+    seed(&mut record, "bor", 2, 0, 3).unwrap();
+    seed(&mut record, "bor", 2, 1, 3).unwrap();
+    let p2 = item("bor", "P2");
+    assert_eq!(assignment::seed(&mut record, &p2, 1, 0, -1).unwrap(), 0);
+    let refused = meridian_changes::seat::check_seed(&mut record, "bor")
+        .expect_err("a pointer head and no open head anywhere");
+    assert!(
+        refused.starts_with(SEED_REFUSED) && refused.contains("P2"),
+        "{refused}"
+    );
+
+    assignment::seed(&mut record, &p2, 1, 1, 6).unwrap();
+    meridian_changes::seat::check_seed(&mut record, "bor").expect("its open head was seeded");
+    let assigned = assignment::now(&mut record, &p2).unwrap().unwrap();
+    assert_eq!((assigned.writer_group, assigned.database), (1, Some(1)));
+    assert_eq!(assigned.token.epoch, 6);
+}
+
+/// M2 2.5, 4.7 step 5's rule at the seed: exactly one open head, where the
+/// record names it. An open head in another database than the record's is
+/// refused by name and changes nothing: a seed never guesses which owns it.
+#[test]
+fn an_open_head_in_another_database_than_the_records_is_refused_by_name() {
+    let (url, _store) = store_at("own_item_two_open");
+    let mut record = client(&url);
+    seed(&mut record, "bor", 1, 0, 2).unwrap();
+    let p0 = item("bor", "P0");
+    assignment::seed(&mut record, &p0, 0, 0, 3).unwrap();
+    let before = last_change(&mut record);
+    let refused = assignment::seed(&mut record, &p0, 0, 1, 4).expect_err("two open heads");
+    assert!(
+        refused.starts_with(SEED_REFUSED)
+            && refused.contains("database 1")
+            && refused.contains("database 0"),
+        "{refused}"
+    );
+    assert_eq!(last_change(&mut record), before, "nothing recorded");
+    let assigned = assignment::now(&mut record, &p0).unwrap().unwrap();
+    assert_eq!((assigned.database, assigned.token.epoch), (Some(0), 3));
+}
+
+/// M2 2.5 ("re-runnable") and 4.3 step 4 ("a shape change moves nothing by
+/// itself"): a seed run again after the store's count was raised -- its
+/// heads naming no group now fall to another group by rendezvous at the
+/// new count -- keeps the group and database the record names, and takes
+/// the greater epoch again.
+#[test]
+fn a_seed_run_again_at_a_new_count_keeps_the_records_group() {
+    let (url, _store) = store_at("own_item_rerun");
+    let mut record = client(&url);
+    seed(&mut record, "bor", 1, 0, 2).unwrap();
+    let p3 = item("bor", "P3");
+    assignment::seed(&mut record, &p3, 0, 0, 5).unwrap();
+    seed(&mut record, "bor", 2, 0, 2).unwrap();
+    seed(&mut record, "bor", 2, 1, 2).unwrap();
+    assert_eq!(assignment::seed(&mut record, &p3, 1, 0, 8).unwrap(), 8);
+    let assigned = assignment::now(&mut record, &p3).unwrap().unwrap();
+    assert_eq!(
+        (
+            assigned.writer_group,
+            assigned.database,
+            assigned.token.epoch
+        ),
+        (0, Some(0), 8),
+        "the record's group kept, the greater epoch taken"
+    );
+}
+
+/// M2 2.4, 2.5: each row an item's seed makes or raises leaves one change
+/// row, cause `seed`; a seed that changes nothing leaves none.
+#[test]
+fn each_item_the_seed_makes_or_raises_leaves_one_change_row() {
+    let (url, _store) = store_at("own_item_changes");
+    let mut record = client(&url);
+    seed(&mut record, "lake", 1, 0, 1).unwrap();
+    let control = item("lake", "control");
+    let before = last_change(&mut record);
+    assignment::seed(&mut record, &control, 0, 0, 3).unwrap();
+    assignment::seed(&mut record, &control, 0, 0, 3).unwrap();
+    assignment::seed(&mut record, &control, 0, 0, 5).unwrap();
+    let dataset = item("lake", "quotes");
+    assignment::seed(&mut record, &dataset, 0, 1, -1).unwrap();
+    assignment::seed(&mut record, &dataset, 0, 0, 2).unwrap();
+    assert_eq!(
+        changed_after(&mut record, before),
+        vec![
+            (
+                "assignment:lake/control".to_string(),
+                None,
+                "0/0@3".to_string(),
+                "seed".to_string()
+            ),
+            (
+                "assignment:lake/control".to_string(),
+                Some("0/0@3".to_string()),
+                "0/0@5".to_string(),
+                "seed".to_string()
+            ),
+            (
+                "assignment:lake/quotes".to_string(),
+                Some("0/none@0".to_string()),
+                "0/0@2".to_string(),
+                "seed".to_string()
+            ),
+        ]
+    );
+}
+
+/// A seed refused writes nothing: no shape for the store yet (its seats
+/// are seeded first), a group past the count, no epoch, an epoch at the
+/// ceiling (M2 3.1).
+#[test]
+fn an_items_seed_refused_writes_nothing() {
+    let (url, _store) = store_at("own_item_refused");
+    let mut record = client(&url);
+    let p0 = item("bor", "P0");
+    let refused = assignment::seed(&mut record, &p0, 0, 0, 1).expect_err("no shape");
+    assert!(
+        refused.starts_with(SEED_REFUSED) && refused.contains("no shape"),
+        "{refused}"
+    );
+    seed(&mut record, "bor", 2, 0, 1).unwrap();
+    let before = last_change(&mut record);
+    for (group, epoch, said) in [
+        (2, 1, "writer group 2"),
+        (0, -2, "no epoch"),
+        (0, i64::MAX, "ceiling"),
+    ] {
+        let refused = assignment::seed(&mut record, &p0, group, 0, epoch).expect_err(said);
+        assert!(
+            refused.starts_with(SEED_REFUSED) && refused.contains(said),
+            "{said}: {refused}"
+        );
+    }
+    assert_eq!(last_change(&mut record), before, "nothing recorded");
+    assert_eq!(assignment::now(&mut record, &p0).unwrap(), None);
+}

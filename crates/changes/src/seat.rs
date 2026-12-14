@@ -332,14 +332,20 @@ pub fn seed(client: &mut postgres::Client, seat: &Seat, epoch: i64) -> Result<u6
 
 /// Check `store`'s seed, once every one of its databases has seeded (M2
 /// 2.5; `ownership_check_seed`): refused by name where a seat is still at
-/// 0 -- a pointer head reported in some database ([`seed`] at -1) and no
-/// open head seeded anywhere.
+/// 0, or an item has no database -- a pointer head reported in some
+/// database ([`seed`] or [`crate::assignment::seed`] at -1) and no open
+/// head seeded anywhere.
 pub fn check_seed(client: &mut postgres::Client, store: &str) -> Result<(), String> {
     client
         .query_one("SELECT ownership_check_seed($1)", &[&store])
         .map(|_| ())
         .map_err(|failed| match failed.as_db_error() {
-            Some(db) if db.message().starts_with(SEED_REFUSED) => db.message().to_string(),
+            Some(db)
+                if db.message().starts_with(SEED_REFUSED)
+                    || db.message().starts_with(crate::assignment::SEED_REFUSED) =>
+            {
+                db.message().to_string()
+            }
             _ => format!(
                 "the check of {store}'s seed (SELECT ownership_check_seed): {}",
                 said(&failed)

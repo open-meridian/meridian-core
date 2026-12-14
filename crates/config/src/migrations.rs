@@ -268,6 +268,13 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0040_takeover_token.sql"),
         then: None,
     },
+    // The record's items (M2 2.2, 2.3, 2.5; v32 item 1).
+    Migration {
+        version: 41,
+        name: "ownership_items",
+        sql: include_str!("../migrations/0041_ownership_items.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account

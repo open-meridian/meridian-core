@@ -801,6 +801,34 @@ fn a_seat_holders_login_takes_its_own_stores_seats_only() {
     assert!(token.epoch > 3, "{token:?}");
 }
 
+/// M2 2.1 ("functions that check the login"), 2.5: a seat holder's login
+/// seeds its own store's items only. The instrument store's login cannot
+/// seed the book's partition; the book's seeds it.
+#[test]
+fn a_seat_holders_login_seeds_its_own_stores_items_only() {
+    use meridian_changes::assignment::{now, seed, Item, SEED_REFUSED};
+    let deployed = deployed("items");
+    let seat = meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let mut book = deployed.login("meridian_bor", SERVING_PASSWORD);
+    meridian_changes::seat::seed(&mut book, &seat, 3).expect("the book seeds its own seat");
+    let p0 = Item {
+        store: "bor".into(),
+        item: "P0".into(),
+    };
+    let mut instrument = deployed.login("meridian_instrument", SERVING_PASSWORD);
+    let refused = seed(&mut instrument, &p0, 0, 0, 4).expect_err("another store's item");
+    assert!(
+        refused.starts_with(SEED_REFUSED) && refused.contains("meridian_instrument"),
+        "{refused}"
+    );
+    assert_eq!(now(&mut book, &p0).unwrap(), None, "nothing seeded");
+    assert_eq!(seed(&mut book, &p0, 0, 0, 4).expect("its own"), 4);
+}
+
 /// The rights every login and PUBLIC hold on the ownership record's
 /// objects (`kind`, `object`, the right), where they are not the expected
 /// row's: no grantee but the owner holds a right on its tables or its

@@ -1,0 +1,262 @@
+-- The record's items (M2 2.2, 2.3, 2.5; v32 item 1, the
+-- 2026-12-14 consensus on B2's question 1). A data migration's functions:
+-- a read-only review precedes the stage's first CI (M2 2.5).
+--
+-- What it adds:
+-- - `ownership_assignment` (M2 2.2, the spec's word): per item (a book
+--   partition, a lake dataset or range, a store's `control`), its store,
+--   writer group, database, epoch and state (`open`, or `moving` with the
+--   move's target group and database), and `parent` for a split range's
+--   lineage. No table of group -> database: the item's row names its
+--   database (A11).
+-- - `ownership_seed_assignment(store, item, writer_group, database, epoch)`:
+--   run by a store's `migrate`, once per item and database, after its
+--   seats' seed (M2 2.5). An open head in `database` at `epoch` names the
+--   item's group and database where the record names none yet; where it
+--   does, the record's are kept (a count changes nothing by itself, 4.3
+--   step 4) and an open head in another database is refused by name: one
+--   open head, where the record names it, is never guessed between. The
+--   epoch is raised to the greater, and the record's sequence moved past
+--   it, as a seat's seed does. Re-runnable: it only ever raises. -1 says
+--   a pointer head in that database and no open head there: the row made
+--   with no database, nothing raised, for the check to decide.
+-- - `ownership_check_seed(store)` (0039's, made again): also refuses by
+--   name an item no database seeded an open head for.
+-- - `ownership_item_now(store, item)`: the item's group, database, state,
+--   the move's target, and its token `(generation, greatest(the item's
+--   epoch, its group's seat epoch))`, computed here in one call under the
+--   rows' shared locks (M2 2.3: the record's answer is the only source of
+--   a token; a member never combines parts it cached at different times).
+-- A seat holder's login seeds only its own store's items. The owner and
+-- the migrate's login are not refused by login, as 0039's functions are
+-- not.
+--
+-- Same rules as 0038's and 0039's: SECURITY DEFINER, search path pinned to
+-- this schema with pg_temp last, REVOKE FROM PUBLIC; each serving
+-- migrate's narrowing grants EXECUTE to the seat holders' logins and takes
+-- back any right on the new tables (0038's known gap holds for them until
+-- then). The seed holds the generation's row FOR UPDATE across its read of
+-- the sequence and its setval (0036's rule).
+
+CREATE TABLE ownership_assignment (
+    store           text    NOT NULL CHECK (store <> ''),
+    item            text    NOT NULL CHECK (item <> ''),
+    writer_group    integer NOT NULL CHECK (writer_group >= 0),
+    -- None only between a seed that found a pointer head alone and one
+    -- that found the open head; the check refuses it (M2 2.5).
+    database        integer CHECK (database >= 0),
+    epoch           bigint  NOT NULL DEFAULT 0 CHECK (epoch >= 0),
+    state           text    NOT NULL DEFAULT 'open' CHECK (state IN ('open', 'moving')),
+    target_group    integer CHECK (target_group >= 0),
+    target_database integer CHECK (target_database >= 0),
+    parent          text,
+    PRIMARY KEY (store, item),
+    CHECK ((state = 'moving') = (target_group IS NOT NULL)),
+    CHECK ((target_group IS NULL) = (target_database IS NULL)),
+    CHECK (state = 'open' OR database IS NOT NULL)
+);
+
+DO $do$
+BEGIN
+    EXECUTE
+        'CREATE FUNCTION ownership_seed_assignment(store text, item text, writer_group integer,
+                                                   database integer, epoch bigint)
+         RETURNS bigint
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    counted     integer;
+    held_group  integer;
+    held_in     integer;
+    held_at     bigint;
+    raised      bigint;
+    minted_last bigint;
+    called      boolean;
+    sequence    bigint;
+BEGIN
+    IF store IS NULL OR store = '' THEN
+        RAISE EXCEPTION 'item seed refused: a seed names its store';
+    END IF;
+    IF item IS NULL OR item = '' THEN
+        RAISE EXCEPTION 'item seed refused: a seed of % names its item', store;
+    END IF;
+    IF session_user::text IN ('meridian_lake', 'meridian_bor', 'meridian_instrument',
+                              'meridian_street', 'meridian_conductor')
+       AND session_user::text <> 'meridian_' || store THEN
+        RAISE EXCEPTION 'item seed refused: % seeds % items only, not %''s',
+            session_user, substr(session_user::text, 10), store;
+    END IF;
+    IF database IS NULL OR database < 0 THEN
+        RAISE EXCEPTION 'item seed refused: %''s item % names no database (read %)',
+            store, item, coalesce(database::text, 'none');
+    END IF;
+    IF epoch IS NULL OR epoch < -1 THEN
+        RAISE EXCEPTION 'item seed refused: %''s item % has no epoch to seed from (read %)',
+            store, item, coalesce(epoch::text, 'none');
+    END IF;
+    -- M2 3.1: never at the ceiling (0039's reason).
+    IF epoch >= 9223372036854775807 THEN
+        RAISE EXCEPTION 'item seed refused: %''s item % would put the record''s epoch at %, at the ceiling 9223372036854775807; an epoch never wraps',
+            store, item, epoch;
+    END IF;
+
+    -- The generation's row first, as 0039's seed holds it: no mint falls
+    -- between the sequence's read and its setval below.
+    PERFORM 1 FROM ownership_generation g FOR UPDATE;
+
+    -- The store's count, which its seats' seed recorded first.
+    SELECT s.writer_groups INTO counted FROM ownership_shape s WHERE s.store = store FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'item seed refused: the record has no shape for %; its seats are seeded first',
+            store;
+    END IF;
+
+    SELECT a.writer_group, a.database, a.epoch INTO held_group, held_in, held_at
+      FROM ownership_assignment a WHERE a.store = store AND a.item = item FOR UPDATE;
+    IF FOUND AND held_in IS NOT NULL THEN
+        -- The record names the item's group and database already: they are
+        -- kept, whatever group the head names now (a count changes nothing
+        -- by itself, M2 4.3 step 4). An open head elsewhere is refused.
+        IF epoch <> -1 AND held_in <> database THEN
+            RAISE EXCEPTION 'item seed refused: %''s item % has an open head in database %, and the record holds it in database %: a seed never guesses which owns it',
+                store, item, database, held_in;
+        END IF;
+    ELSE
+        -- The group the head names, else its rendezvous owner at the count
+        -- (the caller's): within the count the record holds.
+        IF writer_group IS NULL OR writer_group < 0 OR writer_group >= counted THEN
+            RAISE EXCEPTION 'item seed refused: %''s item % names writer group %, and % has % writer groups',
+                store, item, coalesce(writer_group::text, 'none'), store, counted;
+        END IF;
+        IF NOT FOUND THEN
+            -- -1: a pointer head here and no open head here. Its open head
+            -- can be in a database a later container seeds; the row is made
+            -- with no database, for ownership_check_seed to decide (M2 2.5).
+            INSERT INTO ownership_assignment (store, item, writer_group, database, epoch)
+            VALUES (store, item, writer_group, CASE WHEN epoch = -1 THEN NULL ELSE database END,
+                    greatest(epoch, 0));
+            held_at := 0;
+        ELSIF epoch <> -1 THEN
+            UPDATE ownership_assignment a
+               SET writer_group = writer_group, database = database,
+                   epoch = greatest(a.epoch, epoch)
+             WHERE a.store = store AND a.item = item;
+        END IF;
+        IF epoch <> -1 THEN
+            -- The open head names the item's group and database.
+            UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+             RETURNING h.last_sequence INTO STRICT sequence;
+            INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+            VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
+                    CASE WHEN held_group IS NULL THEN NULL ELSE held_group || '/none@' || held_at END,
+                    writer_group || '/' || database || '@' || greatest(held_at, epoch),
+                    session_user, 'seed');
+            held_group := writer_group;
+            held_in := database;
+            held_at := greatest(held_at, epoch);
+        END IF;
+    END IF;
+
+    IF epoch = -1 THEN
+        RETURN held_at;
+    END IF;
+
+    -- The epoch the greater; the group and database the record's.
+    raised := greatest(held_at, epoch);
+    IF raised > held_at THEN
+        UPDATE ownership_assignment a SET epoch = raised
+         WHERE a.store = store AND a.item = item;
+        UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+         RETURNING h.last_sequence INTO STRICT sequence;
+        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+        VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
+                held_group || '/' || held_in || '@' || held_at,
+                held_group || '/' || held_in || '@' || raised, session_user, 'seed');
+    END IF;
+
+    -- The sequence past the epoch, its value set again where it was
+    -- called, so it is in the WAL (0039's reasons, PR CI 49152927795).
+    SELECT e.last_value, e.is_called INTO STRICT minted_last, called FROM ownership_epoch e;
+    IF called THEN
+        PERFORM setval('ownership_epoch', greatest(epoch, minted_last), true);
+    ELSIF epoch >= minted_last THEN
+        PERFORM setval('ownership_epoch', epoch, true);
+    END IF;
+
+    RETURN raised;
+END
+$body$);
+
+    EXECUTE
+        'CREATE OR REPLACE FUNCTION ownership_check_seed(store text)
+         RETURNS void
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    unseeded integer;
+    no_open  text;
+BEGIN
+    IF session_user::text IN ('meridian_lake', 'meridian_bor', 'meridian_instrument',
+                              'meridian_street', 'meridian_conductor')
+       AND session_user::text <> 'meridian_' || store THEN
+        RAISE EXCEPTION 'seat seed refused: % closes % seeds only, not %''s',
+            session_user, substr(session_user::text, 10), store;
+    END IF;
+    SELECT min(s.writer_group) INTO unseeded
+      FROM ownership_seat s WHERE s.store = store AND s.epoch = 0;
+    IF unseeded IS NOT NULL THEN
+        RAISE EXCEPTION 'seat seed refused: %''s writer group % holds a pointer head and no open head anywhere: no database seeded it; a pointer head with no open head anywhere stops the migration',
+            store, unseeded;
+    END IF;
+    SELECT min(a.item) INTO no_open
+      FROM ownership_assignment a WHERE a.store = store AND a.database IS NULL;
+    IF no_open IS NOT NULL THEN
+        RAISE EXCEPTION 'item seed refused: %''s item % has a pointer head and no open head anywhere: no database seeded it; a pointer head with no open head anywhere stops the migration',
+            store, no_open;
+    END IF;
+END
+$body$);
+
+    EXECUTE
+        'CREATE FUNCTION ownership_item_now(store text, item text,
+                                            OUT writer_group integer, OUT database integer,
+                                            OUT state text, OUT target_group integer,
+                                            OUT target_database integer,
+                                            OUT generation integer, OUT epoch bigint)
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    item_at bigint;
+    seat_at bigint;
+BEGIN
+    -- The generation, the item and its group's seat, each FOR SHARE in a
+    -- raise's and a take's order: a raise, a take or a move in flight is
+    -- waited for, and what it committed is what the token is made of.
+    SELECT g.generation INTO STRICT generation FROM ownership_generation g FOR SHARE;
+    SELECT a.writer_group, a.database, a.state, a.target_group, a.target_database, a.epoch
+      INTO writer_group, database, state, target_group, target_database, item_at
+      FROM ownership_assignment a WHERE a.store = store AND a.item = item FOR SHARE;
+    IF NOT FOUND THEN
+        epoch := 0;
+        RETURN;
+    END IF;
+    SELECT s.epoch INTO seat_at
+      FROM ownership_seat s WHERE s.store = store AND s.writer_group = writer_group FOR SHARE;
+    epoch := greatest(item_at, coalesce(seat_at, 0));
+END
+$body$);
+END
+$do$;
+
+REVOKE ALL ON FUNCTION ownership_seed_assignment(text, text, integer, integer, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_check_seed(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_item_now(text, text) FROM PUBLIC;

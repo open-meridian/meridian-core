@@ -37,6 +37,7 @@ use meridian_bus::Bus;
 pub use meridian_domain::v1::{Change, ReadChangesReply, ReadChangesRequest};
 use prost::Message;
 
+pub mod assignment;
 pub mod busy;
 pub mod captured;
 #[cfg(feature = "scratch")]
