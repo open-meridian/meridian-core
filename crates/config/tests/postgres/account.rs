@@ -172,3 +172,67 @@ fn the_accounts_seed_takes_a_batch_in_one_call() {
         Some("P2")
     );
 }
+
+/// M2 2.4 (T14), the 2026-12-14 consensus on the rows plan: every row a
+/// seed writes is marked backfilled, an account's with its open entry's
+/// time as its valid time and none (a gap) where the journals keep none;
+/// a first placement's is not. A reader of the history reads the rows not
+/// backfilled by their own index, never paging through the seeded ones.
+#[test]
+fn a_seeds_rows_are_marked_backfilled_with_their_valid_time() {
+    use meridian_changes::account::{self, Placed};
+    let (url, _store) = store_at("own_account_backfill");
+    let mut record = client(&url);
+    book_partitions(&mut record, &["P0", "P1"]);
+    let before = last_change(&mut record);
+    let placed = vec![
+        Placed {
+            account: "ACC-OPENED".into(),
+            partition: "P1".into(),
+            valid_from_ns: Some(1_700_000_000_000_000_000),
+        },
+        Placed {
+            account: "ACC-CLOSED".into(),
+            partition: "P0".into(),
+            valid_from_ns: None,
+        },
+    ];
+    assert_eq!(account::seed_valid_from(&mut record, &placed).unwrap(), 2);
+    assert_eq!(account::place(&mut record, "ACC-NEW", "P0").unwrap(), "P0");
+    let rows: Vec<(String, String, bool, Option<i64>)> = record
+        .query(
+            "SELECT what, cause, backfilled, valid_from_ns FROM ownership_change
+              WHERE sequence > $1 ORDER BY sequence",
+            &[&before],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("account:ACC-CLOSED".into(), "seed".into(), true, None),
+            (
+                "account:ACC-OPENED".into(),
+                "seed".into(),
+                true,
+                Some(1_700_000_000_000_000_000)
+            ),
+            ("account:ACC-NEW".into(), "first-placement".into(), false, None),
+        ]
+    );
+    let indexed: bool = record
+        .query_one(
+            "SELECT pg_get_expr(i.indpred, i.indrelid) = '(NOT backfilled)'
+               FROM pg_index i
+               JOIN pg_class c ON c.oid = i.indexrelid
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema()
+                AND c.relname = 'ownership_change_not_backfilled'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(indexed, "the history's read of rows not backfilled has its index");
+}

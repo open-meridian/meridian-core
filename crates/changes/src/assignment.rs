@@ -85,7 +85,8 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
 /// the greater and the record's sequence moved past it. Answers the item's
 /// epoch after. `epoch` -1 -- a pointer head in that database and no open
 /// head there -- raises nothing: [`crate::seat::check_seed`] decides across
-/// the store's databases.
+/// the store's databases. Its change rows carry no valid time:
+/// [`seed_valid_from`] gives one.
 pub fn seed(
     client: &mut postgres::Client,
     item: &Item,
@@ -93,12 +94,26 @@ pub fn seed(
     database: u32,
     epoch: i64,
 ) -> Result<u64, String> {
+    seed_valid_from(client, item, writer_group, database, epoch, None)
+}
+
+/// [`seed`], each change row it writes marked backfilled with
+/// `valid_from_ns` as its valid time: the time of the takeover that raised
+/// the head to `epoch`, where the store keeps one (M2 2.4; none is a gap).
+pub fn seed_valid_from(
+    client: &mut postgres::Client,
+    item: &Item,
+    writer_group: u32,
+    database: u32,
+    epoch: i64,
+    valid_from_ns: Option<i64>,
+) -> Result<u64, String> {
     let group = i32::try_from(writer_group).unwrap_or(i32::MAX);
     let database = i32::try_from(database).unwrap_or(i32::MAX);
     client
         .query_one(
-            "SELECT ownership_seed_assignment($1, $2, $3, $4, $5)",
-            &[&item.store, &item.item, &group, &database, &epoch],
+            "SELECT ownership_seed_assignment($1, $2, $3, $4, $5, $6)",
+            &[&item.store, &item.item, &group, &database, &epoch, &valid_from_ns],
         )
         .and_then(|row| row.try_get::<_, i64>(0))
         .map(|seeded| u64::try_from(seeded).unwrap_or_default())

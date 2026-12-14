@@ -9,9 +9,9 @@
 --   move's target group and database), and `parent` for a split range's
 --   lineage. No table of group -> database: the item's row names its
 --   database (A11).
--- - `ownership_seed_assignment(store, item, writer_group, database, epoch)`:
---   run by a store's `migrate`, once per item and database, after its
---   seats' seed (M2 2.5). An open head in `database` at `epoch` names the
+-- - `ownership_seed_assignment(store, item, writer_group, database, epoch,
+--   valid_from_ns)`: run by a store's `migrate`, once per item and
+--   database, after its seats' seed (M2 2.5). An open head in `database` at `epoch` names the
 --   item's group and database where the record names none yet; where it
 --   does, the record's are kept (a count changes nothing by itself, 4.3
 --   step 4) and an open head in another database is refused by name: one
@@ -29,8 +29,8 @@
 --   a token; a member never combines parts it cached at different times).
 -- - `ownership_account` (M2 2.2, 4.5): per account, its partition. An
 --   index: the journals' close and open entries are the source.
--- - `ownership_seed_accounts(account_ids, partitions)`: the accounts' rows
---   from the book's journals (M2 2.5), set-based, one change row per row it
+-- - `ownership_seed_accounts(account_ids, partitions, valid_from_ns)`: the
+--   accounts' rows from the book's journals (M2 2.5), set-based, one change row per row it
 --   makes. Re-runnable: an account the record places already keeps its
 --   row; one the journals place elsewhere, one open in two partitions and
 --   one in a partition the record holds no book item for are refused by
@@ -43,6 +43,15 @@
 -- - `ownership_account_now(account_id)`: the account's partition, or none:
 --   the read on a member's cache miss, never per act (4.5).
 --
+-- - `ownership_change` gains `backfilled` and `valid_from_ns` (M2 2.4's
+--   backfill, T14): every row a seed writes is marked backfilled, its record
+--   time its own (`at`) and its valid time the store's where one is kept --
+--   an item's from the takeover that raised its epoch
+--   (`*_writer_took_over`), an account's from its open entry in the journal
+--   -- and none (a gap) where none is. A reader of the history reads `WHERE
+--   NOT backfilled` by its own index, so 100k seeded accounts' rows are
+--   never paged through.
+--
 -- A seat holder's login seeds only its own store's items, and only the
 -- book's login writes account rows (M2 2.1, A12). The owner and the
 -- migrate's login are not refused by login, as 0039's functions are not.
@@ -53,6 +62,12 @@
 -- back any right on the new tables (0038's known gap holds for them until
 -- then). The seed holds the generation's row FOR UPDATE across its read of
 -- the sequence and its setval (0036's rule).
+
+ALTER TABLE ownership_change
+    ADD COLUMN backfilled    boolean NOT NULL DEFAULT false,
+    ADD COLUMN valid_from_ns bigint;
+CREATE INDEX ownership_change_not_backfilled ON ownership_change (sequence)
+    WHERE NOT backfilled;
 
 CREATE TABLE ownership_assignment (
     store           text    NOT NULL CHECK (store <> ''),
@@ -76,7 +91,8 @@ DO $do$
 BEGIN
     EXECUTE
         'CREATE FUNCTION ownership_seed_assignment(store text, item text, writer_group integer,
-                                                   database integer, epoch bigint)
+                                                   database integer, epoch bigint,
+                                                   valid_from_ns bigint)
          RETURNS bigint
          LANGUAGE plpgsql
          SECURITY DEFINER
@@ -137,7 +153,7 @@ BEGIN
         -- kept, whatever group the head names now (a count changes nothing
         -- by itself, M2 4.3 step 4). An open head elsewhere is refused.
         IF epoch <> -1 AND held_in <> database THEN
-            RAISE EXCEPTION 'item seed refused: %''s item % has an open head in database %, and the record holds it in database %: a seed never guesses which owns it',
+            RAISE EXCEPTION 'item seed refused: %''s item % has an open head in database %, and the record holds it in database %: a seed never guesses which owns it. Nothing is written and the upgrade stops here, before the store serves. Next: restore the backup taken before this upgrade (`meridian restore`) to run the release before, and report this message with the item''s head row in both databases: one is a copy a move left behind',
                 store, item, database, held_in;
         END IF;
     ELSE
@@ -165,11 +181,12 @@ BEGIN
             -- The open head names the item's group and database.
             UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
              RETURNING h.last_sequence INTO STRICT sequence;
-            INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+            INSERT INTO ownership_change (sequence, at, what, was, became, who, cause,
+                                          backfilled, valid_from_ns)
             VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
                     CASE WHEN held_group IS NULL THEN NULL ELSE held_group || '/none@' || held_at END,
                     writer_group || '/' || database || '@' || greatest(held_at, epoch),
-                    session_user, 'seed');
+                    session_user, 'seed', true, valid_from_ns);
             held_group := writer_group;
             held_in := database;
             held_at := greatest(held_at, epoch);
@@ -187,10 +204,12 @@ BEGIN
          WHERE a.store = store AND a.item = item;
         UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
          RETURNING h.last_sequence INTO STRICT sequence;
-        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause,
+                                      backfilled, valid_from_ns)
         VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
                 held_group || '/' || held_in || '@' || held_at,
-                held_group || '/' || held_in || '@' || raised, session_user, 'seed');
+                held_group || '/' || held_in || '@' || raised, session_user, 'seed', true,
+                valid_from_ns);
     END IF;
 
     -- The sequence past the epoch, its value set again where it was
@@ -273,7 +292,8 @@ $body$);
 END
 $do$;
 
-REVOKE ALL ON FUNCTION ownership_seed_assignment(text, text, integer, integer, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_seed_assignment(text, text, integer, integer, bigint, bigint)
+    FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_check_seed(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_item_now(text, text) FROM PUBLIC;
 
@@ -286,7 +306,8 @@ CREATE TABLE ownership_account (
 DO $do$
 BEGIN
     EXECUTE
-        'CREATE FUNCTION ownership_seed_accounts(account_ids text[], partitions text[])
+        'CREATE FUNCTION ownership_seed_accounts(account_ids text[], partitions text[],
+                                                 valid_from_ns bigint[])
          RETURNS bigint
          LANGUAGE plpgsql
          SECURITY DEFINER
@@ -306,10 +327,12 @@ BEGIN
             session_user;
     END IF;
     IF account_ids IS NULL OR partitions IS NULL
-       OR cardinality(account_ids) <> cardinality(partitions) THEN
-        RAISE EXCEPTION 'account seed refused: % accounts and % partitions; each account names its partition',
+       OR cardinality(account_ids) <> cardinality(partitions)
+       OR cardinality(account_ids) <> coalesce(cardinality(valid_from_ns), -1) THEN
+        RAISE EXCEPTION 'account seed refused: % accounts, % partitions and % valid times; each account names its partition and its valid time (none for a gap)',
             coalesce(cardinality(account_ids)::text, 'no'),
-            coalesce(cardinality(partitions)::text, 'no');
+            coalesce(cardinality(partitions)::text, 'no'),
+            coalesce(cardinality(valid_from_ns)::text, 'no');
     END IF;
     SELECT x.account_id INTO named FROM unnest(account_ids, partitions) AS x(account_id, partition)
      WHERE x.account_id IS NULL OR x.account_id = '' OR x.partition IS NULL OR x.partition = ''
@@ -342,11 +365,19 @@ BEGIN
           FROM unnest(account_ids, partitions) AS x(account_id, partition)
         ON CONFLICT ON CONSTRAINT ownership_account_pkey DO NOTHING
         RETURNING account_id, partition
+    ), given AS (
+        -- Each account's valid time: its open entry's, none where the
+        -- journals keep none (a gap, M2 2.4).
+        SELECT x.account_id, max(x.valid_from_ns) AS valid_from_ns
+          FROM unnest(account_ids, valid_from_ns) AS x(account_id, valid_from_ns)
+         GROUP BY x.account_id
     ), numbered AS (
-        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause,
+                                      backfilled, valid_from_ns)
         SELECT sequence + row_number() OVER (ORDER BY m.account_id), clock_timestamp(),
-               'account:' || m.account_id, NULL, m.partition, session_user, 'seed'
-          FROM made_rows m
+               'account:' || m.account_id, NULL, m.partition, session_user, 'seed', true,
+               g.valid_from_ns
+          FROM made_rows m JOIN given g ON g.account_id = m.account_id
         RETURNING 1
     )
     SELECT count(*) INTO made FROM numbered;
@@ -433,6 +464,6 @@ $body$);
 END
 $do$;
 
-REVOKE ALL ON FUNCTION ownership_seed_accounts(text[], text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_seed_accounts(text[], text[], bigint[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_place_account(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_account_now(text) FROM PUBLIC;

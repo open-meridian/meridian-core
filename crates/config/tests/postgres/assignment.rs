@@ -152,6 +152,8 @@ fn a_pointer_head_with_no_open_head_anywhere_stops_the_seed_by_name() {
 /// M2 2.5, 4.7 step 5's rule at the seed: exactly one open head, where the
 /// record names it. An open head in another database than the record's is
 /// refused by name and changes nothing: a seed never guesses which owns it.
+/// The refusal says what the operator does next (rule 1051; the 2026-12-14
+/// consensus on the rows plan).
 #[test]
 fn an_open_head_in_another_database_than_the_records_is_refused_by_name() {
     let (url, _store) = store_at("own_item_two_open");
@@ -164,7 +166,9 @@ fn an_open_head_in_another_database_than_the_records_is_refused_by_name() {
     assert!(
         refused.starts_with(SEED_REFUSED)
             && refused.contains("database 1")
-            && refused.contains("database 0"),
+            && refused.contains("database 0")
+            && refused.contains("Next: restore the backup taken before this upgrade")
+            && refused.contains("`meridian restore`"),
         "{refused}"
     );
     assert_eq!(last_change(&mut record), before, "nothing recorded");
@@ -267,4 +271,28 @@ fn an_items_seed_refused_writes_nothing() {
     }
     assert_eq!(last_change(&mut record), before, "nothing recorded");
     assert_eq!(assignment::now(&mut record, &p0).unwrap(), None);
+}
+
+/// M2 2.4 (T14): an item seed's change rows are marked backfilled, with the
+/// valid time of the takeover that raised the head, as its store keeps it.
+#[test]
+fn an_item_seeds_rows_are_marked_backfilled_with_the_takeovers_time() {
+    let (url, _store) = store_at("own_item_backfill");
+    let mut record = client(&url);
+    seed(&mut record, "lake", 1, 0, 3).unwrap();
+    let before = last_change(&mut record);
+    let dataset = item("lake", "prices");
+    assignment::seed_valid_from(&mut record, &dataset, 0, 0, 3, Some(42)).unwrap();
+    assignment::seed_valid_from(&mut record, &dataset, 0, 0, 7, None).unwrap();
+    let rows: Vec<(bool, Option<i64>)> = record
+        .query(
+            "SELECT backfilled, valid_from_ns FROM ownership_change WHERE sequence > $1
+              ORDER BY sequence",
+            &[&before],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(rows, vec![(true, Some(42)), (true, None)]);
 }

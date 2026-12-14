@@ -22,16 +22,40 @@ pub const PLACEMENT_REFUSED: &str = "account placement refused:";
 /// one the journals place elsewhere, one named twice in two partitions and
 /// one in a partition the record holds no book item for are refused by
 /// name, and nothing is written. Answers how many rows it made, each with
-/// its change row.
+/// its change row, marked backfilled with no valid time:
+/// [`seed_valid_from`] gives each one.
 pub fn seed(client: &mut postgres::Client, placed: &[(String, String)]) -> Result<u64, String> {
-    let (accounts, partitions): (Vec<&str>, Vec<&str>) = placed
+    let placed: Vec<Placed> = placed
         .iter()
-        .map(|(account, partition)| (account.as_str(), partition.as_str()))
-        .unzip();
+        .map(|(account, partition)| Placed {
+            account: account.clone(),
+            partition: partition.clone(),
+            valid_from_ns: None,
+        })
+        .collect();
+    seed_valid_from(client, &placed)
+}
+
+/// An account's place as the journals keep it: its partition, and the
+/// time of its open entry there -- its first entry where it never moved --
+/// none where the journals keep none (a move closed and not yet opened).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placed {
+    pub account: String,
+    pub partition: String,
+    pub valid_from_ns: Option<i64>,
+}
+
+/// [`seed`], each account's change row marked backfilled with its open
+/// entry's time as its valid time (M2 2.4, T14).
+pub fn seed_valid_from(client: &mut postgres::Client, placed: &[Placed]) -> Result<u64, String> {
+    let accounts: Vec<&str> = placed.iter().map(|one| one.account.as_str()).collect();
+    let partitions: Vec<&str> = placed.iter().map(|one| one.partition.as_str()).collect();
+    let valid: Vec<Option<i64>> = placed.iter().map(|one| one.valid_from_ns).collect();
     client
         .query_one(
-            "SELECT ownership_seed_accounts($1, $2)",
-            &[&accounts, &partitions],
+            "SELECT ownership_seed_accounts($1, $2, $3)",
+            &[&accounts, &partitions, &valid],
         )
         .and_then(|row| row.try_get::<_, i64>(0))
         .map(|made| u64::try_from(made).unwrap_or_default())
