@@ -962,6 +962,101 @@ async fn the_runtimes_components_may_only_touch_their_own_topics() {
     );
 }
 
+// ── The request subject's tail (M5 4.1, 4.2) ────────────────────────────────
+//
+// v32 B2: a request goes on `<topic>.<sender>.<owner>`, its sender the
+// credential's user, and an owner value is answered by the members serving it
+// alone; the grants admit a request under its credential's own sender alone.
+
+/// What the raw subscription saw next, as its subject.
+async fn subject_seen(subscription: &mut async_nats::Subscriber) -> Option<String> {
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(2), subscription.next())
+        .await
+        .ok()
+        .flatten()
+        .map(|message| message.subject.to_string())
+}
+
+#[tokio::test]
+async fn a_request_goes_on_its_tail_and_an_owner_is_answered_by_its_servers_alone() {
+    let topic = topic("query.owned");
+    let watching = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut seen = watching.subscribe(format!("{topic}.>")).await.unwrap();
+    let answer =
+        |by: &'static str| move |_| -> meridian_bus::HandlerReply { Ok((by.to_string(), vec![])) };
+    let owner = bus("owner-a").await;
+    owner.serve(&topic, answer("a"));
+    owner.serve_owner("g1", |_| true).unwrap();
+    let other = bus("owner-b").await;
+    other.serve(&topic, answer("b"));
+    settle().await;
+
+    // Unrouted, to `any`, under the asking credential's own user.
+    let asking = bus("asking-owned").await;
+    asking
+        .call(&topic, "meridian.test.Question", vec![], None, None)
+        .await
+        .expect("a member of the component answers `any`");
+    assert_eq!(
+        subject_seen(&mut seen).await.as_deref(),
+        Some(format!("{topic}.tests.any").as_str())
+    );
+
+    let asker = backend().await;
+    let ask = |to: &'static str| {
+        let (asker, topic) = (&asker, topic.clone());
+        async move {
+            asker
+                .request_to(&topic, to, envelope(to), Duration::from_secs(2))
+                .await
+        }
+    };
+    for _ in 0..8 {
+        let answered = ask("g1").await.expect("g1 is served");
+        assert_eq!(
+            answered.payload_type, "a",
+            "g1 answered by its holder alone"
+        );
+    }
+    assert_eq!(
+        subject_seen(&mut seen).await.as_deref(),
+        Some(format!("{topic}.tests.g1").as_str())
+    );
+    let unserved = ask("g2").await.expect_err("nobody serves g2");
+    assert!(matches!(unserved, BusError::NoHandler(_)), "{unserved:?}");
+
+    owner.leave_owner("g1");
+    settle().await;
+    let left = ask("g1").await.expect_err("g1 was left");
+    assert!(matches!(left, BusError::NoHandler(_)), "{left:?}");
+    ask("any").await.expect("`any` is still served");
+}
+
+/// Q2, condition 1: the runtime's shared credential sends a request under
+/// each of its four components' names, never under its own.
+#[tokio::test]
+async fn the_runtimes_credential_sends_a_request_as_its_components_and_not_as_itself() {
+    let row = "platform.config.query.read-plugin-catalogue";
+    let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut heard_as = listening.subscribe(format!("{row}.>")).await.unwrap();
+    settle().await;
+    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    for sender in ["runtime", "lake"] {
+        runtime
+            .publish(format!("{row}.{sender}.any"), sender.into())
+            .await
+            .unwrap();
+    }
+    runtime.flush().await.unwrap();
+    assert_eq!(
+        subject_seen(&mut heard_as).await.as_deref(),
+        Some(format!("{row}.lake.any").as_str()),
+        "the runtime's credential sent as itself, or not as the lake"
+    );
+    assert_eq!(subject_seen(&mut heard_as).await, None);
+}
+
 // ── Each credential's own inboxes ───────────────────────────────────────────
 //
 // v31a, item 2 (the access audit's S1): with `_INBOX.>` on every credential,
