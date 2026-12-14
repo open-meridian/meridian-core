@@ -225,6 +225,19 @@ impl Store for ReaderStore {
         self.primary.head_epoch()
     }
 
+    /// A reader holds no token (rules 6 and 7): absent, and its head
+    /// confirms nothing (review-b2-part1 F10).
+    fn token(&self) -> meridian_changes::token::Token {
+        meridian_changes::token::Token::default()
+    }
+
+    fn head_shows(
+        &self,
+        _held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        Ok(meridian_changes::held::Shown::Other)
+    }
+
     fn read_changes(
         &self,
         partition: &str,

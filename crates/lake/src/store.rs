@@ -1357,12 +1357,7 @@ pub trait Store: Send + Sync {
     /// The token this store's batches commit under, both parts (M2 3.1);
     /// absent before it adopted one. A store whose heads carry no
     /// generation answers its epoch at generation 0.
-    fn token(&self) -> meridian_changes::token::Token {
-        meridian_changes::token::Token {
-            generation: 0,
-            epoch: self.epoch(),
-        }
-    }
+    fn token(&self) -> meridian_changes::token::Token;
 
     /// Its writer group's head now, as its database says, compared with
     /// `held` in the statement that reads it: what M2 section 5 rule 5's
@@ -1372,15 +1367,7 @@ pub trait Store: Send + Sync {
     fn head_shows(
         &self,
         held: meridian_changes::token::Token,
-    ) -> Result<meridian_changes::held::Shown> {
-        Ok(meridian_changes::held::Shown::of(
-            meridian_changes::token::Token {
-                generation: 0,
-                epoch: self.head_epoch()?,
-            },
-            held,
-        ))
-    }
+    ) -> Result<meridian_changes::held::Shown>;
 
     /// Follow the database's timeline (contract v30, stage C; the
     /// resilience spec's section 3): on a new one the epoch raised as a

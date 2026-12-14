@@ -1242,6 +1242,28 @@ impl Store for MemoryStore {
         Ok(self.lock().epoch.max(1))
     }
 
+    /// No generation and no second member here: its epoch at generation 0,
+    /// written out, never a trait default (review-b2-part1 F10).
+    fn token(&self) -> meridian_changes::token::Token {
+        meridian_changes::token::Token {
+            generation: 0,
+            epoch: self.epoch(),
+        }
+    }
+
+    fn head_shows(
+        &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        Ok(meridian_changes::held::Shown::of(
+            meridian_changes::token::Token {
+                generation: 0,
+                epoch: self.head_epoch()?,
+            },
+            held,
+        ))
+    }
+
     fn read_changes(
         &self,
         partition: &str,
