@@ -19,8 +19,8 @@ of `make e2e-harness-check`.
   (v31a item 11; queue run 45395079443's agent-2 restart-looped while every
   ready wait passed).
 - e2e/cluster/image-load.sh: an image that never reached a node says that
-  node's container state (restarts, exit code, OOMKilled) and its log's last
-  200 lines (e2e/cluster/node-state.sh), as the watchdog's evidence does for
+  node's container state (restarts, exit code, OOMKilled) and its log's first
+  and last 200 lines (e2e/cluster/node-state.sh), as the watchdog's evidence does for
   every node (v31a item 11).
 - the Makefile's e2e-cluster-k3d: a failed run says every node container's
   state and its log's last 200 lines into .e2e-k3d-nodes.log before the
@@ -615,7 +615,7 @@ case "$1" in
   image) exit 0 ;;
   exec) echo "IMAGE TAG ID SIZE"; [ "$2" = k3d-c-agent-1 ] || echo "docker.io/library/app 1 x 1MB" ;;
   inspect) echo "running true, restarting false, restarts 3, last exit 137, OOMKilled true, started a, finished b" ;;
-  logs) for n in $(seq 1 250); do echo "line $n of $5"; done | tail -n "$4" ;;
+  logs) for n in $(seq 1 "${NODE_LOG_LINES:-250}"); do echo "line $n of $3"; done ;;
 esac
 """)
 
@@ -632,7 +632,10 @@ esac
                       "OOMKilled true", done.stderr)
         self.assertIn("node-state: k3d-c-agent-1, its log's last 200 lines:", done.stderr)
         said = [line for line in done.stderr.splitlines() if line.startswith("    line ")]
-        self.assertEqual((len(said), said[-1].strip()), (200, "line 250 of k3d-c-agent-1"))
+        # Its first lines too, those the last 200 do not hold already.
+        self.assertIn("node-state: k3d-c-agent-1, its log's first 50 lines:", done.stderr)
+        self.assertEqual([line.strip() for line in said],
+                         [f"line {n} of k3d-c-agent-1" for n in range(1, 251)])
         self.assertNotIn("node-state: k3d-c-server-0", done.stderr)
 
     def test_every_image_the_chart_takes_from_docker_hub_is_handed_to_the_cluster(self):
@@ -717,6 +720,32 @@ esac
         for node in ("k3d-c-server-0", "k3d-c-agent-1"):
             self.assertIn(f"node-state: {node}: running true, restarting false, restarts 3, last exit 137", done.stdout)
             self.assertIn(f"    line 250 of {node}", done.stdout)
+
+    def test_a_node_that_restarted_many_times_keeps_its_first_lines(self):
+        # PR CI 49206071613's reconfigure run: agent-0 was on its eighth
+        # start, the last 200 lines began at the seventh, and why k3s exited
+        # the first time was nowhere.
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", NODE_LOG_LINES="1000")
+        done = subprocess.run(["sh", os.path.join(E2E, "node-state.sh"), "200", "k3d-c-agent-1"],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        said = done.stdout.splitlines()
+        first = said.index("node-state: k3d-c-agent-1, its log's first 200 lines:")
+        last = said.index("node-state: k3d-c-agent-1, its log's last 200 lines:")
+        self.assertEqual([line.strip() for line in said[first + 1:last]],
+                         [f"line {n} of k3d-c-agent-1" for n in range(1, 201)])
+        self.assertEqual([line.strip() for line in said[last + 1:]],
+                         [f"line {n} of k3d-c-agent-1" for n in range(801, 1001)])
+
+    def test_a_node_with_a_short_log_says_it_once(self):
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", NODE_LOG_LINES="120")
+        done = subprocess.run(["sh", os.path.join(E2E, "node-state.sh"), "200", "k3d-c-agent-1"],
+                              capture_output=True, text=True, env=env)
+        self.assertNotIn("its log's first", done.stdout)
+        self.assertEqual(len([line for line in done.stdout.splitlines() if line.startswith("    line ")]), 120)
+        none = subprocess.run(["sh", os.path.join(E2E, "node-state.sh"), "0", "k3d-c-agent-1"],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(len(none.stdout.splitlines()), 1, none.stdout)
 
 
 RELEASE = r"^v[0-9]+\.[0-9]+\.[0-9]+$"

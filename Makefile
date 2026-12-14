@@ -1506,8 +1506,9 @@ E2E_CHART_IMAGES := postgres:16-alpine nats:2.14.10-alpine registry:2.8.3
 E2E_HARNESS_IMAGES := curlimages/curl:8.10.1
 
 # What Docker says of every node container of a failed run, one that exited
-# among them, and its k3s's last 200 lines (e2e/cluster/node-state.sh), in
-# .e2e-k3d-nodes.log, which CI keeps with the run's other logs: written
+# among them, and its k3s's first and last 200 lines
+# (e2e/cluster/node-state.sh), in .e2e-k3d-nodes.log, which CI keeps with the
+# run's other logs: written
 # before anything asks the API server and before the cluster is removed. PR
 # CI 49179482006's host paths run: its one node's k3s restarted mid-run, the
 # API server answered nothing for 12 s, and the cluster was gone before
