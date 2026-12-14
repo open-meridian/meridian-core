@@ -1275,12 +1275,6 @@ impl Ownership {
                 if !(switched || pointer) {
                     continue;
                 }
-                if design != Design::TargetFirst
-                    && design != Design::NoReconcile
-                    && (0..DBS).any(|d| d != di && w.dbs[d].heads[item].state == State::Open)
-                {
-                    continue;
-                }
                 let chain = w.dbs[source].heads[item].chain;
                 w.dbs[di].heads[item] = Head {
                     state: State::Open,
@@ -1460,13 +1454,16 @@ impl Model for Ownership {
             w.ghost.violations & v == 0
         }
         vec![
-            Property::always("I1 one owner", |model: &Self, w: &World| {
-                bit(w, V_I1)
-                    && ((w.new_timeline && model.amended(Amend::I1I2BeforeRaise))
-                        || (0..ITEMS).all(|i| {
-                            let t = w.record.token(i);
-                            (0..DBS).all(|d| w.dbs[d].heads[i].token <= t)
-                        }))
+            // At each head, a token's run is one holder's.
+            Property::always("I1 one writer a token", |_, w| bit(w, V_I1)),
+            // The record's token for an item at or above every token any of
+            // its heads has admitted.
+            Property::always("I1 record above heads", |model: &Self, w: &World| {
+                (w.new_timeline && model.amended(Amend::I1I2BeforeRaise))
+                    || (0..ITEMS).all(|i| {
+                        let t = w.record.token(i);
+                        (0..DBS).all(|d| w.dbs[d].heads[i].token <= t)
+                    })
             }),
             Property::always("I2 no stale write", |_, w| bit(w, V_I2)),
             Property::always("I3 no token twice", |_, w| bit(w, V_I3)),

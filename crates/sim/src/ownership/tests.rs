@@ -630,7 +630,7 @@ fn reading_i1_before_a_64_raise() {
     reading(
         control(),
         Amend::I1I2BeforeRaise,
-        "I1 one owner",
+        "I1 record above heads",
         &["TakeSeat", "ReadBack", "CtlFailover", "Serve"],
     );
 }
@@ -804,7 +804,8 @@ fn no_held_state_check_is_red() {
 
 #[test]
 fn the_pointer_first_switch_is_red() {
-    planted(Design::PointerFirst, moving(), "I1 one owner");
+    planted(Design::PointerFirst, moving(), "I1 record above heads");
+    planted(Design::PointerFirst, moving(), "I8 every move ends");
 }
 
 #[test]
