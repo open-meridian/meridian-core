@@ -3053,3 +3053,63 @@ async fn a_deposed_writers_held_book_answers_only_within_a_lease_duration_of_its
         "past it, its head raised: the record's book, with the new owner's act"
     );
 }
+
+/// review-b2-part1 F2: a book read past the bound makes its head read with
+/// the books' lock released, so another book read meanwhile goes on -- to
+/// the record, as one head read is already under way -- and never waits
+/// behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_read_past_the_bound_never_holds_another_book_read_back() {
+    let bus = Arc::new(Bus::single(
+        "operations-sample-1",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+    ));
+    let store = Arc::new(MemoryStore::new());
+    let writer = Arc::new(crate::writer::Writer::new(store, bus.clone()));
+    let held = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 5,
+    };
+    // The head read past the bound says it is under way, then waits to be
+    // let go.
+    let (under_way, reading) = std::sync::mpsc::channel::<()>();
+    let (let_go, waiting) = std::sync::mpsc::channel::<()>();
+    let waiting = std::sync::Mutex::new(waiting);
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    writer.held_to(meridian_changes::held::Bound::new(
+        clock.clone() as Arc<dyn meridian_clock::Clock>,
+        std::time::Duration::from_secs(6),
+        move || held,
+        move || {
+            let _ = under_way.send(());
+            let _ = waiting.lock().unwrap().recv();
+            Ok(held)
+        },
+    ));
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving(&bus);
+    open(&bus).await;
+    clock.advance(6_000_000_000);
+    let first = {
+        let writer = writer.clone();
+        std::thread::spawn(move || Store::book(writer.as_ref(), ACC).map(|_| ()))
+    };
+    reading
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the first read's head read is under way");
+    let (answered, answer) = std::sync::mpsc::channel();
+    {
+        let writer = writer.clone();
+        std::thread::spawn(move || {
+            let _ = answered.send(Store::book(writer.as_ref(), ACC).map(|_| ()));
+        });
+    }
+    let second = answer.recv_timeout(std::time::Duration::from_secs(2));
+    let_go.send(()).unwrap();
+    first.join().unwrap().unwrap();
+    assert!(
+        matches!(second, Ok(Ok(()))),
+        "the second read answered from the record while the head read was under way: {second:?}"
+    );
+}

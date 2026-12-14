@@ -487,8 +487,11 @@ impl Store for Writer {
             return self.inner.book(account_id);
         }
         // The book's held copy answers, within M2 section 5 rule 5's bound,
-        // checked last; past it, the record's.
-        if let Some(held) = self.books().get(account_id) {
+        // checked last; past it, the record's. The books' lock is let go
+        // first: past the bound the check reads the seat's head, and no
+        // other read waits behind that (review-b2-part1 F2).
+        let held = self.books().get(account_id);
+        if let Some(held) = held {
             if self
                 .held_bound
                 .get()
