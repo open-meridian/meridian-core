@@ -1,0 +1,175 @@
+//! M2 section 5 rule 5's bound over several store databases: each held
+//! latest row gated on the bound of the database it came from, and the
+//! takeover's order (verify-b2-part1-fixes V1).
+
+use super::*;
+use meridian_changes::groups::Groups;
+use meridian_changes::held::{Bound, Seat, Shown};
+use meridian_lake::hot::{Bounds, HotStore};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Writer group 1 of two over two databases, its dataset `dataset` held in
+/// the first (the count raised, not yet moved home), a row of `subject`
+/// recorded there while the lake had one database.
+struct Away {
+    one: Arc<meridian_lake::spread::Spread>,
+    dataset: String,
+    subject: String,
+    urls: Vec<Scratch>,
+}
+
+fn away() -> Away {
+    let urls = two_databases();
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:hb{n}")))
+        .find(|d| meridian_changes::groups::owner(d, 2) == 1)
+        .unwrap();
+    let subject = unique("LCL-HB");
+    {
+        let member = |group: u32| {
+            let store = PostgresStore::connect(&urls[0], 4)
+                .unwrap()
+                .with_groups(Groups::new(group, 2).unwrap());
+            store.adopt().unwrap();
+            store
+        };
+        let (zero, one) = (member(0), member(1));
+        zero.pin_owners().unwrap();
+        one.record(
+            &dataset,
+            vec![trade(&dataset, "before", &subject, 10)],
+            1_000,
+        )
+        .unwrap();
+    }
+    let one = Arc::new(spread(&urls, 1));
+    one.adopt().unwrap();
+    Away {
+        one,
+        dataset,
+        subject,
+        urls,
+    }
+}
+
+impl Away {
+    /// The token it holds in database `d`.
+    fn token_in(&self, d: usize) -> meridian_changes::token::Token {
+        Store::token(self.one.database(d as u32).as_ref())
+    }
+
+    /// Another member of group 1 over database `d` alone takes the seat
+    /// there at `epoch`, under the generation held.
+    fn raise_alone(&self, d: usize, epoch: u64) -> meridian_lake::store::Result<u64> {
+        let generation = self.token_in(d).generation;
+        PostgresStore::connect(&self.urls[d], 1)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap())
+            .with_databases(2)
+            .in_database(d as u32)
+            .take_over(&took(generation, epoch))
+    }
+
+    /// The epoch of its group's head in database `d`.
+    fn epoch_in(&self, d: usize) -> i64 {
+        let mut admin = postgres::Client::connect(&self.urls[d], postgres::NoTls).unwrap();
+        admin
+            .query_one(
+                "SELECT epoch FROM lake_writer_group WHERE writer_group = 1",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    }
+}
+
+fn took(generation: u32, epoch: u64) -> meridian_changes::TookOver {
+    meridian_changes::TookOver {
+        token: Some(meridian_changes::token::Token { generation, epoch }),
+        ..meridian_changes::TookOver::unnamed("another holder of the seat")
+    }
+}
+
+/// verify-b2-part1-fixes V1 (M2 section 5 rule 5, "The grain"): a latest
+/// row read in from another database, nothing committed there, is held to
+/// that database's bound, not to its own database's alone. Its own database
+/// answers its head read; another raises the seat in the other database
+/// alone. The next read is the record's at once, that database's head read
+/// showing the raise. Before, it answered from memory with no end while its
+/// own database went unraised.
+#[test]
+fn a_latest_row_read_from_another_database_is_held_to_that_databases_bound() {
+    let away = away();
+    let reads: Vec<Arc<AtomicU64>> = (0..2).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    let bound = |d: usize, head: Box<dyn Fn(_) -> Result<Shown, String> + Send + Sync>| {
+        let store = away.one.database(d as u32).clone();
+        Bound::new(
+            clock.clone() as Arc<dyn meridian_clock::Clock>,
+            std::time::Duration::from_secs(6),
+            move || Store::token(store.as_ref()),
+            head,
+        )
+    };
+    let there = {
+        let (store, reads) = (away.one.database(0).clone(), reads[0].clone());
+        bound(
+            0,
+            Box::new(move |token| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Store::head_shows(store.as_ref(), token).map_err(|failed| failed.to_string())
+            }),
+        )
+    };
+    let own = {
+        let reads = reads[1].clone();
+        bound(
+            1,
+            Box::new(move |_| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok(Shown::Held)
+            }),
+        )
+    };
+    let seat = Arc::new(Seat::new(1, vec![there, own]));
+    let hot = HotStore::new(away.one.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    hot.for_group(Groups::new(1, 2).unwrap());
+    away.one.held_to(seat.clone());
+    hot.held_to(seat);
+    let query = latest_query(&away.dataset, &away.subject, true);
+    assert_eq!(keys_of(&hot.read(&query).unwrap()), vec!["before"]);
+    hot.load_wanted();
+    assert_eq!(
+        hot.held().0 .0,
+        1,
+        "its latest row held, read from the first database"
+    );
+    let raised = away.token_in(0).epoch + 10;
+    away.raise_alone(0, raised).unwrap();
+    assert_eq!(keys_of(&hot.read(&query).unwrap()), vec!["before"]);
+    assert_eq!(
+        reads[0].load(Ordering::SeqCst),
+        1,
+        "the database it was read from was asked: its head showed the raise, and the record answered"
+    );
+}
+
+/// verify-b2-part1-fixes V1: a takeover raises its own database first, and
+/// no other where that raise is refused -- the order the bound's comment
+/// in `Spread::take_over` calls load-bearing. Another holds its own
+/// database at a higher token: the takeover is refused there, and the
+/// dataset held in the other database keeps its epoch. A takeover above
+/// both raises both.
+#[test]
+fn a_takeover_refused_at_its_own_database_raises_no_other() {
+    let away = away();
+    let before = away.epoch_in(0);
+    let generation = away.token_in(1).generation;
+    let epoch = |above: i64| u64::try_from(before + above).unwrap();
+    away.raise_alone(1, epoch(100)).unwrap();
+    let refused = Store::take_over(away.one.as_ref(), &took(generation, epoch(50)));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(away.epoch_in(0), before, "no other database raised");
+    Store::take_over(away.one.as_ref(), &took(generation, epoch(150))).unwrap();
+    assert_eq!(away.epoch_in(0), before + 150, "both raised");
+}

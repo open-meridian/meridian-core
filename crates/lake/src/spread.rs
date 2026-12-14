@@ -337,8 +337,11 @@ impl Spread {
                 let seat = self.held.get().filter(|_| confirms);
                 let sending = seat.and_then(|seat| seat.sending(d as usize));
                 let done = write(self.database(d), rows, &stamps);
-                if let (Some(seat), Some(sending)) = (seat, sending) {
-                    if done.iter().any(std::result::Result::is_ok) {
+                if done.iter().any(std::result::Result::is_ok) {
+                    // Where the rows held from it were committed
+                    // (verify-b2-part1-fixes V1).
+                    meridian_changes::held::note(d as usize);
+                    if let (Some(seat), Some(sending)) = (seat, sending) {
                         seat.confirmed(d as usize, sending);
                     }
                 }
@@ -621,6 +624,8 @@ impl Spread {
         read: impl FnOnce(&PostgresStore) -> Result<T>,
     ) -> Result<T> {
         let store = self.database(d);
+        // Where the items held from it were read (verify-b2-part1-fixes V1).
+        meridian_changes::held::note(d as usize);
         let (answer, noted) = crate::postgres::standing_during(|| read(store));
         answered
             .0
@@ -1133,6 +1138,7 @@ impl Store for Spread {
         batch.parts = here;
         batch.shards = here_shards;
         let done = self.own().record_write_ahead(batch, now_ns)?;
+        meridian_changes::held::note(own as usize);
         for ((at, result), ((dataset, rows), shard)) in places.into_iter().zip(done).zip(again) {
             answers[at] = Some(match result {
                 // Moved home since it was routed: routed again.
@@ -1603,6 +1609,14 @@ impl Store for Spread {
     }
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
+        // Load-bearing for M2 section 5 rule 5's bound (verify-b2-part1-
+        // fixes V1; its order test pins it): its own database is raised
+        // first, and no other where that raise is refused (the `?`). Every
+        // held item is gated on this member's own database's bound as well
+        // as on the bound of each database it came from
+        // ([`meridian_changes::held::Seat::answers_for`]), so a deposed
+        // writer answers nothing from memory past one lease duration after
+        // the raise at its own database, the first.
         let epoch = self.own().take_over(by)?;
         // Its group's writer before fenced where its ranges' heads are
         // ahead of home too (step 3d).

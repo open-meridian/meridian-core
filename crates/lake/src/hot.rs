@@ -265,11 +265,20 @@ type ListingKey = (String, String);
 struct Loading {
     rows: Vec<Observation>,
     spoiled: bool,
+    /// The store databases those rows were committed in.
+    from: BTreeSet<usize>,
+}
+
+/// A listing held, and the store databases it was read from: what its
+/// answer from memory is gated on ([`meridian_changes::held::Seat`]).
+struct Listing {
+    listed: Vec<Listed>,
+    from: BTreeSet<usize>,
 }
 
 struct Layer {
     latest: Lru<LatestKey, Held>,
-    listings: Lru<ListingKey, Vec<Listed>>,
+    listings: Lru<ListingKey, Listing>,
     loading_latest: HashMap<LatestKey, Loading>,
     loading_listings: HashMap<ListingKey, Loading>,
     /// Keys asked and not held, waiting for the loader.
@@ -363,11 +372,15 @@ pub(crate) fn answers_latest(query: &Query) -> bool {
 }
 
 /// A key's latest rows, and the latest time any row it has seen was
-/// recorded: a read cut off before it is the record's to answer.
+/// recorded: a read cut off before it is the record's to answer. With the
+/// store databases its rows were read from or committed in: what its
+/// answer from memory is gated on ([`meridian_changes::held::Seat`];
+/// verify-b2-part1-fixes V1).
 #[derive(Default)]
 struct Held {
     rows: Vec<Observation>,
     newest_ns: i64,
+    from: BTreeSet<usize>,
 }
 
 fn newest(rows: &[Observation]) -> i64 {
@@ -554,12 +567,13 @@ impl HotStore {
         }
     }
 
-    /// The last check before an answer from memory: within the bound, if
-    /// held to one. A head showing a higher token drops everything held
+    /// The last check before an answer from memory of items read from or
+    /// committed in the store databases `from`: within the bound of each,
+    /// if held to one. A head showing a higher token drops everything held
     /// first (review-b2-part1 F3).
-    fn answers_from_memory(&self) -> bool {
+    fn answers_from_memory(&self, from: &BTreeSet<usize>) -> bool {
         use meridian_changes::held::Answer;
-        match self.bound.get().map(|seat| seat.answers()) {
+        match self.bound.get().map(|seat| seat.answers_for(from)) {
             None | Some(Answer::Memory) => true,
             Some(Answer::Record) => false,
             Some(Answer::Dropped) => {
@@ -685,7 +699,8 @@ impl HotStore {
 
     fn load_latest(&self, key: LatestKey) {
         let (dataset, code, subject) = key.clone();
-        let read = DataType::from_code(code).ok_or(()).and_then(|data_type| {
+        let (read, from) = meridian_changes::held::noting(|| {
+            let data_type = DataType::from_code(code).ok_or(())?;
             self.inner
                 .read(&Query {
                     datasets: vec![dataset],
@@ -716,6 +731,7 @@ impl HotStore {
         // What the writer committed while it loaded, applied again where
         // the record already held it.
         let held: HashSet<u64> = rows.iter().map(|row| row.meta().sequence).collect();
+        let from: BTreeSet<usize> = from.into_iter().chain(loading.from).collect();
         rows.extend(
             loading
                 .rows
@@ -725,12 +741,21 @@ impl HotStore {
         let newest_ns = newest(&rows);
         let rows = pruned(rows);
         let size = cost_of(&rows);
-        layer.latest.put(key, Held { rows, newest_ns }, size);
+        layer.latest.put(
+            key,
+            Held {
+                rows,
+                newest_ns,
+                from,
+            },
+            size,
+        );
     }
 
     fn load_listing(&self, key: ListingKey) {
         let (dataset, subject) = key.clone();
-        let read = self.inner.listing(&[dataset], &[subject], 0);
+        let (read, from) =
+            meridian_changes::held::noting(|| self.inner.listing(&[dataset], &[subject], 0));
         let mut layer = self.layer();
         let Some(loading) = layer.loading_listings.remove(&key) else {
             return;
@@ -743,11 +768,12 @@ impl HotStore {
             return;
         }
         let size = listed_cost(&listed);
-        layer.listings.put(key, listed, size);
+        layer.listings.put(key, Listing { listed, from }, size);
     }
 
-    /// A batch committed: its rows applied to what each key holds.
-    fn committed(&self, dataset: &str, rows: &[Observation]) {
+    /// A batch committed in the store databases `from`: its rows applied
+    /// to what each key holds, each key then held to those databases too.
+    fn committed(&self, dataset: &str, rows: &[Observation], from: &BTreeSet<usize>) {
         let mut layer = self.layer();
         if !rows.is_empty() {
             self.counts_changed();
@@ -757,6 +783,7 @@ impl HotStore {
             for subject in row.subjects() {
                 let key = (dataset.to_string(), code, subject.clone());
                 if let Some(loading) = layer.loading_latest.get_mut(&key) {
+                    loading.from.extend(from);
                     if appendable(row) {
                         loading.rows.push(row.clone());
                     } else {
@@ -767,6 +794,7 @@ impl HotStore {
                     let replaced = layer.latest.get_mut(&key).and_then(|held| {
                         let at = restated_in_place(held, row)?;
                         held.rows[at] = row.clone();
+                        held.from.extend(from);
                         held.rows = pruned(std::mem::take(&mut held.rows));
                         held.newest_ns = held.newest_ns.max(row.meta().recorded_at_ns);
                         Some(cost_of(&held.rows))
@@ -788,6 +816,7 @@ impl HotStore {
                     let mut rows = std::mem::take(&mut held.rows);
                     rows.push(row.clone());
                     held.rows = pruned(rows);
+                    held.from.extend(from);
                     held.newest_ns = held.newest_ns.max(row.meta().recorded_at_ns);
                     cost_of(&held.rows)
                 });
@@ -859,7 +888,7 @@ impl HotStore {
                 }
             }
         }
-        self.committed(partition, &rows);
+        self.committed(partition, &rows, &BTreeSet::new());
     }
 
     /// Everything held of a dataset dropped: a reader's partition whose
@@ -881,9 +910,10 @@ impl HotStore {
         self.counts_changed();
     }
 
-    /// The latest now, from memory where every key asked is held. Its caller
-    /// asks [`HotStore::answers_from_memory`] last, before it answers.
-    fn latest_from_memory(&self, query: &Query) -> Option<Vec<Observation>> {
+    /// The latest now, from memory where every key asked is held, and the
+    /// store databases those keys came from. Its caller asks
+    /// [`HotStore::answers_from_memory`] of them last, before it answers.
+    fn latest_from_memory(&self, query: &Query) -> Option<(Vec<Observation>, BTreeSet<usize>)> {
         let code = query.data_type.code();
         let mut layer = self.layer();
         let subjects: BTreeSet<&String> = query.subjects.iter().collect();
@@ -891,6 +921,7 @@ impl HotStore {
         let mut missing = Vec::new();
         let mut out = Vec::new();
         let mut seen: HashSet<(String, u64)> = HashSet::new();
+        let mut from = BTreeSet::new();
         for dataset in &datasets {
             for subject in &subjects {
                 let key = ((*dataset).clone(), code, (*subject).clone());
@@ -900,6 +931,7 @@ impl HotStore {
                         return None;
                     }
                     Some(held) => {
+                        from.extend(held.from.iter().copied());
                         for row in &held.rows {
                             let wanted = (query.kinds.is_empty()
                                 || query.kinds.contains(&row.kind()))
@@ -922,20 +954,28 @@ impl HotStore {
             return None;
         }
         out.sort_by(|a, b| (a.dataset(), a.meta().sequence).cmp(&(b.dataset(), b.meta().sequence)));
-        Some(out)
+        Some((out, from))
     }
 
-    fn listing_from_memory(&self, datasets: &[String], subjects: &[String]) -> Option<Vec<Listed>> {
+    fn listing_from_memory(
+        &self,
+        datasets: &[String],
+        subjects: &[String],
+    ) -> Option<(Vec<Listed>, BTreeSet<usize>)> {
         let mut layer = self.layer();
         let subjects: BTreeSet<&String> = subjects.iter().collect();
         let datasets: BTreeSet<&String> = datasets.iter().collect();
         let mut missing = Vec::new();
         let mut out = Vec::new();
+        let mut from = BTreeSet::new();
         for dataset in &datasets {
             for subject in &subjects {
                 let key = ((*dataset).clone(), (*subject).clone());
                 match layer.listings.get(&key) {
-                    Some(listed) => out.extend(listed.iter().cloned()),
+                    Some(held) => {
+                        out.extend(held.listed.iter().cloned());
+                        from.extend(held.from.iter().copied());
+                    }
                     None => missing.push(key),
                 }
             }
@@ -945,16 +985,18 @@ impl HotStore {
             self.wake.notify_one();
             return None;
         }
-        Some(out)
+        Some((out, from))
     }
 }
 
 impl Store for HotStore {
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
         let sending = self.sending();
-        let done = self.inner.record(dataset, rows, now_ns)?;
+        let (done, from) =
+            meridian_changes::held::noting(|| self.inner.record(dataset, rows, now_ns));
+        let done = done?;
         self.confirmed(sending);
-        self.committed(dataset, &done.rows);
+        self.committed(dataset, &done.rows, &from);
         Ok(done)
     }
 
@@ -966,13 +1008,15 @@ impl Store for HotStore {
         now_ns: i64,
     ) -> Vec<Result<Recorded>> {
         let sending = self.sending();
-        let done = self.inner.record_parts(dataset, parts, shards, now_ns);
+        let (done, from) = meridian_changes::held::noting(|| {
+            self.inner.record_parts(dataset, parts, shards, now_ns)
+        });
         if done.iter().any(std::result::Result::is_ok) {
             self.confirmed(sending);
         }
         // Held in the parts' order, as they were numbered.
         for part in done.iter().flatten() {
-            self.committed(dataset, &part.rows);
+            self.committed(dataset, &part.rows, &from);
         }
         done
     }
@@ -1058,10 +1102,12 @@ impl Store for HotStore {
         now_ns: i64,
     ) -> Result<Vec<Result<Recorded>>> {
         let datasets: Vec<String> = batch.parts.iter().map(|(d, _)| d.clone()).collect();
-        let done = self.inner.record_write_ahead(batch, now_ns)?;
+        let (done, from) =
+            meridian_changes::held::noting(|| self.inner.record_write_ahead(batch, now_ns));
+        let done = done?;
         for (dataset, part) in datasets.iter().zip(&done) {
             if let Ok(part) = part {
-                self.committed(dataset, &part.rows);
+                self.committed(dataset, &part.rows, &from);
             }
         }
         Ok(done)
@@ -1141,8 +1187,8 @@ impl Store for HotStore {
 
     fn read(&self, query: &Query) -> Result<Vec<Observation>> {
         if answers_latest(query) && self.holds(&query.datasets) {
-            if let Some(rows) = self.latest_from_memory(query) {
-                if self.answers_from_memory() {
+            if let Some((rows, from)) = self.latest_from_memory(query) {
+                if self.answers_from_memory(&from) {
                     noted::memory("latest");
                     return Ok(rows);
                 }
@@ -1158,8 +1204,8 @@ impl Store for HotStore {
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
         if answers_latest(query) && self.holds(&query.datasets) {
-            if let Some(rows) = self.latest_from_memory(query) {
-                if self.answers_from_memory() {
+            if let Some((rows, from)) = self.latest_from_memory(query) {
+                if self.answers_from_memory(&from) {
                     noted::memory("latest");
                     for row in rows {
                         each(row)?;
@@ -1190,8 +1236,8 @@ impl Store for HotStore {
         as_of_ns: i64,
     ) -> Result<Vec<Listed>> {
         if as_of_ns == 0 && self.holds(datasets) {
-            if let Some(listed) = self.listing_from_memory(datasets, subjects) {
-                if self.answers_from_memory() {
+            if let Some((listed, from)) = self.listing_from_memory(datasets, subjects) {
+                if self.answers_from_memory(&from) {
                     noted::memory("listings");
                     return Ok(listed);
                 }

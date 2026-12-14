@@ -237,24 +237,79 @@ fn a_head_read_that_does_not_answer_within_its_deadline_sends_the_read_to_the_re
 
 /// review-b2-part1 F5: one bound per seat per store database. A commit
 /// confirms the bound of the database that admitted it, never its own
-/// database's; a held copy answers from memory only while its own
-/// database's bound and every other's it committed in answer so.
+/// database's; an item committed there answers from memory only while its
+/// own database's bound and that database's answer so.
 #[test]
 fn a_commit_confirms_only_the_database_that_admitted_it() {
     let (own, away) = (seat(), seat());
     let held = super::Seat::new(0, vec![own.bound, away.bound]);
+    let there = std::collections::BTreeSet::from([1]);
     let sending = held.sending(1).unwrap();
     held.confirmed(1, sending);
-    assert_eq!(held.answers(), Answer::Record, "its own database silent");
+    assert_eq!(
+        held.answers_for(&there),
+        Answer::Record,
+        "its own database silent"
+    );
     assert_eq!(own.reads.load(Ordering::SeqCst), 1, "its own head was read");
     // Its own database confirms; the other's bound still runs.
     let sending = held.sending(0).unwrap();
     held.confirmed(0, sending);
-    assert_eq!(held.answers(), Answer::Memory);
+    assert_eq!(held.answers_for(&there), Answer::Memory);
     // The other database's bound lapses and it is silent: the record's.
     own.clock.advance(3 * SECOND);
     away.clock.advance(6 * SECOND);
-    assert_eq!(held.answers(), Answer::Record);
+    assert_eq!(held.answers_for(&there), Answer::Record);
     assert_eq!(away.reads.load(Ordering::SeqCst), 1);
     assert_eq!(held.head_reads(), 2);
+}
+
+/// verify-b2-part1-fixes V1: an item read in from another database, never
+/// committed there, is gated on that database's bound, not on its own
+/// database's alone: with nothing confirmed there and that database silent,
+/// it is the record's, whatever its own database says. Items of its own
+/// database answer from memory meanwhile.
+#[test]
+fn an_item_read_from_another_database_answers_only_under_that_databases_bound() {
+    let (own, away) = (seat(), seat());
+    let held = super::Seat::new(0, vec![own.bound, away.bound]);
+    let sending = held.sending(0).unwrap();
+    held.confirmed(0, sending);
+    let (read, there) = super::noting(|| {
+        super::note(1);
+        "read"
+    });
+    assert_eq!(
+        (read, there.clone()),
+        ("read", std::collections::BTreeSet::from([1]))
+    );
+    assert_eq!(held.answers_for(&there), Answer::Record);
+    assert_eq!(
+        away.reads.load(Ordering::SeqCst),
+        1,
+        "that database's head was read"
+    );
+    assert_eq!(
+        held.answers_for(&Default::default()),
+        Answer::Memory,
+        "its own items"
+    );
+    // That database's head shows the token held: it confirms there.
+    *away.head.lock().unwrap() = Some(HELD);
+    assert_eq!(held.answers_for(&there), Answer::Memory);
+}
+
+/// What a store over several databases notes is the innermost noting's, and
+/// the outer one's too; none open, nothing is kept.
+#[test]
+fn a_noting_inside_another_adds_to_it() {
+    super::note(3);
+    let (_, outer) = super::noting(|| {
+        super::note(0);
+        let (_, inner) = super::noting(|| super::note(2));
+        assert_eq!(inner, std::collections::BTreeSet::from([2]));
+    });
+    assert_eq!(outer, std::collections::BTreeSet::from([0, 2]));
+    let (_, none) = super::noting(|| ());
+    assert!(none.is_empty());
 }

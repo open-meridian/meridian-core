@@ -88,13 +88,29 @@ fn cost(book: &Book) -> usize {
 #[derive(Default)]
 pub(crate) struct Books {
     held: BTreeMap<String, (Book, usize, u64)>,
+    /// The store databases each book held was read from or committed in,
+    /// where a store over several noted them: what its answer from memory
+    /// is gated on ([`meridian_changes::held::Seat`]; verify-b2-part1-fixes
+    /// V1).
+    from: BTreeMap<String, std::collections::BTreeSet<usize>>,
     by_use: BTreeMap<u64, String>,
     bytes: usize,
     tick: u64,
 }
 
 impl Books {
-    pub(crate) fn put(&mut self, mut book: Book, bound: usize) {
+    pub(crate) fn put(&mut self, book: Book, bound: usize) {
+        self.put_from(book, std::collections::BTreeSet::new(), bound);
+    }
+
+    /// [`Books::put`], the book read from or committed in the store
+    /// databases `from`.
+    pub(crate) fn put_from(
+        &mut self,
+        mut book: Book,
+        from: std::collections::BTreeSet<usize>,
+        bound: usize,
+    ) {
         // A book held answers as the record's does: no entry's body in it.
         book.bodies = Bodies::default();
         let account = book.account_id.clone();
@@ -104,6 +120,9 @@ impl Books {
             }
         }
         self.forget(&account);
+        if !from.is_empty() {
+            self.from.insert(account.clone(), from);
+        }
         let size = cost(&book);
         self.tick += 1;
         self.bytes += size;
@@ -116,6 +135,7 @@ impl Books {
             if let Some((_, size, _)) = self.held.remove(&oldest) {
                 self.bytes -= size;
             }
+            self.from.remove(&oldest);
         }
     }
 
@@ -131,12 +151,18 @@ impl Books {
         Some(book)
     }
 
+    /// The store databases the book held of `account` came from.
+    pub(crate) fn from(&self, account: &str) -> std::collections::BTreeSet<usize> {
+        self.from.get(account).cloned().unwrap_or_default()
+    }
+
     /// How many books it holds, and their bytes.
     pub(crate) fn held(&self) -> (usize, usize) {
         (self.held.len(), self.bytes)
     }
 
     pub(crate) fn forget(&mut self, account: &str) {
+        self.from.remove(account);
         if let Some((_, size, used)) = self.held.remove(account) {
             self.bytes -= size;
             self.by_use.remove(&used);
@@ -322,15 +348,18 @@ impl Store for Writer {
             .get()
             .filter(|seat| !seat.several())
             .and_then(|seat| seat.sending(seat.own()));
-        let acted = self.inner.act_stamped(
-            account_id,
-            message_id,
-            idempotency_key,
-            request,
-            caller,
-            shard,
-            decide,
-        )?;
+        let (acted, from) = meridian_changes::held::noting(|| {
+            self.inner.act_stamped(
+                account_id,
+                message_id,
+                idempotency_key,
+                request,
+                caller,
+                shard,
+                decide,
+            )
+        });
+        let acted = acted?;
         if let Acted::Committed(decided) = &acted {
             if let (Some(seat), Some(sending)) = (self.held_bound.get(), sending) {
                 seat.confirmed(seat.own(), sending);
@@ -340,7 +369,8 @@ impl Store for Writer {
             if crate::journal::closes(&decided.entry).is_some() {
                 self.books().forget(account_id);
             } else {
-                self.books().put(decided.book.clone(), self.bound);
+                self.books()
+                    .put_from(decided.book.clone(), from, self.bound);
             }
             if self.batched {
                 return Ok(acted);
@@ -498,10 +528,17 @@ impl Store for Writer {
         // checked last; past it, the record's. The books' lock is let go
         // first: past the bound the check reads the seat's head, and no
         // other read waits behind that (review-b2-part1 F2).
-        let held = self.books().get(account_id);
-        if let Some(held) = held {
+        let held = {
+            let mut books = self.books();
+            books
+                .get(account_id)
+                .map(|held| (held, books.from(account_id)))
+        };
+        if let Some((held, from)) = held {
             use meridian_changes::held::Answer;
-            match self.held_bound.get().map(|seat| seat.answers()) {
+            // Gated on the bound of each database it came from as well
+            // (verify-b2-part1-fixes V1).
+            match self.held_bound.get().map(|seat| seat.answers_for(&from)) {
                 None | Some(Answer::Memory) => return Ok(held),
                 Some(Answer::Record) => {}
                 // Another holds the seat: no book held is kept
@@ -509,10 +546,11 @@ impl Store for Writer {
                 Some(Answer::Dropped) => *self.books() = Books::default(),
             }
         }
-        let book = self.inner.book(account_id)?;
+        let (book, from) = meridian_changes::held::noting(|| self.inner.book(account_id));
+        let book = book?;
         // Held only if the view stood while it was read.
         if self.inner.owner_changes() == owners {
-            self.books().put(book.clone(), self.bound);
+            self.books().put_from(book.clone(), from, self.bound);
         }
         Ok(book)
     }

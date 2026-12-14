@@ -20,7 +20,9 @@
 //!   reads its head about once per lease duration.
 //! - **The grain** is the seat and one store database: one `Bound` per
 //!   database, held together as the seat's [`Seat`]; a commit confirms the
-//!   bound of the database that admitted it.
+//!   bound of the database that admitted it, and each held item is gated on
+//!   the bound of each database it was read from or committed in
+//!   ([`noting`], [`Seat::answers_for`]).
 //!
 //! The bound it gives: after a raise, a deposed writer answers from memory
 //! for less than one lease duration of its own running time. Not zero; the
@@ -28,6 +30,8 @@
 //! has) is M2 6.3's. Readers and followers hold no token to confirm: rules 6
 //! and 7, never this.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -239,13 +243,6 @@ impl Bound {
             .map_err(|_| "the head read did not answer within one lease duration".to_string())?
     }
 
-    /// Whether the member committed under the token it holds now at this
-    /// database: one of the databases its held items came from.
-    fn holds(&self) -> bool {
-        let held = (self.held)();
-        !held.epoch_absent() && matches!(*lock(&self.confirmed), Some((token, _)) if token == held)
-    }
-
     /// How many head reads it made past the bound.
     pub fn head_reads(&self) -> u64 {
         self.head_reads.load(Ordering::Relaxed)
@@ -267,13 +264,15 @@ impl Bound {
 /// A seat's bounds, one per store database, database 0 first: the grain is
 /// the seat and one store database (M2 section 5 rule 5; review-b2-part1
 /// F5). A commit confirms the bound of the database that admitted it, never
-/// another's. A held copy answers from memory only where its own
-/// database's bound answers so, and so does every other database's it
-/// committed in under the token it holds: a holder that reaches one of them
-/// and not another stops answering from memory one lease duration after its
-/// last confirmation there. Its own database is the one every takeover of
-/// its group raises first, so items read in from another database are
-/// held to it as well.
+/// another's. A held item answers from memory only where its own
+/// database's bound answers so, and so does the bound of each database it
+/// was read from or committed in ([`Seat::answers_for`];
+/// verify-b2-part1-fixes V1): an item of another database answers from
+/// memory only under that database's own confirmation, and one with none
+/// reads that database's head or goes to the record. A holder that reaches
+/// one of them and not another stops answering the unreached one's items
+/// from memory one lease duration after its last confirmation there,
+/// whatever order a takeover raises them in.
 pub struct Seat {
     own: usize,
     bounds: Vec<Bound>,
@@ -318,19 +317,24 @@ impl Seat {
         }
     }
 
-    /// What a held copy answers now, the last check before the answer: its
-    /// own database's bound's, then each other's it committed in under the
-    /// token held.
-    pub fn answers(&self) -> Answer {
+    /// What held items read from or committed in `databases` answer now,
+    /// the last check before the answer: their own database's bound's, then
+    /// each of `databases`' (none named: the own database alone, as over
+    /// one). A database the seat has no bound for answers nothing from
+    /// memory.
+    pub fn answers_for(&self, databases: &BTreeSet<usize>) -> Answer {
         let own = self.bounds[self.own].answers();
         if own != Answer::Memory {
             return own;
         }
-        for (database, bound) in self.bounds.iter().enumerate() {
-            if database == self.own || !bound.holds() {
+        for database in databases {
+            if *database == self.own {
                 continue;
             }
-            let there = bound.answers();
+            let there = self
+                .bounds
+                .get(*database)
+                .map_or(Answer::Record, Bound::answers);
             if there != Answer::Memory {
                 return there;
             }
@@ -342,6 +346,51 @@ impl Seat {
     pub fn head_reads(&self) -> u64 {
         self.bounds.iter().map(Bound::head_reads).sum()
     }
+}
+
+thread_local! {
+    /// The store databases noted by the innermost [`noting`] open on this
+    /// thread.
+    static NOTED: RefCell<Option<BTreeSet<usize>>> = const { RefCell::new(None) };
+}
+
+/// `read`, and the store databases it read from or committed in, as the
+/// store over several noted each ([`note`]): what a held item it fills is
+/// gated on ([`Seat::answers_for`]). None noted where the store is over
+/// one database, which notes nothing. A `noting` inside another adds what
+/// it noted to the outer one's.
+pub fn noting<T>(read: impl FnOnce() -> T) -> (T, BTreeSet<usize>) {
+    /// Puts the outer noting back however `read` ends, a panic too, with
+    /// what this one noted added to it.
+    struct Outer(Option<BTreeSet<usize>>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            let outer = self.0.take();
+            NOTED.with(|noted| {
+                let mut noted = noted.borrow_mut();
+                let inner = noted.take().unwrap_or_default();
+                *noted = outer.map(|mut outer| {
+                    outer.extend(inner);
+                    outer
+                });
+            });
+        }
+    }
+    let outer = Outer(NOTED.with(|noted| noted.replace(Some(BTreeSet::new()))));
+    let answer = read();
+    let noted = NOTED.with(|noted| noted.borrow().clone().unwrap_or_default());
+    drop(outer);
+    (answer, noted)
+}
+
+/// The store database `database` answered a read, or admitted a commit,
+/// for the [`noting`] open on this thread, if any.
+pub fn note(database: usize) {
+    NOTED.with(|noted| {
+        if let Some(noted) = noted.borrow_mut().as_mut() {
+            noted.insert(database);
+        }
+    });
 }
 
 #[cfg(test)]

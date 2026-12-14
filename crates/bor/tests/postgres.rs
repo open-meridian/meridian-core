@@ -8845,101 +8845,19 @@ struct TwoDatabases {
 /// after that act is read from the record, after its own head is read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_book_act_admitted_away_never_confirms_the_writers_own_database() {
-    use meridian_bor::spread::Spread;
-    use meridian_bor::writer::{is_command, Writer, INTERNAL_COMMAND};
-    use meridian_changes::groups::{owner, Groups};
-    let urls: Vec<Scratch> = blocking(|| {
-        (0..2)
-            .map(|_| {
-                let (url, migrated) = isolated();
-                migrated.make_partitions(8).unwrap();
-                apart(&url);
-                url
-            })
-            .collect()
-    });
-    let broker = Arc::new(GroupsBroker {
-        inner: MemoryBackend::new(),
-        groups: Default::default(),
-        handed: AtomicU64::new(0),
-    });
-    let spread_of = |group: u32, databases: usize| {
-        let groups = Groups::new(group, 2).unwrap();
-        let stores: Vec<Arc<PostgresStore>> = urls[..databases]
-            .iter()
-            .map(|url| {
-                let store = PostgresStore::connect(url, 4)
-                    .unwrap()
-                    .with_groups(groups)
-                    .with_partitions(8);
-                store.pin_owners().unwrap();
-                Arc::new(store)
-            })
-            .collect();
-        Arc::new(Spread::new(stores, groups))
-    };
-    let bus_of = |group: u32| {
-        let bus = Arc::new(Bus::single(
-            "bor-away-test",
-            Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
-            Arc::new(meridian_clock::SystemClock),
-        ));
-        bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
-        bus
-    };
-    let partition = ["P4", "P5", "P6", "P7"]
-        .into_iter()
-        .find(|p| owner(p, 2) == 1)
-        .unwrap();
-    let account = (0..)
-        .map(|k| unique(&format!("ACC-AWAY-{k}")))
-        .find(|a| meridian_bor::store::placement_of(a, 8) == partition)
-        .unwrap();
-    // One database: group 1 places the account and opens it there.
-    {
-        let (zero, one) = blocking(|| (spread_of(0, 1), spread_of(1, 1)));
-        let (bus_zero, bus_one) = (bus_of(0), bus_of(1));
-        serve(bus_zero.clone(), zero.clone(), bus_zero.clock());
-        resolving_equities(&bus_zero);
-        serve(bus_one.clone(), one.clone(), bus_one.clock());
-        resolving_equities(&bus_one);
-        blocking(|| one.place_first(&account, &account)).unwrap();
-        open(&bus_one, &account, "INS-AAPL").await;
-        blocking(move || drop((zero, one, bus_zero, bus_one)));
-    }
-    // Two databases: group 1's home is the second; its partition is ahead
-    // in the first. Its own database does not answer a head read.
-    let one = blocking(|| spread_of(1, 2));
-    blocking(|| Store::adopt(one.as_ref()).unwrap());
-    let bus = bus_of(1);
-    let writer = Arc::new(Writer::new(one.clone() as Arc<dyn Store>, bus.clone()));
-    // One bound per database, each over that database's token, every
-    // head silent; the spread confirms where each act is admitted.
+    let away = held::away().await;
     let reads: Vec<Arc<AtomicU64>> = (0..2).map(|_| Arc::new(AtomicU64::new(0))).collect();
+    let silent = || Err("the database does not answer".to_string());
     let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
-    let seat = Arc::new(meridian_changes::held::Seat::new(
-        1,
-        (0..2)
-            .map(|d| {
-                let (store, reads) = (one.database(d as u32).clone(), reads[d].clone());
-                meridian_changes::held::Bound::new(
-                    clock.clone() as Arc<dyn meridian_clock::Clock>,
-                    std::time::Duration::from_secs(6),
-                    move || Store::token(store.as_ref()),
-                    move |_| {
-                        reads.fetch_add(1, Ordering::SeqCst);
-                        Err("the database does not answer".to_string())
-                    },
-                )
-            })
-            .collect(),
-    ));
-    one.held_to(seat.clone());
-    writer.held_to(seat);
-    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
-    resolving_equities(&bus);
+    let (writer, bus) = away.writer(
+        &clock,
+        vec![
+            held::counted(&reads[0], silent()),
+            held::counted(&reads[1], silent()),
+        ],
+    );
     let request = SetAccountAttributeRequest {
-        account_id: account.clone(),
+        account_id: away.account.clone(),
         attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(true)),
         reason: "an act where the partition's head is".into(),
         idempotency_key: String::new(),
@@ -8947,18 +8865,18 @@ async fn a_book_act_admitted_away_never_confirms_the_writers_own_database() {
     send(&bus, SET_ACCOUNT_ATTRIBUTE, &request, Some(PERSON))
         .await
         .unwrap();
-    let fresh = |d: usize| PostgresStore::connect(&urls[d], 1).unwrap();
     blocking(|| {
-        assert!(fresh(0).tip(partition).unwrap().unwrap().head > 1);
-        assert_eq!(fresh(1).tip(partition).unwrap().unwrap().head, 0);
+        assert!(away.fresh(0).tip(away.partition).unwrap().unwrap().head > 1);
+        assert_eq!(away.fresh(1).tip(away.partition).unwrap().unwrap().head, 0);
     });
     assert_eq!(writer.held().0, 1, "its book held after the act");
-    blocking(|| Store::book(writer.as_ref(), &account)).unwrap();
+    blocking(|| Store::book(writer.as_ref(), &away.account)).unwrap();
     assert_eq!(
         reads[1].load(Ordering::SeqCst),
         1,
         "nothing confirmed its own database: its head was read, and the record answered"
     );
+    blocking(move || drop(away));
 }
 
 fn two_databases() -> TwoDatabases {
@@ -13669,3 +13587,6 @@ async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
 
 #[path = "postgres/seats.rs"]
 mod seats;
+
+#[path = "postgres/held.rs"]
+mod held;

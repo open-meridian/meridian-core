@@ -554,6 +554,18 @@ impl Spread {
             }
         };
         let mut store = self.held_from(account_id, self.database(routed));
+        // The database whose answer is the read's: where what is held from
+        // it was read (verify-b2-part1-fixes V1).
+        let answered = |store: &PostgresStore, answer: T| {
+            if let Some(d) = self
+                .stores
+                .iter()
+                .position(|held| std::ptr::eq(held.as_ref(), store))
+            {
+                meridian_changes::held::note(d);
+            }
+            Ok(answer)
+        };
         for _ in 0..READ_AGAIN {
             // What a test arms to move the account between the two.
             if let Err(stopped) =
@@ -568,13 +580,13 @@ impl Spread {
             // database, or its move's open not yet made, or the account
             // held nowhere (not yet written): the answer is its own.
             let now = match store.account_row(account_id) {
-                Err(_) => return Ok(answer),
+                Err(_) => return answered(store, answer),
                 Ok(Some(named)) => {
                     let placed = self.database(of(&named)?);
                     if Arc::ptr_eq(placed, store)
                         || !matches!(placed.account_row(account_id), Ok(Some(_)))
                     {
-                        return Ok(answer);
+                        return answered(store, answer);
                     }
                     placed
                 }
@@ -584,14 +596,15 @@ impl Spread {
                         .iter()
                         .find(|other| matches!(other.account_row(account_id), Ok(Some(_))))
                     else {
-                        return Ok(answer);
+                        return answered(store, answer);
                     };
                     held
                 }
             };
             store = now;
         }
-        read(store)
+        let answer = read(store)?;
+        answered(store, answer)
     }
 
     /// A read naming an account from its database; one of every account
@@ -703,10 +716,13 @@ impl Store for Spread {
                 shard,
                 decide,
             );
-            if let (Some(seat), Some(sending), Ok(Acted::Committed(_))) =
-                (self.held.get(), sending, &acted)
-            {
-                seat.confirmed(d as usize, sending);
+            if let Ok(Acted::Committed(_)) = &acted {
+                // Where the book held from it was committed
+                // (verify-b2-part1-fixes V1).
+                meridian_changes::held::note(d as usize);
+                if let (Some(seat), Some(sending)) = (self.held.get(), sending) {
+                    seat.confirmed(d as usize, sending);
+                }
             }
             match acted {
                 // Its own group's partition headed elsewhere: moved home, or
@@ -911,6 +927,14 @@ impl Store for Spread {
     }
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
+        // Load-bearing for M2 section 5 rule 5's bound (verify-b2-part1-
+        // fixes V1; its order test pins it): its own database is raised
+        // first, and no other where that raise is refused (the `?`). Every
+        // held item is gated on this member's own database's bound as well
+        // as on the bound of each database it came from
+        // ([`meridian_changes::held::Seat::answers_for`]), so a deposed
+        // writer answers nothing from memory past one lease duration after
+        // the raise at its own database, the first.
         let epoch = self.own().take_over(by)?;
         // Its group's writer before fenced where its partitions' heads are
         // ahead of home too (step 3d).
