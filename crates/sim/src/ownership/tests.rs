@@ -271,6 +271,30 @@ fn stale() -> Scope {
     )
 }
 
+/// `s` from one writer group. Under A8 a member takes only its own
+/// group's seat, so a takeover by the other member (a standby) needs one
+/// group: the variants whose fault is a takeover run here.
+fn one_group(s: Scope) -> Scope {
+    Scope {
+        name: Box::leak(format!("{}, one group", s.name).into_boxed_str()),
+        shape_world: true,
+        ..s
+    }
+}
+
+/// `shape` with a third restart: under A8 each member restarts to its own
+/// group's seat, so a lowering after a raise needs three (A3's reading).
+fn shape_three_restarts() -> Scope {
+    Scope {
+        name: "shape, three restarts",
+        budget: Budget {
+            crashes: 3,
+            ..shape().budget
+        },
+        ..shape()
+    }
+}
+
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get())
 }
@@ -421,7 +445,27 @@ fn record_stale() {
     holds(stale());
 }
 
-/// Reading (1): I9 as written is red on M2's own 6.4. The raise stamps
+#[test]
+fn record_failover_one_group() {
+    holds(one_group(failover()));
+}
+
+#[test]
+fn record_control_one_group() {
+    holds(one_group(control()));
+}
+
+#[test]
+fn record_restore_twice_one_group() {
+    holds(one_group(restore_twice()));
+}
+
+#[test]
+fn record_timeline_one_group() {
+    holds(one_group(timeline()));
+}
+
+/// A1: I9 as written is red on M2's own 6.4. The raise stamps
 /// nothing (4.7 step 3a), so a member holding an old-generation token
 /// commits on until a re-take raises its head; 4.7 step 4's refusal rests
 /// on the stamp.
@@ -435,21 +479,21 @@ fn reading_i9_on_a_64_raise() {
     );
 }
 
-/// Reading (2): a member at the target counts takes a seat of the target
-/// shape (4.3 step 5), the rollback writes the old counts as the new
-/// target (step 3), and it holds that seat at counts neither current nor
-/// target until the rollout replaces it (6.6).
+/// A2: a member at the target counts takes a seat of the target shape
+/// (4.3 step 5), the rollback writes the old counts as the new target (step
+/// 3), and it holds that seat at counts neither current nor target until
+/// the rollout replaces it (6.6): red on I5's clause as written ("owns").
 #[test]
 fn reading_i5_on_a_cancel() {
     reading(
         shape(),
-        Amend::CancelClearsStaleSeats,
+        Amend::StaleCountsTakeNothing,
         "I5 shape order",
         &["SetTarget(2)", "TakeSeat", "SetTarget(1)"],
     );
 }
 
-/// Reading (3): a lowering (4.3 step 8) written after a move toward the
+/// A3: a lowering (4.3 step 8) written after a move toward the
 /// group that goes, its current-count members restarted at the target
 /// counts: the move ends in that group (4.2; 10.9 moves it again only from
 /// there), and no member may take its seat (step 5), so the item's head is
@@ -457,10 +501,56 @@ fn reading_i5_on_a_cancel() {
 #[test]
 fn reading_i8_on_a_lowering() {
     reading(
-        shape(),
-        Amend::LoweringKeepsTheGoingSeat,
+        shape_three_restarts(),
+        Amend::LoweringRefusedWhileHeld,
         "I8 every move ends",
         &["SetTarget(2)", "HandOver", "Intent", "SetTarget(1)"],
+    );
+}
+
+/// As `control commit`, with a second take: a member holds both seats
+/// (reading (11)). Its own reading test only; the wide `control commit`
+/// holds it.
+fn cross_group() -> Scope {
+    Scope {
+        name: "cross group",
+        budget: Budget {
+            takes: 2,
+            commits: 2,
+            ..control_commit().budget
+        },
+        ..control_commit()
+    }
+}
+
+/// A8: a member that took the other group's seat acts on its item from
+/// the first group's fold, after a control-database failover lost the take
+/// that deposed it there and before the 6.4 raise.
+#[test]
+fn reading_e2_on_a_cross_group_act() {
+    reading(
+        cross_group(),
+        Amend::OwnGroupOnly,
+        "E2 no stale fold",
+        &[
+            "TakeSeat",
+            "TakeSeat(1, 0, NotKnown)",
+            "Commit(1, 0)",
+            "CtlFailover",
+            "Commit(0, 1)",
+        ],
+    );
+}
+
+/// A7: a lost `moving` commit leaves an item reconcile holds unserved and
+/// named (4.7 step 5); I8 as written ("exactly one open head") is red.
+#[test]
+fn reading_i8_on_a_named_item() {
+    reading(
+        lost_move(),
+        Amend::HeldNamedWhereLost,
+        "I8 every move ends",
+        &["Intent", "CtlFailover"],
     );
 }
 
@@ -484,17 +574,29 @@ fn cached_max_is_red() {
 
 #[test]
 fn a_store_minting_its_own_epoch_is_red() {
-    planted(Design::StoreMints, timeline(), "I3 no token twice");
+    planted(
+        Design::StoreMints,
+        one_group(timeline()),
+        "I3 no token twice",
+    );
 }
 
 #[test]
 fn a_generation_from_the_restored_record_alone_is_red() {
-    planted(Design::FloorIgnored, restore_twice(), "I3 no token twice");
+    planted(
+        Design::FloorIgnored,
+        one_group(restore_twice()),
+        "I3 no token twice",
+    );
 }
 
 #[test]
 fn no_generation_raise_after_a_lost_tail_is_red() {
-    planted(Design::NoGenerationRaise, control(), "I3 no token twice");
+    planted(
+        Design::NoGenerationRaise,
+        one_group(control()),
+        "I3 no token twice",
+    );
 }
 
 #[test]
@@ -509,12 +611,16 @@ fn held_apart_and_newer_are_red() {
 
 #[test]
 fn the_lazy_raise_is_red() {
-    planted(Design::Lazy, failover(), "E2 no stale fold");
+    planted(Design::Lazy, one_group(failover()), "E2 no stale fold");
 }
 
 #[test]
 fn no_held_state_check_is_red() {
-    planted(Design::NoHeldCheck, failover(), "E2 no stale fold");
+    planted(
+        Design::NoHeldCheck,
+        one_group(failover()),
+        "E2 no stale fold",
+    );
 }
 
 #[test]

@@ -102,8 +102,7 @@ impl Ownership {
                 return None;
             }
             (0..MEMBERS as u8).find_map(|m| {
-                let counts = w.members[m as usize].counts;
-                if !self.fits(w, counts, g) || w.members[m as usize].pending.is_some() {
+                if !self.fits(w, m, g) || w.members[m as usize].pending.is_some() {
                     return None;
                 }
                 let read = self
@@ -115,14 +114,16 @@ impl Ownership {
     }
 
     /// I8's end: each item has one open head where the record names it, or
-    /// reconcile holds it, named.
-    pub(super) fn ended(w: &World) -> bool {
+    /// (A7) reconcile holds it, named, where a record commit was lost.
+    pub(super) fn ended(&self, w: &World) -> bool {
+        let named_ok = self.amended(Amend::HeldNamedWhereLost) && w.ghost.lost;
         (0..ITEMS).all(|item| {
             let opens: Vec<usize> = (0..DBS)
                 .filter(|&d| w.dbs[d].heads[item].state == State::Open)
                 .collect();
             let a = w.record.items[item];
-            (a.row == Row::Open && opens == [a.db as usize]) || w.ghost.named & (1 << item) != 0
+            (a.row == Row::Open && opens == [a.db as usize])
+                || (named_ok && w.ghost.named & (1 << item) != 0)
         })
     }
 }

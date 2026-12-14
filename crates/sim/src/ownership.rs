@@ -79,6 +79,12 @@
 //!   2): the group that goes was handed an item and its last current-count
 //!   member restarted at the target counts; no member may take that seat
 //!   (step 5), and the item's head is never opened again.
+//! - E2 is red on a cross-group act (reading (11); `control commit`, two
+//!   takes): a member holding both seats acts on one group's item from the
+//!   other's fold. Between a control-database failover and its raise, the
+//!   reverted record names it holder of a seat whose new holder committed
+//!   under the lost take. M2 does not say an act reads within its seat's
+//!   group (4.1's "makes the group's hot layer exclusive" presumes it).
 //! - Between a control-database failover and its 6.4 raise, a member
 //!   serves on the lost tail's assignment (a switch the reverted record
 //!   does not have): an open head where the record does not name it. I10
@@ -99,8 +105,11 @@
 
 use stateright::{Model, Property};
 
+mod amend;
 mod settle;
 mod tests;
+
+pub use amend::Amend;
 
 pub const MEMBERS: usize = 2;
 pub const GROUPS: usize = 2;
@@ -144,39 +153,6 @@ pub enum Design {
     TargetFirst,
     /// A lost `moving` commit served without reconcile (red on I8, I10).
     NoReconcile,
-}
-
-/// An amendment of M2's text, for a reading under review (the readings
-/// above). Off by default; on only where a run asks for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Amend {
-    /// Reading (1): I9 after a 6.4 raise speaks of a head once raised under
-    /// g′ (a 6.4 raise stamps nothing, 4.7 step 3a), and after a restore of
-    /// every head, as written.
-    I9AtRaisedHeads,
-    /// Reading (2): a cancel's compare-and-set (4.3 step 3) clears the
-    /// holder of every seat held at counts the new target abandons.
-    CancelClearsStaleSeats,
-    /// Reading (3): a target-count member may also take the seat of a group
-    /// the record still assigns items to (4.3 steps 5 and 8).
-    LoweringKeepsTheGoingSeat,
-}
-
-impl Amend {
-    pub const ALL: [Amend; 3] = [
-        Amend::I9AtRaisedHeads,
-        Amend::CancelClearsStaleSeats,
-        Amend::LoweringKeepsTheGoingSeat,
-    ];
-
-    pub fn bit(self) -> u8 {
-        1 << self as u8
-    }
-
-    /// Every amendment on.
-    pub fn all() -> u8 {
-        Self::ALL.iter().fold(0, |b, a| b | a.bit())
-    }
 }
 
 /// The bounds of one exhaustive run.
@@ -354,8 +330,10 @@ pub struct Ghost {
     pub highest_generation: u8,
     /// I9: the generation a restore must have written.
     pub required_generation: u8,
-    /// Whether that generation came from a 6.4 raise (reading (1)).
+    /// Whether that generation came from a 6.4 raise (A1).
     pub raised_on_64: bool,
+    /// A record commit was lost: a control-database tail, or a restore (A7).
+    pub lost: bool,
     /// The shape number last seen, by generation (I5).
     pub shape_seen: (u8, u8),
     /// Items reconcile found mismatched, named (4.7 step 5).
@@ -372,6 +350,7 @@ pub const V_I5: u16 = 1 << 3;
 pub const V_I9: u16 = 1 << 4;
 pub const V_I10: u16 = 1 << 5;
 pub const V_E2: u16 = 1 << 6;
+pub const V_STALE_TAKE: u16 = 1 << 7;
 
 /// A backup (4.7 step 1): the record, every store database, and what had
 /// been acknowledged by then.
@@ -460,6 +439,11 @@ impl World {
     /// A change to the record: won replicates everything before it; not
     /// known leaves the standby where it was (2.3).
     fn committed(&mut self, before: Record, outcome: Outcome) {
+        // A1's no-mint clause: no compare-and-set won on a control
+        // timeline before its raise.
+        if self.new_timeline {
+            self.ghost.violations |= V_I9;
+        }
         match outcome {
             Outcome::Won => self.standby = None,
             Outcome::NotKnown => {
@@ -487,6 +471,10 @@ impl World {
 
     /// I3's ghost: `member` answered `token` for `item`.
     fn answer(&mut self, item: usize, token: Token, member: u8) {
+        // A1's no-mint clause: no token answered before the raise.
+        if self.new_timeline {
+            self.ghost.violations |= V_I9;
+        }
         let a = &mut self.ghost.answers;
         if a.iter()
             .any(|&(i, t, m)| i as usize == item && t == token && m != member)
@@ -717,7 +705,9 @@ impl Ownership {
                 }
                 w.members[mi].read[gi] = None;
                 let counts = w.members[mi].counts;
-                let fits = self.fits(w, counts, g);
+                let fits = self.fits(w, m, g);
+                let shape = w.record.shape;
+                let stale = counts != shape.current && Some(counts) != shape.target;
                 if w.record.seats[gi] != read || (design != Design::CountTakes && !fits) {
                     // Refused: it reads again and decides again (2.3).
                     return true;
@@ -733,6 +723,10 @@ impl Ownership {
                 let Some(epoch) = w.mint(cap) else {
                     return false;
                 };
+                // A2's clause: no member at stale counts takes anything.
+                if stale {
+                    w.ghost.violations |= V_STALE_TAKE;
+                }
                 w.record.seats[gi] = Seat {
                     holder: Some(m),
                     counts,
@@ -920,6 +914,7 @@ impl Ownership {
                 w.left.ctl_failovers -= 1;
                 if let Some(standby) = w.standby.take() {
                     w.record = standby;
+                    w.ghost.lost = true;
                 }
                 // 6.4: the first member to connect raises the generation.
                 w.new_timeline = design != Design::NoGenerationRaise;
@@ -986,6 +981,7 @@ impl Ownership {
                 // record has held (4.7 step 2).
                 w.ghost.required_generation = w.ghost.highest_generation + 1;
                 w.ghost.raised_on_64 = false;
+                w.ghost.lost = true;
                 w.record = backup.record.clone();
                 w.standby = None;
                 w.new_timeline = false;
@@ -1071,18 +1067,22 @@ impl Ownership {
                 {
                     return false;
                 }
+                // A3: a lowering refused while a going group holds items.
+                let held = |a: &Assignment| {
+                    a.group >= count || matches!(a.row, Row::Moving { group, .. } if group >= count)
+                };
+                if self.amended(Amend::LoweringRefusedWhileHeld)
+                    && count < shape.current
+                    && w.record.items.iter().any(held)
+                {
+                    return false;
+                }
                 w.left.shape_writes -= 1;
                 let before = w.record.clone();
                 // A cancel is the old counts as a new, higher-numbered target.
                 w.record.shape.number += 1;
                 w.record.shape.target = Some(count);
-                if self.amended(Amend::CancelClearsStaleSeats) {
-                    for seat in &mut w.record.seats {
-                        if seat.counts != shape.current && seat.counts != count {
-                            seat.holder = None;
-                        }
-                    }
-                }
+
                 w.committed(before, Outcome::Won);
             }
             Action::HandOver => {
@@ -1128,18 +1128,17 @@ impl Ownership {
         self.amends & a.bit() != 0
     }
 
-    /// 4.3 step 5: may a member started at `counts` take seat `g`? At the
-    /// current counts, a seat of the current shape; at the target's, any
-    /// seat of the target shape (and, amended, a going group's seat while
-    /// the record still assigns it items).
-    pub(super) fn fits(&self, w: &World, counts: u8, g: u8) -> bool {
+    /// 4.3 step 5: may member `m` take seat `g`? At the current counts, a
+    /// seat of the current shape; at the target's, any seat of the target
+    /// shape. Amended (A8): only its own group's seat, holding no other.
+    pub(super) fn fits(&self, w: &World, m: u8, g: u8) -> bool {
         let shape = w.record.shape;
-        let target = shape.target == Some(counts);
-        (counts == shape.current && g < shape.current)
-            || (target && g < counts)
-            || (target
-                && self.amended(Amend::LoweringKeepsTheGoingSeat)
-                && w.record.items.iter().any(|a| a.group == g))
+        let x = &w.members[m as usize];
+        let counts = x.counts;
+        let fits = (counts == shape.current && g < shape.current)
+            || (shape.target == Some(counts) && g < counts);
+        fits && (!self.amended(Amend::OwnGroupOnly)
+            || (g == m % counts && x.seats & !(1 << g) == 0))
     }
 
     /// The mover: a member that believes it holds group 0's seat (4.2).
@@ -1318,9 +1317,12 @@ impl Ownership {
             w.members[mi].held[j].is_some_and(|h| h.served && h.token == w.record.token(j))
                 && w.record_holder(m, j)
         };
+        let group = w.record.items[ii].group;
+        let all = !self.amended(Amend::OwnGroupOnly);
+        let read = |w: &World, j: usize| all || w.record.items[j].group == group;
         if owns(w, ii) {
             for j in 0..ITEMS {
-                if owns(w, j) {
+                if read(w, j) && owns(w, j) {
                     let fold = w.members[mi].fold[j].unwrap_or(0);
                     if w.ghost.acked[j] & !fold != 0 {
                         w.ghost.violations |= V_E2;
@@ -1423,8 +1425,11 @@ impl Model for Ownership {
             Property::always("I3 no token twice", |_, w| bit(w, V_I3)),
             // "No member at counts that are neither current nor target owns
             // anything": the seat holder of every item's group.
-            Property::always("I5 shape order", |_, w: &World| {
+            Property::always("I5 shape order", |model: &Self, w: &World| {
                 let shape = w.record.shape;
+                if model.amended(Amend::StaleCountsTakeNothing) {
+                    return bit(w, V_I5 | V_STALE_TAKE);
+                }
                 bit(w, V_I5)
                     && w.record.items.iter().all(|a| {
                         let s = w.record.seats[a.group as usize];
@@ -1445,7 +1450,7 @@ impl Model for Ownership {
             Property::always("I8 every move ends", |model: &Self, w: &World| {
                 let two =
                     (0..ITEMS).any(|i| (0..DBS).all(|d| w.dbs[d].heads[i].state == State::Open));
-                !two && (Self::ended(w) || Self::ended(&model.settle(w)))
+                !two && (model.ended(w) || model.ended(&model.settle(w)))
             }),
             Property::always("I9 the generation", |_, w| bit(w, V_I9)),
             Property::always("I10 reconcile", |_, w| bit(w, V_I10)),
