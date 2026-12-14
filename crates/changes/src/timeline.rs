@@ -18,13 +18,16 @@
 //! When it looks: on every connection its pool opens ([`Watch`], an r2d2
 //! customizer), so a reconnect after a failover is seen before the
 //! connection is used; and once as the writer starts, so a restore or a
-//! restart on a new timeline is seen too. A connection the writer takes
-//! after a new identity was seen raises the epoch first ([`Watch::moved`]).
+//! restart on a new timeline is seen too. Every connection the writer takes
+//! after a new identity was seen, until a look settles it, looks first
+//! ([`Watch::moved`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use postgres::GenericClient;
+
+use crate::token::Token;
 
 /// Why a writer raised its epoch on a new database timeline, as its
 /// `WriterTookOver` record says (`TAKEOVER_REASON_DATABASE_TIMELINE`).
@@ -55,7 +58,17 @@ pub enum Timeline {
     /// The record's epoch is not this writer's: nothing done; another took
     /// it over, and this one steps down.
     NotMine(u64),
+    /// A new timeline, and this writer's seat could not be taken again
+    /// through the ownership record (M2 4.6): nothing raised and nothing
+    /// settled, so the next look tries again. Why, in words.
+    NotRetaken(String),
 }
+
+/// What a store answers a commit with while its database is on a new
+/// timeline and its writer's seat was not taken again there
+/// ([`Timeline::NotRetaken`]): it commits nothing until a look re-takes it.
+pub const NOT_RETAKEN: &str = "the database is on a new timeline and this writer's seat was \
+     not taken again through the ownership record: it commits nothing there until it is";
 
 /// The database's identity: its system identifier, and the timeline its
 /// current write position is on (the first eight hex digits of its WAL
@@ -79,7 +92,15 @@ pub fn database_identity(client: &mut impl GenericClient) -> Result<String, post
 #[derive(Debug, Default)]
 pub struct Watch {
     seen: Mutex<Option<String>>,
+    /// Set from a new identity's first sighting until a look settles it:
+    /// every connection taken meanwhile looks, one at a time, never only
+    /// the first (M2 4.6; review-b1-pr2 A-F4, B-1).
     moved: AtomicBool,
+    /// How many connections met an identity unlike the one seen, and how
+    /// many had when the look now held began: a look settles only what it
+    /// saw, never a newer identity met while it looked.
+    met: AtomicU64,
+    looked_from: AtomicU64,
     /// Held while a writer follows the timeline: one at a time, so a look
     /// and a connection's raise never read each other's raise as another
     /// writer's (CI 42958602978: the street's writer stepped down so).
@@ -90,21 +111,32 @@ impl Watch {
     /// Follow the timeline alone: the writer's look and each connection's
     /// raise one after the other.
     pub fn alone(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.following
+        let held = self
+            .following
             .lock()
-            .unwrap_or_else(|held| held.into_inner())
+            .unwrap_or_else(|held| held.into_inner());
+        self.looked_from
+            .store(self.met.load(Ordering::SeqCst), Ordering::SeqCst);
+        held
     }
 
     /// Whether a connection opened since the identity was last settled saw
-    /// a new one; answered once.
+    /// a new one: answered so until a look settles it, so every connection
+    /// taken meanwhile looks (waiting on the look in progress, [`Self::alone`])
+    /// and none is handed out on the new timeline before the look decides.
     pub fn moved(&self) -> bool {
-        self.moved.swap(false, Ordering::SeqCst)
+        self.moved.load(Ordering::SeqCst)
     }
 
-    /// The identity a writer settled on: what later connections are held
-    /// to.
+    /// The identity a writer settled on, its look held ([`Self::alone`]):
+    /// what later connections are held to. Moved no more, unless a
+    /// connection met another identity while it looked.
     pub fn settled(&self, identity: &str) {
-        *self.seen.lock().expect("watch poisoned") = Some(identity.to_string());
+        let mut seen = self.seen.lock().expect("watch poisoned");
+        *seen = Some(identity.to_string());
+        if self.met.load(Ordering::SeqCst) == self.looked_from.load(Ordering::SeqCst) {
+            self.moved.store(false, Ordering::SeqCst);
+        }
     }
 
     /// The identity could not be settled: the next connection taken looks
@@ -129,6 +161,7 @@ impl Watch {
                     now = identity,
                     "a connection reached the database on a new timeline: the writer raises its epoch before it commits there"
                 );
+                self.met.fetch_add(1, Ordering::SeqCst);
                 self.moved.store(true, Ordering::SeqCst);
             }
         }
@@ -153,20 +186,25 @@ impl r2d2::CustomizeConnection<postgres::Client, postgres::Error> for Watching {
 /// keeps in `head`'s `control` row (`database_identity`), for a writer at
 /// epoch `mine`: kept where it is the first, nothing where it is the same,
 /// and where it is new, `raise` called in the same transaction -- which
-/// raises the epoch, records the takeover and answers the epoch -- and the
-/// new identity kept. `control` names the control row's key column value.
-/// The caller commits.
+/// raises the epoch, records the takeover and answers the token raised to
+/// -- and the new identity kept. `control` names the control row's key
+/// column value. The caller commits.
+///
+/// With what it found and the identity, the token the raise answered,
+/// whole, where it raised: what the writer adopts, both parts from the one
+/// place (review-b1-pr2-r2 R9; M2 2.3) -- never the raise's epoch beside a
+/// generation read somewhere else.
 pub fn follow(
     tx: &mut postgres::Transaction<'_>,
     head: &str,
     control: &str,
     mine: u64,
-    raise: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<u64, postgres::Error>,
-) -> Result<(Timeline, String), postgres::Error> {
+    raise: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<Token, postgres::Error>,
+) -> Result<(Timeline, String, Option<Token>), postgres::Error> {
     let identity = database_identity(tx)?;
     if identity.is_empty() {
         // In recovery: no writer commits here, and nothing is settled.
-        return Ok((Timeline::Same, identity));
+        return Ok((Timeline::Same, identity, None));
     }
     // As it was, with no lock: the same, as it nearly always is, takes none.
     let seen = tx.query_one(
@@ -174,7 +212,7 @@ pub fn follow(
         &[&control],
     )?;
     if seen.get::<_, i64>(0) as u64 == mine && seen.get::<_, String>(1) == identity {
-        return Ok((Timeline::Same, identity));
+        return Ok((Timeline::Same, identity, None));
     }
     let row = tx.query_one(
         &format!("SELECT epoch, database_identity FROM {head} WHERE partition = $1 FOR UPDATE"),
@@ -183,23 +221,47 @@ pub fn follow(
     let epoch = row.get::<_, i64>(0) as u64;
     let kept: String = row.get(1);
     if epoch != mine {
-        return Ok((Timeline::NotMine(epoch), identity));
+        return Ok((Timeline::NotMine(epoch), identity, None));
     }
     if kept == identity {
-        return Ok((Timeline::Same, identity));
+        return Ok((Timeline::Same, identity, None));
     }
-    let found = if kept.is_empty() {
-        Timeline::First
+    let (found, raised) = if kept.is_empty() {
+        (Timeline::First, None)
     } else {
-        let epoch = raise(tx)?;
+        let token = raise(tx)?;
         RAISED.fetch_add(1, Ordering::SeqCst);
-        Timeline::Moved(epoch)
+        (Timeline::Moved(token.epoch), Some(token))
     };
     tx.execute(
         &format!("UPDATE {head} SET database_identity = $1 WHERE partition = $2"),
         &[&identity, &control],
     )?;
-    Ok((found, identity))
+    Ok((found, identity, raised))
+}
+
+/// Whether the database is on another timeline than the one `head`'s
+/// `control` row keeps, for the writer at `mine`: read with no lock and no
+/// transaction, before a writer holding its seat through the record takes
+/// it again there (M2 4.6) -- the record is never called inside the store's
+/// transaction. Not where the identity is the first kept, where the row's
+/// epoch is another writer's, or on a server in recovery.
+pub fn moved_from(
+    client: &mut impl GenericClient,
+    head: &str,
+    control: &str,
+    mine: u64,
+) -> Result<bool, postgres::Error> {
+    let identity = database_identity(client)?;
+    if identity.is_empty() {
+        return Ok(false);
+    }
+    let seen = client.query_one(
+        &format!("SELECT epoch, database_identity FROM {head} WHERE partition = $1"),
+        &[&control],
+    )?;
+    let kept: String = seen.get(1);
+    Ok(seen.get::<_, i64>(0) as u64 == mine && !kept.is_empty() && kept != identity)
 }
 
 #[cfg(test)]
@@ -207,7 +269,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_connection_to_a_new_identity_marks_the_timeline_moved_once() {
+    fn a_connection_to_a_new_identity_marks_the_timeline_moved_until_a_look_settles_it() {
         let watch = Watch::default();
         watch.opened("1/00000001");
         assert!(!watch.moved(), "the first is settled, nothing moved");
@@ -215,9 +277,25 @@ mod tests {
         assert!(!watch.moved());
         watch.opened("1/00000002");
         assert!(watch.moved());
-        assert!(!watch.moved(), "answered once");
-        watch.settled("1/00000002");
+        assert!(
+            watch.moved(),
+            "still moved: every connection taken looks until a look settles it (A-F4, B-1)"
+        );
+        {
+            let _alone = watch.alone();
+            watch.settled("1/00000002");
+        }
+        assert!(!watch.moved());
         watch.opened("1/00000002");
         assert!(!watch.moved());
+        // A newer identity met while a look held is not settled by it.
+        let alone = watch.alone();
+        watch.opened("1/00000003");
+        watch.settled("1/00000002");
+        drop(alone);
+        assert!(
+            watch.moved(),
+            "the identity met while it looked is looked at again"
+        );
     }
 }

@@ -128,6 +128,19 @@ SHAPE = {"reconfigure": "tolerant"}.get(PROFILE, PROFILE)
 # Empty is an install of this checkout's chart, as every other run is. The
 # version is the latest published unless E2E_UPGRADE_VERSION names one.
 UPGRADE_FROM = os.environ.get("E2E_UPGRADE_FROM", "")
+# The shapes the install was in, oldest first, each from when (ns): "moving"
+# while a reconfigure goes between two. What tells whether a store's
+# members held leases at a takeover (`held_no_lease`, `takeover_faults`):
+# scaled is ha's preset with more groups. An upgrade arm also runs the
+# published release, whose members hold leases and mint their own epochs
+# (no seats): "published" from the install, and again from its rollback;
+# "ha" from when the pods each upgrade to this checkout replaced are gone
+# (`shape_marked`; review-b1-pr2-r2-b H2). Until 2026-12-13 the whole run
+# was "published", and a self-minted epoch on this checkout was excused.
+SHAPES = [(0, "published" if UPGRADE_FROM else "ha" if PROFILE == "scaled" else SHAPE)]
+# How near a shape's boundary a takeover is taken as either side's: the
+# members' clocks and the harness's are not one clock.
+SHAPES_SLACK_NS = 5 * 10**9
 UPGRADE_VERSION = os.environ.get("E2E_UPGRADE_VERSION", "")
 # The images this checkout's pods and hooks start from (IfNotPresent), and
 # the harness's own import that hands them to a cluster not on the daemon
@@ -566,6 +579,15 @@ def kubernetes_version():
 def took_over_record(component, epoch):
     table = {"bor": "book", "conductor": "config"}.get(component, component)
     return psql(f"select member || '|' || why from {table}_writer_took_over where epoch = {int(epoch)}")
+
+
+def took_over_records(component, above, upto):
+    """The store's takeovers recorded above one epoch, up to another:
+    `{epoch: "member|why"}`, only the epochs it recorded one at."""
+    table = {"bor": "book", "conductor": "config"}.get(component, component)
+    said = psql(f"select coalesce(string_agg(epoch || '=' || member || '|' || why, E'\\n' order by epoch), '') "
+                f"from {table}_writer_took_over where epoch > {int(above)} and epoch <= {int(upto)}")
+    return {int(epoch): record for epoch, _, record in (row.partition("=") for row in filter(None, said.split("\n")))}
 
 
 # ── Install, first run ─────────────────────────────────────────────────────
@@ -2822,7 +2844,7 @@ def node_freeze(s):
     node = node_of(writer)
     before = restarts(writer)
     epoch = epoch_now(component)
-    began = time.time()
+    began, began_ns = time.time(), time.time_ns()
     run("docker", "pause", node)
     try:
         back = happens(lambda: answering(component, avoid=(writer,), above_epoch=epoch), HA[component] + 30, every=0.5)
@@ -2841,7 +2863,13 @@ def node_freeze(s):
     s.check(stepped, "node-freeze: the frozen writer stepped down on waking (its container restarted)")
     s.check(holder(component) != writer, "node-freeze: the lease stays with the member that took it over")
     wait_for(f"{component}'s members back", lambda: members_settled(component), seconds=300)
-    s.check(epoch_now(component) == epoch + 1, "node-freeze: one takeover, no flapping back")
+    # One takeover, by what the book recorded since the freeze: the record's
+    # one sequence mints every store's epochs (ownership-is-one-record 2.3),
+    # so the epoch after is above the one before, not one above it (PR CI
+    # 49106160552: the book took once, from 11 to 15).
+    took, now = sum(n for _, n, _ in takeovers_since("book", began_ns)), epoch_now(component)
+    s.check(took == 1 and now > epoch, f"node-freeze: one takeover, no flapping back ({took} recorded since the "
+            f"freeze; epoch {epoch} before, {now} now)")
 
 
 def pod_ip(pod_name):
@@ -4367,23 +4395,59 @@ def write_ahead_places():
 
 # The generation floor a raise wrote, held over every upgrade the move makes
 # (the restore orchestrator 5.2): the chart renders the ConfigMap with no
-# data, so a merge leaves the live keys alone. 1 is the record's first
-# generation, so a raise after it reads nothing it would not have.
-FLOOR_HELD = {"floor": "1", "deployment": "DEP-e2e-floor"}
+# data, so a merge leaves the live keys alone. Written before the moves
+# where no member with a lease raised it yet (rollout.FLOOR_HELD; 1 is the
+# record's first generation, so a raise after it reads nothing it would not
+# have); held to standing after each (rollout.floor_stands): nothing it
+# listed gone, never lowered, and a raise the moves add only for a control
+# timeline not answered before -- the first identity's where a move first
+# runs a member with a lease (M2 6.4) -- and only for an identity the config
+# database was read at since (control_identity); settled in ha, where every
+# seat holder has a lease, the identity it is at is one the floor lists.
+RECONFIGURE_FLOOR = rollout.FloorHeld()
+# How long a look at the floor is made again for, until it stands: a member
+# raises for a timeline at its first take there, not at the promotion, and
+# the config database's primary is not read while one is being promoted.
+FLOOR_WAIT_S = 120
+
+
+def control_identity():
+    """The config database's identity as a member's look reads it
+    (rollout.IDENTITY_SQL), on its primary; "" where it does not answer or
+    is in recovery."""
+    try:
+        return psql(rollout.IDENTITY_SQL, quiet=True)
+    except (Exception, SystemExit):
+        return ""
+
+
+def floor_faults(arm, written=False, leased=False):
+    """Why the generation floor does not stand for `arm`, its
+    rollout.FloorHeld (its `faults`): the floor read, then the config
+    database's identity, so the identity is never older than the floor; read
+    again within FLOOR_WAIT_S until it stands, and what the last look
+    left."""
+    left = []
+
+    def stands():
+        said = rollout.floor_asked(NAMESPACE, FULL, write=written)
+        left[:] = arm.faults(said, RELEASE, control_identity(), written, leased)
+        return not left
+    stands() or happens(stands, FLOOR_WAIT_S)
+    return left
 
 
 def floor_written(s):
-    floor = f"{FULL}-generation-floor"
-    patched = kubectl("patch", "configmap", floor, "--type", "merge", "-p",
-                      json.dumps({"data": FLOOR_HELD}), check=False)
-    s.check(patched.returncode == 0, "reconfigure: a generation floor written before the moves")
+    left = floor_faults(RECONFIGURE_FLOOR, written=True)
+    held = RECONFIGURE_FLOOR.held
+    s.check(held is not None and "floor" in held and not left,
+            f"reconfigure: a generation floor written before the moves ({'; '.join(left) or held})")
 
 
-def floor_stands(s, target):
-    said = out("get", "configmap", f"{FULL}-generation-floor", "-o", "jsonpath={.data}", check=False)
-    held = json.loads(said) if said.startswith("{") else {}
-    s.check(all(held.get(key) == value for key, value in FLOOR_HELD.items()),
-            f"reconfigure: the generation floor stands over the upgrade to {target} (held {held})")
+def floor_stands(s, target, settled=False):
+    left = floor_faults(RECONFIGURE_FLOOR, leased=settled and target == "ha")
+    s.check(not left, f"reconfigure: the generation floor stands over the upgrade to {target}"
+            f"{', every member settled' if settled else ''} ({'; '.join(left) or 'as written'})")
 
 
 def reconfigure(s):
@@ -4413,6 +4477,7 @@ def reconfigure(s):
             leaving = SHAPE == "ha" and target == "tolerant"
             reached = [write_ahead_last()] if leaving else []
             began = time.time()
+            shape_marked("moving")
             upgraded = upgrade(f"resilience.profile={target}")
             if leaving:
                 def gone():
@@ -4460,6 +4525,9 @@ def reconfigure(s):
                     else:
                         migrated(s, f"reconfigure to {target}, the second upgrade")
             settled = happens(settled_everywhere, 900, every=5)
+            if settled:
+                shape_marked(target)
+                floor_stands(s, target, settled=True)
             took = time.time() - began
             s.check(settled, f"reconfigure: every member in the {target} shape and ready after the upgrade")
             if not settled:
@@ -5433,8 +5501,9 @@ def properties(s, after):
     its takeovers: no sequence missing or taken twice in a partition (a gap
     or two writers at one sequence), no epoch going back along the sequence
     (a fenced writer's commit kept after its successor's), every epoch
-    above the first raised by a recorded takeover, and the takeovers one
-    per epoch with none skipped."""
+    above the first raised by a recorded takeover, and each store's
+    takeovers one to a token, rising, each a seat taken in the ownership
+    record (`takeover_faults`)."""
     broken = []
     for store, table, partition, first, last, took in CHANGE_LOGS:
         if table in CORRUPTED:
@@ -5457,31 +5526,309 @@ def properties(s, after):
             broken.append(f"{store}: {back} commit(s) at an epoch below one before it")
         if unrecorded:
             broken.append(f"{store}: {unrecorded} commit(s) at an epoch no takeover recorded")
-    for store in ("book", "lake", "config", "street", "instrument"):
-        said = psql(f"select count(*), coalesce(max(epoch) - min(epoch) + 1, 0) from {store}_writer_took_over")
-        recorded, spanned = (int(x) for x in said.split("|"))
-        if recorded != spanned:
-            broken.append(f"{store}: {recorded} takeovers recorded over {spanned} epochs")
+    took, feed = takeovers_then_seats()
+    seats = seat_changes(feed)
+    for store, its in took.items():
+        broken += [f"{store}: {said}" for said in
+                   takeover_faults(its, None if seats is None else seats.get(RECORD_STORE.get(store, store), []))]
+    broken += [f"the ownership record: {said}" for said in mint_faults(feed)]
     if broken:
         properties_broken(after)
     s.check(not broken, f"properties after {after}: each change log whole and in epoch order, "
-            f"each epoch one recorded takeover{': ' + '; '.join(broken) if broken else ''}")
+            f"each token one recorded takeover, each takeover a seat taken in the ownership record, "
+            f"each seat taken above every epoch a seat held before it"
+            f"{': ' + '; '.join(broken[:12]) if broken else ''}")
+
+
+# A store as the ownership record names it: its component.
+RECORD_STORE = {"book": "bor", "config": "conductor"}
+
+
+def takeovers_then_seats():
+    """Each store's takeovers by database (`takeovers_recorded`), and then
+    the record's seat changes (`seat_feed`): `(took, feed)`, read in that
+    order. Each read is its own statement and sees the stores as they are
+    when it is made, and members take over between them. A member takes its
+    seat in the record first and raises its store to that token after (M2
+    4.1 step 1), so a feed read after a store's takeovers holds the seat of
+    every takeover that read found. Read the other way round, a take that
+    lands between the two is a takeover with no seat.
+
+    PR CI 49174739066, ha, after `node`: the feed was read, then the lake's
+    member took its seat (23:06:31.982) and raised its store (23:06:32.006),
+    then the lake's takeovers were read: "the takeover at epoch 21 of
+    generation 2 is no seat taken in the ownership record", of a seat the
+    record held. A seat the feed holds whose takeover no read found yet is
+    no fault (`takeover_faults`: the next take is above it)."""
+    took = {store: {d: takeovers_recorded(store, pod) for d, pod in store_databases(store)}
+            for store in ("book", "lake", "config", "street", "instrument")}
+    return took, seat_feed()
+
+
+def seat_feed():
+    """Every change of a seat the ownership record holds, in the record's
+    order, all stores': `(store, writer group, generation, epoch, seeded)`,
+    `seeded` where a migrate's seed raised it and no member took it. The
+    generation is the record's when the change was made, read from the
+    feed's own `generation` rows before it (a take is answered under it:
+    its token, M2 2.3); with none before it, what the first raise was
+    raised from, else the record's now. None where the database holds no
+    record (a release before it)."""
+    if psql("select to_regclass('ownership_change') is not null") != "t":
+        return None
+    said = psql("select coalesce(string_agg(substr(c.what, 6) || '|' || substring(c.became from '@([0-9]+)$') || '|' || "
+                "case when c.cause = 'seed' then 'seed' else 'take' end || '|' || coalesce("
+                "(select g.became from ownership_change g where g.what = 'generation' and g.sequence < c.sequence "
+                "order by g.sequence desc limit 1), "
+                "(select g.was from ownership_change g where g.what = 'generation' order by g.sequence limit 1), "
+                "(select generation::text from ownership_generation)), ';' order by c.sequence), '') "
+                "from ownership_change c where c.what like 'seat:%'")
+    feed = []
+    for row in filter(None, said.split(";")):
+        seat, epoch, how, generation = row.split("|")
+        store, _, group = seat.rpartition("/")
+        feed.append((store, int(group), int(generation), int(epoch), how == "seed"))
+    return feed
+
+
+def seat_changes(feed):
+    """The record's seat changes (`seat_feed`) by store, each store's in
+    the record's order: `(writer group, generation, epoch, seeded)`. None
+    where the database holds no record."""
+    if feed is None:
+        return None
+    seats = {}
+    for store, group, generation, epoch, seeded in feed:
+        seats.setdefault(store, []).append((group, generation, epoch, seeded))
+    return seats
+
+
+def mint_faults(feed):
+    """The takes that minted at or below a head, nothing where none did.
+    `feed` is the record's seat changes in its own order (`seat_feed`),
+    None where the database holds no record.
+
+    The record's one sequence mints every take's epoch, deployment-wide,
+    and a seed moves it past the epoch it seeds a seat from
+    (ownership-is-one-record 2.3, 2.5: "must not mint below a head"). So
+    along the feed a take's epoch is above every epoch any seat, of any
+    store, held before it, whatever its generation: by a take, the
+    sequence had passed it; by a seed, the seed moved the sequence past it.
+    A seed may raise a seat to any epoch: a store's own head, minted by a
+    member that held no seat (a ruled known gap), is below other seats'.
+
+    PR CI 49152927795, reconfigure: a migrate in tolerant seeded the
+    conductor's seat from 14 and the book's from 15 on a database whose
+    sequence read ahead of them, so the seed left the sequence unwritten;
+    the database switched back to its former primary, whose sequence still
+    stood at 12, and the ha members' takes minted 13 (street), 14
+    (instrument) and 15 (lake). Each store's own seat rose, and only the
+    generation raised between kept each token above its store's head, so
+    nothing else here named it."""
+    broken = []
+    held, holder = 0, None
+    for store, group, _, epoch, seeded in feed or []:
+        if not seeded and epoch <= held:
+            broken.append(f"{store}'s writer group {group} took its seat at epoch {epoch}, at or below the epoch "
+                          f"{held} that {holder} held before it")
+        if epoch > held:
+            held, holder = epoch, f"{store}'s writer group {group}"
+    return broken
+
+
+# Where a store logs each takeover in its control log, in the raise's own
+# transaction (contract v30, stage D): the log's table, and what picks its
+# control partition. The book's raise logs none there (its control records
+# are sent after it).
+TAKEOVER_LOGS = {
+    "config": ("config_change", "c.partition = 'control' and "),
+    "street": ("street_change", "c.partition = 'control' and "),
+    "instrument": ("instrument_change", "c.partition = 'control' and "),
+    "lake": ("lake_control_change", ""),
+}
+
+
+def takeovers_recorded_sql(store):
+    """The read `takeovers_recorded` makes: one line, each takeover as
+    `generation|epoch|at_ns|recorded|member`, `recorded` empty where no
+    control record is the takeover's."""
+    generation = "coalesce((to_jsonb(t)->>'generation')::int, 0)"
+    recorded = "null::bigint"
+    if store in TAKEOVER_LOGS:
+        table, control = TAKEOVER_LOGS[store]
+        # The record is written with the takeover's own stamp, in its
+        # transaction. Not by its epoch: a lake writer group that does not
+        # hold the control partition logs under the control head's epoch.
+        recorded = (f"(select min(c.sequence) from {table} c where {control}"
+                    f"c.kind = 'meridian.v1.WriterTookOver' and c.committed_at_ns = t.at_ns)")
+    return (f"select coalesce(string_agg(g || '|' || epoch || '|' || at_ns || '|' || coalesce(recorded::text, '') || '|' || "
+            f"member, ';' order by recorded nulls first, at_ns, g, epoch), '') "
+            f"from (select {generation} as g, t.epoch, t.at_ns, t.member, {recorded} as recorded "
+            f"from {store}_writer_took_over t) r")
+
+
+def takeovers_recorded(store, pod):
+    """One database's record of `store`'s takeovers, `(generation, epoch,
+    at_ns, member, recorded)`: a takeover is recorded by its whole token
+    (review-b1-pr2-r2-a R4). Generation 0 where the table holds none yet (a
+    release before the token). `recorded` is the sequence of the takeover's
+    record in the store's control log, written in the raise's own
+    transaction under the control head's lock: the order the store recorded
+    its takeovers in. None where the store logs none there (the book) or
+    the takeover is older than the log. In that order, those with none
+    first by their stamps."""
+    said = psql(takeovers_recorded_sql(store), pod=pod)
+    return [(int(generation), int(epoch), int(at_ns), member, int(recorded) if recorded else None)
+            for generation, epoch, at_ns, recorded, member in (row.split("|", 4) for row in filter(None, said.split(";")))]
+
+
+def held_no_lease(at_ns, shapes=None):
+    """Whether a store's members may have held no lease at `at_ns`, by the
+    shapes the install was in (SHAPES): tolerant's members hold none, ha's
+    each hold one (`meridian-runtime.standbys`). While a reconfigure moved
+    between them, or within SHAPES_SLACK_NS of a boundary, the harness
+    cannot tell, and either is allowed (a known gap)."""
+    shapes = SHAPES if shapes is None else shapes
+    near = []
+    for at, (start, shape) in enumerate(shapes):
+        end = shapes[at + 1][0] if at + 1 < len(shapes) else None
+        if start - SHAPES_SLACK_NS <= at_ns and (end is None or at_ns < end + SHAPES_SLACK_NS):
+            near.append(shape)
+    return any(shape != "ha" for shape in near)
+
+
+def shape_marked(shape, at_ns=None):
+    """The install is in `shape` from now (`at_ns`): SHAPES' next entry."""
+    SHAPES.append((time.time_ns() if at_ns is None else at_ns, shape))
+
+
+def token_said(generation, epoch):
+    """A token as a fault names it: its epoch, and its generation where it
+    holds one (0 is absent, M2 3.1)."""
+    return f"epoch {epoch}" + (f" of generation {generation}" if generation else "")
+
+
+def takeover_faults(took, seats, lone=held_no_lease):
+    """What a store's takeovers break, nothing where they hold. `took` is
+    each of its databases' takeovers, `(generation, epoch, at_ns, member)`
+    and, where its store logs them, `recorded` (`takeovers_recorded`);
+    `seats` its seats' changes in the ownership record (`seat_changes`),
+    None where the database holds no record; `lone(at_ns)` whether its
+    members may have held no lease then (`held_no_lease`).
+
+    The record's one sequence mints every epoch, deployment-wide, and gaps
+    are allowed (ownership-is-one-record 2.3): a store's epochs are not one
+    after another, as `count = max - min + 1` asked until PR CI 49106160552.
+    And a takeover is its whole token, generation then epoch (3.1; R4): the
+    same epoch at two generations is two takeovers, as asking by epoch
+    alone denied until PR CI 49152927795, where every new control timeline
+    raised the generation (6.4) and a seat was taken at the epoch a tolerant
+    member had just minted itself, one generation below. What holds, and is
+    asked here of each takeover by its token:
+    - one takeover recorded to a token in a database, never two;
+    - each takeover a seat of this store taken in the record at that token.
+      Two are not: one at or below the epoch its migrate first seeded the
+      seat from (taken before the record held seats), and a sole member's
+      raise, one past the store's takeover before it, where its members
+      held no lease then (it holds no lease and no seat: captured's `None`
+      arm; a ruled known gap). One past with no seat where they held
+      leases is a self-minted epoch, named. A seat taken at the same epoch
+      and another generation excuses neither;
+    - each seat's tokens rising in the record, and each writer group's
+      takeovers rising in the order they were recorded.
+    A seat taken with no takeover recorded is allowed: the taker ended
+    before its store raised, and the next take is above it.
+
+    The order a store recorded its takeovers in is its control log's: each
+    row's `recorded` (`takeovers_recorded`), where it holds one. A
+    takeover's `at_ns` is not that order: it is when the take began. A
+    member that takes its seat stamps where it won its lease, then takes
+    through the record and raises its store; a sole member stamps just
+    before its own raise. Until PR CI 49168594006 every takeover was held
+    to the greatest token stamped before it: there three ha members won
+    their leases while the database was switching and raised their stores
+    2.4 to 3.3 seconds later, and the tolerant members still running raised
+    theirs, one past their heads, in between -- recorded first and stamped
+    second.
+
+    A known gap, where a row holds no `recorded` (the book, whose raise
+    logs no record in its transaction; a takeover older than the control
+    log; rows given without one): those are ordered by their stamps, the
+    seats' takes among themselves and the sole members' raises among
+    themselves, and a take against a sole raise is not ordered, either way
+    round. So there a sole raise recorded below a take before it is not
+    named here; what still holds of it is asked above, one past the
+    takeover before it with no lease held, and of its commits by the change
+    log's own order (`properties`). Rows with a `recorded` and rows with
+    none are not ordered against each other."""
+    broken = []
+    every = sorted({(row[0], row[1]) for rows in took.values() for row in rows})
+    epochs = sorted({epoch for _, epoch in every})
+    at_of = {}
+    for rows in took.values():
+        for generation, epoch, at_ns, *_ in rows:
+            at_of[(generation, epoch)] = min(at_ns, at_of.get((generation, epoch), at_ns))
+    for d, rows in sorted(took.items()):
+        tokens = [(row[0], row[1]) for row in rows]
+        twice = sorted({token for token in tokens if tokens.count(token) > 1})
+        if twice:
+            broken.append(f"database {d} records two takeovers at {', '.join(token_said(*token) for token in twice)}")
+    if seats is None:
+        group_of = {}
+    else:
+        taken = {(generation, epoch): group for group, generation, epoch, seeded in seats if not seeded}
+        first_seed = next((epoch for _, _, epoch, seeded in seats if seeded), 0)
+        group_of = taken
+        for token in every:
+            _, epoch = token
+            before = max((e for e in epochs if e < epoch), default=1)
+            if token not in taken and epoch > first_seed and not (epoch == before + 1 and lone(at_of[token])):
+                broken.append(f"the takeover at {token_said(*token)} is no seat taken in the ownership record")
+        last = {}
+        for group, generation, epoch, seeded in seats:
+            token, held = (generation, epoch), last.get(group, (0, 0))
+            if token < held or (not seeded and token == held):
+                broken.append(f"writer group {group}'s seat went from {token_said(*held)} to "
+                              f"{token_said(*token)} in the record")
+            last[group] = token
+    for d, rows in sorted(took.items()):
+        logged = sorted((row for row in rows if len(row) > 4 and row[4] is not None), key=lambda row: row[4])
+        stamped = [row for row in rows if len(row) < 5 or row[4] is None]
+        last = {}
+        for at, row in enumerate(logged + stamped):
+            generation, epoch, member = row[0], row[1], row[3]
+            token = (generation, epoch)
+            if at < len(logged):
+                # In the order the store recorded them: every takeover of a
+                # writer group, a sole member's raise with the first's.
+                among = ("recorded", group_of.get(token, 0))
+            else:
+                # By stamp: a seat's take by its writer group; a sole
+                # member's raise apart, with the takeovers of a database
+                # that holds no record.
+                among = ("stamped", group_of.get(token, "sole"))
+            if token < last.get(among, (0, 0)):
+                broken.append(f"database {d} records {member}'s takeover at {token_said(*token)} "
+                              f"after one at {token_said(*last[among])}")
+            last[among] = max(token, last.get(among, (0, 0)))
+    return broken
 
 
 def properties_broken(after):
     """Where the properties did not hold, what they were read from, printed:
-    every takeover each store recorded (epoch, member, why, at_ns), and how
+    every takeover each store recorded (generation/epoch, member, why, at_ns), and how
     many commits each change log holds at each epoch, so the run's own log
     names the epoch (PR CI 48976641672: "7 takeovers recorded over 8 epochs",
     and nothing kept said which). A read that fails is said, never the run's
     end; nothing is read where the properties held."""
     for store in ("book", "lake", "config", "street", "instrument"):
         try:
-            rows = psql(f"select coalesce(string_agg(epoch || ' ' || member || ' ' || why || ' ' || at_ns, "
-                        f"'; ' order by epoch, at_ns), 'none') from {store}_writer_took_over")
+            rows = psql(f"select coalesce(string_agg(coalesce(to_jsonb(t)->>'generation', '0') || '/' || epoch || ' ' || "
+                        f"member || ' ' || why || ' ' || at_ns, '; ' order by epoch, at_ns), 'none') "
+                        f"from {store}_writer_took_over t")
         except (Exception, SystemExit) as failed:
             rows = f"not read: {failed}"
-        print(f"      properties after {after}: {store}'s takeovers (epoch, member, why, at_ns): {rows}", flush=True)
+        print(f"      properties after {after}: {store}'s takeovers (generation/epoch, member, why, at_ns): {rows}", flush=True)
     for store, table, partition, first, last, _ in CHANGE_LOGS:
         if table in CORRUPTED:
             continue
@@ -8097,15 +8444,31 @@ def still_serving(moved):
             for workload in sorted({rollout.RULED_AHEAD[store] for store in moved} - none) if workload in STORES}
 
 
-def floor_held(s, what, written=False):
+# The generation floor as the upgrade arm found it after the upgrade, and the
+# config database's identity read before the upgrade and at each look since.
+UPGRADE_FLOOR = rollout.FloorHeld()
+
+
+def floor_held(s, what, written=False, rolled_back=False):
     """The generation floor, where this checkout's chart carries it
-    (rollout.floor_carried): written now if `written`, and held to standing
-    with its data, its release's. Nothing where the chart has none."""
+    (rollout.floor_carried). After the upgrade (`written`): the ha arm's
+    members hold leases, so the first to take its seat on this chart raised
+    the generation for the control database's first identity, 1 to 2, the
+    floor's first entry (M2 6.4; the coordinator and the CTO, 2026-12-13),
+    and it is not written over: floor 2 with one entry where the config
+    database stayed at one identity, an entry more for each it was read at
+    since before the upgrade (rollout.floor_first_raised). Then held to
+    standing against it, its release's (rollout.floor_stands): a start on
+    an identity answered -- the second upgrade's -- raises nothing, a raise
+    added names an identity the database was at since, and the identity it
+    is at now is one listed -- but not while `rolled_back`, when the members
+    are the published release's and know no floor. Nothing where the chart
+    has none."""
     if not rollout.floor_carried(CHART):
         return
-    left = rollout.floor_stands(rollout.floor_asked(NAMESPACE, FULL, write=written), RELEASE)
-    s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing, "
-            f"{rollout.FLOOR_HELD} ({'; '.join(left) or 'as written'})")
+    left = floor_faults(UPGRADE_FLOOR, written, leased=not rolled_back)
+    s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
+            f"({'; '.join(left) or 'as written'})")
 
 
 # A page the dashboard gives a deployment admin signed in, and nobody else.
@@ -8232,6 +8595,7 @@ def upgraded_from_published(s):
 
     print("U: upgraded in place to this checkout's chart and images", flush=True)
     schemas = schemas_now()
+    UPGRADE_FLOOR.saw(control_identity())
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the upgrade")
@@ -8262,6 +8626,10 @@ def upgraded_from_published(s):
     s.check(gone, "after: every pod the upgrade replaced is gone"
             + f" ({'; '.join(going[:6]) or 'none was still going'}"
             + ("" if gone else f"; still going: {'; '.join(going_pods()[:6])}") + ")")
+    if gone:
+        # Every member is this checkout's from here, leased and seated: a
+        # takeover with no seat taken is a self-minted epoch (takeover_faults).
+        shape_marked("ha")
     stale = sorted(f"{at} {image}" for at, image in release_images().items() if image in published)
     s.check(not stale, f"after: no container runs a published image ({'; '.join(stale[:4]) or 'none'})")
     s.check(chart_restricted.cluster(NAMESPACE, FULL) == 0,
@@ -8700,6 +9068,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     acked = {kind: set(ids) for kind, ids in driver_acked().items() if kind in KEPT}
     images_on_every_node(s, "before the rollback")
     rolled = time.time()
+    shape_marked("published")
     back = rollback(installed)
     s.check(back.returncode == 0, f"rolled back to the published chart's revision {installed}"
             + ("" if back.returncode == 0 else f": {back.stderr.decode(errors='replace')[-400:]}"))
@@ -8718,14 +9087,14 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         # epoch on each new timeline, and that is no takeover
         # (rollout.lease_kept; PR CI 49038371918, 49038635563).
         now = (holder(workload), epoch_now(workload))
-        raised = {epoch: took_over_record(workload, epoch) for epoch in range(at + 1, now[1] + 1)}
+        raised = took_over_records(workload, at, now[1])
         lost = rollout.lease_kept((was, at), now, raised)
         s.check(not lost, f"rolled back: the {workload}'s lease held by the same upgraded copy, its epoch raised "
                 f"only by it on a new database timeline, the copy made on the rolled-back release refused "
                 f"({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
                 + (f", {len(raised)} raise(s) on a new timeline" if raised and not lost else "")
                 + (f"; {'; '.join(lost[:3])}" if lost else "") + ")")
-    floor_held(s, "rolled back")
+    floor_held(s, "rolled back", rolled_back=True)
     if dash:
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
@@ -8825,7 +9194,8 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         raise SystemExit("the deployment did not settle after the second upgrade")
     upgrade_rolled_out(s, "the second upgrade")
     floor_held(s, "upgraded again, the floor adopted")
-    happens(lambda: not going_pods(), 300, every=5)
+    if happens(lambda: not going_pods(), 300, every=5):
+        shape_marked("ha")
     now = schemas_now()
     for store, (at, rows) in sorted(moved.items()):
         again = psql(rollout.migrations_sql(store))

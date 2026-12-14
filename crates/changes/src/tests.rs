@@ -116,17 +116,17 @@ fn a_log_out_of_order_is_refused_never_inferred_over() {
 }
 
 #[test]
-fn a_fence_admits_its_own_epoch_alone() {
+fn a_fence_admits_its_own_epoch_and_refuses_a_newer_one() {
     let fence = Fence::new();
     assert_eq!(fence.epoch(), 0);
     assert_eq!(fence.adopt_once(3), 3);
     assert_eq!(fence.adopt_once(4), 3, "adopted once, not twice");
-    assert!(fence.admits(3).is_ok());
-    let refused = fence.admits(4).unwrap_err();
-    assert_eq!(refused, Fenced { mine: 3, head: 4 });
+    assert_eq!(fence.compare(3), Ok(crate::Admitted::Held));
+    let refused = fence.compare(4).unwrap_err();
+    assert_eq!(refused, Fenced::epochs(3, 4));
     assert!(refused.to_string().starts_with(FENCED));
     fence.adopt(4);
-    assert!(fence.admits(4).is_ok());
+    assert_eq!(fence.compare(4), Ok(crate::Admitted::Held));
 }
 
 /// PR CI 44283011761: a writer's own raise is its epoch while the raise
@@ -136,17 +136,61 @@ fn a_fence_admits_its_own_epoch_alone() {
 fn a_fence_holds_its_own_raise_while_it_commits_and_keeps_its_epoch_where_it_fails() {
     let fence = Fence::new();
     fence.adopt(3);
-    let held = fence.adopt_committing(4, || Ok::<u64, ()>(fence.epoch()));
+    let held = fence.adopt_committing(at(4), || Ok::<u64, ()>(fence.epoch()));
     assert_eq!(held, Ok(4), "the raise is the epoch while it commits");
     assert_eq!(fence.epoch(), 4);
-    assert!(fence.admits(4).is_ok());
-    assert_eq!(fence.adopt_committing(5, || Err::<(), ()>(())), Err(()));
+    assert_eq!(fence.compare(4), Ok(crate::Admitted::Held));
+    assert_eq!(fence.adopt_committing(at(5), || Err::<(), ()>(())), Err(()));
     assert_eq!(fence.epoch(), 4, "a raise not committed is not the epoch");
-    let _ = fence.adopt_committing(6, || {
+    let _ = fence.adopt_committing(at(6), || {
         fence.adopt(7);
         Err::<(), ()>(())
     });
     assert_eq!(fence.epoch(), 7, "an epoch adopted since is kept");
+}
+
+/// A token at generation 0 and `epoch`.
+fn at(epoch: u64) -> crate::token::Token {
+    crate::token::Token {
+        generation: 0,
+        epoch,
+    }
+}
+
+/// M2 3.1, 3.3 (review-b1-pr2 A-F1): a fence compares its token with the
+/// head's generation first, then epoch: a later generation beats any epoch
+/// of an earlier one, both ways.
+#[test]
+fn a_fence_compares_the_generation_before_the_epoch() {
+    use crate::token::Token;
+    let fence = Fence::new();
+    fence.adopt_token(Token {
+        generation: 3,
+        epoch: 41,
+    });
+    let head = |generation, epoch| Token { generation, epoch };
+    assert_eq!(fence.compare_token(head(3, 41)), Ok(crate::Admitted::Held));
+    assert_eq!(
+        fence.compare_token(head(2, 90)),
+        Ok(crate::Admitted::Raises(Token {
+            generation: 3,
+            epoch: 41
+        })),
+        "an earlier generation's head is below, whatever its epoch: the whole token answered (R6)"
+    );
+    let refused = fence.compare_token(head(4, 1)).unwrap_err();
+    assert_eq!((refused.mine, refused.head), (head(3, 41), head(4, 1)));
+    let said = refused.to_string();
+    assert!(
+        said.contains("generation 3 epoch 41") && said.contains("generation 4 epoch 1"),
+        "a refusal names both generations (R8; M2 3.4): {said}"
+    );
+    assert!(
+        fence.compare_token(head(4, 1)).is_err(),
+        "a later generation's head refuses, whatever its epoch"
+    );
+    assert!(fence.compare_token(head(3, 42)).is_err());
+    assert_eq!(fence.token(), head(3, 41));
 }
 
 #[test]
@@ -341,10 +385,10 @@ async fn a_stores_reads_are_held_to_read_after_by_its_change_logs_heads() {
 fn a_fence_stopped_admits_nothing_and_is_no_deposition() {
     let fence = Fence::new();
     fence.adopt(3);
-    assert!(fence.admits(3).is_ok());
+    assert_eq!(fence.compare(3), Ok(crate::Admitted::Held));
     fence.stop();
-    let refused = fence.admits(3).expect_err("stopped: nothing commits");
-    assert_eq!(refused.mine, Fenced::STOPPED);
+    let refused = fence.compare(3).expect_err("stopped: nothing commits");
+    assert!(refused.was_stopped());
     assert!(refused.to_string().contains(STOPPED), "{refused}");
     assert_eq!(fence.epoch(), 3, "its epoch as it was: nothing raised");
 }
@@ -440,4 +484,26 @@ fn a_commit_is_refused_only_where_its_sqlstate_says_nothing_committed() {
         );
     }
     assert!(!transaction::not_committed(None), "no SQLSTATE: not known");
+}
+
+/// M2 3.3: the head compare. Lower than the head is refused and said to
+/// the process; equal passes; higher passes, the caller raising the head to
+/// the writer's epoch. A writer with no epoch, or told to stop, passes
+/// nothing.
+#[test]
+fn a_fence_compares_lower_equal_and_higher() {
+    use crate::Admitted;
+    let epoch_raised = |admitted| match admitted {
+        Admitted::Raises(to) => Some(to.epoch),
+        Admitted::Held => None,
+    };
+    let fence = Fence::new();
+    assert!(fence.compare(3).is_err(), "no epoch adopted");
+    fence.adopt(5);
+    assert_eq!(fence.compare(5), Ok(Admitted::Held));
+    assert_eq!(fence.compare(4).map(epoch_raised), Ok(Some(5)));
+    assert_eq!(fence.compare(0).map(epoch_raised), Ok(Some(5)));
+    assert_eq!(fence.compare(6), Err(Fenced::epochs(5, 6)));
+    fence.stop();
+    assert!(fence.compare(4).is_err(), "told to stop");
 }

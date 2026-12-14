@@ -31,8 +31,10 @@ fn migrated(tag: &str) -> Scratch {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    // A database of its own (B12): the test database's other schemas hold
+    // other tests' books and lakes, which the preflight blocks on.
     let schema = format!("preflight_{tag}_{nanos}_{seq}");
-    let url = Scratch::schema(&base_url(), &schema);
+    let url = Scratch::database(&base_url(), &schema);
     meridian_config::PostgresStore::connect(&url, 1)
         .unwrap()
         .migrate(&SystemClock)
@@ -65,6 +67,13 @@ fn inputs(url: &str) -> Inputs {
             ("lake", url.to_string()),
             ("dashboard", url.to_string()),
         ],
+        // The database this chart brings, as its volume says too.
+        brought_host: url.parse::<postgres::Config>().ok().and_then(|config| {
+            match config.get_hosts().first() {
+                Some(postgres::config::Host::Tcp(host)) => Some(host.clone()),
+                _ => None,
+            }
+        }),
         volume: Some(64 * 1024 * 1024 * 1024),
         filesystem: None,
         memory_limit: None,
@@ -215,4 +224,123 @@ fn a_database_that_answers_after_the_hook_starts_is_waited_for() {
     let schemas: Vec<_> = findings.iter().filter(|f| f.check == "schema").collect();
     assert_eq!(schemas.len(), 5, "{findings:?}");
     assert_eq!(overall(&findings), Verdict::Warning, "{findings:?}");
+}
+
+/// B12: a store database holding another book's tables in another schema is
+/// blocked by name; the stated limit is one book and one lake to a database.
+#[test]
+fn a_database_holding_another_books_tables_in_another_schema_is_blocked() {
+    let url = migrated("twice");
+    let other = Scratch::schema(&url, "another_book");
+    meridian_bor::PostgresStore::connect(&other, 1)
+        .unwrap()
+        .migrate(&SystemClock)
+        .unwrap();
+    let findings = run(&inputs(&url));
+    let book = findings
+        .iter()
+        .find(|f| f.check == "store_schemas" && f.why.contains("book of record"))
+        .unwrap();
+    assert_eq!(book.verdict, Verdict::Blocked, "{book:?}");
+    assert!(book.why.contains("another_book"), "{book:?}");
+    let lake = findings
+        .iter()
+        .find(|f| f.check == "store_schemas" && f.why.contains("lake"))
+        .unwrap();
+    assert_eq!(lake.verdict, Verdict::Ready, "{lake:?}");
+    assert_eq!(overall(&findings), Verdict::Blocked);
+}
+
+/// debug-245-r7's second fault (PR CI 49184770063; the coordinator and the
+/// CTO, 2026-12-13), in this module for its database: the conductor wrote
+/// the administrator the wizard named, and the time zone beside it, once
+/// at its start and never again, so a store that refused that one write
+/// left the deployment with neither. As it was refused there
+/// (review-245-r6 F2): the writer had adopted at generation 0, its
+/// migrate's stamp moved its heads to the record's generation under it,
+/// and its first commit was refused as fenced by its own head. Once the
+/// store accepts -- its heads at its writer's token again -- both are
+/// written: tried again in the background until they are, never fatal.
+#[test]
+fn what_the_wizard_named_is_written_once_a_store_that_refused_it_accepts() {
+    use meridian_conductor_bin::named::{write_at_start, Named};
+    meridian_changes::set_clock(std::sync::Arc::new(SystemClock));
+    let url = migrated("named");
+    let admins = |client: &mut postgres::Client| -> i64 {
+        client
+            .query_one("SELECT count(*) FROM config_user_group", &[])
+            .unwrap()
+            .get(0)
+    };
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let postgres = std::sync::Arc::new(meridian_config::PostgresStore::connect(&url, 2).unwrap());
+    postgres.adopt().unwrap();
+    let store: std::sync::Arc<dyn meridian_config::Store> = postgres.clone();
+    // The migrate's stamp, landing under a writer that adopted before it.
+    assert!(
+        meridian_config::postgres::CHANGES
+            .stamp_generation(&mut admin, 1)
+            .unwrap()
+            > 0
+    );
+    let named = Named {
+        login: "local|ada".into(),
+        time_zone: Some("America/Toronto".into()),
+        ..Named::default()
+    };
+    let refused = named
+        .write(store.as_ref())
+        .expect_err("a writer at generation 0 wrote under heads at generation 1");
+    assert!(
+        refused.contains(meridian_changes::FENCED),
+        "the first write was refused, and not as fenced: {refused}"
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    {
+        let _on = runtime.enter();
+        write_at_start(&store, named);
+    }
+    assert_eq!(admins(&mut admin), 0, "the first write was refused");
+    assert!(
+        store.deployment_time_zone().unwrap().is_none(),
+        "the first write of the time zone was refused"
+    );
+    // And then accepts: its heads at its writer's token again.
+    admin
+        .batch_execute(&format!(
+            "UPDATE {} SET generation = 0",
+            meridian_config::postgres::CHANGES.head
+        ))
+        .unwrap();
+    let started = std::time::Instant::now();
+    while admins(&mut admin) == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the administrator the wizard named was never written, though the store accepts it now"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(admins(&mut admin), 1, "written once");
+    // The zone beside it: by the same try, or by the next where the store
+    // came to accept between that try's two writes.
+    let zone = loop {
+        if let Some(zone) = store.deployment_time_zone().unwrap() {
+            break zone;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the time zone the wizard named was never written, though the store accepts it now"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(zone.zone, "America/Toronto");
+    assert_eq!(admins(&mut admin), 1, "written once");
+    // The store outlives the runtime (meridian_member::on_runtime).
+    drop(runtime);
+    drop(store);
+    drop(postgres);
 }

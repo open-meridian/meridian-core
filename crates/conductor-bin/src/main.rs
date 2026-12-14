@@ -32,7 +32,7 @@ use meridian_config::store::StoreError;
 use meridian_config::PostgresStore;
 use meridian_domain::v1::{EnrolWithCodeRequest, EnrolmentState};
 use meridian_member::{
-    bus_from_env, clock, now_ns, on_runtime, required, shutdown, var, wait_for_store, Ready, Wait,
+    bus_from_env, clock, now_ns, on_runtime, required, var, wait_for_store, Ready, Wait,
 };
 
 fn main() {
@@ -141,7 +141,11 @@ fn run() -> Result<(), String> {
         .map_err(|failed| {
             format!("the configuration store's schema could not be applied: {failed}")
         })?;
-        return grant_if_serving(&url);
+        grant_if_serving(&url)?;
+        // Its seat in the ownership record, seeded last (M2 2.5): the
+        // record's functions are this migration's, so it seeds before any
+        // other store's migrate does.
+        return meridian_member::record::seed_captured(&meridian_config::postgres::CHANGES, &url);
     }
 
     // The key secret settings are sealed with, made once by the chart's Job,
@@ -258,13 +262,33 @@ fn run() -> Result<(), String> {
     meridian_member::serve_metrics();
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
-        let holding = member.wait_to_write(&bus).await?;
+        // Told to stop, heard from here on: while it stands by, while it
+        // waits for its migrate's stamp, and while it serves. Before, a
+        // signal in either wait killed it where it stood (review-245-r6
+        // F1). A standby, and a sole writer that has adopted nothing, hold
+        // nothing and stop at once (ruled 2026-11-15).
+        let mut told = meridian_member::stopping();
+        let Some(holding) = member.wait_to_write_unless(&bus, &mut told).await? else {
+            tracing::info!("stopping");
+            return Ok(());
+        };
         if let Some((_, postgres)) = logged.as_ref() {
-            let epoch = tokio::task::block_in_place(|| {
+            let adopted = tokio::task::block_in_place(|| {
                 holding.epoch(
+                    &told,
+                    || {
+                        postgres.stamped().map_err(|failed| {
+                            format!("the configuration store's database: {failed}")
+                        })
+                    },
                     || {
                         postgres.adopt().map_err(|failed| {
                             format!("the configuration store could not adopt its epoch: {failed}")
+                        })
+                    },
+                    || {
+                        postgres.head_epoch().map(|_| ()).map_err(|failed| {
+                            format!("the configuration store's database: {failed}")
                         })
                     },
                     |by| {
@@ -274,6 +298,10 @@ fn run() -> Result<(), String> {
                     },
                 )
             })?;
+            let Some(epoch) = adopted else {
+                tracing::info!("stopping");
+                return Ok(());
+            };
             tracing::info!(epoch, "the configuration store writes under its epoch");
             // A group the release before defined or changed while the
             // upgrade ran, and nobody changed since, given its gap record
@@ -329,7 +357,14 @@ fn run() -> Result<(), String> {
                 )
             });
         }
-        tokio::task::block_in_place(|| install_named_administrator(store.as_ref()));
+        // What the wizard named, written before anything is served; where
+        // the store refuses, again until it is written (debug-245-r7).
+        tokio::task::block_in_place(|| {
+            meridian_conductor_bin::named::write_at_start(
+                &store,
+                meridian_conductor_bin::named::Named::from_env(),
+            )
+        });
 
         // W5.24, before anything asks the platform for anything: a fresh
         // deployment has generated a key nothing has registered, and an
@@ -540,9 +575,9 @@ fn run() -> Result<(), String> {
             started_at_ns = now_ns(),
             "the conductor is connected"
         );
-        ready.serving_on(&bus).await;
-
-        shutdown().await;
+        if ready.serving_on_unless(&bus, &mut told).await {
+            let _ = told.wait_for(|told| *told).await;
+        }
         tracing::info!("stopping");
         holding.release().await;
         Ok(())
@@ -792,17 +827,6 @@ async fn enrol_with_code(
     }
 }
 
-/// W7.6. Write the permission for whoever the wizard named, once.
-///
-/// Applying the configuration recorded them; the permission had to wait,
-/// because access records live in this store and this store's database was
-/// one of the things being configured. The Job writes the Secret and restarts
-/// this component, so by the time this runs there is somewhere to write to
-/// (decisions/017).
-///
-/// Never fatal. A deployment that cannot write this is a deployment somebody
-/// recovers with a claim code, and refusing to start would take away the
-/// dashboard they would redeem it in.
 /// The conductor's own store, where the usage report's setting and the
 /// reports sent are kept (W3.28).
 struct UsageBook(Arc<dyn meridian_config::Store>);
@@ -828,42 +852,6 @@ impl meridian_conductor::usage::UsageBook for UsageBook {
     }
 }
 
-fn install_named_administrator(store: &dyn meridian_config::Store) {
-    let group = var("MERIDIAN_ADMINISTRATOR_DIRECTORY_GROUP").unwrap_or_default();
-    let login = var("MERIDIAN_ADMINISTRATOR_LOGIN").unwrap_or_default();
-
-    // W7.5, W7.6 (contract v26): the zone the wizard was told, the
-    // setting's first record, naming the administrator; once, where nothing
-    // set one before.
-    if let Some(zone) = var("MERIDIAN_DEPLOYMENT_TIME_ZONE") {
-        let by = if login.is_empty() { &group } else { &login };
-        match meridian_config::service::record_first_run_time_zone(store, &zone, by, now_ns()) {
-            Ok(true) => tracing::info!(
-                zone,
-                "the deployment's time zone the wizard named is recorded"
-            ),
-            Ok(false) => {}
-            Err(failed) => tracing::warn!(%failed, "the wizard's time zone could not be recorded"),
-        }
-    }
-    match meridian_config::install_named_administrator(store, &*clock(), &group, &login) {
-        // Every start after the first, and every deployment whose
-        // administrator arrived another way. The write refuses itself when one
-        // exists, which is what makes this safe to call unconditionally.
-        Ok(false) => {}
-        Ok(true) => tracing::info!(
-            directory_group = group,
-            login = login,
-            "the administrator the wizard named holds deployment admin"
-        ),
-        Err(failed) => tracing::error!(
-            %failed,
-            "the administrator the wizard named could not be written. \
-             Issue a claim code on the platform and redeem it at first sign-in"
-        ),
-    }
-}
-
 /// Grant to the serving role, when this deployment has one.
 ///
 /// A deployment configured by its wizard holds two logins; one an
@@ -877,12 +865,14 @@ fn grant_if_serving(migrating_url: &str) -> Result<(), String> {
             "the configuration store's database",
             migrating_url,
             || {
-                meridian_member::grant_serving(migrating_url, &serving)?;
                 // On the database this chart brings, each component's own
                 // login made or kept by its superuser (section 10a): a
                 // deployment installed before them gains them at its next
-                // upgrade.
-                meridian_member::component_logins_on_brought(&serving)
+                // upgrade. Before the grant, whose narrowing grants the
+                // seat holders' logins the ownership record's functions
+                // (review-b1-pr2-4a F4).
+                meridian_member::component_logins_on_brought(&serving)?;
+                meridian_member::grant_serving(migrating_url, &serving)
             },
         ),
         None => Ok(()),

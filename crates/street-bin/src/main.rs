@@ -18,8 +18,8 @@
 use std::sync::Arc;
 
 use meridian_member::{
-    bus_from_env, clock, now_ns, on_runtime, report_inward_forever, required, shutdown, var,
-    wait_for_store, Ready, Wait,
+    bus_from_env, clock, now_ns, on_runtime, report_inward_forever, required, var, wait_for_store,
+    Ready, Wait,
 };
 use meridian_street::store::StoreError;
 use meridian_street::PostgresStore;
@@ -88,7 +88,9 @@ fn run() -> Result<(), String> {
         .map_err(|failed| format!("the street store's schema could not be applied: {failed}"))?;
         // The tables belong to the role that just made them, and the serving
         // role has to be able to read them.
-        return grant_if_serving(&url);
+        grant_if_serving(&url)?;
+        // Its seat in the ownership record, seeded last (M2 2.5).
+        return meridian_member::record::seed_captured(&meridian_street::postgres::CHANGES, &url);
     }
 
     // Not ready until it serves, whatever this pod said before.
@@ -129,13 +131,34 @@ fn run() -> Result<(), String> {
         // A standby waits here (step 3b): following the writer's change log,
         // serving nothing, until it takes the lease. With no lease -- the
         // tolerant default, one member -- it writes at once, as it always has.
-        let holding = member.wait_to_write(&bus).await?;
-        let epoch = tokio::task::block_in_place(|| {
+        // Told to stop, heard from here on: while it stands by, while it
+        // waits for its migrate's stamp, and while it serves. Before, a
+        // signal in either wait killed it where it stood (review-245-r6
+        // F1). A standby, and a sole writer that has adopted nothing, hold
+        // nothing and stop at once (ruled 2026-11-15).
+        let mut told = meridian_member::stopping();
+        let Some(holding) = member.wait_to_write_unless(&bus, &mut told).await? else {
+            tracing::info!("stopping");
+            return Ok(());
+        };
+        let adopted = tokio::task::block_in_place(|| {
             holding.epoch(
+                &told,
+                || {
+                    postgres
+                        .stamped()
+                        .map_err(|failed| format!("the street store's database: {failed}"))
+                },
                 || {
                     postgres.adopt().map_err(|failed| {
                         format!("the street store could not adopt its epoch: {failed}")
                     })
+                },
+                || {
+                    postgres
+                        .head_epoch()
+                        .map(|_| ())
+                        .map_err(|failed| format!("the street store's database: {failed}"))
                 },
                 |by| {
                     postgres
@@ -144,6 +167,10 @@ fn run() -> Result<(), String> {
                 },
             )
         })?;
+        let Some(epoch) = adopted else {
+            tracing::info!("stopping");
+            return Ok(());
+        };
         tracing::info!(epoch, "the street store writes under its epoch");
         let watched = postgres.clone();
         let writing = postgres.clone();
@@ -246,8 +273,9 @@ fn run() -> Result<(), String> {
             started_at_ns = now_ns(),
             "the street store is serving"
         );
-        ready.serving_on(&bus).await;
-        shutdown().await;
+        if ready.serving_on_unless(&bus, &mut told).await {
+            let _ = told.wait_for(|told| *told).await;
+        }
         tracing::info!("stopping");
         holding.release().await;
         Ok(())

@@ -490,17 +490,116 @@ fn a_database_that_does_not_answer_blocks_and_says_why() {
 
 #[test]
 fn a_component_login_not_made_is_named_with_the_sql_that_makes_it_and_warns() {
-    let all = judge_logins(&[]);
+    let all = judge_logins(&[], "meridian_app", false);
     assert_eq!(all.verdict, Verdict::Ready);
-    let missing = judge_logins(&["meridian_lake".into(), "meridian_bor".into()]);
-    assert_eq!(missing.verdict, Verdict::Warning);
+    // On the database this chart brings, this upgrade's migration makes them.
+    let brought = judge_logins(
+        &["meridian_lake".into(), "meridian_bor".into()],
+        "meridian_app",
+        true,
+    );
+    assert_eq!(brought.verdict, Verdict::Warning, "{}", brought.why);
+    // The dashboard's alone, on one somebody else runs: it holds no seat.
+    let dashboard = judge_logins(&["meridian_dashboard".into()], "firm_app", false);
+    assert_eq!(dashboard.verdict, Verdict::Warning, "{}", dashboard.why);
+    assert!(
+        dashboard
+            .why
+            .contains("CREATE ROLE meridian_dashboard LOGIN")
+            && dashboard.why.contains("IN ROLE firm_app"),
+        "{}",
+        dashboard.why
+    );
+}
+
+/// The coordinator and the CTO, 2026-12-13 (A1): on a database somebody
+/// else runs, a seat holder's login not made blocks the upgrade before
+/// anything changes, named with the SQL that makes it as a member of the
+/// serving role the deployment was given; before, it warned, and the
+/// upgrade's migrate stopped at its seed past migrations already applied.
+#[test]
+fn a_seat_holders_login_not_made_on_a_database_somebody_else_runs_blocks() {
+    let missing = judge_logins(
+        &["meridian_lake".into(), "meridian_bor".into()],
+        "firm_app",
+        false,
+    );
+    assert_eq!(missing.verdict, Verdict::Blocked, "{}", missing.why);
     assert!(
         missing.why.contains("meridian_lake, meridian_bor")
             && missing.why.contains("CREATE ROLE meridian_bor LOGIN")
-            && missing.why.contains("IN ROLE meridian_app"),
+            && missing.why.contains("IN ROLE firm_app")
+            && !missing.why.contains("GRANT EXECUTE"),
         "{}",
         missing.why
     );
+}
+
+/// What the chart's hook gives where it brings a database at `host` of
+/// size `size`, as [`Inputs::from_env`] reads it.
+fn bringing(host: &str, size: &str) -> Inputs {
+    Inputs {
+        brought_host: Some(host.to_string()),
+        volume: quantity(size),
+        ..Inputs::default()
+    }
+}
+
+const BROUGHT: &str = "meridian-database.meridian.svc.cluster.local";
+
+/// Review verify-b1-pr2-r3 N2 (a): the chart brings a database and a store
+/// is on one somebody else runs. A seat holder's login missing there
+/// blocks: the migrate makes no login on it, by the same rule, and would
+/// stop at its seed. Before, a brought database anywhere made every
+/// database brought, and it warned.
+#[test]
+fn a_seat_holders_login_missing_on_a_database_beside_the_brought_one_blocks() {
+    let inputs = bringing(BROUGHT, "20Gi");
+    let elsewhere: postgres::Config = "postgres://firm_app:secret@db.firm.example:5432/meridian"
+        .parse()
+        .unwrap();
+    let judged = judge_logins(
+        &["meridian_bor".into()],
+        "firm_app",
+        inputs.brings(&elsewhere),
+    );
+    assert_eq!(judged.verdict, Verdict::Blocked, "{}", judged.why);
+    // The brought one beside it still warns: its migrate makes them.
+    let ours: postgres::Config = format!("postgres://meridian_app:secret@{BROUGHT}:5432/meridian")
+        .parse()
+        .unwrap();
+    let judged = judge_logins(
+        &["meridian_bor".into()],
+        "meridian_app",
+        inputs.brings(&ours),
+    );
+    assert_eq!(judged.verdict, Verdict::Warning, "{}", judged.why);
+}
+
+/// Review verify-b1-pr2-r3 N2 (b): a brought database whose size the chart
+/// gives empty or unreadable is still the brought one, by its host, short
+/// or whole: a login missing there warns, since this upgrade's migrate
+/// makes it. Before, no size read meant not brought, and it blocked.
+#[test]
+fn a_brought_database_with_no_size_read_does_not_block_on_a_login() {
+    for size in ["", "twenty"] {
+        let inputs = bringing(BROUGHT, size);
+        assert_eq!(inputs.volume, None, "{size:?} reads as no size");
+        for host in [BROUGHT, "meridian-database"] {
+            let ours: postgres::Config = format!("postgres://meridian_app:secret@{host}/meridian")
+                .parse()
+                .unwrap();
+            let judged = judge_logins(
+                &["meridian_bor".into(), "meridian_lake".into()],
+                "meridian_app",
+                inputs.brings(&ours),
+            );
+            assert_eq!(judged.verdict, Verdict::Warning, "{host}: {}", judged.why);
+        }
+    }
+    // And where the chart brings none, nothing is brought.
+    let ours: postgres::Config = "postgres://a:b@meridian-database/meridian".parse().unwrap();
+    assert!(!Inputs::default().brings(&ours));
 }
 
 /// The review of v31a-core-2 (review-core-2c, finding 1): a launched plugin
@@ -609,5 +708,27 @@ fn a_database_that_accepts_and_says_nothing_is_given_up_on_by_the_deadline() {
     assert_eq!(
         read.unwrap_err(),
         "no connection within 5s: the attempt was given up on"
+    );
+}
+
+/// B12: a store database holding another book's or lake's tables in another
+/// schema is blocked by name; the stores a database may hold more of are
+/// not looked at.
+#[test]
+fn b12_another_books_or_lakes_tables_in_another_schema_block_by_name() {
+    assert_eq!(
+        once_a_database("book of record"),
+        Some("book_partition_head")
+    );
+    assert_eq!(once_a_database("lake"), Some("lake_change_head"));
+    assert_eq!(once_a_database("street store"), None);
+    assert_eq!(judge_store_schemas("lake", &[]).verdict, Verdict::Ready);
+    let blocked = judge_store_schemas("book of record", &["tenant_b".into()]);
+    assert_eq!(blocked.verdict, Verdict::Blocked);
+    assert!(
+        blocked.why.contains("schema tenant_b")
+            && blocked.why.contains("One book of record to a database"),
+        "{}",
+        blocked.why
     );
 }

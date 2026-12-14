@@ -80,19 +80,23 @@ do not have to get the grants exactly right here.
 
 Each component then connects as a login of its own, so one component's query
 past its 5 s statement timeout is cancelled and refused on its own, never
-holding the database for the rest. Make them with the serving role's
-password, each a member of the serving role:
+holding the database for the rest. Make them before you run the wizard, with
+the serving role's password, each a member of the serving role:
 
 ```sql
 CREATE ROLE meridian_lake LOGIN PASSWORD 'the-serving-password' IN ROLE meridian_app;
 ALTER ROLE meridian_lake SET statement_timeout = '5s';
+ALTER ROLE meridian_lake SET jit = off;
 -- and the same for meridian_bor, meridian_instrument, meridian_street,
 -- meridian_conductor and meridian_dashboard
 ```
 
-Until a component's login is made it connects as `meridian_app`, and each
-upgrade's preflight names any not made yet with the statement that makes it. A
-database this deployment brings is given them for you.
+Grant them nothing else: each upgrade grants what they need. The wizard and
+each upgrade's preflight try every login with the serving role's password and
+membership, and stop with the statement that makes any that fails. The one
+exception is `meridian_dashboard`: until it is made, the dashboard connects as
+`meridian_app`, and the preflight warns. A database this deployment brings is
+given them for you.
 
 **How people reach it.** Through the chart's Ingress, by a name, or not from
 outside the cluster at all until you arrange it.

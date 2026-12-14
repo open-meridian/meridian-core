@@ -1,6 +1,11 @@
 //! A member's 6.4 raise (the restore orchestrator 5.2-5.4) against the
 //! control database's real record, on a tokio runtime as the member runs it:
-//! the floor in memory, the record in a migrated configuration store.
+//! the floor in memory, the record in a migrated configuration store. And a
+//! standby's read of the record's writer-group count (`Seats::newer`). And
+//! the look every session of a seat's take path takes first (M2 6.4; the
+//! coordinator and the CTO, 2026-12-13): the first identity raises, a new
+//! timeline raises again before the next take, an identity in recovery
+//! takes nothing, and a read-back is looked at too.
 //!
 //! Run by `make test-store`; fails loudly without a database.
 
@@ -8,10 +13,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use meridian_changes::scratch::Scratch;
+use meridian_changes::seat::Seat;
 use meridian_member::floor::{
-    raise_for_new_timeline, ControlRecord, Floor, Floors, Raised, Reconnecting,
+    raise_for_new_timeline, ControlRecord, Floor, Floors, Look, Raised, Reconnecting, IN_RECOVERY,
 };
 use meridian_member::lease::Wrote;
+use meridian_member::record::Seats;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -24,6 +31,20 @@ fn base_url() -> String {
 
 /// The floor in memory, written by version.
 struct Held(Mutex<Floor>);
+
+/// One floor two members' looks share, as two pods share the ConfigMap.
+#[derive(Clone)]
+struct Shared(std::sync::Arc<Held>);
+
+impl Floors for Shared {
+    async fn get(&self) -> Result<Option<Floor>, String> {
+        self.0.get().await
+    }
+
+    async fn update(&self, floor: &Floor) -> Result<Wrote, String> {
+        self.0.update(floor).await
+    }
+}
 
 impl Floors for Held {
     async fn get(&self) -> Result<Option<Floor>, String> {
@@ -78,7 +99,14 @@ fn a_members_raise_on_its_runtime_raises_the_real_record() {
         .unwrap();
     let raised = runtime.block_on(async {
         let mut record = Reconnecting::at(&url).unwrap();
-        raise_for_new_timeline(&floors, &mut record, "bor-0", "2026-12-12T00:00:00Z").await
+        raise_for_new_timeline(
+            &floors,
+            &mut record,
+            "7350000000000000001/00000002",
+            "bor-0",
+            "2026-12-12T00:00:00Z",
+        )
+        .await
     });
     drop(runtime);
     assert_eq!(raised, Ok(Raised::Won(2)), "one above the record's 1");
@@ -119,5 +147,628 @@ fn a_read_back_on_a_row_held_elsewhere_answers_within_its_bound() {
     assert!(
         refused.contains("statement timeout") && refused.contains("FOR SHARE"),
         "names the statement that timed out: {refused}"
+    );
+}
+
+/// The record's seat for `store`'s `writer_group` of `writer_groups`, read
+/// through sessions on `url`.
+fn seats_at(url: &str, store: &str, writer_group: u32, writer_groups: u32) -> Seats {
+    let url = url.to_string();
+    Seats::through(
+        Seat {
+            store: store.into(),
+            writer_group,
+            writer_groups,
+        },
+        move || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string()),
+        never_looked(),
+    )
+}
+
+/// A look these tests of a standby's read never reach: `newer` reads, and
+/// takes nothing.
+fn never_looked() -> Look {
+    Look::planted(
+        |_| Err("not looked at in this test".into()),
+        |_| Err("not looked at in this test".into()),
+    )
+}
+
+/// The store's count seeded in the record at `writer_groups`, as its migrate
+/// does.
+fn seeded(url: &str, store: &str, writer_groups: u32) {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    let seat = Seat {
+        store: store.into(),
+        writer_group: 0,
+        writer_groups,
+    };
+    meridian_changes::seat::seed(&mut client, &seat, 0).unwrap();
+}
+
+/// The coordinator's ruling (2026-12-13), in place of the member-row
+/// inference ruled 2026-11-16: a standby defers its free lease where its
+/// writer-group count is not the record's, and only there. Where the rows
+/// could not tell a raise from a lowering (run 46082830508), the record
+/// can: after a raise the member at the count before it defers at its first
+/// look, there or not when the new members came (the old hole 1), whichever
+/// group's member is at the raised count (hole 3); after a lowering, the
+/// member at the higher count defers. A store the record has no count for
+/// yet is no member's count.
+#[test]
+fn a_member_at_a_count_not_the_records_defers_and_one_at_it_does_not() {
+    let url = record_at("newer");
+    let (one, two) = (seats_at(&url, "bor", 0, 1), seats_at(&url, "bor", 0, 2));
+    let group_one = seats_at(&url, "bor", 1, 2);
+    assert_eq!(one.newer(), Ok(true), "no count seeded yet");
+    seeded(&url, "bor", 1);
+    assert_eq!(one.newer(), Ok(false), "at the record's count");
+    assert_eq!(
+        two.newer(),
+        Ok(true),
+        "at a count the record has not got to"
+    );
+    // The raise.
+    seeded(&url, "bor", 2);
+    assert_eq!(
+        one.newer(),
+        Ok(true),
+        "a member at the count before the raise took a free lease from one at the record's"
+    );
+    assert_eq!(two.newer(), Ok(false));
+    assert_eq!(group_one.newer(), Ok(false));
+    // Another store's count is not this one's.
+    assert_eq!(seats_at(&url, "lake", 0, 1).newer(), Ok(true));
+    // The lowering: the rows read alike, the record does not.
+    seeded(&url, "bor", 1);
+    assert_eq!(
+        two.newer(),
+        Ok(true),
+        "after a lowering, the higher count defers"
+    );
+    assert_eq!(one.newer(), Ok(false));
+}
+
+/// ... and a read of the record that fails is an error, never "not newer":
+/// the standby defers on it (fails closed; `stand_by`).
+#[test]
+fn a_read_of_the_records_count_that_fails_is_an_error() {
+    let seats = Seats::through(
+        Seat {
+            store: "bor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        || Err("the connect to the record: refused".to_string()),
+        never_looked(),
+    );
+    let failed = seats.newer().expect_err("the record not reached");
+    assert!(failed.contains("refused"), "{failed}");
+}
+
+/// The control database's identity as a test plants it: what the look reads
+/// on every session in place of the database's own.
+#[derive(Clone)]
+struct Planted(std::sync::Arc<Mutex<String>>);
+
+impl Planted {
+    fn at(identity: &str) -> Self {
+        Self(std::sync::Arc::new(Mutex::new(identity.into())))
+    }
+
+    fn set(&self, identity: &str) {
+        *self.0.lock().unwrap() = identity.into();
+    }
+}
+
+/// An empty floor, the chart's.
+fn empty_floor() -> Shared {
+    Shared(std::sync::Arc::new(Held(Mutex::new(Floor {
+        resource_version: "1".into(),
+        ..Floor::default()
+    }))))
+}
+
+/// `by`'s conductor seat on the record at `url`, looked at through `floor`,
+/// the identity read from `identity`.
+fn conductor_seat(url: &str, floor: &Shared, identity: &Planted, by: &str) -> Seats {
+    let planted = identity.clone();
+    let look = Look::at(url, floor.clone(), by.into())
+        .unwrap()
+        .reading_identity(move |_| Ok(planted.0.lock().unwrap().clone()));
+    let url = url.to_string();
+    Seats::through(
+        Seat {
+            store: "conductor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string()),
+        look,
+    )
+}
+
+/// `f` as a member's take makes it: off a multi-threaded runtime's threads
+/// (`block_in_place`), where the look's raise runs on that runtime.
+fn as_a_member<T>(f: impl FnOnce() -> T) -> T {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let out = runtime.block_on(async { tokio::task::block_in_place(f) });
+    drop(runtime);
+    out
+}
+
+/// The record's generation, and the cause of its newest raise.
+fn generation_and_cause(url: &str) -> (i32, Option<String>) {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    let generation: i32 = client
+        .query_one("SELECT generation FROM ownership_generation", &[])
+        .unwrap()
+        .get(0);
+    let cause = client
+        .query_opt(
+            "SELECT cause FROM ownership_change WHERE what = 'generation' ORDER BY sequence DESC LIMIT 1",
+            &[],
+        )
+        .unwrap()
+        .map(|row| row.get(0));
+    (generation, cause)
+}
+
+fn account(id: &str) -> meridian_domain::v1::AccountRecord {
+    meridian_domain::v1::AccountRecord {
+        account_id: id.into(),
+        name: id.into(),
+        state: meridian_domain::v1::AccountState::Open as i32,
+        created_at_ns: 7,
+        ..Default::default()
+    }
+}
+
+fn handed(member: &str, token: meridian_changes::token::Token) -> meridian_changes::TookOver {
+    meridian_changes::TookOver {
+        member: member.to_string(),
+        token: Some(token),
+        ..meridian_changes::TookOver::unnamed("the writer's lease lapsed")
+    }
+}
+
+/// M2 6.4 (review-b1-pr2-a F1; the coordinator and the CTO, 2026-12-13),
+/// through the members' own take: the first take of a deployment raises the
+/// generation for the first identity (1 to 2, under its own cause), and the
+/// control database's failover that loses a take's tail -- the same epoch
+/// minted again -- is a new identity, raised for (2 to 3, the holders
+/// cleared) before the next take is answered. That take is (3, E), not
+/// (2, E): the new holder's takeover raises the configuration store's heads
+/// past the old holder's token, and a commit under (2, E) is refused.
+/// Before, nothing looked: the next take answered (2, E) again, two holders
+/// under one token.
+#[test]
+fn a_new_control_timeline_is_raised_for_before_the_next_take() {
+    use meridian_config::store::Store;
+    let url = record_at("f1");
+    seeded(&url, "conductor", 1);
+    let older = meridian_config::PostgresStore::connect(&url, 1).unwrap();
+    let newer = meridian_config::PostgresStore::connect(&url, 1).unwrap();
+    let floor = empty_floor();
+    let identity = Planted::at("7350000000000000001/00000001");
+    let a = conductor_seat(&url, &floor, &identity, "conductor-a");
+    let b = conductor_seat(&url, &floor, &identity, "conductor-b");
+
+    let taken =
+        as_a_member(|| a.take("writer-a", "the writer's lease lapsed")).expect("the first take");
+    assert_eq!(
+        taken.generation, 2,
+        "the first identity raised the generation before the first take"
+    );
+    assert_eq!(
+        generation_and_cause(&url),
+        (
+            2,
+            Some(meridian_changes::generation::CONTROL_FIRST_IDENTITY.into())
+        ),
+        "recorded as the first identity, not a timeline change"
+    );
+    {
+        let held = floor.0 .0.lock().unwrap();
+        assert_eq!(held.floor, 2, "the floor written first");
+        assert_eq!(held.raises.len(), 1);
+        assert_eq!(
+            held.raises[0]["cause"],
+            meridian_changes::generation::CONTROL_FIRST_IDENTITY
+        );
+    }
+    older.take_over(&handed("writer-a", taken)).unwrap();
+    older.put_account(&account("ACC-A")).unwrap();
+
+    // The control database fails over and loses the take's tail: the seat
+    // and the sequence as they were before it (the raise had cleared the
+    // seat; the sequence's next value the take's epoch), on a new timeline.
+    let mut record = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    record
+        .batch_execute(&format!(
+            "UPDATE ownership_seat SET holder = NULL, epoch = {before}
+              WHERE store = 'conductor';
+             SELECT setval('ownership_epoch', {taken}, false);",
+            before = taken.epoch - 1,
+            taken = taken.epoch
+        ))
+        .unwrap();
+    identity.set("7350000000000000001/00000002");
+
+    let again = as_a_member(|| b.take("writer-b", "the writer's lease lapsed"))
+        .expect("the take on the new timeline");
+    assert_eq!(
+        (again.generation, again.epoch),
+        (3, taken.epoch),
+        "the same epoch minted again, at the generation raised for the new timeline"
+    );
+    assert_eq!(
+        generation_and_cause(&url),
+        (
+            3,
+            Some(meridian_changes::generation::CONTROL_TIMELINE.into())
+        )
+    );
+    assert_eq!(
+        newer.take_over(&handed("writer-b", again)).unwrap(),
+        taken.epoch,
+        "the next generation's takeover raises the heads past the older token"
+    );
+    let refused = older
+        .put_account(&account("ACC-B"))
+        .expect_err("a commit under the older generation's token");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+    // The old holder's own look answers the new identity without raising
+    // again: one raise for one timeline.
+    let _ = as_a_member(|| a.take_again("writer-a", "a new database timeline", 0));
+    assert_eq!(
+        generation_and_cause(&url).0,
+        3,
+        "raised once for the new timeline"
+    );
+}
+
+/// The CTO's condition 2a (2026-12-13): an empty identity -- the control
+/// database in recovery, a session opened on a standby not yet promoted --
+/// raises nothing, writes no floor entry and takes nothing; the take
+/// waits. Before, nothing looked, and the take was answered there.
+#[test]
+fn an_identity_in_recovery_raises_nothing_and_takes_nothing() {
+    let url = record_at("recovery");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let a = conductor_seat(&url, &floor, &Planted::at(""), "conductor-a");
+    let refused = as_a_member(|| a.take("writer-a", "the writer's lease lapsed"))
+        .expect_err("no take on a control database with no identity")
+        .to_string();
+    assert!(refused.contains(IN_RECOVERY), "{refused}");
+    assert_eq!(generation_and_cause(&url), (1, None), "nothing raised");
+    let held = floor.0 .0.lock().unwrap();
+    assert!(
+        held.raises.is_empty() && held.floor == 0,
+        "no floor entry: {held:?}"
+    );
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let holder: Option<String> = client
+        .query_one(
+            "SELECT holder FROM ownership_seat WHERE store = 'conductor'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(holder, None, "the seat not taken");
+}
+
+/// A schema a test made beside its scratch one, dropped when the test ends,
+/// passing or not: the store tests leave nothing behind (PO 65,
+/// check-store-leftovers).
+struct DroppedAfter(String, String);
+
+impl Drop for DroppedAfter {
+    fn drop(&mut self) {
+        if let Ok(mut client) = postgres::Client::connect(&self.0, postgres::NoTls) {
+            let _ = client.batch_execute(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.1));
+        }
+    }
+}
+
+/// The CTO's condition 3a (2026-12-13): a take whose answer is lost is read
+/// back on a second session, and the control database failed over in
+/// between. The read-back's session is looked at first: the new identity is
+/// raised for, the holders cleared, and the read-back finds the seat not
+/// this member's -- it takes nothing at the old generation. The lost answer
+/// is planted on the take's session only, by a function of the same name
+/// earlier on its search path that lands the take and answers no
+/// generation. Before, the read-back was not looked at and took (2, E) on a
+/// timeline nobody had answered.
+#[test]
+fn a_read_back_after_a_failover_takes_nothing_at_the_old_generation() {
+    let url = record_at("read_back");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let identity = Planted::at("7350000000000000001/00000001");
+    let mut setup = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let schema: String = setup
+        .query_one("SELECT current_schema()", &[])
+        .unwrap()
+        .get(0);
+    let lost = format!("{schema}_lost");
+    let _dropped = DroppedAfter((*url).to_string(), lost.clone());
+    setup
+        .batch_execute(&format!(
+            "CREATE SCHEMA {lost};
+             CREATE FUNCTION {lost}.ownership_take_seat(store text, writer_group integer,
+                 writer_groups integer, expected_holder text, expected_epoch bigint,
+                 holder text, why text)
+             RETURNS TABLE (generation integer, epoch bigint) LANGUAGE sql AS $$
+                 SELECT NULL::integer, t.epoch
+                   FROM {schema}.ownership_take_seat(store, writer_group, writer_groups,
+                        expected_holder, expected_epoch, holder, why) t
+             $$;"
+        ))
+        .unwrap();
+    let sessions = std::sync::Arc::new(AtomicU64::new(0));
+    let (opened, planted, at) = (
+        std::sync::Arc::clone(&sessions),
+        identity.clone(),
+        url.clone(),
+    );
+    let look = Look::at(&url, floor.clone(), "conductor-a".into())
+        .unwrap()
+        .reading_identity(move |_| Ok(planted.0.lock().unwrap().clone()));
+    let failing_over = identity.clone();
+    let seats = Seats::through(
+        Seat {
+            store: "conductor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || {
+            let mut client =
+                postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string())?;
+            if opened.fetch_add(1, Ordering::SeqCst) == 0 {
+                // The take's session: its answer is lost.
+                client
+                    .batch_execute(&format!("SET search_path = {lost}, {schema}"))
+                    .map_err(|e| e.to_string())?;
+            } else {
+                // The read-back's: the control database failed over since.
+                failing_over.set("7350000000000000001/00000002");
+            }
+            Ok(client)
+        },
+        look,
+    );
+    let said = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
+        .expect_err("nothing taken at the old generation")
+        .to_string();
+    assert_eq!(sessions.load(Ordering::SeqCst), 2, "taken, then read back");
+    assert!(said.contains("not taken"), "{said}");
+    let (generation, _) = generation_and_cause(&url);
+    assert_eq!(
+        generation, 3,
+        "the read-back's look raised for the new timeline"
+    );
+    let holder: Option<String> = setup
+        .query_one(
+            "SELECT holder FROM ownership_seat WHERE store = 'conductor'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        holder, None,
+        "the raise cleared the seat the lost take landed"
+    );
+}
+
+/// The look as the binaries make it, reading the control database's own
+/// identity (`timeline::database_identity`): the first take raises once,
+/// and the floor's entry names that identity; the next take finds it
+/// answered and raises nothing.
+#[test]
+fn a_seat_holders_first_take_raises_once_for_the_databases_own_identity() {
+    let url = record_at("own_identity");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let look = Look::at(&url, floor.clone(), "conductor-a".into()).unwrap();
+    let at = url.clone();
+    let seats = Seats::through(
+        Seat {
+            store: "conductor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+        look,
+    );
+    let first = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed")).unwrap();
+    assert_eq!(first.generation, 2);
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let own = meridian_changes::timeline::database_identity(&mut client).unwrap();
+    assert_eq!(
+        floor.0 .0.lock().unwrap().raises[0]["database_identity"],
+        own.as_str()
+    );
+    let second =
+        as_a_member(|| seats.take_again("writer-a", "a new database timeline", first.epoch))
+            .unwrap();
+    assert_eq!(second.generation, 2, "answered: nothing raised again");
+    assert_eq!(floor.0 .0.lock().unwrap().raises.len(), 1);
+}
+
+/// verify-b1-pr2-r3 N1 (M2 4.6, 6.4): a re-take answers for the seat this
+/// member last took through its `Seats`, not for the epoch one store's
+/// fence holds. A writer on two databases has a fence for each: the re-take
+/// for one raises the record's epoch, and the other's fence stays where it
+/// was. A raise of the generation then clears the holder, and the lagging
+/// store's re-take -- still this member's, the seat's last holder -- takes
+/// it. Before, it was refused on every look and that store committed
+/// nothing until the member restarted. One deposed before the raise is
+/// refused as it was (R5).
+#[test]
+fn a_re_take_from_a_store_whose_fence_lags_the_record_takes_the_cleared_seat() {
+    let url = record_at("n1");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let identity = Planted::at("7350000000000000001/00000001");
+    let a = conductor_seat(&url, &floor, &identity, "conductor-a");
+    let first = as_a_member(|| a.take("writer-a", "the writer's lease lapsed")).expect("taken");
+    // One store's database moves timeline: its re-take raises the record.
+    let second = as_a_member(|| a.take_again("writer-a", "a new database timeline", first.epoch))
+        .expect("its own seat, taken again");
+    assert!(second.epoch > first.epoch, "{second:?} after {first:?}");
+    // The control database moves timeline: the look raises the generation
+    // and the holders are cleared, the epochs kept. The other store's
+    // re-take holds its own fence's epoch, the first.
+    identity.set("7350000000000000001/00000002");
+    let third = as_a_member(|| a.take_again("writer-a", "a new database timeline", first.epoch))
+        .map_err(|not| not.to_string());
+    let third = third.expect("the seat's last holder re-takes the cleared seat");
+    assert_eq!(third.generation, second.generation + 1);
+    assert!(third.epoch > second.epoch, "{third:?} after {second:?}");
+
+    // R5 stands: a member deposed before the next raise is refused.
+    let b = conductor_seat(&url, &floor, &identity, "conductor-b");
+    let over = as_a_member(|| b.take("writer-b", "the writer's lease lapsed")).expect("b takes");
+    identity.set("7350000000000000001/00000003");
+    let refused = as_a_member(|| a.take_again("writer-a", "a new database timeline", third.epoch))
+        .expect_err("deposed before the raise: not the seat's last holder");
+    assert!(refused.refused(), "{refused:?}");
+    let now = as_a_member(|| b.take_again("writer-b", "a new database timeline", over.epoch))
+        .expect("the last holder re-takes it");
+    assert_eq!(now.generation, third.generation + 1);
+}
+
+/// review-b1-pr2-r2-b F2: the floor's entry names the identity the raise's
+/// own sessions are on. A take's session that read one identity while the
+/// raise's sessions reach a database of another -- a stale endpoint, a
+/// failover between the look and the raise -- raises nothing, lists
+/// nothing on the floor and takes nothing: the take waits. Before, the
+/// floor said the take's identity was answered by a raise made on another
+/// database.
+#[test]
+fn a_raise_whose_sessions_are_on_another_identity_answers_nothing() {
+    let url = record_at("another_identity");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let look = Look::at(&url, floor.clone(), "conductor-a".into())
+        .unwrap()
+        .reading_take_identity(|_| Ok("7350000000000000009/00000001".into()));
+    let at = url.clone();
+    let seats = Seats::through(
+        Seat {
+            store: "conductor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+        look,
+    );
+    let said = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
+        .expect_err("nothing taken")
+        .to_string();
+    assert!(said.contains("7350000000000000009/00000001"), "{said}");
+    assert_eq!(
+        floor.0 .0.lock().unwrap().raises,
+        Vec::<serde_json::Value>::new(),
+        "no entry for an identity the raise's sessions were not on"
+    );
+    assert_eq!(generation_and_cause(&url).0, 1, "nothing raised");
+}
+
+/// A login of this test's own on `url`'s schema that holds no seat: what a
+/// serving role standing in for a seat holder's login not made is. Let use
+/// the schema, never the record's functions. Dropped with what it holds.
+struct Seatless {
+    name: String,
+    url: String,
+}
+
+impl Seatless {
+    fn on(url: &str) -> Self {
+        let name = format!("floor_seatless_{}", std::process::id());
+        let schema = schema_of(url);
+        let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {name} LOGIN PASSWORD 'seatless-test' NOSUPERUSER; \
+                 GRANT USAGE ON SCHEMA \"{schema}\" TO {name}",
+            ))
+            .unwrap();
+        let config: postgres::Config = url.parse().unwrap();
+        let user = config.get_user().unwrap().to_string();
+        let password = String::from_utf8(config.get_password().unwrap().to_vec()).unwrap();
+        Self {
+            url: url.replacen(
+                &format!("{user}:{password}@"),
+                &format!("{name}:seatless-test@"),
+                1,
+            ),
+            name,
+        }
+    }
+}
+
+/// The schema `url`'s search_path names.
+fn schema_of(url: &str) -> String {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    client
+        .query_one("SELECT current_schema()::text", &[])
+        .unwrap()
+        .get(0)
+}
+
+impl Drop for Seatless {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = postgres::Client::connect(&base_url(), postgres::NoTls) {
+            let _ = admin.batch_execute(&format!(
+                "DROP OWNED BY {name}; DROP ROLE IF EXISTS {name}",
+                name = self.name
+            ));
+        }
+    }
+}
+
+/// A take on a session that holds no seat -- the serving role, standing in
+/// for a seat holder's own login not made on a database somebody else runs
+/// (debug-245-r2 cause 4; the coordinator and the CTO, 2026-12-13) -- is
+/// refused by name: which login is not made, whose the session is, and the
+/// SQL that makes it; not a bare permission error.
+#[test]
+fn a_take_on_a_session_holding_no_seat_names_the_login_not_made() {
+    let url = record_at("seatless");
+    let seatless = Seatless::on(&url);
+    let at = seatless.url.clone();
+    let seats = Seats::through(
+        Seat {
+            store: "bor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+        Look::planted(
+            |_| Ok(Raised::Won(1)),
+            |_| Ok("7350000000000000001/00000001".into()),
+        ),
+    );
+    let refused = seats
+        .take("bor-0", "a test's take")
+        .expect_err("a session holding no seat takes none");
+    assert!(!refused.refused(), "no refusal of the seat: {refused:?}");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("meridian_bor")
+            && refused.contains(&seatless.name)
+            && refused.contains("CREATE ROLE meridian_bor LOGIN")
+            && refused.contains(&format!("IN ROLE {}", seatless.name)),
+        "the take names the bor's own login, the session's role and the SQL: {refused}"
     );
 }

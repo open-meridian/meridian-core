@@ -26,6 +26,13 @@ pub const REFUSED: &str = "generation raise refused:";
 /// new timeline (M2 6.4).
 pub const CONTROL_TIMELINE: &str = "control-timeline";
 
+/// The cause of the same raise where the floor lists no earlier one: the
+/// first control-database identity a deployment's members ever look at (M2
+/// 6.4; the coordinator and the CTO, 2026-12-13). The record says what
+/// happened -- no timeline change, the identity was never answered -- and
+/// it files no notice. Counted as an answer like [`CONTROL_TIMELINE`].
+pub const CONTROL_FIRST_IDENTITY: &str = "control-first-identity";
+
 /// How long a read-back waits for a lost call's session to end once told
 /// to (a candidate figure; within a serving session's statement timeout).
 pub const SESSION_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
@@ -93,6 +100,16 @@ pub fn call(
             {
                 Raise::Refused(db.message().to_string())
             }
+            // Refused before the function ran, so nothing was written and
+            // the outcome is known (review-b1-pr2-4a F6): said as the right
+            // the login lacks.
+            Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
+                Raise::Refused(format!(
+                    "{REFUSED} {} ownership_raise_generation: {}",
+                    crate::serving::NO_EXECUTE,
+                    db.message()
+                ))
+            }
             _ => Raise::NotKnown(format!("{CALLED}: {}", said(&failed))),
         },
     }
@@ -101,11 +118,16 @@ pub fn call(
 /// The call's statement, as its errors name it.
 const CALLED: &str = "the raise (SELECT ownership_raise_generation)";
 
-/// The record's generation now.
-pub fn generation(client: &mut postgres::Client) -> Result<u32, postgres::Error> {
-    let held: i32 = client
-        .query_one("SELECT generation FROM ownership_generation", &[])?
-        .get(0);
+/// The record's generation now, read through its function: a caller's
+/// login holds no right on the record's tables (review-b1-pr1 F1, N1). The
+/// record without its row answers NULL, an error that says so.
+pub fn generation(client: &mut postgres::Client) -> Result<u32, String> {
+    const READ: &str = "the read of the record's generation (SELECT ownership_generation_read())";
+    let held: Option<i32> = client
+        .query_one("SELECT ownership_generation_read()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
+    let held = held.ok_or_else(|| format!("{READ}: the record holds no generation row"))?;
     // The column's CHECK holds it at 1 or more.
     Ok(u32::try_from(held).unwrap_or_default())
 }
@@ -117,11 +139,13 @@ pub fn generation(client: &mut postgres::Client) -> Result<u32, postgres::Error>
 /// ([`session`]), and is ended first, waiting at most
 /// [`SESSION_ENDS_WITHIN`] for it to go: a raise sent and not yet run then
 /// never runs, and one that ran has committed or rolled back (review-b1-pr1
-/// F5). The row is read `FOR SHARE` then, which waits for a raise still in
-/// flight on another session to settle, within the session's statement
-/// timeout. The change row is read in a statement of its own after, so it
-/// sees what that raise committed (M2 2.3: hold nothing until it has). Any
-/// error, a timeout too, leaves the raise not known and names the statement.
+/// F5). The read-back function reads the row `FOR SHARE` then, which waits
+/// for a raise still in flight on another session to settle, within the
+/// session's statement timeout, and the change row in a statement of its own
+/// after, so it sees what that raise committed (M2 2.3: hold nothing until
+/// it has). A function, because FOR SHARE needs UPDATE on the table and a
+/// caller's login holds no right on it (review-b1-pr1 N1). Any error, a
+/// timeout too, leaves the raise not known and names the statement.
 pub fn landed(
     client: &mut postgres::Client,
     generation: u32,
@@ -131,28 +155,12 @@ pub fn landed(
         end(client, lost)?;
     }
     let floor = i64::from(generation);
-    let held: i32 = client
-        .query_one("SELECT generation FROM ownership_generation FOR SHARE", &[])
-        .map_err(|failed| {
-            format!(
-                "the read-back's read of the record (SELECT ... FOR SHARE): {}",
-                said(&failed)
-            )
-        })?
-        .get(0);
-    if i64::from(held) < floor {
-        return Ok(false);
-    }
     client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM ownership_change
-                             WHERE what = 'generation' AND became = $1::bigint::text)",
-            &[&floor],
-        )
+        .query_one("SELECT ownership_raise_landed($1)", &[&floor])
         .map(|row| row.get(0))
         .map_err(|failed| {
             format!(
-                "the read-back's read of the change row (SELECT ... FROM ownership_change): {}",
+                "the read-back (SELECT ownership_raise_landed: the row FOR SHARE, then the change row): {}",
                 said(&failed)
             )
         })
@@ -160,7 +168,7 @@ pub fn landed(
 
 /// End the lost call's session and wait, bounded, until it has gone: one
 /// already gone is ended.
-fn end(client: &mut postgres::Client, lost: &Session) -> Result<(), String> {
+pub(crate) fn end(client: &mut postgres::Client, lost: &Session) -> Result<(), String> {
     let within = i64::try_from(SESSION_ENDS_WITHIN.as_millis()).unwrap_or(i64::MAX);
     let ended = client
         .query(
@@ -185,8 +193,17 @@ fn end(client: &mut postgres::Client, lost: &Session) -> Result<(), String> {
 }
 
 /// A database error with its causes: the client's own word is "db error".
-fn said(failed: &postgres::Error) -> String {
+/// One refused for the right the session's login lacks (SQLSTATE 42501)
+/// says so first, in words that do not depend on the server's
+/// ([`crate::serving::NO_EXECUTE`]).
+pub(crate) fn said(failed: &postgres::Error) -> String {
     let mut said = failed.to_string();
+    if failed.code() == Some(&postgres::error::SqlState::INSUFFICIENT_PRIVILEGE) {
+        said = format!(
+            "{} the ownership record's functions: {said}",
+            crate::serving::NO_EXECUTE
+        );
+    }
     let mut source = std::error::Error::source(failed);
     while let Some(cause) = source {
         said = format!("{said}: {cause}");

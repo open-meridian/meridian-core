@@ -4107,3 +4107,5 @@ mod install_jobs;
 mod ownership;
 #[path = "postgres/raise.rs"]
 mod raise;
+#[path = "postgres/seats.rs"]
+mod seats;

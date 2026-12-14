@@ -152,6 +152,31 @@ fn group_epoch(client: &mut impl GenericClient, group: u32) -> Result<u64> {
     })
 }
 
+/// Writer group `group`'s own token in this database as its row stores it,
+/// generation then epoch, both parts from one read of one row (M2 2.3: "a
+/// member never combines parts it cached at different times"): what a range
+/// opened under the group is made at (R1).
+fn group_token(client: &mut impl GenericClient, group: u32) -> Result<(i32, i64)> {
+    let found = if group == 0 {
+        client.query_opt(
+            "SELECT generation, epoch FROM lake_change_head WHERE partition = 'control'",
+            &[],
+        )
+    } else {
+        client.query_opt(
+            "SELECT generation, epoch FROM lake_writer_group WHERE writer_group = $1",
+            &[&(group as i32)],
+        )
+    }
+    .map_err(unavailable)?;
+    found.map(|row| (row.get(0), row.get(1))).ok_or_else(|| {
+        StoreError::Unavailable(format!(
+            "writer group {group} has no epoch in this database yet: its writer has not taken over, \
+             so nothing is moved to it"
+        ))
+    })
+}
+
 /// Writer group `group`'s own epoch in this database: the control
 /// partition's for group 0, its `lake_writer_group` row's past it; none
 /// where it has no row yet.
@@ -1278,9 +1303,16 @@ impl PostgresStore {
             .write_all(&row)
             .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
         writer.finish().map_err(unavailable)?;
-        let epoch = match epoch {
-            Some(epoch) => epoch,
-            None => group_epoch(&mut tx, group)? as i64,
+        // A pointer keeps the generation its source row holds, and is under
+        // no writer's token; a range opened here takes the target group's
+        // token whole, never the source row's generation with the target's
+        // epoch (R1).
+        let (generation, epoch) = match epoch {
+            Some(epoch) => (None, epoch),
+            None => {
+                let (generation, epoch) = group_token(&mut tx, group)?;
+                (Some(generation), epoch)
+            }
         };
         tx.batch_execute(
             "DELETE FROM lake_partition WHERE dataset IN (SELECT dataset FROM moving_range);
@@ -1288,9 +1320,16 @@ impl PostgresStore {
         )
         .map_err(unavailable)?;
         tx.execute(
-            "UPDATE lake_partition SET head = $2, epoch = $3, writer_group = $4, closed_at = NULL
+            "UPDATE lake_partition SET head = $2, epoch = $3, writer_group = $4, closed_at = NULL,
+                    generation = coalesce($5, generation)
               WHERE dataset = $1",
-            &[&partition, &(closing as i64), &epoch, &(group as i32)],
+            &[
+                &partition,
+                &(closing as i64),
+                &epoch,
+                &(group as i32),
+                &generation,
+            ],
         )
         .map_err(unavailable)?;
         if let Some((key, at, identity)) = taken_back {

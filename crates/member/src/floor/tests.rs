@@ -78,6 +78,8 @@ struct Record<'a> {
     not_known: Option<bool>,
     /// The row as this member read it, where another raise moved it since.
     read_as: Option<u32>,
+    /// The cause of each call of the raise function.
+    causes: Vec<&'static str>,
 }
 
 impl<'a> Record<'a> {
@@ -88,6 +90,7 @@ impl<'a> Record<'a> {
             floor_at_call: Vec::new(),
             not_known: None,
             read_as: None,
+            causes: Vec::new(),
         }
     }
 }
@@ -97,8 +100,9 @@ impl ControlRecord for Record<'_> {
         Ok(self.read_as.take().unwrap_or(self.generation))
     }
 
-    async fn raise(&mut self, expected: u32, generation: u32) -> Raise {
+    async fn raise(&mut self, cause: &'static str, expected: u32, generation: u32) -> Raise {
         self.floor_at_call.push(self.api.floor());
+        self.causes.push(cause);
         if expected != self.generation {
             return Raise::Refused(format!(
                 "generation raise refused: the record's generation is {} now, not the {expected} this raise read; another raise moved it",
@@ -131,7 +135,19 @@ impl ControlRecord for Record<'_> {
 }
 
 async fn raised(api: &Api, record: &mut Record<'_>) -> Result<Raised, String> {
-    raise_for_new_timeline(api, record, "bor-0", "2026-12-12T00:00:00Z").await
+    raised_on(api, record, 2).await
+}
+
+/// The control database's identity on `timeline`, as
+/// `meridian_changes::timeline::database_identity` reads it: its system
+/// identifier, and the timeline as its WAL file names it.
+fn identity(system: &str, timeline: u32) -> String {
+    format!("{system}/{timeline:08X}")
+}
+
+async fn raised_on(api: &Api, record: &mut Record<'_>, timeline: u32) -> Result<Raised, String> {
+    let identity = identity("7350000000000000001", timeline);
+    raise_for_new_timeline(api, record, &identity, "bor-0", "2026-12-12T00:00:00Z").await
 }
 
 #[tokio::test]
@@ -147,7 +163,10 @@ async fn the_floor_is_written_before_the_record_is_raised() {
     assert_eq!(api.floor(), 4);
     let raises = &api.object.lock().unwrap().clone().unwrap().raises;
     assert_eq!(raises.len(), 1);
-    assert_eq!(raises[0]["cause"], "control-timeline");
+    assert_eq!(
+        raises[0]["cause"], CONTROL_FIRST_IDENTITY,
+        "the floor listed no raise: the first identity's (2b)"
+    );
     assert_eq!(raises[0]["by"], "bor-0");
 }
 
@@ -197,7 +216,7 @@ async fn a_floor_written_first_by_another_raise_is_read_again() {
     // The other raise, which wrote 20 first and read the row at 3, calls
     // now: refused, the row having moved. One raise for the timeline, not
     // two (review-b1-pr1 F3).
-    match record.raise(3, 20).await {
+    match record.raise(CONTROL_TIMELINE, 3, 20).await {
         Raise::Refused(words) => assert!(words.contains("not the 3"), "{words}"),
         other => panic!("the other raise is refused, not {other:?}"),
     }
@@ -279,10 +298,258 @@ fn a_floor_written_reads_back_the_same() {
 async fn the_floor_lists_only_the_newest_raises() {
     let api = Api::holding(0);
     let mut record = Record::at(&api, 1);
-    for _ in 0..RAISES_KEPT + 3 {
-        raised(&api, &mut record).await.unwrap();
+    for timeline in 0..RAISES_KEPT + 3 {
+        raised_on(&api, &mut record, timeline as u32 + 2)
+            .await
+            .unwrap();
     }
     let floor = api.object.lock().unwrap().clone().unwrap();
     assert_eq!(floor.raises.len(), RAISES_KEPT);
     assert_eq!(floor.raises.last().unwrap()["generation"], floor.floor);
+}
+
+/// M2 6.4's first member to connect (review-b1-pr1 F3, the residual): a
+/// member that finds the control database on a timeline another member's
+/// raise already answered, read after that raise landed, raises nothing.
+/// The detection records the timeline it answered, on the floor.
+#[tokio::test]
+async fn a_timeline_already_answered_is_not_raised_again() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 3);
+    assert_eq!(raised_on(&api, &mut record, 7).await, Ok(Raised::Won(4)));
+    let raises = api.object.lock().unwrap().clone().unwrap().raises;
+    assert_eq!(
+        raises[0]["database_identity"],
+        identity("7350000000000000001", 7),
+        "the identity it answered"
+    );
+
+    assert_eq!(
+        raised_on(&api, &mut record, 7).await,
+        Ok(Raised::Answered(4)),
+        "the second member to see timeline 7"
+    );
+    assert_eq!(record.generation, 4, "raised once");
+    assert_eq!(api.floor(), 4, "nothing written");
+
+    assert_eq!(
+        raised_on(&api, &mut record, 8).await,
+        Ok(Raised::Won(5)),
+        "a timeline after it is raised"
+    );
+}
+
+/// A raise the floor lists for this timeline whose call did not land (the
+/// floor ahead of the row) did not answer it: the timeline is raised, to
+/// the generation the floor lists for it.
+#[tokio::test]
+async fn a_timeline_whose_raise_did_not_land_is_raised() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 3);
+    record.not_known = Some(false);
+    assert!(raised_on(&api, &mut record, 7).await.is_err());
+    record.not_known = None;
+    assert_eq!(
+        raised_on(&api, &mut record, 7).await,
+        Ok(Raised::Won(4)),
+        "the raise the floor lists is completed (F1)"
+    );
+    assert_eq!(api.floor(), 4, "nothing more listed");
+}
+
+/// review-b1-pr2-4a F2: a raise the floor lists for timeline 2 of one
+/// database does not answer timeline 2 of another. The record's database
+/// replaced under a new system identifier (a dump restored into a fresh
+/// initdb, an external provider's restore to a new instance) numbers its
+/// timelines from 1 again; the first member to find it on its timeline 2
+/// raises, whatever the old database's timeline 2 was answered with.
+#[tokio::test]
+async fn a_timeline_of_another_database_is_raised() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 2);
+    let old = identity("7350000000000000001", 2);
+    assert_eq!(
+        raise_for_new_timeline(&api, &mut record, &old, "bor-0", "2026-12-12T00:00:00Z").await,
+        Ok(Raised::Won(3))
+    );
+    // A restore since has put the record above every generation the floor
+    // lists, onto a database of its own.
+    record.generation = 70_000;
+    let new = identity("7350000000000000002", 2);
+    assert_eq!(
+        raise_for_new_timeline(&api, &mut record, &new, "bor-0", "2026-12-12T00:00:00Z").await,
+        Ok(Raised::Won(70_001)),
+        "the new database's timeline 2 is not the old one's"
+    );
+}
+
+/// The CTO's condition 2b (2026-12-13): the first identity a deployment's
+/// members look at -- the floor lists no earlier 6.4 raise -- is raised
+/// for under `control-first-identity`, in the record and in the floor's
+/// entry, so neither says a timeline changed; it answers the identity as a
+/// timeline's raise does, and the next new identity is `control-timeline`.
+#[tokio::test]
+async fn the_first_identity_is_raised_under_its_own_cause() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 1);
+    assert_eq!(raised_on(&api, &mut record, 1).await, Ok(Raised::Won(2)));
+    let raises = api.object.lock().unwrap().clone().unwrap().raises;
+    assert_eq!(raises[0]["cause"], CONTROL_FIRST_IDENTITY);
+    assert_eq!(
+        raised_on(&api, &mut record, 1).await,
+        Ok(Raised::Answered(2)),
+        "answered by the first identity's raise"
+    );
+    assert_eq!(raised_on(&api, &mut record, 2).await, Ok(Raised::Won(3)));
+    let raises = api.object.lock().unwrap().clone().unwrap().raises;
+    assert_eq!(raises[1]["cause"], CONTROL_TIMELINE);
+    assert_eq!(
+        record.causes,
+        vec![CONTROL_FIRST_IDENTITY, CONTROL_TIMELINE]
+    );
+}
+
+/// The CTO's condition 2a (2026-12-13): an empty identity -- a server in
+/// recovery -- raises nothing and answers nothing: no floor read or
+/// written, no call. Before, it was raised for like any other.
+#[tokio::test]
+async fn an_empty_identity_raises_nothing() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 1);
+    let said = raise_for_new_timeline(&api, &mut record, "", "bor-0", "2026-12-12T00:00:00Z")
+        .await
+        .expect_err("nothing answered");
+    assert_eq!(said, IN_RECOVERY);
+    assert_eq!(*api.writes.lock().unwrap(), 0, "no floor entry");
+    assert!(record.causes.is_empty(), "no call");
+}
+
+/// review-b1-pr2-r2-b F1: a raise the floor lists for this identity whose
+/// call has not landed -- another member's, in flight, or one that died
+/// after its floor write -- is completed, not raised past: the same
+/// generation under the same cause, from the row as read, and no second
+/// floor entry. Where the first raiser's call lands first this one is
+/// refused, and the next look finds the identity answered. Before, a
+/// second first start minted the next generation under `control-timeline`
+/// and listed the identity twice.
+#[tokio::test]
+async fn a_raise_the_floor_lists_for_this_identity_is_completed_not_raised_past() {
+    let api = Api::holding(0);
+    // A's floor write landed; its call of the function has not.
+    let mut a = Record::at(&api, 1);
+    a.not_known = Some(false);
+    assert!(raised_on(&api, &mut a, 1).await.is_err());
+    assert_eq!(api.floor(), 2);
+    // B looks at the same identity, the row still 1.
+    let mut b = Record::at(&api, 1);
+    assert_eq!(raised_on(&api, &mut b, 1).await, Ok(Raised::Won(2)));
+    assert_eq!(
+        b.causes,
+        vec![CONTROL_FIRST_IDENTITY],
+        "no timeline changed"
+    );
+    let floor = api.object.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        (floor.floor, floor.raises.len()),
+        (2, 1),
+        "one entry for the identity: {:?}",
+        floor.raises
+    );
+    // A's call, landing after: refused, the row having moved.
+    assert!(matches!(
+        b.raise(CONTROL_FIRST_IDENTITY, 1, 2).await,
+        Raise::Refused(_)
+    ));
+}
+
+/// review-b1-pr2-r2-b F4: a member told no deployment ID keeps the one the
+/// floor holds; one told its ID writes it.
+#[test]
+fn a_member_with_no_deployment_id_keeps_the_floors() {
+    let floor = Floor {
+        floor: 2,
+        deployment: "DEP-1".into(),
+        resource_version: "7".into(),
+        ..Floor::default()
+    };
+    assert_eq!(map_of(&floor, "")["data"]["deployment"], "DEP-1");
+    assert_eq!(map_of(&floor, "DEP-2")["data"]["deployment"], "DEP-2");
+    assert_eq!(map_of(&Floor::default(), "")["data"]["deployment"], "");
+}
+
+/// A look whose raise answers each call from `answers`, counting them.
+fn look_answering(answers: Vec<Result<Raised, String>>) -> (Look, std::sync::Arc<Mutex<u32>>) {
+    let calls = std::sync::Arc::new(Mutex::new(0));
+    let counted = std::sync::Arc::clone(&calls);
+    let answers = Mutex::new(answers.into_iter());
+    let look = Look::planted(
+        move |_| {
+            *counted.lock().unwrap() += 1;
+            answers
+                .lock()
+                .unwrap()
+                .next()
+                .expect("no more answers planted")
+        },
+        |_| Err("no session in this test".into()),
+    );
+    (look, calls)
+}
+
+/// The CTO's condition 3b (2026-12-13): a session is used only once its
+/// identity was answered or won. A raise refused -- another member's landed
+/// first -- is looked at again once; refused again, or an error, and the
+/// take waits, the identity not marked answered. Won or answered, it is
+/// remembered, and the next session on it raises nothing.
+#[test]
+fn a_look_lets_a_session_be_used_only_once_its_identity_is_answered() {
+    let refused = || {
+        Ok(Raised::Refused(
+            "generation raise refused: another raise moved it".into(),
+        ))
+    };
+    let (look, calls) = look_answering(vec![refused(), refused()]);
+    let said = look
+        .answer("7350000000000000001/00000002")
+        .expect_err("refused twice");
+    assert!(said.contains("refused twice"), "{said}");
+    assert_eq!(*calls.lock().unwrap(), 2);
+
+    let (look, calls) = look_answering(vec![refused(), Ok(Raised::Answered(3))]);
+    assert_eq!(
+        look.answer("7350000000000000001/00000002"),
+        Ok(()),
+        "found answered at the second look"
+    );
+    assert_eq!(look.answer("7350000000000000001/00000002"), Ok(()));
+    assert_eq!(*calls.lock().unwrap(), 2, "remembered: no third raise");
+
+    let (look, calls) = look_answering(vec![
+        Err(format!("{WAITING}: connection refused")),
+        Ok(Raised::Won(3)),
+        Ok(Raised::Won(4)),
+    ]);
+    let said = look
+        .answer("7350000000000000001/00000002")
+        .expect_err("the API server down");
+    assert!(said.starts_with(WAITING), "{said}");
+    assert_eq!(
+        look.answer("7350000000000000001/00000002"),
+        Ok(()),
+        "looked at again, and won"
+    );
+    assert_eq!(
+        look.answer("7350000000000000001/00000003"),
+        Ok(()),
+        "a newer identity raises again"
+    );
+    assert_eq!(*calls.lock().unwrap(), 3);
+
+    let (look, calls) = look_answering(vec![]);
+    assert_eq!(look.answer(""), Err(IN_RECOVERY.to_string()));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        0,
+        "an empty identity raises nothing"
+    );
 }

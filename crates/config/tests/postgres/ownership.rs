@@ -5,13 +5,13 @@
 
 use super::*;
 
-fn client(url: &str) -> postgres::Client {
+pub(super) fn client(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()
 }
 
 /// A raise from the generation the record holds now, as a caller that has
 /// just read it.
-fn raise(
+pub(super) fn raise(
     client: &mut postgres::Client,
     cause: &str,
     restore_id: Option<&str>,
@@ -721,4 +721,748 @@ fn a_raise_sent_but_not_yet_run_cannot_land_after_its_read_back() {
         "read back as landed: {answered}; the record's generation after: {held}"
     );
     assert!(!answered, "the raise was never run before its read-back");
+}
+
+/// A login of the test's own holding EXECUTE on the schema's functions and
+/// no right on any table: the restore's login (the restore orchestrator 5.1,
+/// 9.5: "no table grants"), and the shape every component's login has on
+/// the record. Dropped with what it was granted.
+pub(super) struct ExecuteOnly {
+    admin: String,
+    pub(super) name: String,
+    url: String,
+}
+
+const EXECUTE_ONLY_PASSWORD: &str = "execute-only-test";
+
+impl ExecuteOnly {
+    pub(super) fn on(url: &str, schema: &str) -> Self {
+        let name = format!("own_execute_{}", unique());
+        let mut admin = client(url);
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {name} LOGIN PASSWORD '{EXECUTE_ONLY_PASSWORD}';
+                 GRANT USAGE ON SCHEMA {schema} TO {name};
+                 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {schema} TO {name};"
+            ))
+            .unwrap();
+        Self {
+            admin: url.to_string(),
+            name,
+            url: url.to_string(),
+        }
+    }
+
+    pub(super) fn client(&self) -> postgres::Client {
+        let mut config: postgres::Config = self.url.parse().unwrap();
+        config.user(&self.name).password(EXECUTE_ONLY_PASSWORD);
+        config.connect(postgres::NoTls).unwrap()
+    }
+}
+
+impl Drop for ExecuteOnly {
+    fn drop(&mut self) {
+        let name = &self.name;
+        if let Ok(mut admin) = postgres::Client::connect(&self.admin, postgres::NoTls) {
+            let _ = admin.batch_execute(&format!(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{name}';
+                 DROP OWNED BY {name}; DROP ROLE {name};"
+            ));
+        }
+    }
+}
+
+/// review-b1-pr1 N1; the restore orchestrator 5.1, 9.5: a login holding
+/// EXECUTE and no table right reads the record's generation, raises it from
+/// what it read, and reads the raise back; it reads no table itself.
+#[test]
+fn a_login_holding_execute_only_reads_raises_and_reads_back() {
+    use meridian_changes::generation::{call, generation, landed, Raise};
+    let (url, _store) = store_at("own_execute_only");
+    let schema = url.name().to_string();
+    let login = ExecuteOnly::on(&url, &schema);
+    let mut caller = login.client();
+    let read = generation(&mut caller).expect("the generation, read through its function");
+    assert_eq!(read, 1);
+    assert_eq!(
+        call(&mut caller, "restore", Some("RST-1"), read, 2),
+        Raise::Won(2)
+    );
+    assert_eq!(
+        landed(&mut caller, 2, None),
+        Ok(true),
+        "read back through its function"
+    );
+    assert_eq!(landed(&mut caller, 3, None), Ok(false));
+    let read = caller.query_one("SELECT generation FROM ownership_generation", &[]);
+    assert_eq!(
+        read.err().and_then(|failed| failed.code().cloned()),
+        Some(postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
+        "the login reads no table of the record"
+    );
+}
+
+/// A login holding EXECUTE only ends its own lost session before it reads
+/// back (review-b1-pr1 F5): `pg_terminate_backend` on a session of the same
+/// login, which needs no right beyond the same-role default. The lost call
+/// holds the row, uncommitted; ended, it rolls back, and the read-back
+/// answers that it did not land.
+#[test]
+fn a_login_holding_execute_only_ends_its_own_lost_session() {
+    use meridian_changes::generation::{generation, landed, session};
+    let (url, _store) = store_at("own_execute_only_ends");
+    let schema = url.name().to_string();
+    let login = ExecuteOnly::on(&url, &schema);
+    let mut lost = login.client();
+    let sent_on = session(&mut lost).expect("the login reads its own session");
+    lost.batch_execute("BEGIN; SELECT ownership_raise_generation('control-timeline', NULL, 1, 2)")
+        .unwrap();
+
+    let mut reader = login.client();
+    assert_eq!(
+        landed(&mut reader, 2, Some(&sent_on)),
+        Ok(false),
+        "the lost session ended, its raise rolled back"
+    );
+    assert!(
+        lost.is_closed() || lost.batch_execute("COMMIT").is_err(),
+        "the lost session is gone"
+    );
+    assert_eq!(generation(&mut reader).unwrap(), 1);
+}
+
+/// review-b1-pr2-4a F6: a login refused EXECUTE on the raise is refused
+/// before the function runs, so nothing was written and the outcome is
+/// known: answered as refused, naming the right it lacks, never "not known".
+#[test]
+fn a_login_without_execute_on_the_raise_is_refused_naming_the_right() {
+    use meridian_changes::generation::{call, Raise, CONTROL_TIMELINE};
+    let (url, _store) = store_at("own_no_execute");
+    let schema = url.name().to_string();
+    let login = ExecuteOnly::on(&url, &schema);
+    client(&url)
+        .batch_execute(&format!(
+            "REVOKE EXECUTE ON FUNCTION ownership_raise_generation(text, text, bigint, bigint) FROM {}",
+            login.name
+        ))
+        .unwrap();
+    match call(&mut login.client(), CONTROL_TIMELINE, None, 1, 2) {
+        Raise::Refused(words) => assert!(
+            words.contains("EXECUTE"),
+            "the right the login lacks: {words}"
+        ),
+        other => panic!("a call refused for a right is refused, not {other:?}"),
+    }
+    assert_eq!(generation(&mut client(&url)).0, 1, "nothing written");
+}
+
+/// review-b1-pr2-4a F10: the read-back answers for the caller's own raise.
+/// A change row another login made to the same generation is not this
+/// caller's raise landing.
+#[test]
+fn the_read_back_answers_only_for_the_callers_own_raise() {
+    use meridian_changes::generation::{call, landed, Raise, CONTROL_TIMELINE};
+    let (url, _store) = store_at("own_read_back_who");
+    let schema = url.name().to_string();
+    let login = ExecuteOnly::on(&url, &schema);
+    let mut owner = client(&url);
+    assert_eq!(
+        call(&mut owner, CONTROL_TIMELINE, None, 1, 2),
+        Raise::Won(2)
+    );
+    assert_eq!(
+        landed(&mut login.client(), 2, None),
+        Ok(false),
+        "another login's raise to 2 is not this caller's"
+    );
+    assert_eq!(
+        landed(&mut owner, 2, None),
+        Ok(true),
+        "the owner's own raise"
+    );
+}
+
+/// review-b1-pr2-4a F11: the record without its generation row is an error
+/// that says so, never a panic.
+#[test]
+fn a_record_without_its_generation_row_is_an_error_by_name() {
+    let (url, _store) = store_at("own_no_row");
+    let mut owner = client(&url);
+    owner
+        .batch_execute("DELETE FROM ownership_generation")
+        .unwrap();
+    let said = meridian_changes::generation::generation(&mut owner)
+        .expect_err("no row, no generation")
+        .to_string();
+    assert!(said.contains("no generation row"), "{said}");
+}
+
+// Seats through the record (M2 2.2's `shape`, current count only; 2.3; 2.5;
+// 4.1 step 1): the seed a store's migrate runs, the take a member runs, and
+// the read a taker makes first and after a take not known.
+
+/// `ownership_seed_seat(store, writer_groups, writer_group, epoch)`: the seat's
+/// epoch after.
+pub(super) fn seed(
+    client: &mut postgres::Client,
+    store: &str,
+    writer_groups: i32,
+    writer_group: i32,
+    epoch: i64,
+) -> Result<i64, String> {
+    client
+        .query_one(
+            "SELECT ownership_seed_seat($1, $2, $3, $4)",
+            &[&store, &writer_groups, &writer_group, &epoch],
+        )
+        .map(|row| row.get(0))
+        .map_err(|failed| {
+            failed
+                .as_db_error()
+                .map(|db| db.message().to_string())
+                .unwrap_or_else(|| failed.to_string())
+        })
+}
+
+/// The seat as a taker read it: holder and epoch.
+type Read<'a> = (Option<&'a str>, i64);
+
+/// `ownership_take_seat(..)`: the token (generation, epoch) it answers.
+pub(super) fn take(
+    client: &mut postgres::Client,
+    store: &str,
+    writer_group: i32,
+    writer_groups: i32,
+    read: Read<'_>,
+    holder: &str,
+) -> Result<(i32, i64), String> {
+    client
+        .query_one(
+            "SELECT generation, epoch FROM ownership_take_seat($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &store,
+                &writer_group,
+                &writer_groups,
+                &read.0,
+                &read.1,
+                &holder,
+                &"the writer's lease lapsed",
+            ],
+        )
+        .map(|row| (row.get(0), row.get(1)))
+        .map_err(|failed| {
+            failed
+                .as_db_error()
+                .map(|db| db.message().to_string())
+                .unwrap_or_else(|| failed.to_string())
+        })
+}
+
+/// `ownership_seat_now(store, writer_group)`: holder, epoch, generation,
+/// and the shape's count.
+pub(super) fn seat_now(
+    client: &mut postgres::Client,
+    store: &str,
+    writer_group: i32,
+) -> (Option<String>, i64, i32, Option<i32>) {
+    let row = client
+        .query_one(
+            "SELECT holder, epoch, generation, writer_groups FROM ownership_seat_now($1, $2)",
+            &[&store, &writer_group],
+        )
+        .unwrap();
+    (row.get(0), row.get(1), row.get(2), row.get(3))
+}
+
+/// The change rows after `after`: what, was, became, cause.
+fn changes_after(
+    client: &mut postgres::Client,
+    after: i64,
+) -> Vec<(String, Option<String>, String, String)> {
+    client
+        .query(
+            "SELECT what, was, became, cause FROM ownership_change WHERE sequence > $1
+              ORDER BY sequence",
+            &[&after],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
+}
+
+fn last_change(client: &mut postgres::Client) -> i64 {
+    client
+        .query_one(
+            "SELECT coalesce(max(sequence), 0) FROM ownership_change",
+            &[],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// M2 2.3, 4.1 step 1: a take is one compare-and-set against the seat as
+/// the taker read it, `epoch = nextval`, with one change row; a second
+/// taker that read the same row is refused and changes nothing.
+#[test]
+fn a_take_is_one_compare_and_set_and_mints_its_epoch_from_the_records_sequence() {
+    let (url, _store) = store_at("own_take");
+    let mut client = client(&url);
+    assert_eq!(seed(&mut client, "bor", 2, 0, 0), Ok(0));
+    assert_eq!(seed(&mut client, "bor", 2, 1, 0), Ok(0));
+    assert_eq!(seat_now(&mut client, "bor", 0), (None, 0, 1, Some(2)));
+    let before = last_change(&mut client);
+
+    let (generation, epoch) =
+        take(&mut client, "bor", 0, 2, (None, 0), "bor-a_1").expect("the first take wins");
+    assert_eq!(generation, 1);
+    assert!(epoch >= 1, "minted from the record's one sequence: {epoch}");
+    assert_eq!(
+        seat_now(&mut client, "bor", 0),
+        (Some("bor-a_1".into()), epoch, 1, Some(2))
+    );
+    assert_eq!(
+        changes_after(&mut client, before),
+        vec![(
+            "seat:bor/0".to_string(),
+            Some("none@0".to_string()),
+            format!("bor-a_1@{epoch}"),
+            "the writer's lease lapsed".to_string()
+        )],
+        "one change row, in the take's transaction"
+    );
+
+    let refused = take(&mut client, "bor", 0, 2, (None, 0), "bor-b_2")
+        .expect_err("a taker that read the seat before the first took it");
+    assert!(
+        refused.starts_with("seat take refused:") && refused.contains("another took it"),
+        "{refused}"
+    );
+    assert_eq!(
+        seat_now(&mut client, "bor", 0).0.as_deref(),
+        Some("bor-a_1"),
+        "nothing changed"
+    );
+    let (_, next) = take(
+        &mut client,
+        "bor",
+        0,
+        2,
+        (Some("bor-a_1"), epoch),
+        "bor-b_2",
+    )
+    .expect("read again, taken again");
+    assert!(
+        next > epoch,
+        "a later take, a later epoch: {next} after {epoch}"
+    );
+    let (_, other) =
+        take(&mut client, "bor", 1, 2, (None, 0), "bor-c_3").expect("group 1's own seat");
+    assert!(
+        other > next,
+        "one sequence for every seat: {other} after {next}"
+    );
+}
+
+/// M2 2.2 (current count only; ruled 2026-12-13, ask 1): a taker at
+/// another count than the record's is refused by name, and so is a take of
+/// a store the record holds no shape for, or of a group past the count.
+#[test]
+fn a_take_at_another_count_than_the_records_is_refused_by_name() {
+    let (url, _store) = store_at("own_take_count");
+    let mut client = client(&url);
+    let refused =
+        take(&mut client, "lake", 0, 1, (None, 0), "lake-a_1").expect_err("no shape seeded");
+    assert!(
+        refused.starts_with("seat take refused:") && refused.contains("no shape"),
+        "{refused}"
+    );
+    assert_eq!(seed(&mut client, "lake", 2, 0, 0), Ok(0));
+    let refused = take(&mut client, "lake", 0, 1, (None, 0), "lake-a_1")
+        .expect_err("a member at the count before a raise");
+    assert!(
+        refused.starts_with("seat take refused:")
+            && refused.contains("not the owner")
+            && refused.contains("the record's count is 2"),
+        "{refused}"
+    );
+    let refused =
+        take(&mut client, "lake", 2, 2, (None, 0), "lake-a_1").expect_err("group 2 of two");
+    assert!(refused.starts_with("seat take refused:"), "{refused}");
+    assert_eq!(seat_now(&mut client, "lake", 0).0, None, "nothing taken");
+    assert!(take(&mut client, "lake", 0, 2, (None, 0), "lake-a_1").is_ok());
+}
+
+/// M2 2.5: the seed only ever raises. It keeps a seat's holder, takes the
+/// greater of the seat's epoch and the one given, moves the sequence past
+/// the one given, and writes a change row only where it changed something;
+/// a count seeded again at another value numbers the shape again.
+#[test]
+fn the_seed_only_raises_keeps_holders_and_moves_the_sequence_past_every_head() {
+    let (url, _store) = store_at("own_seed");
+    let mut client = client(&url);
+    let before = last_change(&mut client);
+    assert_eq!(seed(&mut client, "bor", 1, 0, 7), Ok(7));
+    assert_eq!(
+        changes_after(&mut client, before),
+        vec![
+            (
+                "shape:bor".to_string(),
+                None,
+                "1@1".to_string(),
+                "seed".to_string()
+            ),
+            (
+                "seat:bor/0".to_string(),
+                Some("none@0".to_string()),
+                "none@7".to_string(),
+                "seed".to_string()
+            ),
+        ]
+    );
+    let (_, taken) = take(&mut client, "bor", 0, 1, (None, 7), "bor-a_1").unwrap();
+    assert!(taken > 7, "the sequence past the head's epoch: {taken}");
+
+    let before = last_change(&mut client);
+    assert_eq!(
+        seed(&mut client, "bor", 1, 0, 5),
+        Ok(taken),
+        "never lowered"
+    );
+    assert_eq!(seed(&mut client, "bor", 1, 0, taken), Ok(taken));
+    assert_eq!(
+        changes_after(&mut client, before),
+        vec![],
+        "a seed that changed nothing writes nothing"
+    );
+    assert_eq!(seed(&mut client, "bor", 1, 0, 100), Ok(100));
+    assert_eq!(
+        seat_now(&mut client, "bor", 0).0.as_deref(),
+        Some("bor-a_1"),
+        "the holder kept"
+    );
+    let (_, after) = take(&mut client, "bor", 0, 1, (Some("bor-a_1"), 100), "bor-b_2").unwrap();
+    assert!(
+        after > 100,
+        "a re-run seed moves the sequence again: {after}"
+    );
+
+    let before = last_change(&mut client);
+    assert_eq!(seed(&mut client, "bor", 2, 1, 0), Ok(0));
+    assert_eq!(seat_now(&mut client, "bor", 0).3, Some(2));
+    assert_eq!(
+        changes_after(&mut client, before)[0],
+        (
+            "shape:bor".to_string(),
+            Some("1@1".to_string()),
+            "2@2".to_string(),
+            "seed".to_string()
+        ),
+        "the count changed: the shape numbered again"
+    );
+}
+
+/// M2 2.5: an epoch below -1 is no epoch to seed from (-1, a pointer head
+/// here, is decided across databases: the test after the ceiling's); the
+/// store's migrate stops by name, and the record says so too.
+#[test]
+fn a_seed_from_no_epoch_is_refused_by_name() {
+    let (url, _store) = store_at("own_seed_pointer");
+    let mut client = client(&url);
+    let refused = seed(&mut client, "bor", 1, 0, -2).expect_err("no epoch");
+    assert!(refused.starts_with("seat seed refused:"), "{refused}");
+    let refused = seed(&mut client, "bor", 1, 1, 0).expect_err("group 1 of one");
+    assert!(refused.starts_with("seat seed refused:"), "{refused}");
+    let refused = seed(&mut client, "bor", 0, 0, 0).expect_err("no writer group");
+    assert!(refused.starts_with("seat seed refused:"), "{refused}");
+}
+
+/// M2 3.2's raise clears every holder; a take that read the seat before
+/// the raise is refused, and the read after it takes the seat at the new
+/// generation: the token is the record's answer in one statement.
+#[test]
+fn a_take_after_a_generation_raise_answers_the_new_generation() {
+    let (url, _store) = store_at("own_take_raised");
+    let mut client = client(&url);
+    seed(&mut client, "street", 1, 0, 0).unwrap();
+    let (_, epoch) = take(&mut client, "street", 0, 1, (None, 0), "street-a_1").unwrap();
+    raise(&mut client, "control-timeline", None, 2).unwrap();
+    assert!(
+        take(
+            &mut client,
+            "street",
+            0,
+            1,
+            (Some("street-a_1"), epoch),
+            "street-a_1"
+        )
+        .is_err(),
+        "the raise cleared its holder"
+    );
+    let (holder, read, generation, _) = seat_now(&mut client, "street", 0);
+    assert_eq!((holder, read, generation), (None, epoch, 2));
+    let (generation, taken) =
+        take(&mut client, "street", 0, 1, (None, epoch), "street-a_1").unwrap();
+    assert_eq!(generation, 2);
+    assert!(taken > epoch);
+}
+
+fn bor(writer_group: u32) -> meridian_changes::seat::Seat {
+    meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group,
+        writer_groups: 2,
+    }
+}
+
+/// M2 2.3, 4.1 step 1, through `meridian_changes::seat`: a take won answers
+/// the record's token; a second taker's take again, the seat not its own,
+/// is refused and takes nothing; and a take again by its holder (4.6) is a
+/// fresh epoch.
+#[test]
+fn a_members_take_answers_the_records_token_and_a_take_again_is_its_holders_only() {
+    use meridian_changes::seat::{now, seed, take, take_again, REFUSED};
+    let (url, _store) = store_at("own_seat_take");
+    let open = || -> Result<postgres::Client, String> { Ok(client(&url)) };
+    seed(&mut client(&url), &bor(0), 4).expect("seeded");
+    let won = take(&open, &bor(0), "bor-a_1", "the writer's lease lapsed").expect("taken");
+    assert_eq!(won.generation, 1);
+    assert!(won.epoch > 4, "past the seeded epoch: {won:?}");
+    let refused = take_again(
+        &open,
+        &bor(0),
+        "bor-b_2",
+        "the writer's database is on a new timeline",
+        won.epoch,
+    )
+    .expect_err("not its seat");
+    assert!(refused.refused(), "{refused:?}");
+    assert!(refused.to_string().starts_with(REFUSED), "{refused}");
+    let again = take_again(
+        &open,
+        &bor(0),
+        "bor-a_1",
+        "the writer's database is on a new timeline",
+        won.epoch,
+    )
+    .expect("its own seat, taken again");
+    assert!(again > won, "{again:?} after {won:?}");
+    assert_eq!(
+        now(&mut client(&url), &bor(0)).unwrap().holder.as_deref(),
+        Some("bor-a_1")
+    );
+    let at_one = meridian_changes::seat::Seat {
+        writer_groups: 1,
+        ..bor(1)
+    };
+    let refused = take(&open, &at_one, "bor-c_3", "no member held the lease")
+        .expect_err("a member at another count");
+    assert!(refused.refused(), "{refused:?}");
+    assert!(refused.to_string().contains("not the owner"), "{refused}");
+    assert_eq!(now(&mut client(&url), &bor(1)).unwrap().holder, None);
+}
+
+/// M2 2.3: a take whose answer was lost is read back. Its session ended
+/// first, a take sent and not committed rolls back and is answered not
+/// taken; a take that committed is answered with its token.
+#[test]
+fn a_take_whose_outcome_is_not_known_is_read_back() {
+    use meridian_changes::generation::session;
+    use meridian_changes::seat::{call, landed, now, seed, Take};
+    let (url, _store) = store_at("own_seat_lost");
+    seed(&mut client(&url), &bor(0), 0).unwrap();
+    let mut lost = client(&url);
+    let read = now(&mut lost, &bor(0)).unwrap();
+    let sent_on = session(&mut lost).unwrap();
+    lost.batch_execute(
+        "BEGIN; SELECT * FROM ownership_take_seat('bor', 0, 2, NULL, 0, 'bor-a_1', 'lost')",
+    )
+    .unwrap();
+    assert_eq!(
+        landed(&mut client(&url), &bor(0), &read, "bor-a_1", Some(&sent_on)),
+        Ok(None),
+        "its session ended, the take rolled back"
+    );
+    assert!(lost.is_closed() || lost.batch_execute("COMMIT").is_err());
+
+    let mut taker = client(&url);
+    let read = now(&mut taker, &bor(0)).unwrap();
+    let Take::Won(token) = call(&mut taker, &bor(0), &read, "bor-a_1", "landed") else {
+        panic!("the take was refused");
+    };
+    assert_eq!(
+        landed(&mut client(&url), &bor(0), &read, "bor-a_1", None),
+        Ok(Some(token)),
+        "a take that landed is read back with its token"
+    );
+    assert_eq!(
+        landed(&mut client(&url), &bor(0), &read, "bor-b_2", None),
+        Ok(None),
+        "another member's take is not this one's"
+    );
+}
+
+/// The head epochs of the configuration store's two partitions.
+pub(super) fn head_epochs(url: &str) -> Vec<i64> {
+    client(url)
+        .query(
+            "SELECT epoch FROM config_change_head ORDER BY partition",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// M2 2.3, 4.1 step 2: a takeover handed the record's token raises the
+/// captured store's heads to its epoch and mints none; a token below a head
+/// is refused as fenced and writes nothing; the same token again raises
+/// nothing and records no second takeover.
+#[test]
+fn a_captured_takeover_raises_to_the_records_token_and_mints_none() {
+    use meridian_changes::token::Token;
+    let (url, writer) = store_at("own_captured_token");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    let standby = PostgresStore::connect(&url, 1).unwrap();
+    let by = |epoch| meridian_changes::TookOver {
+        token: Some(Token {
+            generation: 1,
+            epoch,
+        }),
+        ..meridian_changes::TookOver::unnamed("the writer's lease lapsed")
+    };
+    assert_eq!(standby.take_over(&by(40)).unwrap(), 40, "the token's epoch");
+    assert_eq!(head_epochs(&url), vec![40, 40]);
+    let recorded = |url: &str| -> i64 {
+        client(url)
+            .query_one(
+                "SELECT count(*) FROM config_writer_took_over WHERE epoch = 40",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(recorded(&url), 1);
+    let refused = standby
+        .take_over(&by(30))
+        .expect_err("a head above the token");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+    assert_eq!(head_epochs(&url), vec![40, 40], "nothing written");
+    assert_eq!(standby.take_over(&by(40)).unwrap(), 40);
+    assert_eq!(recorded(&url), 1, "equal: raised already, recorded once");
+}
+
+/// M2 3.3: the capture trigger's compare. A commit under an epoch below
+/// the head is refused; one above it raises the head to it and passes --
+/// the backstop for a head a takeover did not reach.
+#[test]
+fn a_captured_commit_above_its_head_raises_it_and_one_below_is_refused() {
+    use meridian_changes::token::Token;
+    let (url, writer) = store_at("own_captured_compare");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    let standby = PostgresStore::connect(&url, 1).unwrap();
+    let by = meridian_changes::TookOver {
+        token: Some(Token {
+            generation: 1,
+            epoch: 40,
+        }),
+        ..meridian_changes::TookOver::unnamed("the writer's lease lapsed")
+    };
+    assert_eq!(standby.take_over(&by).unwrap(), 40);
+    // The partition's head left behind the takeover (a restore's tail).
+    client(&url)
+        .batch_execute("UPDATE config_change_head SET epoch = 30 WHERE partition = 'config'")
+        .unwrap();
+    let account = |id: &str| AccountRecord {
+        account_id: id.into(),
+        name: id.into(),
+        state: AccountState::Open as i32,
+        created_at_ns: 7,
+        ..AccountRecord::default()
+    };
+    standby
+        .put_account(&account("ACC-A"))
+        .expect("higher: the head raised to the writer's epoch");
+    assert_eq!(head_epochs(&url), vec![40, 40]);
+    let refused = writer
+        .put_account(&account("ACC-B"))
+        .expect_err("lower: refused");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+}
+
+/// M2 4.6: a writer holding its seat through the record re-takes it there
+/// when its database is on a new timeline, and the captured store raises
+/// its heads to the re-take's epoch. A re-take refused raises nothing and
+/// settles nothing: the next look tries again.
+#[test]
+fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
+    use meridian_changes::seat::retake_through;
+    use meridian_changes::timeline::{Timeline, DATABASE_TIMELINE};
+    use meridian_changes::token::Token;
+    let (url, store) = store_at("own_retake");
+    let epoch = store.adopt().unwrap();
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    let moved = |identity: &str| {
+        client(&url)
+            .execute(
+                "UPDATE config_change_head SET database_identity = $1 WHERE partition = 'control'",
+                &[&identity],
+            )
+            .unwrap();
+    };
+    moved("another/00000001");
+    retake_through(
+        "conductor",
+        std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            Err("seat take refused: another took it".to_string())
+        }),
+    );
+    match store.follow_timeline().unwrap() {
+        Timeline::NotRetaken(why) => assert!(why.contains("another took it"), "{why}"),
+        other => panic!("raised without the record: {other:?}"),
+    }
+    assert_eq!(
+        head_epochs(&url),
+        vec![epoch as i64, epoch as i64],
+        "nothing raised"
+    );
+    // NotRetaken, the store commits nothing on the new timeline (4b-ii).
+    let refused = store
+        .put_account(&AccountRecord {
+            account_id: "ACC-NOT-RETAKEN".into(),
+            name: "ACC-NOT-RETAKEN".into(),
+            state: AccountState::Open as i32,
+            created_at_ns: 7,
+            ..AccountRecord::default()
+        })
+        .expect_err("a commit on a new timeline whose seat was not taken again");
+    assert!(refused.to_string().contains("not taken again"), "{refused}");
+    retake_through(
+        "conductor",
+        std::sync::Arc::new(|by: &meridian_changes::TookOver, _: u64| {
+            assert_eq!(by.why, DATABASE_TIMELINE);
+            Ok(Token {
+                generation: 1,
+                epoch: 77,
+            })
+        }),
+    );
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(77));
+    assert_eq!(head_epochs(&url), vec![77, 77]);
+    let why: String = client(&url)
+        .query_one(
+            "SELECT why FROM config_writer_took_over WHERE epoch = 77",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(why, DATABASE_TIMELINE);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
 }

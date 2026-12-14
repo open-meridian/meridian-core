@@ -55,7 +55,47 @@ impl Scratch {
     pub fn name(&self) -> &str {
         &self.0.name
     }
+
+    /// Schema `name` made in the database at `url`, holding the ownership
+    /// record as the configuration store's migrate makes it: its
+    /// [`OWNERSHIP_RECORD`] migrations applied, in order.
+    pub fn ownership_record(url: &str, name: &str) -> Scratch {
+        let record = Scratch::schema(url, name);
+        let mut client = postgres::Client::connect(&record, postgres::NoTls)
+            .expect("could not reach the test database");
+        for (version, sql) in OWNERSHIP_RECORD {
+            client
+                .batch_execute(sql)
+                .unwrap_or_else(|failed| panic!("the record's migration {version}: {failed:?}"));
+        }
+        record
+    }
 }
+
+/// The configuration store's migrations that make the ownership record, by
+/// version, in order: the append-only rule its change feed is kept by, then
+/// the record. A store's test that takes a seat makes the record from these
+/// files rather than through the configuration store, as no store depends on
+/// another (tools/check_test_targets.py). The configuration store's tests
+/// hold this list to every one of its migrations that names the record.
+pub const OWNERSHIP_RECORD: &[(i64, &str)] = &[
+    (
+        30,
+        include_str!("../../config/migrations/0030_append_only_records.sql"),
+    ),
+    (
+        36,
+        include_str!("../../config/migrations/0036_ownership.sql"),
+    ),
+    (
+        38,
+        include_str!("../../config/migrations/0038_ownership_read_back.sql"),
+    ),
+    (
+        39,
+        include_str!("../../config/migrations/0039_ownership_seats.sql"),
+    ),
+];
 
 fn made(url: &str, statement: &str) {
     postgres::Client::connect(url, postgres::NoTls)

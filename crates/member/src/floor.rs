@@ -16,16 +16,27 @@
 //! closed: no seat is taken at g' until its floor is written.
 //!
 //! The floor's keys: `floor`, the highest generation issued; `deployment`;
-//! `raises`, the newest [`RAISES_KEPT`] raises (generation, cause, at, by)
-//! as JSON. A floor that does not read as one is never taken as 0.
+//! `raises`, the newest [`RAISES_KEPT`] raises (generation, cause, at, by,
+//! and for a 6.4 raise the control database's identity it answers, its
+//! system identifier and timeline) as JSON; a member that finds that
+//! identity answered there raises nothing. A floor that does not read as
+//! one is never taken as 0.
 
-use meridian_changes::generation::{Raise, Session, CONTROL_TIMELINE};
+use meridian_changes::generation::{Raise, Session, CONTROL_FIRST_IDENTITY, CONTROL_TIMELINE};
 use meridian_changes::token::next_generation;
 
 use crate::lease::{KubeLeases, Wrote};
 
 /// What a 6.4 raise says while the API server does not answer.
 pub const WAITING: &str = "generation raise waiting for the Kubernetes API";
+
+/// What a look says where the control database has no identity: a server
+/// in recovery, a standby not yet promoted (`timeline::database_identity`
+/// reads `''` there). A session opened on a standby stays open through its
+/// promotion, so nothing is raised or taken on it until it answers one
+/// (the CTO's condition 2a, 2026-12-13).
+pub const IN_RECOVERY: &str = "the control database is in recovery and has no identity yet: \
+     no generation is raised and no seat taken on it until it answers one";
 
 /// How many raises the floor lists, newest last.
 pub const RAISES_KEPT: usize = 64;
@@ -62,10 +73,12 @@ pub trait Floors: Send + Sync {
 pub trait ControlRecord: Send {
     /// The record's generation now.
     fn generation(&mut self) -> impl std::future::Future<Output = Result<u32, String>> + Send;
-    /// Call the one raise function, cause `control-timeline`, floor g',
-    /// from the generation this raise read (`expected`).
+    /// Call the one raise function, under `cause` (`control-timeline` or
+    /// `control-first-identity`), floor g', from the generation this raise
+    /// read (`expected`).
     fn raise(
         &mut self,
+        cause: &'static str,
         expected: u32,
         generation: u32,
     ) -> impl std::future::Future<Output = Raise> + Send;
@@ -91,11 +104,18 @@ pub trait ControlRecord: Send {
 /// is not known and says which statement. No timer of its own is set
 /// around the blocking thread: that would be a second source of time (S12),
 /// and would leave the thread and its session running behind it.
+///
+/// A record [`Self::answering`] an identity makes each call only on a
+/// session whose control database is that identity (review-b1-pr2-r2-b
+/// F2): the floor's entry names the identity the row was read and raised
+/// on, never one only the take's session read.
 pub struct Reconnecting {
     config: postgres::Config,
     tls: meridian_changes::tls::DatabaseTls,
     /// The session the last raise was sent on, for its read-back to end.
     sent: std::sync::Arc<std::sync::Mutex<Sent>>,
+    /// The identity its calls answer, and how a session's is read.
+    answering: Option<(String, std::sync::Arc<IdentityOf>)>,
 }
 
 /// Where the last raise was sent.
@@ -113,29 +133,60 @@ impl Reconnecting {
     /// ([`meridian_changes::database_config`]: its connect timeout, its
     /// TLS).
     pub fn at(url: &str) -> Result<Self, String> {
-        Ok(Self {
-            config: meridian_changes::database_config(url)
+        Ok(Self::with(
+            meridian_changes::database_config(url)
                 .map_err(|failed| format!("the record's database URL: {failed}"))?,
-            tls: meridian_changes::tls::database_tls()
+            meridian_changes::tls::database_tls()
                 .map_err(|failed| format!("the record's database TLS: {failed}"))?,
-            sent: std::sync::Arc::default(),
-        })
+        ))
     }
 
-    /// `op` on a new session, on a blocking thread.
+    /// The record through `config` and `tls`, as [`Self::at`] reads them.
+    pub(crate) fn with(config: postgres::Config, tls: meridian_changes::tls::DatabaseTls) -> Self {
+        Self {
+            config,
+            tls,
+            sent: std::sync::Arc::default(),
+            answering: None,
+        }
+    }
+
+    /// The same record, each call of it made only on a session whose
+    /// control database is `identity`, as `read` reads it there.
+    fn answering(mut self, identity: &str, read: std::sync::Arc<IdentityOf>) -> Self {
+        self.answering = Some((identity.to_string(), read));
+        self
+    }
+
+    /// `op` on a new session, on a blocking thread: one on the identity
+    /// this record answers, where it answers one, else nothing is run
+    /// there and the call says so.
     async fn off_runtime<T: Send + 'static>(
         &self,
         op: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         let (config, tls) = (self.config.clone(), self.tls.clone());
-        tokio::task::spawn_blocking(move || op(&mut opened(&config, tls)?))
-            .await
-            .map_err(|failed| format!("the record's call did not finish: {failed}"))?
+        let answering = self.answering.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut client = opened(&config, tls)?;
+            if let Some((identity, read)) = &answering {
+                let on = read(&mut client)?;
+                if on != *identity {
+                    return Err(format!(
+                        "the raise answers the control database's identity {identity}, and a \
+                         session of its own reached {on:?}: nothing is read or raised there"
+                    ));
+                }
+            }
+            op(&mut client)
+        })
+        .await
+        .map_err(|failed| format!("the record's call did not finish: {failed}"))?
     }
 }
 
 /// A session on the record, its statements bounded.
-fn opened(
+pub(crate) fn opened(
     config: &postgres::Config,
     tls: meridian_changes::tls::DatabaseTls,
 ) -> Result<postgres::Client, String> {
@@ -153,14 +204,11 @@ fn opened(
 
 impl ControlRecord for Reconnecting {
     async fn generation(&mut self) -> Result<u32, String> {
-        self.off_runtime(|client| {
-            meridian_changes::generation::generation(client)
-                .map_err(|failed| format!("the read of the record's generation: {failed}"))
-        })
-        .await
+        self.off_runtime(meridian_changes::generation::generation)
+            .await
     }
 
-    async fn raise(&mut self, expected: u32, generation: u32) -> Raise {
+    async fn raise(&mut self, cause: &'static str, expected: u32, generation: u32) -> Raise {
         *self.sent.lock().unwrap_or_else(|held| held.into_inner()) = Sent::Nothing;
         let sent = std::sync::Arc::clone(&self.sent);
         let raised = self
@@ -168,11 +216,7 @@ impl ControlRecord for Reconnecting {
                 let on = meridian_changes::generation::session(client)?;
                 *sent.lock().unwrap_or_else(|held| held.into_inner()) = Sent::On(on);
                 Ok(meridian_changes::generation::call(
-                    client,
-                    CONTROL_TIMELINE,
-                    None,
-                    expected,
-                    generation,
+                    client, cause, None, expected, generation,
                 ))
             })
             .await;
@@ -202,17 +246,39 @@ pub enum Raised {
     /// The function refused it: another raise got there first (the row
     /// moved from what this one read), its words.
     Refused(String),
+    /// This identity was answered already: the floor lists a raise for it,
+    /// to this generation, and the record holds that generation or more.
+    Answered(u32),
 }
 
 /// A member's raise of the generation on a new control timeline (M2 6.4):
-/// the floor first, then the record. An `Err` holds nothing and says why it
-/// waits: the API server ([`WAITING`]), the record, or a raise not settled.
+/// the floor first, then the record. The floor's entry for the raise names
+/// the database identity it answers -- the control database's system
+/// identifier and timeline, as `meridian_changes::timeline::database_identity`
+/// reads them -- and a member that finds `identity` answered there, by a
+/// raise the record holds, raises nothing ([`Raised::Answered`]). The
+/// timeline alone would not do: a database replaced under a new system
+/// identifier numbers its timelines from 1 again (review-b1-pr2-4a F2).
+/// An `Err` holds nothing and says why it waits: the API server
+/// ([`WAITING`]), the record, or a raise not settled.
+///
+/// An identity never answered raises, the first one a deployment's members
+/// look at too (the coordinator and the CTO, 2026-12-13: fails safe; a lost
+/// and remade floor then a lost tail is the case the floor is for). Where
+/// the floor lists no earlier 6.4 raise its cause is
+/// [`CONTROL_FIRST_IDENTITY`], so the record says no timeline changed. An
+/// empty identity -- a server in recovery, a standby not yet promoted --
+/// raises nothing and answers nothing ([`IN_RECOVERY`]).
 pub async fn raise_for_new_timeline(
     floors: &impl Floors,
     record: &mut impl ControlRecord,
+    identity: &str,
     by: &str,
     at: &str,
 ) -> Result<Raised, String> {
+    if identity.is_empty() {
+        return Err(IN_RECOVERY.to_string());
+    }
     for _ in 0..RACES_AT_MOST {
         let Some(mut floor) = floors
             .get()
@@ -224,22 +290,45 @@ pub async fn raise_for_new_timeline(
             ));
         };
         let row = record.generation().await?;
-        let raised = next_generation(floor.floor.max(row)).map_err(|past| past.to_string())?;
-        floor.floor = raised;
-        floor.raises.push(serde_json::json!({
-            "generation": raised, "cause": CONTROL_TIMELINE, "at": at, "by": by,
-        }));
-        let over = floor.raises.len().saturating_sub(RAISES_KEPT);
-        floor.raises.drain(..over);
-        match floors
-            .update(&floor)
-            .await
-            .map_err(|failed| format!("{WAITING}: {failed}"))?
-        {
-            Wrote::Conflict => continue,
-            Wrote::Done(_) => {}
+        if let Some(answered) = answered(&floor, identity, row) {
+            return Ok(Raised::Answered(answered));
         }
-        return match record.raise(row, raised).await {
+        // A raise the floor lists for this identity that the record does
+        // not hold yet -- another member's in flight, or one that ended
+        // after its floor write -- is completed, never raised past
+        // (review-b1-pr2-r2-b F1): the floor holds its generation already,
+        // so the function is called with it, under its cause, and nothing
+        // more is listed. Where that member's own call lands first this
+        // one is refused, and the next look finds the identity answered.
+        let (cause, raised) = match listed_ahead(&floor, identity, row) {
+            Some(listed) => listed,
+            None => {
+                let raised =
+                    next_generation(floor.floor.max(row)).map_err(|past| past.to_string())?;
+                let cause = if floor.raises.iter().any(answers_a_timeline) {
+                    CONTROL_TIMELINE
+                } else {
+                    CONTROL_FIRST_IDENTITY
+                };
+                floor.floor = raised;
+                floor.raises.push(serde_json::json!({
+                    "generation": raised, "cause": cause, "database_identity": identity,
+                    "at": at, "by": by,
+                }));
+                let over = floor.raises.len().saturating_sub(RAISES_KEPT);
+                floor.raises.drain(..over);
+                match floors
+                    .update(&floor)
+                    .await
+                    .map_err(|failed| format!("{WAITING}: {failed}"))?
+                {
+                    Wrote::Conflict => continue,
+                    Wrote::Done(_) => {}
+                }
+                (cause, raised)
+            }
+        };
+        return match record.raise(cause, row, raised).await {
             Raise::Won(written) => Ok(Raised::Won(written)),
             Raise::Refused(words) => Ok(Raised::Refused(words)),
             Raise::NotKnown(why) => match record.landed(raised).await {
@@ -256,6 +345,52 @@ pub async fn raise_for_new_timeline(
     Err(format!(
         "the generation floor was written by another raise {RACES_AT_MOST} times running"
     ))
+}
+
+/// The generation of a raise the floor lists for `identity` that the record
+/// holds (`row` at or above it): the timeline was answered by it, and the
+/// member that finds it raises nothing (M2 6.4: the first member to connect
+/// raises, once). One whose call did not land, the floor ahead of the row,
+/// answered nothing.
+fn answered(floor: &Floor, identity: &str, row: u32) -> Option<u32> {
+    floor
+        .raises
+        .iter()
+        .filter(|raise| {
+            answers_a_timeline(raise) && raise["database_identity"].as_str() == Some(identity)
+        })
+        .filter_map(|raise| {
+            raise["generation"]
+                .as_u64()
+                .and_then(|g| u32::try_from(g).ok())
+        })
+        .filter(|generation| *generation <= row)
+        .max()
+}
+
+/// The 6.4 raise the floor lists for `identity` that the record does not
+/// hold yet (`row` below its generation), where it is the floor's own
+/// generation: its cause and its generation, for the member that finds it
+/// to complete. One the floor has since passed is not completed -- the
+/// record is never raised to below its floor -- and the timeline is raised
+/// anew.
+fn listed_ahead(floor: &Floor, identity: &str, row: u32) -> Option<(&'static str, u32)> {
+    floor
+        .raises
+        .iter()
+        .filter(|raise| raise["database_identity"].as_str() == Some(identity))
+        .find_map(|raise| {
+            let cause = [CONTROL_TIMELINE, CONTROL_FIRST_IDENTITY]
+                .into_iter()
+                .find(|cause| raise["cause"] == *cause)?;
+            let generation = u32::try_from(raise["generation"].as_u64()?).ok()?;
+            (generation > row && generation == floor.floor).then_some((cause, generation))
+        })
+}
+
+/// Whether a raise the floor lists is a 6.4 raise, of either cause.
+fn answers_a_timeline(raise: &serde_json::Value) -> bool {
+    raise["cause"] == CONTROL_TIMELINE || raise["cause"] == CONTROL_FIRST_IDENTITY
 }
 
 /// The floor in a ConfigMap's JSON. A key that is there and does not read
@@ -294,8 +429,14 @@ pub fn floor_of(map: &serde_json::Value) -> Result<Floor, String> {
 }
 
 /// The ConfigMap's JSON for a floor: its metadata as read, with the version
-/// the write is conditional on.
+/// the write is conditional on. A member told no deployment ID -- one not
+/// rolled since the deployment was registered -- keeps the ID the floor
+/// holds (review-b1-pr2-r2-b F4; the restore orchestrator 5.2).
 pub fn map_of(floor: &Floor, deployment: &str) -> serde_json::Value {
+    let deployment = match deployment {
+        "" => floor.deployment.as_str(),
+        told => told,
+    };
     let mut metadata = floor.metadata.as_object().cloned().unwrap_or_default();
     metadata.insert(
         "resourceVersion".into(),
@@ -357,6 +498,182 @@ impl Floors for KubeFloors {
                 .map_err(|failed| format!("the generation floor: {failed}")),
             _ => Err(format!("PUT the generation floor -> {status}")),
         }
+    }
+}
+
+/// A seat holder's look at the control database's timeline (M2 6.4; the
+/// coordinator and the CTO, 2026-12-13): taken on every session its seat's
+/// take path opens -- the take's, and the read-back's after an answer was
+/// lost -- before anything that session answers is used. It reads the
+/// control database's identity there; one this member found answered
+/// already passes; any other is answered through
+/// [`raise_for_new_timeline`] first, and the session is used only once
+/// that answered or won. A raise refused (another member's landed first) is
+/// looked at again, once; refused again, or an error -- the API server not
+/// answering ([`WAITING`]), the record, a raise not settled -- and the
+/// session is not used: the take waits, holding nothing, and its retry
+/// rides the lease's next tick. An empty identity ([`IN_RECOVERY`]) raises
+/// nothing and takes nothing.
+pub struct Look {
+    raise: Box<RaiseFor>,
+    /// How the take's session reads its identity.
+    identity: std::sync::Arc<IdentityOf>,
+    /// How the raise's own sessions read theirs.
+    raised_on: std::sync::Arc<IdentityOf>,
+    /// The identity this member found answered last.
+    answered: std::sync::Mutex<Option<String>>,
+}
+
+/// A raise for an identity, its own sessions' identities read by the
+/// second; blocking.
+type RaiseFor = dyn Fn(&str, &std::sync::Arc<IdentityOf>) -> Result<Raised, String> + Send + Sync;
+
+/// How a session's control-database identity is read.
+type IdentityOf = dyn Fn(&mut postgres::Client) -> Result<String, String> + Send + Sync;
+
+impl std::fmt::Debug for Look {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Look").finish_non_exhaustive()
+    }
+}
+
+impl Look {
+    /// The look through `floors`, raising the record at `url` (a store's
+    /// own database configuration, as [`Reconnecting::at`] reads it) for
+    /// `by`, this member. The identity is the session's own
+    /// (`meridian_changes::timeline::database_identity`), and the raise is
+    /// made only on sessions that read the same one (F2).
+    pub fn at<F: Floors + 'static>(url: &str, floors: F, by: String) -> Result<Self, String> {
+        let config = meridian_changes::database_config(url)
+            .map_err(|failed| format!("the record's database URL: {failed}"))?;
+        let tls = meridian_changes::tls::database_tls()
+            .map_err(|failed| format!("the record's database TLS: {failed}"))?;
+        let floors = std::sync::Arc::new(floors);
+        let own: std::sync::Arc<IdentityOf> =
+            std::sync::Arc::new(|client: &mut postgres::Client| {
+                meridian_changes::timeline::database_identity(client).map_err(|failed| {
+                    format!(
+                        "the control database's identity was not read: {}",
+                        meridian_changes::serving::described(&failed)
+                    )
+                })
+            });
+        Ok(Self {
+            raise: Box::new(move |identity: &str, read: &std::sync::Arc<IdentityOf>| {
+                let floors = std::sync::Arc::clone(&floors);
+                let mut record = Reconnecting::with(config.clone(), tls.clone())
+                    .answering(identity, std::sync::Arc::clone(read));
+                let (identity, by) = (identity.to_string(), by.clone());
+                blocking(async move {
+                    let at = crate::lease::micro_time(crate::now_ns());
+                    raise_for_new_timeline(&*floors, &mut record, &identity, &by, &at).await
+                })
+            }),
+            identity: std::sync::Arc::clone(&own),
+            raised_on: own,
+            answered: std::sync::Mutex::default(),
+        })
+    }
+
+    /// The same look, the identity read by `identity` in place of a
+    /// session's own, on the take's session and on the raise's: what a
+    /// test plants a new timeline with.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn reading_identity<I>(mut self, identity: I) -> Self
+    where
+        I: Fn(&mut postgres::Client) -> Result<String, String> + Send + Sync + 'static,
+    {
+        self.identity = std::sync::Arc::new(identity);
+        self.raised_on = std::sync::Arc::clone(&self.identity);
+        self
+    }
+
+    /// The same look, the take's session alone reading `identity`, the
+    /// raise's sessions still reading their own: what a test parts the two
+    /// with.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn reading_take_identity<I>(mut self, identity: I) -> Self
+    where
+        I: Fn(&mut postgres::Client) -> Result<String, String> + Send + Sync + 'static,
+    {
+        self.identity = std::sync::Arc::new(identity);
+        self
+    }
+
+    /// A look whose raise is `raise`, and whose identity `identity` reads:
+    /// what a test stands in for the floor and the record with.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn planted<R, I>(raise: R, identity: I) -> Self
+    where
+        R: Fn(&str) -> Result<Raised, String> + Send + Sync + 'static,
+        I: Fn(&mut postgres::Client) -> Result<String, String> + Send + Sync + 'static,
+    {
+        let identity: std::sync::Arc<IdentityOf> = std::sync::Arc::new(identity);
+        Self {
+            raise: Box::new(move |identity: &str, _: &std::sync::Arc<IdentityOf>| raise(identity)),
+            identity: std::sync::Arc::clone(&identity),
+            raised_on: identity,
+            answered: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Look at `client`'s control database before it is used: `Ok` only
+    /// where its identity was answered, by this member or another.
+    /// Blocking.
+    pub fn on(&self, client: &mut postgres::Client) -> Result<(), String> {
+        let identity = (self.identity)(client)?;
+        self.answer(&identity)
+    }
+
+    /// Answer `identity`: passed where this member found it answered, else
+    /// raised for. Blocking.
+    pub fn answer(&self, identity: &str) -> Result<(), String> {
+        if identity.is_empty() {
+            return Err(IN_RECOVERY.to_string());
+        }
+        let mut answered = self
+            .answered
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        if answered.as_deref() == Some(identity) {
+            return Ok(());
+        }
+        let mut refused = None;
+        for _ in 0..2 {
+            match (self.raise)(identity, &self.raised_on)? {
+                Raised::Answered(generation) | Raised::Won(generation) => {
+                    tracing::info!(
+                        identity,
+                        generation,
+                        "the control database's identity is answered: its seats are taken at this generation or above"
+                    );
+                    *answered = Some(identity.to_string());
+                    return Ok(());
+                }
+                // Another member's raise landed first: look again, where
+                // its raise is found answered.
+                Raised::Refused(words) => refused = Some(words),
+            }
+        }
+        Err(format!(
+            "the control database's identity {identity} is not answered: its generation raise was \
+             refused twice ({}); no seat is taken on it",
+            refused.unwrap_or_default()
+        ))
+    }
+}
+
+/// `future` to its end from a blocking caller: on the runtime the caller is
+/// within (a member's take is made off its threads, `block_in_place` or a
+/// blocking task), else on one of its own.
+fn blocking<T>(future: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => runtime.block_on(future),
+        Err(_) => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|failed| format!("no runtime for the generation raise: {failed}"))?
+            .block_on(future),
     }
 }
 

@@ -356,6 +356,95 @@ def psql(sql, database="meridian"):
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
+# The components whose logins hold a seat in the ownership record (M2 2.1;
+# crates/changes/src/serving.rs SEAT_HOLDERS): on a database somebody else
+# runs, each is its administrator's to make, and first run refuses while
+# one is missing (the coordinator and the CTO, 2026-12-13).
+SEAT_HOLDERS = ["meridian_lake", "meridian_bor", "meridian_instrument", "meridian_street",
+                "meridian_conductor"]
+
+
+def made_by_the_administrator(sql):
+    """`sql` run on the external database as its administrator, as a firm's
+    database administrator runs what the deployment asks for; stopped with
+    what Postgres said where it fails."""
+    done = subprocess.run(
+        ["docker", "exec", EXTERNAL_CONTAINER, "psql", "-U", "postgres", "-d", "meridian",
+         "-v", "ON_ERROR_STOP=1", "-c", sql],
+        capture_output=True, text=True, errors="replace")
+    if done.returncode != 0:
+        raise SystemExit(f"the administrator's SQL failed: {done.stderr.strip()}\n{sql}")
+
+
+def seat_holders_missing():
+    """The seat holders' logins the external database does not hold."""
+    held = psql("select rolname from pg_roles where rolname like 'meridian\\_%'").split()
+    return [login for login in SEAT_HOLDERS if login not in held]
+
+
+def refused_by_name(s, cookies):
+    """First run on a database somebody else runs, with a seat holder's login
+    left for its administrator (the Makefile's external database makes the
+    others): the check refuses before anything is written, naming each
+    missing login with the SQL that makes it as a member of the serving role
+    it was told; the administrator runs that SQL, password filled in, and the
+    check is asked again by the caller. Before 2026-12-13 nothing asked, and
+    the migrate Job stopped a minute in at its seed (debug-245-r2 cause 4)."""
+    import html
+    import re
+
+    missing = seat_holders_missing()
+    s.check(bool(missing), f"the external database leaves a seat holder's login to make: {missing}")
+    if not missing:
+        return
+    status, page = post("/first-run/check", the_answers(), cookies)
+    findings = [html.unescape(f) for f in re.findall(r"<li>(.*?)</li>", page, re.S)]
+    said = next((f for f in findings if all(login in f for login in missing)), "")
+    s.note(f"findings: {findings} ({status})")
+    s.check(
+        "Everything answered so far passes" not in page and "CREATE ROLE" in said
+        and "IN ROLE meridian_app;" in said and "GRANT" not in said,
+        f"first run refuses {', '.join(missing)} by name, with the SQL that makes "
+        f"{'it' if len(missing) == 1 else 'them'} and nothing on the record",
+    )
+    sql = said[said.index("CREATE ROLE"):] if "CREATE ROLE" in said else ""
+    made_by_the_administrator(
+        sql.replace("'<the serving role''s password>'", f"'{EXTERNAL_PASSWORD}'"))
+    s.check(seat_holders_missing() == [], "and the SQL it printed makes them, run as the administrator")
+
+
+def a_failed_migrate():
+    """The release's migrate Job that failed, if one has: its pods' every
+    container's log printed, which the make's log keeps (the CI job uploads
+    it), and the run stopped by name. A deployment whose migrate failed
+    never comes up, and a step waiting on it otherwise waited out the job's
+    limit with no log of why (debug-245-r2: two rounds read as a timeout)."""
+    listed = subprocess.run(["kubectl", "--namespace", NAMESPACE, "get", "jobs", "-o", "json"],
+                            capture_output=True, text=True, errors="replace")
+    if listed.returncode != 0:
+        return
+    for job in json.loads(listed.stdout or "{}").get("items", []):
+        name = job["metadata"]["name"]
+        failed = any(c.get("type") == "Failed" and c.get("status") == "True"
+                     for c in job.get("status", {}).get("conditions", []))
+        if "-migrate-" in name and failed:
+            said = subprocess.run(
+                ["kubectl", "--namespace", NAMESPACE, "logs", "-l", f"job-name={name}",
+                 "--all-containers", "--prefix", "--tail=-1"],
+                capture_output=True, text=True, errors="replace")
+            print(f"--- {name}'s pods, every container ---\n{said.stdout}{said.stderr}"
+                  f"--- the end of {name}'s log ---", flush=True)
+            raise SystemExit(f"{name} failed, so the deployment never comes up: its log is above")
+
+
+def unless_the_migrate_failed(ready):
+    """`ready`, asked only while no migrate Job has failed ([`a_failed_migrate`])."""
+    def asked():
+        a_failed_migrate()
+        return ready()
+    return asked
+
+
 def platform(*args):
     """A management command in the platform's own compose."""
     return run(
@@ -551,6 +640,18 @@ def by_cli(s, deployment_id, enrolment_code):
         "issue_claim_code", "--deployment", deployment_id, "--purpose", "first-run"
     ).splitlines()[-1]
 
+    # On a database somebody else runs, the seat holders' logins its
+    # administrator makes first, by the statements core prints for them
+    # (serving::logins_sql; INSTALL.md): the login, then its two session
+    # bounds. First run's refusal of one left out is the runner's to prove
+    # (refused_by_name).
+    if ROUTE != "brought" and seat_holders_missing():
+        made_by_the_administrator(" ".join(
+            f"CREATE ROLE {login} LOGIN PASSWORD '{EXTERNAL_PASSWORD}' IN ROLE meridian_app; "
+            f"ALTER ROLE {login} SET statement_timeout = '5s'; "
+            f"ALTER ROLE {login} SET jit = off;"
+            for login in seat_holders_missing()))
+
     # Credentials never go in the params file -- the CLI refuses one that holds
     # any -- so each comes from MERIDIAN_<FIELD>, as a person's would.
     answers = the_answers()
@@ -702,16 +803,47 @@ def moved_by_the_upgrade(s, before, ask=psql, what=""):
     return {store: (now[store], ask(rollout.migrations_sql(store))) for store in moved}
 
 
-def floor_held(s, what, written=False, namespace=None, full=None, release=None):
+# The generation floor as each arm holds it, by (namespace, fullname)
+# (rollout.FloorHeld): its data at the arm's write, and the config
+# database's identity at each look.
+FLOOR_WRITTEN = {}
+
+
+def control_identity(ask=psql, seconds=60):
+    """The config database's identity as a member's look reads it
+    (rollout.IDENTITY_SQL), asked until it answers one, within `seconds`:
+    "" where it never did (not answering, or in recovery)."""
+    for _ in range(seconds):
+        said = ask(rollout.IDENTITY_SQL)
+        if said:
+            return said
+        time.sleep(1)
+    return ""
+
+
+def floor_held(s, what, written=False, namespace=None, full=None, release=None, ask=psql, rolled_back=False):
     """The generation floor, where this checkout's chart carries it
-    (rollout.floor_carried): written now if `written`, and held to standing
-    with its data, its release's. Nothing where the chart has none."""
+    (rollout.floor_carried): written now if `written` -- where no member
+    with a lease raised it yet; where one did, its raise for the first
+    identity is held to (floor 2 with one entry, the config database at one
+    identity) -- and held to standing against what was written, its
+    release's (rollout.floor_stands), with the config database's identity
+    read at each look (`ask`): a raise added names an identity it was seen
+    at since, and where a member with a lease raised, the identity now is
+    one listed while this chart's members run (not `rolled_back`). Nothing
+    where the chart has none."""
     if not rollout.floor_carried(CHART):
         return
-    said = rollout.floor_asked(namespace or NAMESPACE, full or FULL, write=written)
-    left = rollout.floor_stands(said, release or RELEASE)
-    s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing, "
-            f"{rollout.FLOOR_HELD} ({'; '.join(left) or 'as written'})")
+    where = (namespace or NAMESPACE, full or FULL)
+    said = rollout.floor_asked(*where, write=written)
+    arm = FLOOR_WRITTEN.setdefault(where, rollout.FloorHeld())
+    # A member with a lease started on this chart where the floor the arm
+    # holds lists a raise.
+    data = rollout.floor_data(said)[0] if written else arm.held
+    leased = bool(data and "raises" in data) and not rolled_back
+    left = arm.faults(said, release or RELEASE, control_identity(ask), written, leased)
+    s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
+            f"({'; '.join(left) or 'as written'})")
 
 
 def none_serving(moved, namespace=None):
@@ -950,6 +1082,8 @@ spec:
                 passes not in page and any("issuer" in f for f in findings),
                 "an issuer the provider does not call itself is refused before anything is written",
             )
+        if ROUTE != "brought":
+            refused_by_name(s, cookies)
         status, page = post("/first-run/check", answers, cookies)
         if passes not in page:
             import re
@@ -1020,7 +1154,8 @@ spec:
     # the permission when it restarted onto the store it had just been given.
     wait_for(
         "the permission",
-        lambda: "deployment-admin" in psql("select access_group_id from config_permission"),
+        unless_the_migrate_failed(
+            lambda: "deployment-admin" in psql("select access_group_id from config_permission")),
         seconds=300,
     )
     groups = psql("select logins, directory_groups from config_user_group")
@@ -1047,7 +1182,7 @@ spec:
             return 'name="password"' in page
         return status in (302, 303) and (away or "").startswith(IDP_ISSUER)
 
-    wait_for("the dashboard, out of first run", signing_in, seconds=300)
+    wait_for("the dashboard, out of first run", unless_the_migrate_failed(signing_in), seconds=300)
     def signed_in(name, password):
         if WAY_IN["by"] == "redirect":
             return sign_in_at_provider(name)
@@ -3207,7 +3342,7 @@ def rolled_back_to_published(s, settled, before, schemas, session):
     if back.returncode != 0:
         return
     rolled_back_as_ruled(s, "rolled back to the published chart", moved)
-    floor_held(s, "rolled back")
+    floor_held(s, "rolled back", rolled_back=True)
     # Across a config migration the published release's conductor refuses it,
     # and with one copy none serves (as ruled): its user, its key and the
     # enrolment marker are read again after the second upgrade.
@@ -3568,7 +3703,7 @@ volumeBindingMode: WaitForFirstConsumer
         moved = moved_by_the_upgrade(s, schemas, asked, "host paths: ")
         if moved is None:
             return
-        floor_held(s, "host paths: after the upgrade", True, namespace, full, release)
+        floor_held(s, "host paths: after the upgrade", True, namespace, full, release, asked)
         kubeconfig = os.environ.get("KUBECONFIG") or os.path.expanduser("~/.kube/config")
         images_on_every_node(s, "host paths: before the rollback")
         back = subprocess.run(["docker", "run", "--rm", "--network", "host", "-v", f"{kubeconfig}:/kube/config:ro",
@@ -3594,7 +3729,7 @@ volumeBindingMode: WaitForFirstConsumer
                     f"host paths: meridian rollback-deployment returned it: exit {back.returncode}")
         down = "conductor" in none_serving(moved, namespace)
         settled(conductor=not down)
-        floor_held(s, "host paths: rolled back", False, namespace, full, release)
+        floor_held(s, "host paths: rolled back", False, namespace, full, release, asked, rolled_back=True)
         if down:
             # No conductor serves (as ruled, across a config migration): the
             # rollback changed nothing on disk, read on the node and through
@@ -3622,7 +3757,7 @@ volumeBindingMode: WaitForFirstConsumer
                         and (h := held())[0].startswith("0\n") and h, seconds=300)
         s.check(last == before, f"host paths: kept as root, this chart's conductor reads the same key and its "
                 f"database the same rows ({last})")
-        floor_held(s, "host paths: upgraded again, the floor adopted", False, namespace, full, release)
+        floor_held(s, "host paths: upgraded again, the floor adopted", False, namespace, full, release, asked)
         migrated_nothing(s, "host paths: upgraded again", moved, asked)
         started = wait_for("the edge plugin started", lambda: (p := plugin()).get("state") == "running" and p,
                            seconds=300)

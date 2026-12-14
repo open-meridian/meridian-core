@@ -276,6 +276,11 @@ services:
       # The configuration store: what a deployment admin authors. Its tables
       # are prefixed config_, so it can share a schema with the other stores.
       MERIDIAN_CONFIG_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
+      # The ownership record, as the chart names it to each seat holder: its
+      # migrate seeds the conductor's seat there (M2 2.5). The stores here
+      # hold no lease and take nothing over, so none is named one: their
+      # migrates run before the conductor's, which makes the record.
+      MERIDIAN_CONTROL_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
       MERIDIAN_PLATFORM_ADDRESS: ${MERIDIAN_PLATFORM_ADDRESS:-http://site:8000}
@@ -789,11 +794,22 @@ services:
     networks: [meridian]
 
   # The database the wizard is going to be told about: two roles, one that may
-  # create a table and one that may not.
+  # create a table and one that may not. And, on the external route, each
+  # component's login beside them, made as first run tells the database's
+  # administrator to (`serving::logins_sql`; INSTALL.md): first run refuses
+  # a database somebody else runs while a seat holder's is missing. Not on
+  # the brought route, whose logins first run makes itself: made here they
+  # would be found there, and nothing would say it had made them. Run again
+  # on a database that still holds them, it leaves each as it makes it: the
+  # create is let fail, as the lines above it are, and the lines after it
+  # stop the run where a login is not there. First run's refusal of a
+  # missing login is proven by e2e-cluster-external, which leaves one out.
   fr-database:
     profiles: [first-run]
     image: postgres:17-alpine
     entrypoint: ["/bin/sh", "-c"]
+    environment:
+      E2E_DB_ROUTE: ${E2E_DB_ROUTE:-external}
     command:
       - |
         set -e
@@ -806,6 +822,17 @@ services:
           -c "revoke create on schema public from public" \
           -c "grant usage on schema public to firstrun_app" \
           -c "grant create, usage on schema public to firstrun_migrate"
+        if [ "$$E2E_DB_ROUTE" = external ]; then
+          for login in lake bor instrument street conductor dashboard; do
+            psql -h core-postgres -U meridian -d firstrun -v ON_ERROR_STOP=0 \
+              -c "CREATE ROLE meridian_$$login LOGIN PASSWORD 'first-run-dev-only' IN ROLE firstrun_app" || true
+            psql -h core-postgres -U meridian -d firstrun -v ON_ERROR_STOP=1 \
+              -c "ALTER ROLE meridian_$$login LOGIN PASSWORD 'first-run-dev-only'" \
+              -c "GRANT firstrun_app TO meridian_$$login" \
+              -c "ALTER ROLE meridian_$$login SET statement_timeout = '5s'" \
+              -c "ALTER ROLE meridian_$$login SET jit = off"
+          done
+        fi
     depends_on:
       postgres:
         condition: service_healthy

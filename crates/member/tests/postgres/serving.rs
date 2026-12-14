@@ -128,6 +128,11 @@ fn a_component_connects_as_its_own_login_a_member_of_the_serving_role() {
         .query_one("SELECT current_database()", &[])
         .unwrap()
         .get(0);
+    // Roles are the server's: the rights tests (database_rights.rs) make
+    // these at the same moment in other processes, under this lock.
+    admin
+        .execute("SELECT pg_advisory_lock(7351042)", &[])
+        .expect("the provisioning lock");
     admin
         .batch_execute(
             "DO $$ BEGIN
@@ -145,9 +150,18 @@ fn a_component_connects_as_its_own_login_a_member_of_the_serving_role() {
         &format!("\"{database}\""),
     )
     .expect("the components' logins are made");
-    assert!(meridian_changes::serving::missing_logins(&mut admin)
-        .unwrap()
-        .is_empty());
+    admin
+        .execute("SELECT pg_advisory_unlock(7351042)", &[])
+        .expect("the provisioning lock let go");
+    let serving: postgres::Config = base_url()
+        .replacen("meridian:meridian@", "meridian_app:serving-test@", 1)
+        .parse()
+        .unwrap();
+    assert_eq!(
+        meridian_changes::serving::logins_not_serving(&serving, "meridian_app"),
+        Some(Vec::new()),
+        "each login serves in the serving role's place"
+    );
 
     meridian_changes::serving::serve_as("bor", Some(512 * 1024 * 1024));
     let url = format!(
@@ -181,4 +195,168 @@ fn a_component_connects_as_its_own_login_a_member_of_the_serving_role() {
         .unwrap();
     assert_eq!(row.get::<_, String>(0), "5s");
     assert_eq!(row.get::<_, String>(1), "off");
+}
+
+/// A serving role of the test's own, named otherwise than `meridian_app`,
+/// as first run lets the wizard name it: a login that may not create, with
+/// the serving role's password, each component's login a member of it.
+/// Dropped with its memberships.
+struct NamedServing {
+    name: String,
+}
+
+impl NamedServing {
+    fn made(admin: &mut postgres::Client, database: &str) -> Self {
+        let name = format!("serving_named_{}", std::process::id());
+        admin
+            .execute("SELECT pg_advisory_lock(7351042)", &[])
+            .expect("the provisioning lock");
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {name} LOGIN PASSWORD 'serving-test' NOSUPERUSER"
+            ))
+            .unwrap();
+        meridian_changes::serving::ensure_logins(
+            admin,
+            &name,
+            "serving-test",
+            &format!("\"{database}\""),
+        )
+        .expect("the components' logins are made");
+        admin
+            .execute("SELECT pg_advisory_unlock(7351042)", &[])
+            .expect("the provisioning lock let go");
+        Self { name }
+    }
+}
+
+impl Drop for NamedServing {
+    fn drop(&mut self) {
+        if let Ok(mut admin) = postgres::Client::connect(&base_url(), postgres::NoTls) {
+            let _ = admin.execute("SELECT pg_advisory_lock(7351042)", &[]);
+            let _ = admin.batch_execute(&format!("DROP ROLE {}", self.name));
+            let _ = admin.execute("SELECT pg_advisory_unlock(7351042)", &[]);
+        }
+    }
+}
+
+/// review-b1-pr2-4a F4 (c): a serving role named otherwise than
+/// `meridian_app` -- first run lets it be named -- is still the serving
+/// role: a serving component given its URL connects as its own login, a
+/// member of it.
+#[test]
+fn a_component_connects_as_its_own_login_under_a_serving_role_named_otherwise() {
+    let mut admin = postgres::Client::connect(&base_url(), postgres::NoTls)
+        .expect("could not reach the test database");
+    let database: String = admin
+        .query_one("SELECT current_database()", &[])
+        .unwrap()
+        .get(0);
+    let named = NamedServing::made(&mut admin, &database);
+
+    meridian_changes::serving::serve_as("street", Some(512 * 1024 * 1024));
+    let url = format!(
+        "postgres://{}:serving-test@{}/{database}",
+        named.name,
+        base_url()
+            .rsplit_once('@')
+            .map(|(_, rest)| rest.split('/').next().unwrap_or_default().to_string())
+            .unwrap()
+    );
+    let mut conn = connect(&url).unwrap();
+    let row = conn
+        .query_one(
+            "SELECT current_user::text, pg_has_role(current_user, $1::text::name, 'MEMBER')",
+            &[&named.name],
+        )
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "meridian_street");
+    assert!(row.get::<_, bool>(1));
+}
+
+/// A role that may create -- the record's owner, or a deployment's one
+/// login for both -- is no serving role: a serving component given its URL
+/// connects as it, and is not kept waiting for a login of its own.
+#[test]
+fn a_component_given_a_role_that_may_create_connects_as_that_role_at_once() {
+    meridian_changes::serving::serve_as("lake", Some(256 * 1024 * 1024));
+    let began = Instant::now();
+    let mut conn = connect(&base_url()).unwrap();
+    let user: String = conn
+        .query_one("SELECT current_user::text", &[])
+        .unwrap()
+        .get(0);
+    let base: postgres::Config = base_url().parse().unwrap();
+    assert_eq!(Some(user.as_str()), base.get_user());
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "connected after {:?}",
+        began.elapsed()
+    );
+}
+
+/// The coordinator and the CTO, 2026-12-13 (A4): each component's login is
+/// tried as the component tries it -- the serving role's password, then
+/// its membership -- not looked for by name: a login made with another
+/// password, or no member of the serving role, fails 60 s into a migrate
+/// exactly as one not made does. A role that may create is no serving
+/// role, and needs none.
+#[test]
+fn each_components_login_is_tried_with_the_serving_password_and_its_membership() {
+    let mut admin = postgres::Client::connect(&base_url(), postgres::NoTls)
+        .expect("could not reach the test database");
+    let database: String = admin
+        .query_one("SELECT current_database()", &[])
+        .unwrap()
+        .get(0);
+    let named = NamedServing::made(&mut admin, &database);
+    let at = |role: &str, password: &str| -> postgres::Config {
+        base_url()
+            .replacen("meridian:meridian@", &format!("{role}:{password}@"), 1)
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(
+        meridian_changes::serving::logins_not_serving(
+            &at(&named.name, "serving-test"),
+            &named.name
+        ),
+        Some(Vec::new()),
+        "each login made a member of the serving role, with its password"
+    );
+
+    // A serving role of its own password, no component's login a member.
+    let bare = format!("serving_bare_{}", std::process::id());
+    admin
+        .execute("SELECT pg_advisory_lock(7351042)", &[])
+        .expect("the provisioning lock");
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {bare} LOGIN PASSWORD 'bare-test' NOSUPERUSER"
+        ))
+        .unwrap();
+    admin
+        .execute("SELECT pg_advisory_unlock(7351042)", &[])
+        .expect("the provisioning lock let go");
+    let missing = meridian_changes::serving::logins_not_serving(&at(&bare, "bare-test"), &bare);
+    // And one whose password is the components' but none of them its member.
+    admin
+        .batch_execute(&format!("ALTER ROLE {bare} PASSWORD 'serving-test'"))
+        .unwrap();
+    let not_members =
+        meridian_changes::serving::logins_not_serving(&at(&bare, "serving-test"), &bare);
+    let _ = admin.batch_execute(&format!("DROP ROLE {bare}"));
+    let every: Vec<String> = meridian_changes::serving::COMPONENTS
+        .iter()
+        .map(|c| meridian_changes::serving::login_of(c))
+        .collect();
+    assert_eq!(missing, Some(every.clone()), "refused: another password");
+    assert_eq!(not_members, Some(every), "let in, and no member of it");
+
+    // The test's superuser may create: no serving role, no login needed.
+    let base: postgres::Config = base_url().parse().unwrap();
+    assert_eq!(
+        meridian_changes::serving::logins_not_serving(&base, base.get_user().unwrap()),
+        None
+    );
 }

@@ -259,7 +259,10 @@ impl MemoryStore {
             .cloned()
             .unwrap_or_else(|| Book::new(account_id, &self.starts_in(account_id)));
         let epoch = self.fence.adopt_once(state.epoch);
-        self.fence.admits(state.epoch)?;
+        // The compare (M2 3.3): lower refused, equal passes, higher raises.
+        if let meridian_changes::Admitted::Raises(to) = self.fence.compare(state.epoch)? {
+            state.epoch = to.epoch;
+        }
         // An account between its move's close and its open is held, but for
         // the open, which is numbered in its new partition (step 3d).
         let acting_in = match moving_to(&book) {

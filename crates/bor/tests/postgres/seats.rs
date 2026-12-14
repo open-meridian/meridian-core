@@ -1,0 +1,538 @@
+//! B1 PR 2, part 4b-iii: the book takes its seat through the ownership
+//! record (M2 2.3, 3.3, 4.1, 4.6): its takeover raises to the record's
+//! token and mints none, its commits compare lower / equal / higher under
+//! the head's lock, and a new timeline re-takes the seat.
+
+use super::*;
+use meridian_changes::timeline::Timeline;
+use meridian_changes::token::Token;
+
+fn token(epoch: u64) -> meridian_changes::TookOver {
+    meridian_changes::TookOver {
+        token: Some(Token {
+            generation: 1,
+            epoch,
+        }),
+        ..meridian_changes::TookOver::unnamed("a test")
+    }
+}
+
+/// M2 4.1 step 2, 3.2: a takeover raises every head of its group to the
+/// record's token and mints none; a token below what the heads hold is
+/// refused, nothing written (3.3, lower). Its migrate seeds the seat from
+/// the greatest it holds (2.5).
+#[test]
+fn a_takeover_raises_the_books_heads_to_the_records_token_and_mints_none() {
+    let (url, store) = isolated();
+    assert_eq!(store.adopt().unwrap(), 1);
+    assert_eq!(store.take_over(&token(41)).unwrap(), 41);
+    assert_eq!(store.epoch(), 41);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let below: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM book_partition_head WHERE epoch <> 41",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(below, 0, "every head raised to the token");
+    let standby = PostgresStore::connect(&url, 1).unwrap();
+    let refused = standby
+        .take_over(&token(7))
+        .expect_err("a token below the heads'");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+    assert_eq!(store.head_epoch().unwrap(), 41, "nothing written");
+    assert_eq!(store.seed_epochs(1).unwrap(), vec![(0, 41)]);
+}
+
+/// M2 3.3: a commit under the head's lock -- lower refused, equal passes,
+/// higher raises the head to the writer's token and passes (a head the
+/// takeover did not reach). Before, only the exact epoch passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_raises_a_head_below_its_writers_token_and_passes() {
+    let (url, writer) = blocking(isolated);
+    let (bus, writer) = wired_with(writer);
+    assert_eq!(blocking(|| writer.take_over(&token(41))).unwrap(), 41);
+    blocking(|| {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        admin
+            .execute(
+                "UPDATE book_partition_head SET epoch = 30 WHERE partition <> 'control'",
+                &[],
+            )
+            .unwrap();
+    });
+    open(&bus, &unique("ACC"), &unique("INS")).await;
+    let held: Vec<i64> = blocking(|| {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        admin
+            .query(
+                "SELECT DISTINCT epoch FROM book_partition_head WHERE sequence > 0",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    });
+    assert_eq!(held, vec![41], "the head written was raised to the token");
+}
+
+/// M2 4.6: a new timeline re-takes the seat through the record before the
+/// heads are raised -- to the re-take's token, none minted -- and a re-take
+/// refused raises nothing and commits nothing there.
+#[test]
+fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
+    let (url, migrated) = isolated();
+    drop(migrated);
+    let store = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("bor-seat-test-retake");
+    assert_eq!(store.take_over(&token(41)).unwrap(), 41);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    meridian_changes::seat::retake_through(
+        "bor-seat-test-retake",
+        Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            Err("seat take refused: another took it".to_string())
+        }),
+    );
+    assert!(
+        matches!(store.follow_timeline().unwrap(), Timeline::NotRetaken(_)),
+        "a re-take refused"
+    );
+    let held: i64 = admin
+        .query_one(
+            "SELECT epoch FROM book_partition_head WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(held, 41, "nothing raised");
+    let refused = store
+        .head_epoch()
+        .expect_err("nothing read there not retaken");
+    assert!(refused.to_string().contains("not taken again"), "{refused}");
+    meridian_changes::seat::retake_through(
+        "bor-seat-test-retake",
+        Arc::new(|by: &meridian_changes::TookOver, _: u64| {
+            assert_eq!(by.why, meridian_changes::timeline::DATABASE_TIMELINE);
+            Ok(Token {
+                generation: 1,
+                epoch: 50,
+            })
+        }),
+    );
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(50));
+    assert_eq!(store.epoch(), 50);
+    assert_eq!(store.head_epoch().unwrap(), 50);
+}
+
+/// M2 4.6 (review-b1-pr2 A-F4, B-1): while one connection's look re-takes
+/// the seat through the record, every other connection taken on the new
+/// timeline waits on that look, and is handed out only once it settled:
+/// never at the old epoch before the re-take. Before, only the first
+/// connection after the sighting looked, and a second one went on at once.
+#[test]
+fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
+    let (url, migrated) = isolated();
+    drop(migrated);
+    let store = PostgresStore::connect(&url, 4)
+        .unwrap()
+        .retaking_as("bor-seat-test-window");
+    assert_eq!(store.take_over(&token(41)).unwrap(), 41);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    let (entered, in_retake) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let entered = std::sync::Mutex::new(entered);
+    meridian_changes::seat::retake_through(
+        "bor-seat-test-window",
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            entered.lock().unwrap().send(()).unwrap();
+            released.lock().unwrap().recv().unwrap();
+            Ok(Token {
+                generation: 1,
+                epoch: 50,
+            })
+        }),
+    );
+    store.timeline_watch().opened("another/00000002");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| store.head_epoch().unwrap());
+        in_retake.recv().unwrap();
+        let second = scope.spawn(|| store.head_epoch().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let handed_out = second.is_finished();
+        release.send(()).unwrap();
+        assert!(
+            !handed_out,
+            "a connection was handed out on the new timeline while the re-take was in flight"
+        );
+        assert_eq!(first.join().unwrap(), 50);
+        assert_eq!(
+            second.join().unwrap(),
+            50,
+            "the second read after the re-take"
+        );
+    });
+}
+
+/// M2 3.2 (review-b1-pr2 A-F2, B-3): a seated writer's raise with no token
+/// is refused by name and mints nothing in the book; and a token equal to
+/// the heads' is "raised already" only where this writer's own takeover row
+/// is there, else refused as fenced.
+#[test]
+fn a_seated_book_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() {
+    let (url, migrated) = isolated();
+    drop(migrated);
+    let store = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("bor-seat-test-mint");
+    meridian_changes::seat::retake_through(
+        "bor-seat-test-mint",
+        Arc::new(|_: &meridian_changes::TookOver, _: u64| Err("not in this test".to_string())),
+    );
+    let refused = store
+        .take_over(&meridian_changes::TookOver::unnamed("a test"))
+        .expect_err("a seated writer's raise with no token");
+    assert!(
+        refused
+            .to_string()
+            .contains(meridian_changes::seat::MINTS_NONE),
+        "{refused}"
+    );
+    let by = |member: &str| meridian_changes::TookOver {
+        member: member.to_string(),
+        ..token(41)
+    };
+    assert_eq!(store.take_over(&by("writer-a")).unwrap(), 41);
+    assert_eq!(
+        store.take_over(&by("writer-a")).unwrap(),
+        41,
+        "its own again"
+    );
+    let refused = store
+        .take_over(&by("writer-b"))
+        .expect_err("another writer's token at the epoch held");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+}
+
+/// R4 (review-b1-pr2-r2-a; ruled 2026-12-13): a takeover is a token's, not
+/// an epoch's. An epoch a writer adopts at a later generation, recorded by
+/// no takeover there, is recorded as its own takeover at that generation,
+/// though an earlier generation's takeover holds the same epoch: the two
+/// stay two (M2 2.4; decisions/031). Before, the lookup read the epoch
+/// alone, found the earlier generation's row and recorded nothing.
+#[test]
+fn an_epoch_adopted_at_a_later_generation_is_recorded_beside_the_earlier_ones_takeover() {
+    use meridian_changes::groups::Groups;
+    let (url, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    drop(migrated);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute(
+            "UPDATE book_partition_head SET writer_group = 1, epoch = 5, generation = 2
+              WHERE partition <> 'control';
+             INSERT INTO book_writer_group (writer_group, epoch, origin, generation)
+             VALUES (1, 5, 'a test', 2);
+             INSERT INTO book_writer_took_over
+                (generation, epoch, member, partitions, why, origin, at_ns)
+             VALUES (1, 5, 'the earlier one', '{P0}', 'a test', 'a test', 1);",
+        )
+        .unwrap();
+    let store = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .with_groups(Groups::new(1, 2).unwrap())
+        .with_partitions(8);
+    assert_eq!(store.adopt().unwrap(), 5);
+    let recorded: Vec<(i32, String, i32)> = admin
+        .query(
+            "SELECT generation, why, coalesce(array_length(partitions, 1), 0)
+               FROM book_writer_took_over WHERE epoch = 5 ORDER BY generation",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(
+        recorded,
+        vec![
+            (1, "a test".to_string(), 1),
+            (2, meridian_changes::groups::ASSIGNED.to_string(), 8)
+        ],
+        "two takeovers at one epoch in two generations stay two"
+    );
+}
+
+/// R4 (ruled 2026-12-13): the migrate's stamp takes the takeovers' rows
+/// with the heads -- no row is left at generation 0 beside a live epoch --
+/// and each takeover's record keeps the key it was sent to `~control`
+/// under, so none is sent again; only an epoch minted again at a later
+/// generation is keyed by its generation too.
+#[test]
+fn the_stamp_takes_the_takeovers_rows_and_their_records_keep_their_keys() {
+    let (url, store) = isolated();
+    assert_eq!(store.adopt().unwrap(), 1);
+    store
+        .take_over(&meridian_changes::TookOver::unnamed("a test"))
+        .unwrap();
+    let keys = |store: &PostgresStore| -> Vec<String> {
+        store
+            .control_records_owed()
+            .unwrap()
+            .into_iter()
+            .map(|owed| owed.key)
+            .filter(|key| key.starts_with("control-record:took-over:"))
+            .collect()
+    };
+    let before = keys(&store);
+    assert_eq!(before, vec!["control-record:took-over:2".to_string()]);
+    store.stamp_generation(3).unwrap();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let stamped: Vec<(i32, i64)> = admin
+        .query(
+            "SELECT generation, epoch FROM book_writer_took_over ORDER BY 1, 2",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(stamped, vec![(3, 2)], "the takeover's row stamped");
+    assert_eq!(keys(&store), before, "sent again under another key");
+    // The same epoch answered again at the next generation: another
+    // takeover, another record.
+    store
+        .take_over(&meridian_changes::TookOver {
+            token: Some(Token {
+                generation: 4,
+                epoch: 2,
+            }),
+            ..meridian_changes::TookOver::unnamed("a test")
+        })
+        .unwrap();
+    assert_eq!(
+        keys(&store),
+        vec![
+            "control-record:took-over:2".to_string(),
+            "control-record:took-over:4:2".to_string()
+        ]
+    );
+}
+
+/// R2 (review-b1-pr2-r2-a): a head never written at a later generation --
+/// as a restore's stamp leaves one no owner has taken -- is never brought
+/// down to an earlier generation's token, whatever its epoch: the earlier
+/// writer's batch is refused as fenced and the head is as it was (M2 3.3,
+/// 4.7 step 4; restore 5.5, 5.7). Before, "never written above" took it at
+/// the writer's own token and the batch committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_head_never_written_at_a_later_generation_is_not_brought_down() {
+    use meridian_bor::partition_moves::rebalance;
+    use meridian_bor::store::placement_of;
+    let (url, migrated) = blocking(isolated);
+    let (broker, zero, zero_store, mover) = blocking(|| raised_to_two(&url, 15));
+    let (one, one_store) = blocking(|| group_member(&url, &broker, 1, 2, 8));
+    let epoch = blocking(|| Store::adopt(one_store.as_ref())).unwrap() as i64;
+    blocking(|| rebalance(&zero, zero_store.as_ref(), &mover));
+    // P4 is group 1's and never written: stamped one generation up, at an
+    // epoch no takeover recorded.
+    let stamped: (i64, i32, i64) = blocking(|| {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let row = admin
+            .query_one(
+                "UPDATE book_partition_head SET generation = generation + 1, epoch = $1
+                  WHERE partition = 'P4' RETURNING sequence, generation, epoch",
+                &[&(epoch + 5)],
+            )
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2))
+    });
+    assert_eq!(stamped.0, 0, "P4 was written before the test wrote it");
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-LATER-{n}")))
+        .find(|a| placement_of(a, 8) == "P4")
+        .unwrap();
+    blocking(|| one_store.place_first(&account, &account)).unwrap();
+    let refused = send(
+        &one,
+        RECORD_OPENING_BALANCE,
+        &opening(&account, "INS-AAPL"),
+        Some(PERSON),
+    )
+    .await;
+    let held: (i64, i32, i64) = blocking(|| {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let row = admin
+            .query_one(
+                "SELECT sequence, generation, epoch FROM book_partition_head
+                  WHERE partition = 'P4'",
+                &[],
+            )
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2))
+    });
+    let refused = refused.map(|_| "committed");
+    assert_eq!(
+        held, stamped,
+        "the head was brought down to an earlier generation's token: {refused:?}"
+    );
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|refused| refused.contains(meridian_changes::FENCED)),
+        "{refused:?}"
+    );
+    blocking(move || drop((zero, one, zero_store, one_store, mover, migrated)));
+}
+
+/// R9 (review-b1-pr2-r2-a): a raise on a new timeline is adopted whole, the
+/// token the raise answered -- never its epoch beside the generation the
+/// fence held. A sole writer's raise takes the greatest generation its
+/// heads hold: adopted with the fence's own, an earlier one, its next
+/// commit was refused as fenced by its own raise.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sole_writers_raise_on_a_new_timeline_is_adopted_whole() {
+    let (url, writer) = blocking(isolated);
+    let (bus, writer) = wired_with(writer);
+    assert_eq!(blocking(|| writer.adopt()).unwrap(), 1);
+    blocking(|| {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        admin
+            .batch_execute(
+                "UPDATE book_partition_head SET generation = 3;
+                 UPDATE book_partition_head SET database_identity = 'another/00000001'
+                  WHERE partition = 'control';",
+            )
+            .unwrap();
+    });
+    assert_eq!(
+        blocking(|| writer.follow_timeline()).unwrap(),
+        Timeline::Moved(2)
+    );
+    let committed = send(
+        &bus,
+        RECORD_OPENING_BALANCE,
+        &opening(&unique("ACC"), &unique("INS")),
+        Some(PERSON),
+    )
+    .await
+    .map(|_| "committed");
+    assert_eq!(
+        committed,
+        Ok("committed"),
+        "its own raise fenced the writer"
+    );
+}
+
+/// review-245-r6 F2 (debug-245-r7's shape, the book's): the book's writer
+/// of a group past the first, a sole member told the record, started on a
+/// database its migrate had not stamped. With several groups it raises by
+/// itself where it adopts, at the greatest generation its rows hold -- 0
+/// before the stamp; the stamp then moved its group's row to the record's
+/// generation under it, and its next entry was refused as fenced by its
+/// own row. It adopts only once its look finds the stamp
+/// ([`PostgresStore::stamped`], what a writer told the record waits on
+/// before it adopts), and its entry commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_book_writer_of_a_second_group_raises_by_itself_only_after_the_stamp_and_commits() {
+    use meridian_bor::store::placement_of;
+    let (url, migrated) = blocking(isolated);
+    let broker = Arc::new(GroupsBroker {
+        inner: MemoryBackend::new(),
+        groups: Default::default(),
+        handed: AtomicU64::new(0),
+    });
+    // The control group's member names each partition's group, as it does
+    // before it adopts.
+    let (zero, zero_store) = blocking(|| group_member(&url, &broker, 0, 2, 8));
+    let (one, one_store) = blocking(|| group_member(&url, &broker, 1, 2, 8));
+    let (adopted_before, epoch) = blocking(|| {
+        std::thread::scope(|scope| {
+            let starting = scope.spawn(|| {
+                while !one_store.stamped().unwrap() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Store::adopt(one_store.as_ref()).unwrap()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let adopted_before = starting.is_finished();
+            // The migrate's stamp, arriving.
+            migrated.stamp_generation(3).unwrap();
+            (adopted_before, starting.join().unwrap())
+        })
+    });
+    let partition: String = blocking(|| {
+        postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT partition FROM book_partition_head
+                  WHERE writer_group = 1 AND partition <> 'control' ORDER BY 1 LIMIT 1",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    });
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-STAMP-{n}")))
+        .find(|a| placement_of(a, 8) == partition)
+        .unwrap();
+    blocking(|| one_store.place_first(&account, &account)).unwrap();
+    let committed = send(
+        &one,
+        RECORD_OPENING_BALANCE,
+        &opening(&account, "INS-AAPL"),
+        Some(PERSON),
+    )
+    .await
+    .map(|_| "committed");
+    assert_eq!(
+        committed,
+        Ok("committed"),
+        "its entry after the stamp is refused by its own group's row"
+    );
+    assert!(
+        !adopted_before,
+        "it raised by itself before its rows were stamped"
+    );
+    let row: (i32, i64) = blocking(|| {
+        let row = postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT generation, epoch FROM book_writer_group WHERE writer_group = 1",
+                &[],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    });
+    assert_eq!(
+        row,
+        (3, epoch as i64),
+        "its group's row is at the token it raised to, the stamp's generation"
+    );
+    blocking(move || drop((zero, one, zero_store, one_store, migrated)));
+}

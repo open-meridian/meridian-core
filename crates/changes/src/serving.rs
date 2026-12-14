@@ -11,10 +11,14 @@
 //!   process given the serving role's URL connects as its own login in its
 //!   place ([`serve_as`]). The database this chart brings is given the
 //!   logins by first run and by every migration after it; on a database
-//!   somebody else runs, its administrator makes them, and the upgrade's
-//!   preflight names any missing with the SQL to make it. Where its own is
-//!   refused -- not made yet -- it connects as the serving role, as before,
-//!   and says so.
+//!   somebody else runs, its administrator makes them ([`logins_sql`]),
+//!   and first run and the upgrade's preflight refuse to go on while a seat
+//!   holder's is missing ([`logins_refused`]; the coordinator and the CTO,
+//!   2026-12-13). Where its own is refused -- not made yet -- it connects as
+//!   the serving role and says so: the dashboard's still works that way; a
+//!   seat holder's cannot, since the serving role holds no seat in the
+//!   ownership record, and its seed or take stops by name
+//!   ([`seat_holder_refused`]).
 //! - **`statement_timeout`**, 5 s for every serving session ([`STATEMENT_TIMEOUT`];
 //!   on its login by `ALTER ROLE ... SET` too): a query past it is cancelled
 //!   (SQLSTATE 57014), and the component answers its request with its own
@@ -49,6 +53,11 @@ pub const COMPONENTS: [&str; 6] = [
     "conductor",
     "dashboard",
 ];
+
+/// The components whose logins hold a seat in the ownership record (M2 2.1,
+/// decision 18): each may call the record's functions, and none holds a
+/// right on its tables. The dashboard holds no seat.
+pub const SEAT_HOLDERS: [&str; 5] = ["lake", "bor", "instrument", "street", "conductor"];
 
 /// How long a serving session's statement runs before it is cancelled.
 pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -88,13 +97,16 @@ pub struct Serving {
 }
 
 static SERVING: OnceLock<Serving> = OnceLock::new();
-/// Whether its own login answered: decided at its first connection.
-static OWN_LOGIN: OnceLock<bool> = OnceLock::new();
+/// Whether its own login stands in for the serving role, and the role it
+/// was decided for: decided at its first connection.
+static OWN_LOGIN: OnceLock<(String, bool)> = OnceLock::new();
 
 /// This process serves as `component`, its working budget `working_bytes`:
 /// its connections to the serving role's URL are its own login's, bounded
-/// as above. Called once, by a serving binary, before it connects; never by
-/// a migration, a scrub or a test, whose sessions are as their URL says.
+/// as above. Called once, by a serving binary, before it connects; and by
+/// a store's migrate for its seat's seed alone, the component's own act,
+/// after its schema and grants (4175baff); never by the rest of a
+/// migration, a scrub or a test, whose sessions are as their URL says.
 pub fn serve_as(component: &str, working_bytes: Option<u64>) {
     let _ = SERVING.set(Serving {
         component: component.to_string(),
@@ -121,16 +133,27 @@ pub fn options(serving: &Serving, named: Option<&str>) -> String {
     }
 }
 
-/// `config` as this process serves: its own login in the serving role's
-/// place, where it answers, and its session's bounds. Nothing where this
-/// process does not serve.
+/// `config` as this process serves: its own login in the place of the
+/// serving role, where it answers, and its session's bounds. Nothing where
+/// this process does not serve. The serving role is the one the URL names,
+/// whatever it is named (first run lets the wizard name it; review-b1-pr2-4a
+/// F4): `own_login_answers` tells it from a role that is no serving role.
 pub fn applied(config: &mut postgres::Config) {
     let Some(serving) = serving() else {
         return;
     };
     let options = options(serving, config.get_options());
     config.options(&options);
-    if config.get_user() == Some(SERVING_ROLE) && own_login_answers(config, serving) {
+    let Some(role) = config.get_user().map(str::to_string) else {
+        return;
+    };
+    if COMPONENTS
+        .iter()
+        .any(|component| login_of(component) == role)
+    {
+        return;
+    }
+    if own_login_answers(config, serving, &role) {
         config.user(&serving.login);
     }
 }
@@ -140,60 +163,136 @@ pub fn applied(config: &mut postgres::Config) {
 /// it connects as the serving role.
 const OWN_LOGIN_WAIT: Duration = Duration::from_secs(60);
 
-/// Whether `serving`'s own login is let in where `config` points, decided
-/// once: refused for its name or its password -- not made yet -- it is
-/// asked again every 2 s for [`OWN_LOGIN_WAIT`], then the serving role
-/// stands in, said loudly. Anything else -- a database not answering yet --
-/// is no answer about the login, and its own is used.
-fn own_login_answers(config: &postgres::Config, serving: &Serving) -> bool {
-    *OWN_LOGIN.get_or_init(|| {
-        let mut probe = config.clone();
-        probe.user(&serving.login);
-        if probe.get_connect_timeout().is_none() {
-            probe.connect_timeout(Duration::from_secs(5));
-        }
-        let refused = || {
-            std::thread::scope(|threads| {
-                threads
-                    .spawn(|| {
-                        // Its TLS mode is the URL's, as database_config held it.
-                        let Ok(tls) = crate::tls::database_tls() else {
-                            return false;
-                        };
-                        match probe.connect(tls) {
-                            Ok(_) => false,
-                            Err(failed) => failed.code().is_some_and(|code| {
-                                *code == postgres::error::SqlState::INVALID_PASSWORD
-                                    || *code
-                                        == postgres::error::SqlState::INVALID_AUTHORIZATION_SPECIFICATION
-                            }),
-                        }
-                    })
-                    .join()
-                    .unwrap_or(false)
-            })
-        };
-        let until = std::time::Instant::now() + OWN_LOGIN_WAIT;
-        loop {
-            if !refused() {
-                return true;
+/// What a try of a component's own login found.
+enum Probe {
+    /// Let in, and a member of the role the URL names: its serving role.
+    Member,
+    /// Let in, and no member of it: that role is no serving role.
+    NotMember,
+    /// Refused for its name or its password: not made yet, or not here.
+    Refused,
+    /// No answer about the login: the database not answering yet.
+    NoAnswer,
+}
+
+/// Whether `serving`'s own login stands in for `role`, the role `config`
+/// names, decided once a process (a process serves as one role). Let in
+/// and a member of `role`, it does. Refused for its name or its password --
+/// not made yet -- it is tried again every 2 s for [`OWN_LOGIN_WAIT`], then
+/// `role` stands in, said loudly; but only where `role` is a serving role:
+/// `meridian_app`, or a role that may not create in its schema, as first
+/// run's serving role may not. A role that may -- the record's owner, one
+/// login a deployment was given for both -- is used as it is, at once.
+/// No answer from the database is no answer about the login: for
+/// `meridian_app` its own is used, as before; for a role named otherwise it
+/// is tried again.
+fn own_login_answers(config: &postgres::Config, serving: &Serving, role: &str) -> bool {
+    let (decided_for, answers) = OWN_LOGIN.get_or_init(|| {
+        let answers = std::thread::scope(|threads| {
+            threads
+                .spawn(|| own_login_decided(config, serving, role))
+                .join()
+                .unwrap_or(false)
+        });
+        (role.to_string(), answers)
+    });
+    decided_for == role && *answers
+}
+
+/// [`own_login_answers`]'s decision, on a thread of its own: off any async
+/// runtime's workers, where the blocking client cannot run.
+fn own_login_decided(config: &postgres::Config, serving: &Serving, role: &str) -> bool {
+    let named = role == SERVING_ROLE;
+    let mut probe = config.clone();
+    probe.user(&serving.login);
+    if probe.get_connect_timeout().is_none() {
+        probe.connect_timeout(Duration::from_secs(5));
+    }
+    // Whether `role` is a serving role, once known.
+    let mut a_serving_role = named.then_some(true);
+    let until = std::time::Instant::now() + OWN_LOGIN_WAIT;
+    loop {
+        match probed(&probe, role) {
+            Probe::Member => return true,
+            Probe::NotMember => return false,
+            Probe::NoAnswer if named => return true,
+            Probe::Refused if a_serving_role.is_none() => {
+                a_serving_role = may_not_create(config);
+                if a_serving_role == Some(false) {
+                    return false;
+                }
             }
-            if std::time::Instant::now() >= until {
-                tracing::warn!(
-                    login = serving.login,
-                    "this component's own database login is refused (not made yet): it \
-                     connects as the serving role, {SERVING_ROLE}, until it restarts with \
-                     its login made, as the upgrade's preflight says"
-                );
-                return false;
-            }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "waiting at start for the component's own login, before any connection is held"
-            )]
-            std::thread::sleep(Duration::from_secs(2));
+            Probe::Refused | Probe::NoAnswer => {}
         }
+        if std::time::Instant::now() >= until {
+            tracing::warn!(
+                login = serving.login,
+                role,
+                "this component's own database login is refused (not made yet) or not \
+                 answered: it connects as the serving role, {role}, until it restarts with \
+                 its login made, as the upgrade's preflight says"
+            );
+            return false;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "waiting at start for the component's own login, before any connection is held"
+        )]
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+/// A connection's refusal for its login's name or its password.
+fn refused(failed: &postgres::Error) -> bool {
+    failed.code().is_some_and(|code| {
+        *code == postgres::error::SqlState::INVALID_PASSWORD
+            || *code == postgres::error::SqlState::INVALID_AUTHORIZATION_SPECIFICATION
     })
+}
+
+/// The component's own login tried where `probe` points, and asked whether
+/// it is a member of `role`.
+fn probed(probe: &postgres::Config, role: &str) -> Probe {
+    // Its TLS mode is the URL's, as database_config held it.
+    let Ok(tls) = crate::tls::database_tls() else {
+        return Probe::NoAnswer;
+    };
+    match probe.connect(tls) {
+        Ok(mut client) => match client.query_one(
+            "SELECT pg_has_role(current_user, $1::text::name, 'MEMBER')",
+            &[&role],
+        ) {
+            Ok(row) if row.get::<_, bool>(0) => Probe::Member,
+            _ => Probe::NotMember,
+        },
+        Err(failed) if refused(&failed) => Probe::Refused,
+        Err(_) => Probe::NoAnswer,
+    }
+}
+
+/// Whether the role `config` names may not create in its schema and is no
+/// superuser, as first run's serving role: asked as that role. None where
+/// the database does not answer.
+fn may_not_create(config: &postgres::Config) -> Option<bool> {
+    let tls = crate::tls::database_tls().ok()?;
+    let mut asked = config.clone();
+    if asked.get_connect_timeout().is_none() {
+        asked.connect_timeout(Duration::from_secs(5));
+    }
+    match asked.connect(tls) {
+        Ok(mut client) => Some(
+            client
+                .query_one(
+                    "SELECT NOT r.rolsuper
+                            AND NOT coalesce(has_schema_privilege(current_schema(), 'CREATE'), true)
+                       FROM pg_roles r WHERE r.rolname = current_user",
+                    &[],
+                )
+                .is_ok_and(|row| row.get::<_, bool>(0)),
+        ),
+        Err(failed) if refused(&failed) => Some(false),
+        Err(_) => None,
+    }
 }
 
 /// A database error's words, with each cause's, and its SQLSTATE where the
@@ -276,40 +375,289 @@ pub fn ensure_logins(
     Ok(())
 }
 
-/// Which of the components' logins `client`'s database does not hold.
-pub fn missing_logins(client: &mut postgres::Client) -> Result<Vec<String>, String> {
-    let logins: Vec<String> = COMPONENTS.iter().map(|c| login_of(c)).collect();
-    let held: Vec<String> = client
-        .query(
-            "SELECT rolname FROM pg_roles WHERE rolname = ANY($1)",
-            &[&logins],
-        )
-        .map_err(|failed| described(&failed))?
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    Ok(logins
-        .into_iter()
-        .filter(|login| !held.contains(login))
-        .collect())
+/// The serving role granted the tables, sequences and functions of
+/// `client`'s current schema by name, the ownership record's (`ownership_*`)
+/// left out (review-b1-pr2-4a F1): a blanket grant would give the record
+/// to every component's login until the narrowing took it back, and a Job
+/// stopped between the two would leave it given. Tables are read and
+/// written, sequences used and read, and functions executed -- what the
+/// stores' own functions do in the owner's stead (the lake's partitions,
+/// step 3d). Run by the owner, the migrating role; `serving_role` is an
+/// identifier the caller quoted.
+pub fn grant_all_but_the_record(
+    client: &mut postgres::Client,
+    serving_role: &str,
+) -> Result<(), String> {
+    let grants = [
+        (
+            "the schema's tables",
+            "SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY c.relname)
+               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                AND c.relname NOT LIKE 'ownership\\_%'",
+            "SELECT, INSERT, UPDATE, DELETE ON TABLE",
+        ),
+        (
+            "the schema's sequences",
+            "SELECT string_agg(format('%I.%I', n.nspname, c.relname), ', ' ORDER BY c.relname)
+               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema() AND c.relkind = 'S'
+                AND c.relname NOT LIKE 'ownership\\_%'",
+            "USAGE, SELECT ON SEQUENCE",
+        ),
+        (
+            "the schema's functions",
+            "SELECT string_agg(format('%I.%I(%s)', n.nspname, p.proname,
+                                      pg_get_function_identity_arguments(p.oid)), ', '
+                               ORDER BY p.proname, p.oid)
+               FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = current_schema() AND p.prokind <> 'p'
+                AND p.proname NOT LIKE 'ownership\\_%'",
+            "EXECUTE ON FUNCTION",
+        ),
+    ];
+    for (what, listed, rights) in grants {
+        let named: Option<String> = client
+            .query_one(listed, &[])
+            .and_then(|row| row.try_get(0))
+            .map_err(|failed| format!("{what} could not be listed: {}", described(&failed)))?;
+        let Some(named) = named else {
+            continue;
+        };
+        client
+            .batch_execute(&format!("GRANT {rights} {named} TO {serving_role}"))
+            .map_err(|failed| {
+                format!(
+                    "{what} could not be granted to {serving_role}: {}",
+                    described(&failed)
+                )
+            })?;
+    }
+    Ok(())
 }
 
-/// The SQL that makes the components' logins on a database somebody else
-/// runs, for its administrator: each a member of the serving role, with its
-/// password, and the serving session's bounds on it.
-pub fn logins_sql(missing: &[String]) -> String {
+/// The ownership record's rights narrowed (review-b1-pr1 F1, ruled for B1
+/// PR 2; M2 2.1; the restore orchestrator 5.1): the serving role, granted
+/// the rest of `client`'s current schema without them
+/// ([`grant_all_but_the_record`]), holds no right on the record's tables
+/// and sequence (`ownership_*`) or EXECUTE on its functions -- any an
+/// earlier migrate gave is taken from `serving_role` -- and EXECUTE on
+/// the functions is granted to each seat holder's login the database holds
+/// (one somebody else's administrator has not made yet raises nothing here,
+/// and is granted at the next migrate after it is made; until then first
+/// run and the preflight refuse, and its seed or take stops by name). Run
+/// by the record's owner,
+/// the migrating role; `serving_role` is an identifier the caller quoted.
+/// Idempotent, and a no-op where the schema holds no record.
+pub fn narrow_the_record(client: &mut postgres::Client, serving_role: &str) -> Result<(), String> {
+    let read = |client: &mut postgres::Client, query: &str| -> Result<Vec<String>, String> {
+        client
+            .query(query, &[])
+            .map(|rows| rows.iter().map(|row| row.get(0)).collect())
+            .map_err(|failed| {
+                format!(
+                    "the ownership record's objects could not be read: {}",
+                    described(&failed)
+                )
+            })
+    };
+    let relations = read(
+        client,
+        "SELECT CASE c.relkind WHEN 'S' THEN 'SEQUENCE ' ELSE 'TABLE ' END
+                || format('%I.%I', n.nspname, c.relname)
+           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = current_schema() AND c.relname LIKE 'ownership\\_%'
+            AND c.relkind IN ('r', 'p', 'S')
+          ORDER BY 1",
+    )?;
+    let functions = read(
+        client,
+        "SELECT format('%I.%I(%s)', n.nspname, p.proname, pg_get_function_identity_arguments(p.oid))
+           FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname = current_schema() AND p.proname LIKE 'ownership\\_%'
+          ORDER BY 1",
+    )?;
+    let holders: Vec<String> = SEAT_HOLDERS.iter().map(|c| login_of(c)).collect();
+    let held: Vec<String> = client
+        .query(
+            "SELECT rolname::text FROM pg_roles WHERE rolname = ANY($1) ORDER BY 1",
+            &[&holders],
+        )
+        .map(|rows| rows.iter().map(|row| row.get(0)).collect())
+        .map_err(|failed| {
+            format!(
+                "the seat holders' logins could not be looked for: {}",
+                described(&failed)
+            )
+        })?;
+    let mut statements: Vec<String> = relations
+        .iter()
+        .map(|relation| format!("REVOKE ALL ON {relation} FROM {serving_role}"))
+        .collect();
+    for function in &functions {
+        statements.push(format!(
+            "REVOKE ALL ON FUNCTION {function} FROM {serving_role}"
+        ));
+        for login in &held {
+            statements.push(format!("GRANT EXECUTE ON FUNCTION {function} TO {login}"));
+        }
+    }
+    for statement in statements {
+        client
+            .batch_execute(&statement)
+            .map_err(|failed| format!("{statement}: {}", described(&failed)))?;
+    }
+    Ok(())
+}
+
+/// Each component's login that does not serve in `role`'s place where
+/// `serving` points -- the serving role's connection, its password with it
+/// -- tried as a serving process tries its own ([`own_login_answers`]):
+/// refused (not made, or its password not the serving role's), let in and
+/// no member of `role`, or not answered. None where `role` is no serving
+/// role -- it may create, as the record's owner or a deployment's one login
+/// for both may -- whose components connect as it and need no login of
+/// their own. Blocking, on a thread of its own.
+pub fn logins_not_serving(serving: &postgres::Config, role: &str) -> Option<Vec<String>> {
+    std::thread::scope(|threads| {
+        threads
+            .spawn(|| {
+                if may_not_create(serving) == Some(false) {
+                    return None;
+                }
+                let mut probe = serving.clone();
+                if probe.get_connect_timeout().is_none() {
+                    probe.connect_timeout(Duration::from_secs(5));
+                }
+                Some(
+                    COMPONENTS
+                        .iter()
+                        .map(|component| login_of(component))
+                        .filter(|login| {
+                            probe.user(login);
+                            !matches!(probed(&probe, role), Probe::Member)
+                        })
+                        .collect(),
+                )
+            })
+            .join()
+            .unwrap_or_else(|_| Some(COMPONENTS.iter().map(|c| login_of(c)).collect()))
+    })
+}
+
+/// `name` as SQL names a role: as it is where Postgres would read it so,
+/// quoted otherwise (a wizard's serving role may hold a hyphen).
+fn role_named(name: &str) -> String {
+    let plain = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if plain {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+/// The SQL that makes the `missing` components' logins on a database
+/// somebody else runs, for its administrator: each a login with the
+/// serving role's password, a member of `serving_role` -- the role the
+/// deployment was given, whatever it is named -- and the serving session's
+/// bounds on it. Nothing on the ownership record: each store's migrate
+/// grants a seat holder's login EXECUTE on its functions as their owner
+/// (the coordinator and the CTO, 2026-12-13), which a managed database's
+/// administrator often may not.
+pub fn logins_sql(missing: &[String], serving_role: &str) -> String {
     missing
         .iter()
         .map(|login| {
             format!(
-                "CREATE ROLE {login} LOGIN PASSWORD '<the serving role''s password>' IN ROLE {SERVING_ROLE}; \
+                "CREATE ROLE {login} LOGIN PASSWORD '<the serving role''s password>' IN ROLE {}; \
                  ALTER ROLE {login} SET statement_timeout = '{}s'; \
                  ALTER ROLE {login} SET jit = off;",
+                role_named(serving_role),
                 STATEMENT_TIMEOUT.as_secs()
             )
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The seat holders' logins among `missing`.
+pub fn seat_holders_among(missing: &[String]) -> Vec<String> {
+    SEAT_HOLDERS
+        .iter()
+        .map(|holder| login_of(holder))
+        .filter(|login| missing.contains(login))
+        .collect()
+}
+
+/// Why a deployment cannot go on while a seat holder's login is among
+/// `missing` on a database somebody else runs (M2 2.1; the coordinator and
+/// the CTO, 2026-12-13), with the SQL that makes every one missing; None
+/// where no seat holder's is. The dashboard's alone is no refusal: it holds
+/// no seat, and connects as the serving role until it is made.
+pub fn logins_refused(missing: &[String], serving_role: &str) -> Option<String> {
+    let holders = seat_holders_among(missing);
+    if holders.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} not made, or not let in with the serving role's password as members of {serving_role}: \
+         {} each hold a seat in the ownership record, which the serving role cannot take in their \
+         place, so the migrate would stop at its seed. The database's administrator makes them, \
+         and grants nothing on the record (each migrate grants it): {}",
+        missing.join(", "),
+        holders.join(", "),
+        logins_sql(missing, serving_role)
+    ))
+}
+
+/// How a call on the ownership record says it was refused for the right its
+/// session's login lacks (SQLSTATE 42501, whatever the server's words): the
+/// one failure [`seat_holder_refused`] can name, so a caller asks it of
+/// that failure alone.
+pub const NO_EXECUTE: &str = "this login holds no EXECUTE on";
+
+/// Why `client`'s session can take no seat for `component`, by name, where
+/// it may not call the ownership record's functions: the component's own
+/// login not made, so the serving role stands in (on a database somebody
+/// else runs, until its administrator makes it); or made after the last
+/// migrate, which grants each seat holder's login it finds. None where it
+/// may, or where the record holds no function here.
+pub fn seat_holder_refused(client: &mut postgres::Client, component: &str) -> Option<String> {
+    let row = client
+        .query_one(
+            "SELECT current_user::text,
+                    coalesce(bool_and(has_function_privilege(p.oid, 'EXECUTE')), true)
+               FROM pg_proc p
+              WHERE p.pronamespace = current_schema()::regnamespace
+                AND p.proname LIKE 'ownership\\_%'",
+            &[],
+        )
+        .ok()?;
+    let (user, may): (String, bool) = (row.get(0), row.get(1));
+    if may {
+        return None;
+    }
+    let login = login_of(component);
+    if user == login {
+        return Some(format!(
+            "{login} may not call the ownership record's functions: it was made after this \
+             database's last migrate, which grants them to each seat holder's login it finds; \
+             the next migrate grants it"
+        ));
+    }
+    Some(format!(
+        "the {component}'s own login {login} is not made, or not let in with the serving \
+         role's password as a member of {user}: this session is {user}'s, which holds no seat in \
+         the ownership record. The database's administrator makes it, and grants nothing on the \
+         record (each migrate grants it): {}",
+        logins_sql(std::slice::from_ref(&login), &user)
+    ))
 }
 
 #[cfg(test)]
@@ -345,10 +693,56 @@ mod tests {
 
     #[test]
     fn the_sql_for_a_missing_login_makes_it_a_member_with_its_bounds() {
-        let said = logins_sql(&["meridian_lake".into()]);
+        let said = logins_sql(&["meridian_lake".into()], "meridian_app");
         assert!(said.contains("CREATE ROLE meridian_lake LOGIN"));
         assert!(said.contains("IN ROLE meridian_app"));
         assert!(said.contains("ALTER ROLE meridian_lake SET statement_timeout = '5s'"));
         assert!(said.contains("ALTER ROLE meridian_lake SET jit = off"));
+    }
+
+    /// The coordinator and the CTO, 2026-12-13 (A3): the SQL names the
+    /// serving role the deployment was given -- first run lets it be named
+    /// -- quoted where SQL would not read it as it is; and it grants
+    /// nothing on the ownership record, which each migrate grants as its
+    /// owner and a managed database's administrator often may not.
+    #[test]
+    fn the_sql_names_the_serving_role_given_and_grants_nothing_on_the_record() {
+        let said = logins_sql(
+            &["meridian_bor".into(), "meridian_dashboard".into()],
+            "firm_app",
+        );
+        assert!(said.contains("CREATE ROLE meridian_bor LOGIN"), "{said}");
+        assert!(said.contains("IN ROLE firm_app;"), "{said}");
+        assert!(!said.contains("meridian_app"), "{said}");
+        assert!(
+            !said.contains("GRANT") && !said.contains("ownership") && !said.contains("DO "),
+            "{said}"
+        );
+        let quoted = logins_sql(&["meridian_bor".into()], "firm-app");
+        assert!(quoted.contains("IN ROLE \"firm-app\";"), "{quoted}");
+    }
+
+    /// A seat holder's login missing refuses, naming every one missing
+    /// with the SQL; the dashboard's alone does not.
+    #[test]
+    fn a_seat_holders_login_missing_refuses_and_the_dashboards_alone_does_not() {
+        assert_eq!(
+            logins_refused(&["meridian_dashboard".into()], "meridian_app"),
+            None
+        );
+        let said = logins_refused(
+            &["meridian_street".into(), "meridian_dashboard".into()],
+            "meridian_app",
+        )
+        .expect("a seat holder's login missing refuses");
+        assert!(
+            said.contains("meridian_street, meridian_dashboard not made"),
+            "{said}"
+        );
+        assert!(said.contains("CREATE ROLE meridian_street LOGIN"), "{said}");
+        assert!(
+            said.contains("CREATE ROLE meridian_dashboard LOGIN"),
+            "{said}"
+        );
     }
 }

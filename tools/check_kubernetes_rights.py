@@ -16,6 +16,9 @@ verb a rendered Role holds that the table lacks fails, and so does a verb the
 table gives that no Role renders. So does anything this cannot read as a
 cell: a ClusterRole or ClusterRoleBinding, a Role no binding names, a binding
 to anything but a ServiceAccount, a rule in a shape it does not know.
+And every container that takes a seat (the control database's URL and a
+lease) is told the generation floor's ConfigMap and the deployment's ID, its
+account a subject of the floor's RoleBinding (FLOOR_VAR, below).
 
   default   the chart's defaults (the two values the runbook gives): the
             render equals the file;
@@ -76,6 +79,25 @@ FLOOR_CELLS = sorted(
     for account in ("{fullname}-conductor", "{fullname}-launcher")
     for verb in ("get", "update")
 )
+
+# The floor's wiring (the restore orchestrator 5.2; M2 6.4; the coordinator and
+# the CTO, 2026-12-13): a container that takes a seat -- it carries the
+# control database's URL and a lease, the pair that makes a member take its
+# seat (`record::Seats::from_env`) -- looks at the control database's
+# timeline before any take, and raises through the floor. So it is told the
+# floor's ConfigMap by name, as rendered, and the deployment's ID (empty
+# before registration), and its pod's account is a subject of the floor's
+# RoleBinding. A migrate container carries the URL and no lease: it takes
+# no seat, and the rule does not reach it.
+SEAT_PAIR = ("MERIDIAN_CONTROL_DATABASE_URL", "MERIDIAN_LEASE_NAME")
+# The components that take a seat in the ownership record (M2 2.1), each
+# with a lease in the ha profile: the containers the ha render must show.
+SEAT_HOLDERS = ("bor", "conductor", "instrument", "lake", "street")
+FLOOR_VAR = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP"
+DEPLOYMENT_VAR = "MERIDIAN_DEPLOYMENT_ID"
+POD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")
+CONTAINER = re.compile(r"^(\s+)- name: (\S+)\n\1  image:", re.M)
+ENV_ITEM = re.compile(r"^\s+- name: (\w+)\n\s+(value|valueFrom):[ \t]*(.*)$", re.M)
 
 RULE_KEYS = ("apiGroups", "resources", "resourceNames", "verbs")
 FLOW_LIST = re.compile(r"^\[.*\]$")
@@ -228,6 +250,78 @@ def differences(render: str, table: dict, profile: str, fullname: str) -> list[s
             + [f"in the table and not rendered: {said(cell)}" for cell in sorted(want - got)])
 
 
+def floor_wiring(render: str, fullname: str, profile: str = "default") -> list[str]:
+    """Each seat-taking container told the floor and the deployment, its account bound to the floor.
+
+    In the ha profile every seat holder has a lease, so each of SEAT_HOLDERS is found among them:
+    a render where the rule reaches no container, or not all five, is not a pass."""
+    floor = f"{fullname}-generation-floor"
+    maps, subjects, problems = set(), None, []
+    found: set[str] = set()
+    pods: list[tuple[str, str]] = []
+    for doc in documents(render):
+        kind = top(doc, "kind")
+        if kind == "ConfigMap" and name_of(doc) == floor:
+            maps.add(floor)
+        elif kind == "RoleBinding" and name_of(doc) == floor:
+            subjects = {s.get("name", "").strip("\"'") for s in items(block(doc, "subjects"), f"RoleBinding {floor}")
+                        if s.get("kind") == "ServiceAccount"}
+        elif kind in POD_KINDS:
+            pods.append((f"{kind} {name_of(doc)}", doc))
+    for pod, doc in pods:
+        account = re.search(r"^\s+serviceAccountName:\s*(\S+)\s*$", doc, re.M)
+        account = account.group(1).strip("\"'") if account else "default"
+        starts = list(CONTAINER.finditer(doc))
+        for at, container in enumerate(starts):
+            chunk = doc[container.start():starts[at + 1].start() if at + 1 < len(starts) else len(doc)]
+            env = {found.group(1): (found.group(2), found.group(3).strip().strip("\"'"))
+                   for found in ENV_ITEM.finditer(chunk)}
+            if not all(var in env for var in SEAT_PAIR):
+                continue
+            found.add(container.group(2))
+            said = f"{pod}, container {container.group(2)}"
+            if env.get(FLOOR_VAR) != ("value", floor):
+                problems.append(f"{said} takes a seat and is not told the floor: {FLOOR_VAR} is "
+                                f"{env[FLOOR_VAR][1] if FLOOR_VAR in env else 'unset'}, not {floor}")
+            if DEPLOYMENT_VAR not in env:
+                problems.append(f"{said} takes a seat and is not told the deployment: {DEPLOYMENT_VAR} unset")
+            if floor not in maps:
+                problems.append(f"{said} takes a seat and no ConfigMap {floor} is rendered")
+            if subjects is None or account not in subjects:
+                problems.append(f"{said} takes a seat under account {account}, which is not a subject "
+                                f"of the RoleBinding {floor}")
+    if profile == "ha" and not set(SEAT_HOLDERS) <= found:
+        problems.append(f"the ha render shows no seat-taking container ({' and '.join(SEAT_PAIR)}) named "
+                        f"{', '.join(sorted(set(SEAT_HOLDERS) - found))}: found {', '.join(sorted(found)) or 'none'}, "
+                        f"so the floor's wiring was held to less than the five seat holders")
+    return problems
+
+
+def wired(fullname: str, *, floor: str | None = "{floor}", deployment: bool = True,
+          account: str = "{fullname}-member", bound: tuple[str, ...] = ("{fullname}-member",),
+          lease: bool = True, holders: tuple[str, ...] = ("bor",)) -> str:
+    """A render of each seat holder's pod in `holders`, the floor and its binding, as the chart writes them."""
+    named = lambda text: text.replace("{floor}", "{fullname}-generation-floor").replace("{fullname}", fullname)
+    env = [("MERIDIAN_CONTROL_DATABASE_URL", None), ("MERIDIAN_DEPLOYMENT_ID", "DEP-check")]
+    env = [pair for pair in env if deployment or pair[0] != DEPLOYMENT_VAR]
+    if lease:
+        env.append(("MERIDIAN_LEASE_NAME", named("{fullname}-{holder}")))
+    if floor is not None:
+        env.append((FLOOR_VAR, named(floor)))
+    said = "".join(f"            - name: {name}\n" + (f"              value: \"{value}\"\n" if value is not None else
+                   "              valueFrom:\n                secretKeyRef:\n                  name: x\n                  key: url\n")
+                   for name, value in env)
+    subjects = "".join(f"  - kind: ServiceAccount\n    name: {named(each)}\n    namespace: default\n" for each in bound)
+    return (f"---\napiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {named('{floor}')}\n"
+            f"---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: {named('{floor}')}\n"
+            f"subjects:\n{subjects}roleRef:\n  kind: Role\n  name: {named('{floor}')}\n"
+            + "".join(
+                f"---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {named('{fullname}-' + holder)}\n"
+                f"spec:\n  template:\n    spec:\n      serviceAccountName: {named(account)}\n      containers:\n"
+                f"        - name: {holder}\n          image: \"x\"\n          env:\n"
+                f"{said.replace('{holder}', holder)}" for holder in holders))
+
+
 def synthetic(cells: set[tuple[str, str, str, str, str]], fullname: str) -> str:
     """A render of `cells`, one Role and one binding per account, as the chart writes them."""
     out = []
@@ -287,11 +381,39 @@ def self_test() -> int:
         problems.append("FLOOR_CELLS holds a cell the table already gives: the pin goes")
     if not differences(synthetic(clean - {FLOOR_CELLS[0]}, FULLNAME), table, "default", FULLNAME):
         problems.append("planted a default render missing a floor cell, and it passed")
+    if floor_wiring(wired(FULLNAME), FULLNAME):
+        problems.append(f"the clean floor wiring failed: {floor_wiring(wired(FULLNAME), FULLNAME)}")
+    if floor_wiring(wired(FULLNAME, floor=None, lease=False), FULLNAME):
+        problems.append("a container with the URL and no lease (a migrate) was held to the floor's wiring")
+    for what, render in {
+        "a seat holder not told the floor": wired(FULLNAME, floor=None),
+        "a seat holder told another ConfigMap": wired(FULLNAME, floor="{fullname}-other"),
+        "a seat holder not told the deployment": wired(FULLNAME, deployment=False),
+        "a seat holder under an account the floor does not bind": wired(FULLNAME, bound=("{fullname}-conductor",)),
+    }.items():
+        if not floor_wiring(render, FULLNAME):
+            problems.append(f"planted {what}, and it passed")
+    # review-b1-pr2-r2-b L1: the ha render's five seat holders are found, so
+    # the wiring is never passed with nothing held to it.
+    if floor_wiring(wired(FULLNAME, holders=SEAT_HOLDERS), FULLNAME, "ha"):
+        problems.append(f"the clean ha floor wiring failed: "
+                        f"{floor_wiring(wired(FULLNAME, holders=SEAT_HOLDERS), FULLNAME, 'ha')}")
+    for what, render in {
+        "an ha render where no container takes a seat": wired(FULLNAME, lease=False, holders=SEAT_HOLDERS),
+        "an ha render with one seat holder not found": wired(FULLNAME, holders=SEAT_HOLDERS[1:]),
+        "an ha render whose seat holders go by other variable names": wired(
+            FULLNAME, holders=SEAT_HOLDERS).replace(SEAT_PAIR[0], "MERIDIAN_RECORD_DATABASE_URL"),
+    }.items():
+        if not floor_wiring(render, FULLNAME, "ha"):
+            problems.append(f"planted {what}, and it passed")
+    if floor_wiring(wired(FULLNAME, floor=None, lease=False), FULLNAME, "default"):
+        problems.append("the defaults, where no member holds a lease, were held to ha's seat holders")
     if problems:
         print("check-kubernetes-rights self-test FAILED:\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1
     print(f"check-kubernetes-rights self-test OK: the clean renders pass, {len(planted) + 2} planted "
-          f"renders each fail ({len(clean)} cells in the table, {len(HA_CELLS)} pinned for ha)")
+          f"renders each fail, the floor's wiring 4, ha's seat holders 3 ({len(clean)} cells in the table, "
+          f"{len(HA_CELLS)} pinned for ha)")
     return 0
 
 
@@ -307,7 +429,12 @@ def main() -> int:
         parser.print_usage(sys.stderr)
         return 2
     table = json.loads((ROOT / TABLE).read_text())
-    found = differences(sys.stdin.read(), table, args.profile, args.fullname)
+    render = sys.stdin.read()
+    found = differences(render, table, args.profile, args.fullname)
+    try:
+        found += floor_wiring(render, args.fullname, args.profile)
+    except Unreadable as unreadable:
+        found.append(f"the render's floor wiring is not read: {unreadable}")
     if found:
         print(f"check-kubernetes-rights FAILED ({args.profile}): the chart's Roles are not {TABLE}"
               + (" with the pinned ha cells" if args.profile == "ha" else "") + ":\n  " + "\n  ".join(found),

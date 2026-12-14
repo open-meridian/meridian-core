@@ -569,11 +569,15 @@ pub struct Member {
     /// The look a standby takes before it takes its lease: whether a newer
     /// member of its group is there ([`Member::deferring_to_newer`]).
     newer: Option<Arc<NewerLook>>,
+    /// Its seat in the ownership record, taken before its store raises
+    /// ([`Member::taking_its_seat`]); none: the store raises by itself.
+    seats: Option<crate::record::Seats>,
 }
 
-/// A standby's look at its store's members: whether a newer member of its
-/// writer group is there now (`meridian_changes::members::Newer`).
-/// Blocking: the store is read.
+/// A standby's look at the ownership record: whether its writer-group count
+/// is not the record's ([`crate::record::Seats::newer`]), so a member at the
+/// record's count is the one to take the lease. Blocking: the record is
+/// read.
 pub type NewerLook = dyn Fn() -> Result<bool, String> + Send + Sync;
 
 /// The most a writer stepping down spends giving its lease up before it
@@ -635,6 +639,13 @@ impl Member {
         if reader && domain.is_none() {
             return Err(format!("{component} keeps no store, and has no readers"));
         }
+        // A writer with a lease takes its seat through the record the chart
+        // names (M2 4.1 step 1); a reader takes none, and a sole member
+        // takes nothing over.
+        let seats = match (&lease, reader) {
+            (Some(settings), false) => crate::record::Seats::from_env(component, settings.renew)?,
+            _ => None,
+        };
         Ok(Self {
             component,
             domain,
@@ -642,18 +653,29 @@ impl Member {
             ready_lag: Duration::from_millis(whole("MERIDIAN_READY_LAG_MS", READY_LAG_DEFAULT_MS)?),
             reader,
             newer: None,
+            seats,
         })
     }
 
+    /// A writer that takes its seat through the ownership record before its
+    /// store raises (M2 4.1 step 1): on a takeover the seat's
+    /// compare-and-set first, and the store raises its heads to the token
+    /// the record answers; a take refused or not settled takes nothing. And
+    /// on a new database timeline, its stores take the seat again there
+    /// (4.6).
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn taking_its_seat(mut self, seats: crate::record::Seats) -> Self {
+        self.seats = Some(seats);
+        self
+    }
+
     /// A standby that defers to a newer member of its writer group (step
-    /// 3d; ruled 2026-11-16): while `look` finds one there, it takes no
-    /// free lease, leaving it to the member a rollout brought at the new
-    /// count, unless nobody takes it within one lease duration -- a writer
-    /// at the old count is better than none.
-    ///
-    /// INTERIM(v32): a heuristic for a writer-group count no record holds
-    /// (the raise's known gap, run 46082830508); gone when v32 items 1 and 3
-    /// record the count, ordered, in the ownership record.
+    /// 3d; ruled 2026-11-16): while `look` finds its count not the record's
+    /// (the coordinator's ruling, 2026-12-13), or cannot tell, it takes no
+    /// free lease, leaving it to a member at the record's count. Where it
+    /// cannot tell, it takes one nobody took within one lease duration;
+    /// where the record answers another count, never: its take would be
+    /// refused (PR CI 49106160552).
     pub fn deferring_to_newer<F>(mut self, look: F) -> Self
     where
         F: Fn() -> Result<bool, String> + Send + Sync + 'static,
@@ -671,6 +693,7 @@ impl Member {
             ready_lag: Duration::from_millis(READY_LAG_DEFAULT_MS),
             reader: false,
             newer: None,
+            seats: None,
         }
     }
 
@@ -684,6 +707,7 @@ impl Member {
             ready_lag,
             reader: true,
             newer: None,
+            seats: None,
         }
     }
 
@@ -738,6 +762,13 @@ impl Member {
         self.lease.is_some()
     }
 
+    /// Its seat in the ownership record, where it takes one: what its
+    /// standby reads the record's writer-group count through
+    /// ([`Self::deferring_to_newer`]).
+    pub fn seats(&self) -> Option<&crate::record::Seats> {
+        self.seats.as_ref()
+    }
+
     /// Wait until this member may write.
     ///
     /// With no lease, at once: the one member writes, as it always has. With
@@ -781,6 +812,9 @@ impl Member {
                 why: "",
                 previous: String::new(),
                 serving_on: ServingOn::default(),
+                seats: None,
+                holder: String::new(),
+                record_named: crate::var(crate::record::URL_VAR).is_some(),
             }));
         };
         said().set_mode(Mode::Standby);
@@ -825,6 +859,7 @@ impl Member {
             "this member holds the lease: taking the writer's partitions over"
         );
         let (why, from) = elector.takeover();
+        let holder = elector.settings().holder.clone();
         Ok(Some(Holding {
             elector: Some(Arc::new(tokio::sync::Mutex::new(elector))),
             component: self.component,
@@ -835,6 +870,9 @@ impl Member {
                 holder_member(&from)
             },
             serving_on: ServingOn::default(),
+            seats: self.seats.clone(),
+            holder,
+            record_named: crate::var(crate::record::URL_VAR).is_some(),
         }))
     }
 }
@@ -881,15 +919,23 @@ pub(crate) async fn stand_by<L: Leases>(
             }
             return false;
         }
+        // Whether the record answered a count other than this member's at
+        // this look: the deferral never falls through to a take then (the
+        // coordinator's ruling, 2026-12-13; PR CI 49106160552).
+        let mut another_count = false;
         if let Some(look) = &newer {
             let look = Arc::clone(look);
-            // A look that fails or does not come back defers nothing:
-            // better a writer at the old count than none.
-            if let Ok(Ok(Ok(true))) =
-                tokio::time::timeout(look_every, tokio::task::spawn_blocking(move || look())).await
-            {
+            // A look that fails or does not come back defers, as one that
+            // finds a newer member does (the coordinator's ruling,
+            // 2026-12-13): fails closed. A take at a count not the
+            // record's is refused, and its taker would hold the lease
+            // taking nothing.
+            let found =
+                tokio::time::timeout(look_every, tokio::task::spawn_blocking(move || look())).await;
+            if !matches!(found, Ok(Ok(Ok(false)))) {
                 newer_seen = Some(tokio::time::Instant::now());
             }
+            another_count = matches!(found, Ok(Ok(Ok(true))));
         }
         let deferring = newer_seen.is_some_and(|at| at.elapsed() < duration);
         if !deferring {
@@ -903,14 +949,14 @@ pub(crate) async fn stand_by<L: Leases>(
                     if !said_deferring {
                         tracing::info!(
                             component,
-                            "a standby: a newer member of its group is there; the free lease is left to it"
+                            "a standby: its writer-group count is not the ownership record's, or the record was not read; the free lease is left to a member at the record's count"
                         );
                         said_deferring = true;
                     }
-                    if since.elapsed() >= duration {
+                    if since.elapsed() >= duration && !another_count {
                         tracing::warn!(
                             component,
-                            "a standby: no newer member took the free lease within its duration; taking it at this member's count"
+                            "a standby: the ownership record was not read within the free lease's duration; taking it at this member's count"
                         );
                         newer_seen = None;
                     }
@@ -974,6 +1020,14 @@ pub struct Holding {
     previous: String,
     /// Its serve-on once it is told to stop, which a fence waits out.
     serving_on: ServingOn,
+    /// Its seat in the ownership record, where it takes one.
+    seats: Option<crate::record::Seats>,
+    /// The lease's holder, this process: the seat's holder too.
+    holder: String,
+    /// Whether an ownership record is named to this member
+    /// ([`crate::record::URL_VAR`]): where one is, its migrate stamps the
+    /// record's generation on its heads, and it adopts nothing before.
+    record_named: bool,
 }
 
 /// The member a lease's holder names: its pod's name, before the process's
@@ -990,6 +1044,23 @@ pub fn holder_member(holder: &str) -> String {
 pub const PARTITIONS_READ_EVERY: Duration = Duration::from_secs(10);
 
 impl Holding {
+    /// A sole member's hold, as [`Member::wait_to_write`] answers one with
+    /// no lease, `record_named` whether a record is named to it: what a
+    /// test starts a writer with.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn sole(component: &'static str, record_named: bool) -> Self {
+        Self {
+            elector: None,
+            component,
+            why: "",
+            previous: String::new(),
+            serving_on: ServingOn::default(),
+            seats: None,
+            holder: String::new(),
+            record_named,
+        }
+    }
+
     /// Whether this writer took a lease, and so takes the partitions over
     /// (raising their epoch) rather than adopting the epoch it finds.
     pub fn took_over(&self) -> bool {
@@ -1036,21 +1107,73 @@ impl Holding {
     /// only member (no lease), or a new one where it took a lease -- its
     /// store's partitions taken over, the old writer fenced, and who took
     /// them over and why recorded (`WriterTookOver`) in the same transaction.
+    /// Where it takes its seat through the ownership record, the seat is
+    /// taken first (M2 4.1 step 1): `take_over` is handed the record's token
+    /// to raise to, and is not called where the take was refused or is not
+    /// settled -- this member takes nothing. The seat is taken only once
+    /// `reach` proves a live connection to the store's database (4.1 step
+    /// 1, 4.1.1(a)): one that cannot reach it takes nothing. Where it
+    /// adopts and a record is named, not before `stamped`, the store's own
+    /// look, finds the migrate's stamp on its heads
+    /// ([`crate::record::wait_for_stamp`]): it adopts nothing, and raises
+    /// nothing by itself, from a head at generation 0. A writer that took
+    /// a lease waits for none: it raises to the record's token, which the
+    /// stamp's rows stay below. None where it adopts and `told` -- to
+    /// stop ([`crate::stopping`]) -- says so while it waits for the stamp,
+    /// or once it has waited: a sole writer that has adopted nothing holds
+    /// nothing, and stops at once as a standby does (ruled 2026-11-15;
+    /// review-245-r6 F1), never adopting or raising on its way out.
     /// Blocking: the store is read.
-    pub fn epoch<A, T>(&self, adopt: A, take_over: T) -> Result<u64, String>
+    pub fn epoch<S, A, R, T>(
+        &self,
+        told: &tokio::sync::watch::Receiver<bool>,
+        stamped: S,
+        adopt: A,
+        reach: R,
+        take_over: T,
+    ) -> Result<Option<u64>, String>
     where
+        S: FnMut() -> Result<bool, String>,
         A: FnOnce() -> Result<u64, String>,
+        R: FnOnce() -> Result<(), String>,
         T: FnOnce(&meridian_changes::TookOver) -> Result<u64, String>,
     {
         if !self.took_over() {
-            return adopt();
+            let stamped = crate::record::wait_for_stamp(
+                self.record_named,
+                self.component,
+                crate::WAIT_AGAIN_AFTER,
+                told,
+                stamped,
+            )?;
+            // Again, right before it adopts: a stop that landed as the
+            // stamp did.
+            if !stamped || *told.borrow() {
+                tracing::info!(
+                    component = self.component,
+                    "told to stop before it adopted its epoch: it holds nothing, and adopts nothing"
+                );
+                return Ok(None);
+            }
+            return adopt().map(Some);
         }
         let by = meridian_changes::TookOver {
             member: member_name(),
             previous: self.previous.clone(),
             why: self.why.to_string(),
             at_ns: now_ns(),
+            token: None,
         };
+        let by = self.seated_once_reached(by, reach).map_err(|not| {
+            // Blocking, as the take is: the caller is off the runtime's
+            // threads (`block_in_place`).
+            tokio::runtime::Handle::current().block_on(given_back_where_refused(
+                self.elector.as_deref(),
+                self.component,
+                &not,
+            ));
+            not.words
+        })?;
         let epoch = take_over(&by)?;
         tracing::info!(
             component = self.component,
@@ -1058,7 +1181,90 @@ impl Holding {
             why = self.why,
             "took the writer's partitions over: the old writer's commits are refused from here"
         );
-        Ok(epoch)
+        Ok(Some(epoch))
+    }
+
+    /// `by` seated ([`Self::seated`]) once `reach` proves a live connection
+    /// to the store's database (M2 4.1 step 1, 4.1.1(a); review-b1-pr2
+    /// A-F3): where it does not, the record is not called -- a database down
+    /// for everyone moves no seat and writes no `change` row, however often
+    /// the member starts again.
+    fn seated_once_reached<R>(
+        &self,
+        by: meridian_changes::TookOver,
+        reach: R,
+    ) -> Result<meridian_changes::TookOver, NotSeated>
+    where
+        R: FnOnce() -> Result<(), String>,
+    {
+        reach().map_err(|failed| {
+            NotSeated::unsettled(format!(
+                "{} took nothing: its store's database is not reached, and a seat is taken only \
+                 while it is: {failed}",
+                self.component
+            ))
+        })?;
+        self.seated(by)
+    }
+
+    /// `by` with its seat's token, for a writer that took its lease: its
+    /// seat taken through the record ([`Self::take_seat`]). A seat holder
+    /// with a lease and no seat -- the record not named to it -- takes
+    /// nothing, refused by name: a store raises itself (captured's `None`
+    /// arm) only for a sole member, which holds no lease (the coordinator's
+    /// ruling, 2026-12-13). A component that holds no seat passes `by` on.
+    fn seated(
+        &self,
+        by: meridian_changes::TookOver,
+    ) -> Result<meridian_changes::TookOver, NotSeated> {
+        match &self.seats {
+            Some(seats) => self.take_seat(seats, by),
+            None if meridian_changes::serving::SEAT_HOLDERS.contains(&self.component) => {
+                Err(NotSeated::unsettled(format!(
+                    "{} took nothing: it holds a lease but no seat in the ownership record \
+                     ({} unset); a writer that takes over raises only to the record's token",
+                    self.component,
+                    crate::record::URL_VAR
+                )))
+            }
+            None => Ok(by),
+        }
+    }
+
+    /// Take this writer's seat through the record for `by`, and hand its
+    /// stores the re-take for a new database timeline (4.6).
+    fn take_seat(
+        &self,
+        seats: &crate::record::Seats,
+        mut by: meridian_changes::TookOver,
+    ) -> Result<meridian_changes::TookOver, NotSeated> {
+        let token = seats.take(&self.holder, &by.why).map_err(|not| NotSeated {
+            words: format!(
+                "{} took nothing: its seat {}/{} was not taken through the ownership record: {not}",
+                self.component,
+                seats.seat().store,
+                seats.seat().writer_group
+            ),
+            refused: not.refused(),
+        })?;
+        tracing::info!(
+            component = self.component,
+            generation = token.generation,
+            epoch = token.epoch,
+            "took the seat through the ownership record"
+        );
+        by.token = Some(token);
+        let again = seats.clone();
+        let holder = self.holder.clone();
+        meridian_changes::seat::retake_through(
+            self.component,
+            Arc::new(move |by: &meridian_changes::TookOver, held: u64| {
+                again
+                    .take_again(&holder, &by.why, held)
+                    .map_err(|not| not.to_string())
+            }),
+        );
+        Ok(by)
     }
 
     /// Follow the database's timeline while writing (contract v30, stage C;
@@ -1094,6 +1300,11 @@ impl Holding {
                             &format!("the store's epoch is {epoch}, another writer's"),
                         )
                     }
+                    Ok(Ok(Timeline::NotRetaken(why))) => tracing::warn!(
+                        component,
+                        %why,
+                        "the database is on a new timeline and the seat was not taken again through the record; looking again"
+                    ),
                     Ok(Ok(Timeline::First)) => tracing::info!(
                         component,
                         "the database's identity is kept: a new timeline raises the epoch"
@@ -1307,6 +1518,51 @@ impl Holding {
         if let Some(elector) = &self.elector {
             release_on_stop(elector, self.component).await;
         }
+    }
+}
+
+/// Why a writer that took its lease was not seated: its words, and whether
+/// the record refused its seat
+/// ([`meridian_changes::seat::NotTaken::Refused`]) -- typed where the take
+/// came back, never read out of the words (review-b1-pr2-r2-b L1).
+#[derive(Debug)]
+pub(crate) struct NotSeated {
+    pub(crate) words: String,
+    pub(crate) refused: bool,
+}
+
+impl NotSeated {
+    /// Not seated, and no refusal of the seat by the record.
+    fn unsettled(words: String) -> Self {
+        Self {
+            words,
+            refused: false,
+        }
+    }
+}
+
+/// A taker whose seat take the record refused gives its lease back before
+/// it ends (the coordinator's ruling, 2026-12-13).
+/// Only a refusal ([`NotSeated::refused`]: the record answered, and the
+/// seat is not this member's to take -- its count is not the record's, or
+/// another took it): holding the lease on, it would take nothing while its
+/// standby waited the lease out (PR CI 49106160552, reconfigure "ha groups
+/// raised": the lake's group 1 taken as lapsed 7 s later). A take that did
+/// not reach its store's database or the record keeps its lease: a
+/// database down for everyone moves none (M2 4.1.1(a)). So does one whose
+/// login may not call the take: every member of the store has that login,
+/// and none would take what this one gave back.
+pub(crate) async fn given_back_where_refused<L: Leases>(
+    elector: Option<&tokio::sync::Mutex<Elector<L>>>,
+    component: &str,
+    not: &NotSeated,
+) {
+    if let (Some(elector), true) = (elector, not.refused) {
+        tracing::warn!(
+            component,
+            "its seat take was refused: giving its lease back before it ends"
+        );
+        release_on_stop(elector, component).await;
     }
 }
 

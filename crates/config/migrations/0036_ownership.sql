@@ -23,6 +23,12 @@ INSERT INTO ownership_generation (generation) VALUES (1);
 
 -- One sequence mints every epoch, deployment-wide (M2 2.3). Never reused,
 -- never cycled; gaps are allowed. Kept within bigint's signed range.
+-- The rule every mint keeps: every nextval('ownership_epoch') locks
+-- ownership_generation first (its row FOR SHARE or FOR UPDATE, held to the
+-- commit). A seat seed reads the sequence and sets it under that row FOR
+-- UPDATE (0039); a mint that did not hold it could fall between the two
+-- and be set back below. The configuration store's tests read every
+-- function that mints and hold it to this.
 CREATE SEQUENCE ownership_epoch AS bigint MINVALUE 1 START 1 NO CYCLE;
 
 -- Per (store, writer group), and per single-writer component (group 0).

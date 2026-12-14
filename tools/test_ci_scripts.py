@@ -22,6 +22,10 @@ of `make e2e-harness-check`.
   node's container state (restarts, exit code, OOMKilled) and its log's last
   200 lines (e2e/cluster/node-state.sh), as the watchdog's evidence does for
   every node (v31a item 11).
+- the Makefile's e2e-cluster-k3d: a failed run says every node container's
+  state and its log's last 200 lines into .e2e-k3d-nodes.log before the
+  cluster is removed (PR CI 49179482006: a node's k3s restarted mid-run and
+  nothing kept said why).
 - tools/ci-watchdog.sh kernel-again: the kernel's log read again at the end
   for stall lines, which a hung task writes about two minutes after it
   blocks, after the proof's read; said, and never failing (v31a item 11).
@@ -655,6 +659,35 @@ esac
         evidence = watchdog[watchdog.index("\n  evidence)"):watchdog.index("\n  beacon)")]
         self.assertIn("nodes_said", evidence)
         self.assertIn("e2e/cluster/node-state.sh\" 200 $bad", watchdog)
+
+    def test_a_failed_cluster_run_says_every_node_container_before_the_cluster_is_removed(self):
+        # PR CI 49179482006's host paths run: the one node's k3s restarted
+        # mid-run, the make removed the cluster as it failed, and nothing
+        # kept said the container's exit code or k3s's last lines.
+        with open(os.path.join(os.path.dirname(TOOLS), "Makefile")) as f:
+            makefile = f.read()
+        recipe = makefile[makefile.index("\ne2e-cluster-k3d:\n"):]
+        failed = recipe[recipe.index("if [ $$held -ne 0 ]; then"):recipe.index("exit $$held")]
+        said = failed.find("e2e/cluster/node-state.sh 200 ")
+        self.assertGreater(said, -1, "a failed run says no node container's state")
+        line = failed[said:failed.index("\n", said)]
+        # Every node the cluster has, one that exited among them, into a log
+        # CI keeps (.e2e-*.log), before anything asks the API server.
+        self.assertIn("docker ps -a --filter label=k3d.cluster=$(E2E_K3D_CLUSTER)", line)
+        self.assertIn(".e2e-k3d-nodes.log", line)
+        self.assertLess(said, failed.index("kubectl get pods -A"))
+        self.assertLess(said, failed.index("$(K3D) cluster delete $(E2E_K3D_CLUSTER)"))
+        # And one a run before left is gone before the cluster is made.
+        self.assertIn(".e2e-k3d-pulls.log .e2e-k3d-nodes.log;", recipe[:recipe.index("if [ $$held -ne 0 ]; then")])
+
+    def test_what_a_failed_run_says_of_its_nodes_is_their_state_and_k3s_s_last_lines(self):
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}")
+        done = subprocess.run(["sh", os.path.join(E2E, "node-state.sh"), "200", "k3d-c-server-0", "k3d-c-agent-1"],
+                              capture_output=True, text=True, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for node in ("k3d-c-server-0", "k3d-c-agent-1"):
+            self.assertIn(f"node-state: {node}: running true, restarting false, restarts 3, last exit 137", done.stdout)
+            self.assertIn(f"    line 250 of {node}", done.stdout)
 
 
 RELEASE = r"^v[0-9]+\.[0-9]+\.[0-9]+$"

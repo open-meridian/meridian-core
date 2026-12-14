@@ -1015,7 +1015,12 @@ e2e-first-run: network runtime-image
 		$(E2E_FIRST_RUN) exec -T postgres psql -U meridian -d brought -Atc \
 		  "select has_schema_privilege('brought_migrate','public','CREATE')" | grep -qx t \
 		  || { echo "e2e-first-run FAILED: the migrating role may not create tables" >&2; exit 1; }; \
+		$(E2E_FIRST_RUN) exec -T postgres psql -U meridian -d brought -Atc \
+		  "select count(*) from pg_roles r where r.rolcanlogin and r.rolname in ('meridian_lake','meridian_bor','meridian_instrument','meridian_street','meridian_conductor') and pg_has_role(r.rolname, 'brought_app', 'member')" \
+		  | tee -a .e2e-first-run.log | grep -qx 5 \
+		  || { echo "e2e-first-run FAILED: first run did not make the five seat holders' logins as members of brought_app" >&2; exit 1; }; \
 		echo "  the roles are real: brought_app may not create tables and brought_migrate may"; \
+		echo "  the seat holders' logins are made: five, each a member of brought_app"; \
 	fi
 	@$(E2E_FIRST_RUN) --profile e2e down -v --remove-orphans >>.e2e-first-run.log 2>&1
 	@echo "e2e-first-run OK: an install given nothing, made to serve$(E2E_ROUTE_SAID)$(E2E_BACKEND_SAID)"
@@ -1142,7 +1147,12 @@ e2e-cluster: network runtime-image analytics-image
 # managed one from a cloud and one in Docker all look like from in here: a
 # host and a port with two roles already on it. The roles are made before any
 # of this, by the statements a firm's database administrator would run, which
-# is the half of this route the deployment never does. It serves TLS under a
+# is the half of this route the deployment never does: and beside them each
+# component's own login, a member of the serving role with its password and
+# the serving session's bounds, as the SQL first run and the upgrade's
+# preflight print (the coordinator and the CTO, 2026-12-13). All but the
+# street's: the suite expects first run to refuse that one by name, and makes
+# it from the SQL first run prints. It serves TLS under a
 # private CA made now and trusted by nothing, which the deployment is given
 # in database.caSecret (ruled 2026-11-08) and verifies the server against,
 # by the name it is reached at.
@@ -1173,6 +1183,7 @@ e2e-cluster-external:
 		-c "create database meridian" \
 		-c "create role meridian_app login password '$(E2E_EXTERNAL_PASSWORD)'" \
 		-c "create role meridian_migrate login password '$(E2E_EXTERNAL_PASSWORD)'" \
+		$(foreach c,lake bor instrument conductor dashboard,-c "create role meridian_$(c) login password '$(E2E_EXTERNAL_PASSWORD)' in role meridian_app" -c "alter role meridian_$(c) set statement_timeout = '5s'" -c "alter role meridian_$(c) set jit = off") \
 		>/dev/null
 	@docker exec $(E2E_EXTERNAL_CONTAINER) psql -h 127.0.0.1 -U postgres -d meridian -v ON_ERROR_STOP=1 \
 		-c "grant usage on schema public to meridian_app, meridian_migrate" \
@@ -1485,6 +1496,13 @@ E2E_K3D_WHO_PULLED = echo "e2e-cluster-k3d: who pulled (time, node, pod, message
 # values by tools/test_ci_scripts.py.
 E2E_CHART_IMAGES := postgres:16-alpine nats:2.14.10-alpine registry:2.8.3
 
+# What Docker says of every node container of a failed run, one that exited
+# among them, and its k3s's last 200 lines (e2e/cluster/node-state.sh), in
+# .e2e-k3d-nodes.log, which CI keeps with the run's other logs: written
+# before anything asks the API server and before the cluster is removed. PR
+# CI 49179482006's host paths run: its one node's k3s restarted mid-run, the
+# API server answered nothing for 12 s, and the cluster was gone before
+# anything read the container's exit code, its restart count or why.
 E2E_K3D_PULLS_END = kill $$(cat .e2e-k3d-pulls.pid 2>/dev/null) 2>/dev/null; rm -f .e2e-k3d-pulls.pid
 
 e2e-cluster-k3d:
@@ -1494,7 +1512,7 @@ e2e-cluster-k3d:
 	@$(if $(E2E_K3D_SHARED),docker volume rm -f $(E2E_K3D_SHARED) >/dev/null && docker volume create $(E2E_K3D_SHARED) >/dev/null,:)
 	@echo "e2e-cluster-k3d: a cluster for $(E2E_CLUSTER_TARGET), on $(E2E_K3S_IMAGE)$(if $(E2E_K3S_AIRGAP), with its system images from $(E2E_K3S_AIRGAP))"
 	@$(if $(E2E_K3S_AIRGAP),test -s "$(E2E_K3S_AIRGAP)" || { echo "e2e-cluster-k3d: E2E_K3S_AIRGAP names $(E2E_K3S_AIRGAP): it is not there" >&2; exit 1; },:)
-	@rm -f .e2e-k3d-pulls.log; { docker events --filter type=image --filter event=pull --format '{{.Actor.ID}}' \
+	@rm -f .e2e-k3d-pulls.log .e2e-k3d-nodes.log; { docker events --filter type=image --filter event=pull --format '{{.Actor.ID}}' \
 		>.e2e-k3d-pulls.log 2>&1 & echo $$! >.e2e-k3d-pulls.pid; }; sleep 1
 	@: >.e2e-k3d.log; made=; nodes=; at=0; \
 	if [ "$(E2E_K3D_AGENTS)" != 0 ]; then nodes="--agents $(E2E_K3D_AGENTS)"; fi; \
@@ -1541,7 +1559,8 @@ e2e-cluster-k3d:
 		E2E_IMAGE_LOAD="e2e/cluster/image-load.sh $(K3D) $(E2E_K3D_CLUSTER)" E2E_CLUSTER_HTTP_PORT=$(E2E_K3D_HTTP); \
 	  held=$$?; \
 	  if [ $$held -ne 0 ]; then \
-	    echo "e2e-cluster-k3d: what the cluster said, in .e2e-cluster.log" >&2; \
+	    e2e/cluster/node-state.sh 200 $$(docker ps -a --filter label=k3d.cluster=$(E2E_K3D_CLUSTER) --format '{{.Names}}' | grep -e '-server-' -e '-agent-' | sort) > .e2e-k3d-nodes.log 2>&1; \
+	    echo "e2e-cluster-k3d: what the cluster said, in .e2e-cluster.log, and Docker of its nodes, in .e2e-k3d-nodes.log" >&2; \
 	    { KUBECONFIG=$(E2E_K3D_KUBECONFIG) kubectl get pods -A -o wide; \
 	      KUBECONFIG=$(E2E_K3D_KUBECONFIG) kubectl -n $(E2E_K3D_NAMESPACE) get events --sort-by=.lastTimestamp; \
 	      for pod in $$(KUBECONFIG=$(E2E_K3D_KUBECONFIG) kubectl -n $(E2E_K3D_NAMESPACE) get pods -o name); do \
@@ -3908,7 +3927,9 @@ chart-check:
 	@# cells table L does not carry yet, each pinned in
 	@# tools/check_kubernetes_rights.py (a known gap for v32.8). F15: a
 	@# rendered Role with a verb the table lacks fails -- planted here in the
-	@# real render, as well as in the check's own self-test.
+	@# real render, as well as in the check's own self-test. And each container
+	@# that takes a seat is told the generation floor and the deployment, its
+	@# account bound to the floor (M2 6.4; planted in the self-test).
 	@$(PY) tools/check_kubernetes_rights.py --self-test
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
 	plain="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>&1)" \
@@ -3976,6 +3997,9 @@ chart-check:
 	@# its standby and PodDisruptionBudget; the resilience values carry the
 	@# count; the lake's above 1 with the write-ahead stream on rendered
 	@# from stage H, each group's writer with its own Lease; and 0 refused.
+	@# Each writer group's member is told the count, and apart from them each
+	@# store's migrate container, every database's, which seeds its groups'
+	@# seats at it (M2 2.5).
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
 	one="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>/dev/null)"; \
 	echo "$$one" | grep -q "MERIDIAN_WRITER_GROUP\|-group-[0-9]" \
@@ -3990,8 +4014,17 @@ chart-check:
 		echo "$$two" | grep -q "meridian.dev/component: $$store-group-1$$" \
 			|| { echo "chart-check FAILED: $$store's writer group 1 is not labelled $$store-group-1, apart from group 0's members" >&2; exit 1; }; \
 	done; \
-	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUPS$$' | grep -c 'value: "2"')" = 4 ] \
+	[ "$$(echo "$$two" | awk '/^# Source: /{job = ($$0 ~ /templates\/migrate-job\.yaml$$/)} !job' \
+		| grep -A1 'name: MERIDIAN_WRITER_GROUPS$$' | grep -c 'value: "2"')" = 4 ] \
 		|| { echo "chart-check FAILED: each writer group's member of the lake and the book is not told the count, 2 (MERIDIAN_WRITER_GROUPS)" >&2; exit 1; }; \
+	migrate="$$($(HELM_TEMPLATE) check deploy/chart $$base --set lake.writerGroups=2 --set lake.databases=2 --set bor.writerGroups=2 --set bor.databases=2 --show-only templates/migrate-job.yaml 2>/dev/null)" \
+		|| { echo "chart-check FAILED: the migrate Job did not render at two writer groups and two databases for the lake and the book" >&2; exit 1; }; \
+	for container in bor lake bor-database-1 lake-database-1; do \
+		echo "$$migrate" | awk -v c="$$container" '/^        - name: /{mine = ($$3 == c)} mine && /name: MERIDIAN_WRITER_GROUPS$$/{getline; if ($$0 ~ /value: "2"$$/) told = 1} END{exit !told}' \
+			|| { echo "chart-check FAILED: the migrate's $$container container is not told the count, 2 (MERIDIAN_WRITER_GROUPS), whose groups' seats it seeds" >&2; exit 1; }; \
+	done; \
+	[ "$$(echo "$$migrate" | awk '/^        - name: /{c = $$3} /name: MERIDIAN_SEED_CHECK$$/{print c}' | tr '\n' ' ')" = "bor-database-1 lake-database-1 " ] \
+		|| { echo "chart-check FAILED: each store's last migrate container, and it alone, checks its seats' seed (MERIDIAN_SEED_CHECK; M2 2.5)" >&2; exit 1; }; \
 	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUP$$' | grep -c 'value: "1"')" = 2 ] \
 		|| { echo "chart-check FAILED: the lake's and the book's group-1 writers are not told their group, 1 (MERIDIAN_WRITER_GROUP)" >&2; exit 1; }; \
 	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUP$$' | grep -c 'value: "0"')" = 2 ] \

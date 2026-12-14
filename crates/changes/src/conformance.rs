@@ -281,7 +281,16 @@ fn a_writers_names_last_its_transaction_only(client: &mut Client, spec: &capture
     transaction::write(
         client,
         |e| e,
-        |tx| spec.prepare(&mut **tx, 7, 1_700_000_000_000_000_000),
+        |tx| {
+            spec.prepare(
+                &mut **tx,
+                crate::token::Token {
+                    generation: 1,
+                    epoch: 7,
+                },
+                1_700_000_000_000_000_000,
+            )
+        },
     )
     .expect("conformance: a writer names its epoch and clock");
     let left: (String, String) = {

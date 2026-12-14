@@ -797,3 +797,44 @@ fn a_migration_rewrites_each_class_in_a_transaction_of_its_own() {
         "two classes rewritten, a change each: sequences {rewrites:?}"
     );
 }
+
+/// 4b-ii: a writer whose seat was not taken again through the record on a
+/// new database timeline (M2 4.6) commits nothing there: the store refuses
+/// until a look re-takes it.
+#[test]
+fn a_seat_not_retaken_on_a_new_timeline_commits_nothing() {
+    use meridian_changes::timeline::Timeline;
+    let (url, store) = isolated();
+    store.adopt().unwrap();
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE instrument_change_head SET database_identity = 'another/00000009' WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    meridian_changes::seat::retake_through(
+        "instrument",
+        std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            Err("seat take refused: another took it".to_string())
+        }),
+    );
+    assert!(matches!(
+        store.follow_timeline().unwrap(),
+        Timeline::NotRetaken(_)
+    ));
+    let refused = {
+        let id = unique("LCL");
+        let symbol = unique("UNRT");
+        let key = IdentifierSet::new([asked("symbol", &symbol, "snaptrade")]).key();
+        store
+            .mint(
+                record(&id, vec![identifier("symbol", &symbol, "snaptrade", 0)]),
+                &key,
+                entry(&id, 1, "mint"),
+            )
+            .expect_err("a commit on a new timeline whose seat was not taken again")
+    };
+    assert!(refused.to_string().contains("not taken again"), "{refused}");
+}

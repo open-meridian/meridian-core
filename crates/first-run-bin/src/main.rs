@@ -397,9 +397,16 @@ impl Postgres {
             .password(String::from_utf8_lossy(password).as_ref())
             .connect_timeout(std::time::Duration::from_secs(10));
 
-        let connected = meridian_changes::tls::secured(config, false)
-            .map_err(|failed| format!("the database's TLS: {failed}"))
-            .and_then(|(config, tls)| config.connect(tls).map_err(|failed| detail(&failed)));
+        let secured = meridian_changes::tls::secured(config, false)
+            .map_err(|failed| format!("the database's TLS: {failed}"));
+        let connected = secured
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|(config, tls)| {
+                config
+                    .connect(tls.clone())
+                    .map_err(|failed| detail(&failed))
+            });
         let mut client = match connected {
             Ok(client) => client,
             Err(failed) => {
@@ -475,6 +482,22 @@ impl Postgres {
                 "{} may not create tables, and migrating needs to: grant CREATE on schema public to it",
                 login.role
             )],
+            // The serving role: each component's own login, tried with its
+            // password and asked its membership, as each component tries
+            // its own (section 10a). A seat holder's not made refuses, with
+            // the SQL its administrator runs (the coordinator and the CTO,
+            // 2026-12-13): the serving role holds no seat in the ownership
+            // record, and the migrate would stop at its seed.
+            (false, false) => match secured.ok().and_then(|(config, _)| {
+                meridian_changes::serving::logins_not_serving(&config, &login.role)
+            }) {
+                Some(missing) => {
+                    meridian_changes::serving::logins_refused(&missing, &login.role)
+                        .into_iter()
+                        .collect()
+                }
+                None => Vec::new(),
+            },
             _ => Vec::new(),
         }
     }

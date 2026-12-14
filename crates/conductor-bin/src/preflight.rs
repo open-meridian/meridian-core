@@ -310,12 +310,19 @@ pub fn judge_memory(
     }
 }
 
-/// Each component's own login (the resilience spec's section 10a): one not
-/// made yet is named with the SQL that makes it. Until it is, that
-/// component connects as the serving role, as before, so this warns and
-/// never blocks: on the database the chart brings this upgrade's migration
-/// makes them; on one somebody else runs, its administrator does.
-pub fn judge_logins(missing: &[String]) -> Finding {
+/// Each component's own login (the resilience spec's section 10a), tried
+/// with the serving role's password and asked its membership, as each
+/// component tries its own: one that does not serve, `missing`, is named
+/// with the SQL that makes it as a member of `serving_role`. On a database
+/// somebody else runs, a seat holder's blocks (the coordinator and the CTO,
+/// 2026-12-13): the serving role holds no seat in the ownership record, so
+/// this upgrade's migrate would stop at its seed, past migrations whose
+/// rollback is itself an interim; here nothing has changed yet. The
+/// dashboard's alone warns: it holds no seat, and connects as the serving
+/// role until it is made. On the database this chart brings (`brought`,
+/// decided for each database: [`Inputs::brings`]), this upgrade's migration
+/// makes them, so it warns.
+pub fn judge_logins(missing: &[String], serving_role: &str, brought: bool) -> Finding {
     if missing.is_empty() {
         return finding(
             "database_logins",
@@ -323,15 +330,99 @@ pub fn judge_logins(missing: &[String]) -> Finding {
             "each component connects as its own login",
         );
     }
+    if brought {
+        return finding(
+            "database_logins",
+            Verdict::Warning,
+            format!(
+                "{} not made yet: on the database this chart brings, this upgrade's migration \
+                 makes them",
+                missing.join(", ")
+            ),
+        );
+    }
+    if let Some(refused) = meridian_changes::serving::logins_refused(missing, serving_role) {
+        return finding(
+            "database_logins",
+            Verdict::Blocked,
+            format!("{refused} Then upgrade again."),
+        );
+    }
     finding(
         "database_logins",
         Verdict::Warning,
         format!(
-            "{} not made yet: those components connect as the serving role until they are. \
-             On the database this chart brings, this upgrade's migration makes them; on one \
-             somebody else runs, its administrator makes them: {}",
+            "{} not made yet: the dashboard connects as the serving role until it is. The \
+             database's administrator makes it: {}",
             missing.join(", "),
-            meridian_changes::serving::logins_sql(missing)
+            meridian_changes::serving::logins_sql(missing, serving_role)
+        ),
+    )
+}
+
+/// [`judge_logins`] for the database `url` reaches, its serving role the
+/// one the URL names, brought or not as `inputs` says of it
+/// ([`Inputs::brings`]).
+fn logins_at(url: &str, inputs: &Inputs) -> Finding {
+    let config = match meridian_changes::database_config(url) {
+        Ok(config) => config,
+        Err(failed) => {
+            return finding(
+                "database_logins",
+                Verdict::NotChecked,
+                format!("its URL is unreadable: {}", with_causes(&failed)),
+            )
+        }
+    };
+    let Some(role) = config.get_user().map(str::to_string) else {
+        return finding(
+            "database_logins",
+            Verdict::NotChecked,
+            "its URL names no role",
+        );
+    };
+    match meridian_changes::serving::logins_not_serving(&config, &role) {
+        Some(missing) => judge_logins(&missing, &role, inputs.brings(&config)),
+        None => finding(
+            "database_logins",
+            Verdict::Ready,
+            format!("each component connects as {role}, which may create: none needs a login of its own"),
+        ),
+    }
+}
+
+/// The table that says a schema holds `store`'s tables, for the stores one
+/// database may hold once only (B12): the book's and the lake's. A
+/// takeover ends the deposed writer's sessions by the lock keys it held in
+/// its database, whatever their schema, so two books -- or two lakes -- in
+/// two schemas of one database would end each other's writers.
+pub fn once_a_database(store: &str) -> Option<&'static str> {
+    match store {
+        "book of record" => Some("book_partition_head"),
+        "lake" => Some("lake_change_head"),
+        _ => None,
+    }
+}
+
+/// `store`'s tables found in `others`, schemas of its database other than
+/// its own: blocked, by name (B12). One book and one lake to a database.
+pub fn judge_store_schemas(store: &str, others: &[String]) -> Finding {
+    if others.is_empty() {
+        return finding(
+            "store_schemas",
+            Verdict::Ready,
+            format!("the {store}'s database holds no other {store}'s tables"),
+        );
+    }
+    finding(
+        "store_schemas",
+        Verdict::Blocked,
+        format!(
+            "the {store}'s database holds another {store}'s tables in schema {}: a takeover \
+             ends every session holding its lock keys in its database, whatever the schema, \
+             so the two would end each other's writers. One {store} to a database: move the \
+             other to a database of its own",
+            others.join(", ")
         ),
     )
 }
@@ -723,6 +814,9 @@ pub fn judge_plugins(launched: &[String], sidecars: Option<&Sidecars>) -> Findin
 pub struct Inputs {
     /// Each store and its database URL; a store with none is skipped.
     pub stores: Vec<(&'static str, String)>,
+    /// The host of the database this chart brings, as the chart gives it to
+    /// the migrate too; none where it brings none.
+    pub brought_host: Option<String>,
     pub volume: Option<u64>,
     /// The filesystem the database's volume is on, where the chart mounted
     /// that volume for the check (item 211).
@@ -746,6 +840,18 @@ pub struct Inputs {
 }
 
 impl Inputs {
+    /// Whether `database` is the one this chart brings: asked of each
+    /// database by its host, by the rule the migrate makes the components'
+    /// logins by ([`meridian_member::on_brought`]), so the two never differ
+    /// on one (review verify-b1-pr2-r3 N2). Not by whether a volume's size
+    /// was read: that is one answer for every database, and none where the
+    /// size is empty or unreadable.
+    pub fn brings(&self, database: &postgres::Config) -> bool {
+        self.brought_host
+            .as_deref()
+            .is_some_and(|host| meridian_member::on_brought(database, host))
+    }
+
     /// From the environment the chart's hook sets.
     pub fn from_env(now_ns: i64) -> Inputs {
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
@@ -762,6 +868,7 @@ impl Inputs {
         .collect();
         Inputs {
             stores,
+            brought_host: var(meridian_member::BROUGHT_HOST),
             volume: var("MERIDIAN_PREFLIGHT_DATABASE_VOLUME").and_then(|q| quantity(&q)),
             filesystem: var("MERIDIAN_PREFLIGHT_DATABASE_FILESYSTEM")
                 .and_then(|path| Filesystem::at(&path)),
@@ -981,12 +1088,7 @@ pub fn run(inputs: &Inputs) -> Vec<Finding> {
         };
         if !seen_urls.contains(&url.as_str()) {
             seen_urls.push(url);
-            findings.push(
-                match meridian_changes::serving::missing_logins(&mut client) {
-                    Ok(missing) => judge_logins(&missing),
-                    Err(failed) => finding("database_logins", Verdict::NotChecked, failed),
-                },
-            );
+            findings.push(logins_at(url, inputs));
             match client.query_one("SELECT pg_database_size(current_database())", &[]) {
                 Ok(row) => findings.push(judge_disk(
                     row.get::<_, i64>(0).max(0) as u64,
@@ -1052,6 +1154,26 @@ pub fn run(inputs: &Inputs) -> Vec<Finding> {
                     "schema",
                     Verdict::NotChecked,
                     format!("{store}: {failed}"),
+                )),
+            }
+        }
+        if let Some(table) = once_a_database(store) {
+            match client.query(
+                "SELECT DISTINCT n.nspname::text FROM pg_class c
+                   JOIN pg_namespace n ON n.oid = c.relnamespace
+                  WHERE c.relname = $1 AND c.relkind IN ('r', 'p')
+                    AND n.nspname <> current_schema()
+                  ORDER BY 1",
+                &[&table],
+            ) {
+                Ok(rows) => {
+                    let others: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+                    findings.push(judge_store_schemas(store, &others));
+                }
+                Err(failed) => findings.push(finding(
+                    "store_schemas",
+                    Verdict::NotChecked,
+                    format!("{store}: {}", with_causes(&failed)),
                 )),
             }
         }

@@ -231,8 +231,16 @@ fn deployed(tag: &str) -> Deployed {
         ],
     };
     // Roles are the server's: another test making the same ones at the same
-    // moment is answered "tuple concurrently updated". Provisioning is
-    // idempotent, which is how first run completes a partial apply too.
+    // moment is answered "tuple concurrently updated", and the provisioning's
+    // error may not carry those words. So each test's provisioning holds a
+    // server-wide advisory lock, across the test processes the runner starts
+    // in parallel, released when `serial` drops. Provisioning is idempotent,
+    // which is how first run completes a partial apply too.
+    let mut serial = postgres::Client::connect(&base_url(), postgres::NoTls)
+        .expect("could not reach the test database to provision");
+    serial
+        .execute("SELECT pg_advisory_lock(7351042)", &[])
+        .expect("the provisioning lock");
     let mut tries = 0;
     while let Err(failed) =
         meridian_member::provision::connect_and_provision(&privileged, password, &plan)
@@ -242,6 +250,7 @@ fn deployed(tag: &str) -> Deployed {
         assert!(concurrent && tries < 5, "provisioning failed: {failed}");
         std::thread::sleep(Duration::from_millis(500));
     }
+    drop(serial);
 
     let url = |role: &str, secret: &str| {
         format!("postgres://{role}:{secret}@{host}:{port}/{}", made.name)
@@ -272,6 +281,34 @@ fn deployed(tag: &str) -> Deployed {
 /// One of the Job's containers: `binary migrate`, with only what the Job
 /// gives it.
 fn migrate(binary: &str, variable: &str, migrating: &str, serving: &str) {
+    migrate_saying(binary, variable, migrating, serving, &[]);
+}
+
+/// `binary migrate`, with what the Job gives it and `more`: what it said.
+fn migrate_saying(
+    binary: &str,
+    variable: &str,
+    migrating: &str,
+    serving: &str,
+    more: &[(&str, &str)],
+) -> String {
+    let (exited, said) = migrate_ending(binary, variable, migrating, serving, more);
+    assert!(
+        exited.success(),
+        "{binary} migrate exited {exited}:\n{said}"
+    );
+    said
+}
+
+/// `binary migrate`, as [`migrate_saying`] runs it: how it exited, and what
+/// it said.
+fn migrate_ending(
+    binary: &str,
+    variable: &str,
+    migrating: &str,
+    serving: &str,
+    more: &[(&str, &str)],
+) -> (std::process::ExitStatus, String) {
     let log = std::env::temp_dir().join(format!(
         "rights-{}-{}.log",
         std::process::id(),
@@ -284,6 +321,7 @@ fn migrate(binary: &str, variable: &str, migrating: &str, serving: &str) {
         .env("RUST_LOG", "info")
         .env(variable, migrating)
         .env("MERIDIAN_SERVING_DATABASE_URL", serving)
+        .envs(more.iter().copied())
         .stdout(Stdio::from(file.try_clone().unwrap()))
         .stderr(Stdio::from(file))
         .spawn()
@@ -301,10 +339,7 @@ fn migrate(binary: &str, variable: &str, migrating: &str, serving: &str) {
     };
     let said = std::fs::read_to_string(&log).unwrap_or_default();
     let _ = std::fs::remove_file(&log);
-    assert!(
-        exited.success(),
-        "{binary} migrate exited {exited}:\n{said}"
-    );
+    (exited, said)
 }
 
 /// (kind, object, owner) for every object the table's kinds name.
@@ -372,6 +407,10 @@ fn differences(
             if *owner == login {
                 continue;
             }
+            // INTERIM(v32): the ownership record's tables, sequence and functions are narrowed to its functions for the seat holders (B1 PR 2), which the contract's table does not say yet; compared again once contract 32's rights row is vendored
+            if of_the_ownership_record(object) {
+                continue;
+            }
             let privileges = KINDS.iter().find(|(k, _)| k == kind).unwrap().1;
             let given = grants.get(kind.as_str()).cloned().unwrap_or_default();
             let holds = held.get(&(kind.clone(), object.clone()));
@@ -404,6 +443,14 @@ fn differences(
             )
         })
         .collect()
+}
+
+/// Whether `object` (a table, sequence or function, as `objects` names it)
+/// is the ownership record's: named `ownership_`, in any schema.
+fn of_the_ownership_record(object: &str) -> bool {
+    let name = object.split('(').next().unwrap_or(object);
+    let name = name.rsplit('.').next().unwrap_or(name);
+    name.starts_with("ownership_")
 }
 
 /// The table and the provisioned database agree: every login's effective
@@ -605,20 +652,19 @@ fn each_components_login_has_a_connection_limit() {
     }
 }
 
-/// review-b1-pr1 F1, a known gap: a component's login changes the ownership
-/// record only through the one raise function, and only a seat holder's
-/// login may call it (M2 2.1, decision 18; the restore orchestrator 5.1:
-/// "no table grants"). Today every login holds the serving role's rights on
-/// every table and EXECUTE on every function, so any of them can set the
-/// generation back and have a later raise issue it twice.
+/// review-b1-pr1 F1: a component's login changes the ownership record only
+/// through its functions, and only a seat holder's login may call them
+/// (M2 2.1, decision 18; the restore orchestrator 5.1: "no table grants").
+/// The serving role holds no right on the record either: a component that
+/// connects as it, its own login not made yet, cannot set the generation
+/// back and have a later raise issue it twice.
 #[test]
-#[ignore = "INTERIM(v32): F1, a component's login writes the ownership record through the serving role's grants, ended by the contract-32 rights row before anything reads seats; that row keeps the read-back's right too (N1: its FOR SHARE needs UPDATE on ownership_generation)"]
 fn a_components_login_cannot_write_the_ownership_record() {
     let deployed = deployed("own");
     let json: serde_json::Value = serde_json::from_str(LOGINS).expect("the table is JSON");
     for login in json["logins"].as_array().unwrap() {
         let name = login["login"].as_str().unwrap();
-        if name == SERVING || name == MIGRATING {
+        if name == MIGRATING {
             continue;
         }
         let mut client = deployed.login(name, SERVING_PASSWORD);
@@ -647,5 +693,343 @@ fn a_components_login_cannot_write_the_ownership_record() {
         called.err().and_then(|failed| failed.code().cloned()),
         Some(postgres::error::SqlState::INSUFFICIENT_PRIVILEGE),
         "the dashboard, no seat holder, called the raise"
+    );
+}
+
+/// review-b1-pr1 F1, ruled (B1 PR 2): no component's login holds a right on
+/// the ownership record's tables or its epoch sequence; a seat holder's
+/// login reads and raises it through its functions only, and the
+/// dashboard's, no seat holder, cannot call them.
+#[test]
+fn a_seat_holders_login_reaches_the_record_only_through_its_functions() {
+    use meridian_changes::generation::{generation, landed};
+    let deployed = deployed("seat");
+    let refused = |said: Result<u64, postgres::Error>| {
+        said.err().and_then(|failed| failed.code().cloned())
+            == Some(postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+    };
+    for holder in meridian_changes::serving::SEAT_HOLDERS {
+        let name = meridian_changes::serving::login_of(holder);
+        let mut client = deployed.login(&name, SERVING_PASSWORD);
+        assert_eq!(
+            generation(&mut client).ok(),
+            Some(1),
+            "{name} reads the generation"
+        );
+        assert_eq!(landed(&mut client, 2, None), Ok(false), "{name} reads back");
+        assert!(
+            refused(client.execute("SELECT generation FROM ownership_generation", &[])),
+            "{name} read the record's table"
+        );
+        assert!(
+            refused(client.execute("SELECT nextval('ownership_epoch')", &[])),
+            "{name} minted an epoch outside the record's functions"
+        );
+    }
+    let mut dashboard = deployed.login("meridian_dashboard", SERVING_PASSWORD);
+    assert!(
+        refused(dashboard.execute("SELECT ownership_generation_read()", &[])),
+        "the dashboard, no seat holder, read the record"
+    );
+}
+
+/// review-b1-pr2-4a F5: the raise checks the caller's login against the
+/// cause (M2 2.1): a seat holder's login raises for a new control timeline
+/// and never for a restore, which sets the newest restore's generation and
+/// ID the stores read.
+#[test]
+fn a_seat_holders_login_cannot_raise_for_a_restore() {
+    use meridian_changes::generation::{call, generation, Raise};
+    let deployed = deployed("restore");
+    for holder in meridian_changes::serving::SEAT_HOLDERS {
+        let name = meridian_changes::serving::login_of(holder);
+        let mut client = deployed.login(&name, SERVING_PASSWORD);
+        match call(&mut client, "restore", Some("RST-forged"), 1, 2) {
+            Raise::Refused(words) => assert!(
+                words.contains("seat holder"),
+                "{name}'s restore raise refused by name: {words}"
+            ),
+            other => panic!("{name} raised for a restore: {other:?}"),
+        }
+        assert_eq!(generation(&mut client).ok(), Some(1), "nothing written");
+    }
+}
+
+/// M2 2.1 ("functions that check the login"): a seat holder's login seeds
+/// and takes its own store's seats only. The instrument store's login
+/// cannot take the book's seat, nor seed it; the book's takes its own.
+#[test]
+fn a_seat_holders_login_takes_its_own_stores_seats_only() {
+    use meridian_changes::seat::{now, seed, take, Seat, REFUSED, SEED_REFUSED};
+    let deployed = deployed("seats");
+    let seat = Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let instrument = || -> Result<postgres::Client, String> {
+        Ok(deployed.login("meridian_instrument", SERVING_PASSWORD))
+    };
+    let book = || -> Result<postgres::Client, String> {
+        Ok(deployed.login("meridian_bor", SERVING_PASSWORD))
+    };
+    let refused = seed(&mut instrument().unwrap(), &seat, 3).expect_err("another store's seed");
+    assert!(
+        refused.starts_with(SEED_REFUSED) && refused.contains("meridian_instrument"),
+        "{refused}"
+    );
+    seed(&mut book().unwrap(), &seat, 3).expect("the book seeds its own seat");
+    let refused = take(
+        &instrument,
+        &seat,
+        "instrument-a_1",
+        "no member held the lease",
+    )
+    .expect_err("another store's seat");
+    assert!(refused.refused(), "{refused:?}");
+    let refused = refused.to_string();
+    assert!(
+        refused.starts_with(REFUSED) && refused.contains("meridian_instrument"),
+        "{refused}"
+    );
+    assert_eq!(
+        now(&mut book().unwrap(), &seat).unwrap().holder,
+        None,
+        "nothing taken"
+    );
+    let token = take(&book, &seat, "bor-a_1", "no member held the lease").expect("its own");
+    assert!(token.epoch > 3, "{token:?}");
+}
+
+/// The rights every login and PUBLIC hold on the ownership record's
+/// objects (`kind`, `object`, the right), where they are not the expected
+/// row's: no grantee but the owner holds a right on its tables or its
+/// sequence, and only the seat holders hold EXECUTE on its functions.
+fn ownership_differences(
+    admin: &mut postgres::Client,
+    objects: &BTreeSet<(String, String, String)>,
+    grantees: &[String],
+) -> Vec<String> {
+    let holders: Vec<String> = meridian_changes::serving::SEAT_HOLDERS
+        .iter()
+        .map(|holder| meridian_changes::serving::login_of(holder))
+        .collect();
+    let mut said = Vec::new();
+    for grantee in grantees {
+        let held = held(admin, grantee);
+        for (kind, object, owner) in objects {
+            if owner == grantee || !of_the_ownership_record(object) {
+                continue;
+            }
+            let wanted: BTreeSet<String> = if kind == "functions:*" && holders.contains(grantee) {
+                ["EXECUTE".to_string()].into()
+            } else {
+                BTreeSet::new()
+            };
+            let holds = held
+                .get(&(kind.clone(), object.clone()))
+                .cloned()
+                .unwrap_or_default();
+            if holds != wanted {
+                said.push(format!(
+                    "{grantee} on {object}: holds {holds:?}, wanted {wanted:?}"
+                ));
+            }
+        }
+    }
+    said
+}
+
+/// review-b1-pr2-4a F8 (and F7's check): the ownership record's objects,
+/// which the comparison with the contract's table skips (its INTERIM
+/// exception), against a row of their own -- every login of the table and
+/// PUBLIC: no right on a table or the sequence but the owner's, and EXECUTE
+/// on the functions for the seat holders only -- and a right planted
+/// wrong, a table's for a seat holder and a function's for the dashboard,
+/// is each found.
+#[test]
+fn the_ownership_records_rights_are_its_own_row() {
+    let deployed = deployed("record");
+    let json: serde_json::Value = serde_json::from_str(LOGINS).expect("the table is JSON");
+    let mut grantees: Vec<String> = table(&json).into_keys().collect();
+    grantees.push("public".into());
+    let mut admin = deployed.admin();
+    let objects = objects(&mut admin);
+    for kind in ["tables:*", "sequences:*", "functions:*"] {
+        assert!(
+            objects
+                .iter()
+                .any(|(k, object, _)| k == kind && of_the_ownership_record(object)),
+            "the record has no {kind}, so none was compared"
+        );
+    }
+    let found = ownership_differences(&mut admin, &objects, &grantees);
+    assert!(
+        found.is_empty(),
+        "the record's rights are not its row:\n  {}",
+        found.join("\n  ")
+    );
+
+    admin
+        .batch_execute(
+            "GRANT SELECT ON ownership_seat TO meridian_bor;
+             GRANT EXECUTE ON FUNCTION ownership_generation_read() TO meridian_dashboard;",
+        )
+        .unwrap();
+    let mut found = ownership_differences(&mut admin, &objects, &grantees);
+    found.sort();
+    assert_eq!(
+        found.len(),
+        2,
+        "the planted rights were not each found: {found:?}"
+    );
+    assert!(
+        found[0].starts_with("meridian_bor on ownership_seat"),
+        "{found:?}"
+    );
+    assert!(
+        found[1].starts_with("meridian_dashboard on ownership_generation_read()"),
+        "{found:?}"
+    );
+}
+
+/// review-b1-pr2-4a F4 (a): the conductor's migrate makes the components'
+/// logins on the database this chart brings before it narrows the record,
+/// so a seat holder's login made by that migrate is granted the record's
+/// functions by the same migrate, not the next. (A login missing from the
+/// server cannot be shown here: the server's logins are every test's.)
+#[test]
+fn the_conductors_migrate_makes_the_logins_before_it_narrows_the_record() {
+    let deployed = deployed("order");
+    let base: postgres::Config = base_url().parse().expect("a postgres url");
+    let host = match &base.get_hosts()[0] {
+        postgres::config::Host::Tcp(host) => host.clone(),
+        #[cfg(unix)]
+        other => panic!("the test database is not on TCP: {other:?}"),
+    };
+    let superuser = base.get_user().unwrap().to_string();
+    let password = String::from_utf8(base.get_password().unwrap().to_vec()).unwrap();
+    // Roles are the server's: made or kept under the provisioning lock.
+    let mut serial = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
+    serial
+        .execute("SELECT pg_advisory_lock(7351042)", &[])
+        .expect("the provisioning lock");
+    let said = migrate_saying(
+        &crate::binary("meridian-conductor"),
+        "MERIDIAN_CONFIG_DATABASE_URL",
+        &deployed.migrating,
+        &deployed.serving,
+        &[
+            ("MERIDIAN_FIRST_RUN_BROUGHT_HOST", &host),
+            ("MERIDIAN_FIRST_RUN_BROUGHT_SUPERUSER", &superuser),
+            ("MERIDIAN_FIRST_RUN_BROUGHT_SUPERUSER_PASSWORD", &password),
+            (
+                "MERIDIAN_FIRST_RUN_BROUGHT_SERVING_PASSWORD",
+                SERVING_PASSWORD,
+            ),
+        ],
+    );
+    drop(serial);
+    let made = said.find("each component's own database login is made or kept");
+    let narrowed = said.find("the serving role may read and write what was migrated");
+    assert!(
+        made.is_some() && narrowed.is_some() && made < narrowed,
+        "the logins made ({made:?}) before the record narrowed ({narrowed:?}):\n{said}"
+    );
+}
+
+/// A serving role of this test's own on a deployed database, as a database
+/// somebody else runs has one: a login that may not create, a member of
+/// `meridian_app` (so it is granted what the migrations made), with a
+/// password no component's login has -- so each component's own login is
+/// refused there, as one its administrator has not made is. Dropped with
+/// what it holds.
+struct Elsewhere {
+    name: String,
+    database: String,
+}
+
+impl Elsewhere {
+    const PASSWORD: &'static str = "elsewhere-test";
+
+    fn made(deployed: &Deployed) -> Self {
+        let name = format!("rights_elsewhere_{}", std::process::id());
+        let mut admin = postgres::Client::connect(&base_url(), postgres::NoTls).unwrap();
+        admin
+            .execute("SELECT pg_advisory_lock(7351042)", &[])
+            .expect("the provisioning lock");
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {name} LOGIN PASSWORD '{}' NOSUPERUSER IN ROLE {SERVING}",
+                Self::PASSWORD
+            ))
+            .unwrap();
+        admin
+            .execute("SELECT pg_advisory_unlock(7351042)", &[])
+            .expect("the provisioning lock let go");
+        Self {
+            name,
+            database: deployed.made.name.clone(),
+        }
+    }
+
+    /// The deployed database's URL, as this role.
+    fn url(&self, deployed: &Deployed) -> String {
+        deployed.serving.replacen(SERVING, &self.name, 1).replacen(
+            SERVING_PASSWORD,
+            Self::PASSWORD,
+            1,
+        )
+    }
+}
+
+impl Drop for Elsewhere {
+    fn drop(&mut self) {
+        let on = |database: &str| {
+            let (server, _) = base_url()
+                .rsplit_once('/')
+                .map(|(s, d)| (s.to_string(), d.to_string()))
+                .unwrap();
+            postgres::Client::connect(&format!("{server}/{database}"), postgres::NoTls)
+        };
+        if let Ok(mut there) = on(&self.database) {
+            let _ = there.batch_execute(&format!("DROP OWNED BY {}", self.name));
+        }
+        if let Ok(mut admin) = postgres::Client::connect(&base_url(), postgres::NoTls) {
+            let _ = admin.execute("SELECT pg_advisory_lock(7351042)", &[]);
+            let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", self.name));
+            let _ = admin.execute("SELECT pg_advisory_unlock(7351042)", &[]);
+        }
+    }
+}
+
+/// The external database's migrate (debug-245-r2 cause 4; the coordinator
+/// and the CTO, 2026-12-13): on a database somebody else runs, where the
+/// conductor's own login is not made, its migrate's seed runs as the
+/// serving role, which holds no seat; it stops, and says by name which
+/// login is missing and the SQL its administrator runs, naming the serving
+/// role it was given -- not a bare permission error after a silent minute.
+#[test]
+fn a_seat_holders_seed_without_its_own_login_stops_by_name() {
+    let deployed = deployed("elsewhere");
+    let elsewhere = Elsewhere::made(&deployed);
+    let serving = elsewhere.url(&deployed);
+    let (exited, said) = migrate_ending(
+        &crate::binary("meridian-conductor"),
+        "MERIDIAN_CONFIG_DATABASE_URL",
+        &deployed.migrating,
+        &serving,
+        &[("MERIDIAN_CONTROL_DATABASE_URL", &serving)],
+    );
+    assert!(
+        !exited.success(),
+        "the seed as the serving role took a seat:\n{said}"
+    );
+    assert!(
+        said.contains("meridian_conductor")
+            && said.contains("CREATE ROLE meridian_conductor LOGIN")
+            && said.contains(&format!("IN ROLE {}", elsewhere.name)),
+        "the migrate names the conductor's login and the SQL that makes it, as a member of \
+         the serving role it was given:\n{said}"
     );
 }

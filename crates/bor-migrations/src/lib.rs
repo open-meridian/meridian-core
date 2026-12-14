@@ -121,4 +121,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "entry_sender",
         sql: include_str!("../migrations/0018_entry_sender.sql"),
     },
+    // The token's generation on every head, and each takeover a token's
+    // (M2 3.1, 3.3, 6.4; review-b1-pr2 A-F1).
+    Migration {
+        version: 19,
+        name: "token_generation",
+        sql: include_str!("../migrations/0019_token_generation.sql"),
+    },
 ];

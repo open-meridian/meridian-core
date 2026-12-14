@@ -98,14 +98,31 @@ fn run() -> Result<(), String> {
                 )
             })
             .map_err(|failed| format!("the book's schema could not be applied: {failed}"))?;
-            return match var("MERIDIAN_SERVING_DATABASE_URL") {
-                Some(serving) => {
-                    meridian_member::grant_once_it_answers("the book's database", &url, || {
-                        meridian_member::grant_serving(&url, &serving)
-                    })
-                }
-                None => Ok(()),
-            };
+            if let Some(serving) = var("MERIDIAN_SERVING_DATABASE_URL") {
+                meridian_member::grant_once_it_answers("the book's database", &url, || {
+                    meridian_member::grant_serving(&url, &serving)
+                })?;
+            }
+            // Its writer groups' seats in the ownership record, seeded last
+            // from this database's heads (M2 2.5): the conductor's migrate,
+            // which made the record's functions, ran before.
+            // Then its heads still at generation 0 stamped with the
+            // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
+            let generation = meridian_member::record::seed_groups("bor", |count| {
+                PostgresStore::connect(&url, 1)
+                    .and_then(|store| store.seed_epochs(count))
+                    .map_err(|failed| failed.to_string())
+            })?;
+            if let Some(generation) = generation {
+                PostgresStore::connect(&url, 1)
+                    .and_then(|store| store.stamp_generation(generation))
+                    .map_err(|failed| {
+                        format!(
+                            "the heads could not be stamped with generation {generation}: {failed}"
+                        )
+                    })?;
+            }
+            return Ok(());
         }
         Some("rebuild") => {
             // The projections made again from the journal alone (W9.8): what
@@ -301,23 +318,17 @@ fn run() -> Result<(), String> {
                 Ok(watch.lock().expect("watch poisoned").serves(&others))
             }
         };
-        // A standby takes no free lease while a newer member of its group
-        // is there (ruled 2026-11-16): a rollout's member at the new count
-        // takes it, never an old one whose takeover at the old count fences
-        // the groups the new count added; unless nobody takes it within
-        // one lease duration.
-        let member = member.deferring_to_newer({
-            let home = Arc::clone(&every_database[0]);
-            let me = meridian_member::member::seen_as(&instance_id);
-            let newer = std::sync::Mutex::new(meridian_changes::members::Newer::new(
-                groups.mine(),
-                &revision,
-            ));
-            move || {
-                let others = home.members_but(&me).map_err(|failed| failed.to_string())?;
-                Ok(newer.lock().expect("newer poisoned").there(&others))
-            }
-        });
+        // A standby takes no free lease while its writer-group count is not
+        // the ownership record's (ruled 2026-11-16; read from the record,
+        // the coordinator's ruling of 2026-12-13): a member at the record's
+        // count takes it, never one whose take at another count is refused
+        // and who would hold the lease taking nothing. It never falls
+        // through to a take while the record answers another count; only a
+        // look that fails falls through, after one lease duration.
+        let member = match member.seats().cloned() {
+            Some(seats) => member.deferring_to_newer(move || seats.newer()),
+            None => member,
+        };
         // A reader member (contract v30, stage B): the book's reads alone,
         // its books kept by the writer's change log, never acting.
         if member.is_reader() {
@@ -416,11 +427,32 @@ fn run() -> Result<(), String> {
                 .map_err(|failed| failed.to_string())?;
             Ok(())
         })?;
-        let epoch = tokio::task::block_in_place(|| {
+        // A sole writer waits here for its migrate's stamp, and told to
+        // stop meanwhile adopts nothing and stops (review-245-r6 F1).
+        let adopted = tokio::task::block_in_place(|| {
             holding.epoch(
+                &told,
+                // Every database it adopts in: its own, and each its
+                // partitions' heads are ahead in (step 3d).
+                || {
+                    for database in &every_database {
+                        if !database
+                            .stamped()
+                            .map_err(|failed| format!("the book's database: {failed}"))?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                },
                 || {
                     meridian_bor::Store::adopt(record.as_ref())
                         .map_err(|failed| format!("the book could not adopt its epoch: {failed}"))
+                },
+                || {
+                    meridian_bor::Store::head_epoch(record.as_ref())
+                        .map(|_| ())
+                        .map_err(|failed| format!("the book's database: {failed}"))
                 },
                 |by| {
                     meridian_bor::Store::take_over(record.as_ref(), by)
@@ -428,6 +460,10 @@ fn run() -> Result<(), String> {
                 },
             )
         })?;
+        let Some(epoch) = adopted else {
+            tracing::info!("stopping");
+            return Ok(());
+        };
         tracing::info!(epoch, "the book writes under its epoch");
         let watched = record.clone();
         let writing = record.clone();

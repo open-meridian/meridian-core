@@ -787,6 +787,15 @@ under (`<component>.readyLagMs`). Takes a dict: top, component, values.
   value: {{ .top.Values.leases.durationSeconds | quote }}
 - name: MERIDIAN_READY_LAG_MS
   value: {{ index .values "readyLagMs" | default 5000 | quote }}
+{{- /* A seat holder with a lease looks at the control database's timeline
+       before it takes its seat, and raises the generation through the
+       floor (the restore orchestrator 5.2; M2 6.4): the floor's ConfigMap,
+       by name. Its deployment's ID is MERIDIAN_DEPLOYMENT_ID, said already.
+       tools/check_kubernetes_rights.py holds every such container to both. */}}
+{{- if has .component (list "lake" "bor" "instrument" "street" "conductor") }}
+- name: MERIDIAN_GENERATION_FLOOR_CONFIG_MAP
+  value: {{ printf "%s-generation-floor" (include "meridian-runtime.fullname" .top) | quote }}
+{{- end }}
 {{- end }}
 {{- end -}}
 
@@ -1942,6 +1951,22 @@ CA. */}}
   value: /etc/meridian-internal-tls/ca.crt
 {{- end }}
 {{- end -}}
+
+{{/*
+  Where a seat holder finds the ownership record (M2 2.1, 4.1 step 1; 2.5):
+  the control database's serving URL, the conductor's own --
+  `conductor.database`, else `database` -- as its own login. No value of
+  its own. Optional: before first run there is no database, and no seat is
+  taken or seeded.
+*/}}
+{{- define "meridian-runtime.controlDatabaseEnv" -}}
+- name: MERIDIAN_CONTROL_DATABASE_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.conductor.database.existingSecret | default (include "meridian-runtime.databaseSecret" .) }}
+      key: {{ .Values.conductor.database.key | default .Values.database.key }}
+      optional: true
+{{- end }}
 
 {{/*
 An external database's private CA (database.caSecret): the

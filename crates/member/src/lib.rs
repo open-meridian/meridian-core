@@ -18,6 +18,7 @@ pub mod member;
 pub mod probe;
 pub mod provision;
 pub mod reach;
+pub mod record;
 pub mod resilience;
 pub mod scrub;
 pub mod shards;
@@ -290,14 +291,38 @@ fn wait_within<T>(
     what: &str,
     at_most: Option<Duration>,
     every: Duration,
-    mut attempt: impl FnMut() -> Result<T, Wait>,
+    attempt: impl FnMut() -> Result<T, Wait>,
 ) -> Result<T, String> {
+    wait_within_unless(what, at_most, every, None, attempt)?
+        .ok_or_else(|| format!("stopped waiting for {what}, told by nobody"))
+}
+
+/// How soon a wait that hears a stop ([`wait_within_unless`]) hears it.
+const HEARS_A_STOP_WITHIN: Duration = Duration::from_millis(100);
+
+/// [`wait_within`], unless `told` -- to stop ([`stopping`]) -- says so
+/// first: none then, said once. For a wait inside the runtime, after the
+/// process listens for its signals: a stop is heard here, within
+/// [`HEARS_A_STOP_WITHIN`], or nowhere until Kubernetes kills the pod
+/// (review-245-r6 F1).
+fn wait_within_unless<T>(
+    what: &str,
+    at_most: Option<Duration>,
+    every: Duration,
+    told: Option<&tokio::sync::watch::Receiver<bool>>,
+    mut attempt: impl FnMut() -> Result<T, Wait>,
+) -> Result<Option<T>, String> {
+    let stop = || told.is_some_and(|told| *told.borrow());
     let mut waiting = Waiting::new(what);
     loop {
+        if stop() {
+            tracing::info!("told to stop while waiting for {what}: no longer waiting");
+            return Ok(None);
+        }
         match attempt() {
             Ok(done) => {
                 waiting.over();
-                return Ok(done);
+                return Ok(Some(done));
             }
             Err(Wait::Refused(why)) => return Err(why),
             Err(Wait::NotYet(why)) => {
@@ -310,7 +335,16 @@ fn wait_within<T>(
                 waiting.not_yet(&why);
             }
         }
-        std::thread::sleep(every);
+        // In one piece where nothing can tell it to stop.
+        let mut left = every;
+        while !left.is_zero() && !stop() {
+            let nap = match told {
+                Some(_) => left.min(HEARS_A_STOP_WITHIN),
+                None => left,
+            };
+            std::thread::sleep(nap);
+            left -= nap;
+        }
     }
 }
 
@@ -1574,6 +1608,23 @@ pub fn required(name: &str) -> Result<String, String> {
 ///
 /// Idempotent, and a no-op when both roles are the same, which is what an
 /// administrator who supplied one connection has.
+/// Where the chart names the host of the database it brings, for the
+/// migrate and for the upgrade's preflight: unset where it brings none.
+pub const BROUGHT_HOST: &str = "MERIDIAN_FIRST_RUN_BROUGHT_HOST";
+
+/// Whether `database` is the one this chart brings, at `host`: one of its
+/// hosts is `host`, or the first labels of it (the Service's short name).
+/// The one rule for the migrate, which makes the components' logins there
+/// ([`component_logins_on_brought`]), and for the preflight, which blocks
+/// on a seat holder's missing anywhere else (review verify-b1-pr2-r3 N2).
+pub fn on_brought(database: &postgres::Config, host: &str) -> bool {
+    database.get_hosts().iter().any(|named| match named {
+        postgres::config::Host::Tcp(name) => name == host || host.starts_with(&format!("{name}.")),
+        #[allow(unreachable_patterns)]
+        _ => false,
+    })
+}
+
 /// Each component's own login on the database this chart brings (the
 /// resilience spec's section 10a), made or kept by its superuser, with the
 /// serving role's password -- where the chart gives the brought database's
@@ -1583,7 +1634,7 @@ pub fn required(name: &str) -> Result<String, String> {
 /// preflight says.
 pub fn component_logins_on_brought(serving_url: &str) -> Result<(), String> {
     let (Some(host), Some(superuser), Some(password), Some(serving_password)) = (
-        var("MERIDIAN_FIRST_RUN_BROUGHT_HOST"),
+        var(BROUGHT_HOST),
         var("MERIDIAN_FIRST_RUN_BROUGHT_SUPERUSER"),
         var("MERIDIAN_FIRST_RUN_BROUGHT_SUPERUSER_PASSWORD"),
         var("MERIDIAN_FIRST_RUN_BROUGHT_SERVING_PASSWORD"),
@@ -1593,11 +1644,7 @@ pub fn component_logins_on_brought(serving_url: &str) -> Result<(), String> {
     let serving: postgres::Config = serving_url
         .parse()
         .map_err(|failed| format!("the serving database URL is unreadable: {failed}"))?;
-    let brought = serving.get_hosts().iter().any(|named| match named {
-        postgres::config::Host::Tcp(name) => name == &host || host.starts_with(&format!("{name}.")),
-        #[allow(unreachable_patterns)]
-        _ => false,
-    });
+    let brought = on_brought(&serving, &host);
     let (Some(role), Some(database)) = (serving.get_user(), serving.get_dbname()) else {
         return Ok(());
     };
@@ -1702,11 +1749,6 @@ pub fn grant_serving(migrating_url: &str, serving_url: &str) -> Result<(), Strin
 
     for statement in [
         format!("grant usage on schema {schema} to {role}"),
-        format!("grant select, insert, update, delete on all tables in schema {schema} to {role}"),
-        format!("grant usage, select on all sequences in schema {schema} to {role}"),
-        // What the stores' own functions do in the owner's stead (the lake's
-        // partitions, step 3d): run by the serving role, never written.
-        format!("grant execute on all functions in schema {schema} to {role}"),
         format!(
             "alter default privileges in schema {schema} \
              grant select, insert, update, delete on tables to {role}"
@@ -1725,6 +1767,11 @@ pub fn grant_serving(migrating_url: &str, serving_url: &str) -> Result<(), Strin
             format!("{statement}: {said}")
         })?;
     }
+
+    // The schema's tables, sequences and functions by name, the ownership
+    // record's never: it is no component's to write, its functions only.
+    meridian_changes::serving::grant_all_but_the_record(&mut client, &role)?;
+    meridian_changes::serving::narrow_the_record(&mut client, &role)?;
 
     tracing::info!(%role, %schema, "the serving role may read and write what was migrated");
     Ok(())

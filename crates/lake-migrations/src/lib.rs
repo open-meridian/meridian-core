@@ -220,4 +220,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "taken_in",
         sql: include_str!("../migrations/0032_taken_in.sql"),
     },
+    // The token's generation on every head, and each takeover a token's
+    // (M2 3.1, 3.3, 6.4; review-b1-pr2 A-F1).
+    Migration {
+        version: 33,
+        name: "token_generation",
+        sql: include_str!("../migrations/0033_token_generation.sql"),
+    },
 ];

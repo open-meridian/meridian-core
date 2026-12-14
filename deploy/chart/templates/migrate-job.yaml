@@ -84,6 +84,7 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            {{- with (include "meridian-runtime.controlDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_CONFIG_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -144,6 +145,7 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            {{- with (include "meridian-runtime.controlDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_STREET_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -182,9 +184,22 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            # Its writer groups, whose seats it seeds (M2 2.5): said only with
+            # several, as every writer is told it; 1 where the chart says nothing.
+            {{- if gt (int (include "meridian-runtime.writerGroups" (dict "top" $ "component" "bor" "values" $.Values.bor))) 1 }}
+            - name: MERIDIAN_WRITER_GROUPS
+              value: {{ include "meridian-runtime.writerGroups" (dict "top" $ "component" "bor" "values" $.Values.bor) | quote }}
+            {{- end }}
             # The partitions whose head rows it makes (step 3d).
             - name: MERIDIAN_BOR_PARTITIONS
               value: {{ include "meridian-runtime.borPartitions" $ | quote }}
+            {{- if eq (int (include "meridian-runtime.storeDatabases" (dict "top" $ "component" "bor" "values" $.Values.bor))) 1 }}
+            # The store's last container: it checks the seats' seed once
+            # every database has seeded (M2 2.5).
+            - name: MERIDIAN_SEED_CHECK
+              value: "true"
+            {{- end }}
+            {{- with (include "meridian-runtime.controlDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_BOR_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -219,6 +234,19 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            # Its writer groups, whose seats it seeds (M2 2.5): said only with
+            # several, as every writer is told it; 1 where the chart says nothing.
+            {{- if gt (int (include "meridian-runtime.writerGroups" (dict "top" $ "component" "lake" "values" $.Values.lake))) 1 }}
+            - name: MERIDIAN_WRITER_GROUPS
+              value: {{ include "meridian-runtime.writerGroups" (dict "top" $ "component" "lake" "values" $.Values.lake) | quote }}
+            {{- end }}
+            {{- if eq (int (include "meridian-runtime.storeDatabases" (dict "top" $ "component" "lake" "values" $.Values.lake))) 1 }}
+            # The store's last container: it checks the seats' seed once
+            # every database has seeded (M2 2.5).
+            - name: MERIDIAN_SEED_CHECK
+              value: "true"
+            {{- end }}
+            {{- with (include "meridian-runtime.controlDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_LAKE_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -272,10 +300,23 @@ spec:
             capabilities:
               drop: [ALL]
           env:
+            # Its writer groups, whose seats it seeds (M2 2.5): said only with
+            # several, as every writer is told it; 1 where the chart says nothing.
+            {{- if gt (int (include "meridian-runtime.writerGroups" $context)) 1 }}
+            - name: MERIDIAN_WRITER_GROUPS
+              value: {{ include "meridian-runtime.writerGroups" $context | quote }}
+            {{- end }}
             {{- if eq $component "bor" }}
             - name: MERIDIAN_BOR_PARTITIONS
               value: {{ include "meridian-runtime.borPartitions" $ | quote }}
             {{- end }}
+            {{- if eq $d (sub $count 1) }}
+            # The store's last container: it checks the seats' seed once
+            # every database has seeded (M2 2.5).
+            - name: MERIDIAN_SEED_CHECK
+              value: "true"
+            {{- end }}
+            {{- with (include "meridian-runtime.controlDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_{{ upper $component }}_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -373,6 +414,7 @@ spec:
               serving secret so a deployment that has not separated them still
               works, and says so rather than pretending they are separate.
             */}}
+            {{- with (include "meridian-runtime.controlDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_DATABASE_URL
               valueFrom:
                 secretKeyRef:
