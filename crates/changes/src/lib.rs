@@ -45,6 +45,7 @@ pub mod databases;
 pub mod generation;
 pub mod group_commit;
 pub mod groups;
+pub mod held;
 pub mod integrity;
 pub mod members;
 pub mod moves;
