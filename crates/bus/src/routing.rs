@@ -31,9 +31,10 @@ pub const ANY: &str = "any";
 pub const OWNER_MOST: usize = 32;
 
 /// How often a request whose owner nobody serves right now is asked again
-/// (5.4, "no responders"), until its deadline less `ANSWER_BACK`: a product
-/// constant, no setting (1047).
-// INTERIM(v32): the interval is not derived from the takeover bound as M5 5.4 asks; set equal to ANSWER_BACK until the coordinator states the derivation (part 2a's question 1)
+/// (5.4, "no responders"), until its deadline less `ANSWER_BACK`: the fixed
+/// product-constant interval 5.4 names, no setting (1047). 250 ms, the same
+/// as `ANSWER_BACK`: a hold asks at most four times a second, and a wake on
+/// a map change asks sooner (ruled 2026-12-14, part 2a's question 1).
 pub const HOLD_EVERY: Duration = Duration::from_millis(250);
 
 /// Writer group `n`'s writer: writes, and reads that must see its own acts.
