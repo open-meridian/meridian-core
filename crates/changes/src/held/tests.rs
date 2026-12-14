@@ -210,12 +210,15 @@ fn a_head_showing_a_higher_token_drops_the_seat_and_reads_no_head_again() {
 #[test]
 fn a_head_read_that_does_not_answer_within_its_deadline_sends_the_read_to_the_record() {
     let clock = Arc::new(ManualClock::at(1_700_000_000 * SECOND));
+    // A database that answers in three seconds: nothing is ever sent.
+    let (_never, silent) = std::sync::mpsc::channel::<()>();
+    let silent = Mutex::new(silent);
     let bound = Bound::new(
         clock as Arc<dyn Clock>,
         Duration::from_millis(300),
         || HELD,
-        |_| {
-            std::thread::sleep(Duration::from_secs(3));
+        move |_| {
+            let _ = silent.lock().unwrap().recv_timeout(Duration::from_secs(3));
             Ok(Shown::Held)
         },
     );
