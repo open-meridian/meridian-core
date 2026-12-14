@@ -651,6 +651,50 @@ mod tests {
         );
     }
 
+    /// review-b2-part1 F11: a commit confirms. With the store's head
+    /// silent, a held record read within one lease duration of a write's
+    /// send is answered from memory, with no head read.
+    #[test]
+    fn a_commit_confirms_the_held_records_with_the_database_silent() {
+        use meridian_changes::token::Token;
+        use meridian_clock::{Clock, ManualClock};
+        let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let hot = HotStore::new(Arc::clone(&primary), DEFAULT_BYTES);
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = Arc::new(ManualClock::at(1_700_000_000_000_000_000));
+        hot.held_to(meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || Token {
+                generation: 1,
+                epoch: 5,
+            },
+            {
+                let reads = reads.clone();
+                move |_| {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err("the database does not answer".to_string())
+                }
+            },
+        ));
+        let id = minted(&hot, 1);
+        // Past the mint's window by the read: only the write confirms.
+        clock.advance(3_000_000_000);
+        assert_eq!(
+            hot.write(record(&id, "S1", 2), 1, entry(&id, 2)).unwrap(),
+            Written::Stored
+        );
+        assert_eq!(hot.by_id(&id).unwrap().unwrap().version, 2);
+        clock.advance(6_000_000_000 - 1);
+        assert_eq!(hot.by_id(&id).unwrap().unwrap().version, 2);
+        assert_eq!(hot.held().0, 1, "held");
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the write confirmed it"
+        );
+    }
+
     fn minted(store: &dyn Store, n: usize) -> String {
         let id = format!("LCL-{n:04}");
         let key = crate::store::IdentifierSet::new([Asked {

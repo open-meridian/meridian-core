@@ -1389,3 +1389,31 @@ fn a_head_raised_past_the_bound_drops_what_the_seat_held() {
     }
     assert_eq!(hot.head_reads(), 1, "no head read past the drop");
 }
+
+/// review-b2-part1 F11: a commit confirms. With its database's head silent,
+/// a held row read within one lease duration of the commit's send is
+/// answered from memory, and no head is read.
+#[test]
+fn a_commit_confirms_the_held_copy_with_its_database_silent() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let clock = Arc::new(ManualClock::at(NOW));
+    hot.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || HELD,
+            |_| Err("the database does not answer".to_string()),
+        ),
+    )));
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query).1, (false, "record"), "not held yet");
+    hot.load_wanted();
+    hot.record(LIVE, vec![quote_of(BTC, "b", NOW + 1, "101")], NOW + 1)
+        .unwrap();
+    clock.advance(6_000_000_000 - 1);
+    assert_eq!(versions(&hot, &query).1, (true, "latest"));
+    assert_eq!(hot.head_reads(), 0, "the commit confirmed it");
+}

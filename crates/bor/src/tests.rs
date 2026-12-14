@@ -3122,3 +3122,105 @@ async fn a_head_read_past_the_bound_never_holds_another_book_read_back() {
         "the second read answered from the record while the head read was under way: {second:?}"
     );
 }
+
+/// A book writer held to a seat over one database on `clock`: the token
+/// held, and every head read counted and silent.
+fn held_silently(
+    writer: &crate::writer::Writer,
+    clock: Arc<meridian_clock::ManualClock>,
+    held: impl Fn() -> meridian_changes::token::Token + Send + Sync + 'static,
+) -> Arc<std::sync::atomic::AtomicU64> {
+    let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    writer.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock as Arc<dyn meridian_clock::Clock>,
+            std::time::Duration::from_secs(6),
+            held,
+            {
+                let reads = reads.clone();
+                move |_| {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err("the database does not answer".to_string())
+                }
+            },
+        ),
+    )));
+    reads
+}
+
+const HELD_TOKEN: meridian_changes::token::Token = meridian_changes::token::Token {
+    generation: 1,
+    epoch: 5,
+};
+
+/// review-b2-part1 F11: an act committed confirms. With the database's head
+/// silent, the book held after it is answered from memory within one lease
+/// duration of the act's send, with no head read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_act_committed_confirms_the_held_book_with_the_database_silent() {
+    let bus = Arc::new(Bus::single(
+        "operations-sample-1",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+    ));
+    let writer = Arc::new(crate::writer::Writer::new(
+        Arc::new(MemoryStore::new()),
+        bus.clone(),
+    ));
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    let reads = held_silently(&writer, clock.clone(), || HELD_TOKEN);
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving(&bus);
+    open(&bus).await;
+    assert_eq!(writer.held().0, 1, "held");
+    clock.advance(6_000_000_000 - 1);
+    Store::book(writer.as_ref(), ACC).unwrap();
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// review-b2-part1 F11: the window is counted from the act's send, taken
+/// before it goes. Here the commit takes four seconds (the store under the
+/// writer stamps its own send four seconds on); two seconds after it, six
+/// from the send, the held book is the record's, after a head read.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_window_runs_from_the_acts_send_not_its_commit() {
+    let bus = Arc::new(Bus::single(
+        "operations-sample-1",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+    ));
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    // The store under it: a writer whose own send moves the clock on four
+    // seconds, once -- the commit's time, after the outer send.
+    let under = Arc::new(crate::writer::Writer::new(
+        Arc::new(MemoryStore::new()),
+        bus.clone(),
+    ));
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    held_silently(&under, clock.clone(), {
+        let (clock, slow) = (clock.clone(), slow.clone());
+        move || {
+            if slow.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                clock.advance(4_000_000_000);
+            }
+            HELD_TOKEN
+        }
+    });
+    let writer = Arc::new(crate::writer::Writer::new(under, bus.clone()));
+    let reads = held_silently(&writer, clock.clone(), || HELD_TOKEN);
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving(&bus);
+    slow.store(true, std::sync::atomic::Ordering::SeqCst);
+    open(&bus).await;
+    assert!(
+        !slow.load(std::sync::atomic::Ordering::SeqCst),
+        "the commit took its time"
+    );
+    clock.advance(2_000_000_000);
+    Store::book(writer.as_ref(), ACC).unwrap();
+    assert_eq!(
+        reads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "six seconds from the send: the head read, then the record"
+    );
+}
