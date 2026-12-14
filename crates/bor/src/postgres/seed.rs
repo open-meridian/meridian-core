@@ -290,7 +290,11 @@ fn accounts_in(conn: &mut impl GenericClient, partitions: &[String]) -> Result<V
             return Err(crate::store::StoreError::Invalid(format!(
                 "account seed refused: account {account} is closed toward {} in this \
                  database's journals and opened in none of them here: the seed never \
-                 guesses which close is the later",
+                 guesses which close is the later. Nothing from this database is written in \
+                 the record. Next: read the account's entries in each of the book's databases \
+                 (`book_entry`, its `meridian.v1.AccountMoved` entries) and report this \
+                 message with them. To go back to the release before, restore a backup taken \
+                 before this upgrade (`meridian restore`)",
                 targets.join(" and ")
             )));
         }

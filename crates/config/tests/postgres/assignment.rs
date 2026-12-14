@@ -199,7 +199,7 @@ fn an_open_head_in_another_database_than_the_records_is_refused_by_name() {
         refused.starts_with(SEED_REFUSED)
             && refused.contains("database 1")
             && refused.contains("database 0")
-            && refused.contains("Next: restore the backup taken before this upgrade")
+            && refused.contains("Next: read the item's head row in both databases")
             && refused.contains("`meridian restore`"),
         "{refused}"
     );
@@ -377,4 +377,70 @@ fn an_item_seeds_rows_are_marked_backfilled_with_the_takeovers_time() {
         .map(|row| (row.get(0), row.get(1)))
         .collect();
     assert_eq!(rows, vec![(true, Some(42)), (true, None)]);
+}
+
+/// Rule 1051, review-b1-rows-1-2 F5 (the CTO's note on the rows plan: "The
+/// refusal should say what the operator does next"): every refusal of the
+/// seed and its check names the item and says what the operator does next,
+/// and claims only what is true: a refused call writes nothing of its own,
+/// while the seed's calls before it stay written.
+#[test]
+fn every_seed_refusal_says_what_the_operator_does_next() {
+    use meridian_changes::account;
+    use meridian_changes::seat::check_seed;
+    // Each store kept to the end: its scratch schema goes with it.
+    let mut kept = Vec::new();
+    let mut fresh = |tag: &str| {
+        let (url, store) = store_at(tag);
+        let made = client(&url);
+        kept.push((url, store));
+        made
+    };
+    let placed = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(account, partition)| (account.to_string(), partition.to_string()))
+            .collect()
+    };
+    let mut said = Vec::new();
+    // A writer group with a pointer head alone.
+    let mut record = fresh("own_next_seat");
+    seed(&mut record, "bor", 1, 0, -1).unwrap();
+    said.push(check_seed(&mut record, "bor").unwrap_err());
+    // An item with a pointer head alone.
+    let mut record = fresh("own_next_item");
+    seed(&mut record, "bor", 1, 0, 2).unwrap();
+    assignment::seed(&mut record, &item("bor", "P0"), 0, 0, -1).unwrap();
+    said.push(check_seed(&mut record, "bor").unwrap_err());
+    // An account in a partition no database seeded; one open in two.
+    let mut record = fresh("own_next_account");
+    seed(&mut record, "bor", 1, 0, 2).unwrap();
+    assignment::seed(&mut record, &item("bor", "P0"), 0, 0, 2).unwrap();
+    account::seed(&mut record, &placed(&[("ACC-N", "P9")])).unwrap();
+    said.push(check_seed(&mut record, "bor").unwrap_err());
+    said.push(
+        account::seed(&mut record, &placed(&[("ACC-T", "P0"), ("ACC-T", "P1")])).unwrap_err(),
+    );
+    // An item seeded before its store's shape, at a group past the count,
+    // at the ceiling, and open in two databases.
+    let mut record = fresh("own_next_items");
+    said.push(assignment::seed(&mut record, &item("bor", "P0"), 0, 0, 1).unwrap_err());
+    seed(&mut record, "bor", 1, 0, 2).unwrap();
+    said.push(assignment::seed(&mut record, &item("bor", "P0"), 1, 0, 1).unwrap_err());
+    said.push(assignment::seed(&mut record, &item("bor", "P0"), 0, 0, i64::MAX).unwrap_err());
+    assignment::seed(&mut record, &item("bor", "P0"), 0, 0, 3).unwrap();
+    let two_open = assignment::seed(&mut record, &item("bor", "P0"), 0, 1, 4).unwrap_err();
+    said.push(two_open.clone());
+    for refused in &said {
+        assert!(
+            refused.contains("Next:") && (refused.contains("P0") || !refused.contains("item")),
+            "{refused}"
+        );
+    }
+    assert!(
+        !two_open.contains("before the store serves")
+            && !two_open.contains("Nothing is written")
+            && two_open.contains("Nothing for this item is written"),
+        "{two_open}"
+    );
 }

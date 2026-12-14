@@ -149,8 +149,8 @@ BEGIN
     END IF;
     -- M2 3.1: never at the ceiling (0039's reason).
     IF epoch >= 9223372036854775807 THEN
-        RAISE EXCEPTION 'item seed refused: %''s item % would put the record''s epoch at %, at the ceiling 9223372036854775807; an epoch never wraps',
-            store, item, epoch;
+        RAISE EXCEPTION 'item seed refused: %''s item % would put the record''s epoch at %, at the ceiling 9223372036854775807; an epoch never wraps. Nothing for this item is written. Next: read the item''s head row in each of %''s databases (the book''s `book_partition_head`, the lake''s `lake_partition`) and report this message with them: no writer raises an epoch that far. To go back to the release before, restore a backup taken before this upgrade (`meridian restore`)',
+            store, item, epoch, store;
     END IF;
 
     -- The generation's row first, as 0039's seed holds it: no mint falls
@@ -160,8 +160,8 @@ BEGIN
     -- The store's count, which its seats' seed recorded first.
     SELECT s.writer_groups INTO counted FROM ownership_shape s WHERE s.store = store FOR SHARE;
     IF NOT FOUND THEN
-        RAISE EXCEPTION 'item seed refused: the record has no shape for %; its seats are seeded first',
-            store;
+        RAISE EXCEPTION 'item seed refused: %''s item %: the record has no shape for %; its seats are seeded first. Nothing for this item is written. Next: report this message with this migrate container''s log: the container seeds its store''s seats before its items, so the order is the migrate''s own error',
+            store, item, store;
     END IF;
 
     IF written IS NULL THEN
@@ -178,8 +178,8 @@ BEGIN
         -- the item's database from (v31's furthest head): it names the
         -- item's group and database, in either container's order.
         IF writer_group IS NULL OR writer_group < 0 OR writer_group >= counted THEN
-            RAISE EXCEPTION 'item seed refused: %''s item % names writer group %, and % has % writer groups',
-                store, item, coalesce(writer_group::text, 'none'), store, counted;
+            RAISE EXCEPTION 'item seed refused: %''s item % names writer group %, and % has % writer groups. Nothing for this item is written. Next: check that every migrate container of % runs at the count of writer groups the chart gives it (`%.writerGroups`), then upgrade again (`meridian upgrade-deployment`)',
+                store, item, coalesce(writer_group::text, 'none'), store, counted, store, store;
         END IF;
         UPDATE ownership_assignment a
            SET writer_group = writer_group, database = database, written = true,
@@ -229,15 +229,15 @@ BEGIN
                               store, item, database, writer_group, held_group);
         END IF;
         IF epoch <> -1 AND held_in <> database AND written THEN
-            RAISE EXCEPTION 'item seed refused: %''s item % has an open head in database %, and the record holds it in database %: a seed never guesses which owns it. Nothing is written and the upgrade stops here, before the store serves. Next: restore the backup taken before this upgrade (`meridian restore`) to run the release before, and report this message with the item''s head row in both databases: one is a copy a move left behind',
+            RAISE EXCEPTION 'item seed refused: %''s item % has a written open head in database %, and the record holds it in database %, where it is written too: a seed never guesses which owns it. Nothing for this item is written, and the upgrade stops at this container. Next: read the item''s head row in both databases (the book''s `book_partition_head`, the lake''s `lake_partition`) and report this message with them: one is a copy a move left behind. To go back to the release before, restore a backup taken before this upgrade (`meridian restore`)',
                 store, item, database, held_in;
         END IF;
     ELSE
         -- The group the head names, else its rendezvous owner at the count
         -- (the caller's): within the count the record holds.
         IF writer_group IS NULL OR writer_group < 0 OR writer_group >= counted THEN
-            RAISE EXCEPTION 'item seed refused: %''s item % names writer group %, and % has % writer groups',
-                store, item, coalesce(writer_group::text, 'none'), store, counted;
+            RAISE EXCEPTION 'item seed refused: %''s item % names writer group %, and % has % writer groups. Nothing for this item is written. Next: check that every migrate container of % runs at the count of writer groups the chart gives it (`%.writerGroups`), then upgrade again (`meridian upgrade-deployment`)',
+                store, item, coalesce(writer_group::text, 'none'), store, counted, store, store;
         END IF;
         IF NOT FOUND THEN
             -- -1: a pointer head here and no open head here. Its open head
@@ -324,14 +324,14 @@ BEGIN
     SELECT min(s.writer_group) INTO unseeded
       FROM ownership_seat s WHERE s.store = store AND s.epoch = 0;
     IF unseeded IS NOT NULL THEN
-        RAISE EXCEPTION 'seat seed refused: %''s writer group % holds a pointer head and no open head anywhere: no database seeded it; a pointer head with no open head anywhere stops the migration',
-            store, unseeded;
+        RAISE EXCEPTION 'seat seed refused: %''s writer group % holds a pointer head and no open head anywhere: no database seeded it; a pointer head with no open head anywhere stops the migration. The check writes nothing. Next: read the heads that group owns in each of %''s databases (the book''s `book_partition_head`, the lake''s `lake_partition`, by `writer_group`) and report this message with them: a move left each a pointer, and no database this upgrade brings holds its open head. To go back to the release before, restore a backup taken before this upgrade (`meridian restore`)',
+            store, unseeded, store;
     END IF;
     SELECT min(a.item) INTO no_open
       FROM ownership_assignment a WHERE a.store = store AND a.database IS NULL;
     IF no_open IS NOT NULL THEN
-        RAISE EXCEPTION 'item seed refused: %''s item % has a pointer head and no open head anywhere: no database seeded it; a pointer head with no open head anywhere stops the migration',
-            store, no_open;
+        RAISE EXCEPTION 'item seed refused: %''s item % has a pointer head and no open head anywhere: no database seeded it; a pointer head with no open head anywhere stops the migration. The check writes nothing. Next: read the item''s head row in each of %''s databases (the book''s `book_partition_head`, the lake''s `lake_partition`) and report this message with them: a move left the pointer, and no database this upgrade brings holds its open head. To go back to the release before, restore a backup taken before this upgrade (`meridian restore`)',
+            store, no_open, store;
     END IF;
     -- Every account placed in a partition the record holds for the book.
     IF store = 'bor' THEN
@@ -341,8 +341,8 @@ BEGIN
                             WHERE a.store = 'bor' AND a.item = o.partition)
          ORDER BY o.account_id LIMIT 1;
         IF FOUND THEN
-            RAISE EXCEPTION 'account seed refused: account % is placed in partition %, and the record holds no book partition %: no database of the book seeded it',
-                placed, no_open, no_open;
+            RAISE EXCEPTION 'account seed refused: account % is placed in partition %, and the record holds no book partition %: no database of the book seeded it. The check writes nothing. Next: read the account''s entries in each of the book''s databases (`book_entry`, its `meridian.v1.AccountMoved` close naming %) and partition %''s head row in each (`book_partition_head`), and report this message with them. To go back to the release before, restore a backup taken before this upgrade (`meridian restore`)',
+                placed, no_open, no_open, no_open, no_open;
         END IF;
     END IF;
 END
@@ -433,7 +433,7 @@ BEGIN
     SELECT x.account_id INTO named FROM unnest(account_ids, partitions) AS x(account_id, partition)
      GROUP BY x.account_id HAVING count(DISTINCT x.partition) > 1 LIMIT 1;
     IF FOUND THEN
-        RAISE EXCEPTION 'account seed refused: account % is open in more than one partition: a seed never guesses which holds it',
+        RAISE EXCEPTION 'account seed refused: account % is open in more than one partition of this database''s journals: a seed never guesses which holds it. Nothing of this batch is written. Next: read the account''s last entry in each partition of this database (`book_entry`) and report this message with them. To go back to the release before, restore a backup taken before this upgrade (`meridian restore`)',
             named;
     END IF;
     -- Placed in a partition the record holds for the book: checked by
