@@ -24,6 +24,16 @@ pub struct Named {
     pub time_zone: Option<String>,
 }
 
+/// What the conductor does with the zone the wizard named.
+#[derive(Debug, PartialEq, Eq)]
+enum Zone<'a> {
+    /// Recorded, where nothing set one before.
+    Record(&'a str),
+    /// No IANA zone: said, and not recorded.
+    NotOne(&'a str),
+    Nothing,
+}
+
 impl Named {
     /// As first run told the conductor: `MERIDIAN_ADMINISTRATOR_DIRECTORY_GROUP`,
     /// `MERIDIAN_ADMINISTRATOR_LOGIN` and `MERIDIAN_DEPLOYMENT_TIME_ZONE`.
@@ -36,23 +46,45 @@ impl Named {
         }
     }
 
+    /// What to do with the zone the wizard named. One that is no IANA
+    /// zone is said only while the deployment has none: once a person has
+    /// set one, the wizard's no longer matters, and it was warned of at
+    /// every start for good (review-245-r6). A store that cannot say
+    /// whether one is set is an error, tried again.
+    fn zone(&self, store: &dyn Store) -> Result<Zone<'_>, String> {
+        Ok(match self.time_zone.as_deref().map(str::trim) {
+            Some(zone) if !zone.is_empty() && !meridian_domain::zones::is_zone(zone) => {
+                let set = store.deployment_time_zone().map_err(|failed| {
+                    format!("the deployment's time zone could not be read: {failed}")
+                })?;
+                match set {
+                    Some(_) => Zone::Nothing,
+                    None => Zone::NotOne(zone),
+                }
+            }
+            Some(zone) => Zone::Record(zone),
+            None => Zone::Nothing,
+        })
+    }
+
     /// Write both, each once: the zone where nothing set one before, the
     /// administrator where none exists -- each write refuses itself
     /// otherwise, which is what makes this safe to call at every start, by
     /// every holder, and again. An error is the store's, which trying again
-    /// may fix; a zone that is no zone is said and is not one.
+    /// may fix; a zone that is no zone is said, while none is set, and is
+    /// not one.
     pub fn write(&self, store: &dyn Store) -> Result<(), String> {
         // W7.5, W7.6 (contract v26): the zone the wizard was told, the
         // setting's first record, naming the administrator.
-        let zone = match self.time_zone.as_deref().map(str::trim) {
-            Some(zone) if !zone.is_empty() && !meridian_domain::zones::is_zone(zone) => {
+        let zone = match self.zone(store) {
+            Ok(Zone::NotOne(zone)) => {
                 tracing::warn!(
                     zone,
                     "the wizard's time zone is not an IANA time zone, and is not recorded"
                 );
                 Ok(())
             }
-            Some(zone) => {
+            Ok(Zone::Record(zone)) => {
                 let by = if self.login.is_empty() {
                     &self.directory_group
                 } else {
@@ -74,7 +106,8 @@ impl Named {
                 })
                 .map_err(|failed| format!("the wizard's time zone could not be recorded: {failed}"))
             }
-            None => Ok(()),
+            Ok(Zone::Nothing) => Ok(()),
+            Err(failed) => Err(failed),
         };
         let administrator = meridian_config::install_named_administrator(
             store,
@@ -119,4 +152,32 @@ pub fn write_at_start(store: &Arc<dyn Store>, named: Named) {
         "what the wizard named could not be written",
         move || named.write(store.as_ref()),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// review-245-r6, cosmetic: a wizard zone that is no IANA zone was
+    /// warned of at every start, and at every retry, for good -- even once
+    /// a person had set the deployment's zone, when it no longer matters.
+    /// It is warned of only while no zone is set.
+    #[test]
+    fn an_invalid_wizard_zone_is_warned_of_only_while_no_zone_is_set() {
+        let store = meridian_config::MemoryStore::default();
+        let named = Named {
+            time_zone: Some("Mars/Olympus".into()),
+            ..Named::default()
+        };
+        assert_eq!(named.zone(&store), Ok(Zone::NotOne("Mars/Olympus")));
+        store
+            .set_deployment_time_zone("America/Toronto", &Default::default(), 7)
+            .unwrap();
+        assert_eq!(named.zone(&store), Ok(Zone::Nothing));
+        let valid = Named {
+            time_zone: Some(" Europe/London ".into()),
+            ..Named::default()
+        };
+        assert_eq!(valid.zone(&store), Ok(Zone::Record("Europe/London")));
+    }
 }

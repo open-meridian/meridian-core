@@ -288,29 +288,14 @@ pub fn seed_from_env(
 /// is one statement or one transaction a database, and one-way, so one
 /// look that finds it removes the window. No record named: nothing is
 /// stamped, generation 0 stays for good, and nothing is waited for.
-/// Blocking.
-pub fn wait_for_stamp<S>(component: &str, stamped: S) -> Result<(), String>
-where
-    S: FnMut() -> Result<bool, String>,
-{
-    let (_never, told) = tokio::sync::watch::channel(false);
-    wait_for_stamp_where(
-        crate::var(URL_VAR).is_some(),
-        component,
-        crate::WAIT_AGAIN_AFTER,
-        &told,
-        stamped,
-    )
-    .map(|_| ())
-}
-
-/// [`wait_for_stamp`], `named` whether a record is, looking every `every`:
-/// whether the stamp is there. False where `told` -- to stop
+///
+/// `named` is whether a record is, and `every` how often it looks.
+/// Whether the stamp is there: false where `told` -- to stop
 /// ([`crate::stopping`]) -- says so first: this runs inside the runtime,
 /// after the process listens for its signals, and a stamp landing after a
 /// stop nobody heard let a member already told to stop adopt, or raise by
-/// itself and fence its replacement (review-245-r6 F1).
-pub(crate) fn wait_for_stamp_where<S>(
+/// itself and fence its replacement (review-245-r6 F1). Blocking.
+pub(crate) fn wait_for_stamp<S>(
     named: bool,
     component: &str,
     every: std::time::Duration,

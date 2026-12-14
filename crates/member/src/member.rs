@@ -1139,7 +1139,7 @@ impl Holding {
         T: FnOnce(&meridian_changes::TookOver) -> Result<u64, String>,
     {
         if !self.took_over() {
-            let stamped = crate::record::wait_for_stamp_where(
+            let stamped = crate::record::wait_for_stamp(
                 self.record_named,
                 self.component,
                 crate::WAIT_AGAIN_AFTER,

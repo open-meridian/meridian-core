@@ -4494,17 +4494,12 @@ fn a_sole_writer_told_the_record_adopts_only_once_its_heads_are_stamped() {
         }
     };
     let (_never, told) = tokio::sync::watch::channel(false);
-    let there = crate::record::wait_for_stamp_where(
-        true,
-        "street",
-        Duration::from_millis(1),
-        &told,
-        stamped,
-    )
-    .unwrap();
+    let there =
+        crate::record::wait_for_stamp(true, "street", Duration::from_millis(1), &told, stamped)
+            .unwrap();
     assert!(there, "nobody told it to stop");
     assert_eq!(looks, 3, "it looked until the stamp was there");
-    crate::record::wait_for_stamp_where(false, "street", Duration::from_millis(1), &told, || {
+    crate::record::wait_for_stamp(false, "street", Duration::from_millis(1), &told, || {
         panic!("no record is named: nothing is stamped, and nothing is looked at")
     })
     .unwrap();
