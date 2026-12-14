@@ -1354,6 +1354,27 @@ pub trait Store: Send + Sync {
     /// writer steps down once it moves past its own.
     fn head_epoch(&self) -> Result<u64>;
 
+    /// The token this store's batches commit under, both parts (M2 3.1);
+    /// absent before it adopted one. A store whose heads carry no
+    /// generation answers its epoch at generation 0.
+    fn token(&self) -> meridian_changes::token::Token {
+        meridian_changes::token::Token {
+            generation: 0,
+            epoch: self.epoch(),
+        }
+    }
+
+    /// Its writer group's head token now, as its database says: what M2
+    /// section 5 rule 5's bound reads past the bound to confirm the token
+    /// held ([`meridian_changes::held::Bound`]). Read as
+    /// [`Store::head_epoch`] is, at generation 0 where the heads carry none.
+    fn head_token(&self) -> Result<meridian_changes::token::Token> {
+        Ok(meridian_changes::token::Token {
+            generation: 0,
+            epoch: self.head_epoch()?,
+        })
+    }
+
     /// Follow the database's timeline (contract v30, stage C; the
     /// resilience spec's section 3): on a new one the epoch raised as a
     /// takeover raises it and adopted, the takeover recorded with that

@@ -439,6 +439,9 @@ pub struct HotStore {
     /// (step 3d): what it held of one is let go once its ranges changed
     /// group since, as another group may have written it meanwhile.
     held_at: Mutex<HashMap<String, u64>>,
+    /// M2 section 5 rule 5's bound on a writer's held copy
+    /// ([`HotStore::held_to`]); unset, as a reader's, unbounded.
+    bound: std::sync::OnceLock<meridian_changes::held::Bound>,
     /// The listing's counts, each read one at a time ([`Count`]), and one
     /// of them at a time ([`Turn`]).
     counts_turn: Arc<Turn>,
@@ -506,6 +509,7 @@ impl HotStore {
             wake: Condvar::new(),
             groups: std::sync::RwLock::new(meridian_changes::groups::Groups::one()),
             held_at: Mutex::new(HashMap::new()),
+            bound: std::sync::OnceLock::new(),
             counts_turn: Arc::new(Turn::default()),
             unconverted: Arc::new(Count::new("unconverted")),
             closed_day: Arc::new(Count::new("closed-day")),
@@ -517,6 +521,43 @@ impl HotStore {
             .spawn(move || Self::load_forever(held))
             .expect("a thread for the hot layer's loader");
         hot
+    }
+
+    /// Hold this writer's copy to M2 section 5 rule 5's bound, its seat's
+    /// over its own database: its latest rows and listings answer from
+    /// memory only while that database confirmed its token within one lease
+    /// duration ([`meridian_changes::held::Bound`]); each commit through it
+    /// confirms. A reader member's layer is never held to one (rules 6 and
+    /// 7). Set once; a second is ignored.
+    pub fn held_to(&self, bound: meridian_changes::held::Bound) {
+        let _ = self.bound.set(bound);
+    }
+
+    /// How many reads of its seat's head the bound made.
+    pub fn head_reads(&self) -> u64 {
+        self.bound
+            .get()
+            .map_or(0, meridian_changes::held::Bound::head_reads)
+    }
+
+    /// Taken before a commit is sent: what it confirms if it is admitted.
+    fn sending(&self) -> Option<meridian_changes::held::Sending> {
+        self.bound.get().map(meridian_changes::held::Bound::sending)
+    }
+
+    /// A commit sent at `sending` was admitted at this writer's database.
+    fn confirmed(&self, sending: Option<meridian_changes::held::Sending>) {
+        if let (Some(bound), Some(sending)) = (self.bound.get(), sending) {
+            bound.confirmed(sending);
+        }
+    }
+
+    /// The last check before an answer from memory: within the bound, if
+    /// held to one.
+    fn answers_from_memory(&self) -> bool {
+        self.bound
+            .get()
+            .is_none_or(meridian_changes::held::Bound::answers_from_memory)
     }
 
     fn layer(&self) -> std::sync::MutexGuard<'_, Layer> {
@@ -831,9 +872,8 @@ impl HotStore {
         self.counts_changed();
     }
 
-    /// The latest now, from memory where every key asked is held.
-    ///
-    /// INTERIM(v32): a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
+    /// The latest now, from memory where every key asked is held. Its caller
+    /// asks [`HotStore::answers_from_memory`] last, before it answers.
     fn latest_from_memory(&self, query: &Query) -> Option<Vec<Observation>> {
         let code = query.data_type.code();
         let mut layer = self.layer();
@@ -902,7 +942,9 @@ impl HotStore {
 
 impl Store for HotStore {
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
+        let sending = self.sending();
         let done = self.inner.record(dataset, rows, now_ns)?;
+        self.confirmed(sending);
         self.committed(dataset, &done.rows);
         Ok(done)
     }
@@ -914,7 +956,11 @@ impl Store for HotStore {
         shards: &[Option<crate::store::ShardStamp>],
         now_ns: i64,
     ) -> Vec<Result<Recorded>> {
+        let sending = self.sending();
         let done = self.inner.record_parts(dataset, parts, shards, now_ns);
+        if done.iter().any(std::result::Result::is_ok) {
+            self.confirmed(sending);
+        }
         // Held in the parts' order, as they were numbered.
         for part in done.iter().flatten() {
             self.committed(dataset, &part.rows);
@@ -1087,8 +1133,10 @@ impl Store for HotStore {
     fn read(&self, query: &Query) -> Result<Vec<Observation>> {
         if answers_latest(query) && self.holds(&query.datasets) {
             if let Some(rows) = self.latest_from_memory(query) {
-                noted::memory("latest");
-                return Ok(rows);
+                if self.answers_from_memory() {
+                    noted::memory("latest");
+                    return Ok(rows);
+                }
             }
         }
         noted::record();
@@ -1102,11 +1150,13 @@ impl Store for HotStore {
     ) -> Result<()> {
         if answers_latest(query) && self.holds(&query.datasets) {
             if let Some(rows) = self.latest_from_memory(query) {
-                noted::memory("latest");
-                for row in rows {
-                    each(row)?;
+                if self.answers_from_memory() {
+                    noted::memory("latest");
+                    for row in rows {
+                        each(row)?;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
         }
         noted::record();
@@ -1132,8 +1182,10 @@ impl Store for HotStore {
     ) -> Result<Vec<Listed>> {
         if as_of_ns == 0 && self.holds(datasets) {
             if let Some(listed) = self.listing_from_memory(datasets, subjects) {
-                noted::memory("listings");
-                return Ok(listed);
+                if self.answers_from_memory() {
+                    noted::memory("listings");
+                    return Ok(listed);
+                }
             }
         }
         noted::record();
@@ -1352,6 +1404,14 @@ impl Store for HotStore {
 
     fn head_epoch(&self) -> Result<u64> {
         self.inner.head_epoch()
+    }
+
+    fn token(&self) -> meridian_changes::token::Token {
+        self.inner.token()
+    }
+
+    fn head_token(&self) -> Result<meridian_changes::token::Token> {
+        self.inner.head_token()
     }
 
     fn read_changes(

@@ -5931,6 +5931,33 @@ impl Store for PostgresStore {
         self.follow_on(&mut conn)
     }
 
+    fn token(&self) -> meridian_changes::token::Token {
+        self.fence.token()
+    }
+
+    fn head_token(&self) -> Result<meridian_changes::token::Token> {
+        let mut conn = self.conn()?;
+        let row = if self.groups.holds_control() {
+            conn.query_opt(
+                "SELECT generation, epoch FROM lake_change_head WHERE partition = 'control'",
+                &[],
+            )
+        } else {
+            // A group past the first: its own row's (step 3d).
+            conn.query_opt(
+                "SELECT generation, epoch FROM lake_writer_group WHERE writer_group = $1",
+                &[&(self.groups.mine() as i32)],
+            )
+        }
+        .map_err(unavailable)?;
+        let Some(row) = row else {
+            return Ok(meridian_changes::token::Token::default());
+        };
+        meridian_changes::token::Token::from_stored(row.get(0), row.get(1)).map_err(|bad| {
+            StoreError::Unavailable(format!("the head's token does not read: {bad}"))
+        })
+    }
+
     fn head_epoch(&self) -> Result<u64> {
         let mut conn = self.conn()?;
         if !self.groups.holds_control() {

@@ -243,6 +243,18 @@ fn run() -> Result<(), String> {
     meridian_changes::set_origin(&var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default());
     meridian_changes::set_clock(clock());
     let member = meridian_member::member::Member::from_env("lake", Some("lake"))?;
+    // M2 section 5 rule 5's bound (P-7 (b)): a writer's latest rows and
+    // listings answer from memory only while its database confirmed its
+    // token within one lease duration; a reader's never are held to it.
+    if !member.is_reader() {
+        let (held, head) = (Arc::clone(&record), Arc::clone(&record));
+        hot.held_to(meridian_changes::held::Bound::new(
+            clock(),
+            meridian_member::member::seen_every_and_within().1,
+            move || held.token(),
+            move || head.head_token().map_err(|failed| failed.to_string()),
+        ));
+    }
     // A reader's record-read replica, made before the runtime and held here,
     // as the primary is, so its blocking client closes its connections after
     // the runtime has stopped, never on its worker (contract v30, stage D;

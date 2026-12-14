@@ -1263,3 +1263,94 @@ fn a_layer_restarted_after_restatements_applied_in_place_answers_the_same() {
     assert_eq!(versions(&after, &query), (vec![3], (true, "latest")));
     assert_eq!(answer(&*after, &query), answer(&*record, &query));
 }
+
+/// The bound of a writer's held copy: one lease duration (6 s) on a manual
+/// clock, the member holding [`HELD`] and its database's head read from
+/// `head`.
+fn held_to_a_bound(
+    hot: &HotStore,
+    head: Arc<std::sync::Mutex<meridian_changes::token::Token>>,
+) -> Arc<ManualClock> {
+    let clock = Arc::new(ManualClock::at(NOW));
+    hot.held_to(meridian_changes::held::Bound::new(
+        clock.clone() as Arc<dyn Clock>,
+        std::time::Duration::from_secs(6),
+        || HELD,
+        move || Ok(*head.lock().unwrap()),
+    ));
+    clock
+}
+
+const HELD: meridian_changes::token::Token = meridian_changes::token::Token {
+    generation: 1,
+    epoch: 5,
+};
+
+/// M2 section 5 rule 5's bound (P-7 (b)): a writer's held latest rows answer
+/// from memory only within one lease duration of its database's last
+/// confirmation, a commit of its seat, counted from when it was sent. A raise
+/// elsewhere, then the bound passing: the read goes to the record, which
+/// answers the new owner's row, where the held copy answered the deposed
+/// writer's without limit.
+#[test]
+fn a_deposed_writers_held_rows_answer_from_memory_only_within_a_lease_duration_of_its_last_commit()
+{
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let head = Arc::new(std::sync::Mutex::new(HELD));
+    let clock = held_to_a_bound(&hot, head.clone());
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query), (vec![1], (false, "record")));
+    hot.load_wanted();
+    assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")), "held");
+
+    // Another takes the seat and raises the head; the deposed writer, cut
+    // off, has heard of none of it. The new owner writes.
+    *head.lock().unwrap() = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 9,
+    };
+    record
+        .record(LIVE, vec![quote_of(BTC, "b", NOW + 1, "101")], NOW + 1)
+        .unwrap();
+    clock.advance(6_000_000_000 - 1);
+    assert_eq!(
+        versions(&hot, &query),
+        (vec![1], (true, "latest")),
+        "within one lease duration of its commit's send: the old token's answer, M2 6.3's limit"
+    );
+    clock.advance(1);
+    assert_eq!(
+        versions(&hot, &query).1,
+        (false, "record"),
+        "past it, its head raised: the record's answer"
+    );
+    assert_eq!(
+        answer(&*hot, &query),
+        answer(&*record, &query),
+        "the new owner's row in it"
+    );
+}
+
+/// An idle owner that nobody deposed: past the bound, one read of its head
+/// showing the token it holds confirms it, and memory answers again, with
+/// at most one head read per lease duration.
+#[test]
+fn an_idle_writer_past_the_bound_reads_its_head_once_and_answers_from_memory_again() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let head = Arc::new(std::sync::Mutex::new(HELD));
+    let clock = held_to_a_bound(&hot, head);
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query), (vec![1], (false, "record")));
+    hot.load_wanted();
+    clock.advance(60_000_000_000);
+    for _ in 0..3 {
+        assert_eq!(versions(&hot, &query), (vec![1], (true, "latest")));
+    }
+    assert_eq!(hot.head_reads(), 1, "one head read confirmed it");
+}
