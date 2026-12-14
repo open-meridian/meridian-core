@@ -85,6 +85,9 @@
 //!   reverted record names it holder of a seat whose new holder committed
 //!   under the lost take. M2 does not say an act reads within its seat's
 //!   group (4.1's "makes the group's hot layer exclusive" presumes it).
+//! - A move's target head first made after a restore (the backup taken
+//!   between let-go and the copy) is not stamped by 3a: no row existed. The
+//!   model gives it the copier's generation, epoch 0; M2 names no token.
 //! - Between a control-database failover and its 6.4 raise, a member
 //!   serves on the lost tail's assignment (a switch the reverted record
 //!   does not have): an open head where the record does not name it. I10
@@ -399,6 +402,7 @@ pub enum Action {
     Commit(u8, u8),
     Intent(u8, u8, Outcome),
     LetGo(u8, u8),
+    Copy(u8),
     Switch(u8, u8, Outcome),
     Abort(u8, u8, Outcome),
     Crash(u8, u8),
@@ -818,6 +822,40 @@ impl Ownership {
                 w.members[mi].held[ii] = None;
                 w.members[mi].fold[ii] = None;
             }
+            Action::Copy(item) => {
+                // 4.2 step 3 and open line 10.6: the target copies through N
+                // and makes its head, let go (admitting nothing) until it
+                // opens at step 5; an abort leaves it so; a restore stamps it.
+                let ii = item as usize;
+                let a = w.record.items[ii];
+                let Row::Moving { db, .. } = a.row else {
+                    return false;
+                };
+                let source = w.dbs[a.db as usize].heads[ii];
+                if source.state != State::LetGo
+                    || w.dbs[a.db as usize].silent
+                    || w.dbs[db as usize].silent
+                {
+                    return false;
+                }
+                // A head first made after a restore takes the generation the
+                // copy runs under, epoch 0, as 3a's stamp would have (a
+                // reading: M2 names no token for it).
+                let floor = Token {
+                    generation: w.record.generation,
+                    epoch: 0,
+                };
+                let target = &mut w.dbs[db as usize].heads[ii];
+                if target.state == State::Open {
+                    return false;
+                }
+                *target = Head {
+                    state: State::LetGo,
+                    token: target.token.max(floor),
+                    chain: source.chain,
+                    writer: None,
+                };
+            }
             Action::Switch(m, item, outcome) => {
                 let ii = item as usize;
                 if !self.mover(w, m) {
@@ -828,10 +866,16 @@ impl Ownership {
                     return false;
                 };
                 let source = w.dbs[a.db as usize].heads[ii];
+                let target = w.dbs[db as usize].heads[ii];
                 let ready = match design {
                     Design::TargetFirst => true,
-                    Design::PointerFirst => w.dbs[db as usize].heads[ii].state == State::Open,
-                    _ => source.state == State::LetGo,
+                    Design::PointerFirst => target.state == State::Open,
+                    // Let go, and copied through N (steps 2 and 3).
+                    _ => {
+                        source.state == State::LetGo
+                            && target.state == State::LetGo
+                            && target.chain == source.chain
+                    }
                 };
                 if !ready || w.dbs[0].silent || w.dbs[1].silent {
                     return false;
@@ -1372,6 +1416,9 @@ impl Model for Ownership {
             for item in 0..ITEMS as u8 {
                 actions.push(Action::Commit(m, item));
                 actions.push(Action::LetGo(m, item));
+                if m == 0 {
+                    actions.push(Action::Copy(item));
+                }
                 for o in outcomes {
                     actions.push(Action::Intent(m, item, o));
                     actions.push(Action::Switch(m, item, o));

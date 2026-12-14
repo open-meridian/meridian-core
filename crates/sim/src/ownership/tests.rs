@@ -172,11 +172,12 @@ fn lost_move() -> Scope {
     )
 }
 
-/// A backup and a restore to it (4.7), with a commit on either side.
+/// A backup and a restore to it (4.7), with a commit on either side and a
+/// move (its target's step-3 head stamped).
 fn restore() -> Scope {
     let pr = Budget {
-        takes: 1,
         commits: 1,
+        moves: 1,
         backups: 1,
         restores: 1,
         ..NONE
@@ -186,9 +187,8 @@ fn restore() -> Scope {
         false,
         pr,
         Budget {
-            takes: 2,
+            takes: 1,
             commits: 2,
-            moves: 1,
             ..pr
         },
     )

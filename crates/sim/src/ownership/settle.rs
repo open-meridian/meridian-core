@@ -14,7 +14,7 @@ impl Ownership {
     /// feed reads answered, reconcile run, a seat no member believes it
     /// holds taken by a member at fitting counts, a stale-shape member
     /// replaced by the rollout (6.6), each held item served, the source let
-    /// go and the move switched; a move nothing else ends is aborted. Each
+    /// go, the target copied and the move switched; a move nothing else ends is aborted. Each
     /// step is the first of these that changes anything; a bounded run.
     pub(super) fn settle(&self, w: &World) -> World {
         let free = Ownership {
@@ -50,6 +50,9 @@ impl Ownership {
             for item in 0..ITEMS as u8 {
                 steps.push(Action::LetGo(m, item));
             }
+        }
+        for item in 0..ITEMS as u8 {
+            steps.push(Action::Copy(item));
         }
         for m in 0..MEMBERS as u8 {
             for item in 0..ITEMS as u8 {
