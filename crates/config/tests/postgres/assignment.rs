@@ -176,7 +176,11 @@ fn a_pointer_head_where_the_record_names_the_item_stops_the_seed_run_again() {
     meridian_changes::seat::check_seed(&mut record, "bor").expect("its open head was seeded");
     let assigned = assignment::now(&mut record, &p5).unwrap().unwrap();
     assert_eq!(
-        (assigned.writer_group, assigned.database, assigned.token.epoch),
+        (
+            assigned.writer_group,
+            assigned.database,
+            assigned.token.epoch
+        ),
         (0, Some(1), 6)
     );
 }
@@ -280,7 +284,11 @@ fn a_head_naming_another_group_than_the_records_is_kept_and_reported() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        (assigned.writer_group, assigned.database, assigned.token.epoch),
+        (
+            assigned.writer_group,
+            assigned.database,
+            assigned.token.epoch
+        ),
         (0, Some(0), 5)
     );
 }

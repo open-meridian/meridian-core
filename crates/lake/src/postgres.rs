@@ -25,8 +25,8 @@ use meridian_domain::v1::{
 
 mod moves;
 mod seed;
-pub use seed::SeedHeld;
 pub use moves::{RangeTip, Standing, SwitchTimes, Switched};
+pub use seed::SeedHeld;
 
 use crate::memory::{as_of, number, number_parts, served_of};
 use crate::migrations;

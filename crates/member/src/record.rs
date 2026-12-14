@@ -290,11 +290,7 @@ fn seed_store_from_env(
             meridian_changes::assignment::seed_head(&mut client, component, found.database, head)
                 .map_err(|failed| named(&mut client, component, failed))?;
         if let Some(difference) = &seeded.difference {
-            tracing::warn!(
-                component,
-                database = found.database,
-                "{difference}"
-            );
+            tracing::warn!(component, database = found.database, "{difference}");
         }
         tracing::debug!(
             component,

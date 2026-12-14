@@ -176,8 +176,8 @@ fn epochs_in(conn: &mut impl GenericClient, count: u32) -> Result<Vec<(u32, i64)
         .collect();
     let mut seeds = Vec::new();
     for group in 0..count {
-        let groups = meridian_changes::groups::Groups::new(group, count)
-            .map_err(StoreError::Unavailable)?;
+        let groups =
+            meridian_changes::groups::Groups::new(group, count).map_err(StoreError::Unavailable)?;
         let owned: Vec<i64> = ranges
             .iter()
             .filter(|row| owned_in_row(groups, row))

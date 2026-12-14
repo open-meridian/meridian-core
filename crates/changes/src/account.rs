@@ -60,10 +60,7 @@ pub struct Seeded {
 
 /// [`seed`], each account's change row marked backfilled with its open
 /// entry's time as its valid time (M2 2.4, T14).
-pub fn seed_valid_from(
-    client: &mut postgres::Client,
-    placed: &[Placed],
-) -> Result<Seeded, String> {
+pub fn seed_valid_from(client: &mut postgres::Client, placed: &[Placed]) -> Result<Seeded, String> {
     let accounts: Vec<&str> = placed.iter().map(|one| one.account.as_str()).collect();
     let partitions: Vec<&str> = placed.iter().map(|one| one.partition.as_str()).collect();
     let valid: Vec<Option<i64>> = placed.iter().map(|one| one.valid_from_ns).collect();

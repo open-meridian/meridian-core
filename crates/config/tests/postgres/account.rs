@@ -115,16 +115,13 @@ fn the_accounts_seed_is_re_runnable_and_never_guesses_a_partition() {
             ),
         ]
     );
-    for (pairs, said) in [(
-        vec![("ACC-C", "P0"), ("ACC-C", "P1")],
-        "more than one partition",
-    )] {
-        let refused = account::seed(&mut record, &placed(&pairs)).expect_err(said);
-        assert!(
-            refused.starts_with(SEED_REFUSED) && refused.contains(said),
-            "{said}: {refused}"
-        );
-    }
+    let said = "more than one partition";
+    let refused =
+        account::seed(&mut record, &placed(&[("ACC-C", "P0"), ("ACC-C", "P1")])).expect_err(said);
+    assert!(
+        refused.starts_with(SEED_REFUSED) && refused.contains(said),
+        "{said}: {refused}"
+    );
     assert_eq!(last_change(&mut record), seeded, "nothing recorded");
     assert_eq!(account::now(&mut record, "ACC-C").unwrap(), None);
     assert_eq!(
@@ -241,7 +238,10 @@ fn a_seeds_rows_are_marked_backfilled_with_their_valid_time() {
             valid_from_ns: None,
         },
     ];
-    assert_eq!(account::seed_valid_from(&mut record, &placed).unwrap().made, 2);
+    assert_eq!(
+        account::seed_valid_from(&mut record, &placed).unwrap().made,
+        2
+    );
     assert_eq!(account::place(&mut record, "ACC-NEW", "P0").unwrap(), "P0");
     let rows: Vec<(String, String, bool, Option<i64>)> = record
         .query(
