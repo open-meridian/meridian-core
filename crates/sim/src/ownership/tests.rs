@@ -38,6 +38,7 @@ fn scope(name: &'static str, shape_world: bool, pr: Budget, wide_budget: Budget)
         name,
         shape_world,
         honest_lease: false,
+        within_db: false,
         epochs: 15,
         budget: if wide() { wide_budget } else { pr },
     }
@@ -313,6 +314,16 @@ fn stale() -> Scope {
     )
 }
 
+/// `s` with every move within its database (review finding 11): the source's
+/// head is the target's, so only A5's group and epoch see a lost switch.
+fn one_db(s: Scope) -> Scope {
+    Scope {
+        name: Box::leak(format!("{}, one database", s.name).into_boxed_str()),
+        within_db: true,
+        ..s
+    }
+}
+
 /// `s` from one writer group. Under A8 a member takes only its own
 /// group's seat, so a takeover by the other member (a standby) needs one
 /// group: the variants whose fault is a takeover run here.
@@ -487,6 +498,16 @@ fn record_control_twice() {
 #[test]
 fn record_control_twice_one_group() {
     holds(one_group(control_twice()));
+}
+
+#[test]
+fn record_move_one_db() {
+    holds(one_db(moving()));
+}
+
+#[test]
+fn record_lost_move_one_db() {
+    holds(one_db(lost_move()));
 }
 
 #[test]
@@ -687,6 +708,19 @@ fn reading_i9_on_a_head_absent_at_a_restore() {
     );
 }
 
+/// A5: 4.7 step 5 as written ("exactly one open head, where the record
+/// names it") names a move in flight at a 6.4 raise whose source has let
+/// go, in a history where no record commit was lost: I8 is red.
+#[test]
+fn reading_i8_on_a_move_in_flight_at_a_raise() {
+    reading(
+        lost_move(),
+        Amend::ReconcileByRowState,
+        "I8 every move ends",
+        &["Intent", "LetGo", "CtlFailover"],
+    );
+}
+
 /// A7: a lost `moving` commit leaves an item reconcile holds unserved and
 /// named (4.7 step 5); I8 as written ("exactly one open head") is red.
 #[test]
@@ -844,7 +878,6 @@ fn no_held_state_check_is_red() {
 #[test]
 fn the_pointer_first_switch_is_red() {
     planted(Design::PointerFirst, moving(), "I1 record above heads");
-    planted(Design::PointerFirst, moving(), "I8 every move ends");
 }
 
 #[test]

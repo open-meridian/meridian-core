@@ -3,8 +3,7 @@
 
 /// An amendment of M2's text, as ruled for each reading (decisions log
 /// 2026-12-14, "CONSENSUS ... on A1-A8"). Off by default until the design
-/// text lands; on only where a run asks for it. A5 (reconcile by row
-/// state, epoch and group) is not yet in the model.
+/// text lands; on only where a run asks for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Amend {
     /// A1: I9 holds after a restore writes g', and after a 6.4 raise at a
@@ -41,10 +40,17 @@ pub enum Amend {
     /// named (4.7 step 5). A head absent at a restore is not stamped (3a
     /// stamps rows), so an old-generation token would open it.
     AbsentHeadNamed,
+    /// A5: 4.7 step 5 by row state. An item passes when no head is open
+    /// anywhere but where the record names it; an open head there carries
+    /// the row's group, and an epoch within the old generation not above
+    /// the record's; a row with no open head passes, its heads let go or
+    /// unopened. As written: exactly one open head, where the record names
+    /// it.
+    ReconcileByRowState,
 }
 
 impl Amend {
-    pub const ALL: [Amend; 8] = [
+    pub const ALL: [Amend; 9] = [
         Amend::I9AtRaisedHeads,
         Amend::StaleCountsTakeNothing,
         Amend::LoweringRefusedWhileHeld,
@@ -53,6 +59,7 @@ impl Amend {
         Amend::I1I2BeforeRaise,
         Amend::TakeoversPerGrant,
         Amend::AbsentHeadNamed,
+        Amend::ReconcileByRowState,
     ];
 
     pub fn bit(self) -> u16 {

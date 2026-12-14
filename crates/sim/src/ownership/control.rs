@@ -76,10 +76,22 @@ impl Ownership {
         if w.unreconciled & (1 << item) == 0 || !w.answering() || w.dbs.iter().any(|d| d.silent) {
             return false;
         }
-        let named = &w.dbs[w.record.place(ii)].heads[ii];
+        let named = w.dbs[w.record.place(ii)].heads[ii];
         let absent = named.state == State::Absent
             && w.dbs.iter().any(|d| d.heads[ii].state != State::Absent);
-        if w.stray_open(ii) || (self.amended(Amend::AbsentHeadNamed) && absent) {
+        let row = w.record.items[ii];
+        let mismatch = if self.amended(Amend::ReconcileByRowState) {
+            // The token can't see a lost switch after the raise; the epoch
+            // within the old generation and the head's group can (a move
+            // within one database included).
+            let old = named.token.generation < w.record.generation;
+            named.state == State::Open
+                && (named.group.is_some_and(|g| g != row.group)
+                    || (old && named.token.epoch > w.record.token(ii).epoch))
+        } else {
+            named.state != State::Open
+        };
+        if w.stray_open(ii) || mismatch || (self.amended(Amend::AbsentHeadNamed) && absent) {
             // Unserved, named, never guessed (4.7 step 5).
             w.ghost.named |= 1 << item;
         } else {

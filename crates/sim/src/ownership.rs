@@ -184,6 +184,9 @@ pub struct Scope {
     /// The Lease changes hands only on a lapse or a crash (A4), else it
     /// lies (7.4): any member may take any seat at any time.
     pub honest_lease: bool,
+    /// Moves stay within their database (4.2: "and perhaps database"),
+    /// else each changes database too.
+    pub within_db: bool,
     pub budget: Budget,
     /// The sequence's ceiling for the run.
     pub epochs: u8,
@@ -308,6 +311,8 @@ pub struct Head {
     pub token: Token,
     pub chain: u8,
     pub writer: Option<u8>,
+    /// The group its writer raised or opened it for (A5 compares it).
+    pub group: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -440,7 +445,9 @@ pub enum Action {
     Refresh(u8),
     Serve(u8, u8),
     Commit(u8, u8),
-    Intent(u8, u8, Outcome),
+    /// A move's intent; to the other database, or within the same one
+    /// (4.2: "and perhaps database").
+    Intent(u8, u8, Outcome, bool),
     LetGo(u8, u8),
     Copy(u8),
     Switch(u8, u8, Outcome),
@@ -617,6 +624,7 @@ impl Ownership {
                 token,
                 chain: 0,
                 writer: Some(holder),
+                group: Some(group),
             };
             let m = &mut members[holder as usize];
             m.held[item] = Some(Held {
@@ -833,7 +841,7 @@ impl Ownership {
             }
             Action::Serve(m, db) => return self.serve(w, m, db),
             Action::Commit(m, item) => return self.commit(w, m, item),
-            Action::Intent(m, item, outcome) => {
+            Action::Intent(m, item, outcome, cross) => {
                 let ii = item as usize;
                 if !self.mover(w, m) || w.left.moves == 0 {
                     return false;
@@ -858,7 +866,7 @@ impl Ownership {
                 let a = &mut w.record.items[ii];
                 a.row = Row::Moving {
                     group: 1 - a.group,
-                    db: 1 - a.db,
+                    db: if cross { 1 - a.db } else { a.db },
                 };
                 w.committed(before, outcome);
             }
@@ -908,7 +916,8 @@ impl Ownership {
                     epoch: 0,
                 };
                 let target = &mut w.dbs[db as usize].heads[ii];
-                if target.state == State::Open {
+                // Within one database the source's row is the target's.
+                if target.state == State::Open || db == a.db {
                     return false;
                 }
                 *target = Head {
@@ -916,6 +925,7 @@ impl Ownership {
                     token: target.token.max(floor),
                     chain: source.chain,
                     writer: None,
+                    group: None,
                 };
             }
             Action::Switch(m, item, outcome) => {
@@ -1122,11 +1132,12 @@ impl Ownership {
                     let s = w.record.seats[g];
                     s.holder.is_some() && s.counts == target
                 });
-                let emptied = w
-                    .record
-                    .items
-                    .iter()
-                    .all(|a| a.group < target && a.row == Row::Open);
+                // Every item out of the groups that go; a move between kept
+                // groups does not hold the hand-over (finding 11).
+                let emptied = w.record.items.iter().all(|a| {
+                    a.group < target
+                        && !matches!(a.row, Row::Moving { group, .. } if group >= target)
+                });
                 if !held || !emptied {
                     return false;
                 }
@@ -1255,6 +1266,7 @@ impl Ownership {
                     let head = &mut w.dbs[di].heads[item];
                     head.token = h.token;
                     head.writer = Some(m);
+                    head.group = Some(h.group);
                     w.head_takes(item, h.token);
                 }
             } else {
@@ -1290,6 +1302,7 @@ impl Ownership {
                     token: h.token,
                     chain,
                     writer: Some(m),
+                    group: Some(h.group),
                 };
                 w.head_takes(item, h.token);
             }
@@ -1370,6 +1383,7 @@ impl Ownership {
         let head = &mut w.dbs[di].heads[ii];
         head.token = h.token;
         head.writer = Some(m);
+        head.group = Some(h.group);
         head.chain |= bit;
         let fold = w.members[mi].fold[ii].get_or_insert(0);
         *fold |= bit;
@@ -1411,7 +1425,7 @@ impl Model for Ownership {
                     actions.push(Action::Copy(item));
                 }
                 for o in outcomes {
-                    actions.push(Action::Intent(m, item, o));
+                    actions.push(Action::Intent(m, item, o, !self.scope.within_db));
                     actions.push(Action::Switch(m, item, o));
                     actions.push(Action::Abort(m, item, o));
                 }
