@@ -832,9 +832,16 @@ fn no_generation_raise_after_a_lost_tail_is_red() {
     );
 }
 
+/// No generation: a survivor holding a token answered before the restore
+/// commits at an unstamped head (I9 by provenance, finding 10).
 #[test]
 fn no_generation_at_all_is_red() {
-    planted(Design::NoGeneration, restore(), "I9 the generation");
+    planted_by(
+        Design::NoGeneration,
+        restore(),
+        "I9 the generation",
+        &["Restore", "Commit"],
+    );
 }
 
 /// Today's member-row `Newer`, planted apart: a member restarted at counts
@@ -878,6 +885,12 @@ fn no_held_state_check_is_red() {
 #[test]
 fn the_pointer_first_switch_is_red() {
     planted(Design::PointerFirst, moving(), "I1 record above heads");
+    planted_by(
+        Design::PointerFirst,
+        moving(),
+        "I8 every move ends",
+        &["Intent", "Serve", "Abort"],
+    );
 }
 
 #[test]
@@ -887,6 +900,13 @@ fn the_target_first_switch_is_red() {
 
 #[test]
 fn a_lost_moving_commit_served_without_reconcile_is_red() {
+    // I10 as written is red at any serve before reconcile (definitional);
+    // I8 is red only through the lost `moving` commit served.
     planted(Design::NoReconcile, lost_move(), "I10 reconcile");
-    planted(Design::NoReconcile, lost_move(), "I8 every move ends");
+    planted_by(
+        Design::NoReconcile,
+        lost_move(),
+        "I8 every move ends",
+        &["Switch", "CtlFailover", "RaiseGeneration", "Serve"],
+    );
 }

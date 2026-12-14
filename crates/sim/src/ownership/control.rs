@@ -53,6 +53,7 @@ impl Ownership {
         // generation anywhere.
         w.ghost.required_generation = generation;
         w.ghost.raised_on_64 = true;
+        w.ghost.era += 1;
         w.ghost.named = 0;
         w.committed(before, outcome);
         true
@@ -143,6 +144,7 @@ impl Ownership {
         w.ghost.required_generation = w.ghost.highest_generation + 1;
         w.ghost.raised_on_64 = false;
         w.ghost.lost = true;
+        w.ghost.era += 1;
         w.ghost.restored = true;
         w.record = record.clone();
         w.standby = None;

@@ -328,6 +328,8 @@ pub struct Held {
     pub db: u8,
     pub group: u8,
     pub served: bool,
+    /// The checker's: the generation change it was answered after (I9).
+    pub era: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -360,6 +362,9 @@ pub struct Ghost {
     pub highest_generation: u8,
     /// I9: the generation a restore must have written.
     pub required_generation: u8,
+    /// I9: restores and 6.4 raises so far; a token answered before the
+    /// last is from an older generation by provenance.
+    pub era: u8,
     /// Whether that generation came from a 6.4 raise (A1).
     pub raised_on_64: bool,
     /// A record commit was lost: a control-database tail, or a restore (A7).
@@ -632,6 +637,7 @@ impl Ownership {
                 db: item as u8,
                 group,
                 served: true,
+                era: 0,
             });
             m.fold[item] = Some(0);
         }
@@ -723,13 +729,14 @@ impl Ownership {
                 continue;
             }
             match held {
-                Some(h) if h.token == token && h.db == db => {}
+                Some(h) if h.token == token && h.db == db && h.era == w.ghost.era => {}
                 _ => {
                     w.members[mi].held[item] = Some(Held {
                         token,
                         db,
                         group,
                         served: false,
+                        era: w.ghost.era,
                     });
                     w.answer(item, token, m);
                 }
@@ -1227,6 +1234,7 @@ impl Ownership {
                     db,
                     group: g,
                     served: false,
+                    era: w.ghost.era,
                 });
                 w.answer(item, token, m);
             }
@@ -1349,7 +1357,9 @@ impl Ownership {
         // under g′ (the plain compare refuses there).
         let raised = head.token.generation >= w.ghost.required_generation;
         let excused = self.amended(Amend::I9AtRaisedHeads) && w.ghost.raised_on_64 && !raised;
-        if h.token.generation < w.ghost.required_generation && !excused {
+        // I9 by provenance (finding 10): a token answered before the last
+        // restore or raise, so a new owner's first commit is never red.
+        if h.era < w.ghost.era && !excused {
             w.ghost.violations |= V_I9;
         }
         if h.token > head.token {
