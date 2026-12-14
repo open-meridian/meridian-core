@@ -62,8 +62,11 @@
 //! Planted variants (7.2), each red where the tests say ([`Design`]).
 //!
 //! Readings for the model's review: where M2's text, read literally, is
-//! red or not checked. The red ones are tests of their own (`known_readings`
-//! in tests.rs): every other invariant green, the named one red.
+//! red or not checked. Each red one has an amendment ([`Amend`]), off
+//! unless a run turns it on: M2 with every amendment holds every invariant
+//! in every scope, and M2 without one is red on its named invariant, the
+//! trace showing the reading's own actions (tests.rs). An amendment is a
+//! candidate reading under review, not M2's text.
 //! - I9 is red on M2's own 6.4 (`control commit`). A 6.4 raise stamps
 //!   nothing (4.7 step 3a: "no store database went back"), so a member
 //!   holding an old-generation token commits on until the re-take raises
@@ -141,6 +144,39 @@ pub enum Design {
     TargetFirst,
     /// A lost `moving` commit served without reconcile (red on I8, I10).
     NoReconcile,
+}
+
+/// An amendment of M2's text, for a reading under review (the readings
+/// above). Off by default; on only where a run asks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Amend {
+    /// Reading (1): I9 after a 6.4 raise speaks of a head once raised under
+    /// g′ (a 6.4 raise stamps nothing, 4.7 step 3a), and after a restore of
+    /// every head, as written.
+    I9AtRaisedHeads,
+    /// Reading (2): a cancel's compare-and-set (4.3 step 3) clears the
+    /// holder of every seat held at counts the new target abandons.
+    CancelClearsStaleSeats,
+    /// Reading (3): a target-count member may also take the seat of a group
+    /// the record still assigns items to (4.3 steps 5 and 8).
+    LoweringKeepsTheGoingSeat,
+}
+
+impl Amend {
+    pub const ALL: [Amend; 3] = [
+        Amend::I9AtRaisedHeads,
+        Amend::CancelClearsStaleSeats,
+        Amend::LoweringKeepsTheGoingSeat,
+    ];
+
+    pub fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    /// Every amendment on.
+    pub fn all() -> u8 {
+        Self::ALL.iter().fold(0, |b, a| b | a.bit())
+    }
 }
 
 /// The bounds of one exhaustive run.
@@ -318,6 +354,8 @@ pub struct Ghost {
     pub highest_generation: u8,
     /// I9: the generation a restore must have written.
     pub required_generation: u8,
+    /// Whether that generation came from a 6.4 raise (reading (1)).
+    pub raised_on_64: bool,
     /// The shape number last seen, by generation (I5).
     pub shape_seen: (u8, u8),
     /// Items reconcile found mismatched, named (4.7 step 5).
@@ -402,6 +440,8 @@ pub enum Action {
 pub struct Ownership {
     pub design: Design,
     pub scope: Scope,
+    /// The amendments on ([`Amend::bit`]); none is M2 as written.
+    pub amends: u8,
 }
 
 impl World {
@@ -677,9 +717,7 @@ impl Ownership {
                 }
                 w.members[mi].read[gi] = None;
                 let counts = w.members[mi].counts;
-                let shape = w.record.shape;
-                let fits = (counts == shape.current && g < shape.current)
-                    || (shape.target == Some(counts) && g < counts);
+                let fits = self.fits(w, counts, g);
                 if w.record.seats[gi] != read || (design != Design::CountTakes && !fits) {
                     // Refused: it reads again and decides again (2.3).
                     return true;
@@ -894,6 +932,7 @@ impl Ownership {
                 // I9, as written: after g' is written, no commit under a
                 // lower generation anywhere (the checker's own number).
                 w.ghost.required_generation = w.ghost.highest_generation + 1;
+                w.ghost.raised_on_64 = true;
                 let generation = w.record.generation.max(w.floor) + 1;
                 w.record.generation = generation;
                 w.floor = w.floor.max(generation);
@@ -946,6 +985,7 @@ impl Ownership {
                 // The checker's own number: one above every generation the
                 // record has held (4.7 step 2).
                 w.ghost.required_generation = w.ghost.highest_generation + 1;
+                w.ghost.raised_on_64 = false;
                 w.record = backup.record.clone();
                 w.standby = None;
                 w.new_timeline = false;
@@ -1036,6 +1076,13 @@ impl Ownership {
                 // A cancel is the old counts as a new, higher-numbered target.
                 w.record.shape.number += 1;
                 w.record.shape.target = Some(count);
+                if self.amended(Amend::CancelClearsStaleSeats) {
+                    for seat in &mut w.record.seats {
+                        if seat.counts != shape.current && seat.counts != count {
+                            seat.holder = None;
+                        }
+                    }
+                }
                 w.committed(before, Outcome::Won);
             }
             Action::HandOver => {
@@ -1075,6 +1122,24 @@ impl Ownership {
             w.left.not_known -= 1;
         }
         true
+    }
+
+    pub fn amended(&self, a: Amend) -> bool {
+        self.amends & a.bit() != 0
+    }
+
+    /// 4.3 step 5: may a member started at `counts` take seat `g`? At the
+    /// current counts, a seat of the current shape; at the target's, any
+    /// seat of the target shape (and, amended, a going group's seat while
+    /// the record still assigns it items).
+    pub(super) fn fits(&self, w: &World, counts: u8, g: u8) -> bool {
+        let shape = w.record.shape;
+        let target = shape.target == Some(counts);
+        (counts == shape.current && g < shape.current)
+            || (target && g < counts)
+            || (target
+                && self.amended(Amend::LoweringKeepsTheGoingSeat)
+                && w.record.items.iter().any(|a| a.group == g))
     }
 
     /// The mover: a member that believes it holds group 0's seat (4.2).
@@ -1233,7 +1298,11 @@ impl Ownership {
         if h.token.index() > top {
             w.ghost.violations |= V_I2;
         }
-        if h.token.generation < w.ghost.required_generation {
+        // Reading (1), amended: after a 6.4 raise, only at a head raised
+        // under g′ (the plain compare refuses there).
+        let raised = head.token.generation >= w.ghost.required_generation;
+        let excused = self.amended(Amend::I9AtRaisedHeads) && w.ghost.raised_on_64 && !raised;
+        if h.token.generation < w.ghost.required_generation && !excused {
             w.ghost.violations |= V_I9;
         }
         if h.token > head.token {

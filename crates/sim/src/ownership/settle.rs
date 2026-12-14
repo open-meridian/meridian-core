@@ -19,6 +19,7 @@ impl Ownership {
     pub(super) fn settle(&self, w: &World) -> World {
         let free = Ownership {
             design: self.design,
+            amends: self.amends,
             scope: Scope {
                 epochs: self.scope.epochs + SETTLE_EPOCHS,
                 ..self.scope
@@ -92,7 +93,6 @@ impl Ownership {
     /// A seat no member believes it holds, nor waits to read back, taken
     /// (read, then won) by the first member at counts that fit it.
     fn take_free_seat(&self, w: &World) -> Option<World> {
-        let shape = w.record.shape;
         (0..GROUPS as u8).find_map(|g| {
             let claimed = w
                 .members
@@ -103,9 +103,7 @@ impl Ownership {
             }
             (0..MEMBERS as u8).find_map(|m| {
                 let counts = w.members[m as usize].counts;
-                let fits = (counts == shape.current && g < shape.current)
-                    || (shape.target == Some(counts) && g < counts);
-                if !fits || w.members[m as usize].pending.is_some() {
+                if !self.fits(w, counts, g) || w.members[m as usize].pending.is_some() {
                     return None;
                 }
                 let read = self

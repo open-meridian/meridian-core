@@ -1,7 +1,8 @@
-//! The `ownership` model's runs: M2 as written holds every invariant in
-//! each scope, but for its named readings (`known_readings`); and each
-//! planted variant is red on its own invariant in a scope where M2 as
-//! written holds it.
+//! The `ownership` model's runs: M2 with every amendment under review
+//! holds every invariant in each scope; M2 without one amendment is red on
+//! that reading's invariant, its trace showing the reading's actions; and
+//! each planted variant is red on its own invariant in a scope where M2
+//! holds it.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -274,78 +275,90 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get())
 }
 
-/// M2 as written in `scope`: no invariant broken on any interleaving.
-fn holds(scope: Scope) {
+/// One breadth-first run, to the end or until `until` is found.
+fn run(
+    design: Design,
+    scope: Scope,
+    amends: u8,
+    until: Option<&'static str>,
+) -> impl Checker<Ownership> {
     let start = Instant::now();
     let checker = Ownership {
-        design: Design::Record,
+        design,
         scope,
+        amends,
     }
     .checker()
-    .threads(threads())
-    .finish_when(HasDiscoveries::AnyFailures)
+    .threads(threads());
+    let checker = match until {
+        Some(p) => checker.finish_when(HasDiscoveries::AnyOf(BTreeSet::from([p]))),
+        None => checker.finish_when(HasDiscoveries::AnyFailures),
+    }
     .spawn_bfs()
     .join();
     eprintln!(
-        "ownership Record, {}: {} states ({} unique), depth {}, {:.1?}",
+        "ownership {design:?} amends {amends:#05b}, {}: {} states ({} unique), depth {}, {:.1?}",
         scope.name,
         checker.state_count(),
         checker.unique_state_count(),
         checker.max_depth(),
         start.elapsed()
     );
-    checker.assert_properties();
+    checker
 }
 
-/// M2 as written in `scope`, where its own text, read literally, breaks
-/// each named property: every other invariant holds on every
-/// interleaving, and each named one is red, its trace printed. Not
-/// silenced: the day M2 changes so that one holds, this test fails and its
-/// reading is struck.
-fn known_readings(scope: Scope, readings: &[(&'static str, &str)]) {
-    let start = Instant::now();
-    let checker = Ownership {
-        design: Design::Record,
-        scope,
-    }
-    .checker()
-    .threads(threads())
-    .spawn_bfs()
-    .join();
-    eprintln!(
-        "ownership Record, {}: {} states ({} unique), depth {}, {:.1?}",
-        scope.name,
-        checker.state_count(),
-        checker.unique_state_count(),
-        checker.max_depth(),
-        start.elapsed()
-    );
-    let mut found = checker.discoveries();
-    for &(property, reading) in readings {
-        let path = found.remove(property).unwrap_or_else(|| {
-            panic!(
-                "{property} holds in {}: strike the reading ({reading})",
-                scope.name
-            )
-        });
-        eprintln!(
-            "known reading, {property} ({reading}): {}",
-            trace(path.into_actions())
-        );
-    }
-    let others: Vec<_> = found
+/// M2 in `scope`, with every amendment under review: no invariant broken
+/// on any interleaving. Each invariant is checked whole; no reading
+/// removes one.
+fn holds(scope: Scope) {
+    let checker = run(Design::Record, scope, Amend::all(), None);
+    let found: Vec<_> = checker
+        .discoveries()
         .into_iter()
-        .map(|(name, path)| format!("{name}: {}", trace(path.into_actions())))
+        .map(|(name, path)| format!("{name}: {}", trace(&path.into_actions())))
         .collect();
     assert!(
-        others.is_empty(),
-        "M2 as written red in {}:\n{}",
+        found.is_empty(),
+        "M2 red in {}:\n{}",
         scope.name,
-        others.join("\n")
+        found.join("\n")
     );
 }
 
-fn trace(actions: Vec<Action>) -> String {
+/// A reading: M2 with every amendment but `amend` is red on `property` in
+/// `scope`, and the red trace holds `shows` in order (each the start of an
+/// action's name). The day M2 changes so
+/// that it holds, this test fails and its reading is struck.
+fn reading(scope: Scope, amend: Amend, property: &'static str, shows: &[&str]) {
+    let checker = run(
+        Design::Record,
+        scope,
+        Amend::all() & !amend.bit(),
+        Some(property),
+    );
+    let path = checker.discovery(property).unwrap_or_else(|| {
+        panic!(
+            "{property} holds in {} without {amend:?}: strike the reading",
+            scope.name
+        )
+    });
+    let actions = path.into_actions();
+    eprintln!("reading {amend:?}, {property}: {}", trace(&actions));
+    assert!(
+        shown(&actions, shows),
+        "{property} red in {} without {amend:?}, but not by the reading ({shows:?}): {}",
+        scope.name,
+        trace(&actions)
+    );
+}
+
+/// `shows` in order in `actions`.
+fn shown(actions: &[Action], shows: &[&str]) -> bool {
+    let mut names = actions.iter().map(|a| format!("{a:?}"));
+    shows.iter().all(|want| names.any(|n| n.starts_with(want)))
+}
+
+fn trace(actions: &[Action]) -> String {
     actions
         .iter()
         .map(|a| format!("{a:?}"))
@@ -374,21 +387,13 @@ fn record_control() {
 }
 
 #[test]
-fn record_lost_move() {
-    holds(lost_move());
+fn record_control_commit() {
+    holds(control_commit());
 }
 
-/// I9 read literally is red on M2's own 6.4: the raise stamps nothing, so
-/// an old-generation holder commits on until its head is raised.
 #[test]
-fn record_control_commit_with_the_i9_reading() {
-    known_readings(
-        control_commit(),
-        &[(
-            "I9 the generation",
-            "M2 6.4 raises the generation and stamps nothing (4.7 step 3a); 4.7 step 4's refusal rests on the stamp",
-        )],
-    );
+fn record_lost_move() {
+    holds(lost_move());
 }
 
 #[test]
@@ -406,29 +411,9 @@ fn record_timeline() {
     holds(timeline());
 }
 
-/// Two readings of 4.3, each red read literally. I5: a member at the
-/// target counts takes a seat of the target shape (step 5), the rollback
-/// writes the old counts as the new target (step 3), and the member owns
-/// that seat's items at counts neither current nor target until the
-/// rollout replaces it (6.6). I8: a lowering (step 8) written after the
-/// group that goes was handed an item, its last current-count member
-/// restarted at the target counts: no member may take that group's seat
-/// (step 5), so the item's head is never opened again.
 #[test]
-fn record_shape_with_the_i5_and_i8_readings() {
-    known_readings(
-        shape(),
-        &[
-            (
-                "I5 shape order",
-                "a cancel (4.3 step 3) leaves a target-count member holding a seat it took (step 5)",
-            ),
-            (
-                "I8 every move ends",
-                "a lowering (4.3 step 8) with no current-count member left for the group that goes (step 5)",
-            ),
-        ],
-    );
+fn record_shape() {
+    holds(shape());
 }
 
 #[test]
@@ -436,26 +421,60 @@ fn record_stale() {
     holds(stale());
 }
 
-/// A planted variant, run until it breaks `invariant`.
-fn planted(design: Design, scope: Scope, invariant: &'static str) {
-    let start = Instant::now();
-    let checker = Ownership { design, scope }
-        .checker()
-        .threads(threads())
-        .finish_when(HasDiscoveries::AnyOf(BTreeSet::from([invariant])))
-        .spawn_bfs()
-        .join();
-    let found = checker.discovery(invariant);
-    eprintln!(
-        "ownership {design:?}, {}: {} after {} states, {:.1?}",
-        scope.name,
-        if found.is_some() { "red" } else { "GREEN" },
-        checker.unique_state_count(),
-        start.elapsed()
+/// Reading (1): I9 as written is red on M2's own 6.4. The raise stamps
+/// nothing (4.7 step 3a), so a member holding an old-generation token
+/// commits on until a re-take raises its head; 4.7 step 4's refusal rests
+/// on the stamp.
+#[test]
+fn reading_i9_on_a_64_raise() {
+    reading(
+        control_commit(),
+        Amend::I9AtRaisedHeads,
+        "I9 the generation",
+        &["CtlFailover", "RaiseGeneration", "Commit"],
     );
-    let path =
-        found.unwrap_or_else(|| panic!("{design:?} not red on {invariant} in {}", scope.name));
-    eprintln!("{}", trace(path.into_actions()));
+}
+
+/// Reading (2): a member at the target counts takes a seat of the target
+/// shape (4.3 step 5), the rollback writes the old counts as the new
+/// target (step 3), and it holds that seat at counts neither current nor
+/// target until the rollout replaces it (6.6).
+#[test]
+fn reading_i5_on_a_cancel() {
+    reading(
+        shape(),
+        Amend::CancelClearsStaleSeats,
+        "I5 shape order",
+        &["SetTarget(2)", "TakeSeat", "SetTarget(1)"],
+    );
+}
+
+/// Reading (3): a lowering (4.3 step 8) written after a move toward the
+/// group that goes, its current-count members restarted at the target
+/// counts: the move ends in that group (4.2; 10.9 moves it again only from
+/// there), and no member may take its seat (step 5), so the item's head is
+/// never opened again.
+#[test]
+fn reading_i8_on_a_lowering() {
+    reading(
+        shape(),
+        Amend::LoweringKeepsTheGoingSeat,
+        "I8 every move ends",
+        &["SetTarget(2)", "HandOver", "Intent", "SetTarget(1)"],
+    );
+}
+
+/// A planted variant, run until it breaks `invariant`, with every
+/// amendment on (so no reading can be its red).
+fn planted(design: Design, scope: Scope, invariant: &'static str) {
+    let checker = run(design, scope, Amend::all(), Some(invariant));
+    let path = checker
+        .discovery(invariant)
+        .unwrap_or_else(|| panic!("{design:?} not red on {invariant} in {}", scope.name));
+    eprintln!(
+        "{design:?} red on {invariant}: {}",
+        trace(&path.into_actions())
+    );
 }
 
 #[test]
