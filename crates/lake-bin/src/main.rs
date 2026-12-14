@@ -108,6 +108,7 @@ fn run() -> Result<(), String> {
                     Ok(meridian_member::record::Found {
                         epochs: held.epochs,
                         heads: held.heads,
+                        shards: held.shards,
                         ..Default::default()
                     })
                 })?;

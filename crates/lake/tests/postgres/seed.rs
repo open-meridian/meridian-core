@@ -157,3 +157,27 @@ fn the_lake_seed_reads_its_database_as_one_snapshot() {
         held.epochs
     );
 }
+
+/// M2 2.4, 2.5 ("shard fences included"; ruled 2026-12-14): the lake's
+/// shard fences are read for the seed, each (instance, shard) and its epoch.
+#[test]
+fn the_lake_seed_reads_its_shard_fences() {
+    let (fenced_url, store) = isolated("lake_seed_shards");
+    postgres::Client::connect(&fenced_url, postgres::NoTls)
+        .unwrap()
+        .batch_execute(
+            "INSERT INTO lake_shard_fence (instance, shard, epoch) VALUES ('plugin-x', 1, 9)",
+        )
+        .unwrap();
+    let fences = vec![seat::ShardFence {
+        instance: "plugin-x".into(),
+        shard: 1,
+        epoch: 9,
+    }];
+    assert_eq!(store.seed_shards().unwrap(), fences);
+    assert_eq!(
+        store.seed_held(1, 0, 1).unwrap().shards,
+        fences,
+        "the migrate reads them in the seed's one snapshot"
+    );
+}

@@ -480,3 +480,70 @@ fn an_upgrade_from_v31_takes_the_greatest_epoch_and_refuses_a_pointer_alone_by_n
         "{refused}"
     );
 }
+
+/// M2 2.4, 2.5 ("the per-group epoch tables and shard fences included";
+/// ruled 2026-12-14): each database's shard fences are read for the seed,
+/// and the record's shard row takes the greatest across databases, its
+/// sequence past it, so a take through the record never mints at or below
+/// a fence the book keeps.
+#[test]
+fn the_seed_takes_each_shard_fence_at_its_greatest_across_databases() {
+    let (zero_url, zero) = isolated();
+    let (one_url, one) = isolated();
+    plant(
+        &zero_url,
+        "INSERT INTO book_shard_fence (instance, shard, epoch) VALUES ('plugin-x', 3, 12),
+                                                                     ('plugin-y', 0, 5)",
+    );
+    plant(
+        &one_url,
+        "INSERT INTO book_shard_fence (instance, shard, epoch) VALUES ('plugin-x', 3, 40)",
+    );
+    assert_eq!(
+        zero.seed_shards().unwrap(),
+        vec![
+            seat::ShardFence {
+                instance: "plugin-x".into(),
+                shard: 3,
+                epoch: 12
+            },
+            seat::ShardFence {
+                instance: "plugin-y".into(),
+                shard: 0,
+                epoch: 5
+            },
+        ]
+    );
+    let record_url = Scratch::ownership_record(
+        &url(),
+        &unique("bor_seed_shards").to_lowercase().replace('-', "_"),
+    );
+    let mut record = record_client(&record_url);
+    // As the migrate reads them: in the seed's one snapshot.
+    for store in [&one, &zero] {
+        for fence in store.seed_held(1, 0, 1).unwrap().shards {
+            seat::seed_shard(&mut record, &fence.instance, fence.shard, fence.epoch, None).unwrap();
+        }
+    }
+    let rows: Vec<(String, i32, i64)> = record
+        .query(
+            "SELECT instance, shard, epoch FROM ownership_shard ORDER BY instance, shard",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("plugin-x".to_string(), 3, 40),
+            ("plugin-y".to_string(), 0, 5)
+        ]
+    );
+    let minted: i64 = record
+        .query_one("SELECT last_value FROM ownership_epoch", &[])
+        .unwrap()
+        .get(0);
+    assert!(minted >= 40, "the next epoch minted is above 40: {minted}");
+}

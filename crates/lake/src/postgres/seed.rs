@@ -14,17 +14,19 @@ use postgres::GenericClient;
 use super::*;
 
 /// What one of the lake's databases holds for the record's seed (M2 2.5):
-/// each writer group's epoch and each item's head.
+/// each writer group's epoch, each item's head and each shard fence.
 #[derive(Debug, Clone, Default)]
 pub struct SeedHeld {
     pub epochs: Vec<(u32, i64)>,
     pub heads: Vec<Head>,
+    pub shards: Vec<meridian_changes::seat::ShardFence>,
 }
 
 impl PostgresStore {
     /// What this database holds for the record's seed, at `count` writer
     /// groups, this database `database` of `databases`:
-    /// [`Self::seed_epochs`] and [`Self::seed_heads`] read in one
+    /// [`Self::seed_epochs`], [`Self::seed_heads`] and
+    /// [`Self::seed_shards`] read in one
     /// `REPEATABLE READ`, read-only transaction, one snapshot of the
     /// database, so a writer committing meanwhile is read wholly or not at
     /// all (review-b1-rows-1-2 F2). Read on a connection as the pool gives
@@ -37,6 +39,7 @@ impl PostgresStore {
             Ok(SeedHeld {
                 epochs,
                 heads: heads_in(tx, count, database, databases)?,
+                shards: shards_in(tx)?,
             })
         })
     }
@@ -76,6 +79,30 @@ impl PostgresStore {
     pub fn seed_heads(&self, count: u32, database: u32, databases: u32) -> Result<Vec<Head>> {
         self.snapshot(|tx| heads_in(tx, count, database, databases))
     }
+
+    /// The shard fences this database keeps (`lake_shard_fence`), for the
+    /// record's seed (M2 2.4, 2.5: "the per-group epoch tables and shard
+    /// fences included"; ruled 2026-12-14): each (instance, shard) and its
+    /// epoch. The record keeps the greatest across stores and databases.
+    pub fn seed_shards(&self) -> Result<Vec<meridian_changes::seat::ShardFence>> {
+        self.snapshot(|tx| shards_in(tx))
+    }
+}
+
+fn shards_in(conn: &mut impl GenericClient) -> Result<Vec<meridian_changes::seat::ShardFence>> {
+    Ok(conn
+        .query(
+            "SELECT instance, shard, epoch FROM lake_shard_fence ORDER BY instance, shard",
+            &[],
+        )
+        .map_err(unavailable)?
+        .iter()
+        .map(|row| meridian_changes::seat::ShardFence {
+            instance: row.get(0),
+            shard: u32::try_from(row.get::<_, i64>(1)).unwrap_or(u32::MAX),
+            epoch: row.get(2),
+        })
+        .collect())
 }
 
 fn heads_in(

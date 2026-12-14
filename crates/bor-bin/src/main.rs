@@ -120,6 +120,7 @@ fn run() -> Result<(), String> {
                         epochs: held.epochs,
                         heads: held.heads,
                         accounts: held.accounts,
+                        shards: held.shards,
                         ..Default::default()
                     })
                 })?;

@@ -330,6 +330,50 @@ pub fn seed(client: &mut postgres::Client, seat: &Seat, epoch: i64) -> Result<u6
         })
 }
 
+/// A shard fence as one of a store's databases keeps it, for the record's
+/// seed ([`seed_shard`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardFence {
+    pub instance: String,
+    pub shard: u32,
+    pub epoch: i64,
+}
+
+/// Every refusal of a shard fence's seed begins with this.
+pub const SHARD_SEED_REFUSED: &str = "shard seed refused:";
+
+/// Seed the record's `shard` row of (`instance`, `shard`) from `epoch`, the
+/// fence one of a store's databases keeps for it (`book_shard_fence`,
+/// `lake_shard_fence`; M2 2.4, 2.5 "shard fences included"; ruled
+/// 2026-12-14): its epoch raised to the greater, its holder kept, the
+/// record's sequence moved past it, one backfilled change row where it
+/// raised, valid from `valid_from_ns` where the store keeps a time (none
+/// is a gap). Re-runnable. Answers the row's epoch after. One at the
+/// ceiling (M2 3.1) is refused by name, nothing written.
+pub fn seed_shard(
+    client: &mut postgres::Client,
+    instance: &str,
+    shard: u32,
+    epoch: i64,
+    valid_from_ns: Option<i64>,
+) -> Result<u64, String> {
+    let numbered = i32::try_from(shard).unwrap_or(i32::MAX);
+    client
+        .query_one(
+            "SELECT ownership_seed_shard($1, $2, $3, $4)",
+            &[&instance, &numbered, &epoch, &valid_from_ns],
+        )
+        .and_then(|row| row.try_get::<_, i64>(0))
+        .map(|seeded| u64::try_from(seeded).unwrap_or_default())
+        .map_err(|failed| match failed.as_db_error() {
+            Some(db) if db.message().starts_with(SHARD_SEED_REFUSED) => db.message().to_string(),
+            _ => format!(
+                "the seed of shard {shard} of {instance} (SELECT ownership_seed_shard): {}",
+                said(&failed)
+            ),
+        })
+}
+
 /// Check `store`'s seed, once every one of its databases has seeded (M2
 /// 2.5; `ownership_check_seed`): refused by name where a seat is still at
 /// 0, or an item has no database -- a pointer head reported in some

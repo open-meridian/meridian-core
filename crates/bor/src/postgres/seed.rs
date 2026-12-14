@@ -17,19 +17,21 @@ use super::{entry_of, owned_in_row, unavailable, PostgresStore, ENTRY_COLUMNS};
 use crate::store::{is_account, Result, StoreError, CONTROL_PARTITION};
 
 /// What one of the book's databases holds for the record's seed (M2 2.5):
-/// each writer group's epoch, each item's head, each account's partition.
+/// each writer group's epoch, each item's head, each account's partition,
+/// each shard fence.
 #[derive(Debug, Clone, Default)]
 pub struct SeedHeld {
     pub epochs: Vec<(u32, i64)>,
     pub heads: Vec<Head>,
     pub accounts: Vec<Placed>,
+    pub shards: Vec<meridian_changes::seat::ShardFence>,
 }
 
 impl PostgresStore {
     /// What this database holds for the record's seed, at `count` writer
     /// groups, this database `database` of `databases`: [`Self::seed_epochs`],
-    /// [`Self::seed_heads`] and the accounts of the partitions whose head is
-    /// open here ([`Self::seed_accounts`]), read in one `REPEATABLE READ`,
+    /// [`Self::seed_heads`], the accounts of the partitions whose head is
+    /// open here ([`Self::seed_accounts`]) and [`Self::seed_shards`], read in one `REPEATABLE READ`,
     /// read-only transaction: one snapshot of the database, so a writer
     /// committing meanwhile is read wholly or not at all (review-b1-rows-1-2
     /// F2). Read on a connection as the pool gives it: a look that raises
@@ -50,6 +52,7 @@ impl PostgresStore {
                 epochs,
                 heads,
                 accounts,
+                shards: shards_in(tx)?,
             })
         })
     }
@@ -80,6 +83,14 @@ impl PostgresStore {
         self.snapshot(|tx| heads_in(tx, count, database, databases))
     }
 
+    /// The shard fences this database keeps (`book_shard_fence`), for the
+    /// record's seed (M2 2.4, 2.5: "the per-group epoch tables and shard
+    /// fences included"; ruled 2026-12-14): each (instance, shard) and its
+    /// epoch. The record keeps the greatest across stores and databases.
+    pub fn seed_shards(&self) -> Result<Vec<meridian_changes::seat::ShardFence>> {
+        self.snapshot(|tx| shards_in(tx))
+    }
+
     /// The accounts this database's journals place, for the record's seed
     /// (M2 2.5, 4.5): read from the entries of `partitions` -- those whose
     /// head is open here ([`Self::seed_heads`]) -- by their close and open
@@ -108,6 +119,22 @@ impl PostgresStore {
     pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
         self.snapshot(|tx| epochs_in(tx, count))
     }
+}
+
+fn shards_in(conn: &mut impl GenericClient) -> Result<Vec<meridian_changes::seat::ShardFence>> {
+    Ok(conn
+        .query(
+            "SELECT instance, shard, epoch FROM book_shard_fence ORDER BY instance, shard",
+            &[],
+        )
+        .map_err(unavailable)?
+        .iter()
+        .map(|row| meridian_changes::seat::ShardFence {
+            instance: row.get(0),
+            shard: u32::try_from(row.get::<_, i64>(1)).unwrap_or(u32::MAX),
+            epoch: row.get(2),
+        })
+        .collect())
 }
 
 fn heads_in(

@@ -275,6 +275,14 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0041_ownership_items_and_accounts.sql"),
         then: None,
     },
+    // The seed's fixes and a take answering its group's items (M2 2.3,
+    // 2.4, 2.5, 4.1 steps 1-2; v32 item 1, part 3a).
+    Migration {
+        version: 42,
+        name: "ownership_item_tokens",
+        sql: include_str!("../migrations/0042_ownership_item_tokens.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account

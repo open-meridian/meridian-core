@@ -234,6 +234,8 @@ pub struct Found {
     pub database: u32,
     pub heads: Vec<meridian_changes::assignment::Head>,
     pub accounts: Vec<meridian_changes::account::Placed>,
+    /// The shard fences it keeps (M2 2.5, "shard fences included").
+    pub shards: Vec<meridian_changes::seat::ShardFence>,
 }
 
 /// How many accounts' rows one call of the accounts' seed makes: set-based,
@@ -245,7 +247,8 @@ pub const ACCOUNTS_A_CALL: usize = 10_000;
 const DIFFERENCES_NAMED: usize = 100;
 
 /// [`seed_from_env`], and after the seats each item's head in
-/// `found.database` (`ownership_seed_assignment`), then the accounts, a
+/// `found.database` (`ownership_seed_assignment`), its shard fences
+/// (`ownership_seed_shard`), then the accounts, a
 /// batch of [`ACCOUNTS_A_CALL`] a call (`ownership_seed_accounts`); every
 /// change row marked backfilled with the store's valid time (M2 2.4). The
 /// last container's check follows them all.
@@ -300,6 +303,27 @@ fn seed_store_from_env(
             from = head.epoch,
             item_epoch = seeded.epoch,
             "the item is seeded in the ownership record"
+        );
+    }
+    // Its shard fences (M2 2.4, 2.5): the record's shard rows at the
+    // greatest, the sequence past them. No valid time: a store keeps no
+    // time of a shard's take (a gap).
+    for fence in &found.shards {
+        meridian_changes::seat::seed_shard(
+            &mut client,
+            &fence.instance,
+            fence.shard,
+            fence.epoch,
+            None,
+        )
+        .map_err(|failed| named(&mut client, component, failed))?;
+    }
+    if !found.shards.is_empty() {
+        tracing::info!(
+            component,
+            database = found.database,
+            shards = found.shards.len(),
+            "the shard fences are seeded in the ownership record"
         );
     }
     let mut made = 0;
