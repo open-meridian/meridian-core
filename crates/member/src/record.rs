@@ -330,9 +330,9 @@ where
         Some(told),
         || match stamped() {
             Ok(true) => Ok(()),
-            Ok(false) => Err(crate::Wait::NotYet(format!(
-                "its migration has not stamped them yet (a head is at generation 0, and \
-                 {URL_VAR} names a record): this writer adopts no epoch before it has"
+            Ok(false) => Err(crate::Wait::NotYet(not_stamped(
+                component,
+                databases_of(component),
             ))),
             Err(failed) => Err(crate::Wait::NotYet(format!(
                 "its heads could not be read: {failed}"
@@ -340,6 +340,41 @@ where
         },
     )
     .map(|stamped| stamped.is_some())
+}
+
+/// What a writer waiting for its stamp says it waits on, and where the
+/// cause is while it goes on (rule 1051; review-245-r6 F3): the migrate
+/// Job never retries, so one that stopped after this store's schema and
+/// before its stamp -- its seed refused, its seed's check, the stamp's own
+/// error -- leaves this wait with no end of its own. The Job is the
+/// chart's `<release>-migrate-<revision>`; `component`'s container in it
+/// stamps database 0, and where the store has `databases` of them, its
+/// `<component>-database-<n>` container each one past it.
+pub(crate) fn not_stamped(component: &str, databases: u32) -> String {
+    let past_the_first = if databases > 1 {
+        format!(
+            ", or its `{component}-database-<n>` container for a database past the first \
+             (n from 1 to {})",
+            databases - 1
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "its migration has not stamped them yet (a head is at generation 0, and \
+         {URL_VAR} names a record): this writer adopts no epoch before it has. The stamp is \
+         the last step of the `{component}` container of this release's migrate Job \
+         (`<release>-migrate-<revision>`){past_the_first}: where this goes on, that \
+         container's log says why"
+    )
+}
+
+/// How many databases the chart gives `component`'s store
+/// (`MERIDIAN_<STORE>_DATABASES`), 1 where it says none.
+fn databases_of(component: &str) -> u32 {
+    crate::var(&meridian_changes::databases::count_var(component))
+        .and_then(|said| said.trim().parse().ok())
+        .unwrap_or(1)
 }
 
 /// Set by the chart on a store's last migrate container, after every one of

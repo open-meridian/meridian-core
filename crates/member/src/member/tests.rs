@@ -4562,3 +4562,28 @@ fn a_sole_writer_told_to_stop_while_it_waits_for_its_stamp_adopts_nothing() {
     });
     assert_eq!(adopted, None);
 }
+
+/// review-245-r6 F3 (rule 1051): a migrate that stops after a store's
+/// schema and before its stamp never retries, so the wait never ends by
+/// itself. What the writer says while it waits names where the cause is:
+/// the release's migrate Job and the store's own container in it, and the
+/// container of each database past the first.
+#[test]
+fn a_writer_waiting_for_its_stamp_names_the_migrate_job_and_its_container() {
+    for component in ["conductor", "street", "instrument", "lake", "bor"] {
+        let said = crate::record::not_stamped(component, 1);
+        assert!(said.contains("migrate Job"), "{said}");
+        assert!(said.contains("<release>-migrate-<revision>"), "{said}");
+        assert!(said.contains(&format!("`{component}` container")), "{said}");
+        assert!(!said.contains("-database-<n>"), "{said}");
+    }
+    for component in ["lake", "bor"] {
+        let said = crate::record::not_stamped(component, 3);
+        assert!(said.contains(&format!("`{component}` container")), "{said}");
+        assert!(
+            said.contains(&format!("`{component}-database-<n>` container")),
+            "{said}"
+        );
+        assert!(said.contains("n from 1 to 2"), "{said}");
+    }
+}
