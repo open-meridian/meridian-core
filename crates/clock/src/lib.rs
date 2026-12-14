@@ -19,6 +19,16 @@ use std::sync::Mutex;
 /// Where the time comes from: nanoseconds since the Unix epoch.
 pub trait Clock: Send + Sync {
     fn now_ns(&self) -> i64;
+
+    /// The running reading, nanoseconds from an origin of the clock's own:
+    /// it never steps, and it goes on counting while the process is stopped
+    /// (SIGSTOP, the cgroup freezer, CPU starvation, a node's suspend). What
+    /// M2 section 5 rule 5's bound is counted on, never a time of day; the
+    /// wall reading steps. None where the clock has none, and a bound
+    /// counted on none is never within.
+    fn running_ns(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// The wall clock.
@@ -35,30 +45,89 @@ impl Clock for SystemClock {
             .map(|since| since.as_nanos() as i64)
             .unwrap_or_default()
     }
+
+    /// CLOCK_BOOTTIME on Linux, which counts a suspend; Rust's `Instant` is
+    /// CLOCK_MONOTONIC there and does not. Darwin's CLOCK_MONOTONIC counts
+    /// sleep. None on any other platform, and on a 32-bit one.
+    fn running_ns(&self) -> Option<i64> {
+        running()
+    }
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
+fn running() -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    const COUNTS_SUSPEND: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(target_os = "macos")]
+    const COUNTS_SUSPEND: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    let mut read = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `read` is a valid timespec for the call to write, and the
+    // clock is one the platform defines.
+    let failed = unsafe { libc::clock_gettime(COUNTS_SUSPEND, &mut read) } != 0;
+    if failed {
+        return None;
+    }
+    read.tv_sec
+        .checked_mul(1_000_000_000)?
+        .checked_add(read.tv_nsec)
+}
+
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+)))]
+fn running() -> Option<i64> {
+    None
 }
 
 /// A clock that moves only when told to, so a test of a bound does not wait
 /// for it.
 #[derive(Debug, Default)]
-pub struct ManualClock(AtomicI64);
+pub struct ManualClock {
+    now: AtomicI64,
+    /// Its running reading, from 0: moved by time passing, never by a step.
+    running: AtomicI64,
+}
 
 impl ManualClock {
     pub fn at(now_ns: i64) -> Self {
-        Self(AtomicI64::new(now_ns))
+        Self {
+            now: AtomicI64::new(now_ns),
+            running: AtomicI64::new(0),
+        }
     }
 
+    /// The wall reading stepped to `now_ns`: no time passed.
     pub fn set(&self, now_ns: i64) {
-        self.0.store(now_ns, Ordering::SeqCst);
+        self.now.store(now_ns, Ordering::SeqCst);
     }
 
+    /// `by_ns` passed: both readings move.
     pub fn advance(&self, by_ns: i64) {
-        self.0.fetch_add(by_ns, Ordering::SeqCst);
+        self.now.fetch_add(by_ns, Ordering::SeqCst);
+        self.running.fetch_add(by_ns, Ordering::SeqCst);
+    }
+
+    /// `by_ns` passed while the wall reading stood still: the process
+    /// stopped, its running reading counting on.
+    pub fn run(&self, by_ns: i64) {
+        self.running.fetch_add(by_ns, Ordering::SeqCst);
     }
 }
 
 impl Clock for ManualClock {
     fn now_ns(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
+        self.now.load(Ordering::SeqCst)
+    }
+
+    fn running_ns(&self) -> Option<i64> {
+        Some(self.running.load(Ordering::SeqCst))
     }
 }
 
@@ -159,6 +228,45 @@ mod tests {
         // 2020-01-01T00:00:00Z: anything earlier is not a reading of today.
         assert!(read > 1_577_836_800_000_000_000, "{read}");
         assert!(SystemClock.now_ns() >= read);
+    }
+
+    /// M2 section 5 rule 5's bound is counted on a reading that never
+    /// steps and goes on counting while the process is stopped: the system
+    /// clock has one where the platform gives it, and it never goes back.
+    #[test]
+    fn the_system_clock_has_a_running_reading_that_never_goes_back() {
+        let first = SystemClock.running_ns();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            let first = first.expect("a running reading on this platform");
+            let second = SystemClock.running_ns().expect("read again");
+            assert!(second >= first, "{first} then {second}");
+        } else {
+            assert_eq!(first, None, "none where the platform gives none");
+        }
+    }
+
+    /// A manual clock's running reading moves with its time, never with a
+    /// step of the wall reading; a replay's is none, so a bound counted on
+    /// it is never within.
+    #[test]
+    fn a_manual_clocks_running_reading_moves_when_time_passes_not_when_the_wall_steps() {
+        let clock = ManualClock::at(1_000);
+        assert_eq!(clock.running_ns(), Some(0));
+        clock.advance(500);
+        assert_eq!(clock.running_ns(), Some(500));
+        clock.set(7);
+        assert_eq!(
+            clock.running_ns(),
+            Some(500),
+            "a step of the wall is not time passing"
+        );
+        clock.run(250);
+        assert_eq!(
+            (clock.now_ns(), clock.running_ns()),
+            (7, Some(750)),
+            "stopped, still counting"
+        );
+        assert_eq!(ReplayClock::new([1]).running_ns(), None);
     }
 
     #[test]
