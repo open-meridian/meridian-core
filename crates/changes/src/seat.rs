@@ -73,6 +73,16 @@ pub enum Take {
     NotKnown(String),
 }
 
+/// A seat taken: its token, and its group's items each with its token and
+/// database, as the record answered them in the take's own transaction
+/// (M2 4.1 step 1), so the taker's view of what it owns is as of its own
+/// seat's epoch. A single-writer component's seat has no items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taken {
+    pub token: Token,
+    pub items: Vec<crate::assignment::ItemToken>,
+}
+
 /// Why a take took nothing, with its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotTaken {
@@ -129,7 +139,7 @@ pub fn now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, String> {
 
 /// Call the take for `holder`, from the seat as it was `read`, saying `why`.
 pub fn call(
-    client: &mut postgres::Client,
+    client: &mut impl postgres::GenericClient,
     seat: &Seat,
     read: &Now,
     holder: &str,
@@ -222,6 +232,18 @@ pub fn take(
     holder: &str,
     why: &str,
 ) -> Result<Token, NotTaken> {
+    take_items(open, seat, holder, why).map(|taken| taken.token)
+}
+
+/// [`take`], answering the group's items too, each with its token and
+/// database, as the record answered them in the take's own transaction
+/// (M2 4.1 step 1): what a writer taking over hands its stores.
+pub fn take_items(
+    open: &dyn Fn() -> Result<postgres::Client, String>,
+    seat: &Seat,
+    holder: &str,
+    why: &str,
+) -> Result<Taken, NotTaken> {
     taking(open, seat, holder, why, None)
 }
 
@@ -247,7 +269,7 @@ pub fn take_again(
     why: &str,
     held: u64,
 ) -> Result<Token, NotTaken> {
-    taking(open, seat, holder, why, Some(held))
+    taking(open, seat, holder, why, Some(held)).map(|taken| taken.token)
 }
 
 fn taking(
@@ -256,7 +278,7 @@ fn taking(
     holder: &str,
     why: &str,
     again: Option<u64>,
-) -> Result<Token, NotTaken> {
+) -> Result<Taken, NotTaken> {
     let mut client = open().map_err(NotTaken::Failed)?;
     let read = now(&mut client, seat).map_err(NotTaken::Failed)?;
     match (again, read.holder.as_deref()) {
@@ -276,28 +298,68 @@ fn taking(
         _ => {}
     }
     let sent_on = session(&mut client).map_err(NotTaken::Failed)?;
-    match call(&mut client, seat, &read, holder, why) {
-        Take::Won(token) => Ok(token),
-        Take::Refused(words) => Err(NotTaken::Refused(words)),
-        Take::NoRight(words) => Err(NotTaken::Failed(words)),
-        Take::NotKnown(words) => {
-            drop(client);
-            let mut again = open().map_err(|failed| {
-                NotTaken::Failed(format!(
-                    "{words}; the read-back could not connect: {failed}"
-                ))
-            })?;
-            match landed(&mut again, seat, &read, holder, Some(&sent_on)) {
-                Ok(Some(token)) => Ok(token),
-                Ok(None) => Err(NotTaken::Refused(format!(
-                    "{REFUSED} not taken: the take's answer was lost ({words}), and the read-back \
-                     finds the seat not this member's"
+    // The take and its group's items in one transaction (M2 4.1 step 1):
+    // the seat's row is held by the take until the commit, so no other take
+    // of it falls between, and each item's token is made with this seat's
+    // epoch.
+    let words = match client.transaction() {
+        Err(failed) => return Err(NotTaken::Failed(said(&failed))),
+        Ok(mut tx) => match call(&mut tx, seat, &read, holder, why) {
+            Take::Won(token) => {
+                match crate::assignment::list(&mut tx, &seat.store, Some(seat.writer_group)) {
+                    Ok(listed) => match tx.commit() {
+                        Ok(()) => {
+                            return Ok(Taken {
+                                token,
+                                items: listed.items,
+                            })
+                        }
+                        Err(failed) => format!("{CALLED}'s commit: {}", said(&failed)),
+                    },
+                    Err(failed) => failed,
+                }
+            }
+            Take::Refused(words) => return Err(NotTaken::Refused(words)),
+            Take::NoRight(words) => return Err(NotTaken::Failed(words)),
+            Take::NotKnown(words) => words,
+        },
+    };
+    drop(client);
+    let mut again = open().map_err(|failed| {
+        NotTaken::Failed(format!(
+            "{words}; the read-back could not connect: {failed}"
+        ))
+    })?;
+    match landed(&mut again, seat, &read, holder, Some(&sent_on)) {
+        Ok(Some(token)) => {
+            // Its items read back in one snapshot with the seat's epoch:
+            // where the seat has moved on since, another took it, and its
+            // tokens are not this member's (M2 2.3).
+            match crate::assignment::list(&mut again, &seat.store, Some(seat.writer_group)) {
+                Ok(listed) if listed.seat_epoch == Some(token.epoch) => Ok(Taken {
+                    token,
+                    items: listed.items,
+                }),
+                Ok(listed) => Err(NotTaken::Refused(format!(
+                    "{REFUSED} not taken: the take's answer was lost ({words}), and the seat read \
+                     back at epoch {token} is at epoch {} now: another took it",
+                    listed
+                        .seat_epoch
+                        .map_or_else(|| "none".to_string(), |epoch| epoch.to_string()),
+                    token = token.epoch,
                 ))),
                 Err(failed) => Err(NotTaken::Failed(format!(
-                    "{words}; not known whether the seat was taken: the read-back failed: {failed}"
+                    "{words}; not known which items the seat holds: the read-back failed: {failed}"
                 ))),
             }
         }
+        Ok(None) => Err(NotTaken::Refused(format!(
+            "{REFUSED} not taken: the take's answer was lost ({words}), and the read-back \
+             finds the seat not this member's"
+        ))),
+        Err(failed) => Err(NotTaken::Failed(format!(
+            "{words}; not known whether the seat was taken: the read-back failed: {failed}"
+        ))),
     }
 }
 

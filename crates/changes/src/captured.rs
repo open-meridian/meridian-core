@@ -570,6 +570,7 @@ impl Spec {
             why: crate::timeline::DATABASE_TIMELINE.to_string(),
             at_ns: crate::now_ns(),
             token: None,
+            items: Vec::new(),
         };
         // Where this process's writer holds its seat through the record, a
         // new timeline re-takes it there, under a fresh epoch, before the
@@ -713,6 +714,46 @@ impl Spec {
         )?;
         Ok(stored(generation, epoch))
     }
+}
+
+/// Raise each of `above` -- an item the record answered above the seat's
+/// token (M2 2.3, 4.1 step 2) -- to its own token, in `table` keyed by
+/// `key`, a move's pointer left as it is; one whose head holds a token
+/// above the item's is another writer's, and refused as a fenced raise is
+/// (`raise_to_token`), nothing written.
+pub fn raise_items_above(
+    tx: &mut postgres::Transaction<'_>,
+    table: &str,
+    key: &str,
+    above: &[(String, crate::token::Token)],
+    took_over: &str,
+    member: &str,
+) -> std::result::Result<(), postgres::Error> {
+    for (item, token) in above {
+        let Some(row) = tx.query_opt(
+            &format!("SELECT generation, epoch FROM {table} WHERE {key} = $1 AND epoch <> -1"),
+            &[item],
+        )?
+        else {
+            continue;
+        };
+        let held = stored(row.get(0), row.get(1));
+        if held > *token {
+            // Refused by name, the transaction ended.
+            raise_to_token(tx, *token, held, took_over, member)?;
+        }
+        if held < *token {
+            tx.execute(
+                &format!("UPDATE {table} SET generation = $2, epoch = $3 WHERE {key} = $1"),
+                &[
+                    item,
+                    &i32::try_from(token.generation).unwrap_or(i32::MAX),
+                    &i64::try_from(token.epoch).unwrap_or(i64::MAX),
+                ],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// A token as a head row stores it, either part read below 0 as absent.

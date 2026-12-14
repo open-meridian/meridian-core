@@ -1163,6 +1163,7 @@ impl Holding {
             why: self.why.to_string(),
             at_ns: now_ns(),
             token: None,
+            items: Vec::new(),
         };
         let by = self.seated_once_reached(by, reach).map_err(|not| {
             // Blocking, as the take is: the caller is off the runtime's
@@ -1238,7 +1239,7 @@ impl Holding {
         seats: &crate::record::Seats,
         mut by: meridian_changes::TookOver,
     ) -> Result<meridian_changes::TookOver, NotSeated> {
-        let token = seats.take(&self.holder, &by.why).map_err(|not| NotSeated {
+        let taken = seats.take(&self.holder, &by.why).map_err(|not| NotSeated {
             words: format!(
                 "{} took nothing: its seat {}/{} was not taken through the ownership record: {not}",
                 self.component,
@@ -1247,13 +1248,18 @@ impl Holding {
             ),
             refused: not.refused(),
         })?;
+        let token = taken.token;
         tracing::info!(
             component = self.component,
             generation = token.generation,
             epoch = token.epoch,
+            items = taken.items.len(),
             "took the seat through the ownership record"
         );
         by.token = Some(token);
+        // Its group's items, each with its token and database (M2 4.1 step
+        // 1): the store raises each to its own.
+        by.items = taken.items;
         let again = seats.clone();
         let holder = self.holder.clone();
         meridian_changes::seat::retake_through(

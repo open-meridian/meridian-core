@@ -673,6 +673,7 @@ impl PostgresStore {
             why: meridian_changes::timeline::DATABASE_TIMELINE.to_string(),
             at_ns: meridian_changes::now_ns(),
             token: None,
+            items: Vec::new(),
         };
         // A new timeline is the whole database's: group 0's writer, which
         // holds the control partition, raises every group's epoch, and each
@@ -927,7 +928,7 @@ impl PostgresStore {
         tx: &mut Transaction<'_>,
         (generation, held): (i32, i64),
         raise: &str,
-        key: &(dyn postgres::types::ToSql + Sync),
+        key: &str,
     ) -> Result<(i32, i64)> {
         if held == meridian_changes::moves::POINTER_EPOCH {
             return Err(StoreError::Held(
@@ -935,16 +936,17 @@ impl PostgresStore {
                     .to_string(),
             ));
         }
+        // This writer's token for this item (M2 2.3: a token per item).
         match self
             .fence
-            .compare_token(meridian_changes::captured::stored(generation, held))?
+            .compare_item(key, meridian_changes::captured::stored(generation, held))?
         {
             meridian_changes::Admitted::Held => Ok((generation, held)),
             meridian_changes::Admitted::Raises(mine) => {
                 let to = mine.epoch as i64;
                 let to_generation = i32::try_from(mine.generation).unwrap_or(i32::MAX);
                 match tx
-                    .execute(raise, &[key, &to, &to_generation])
+                    .execute(raise, &[&key, &to, &to_generation])
                     .map_err(unavailable)?
                 {
                     0 => Err(meridian_changes::Fenced {
@@ -1006,7 +1008,7 @@ impl PostgresStore {
                     tx,
                     (generation, epoch),
                     "UPDATE lake_change_head SET epoch = $2, generation = $3 WHERE partition = $1",
-                    &meridian_changes::CONTROL,
+                    meridian_changes::CONTROL,
                 )?
                 .1;
         } else {
@@ -1168,7 +1170,7 @@ impl PostgresStore {
             tx,
             (row.get(4), row.get(1)),
             "UPDATE lake_partition SET epoch = $2, generation = $3 WHERE dataset = $1",
-            &dataset,
+            dataset,
         )?;
         if row.get::<_, Option<i64>>(2).is_some() {
             // Never reached while the dataset's lock is held: its rows are
@@ -4232,7 +4234,7 @@ impl Store for PostgresStore {
             &mut tx,
             (held.get(7), epoch),
             "UPDATE lake_partition SET epoch = $2, generation = $3 WHERE dataset = $1",
-            &partition,
+            partition,
         )?;
         let closing: i64 = held.get(0);
         let origin: String = held.get(2);
@@ -5866,6 +5868,8 @@ impl Store for PostgresStore {
                 taken => {
                     let token = taken.map_err(unavailable)?;
                     self.fence.adopt_token(token);
+                    // A token per item, as the record answered them (M2 2.3).
+                    self.fence.adopt_taken(by);
                     return Ok(token.epoch);
                 }
             }
@@ -6136,8 +6140,27 @@ fn raise(
                     .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1))),
             };
             // A move's pointer (-1) is under no writer's token.
+            // Each item the record answered above the seat's token -- one
+            // a move raised past it (M2 2.3) -- raised to its own, and
+            // compared with its own.
+            let above: Vec<(String, meridian_changes::token::Token)> = owned
+                .iter()
+                .filter_map(|(dataset, _)| {
+                    by.above_the_seat(dataset)
+                        .map(|token| (dataset.clone(), token))
+                })
+                .collect();
+            meridian_changes::captured::raise_items_above(
+                tx,
+                "lake_partition",
+                "dataset",
+                &above,
+                "lake_writer_took_over",
+                &by.member,
+            )?;
             let held = owned
                 .iter()
+                .filter(|(dataset, _)| !above.iter().any(|(item, _)| item == dataset))
                 .map(|(_, token)| *token)
                 .chain(holds_control.then_some(meridian_changes::captured::stored(
                     control_generation,
@@ -6176,6 +6199,11 @@ fn raise(
         }
     };
     let datasets: Vec<String> = owned.into_iter().map(|(dataset, _)| dataset).collect();
+    // Every head at the seat's token but those raised to their own above.
+    let at_the_seat: Vec<&String> = datasets
+        .iter()
+        .filter(|dataset| by.above_the_seat(dataset).is_none())
+        .collect();
     if holds_control {
         tx.execute(
             "UPDATE lake_change_head SET epoch = $1, generation = $2 WHERE partition = 'control'",
@@ -6188,7 +6216,7 @@ fn raise(
           WHERE dataset = ANY($2) AND epoch <> $3",
         &[
             &epoch,
-            &datasets,
+            &at_the_seat,
             &meridian_changes::moves::POINTER_EPOCH,
             &generation,
         ],

@@ -8,6 +8,12 @@
 //! the record's answer, `(generation, greatest(the item's epoch, its group's
 //! seat epoch))`, computed by the record in one call ([`now`]): a member
 //! never combines parts it cached at different times (M2 2.3).
+//!
+//! A take of a seat answers its group's items, each with its token and
+//! database, in the take's own transaction ([`list`], called by
+//! [`crate::seat::take`]): the writer holds a token per item (M2 2.3, 4.1
+//! step 1), and a reader of the owner map lists the record at a watermark
+//! before it follows the feed after it ([`crate::feed`]).
 
 use crate::generation::said;
 use crate::token::Token;
@@ -197,4 +203,83 @@ pub fn seed_head(
                 said(&failed)
             ),
         })
+}
+
+/// An item of a group, with its token and database, as the record answers
+/// it (M2 4.1 step 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemToken {
+    pub item: String,
+    pub assigned: Assigned,
+}
+
+/// A store's items as the record lists them in one snapshot (M2 2.3, "the
+/// feed": list-then-watch): the feed's watermark the list is as of, the
+/// asked group's seat epoch in that snapshot (none where no group was
+/// asked, or its seat was never seeded), and the items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub watermark: u64,
+    pub seat_epoch: Option<u64>,
+    pub items: Vec<ItemToken>,
+}
+
+/// `store`'s items, of `writer_group` where one is named, every group's
+/// otherwise, each with its token, in one statement (`ownership_list_items`):
+/// one snapshot, so the watermark, the seat's epoch and every token are of
+/// one moment.
+pub fn list(
+    client: &mut impl postgres::GenericClient,
+    store: &str,
+    writer_group: Option<u32>,
+) -> Result<Listed, String> {
+    const READ: &str = "the list of the items (SELECT ownership_list_items)";
+    let group = writer_group.map(|group| i32::try_from(group).unwrap_or(i32::MAX));
+    let rows = client
+        .query(
+            "SELECT watermark, seat_epoch, item, writer_group, database, state, target_group,
+                    target_database, generation, epoch
+               FROM ownership_list_items($1, $2)",
+            &[&store, &group],
+        )
+        .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
+    let read = || -> Result<Listed, postgres::Error> {
+        let unsigned = |value: i32| u32::try_from(value).unwrap_or_default();
+        let mut listed = Listed {
+            watermark: 0,
+            seat_epoch: None,
+            items: Vec::new(),
+        };
+        for row in &rows {
+            listed.watermark = u64::try_from(row.try_get::<_, i64>(0)?).unwrap_or_default();
+            listed.seat_epoch = row
+                .try_get::<_, Option<i64>>(1)?
+                .map(|epoch| u64::try_from(epoch).unwrap_or_default());
+            let Some(item) = row.try_get::<_, Option<String>>(2)? else {
+                continue;
+            };
+            let state: Option<String> = row.try_get(5)?;
+            let target_group: Option<i32> = row.try_get(6)?;
+            let target_database: Option<i32> = row.try_get(7)?;
+            listed.items.push(ItemToken {
+                item,
+                assigned: Assigned {
+                    writer_group: unsigned(row.try_get(3)?),
+                    database: row.try_get::<_, Option<i32>>(4)?.map(unsigned),
+                    moving_to: match (state.as_deref(), target_group, target_database) {
+                        (Some("moving"), Some(group), Some(database)) => {
+                            Some((unsigned(group), unsigned(database)))
+                        }
+                        _ => None,
+                    },
+                    token: Token {
+                        generation: unsigned(row.try_get(8)?),
+                        epoch: u64::try_from(row.try_get::<_, i64>(9)?).unwrap_or_default(),
+                    },
+                },
+            });
+        }
+        Ok(listed)
+    };
+    read().map_err(|failed| format!("{READ}: {}", said(&failed)))
 }

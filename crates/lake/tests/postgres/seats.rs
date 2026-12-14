@@ -569,3 +569,74 @@ fn after_the_stamp_a_start_a_sole_raise_and_a_move_leave_no_row_at_generation_0(
         assert_eq!(at_none, 0, "{table} holds a row at generation 0");
     }
 }
+
+/// Rows part 3a (M2 2.3, 3.3, 4.1 step 2): two datasets of one group at
+/// different tokens -- one a move raised past the seat's epoch -- are each
+/// raised to their own by the takeover, and a batch on the one above the
+/// seat compares with that item's token and commits. Before, every range
+/// was raised to the seat's token, and the writer held one token.
+#[test]
+fn each_dataset_is_raised_to_its_own_token_and_a_batch_compares_with_it() {
+    let (url, writer) = isolated("lake-item-tokens");
+    let (above, at_seat) = (unique("coinbase-1:daily"), unique("coinbase-2:daily"));
+    let subject = unique("LCL-BTC");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    for dataset in [&above, &at_seat] {
+        writer
+            .record(
+                dataset,
+                vec![close(dataset, "a", &subject, "2026-10-01", 1)],
+                10,
+            )
+            .unwrap();
+    }
+    let item = |dataset: &str, epoch: u64| meridian_changes::assignment::ItemToken {
+        item: dataset.to_string(),
+        assigned: meridian_changes::assignment::Assigned {
+            writer_group: 0,
+            database: Some(0),
+            moving_to: None,
+            token: meridian_changes::token::Token {
+                generation: 1,
+                epoch,
+            },
+        },
+    };
+    let by = meridian_changes::TookOver {
+        items: vec![item(&above, 50), item(&at_seat, 41)],
+        ..token(41)
+    };
+    assert_eq!(writer.take_over(&by).unwrap(), 41);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let epoch = |admin: &mut postgres::Client, dataset: &str| -> i64 {
+        admin
+            .query_one(
+                "SELECT epoch FROM lake_partition WHERE dataset = $1",
+                &[&dataset],
+            )
+            .unwrap()
+            .get(0)
+    };
+    assert_eq!(
+        (epoch(&mut admin, &above), epoch(&mut admin, &at_seat)),
+        (50, 41)
+    );
+    writer
+        .record(
+            &above,
+            vec![close(&above, "b", &subject, "2026-10-02", 2)],
+            20,
+        )
+        .expect("the batch compares with the dataset's own token");
+    writer
+        .record(
+            &at_seat,
+            vec![close(&at_seat, "b", &subject, "2026-10-02", 2)],
+            20,
+        )
+        .expect("and the other with the seat's");
+    assert_eq!(
+        (epoch(&mut admin, &above), epoch(&mut admin, &at_seat)),
+        (50, 41)
+    );
+}

@@ -22,6 +22,18 @@
 --   the book's and the lake's migrate; a shard is fenced in both stores,
 --   and the record keeps the greater. An epoch at the ceiling (M2 3.1) is
 --   refused by name.
+-- - `ownership_list_items(store, writer_group)`: the store's items, of the
+--   writer group named, every group's where none is, each with its group,
+--   database, state, the move's target, and its token `(generation,
+--   greatest(item epoch, its group's seat epoch))`; with the feed's
+--   watermark and the named group's seat epoch, all in one statement, so
+--   one snapshot (M2 2.3: the record's answer is the only source of a
+--   token; "the feed": list at a watermark, then follow the changes after
+--   it). A taker calls it in its take's own transaction, after the take,
+--   so its group's items come back with its own seat's epoch (4.1 step 1);
+--   a taker whose take's answer was lost reads it back and holds the items
+--   only where the seat's epoch read with them is its own. One row with no
+--   item where the store has none, carrying the watermark.
 -- - An index of the feed's generation rows by their value, partial on
 --   `what = 'generation'`: a raise's row is found by the generation it
 --   made, never by paging 100k seeded accounts' rows.
@@ -229,8 +241,34 @@ BEGIN
     RETURN held_at;
 END
 $body$);
+    EXECUTE
+        'CREATE FUNCTION ownership_list_items(store text, writer_group integer)
+         RETURNS TABLE (watermark bigint, seat_epoch bigint, item text, writer_group integer,
+                        database integer, state text, target_group integer,
+                        target_database integer, generation integer, epoch bigint)
+         LANGUAGE sql
+         STABLE
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+    SELECT h.last_sequence,
+           (SELECT s.epoch FROM ownership_seat s
+             WHERE s.store = $1 AND s.writer_group = $2),
+           a.item, a.writer_group, a.database, a.state, a.target_group, a.target_database,
+           g.generation,
+           greatest(a.epoch, coalesce(a.seat_epoch, 0))
+      FROM ownership_change_head h
+     CROSS JOIN ownership_generation g
+      LEFT JOIN (SELECT i.*, s.epoch AS seat_epoch
+                   FROM ownership_assignment i
+                   LEFT JOIN ownership_seat s
+                     ON s.store = i.store AND s.writer_group = i.writer_group) a
+        ON a.store = $1 AND ($2 IS NULL OR a.writer_group = $2)
+     ORDER BY a.item
+$body$);
 END
 $do$;
 
 REVOKE ALL ON FUNCTION ownership_seed_seat(text, integer, integer, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_seed_shard(text, integer, bigint, bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_list_items(text, integer) FROM PUBLIC;

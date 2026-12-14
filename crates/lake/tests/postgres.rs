@@ -8734,6 +8734,7 @@ fn a_group_leading_its_own_database_follows_its_timeline_under_its_own_epoch() {
             why: "the writer's lease lapsed".into(),
             at_ns: 1,
             token: None,
+            items: Vec::new(),
         })
         .unwrap();
     assert!(epoch > 1, "{epoch}");

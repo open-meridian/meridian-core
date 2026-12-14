@@ -559,6 +559,7 @@ impl PostgresStore {
             why: meridian_changes::timeline::DATABASE_TIMELINE.to_string(),
             at_ns: meridian_changes::now_ns(),
             token: None,
+            items: Vec::new(),
         };
         // Where this process's writer holds its seat through the record, a
         // new timeline re-takes it there, under a fresh epoch, before the
@@ -2706,7 +2707,9 @@ impl PostgresStore {
                 // Compared as tokens, generation then epoch (M2 3.1).
                 // One read of the fence: the token compared is the token
                 // written, both parts (R6; M2 2.3).
-                let token = self.fence.token();
+                // This writer's token for this item (M2 2.3: a token per
+                // item), the seat's unless the record answered one above it.
+                let token = self.fence.token_of(partition);
                 let mine = token.epoch;
                 let head_token = meridian_changes::token::Token {
                     generation: u32::try_from(held.get::<_, i32>(4)).unwrap_or_default(),
@@ -2734,7 +2737,7 @@ impl PostgresStore {
                 let to = if unwritten_above {
                     Some(token)
                 } else {
-                    match self.fence.compare_token(head_token) {
+                    match self.fence.compare_item(partition, head_token) {
                         Ok(meridian_changes::Admitted::Held) => None,
                         Ok(meridian_changes::Admitted::Raises(to)) => Some(to),
                         Err(refused) => return Err(Unbatched::Whole(refused.into())),
@@ -2755,7 +2758,7 @@ impl PostgresStore {
                         // Above it and not this writer's to take: refused as
                         // the compare refuses a lower epoch, said to the process.
                         if unwritten_above {
-                            if let Err(refused) = self.fence.compare_token(head_token) {
+                            if let Err(refused) = self.fence.compare_item(partition, head_token) {
                                 return Err(Unbatched::Whole(refused.into()));
                             }
                         }
@@ -3592,6 +3595,8 @@ impl Store for PostgresStore {
             raise(tx, by, self.groups, self.retakes_as).map_err(unavailable)
         })?;
         self.fence.adopt_token(epoch);
+        // A token per item, as the record answered them (M2 2.3).
+        self.fence.adopt_taken(by);
         Ok(epoch.epoch)
     }
 
@@ -4760,6 +4765,20 @@ fn raise(
         // minted here. Where they hold it already they are raised; above
         // it, refused, nothing written (3.3, lower).
         Some(token) => {
+            // Each item the record answered above the seat's token -- one a
+            // move raised past it (M2 2.3) -- is raised to its own below,
+            // and compared with its own: one above that is another's.
+            let above: Vec<(String, meridian_changes::token::Token)> = owned
+                .iter()
+                .filter_map(|partition| {
+                    by.above_the_seat(partition)
+                        .map(|token| (partition.clone(), token))
+                })
+                .collect();
+            let at_the_seat: Vec<&String> = owned
+                .iter()
+                .filter(|partition| !above.iter().any(|(item, _)| item == *partition))
+                .collect();
             let held = tx
                 .query_opt(
                     "SELECT generation, epoch FROM (
@@ -4769,11 +4788,19 @@ fn raise(
                         SELECT generation, epoch FROM book_writer_group
                          WHERE $2 OR writer_group = $3) AS held
                       ORDER BY generation DESC, epoch DESC LIMIT 1",
-                    &[&owned, &!groups.several(), &(groups.mine() as i32)],
+                    &[&at_the_seat, &!groups.several(), &(groups.mine() as i32)],
                 )?
                 .map_or_else(meridian_changes::token::Token::default, |row| {
                     meridian_changes::captured::stored(row.get(0), row.get(1))
                 });
+            meridian_changes::captured::raise_items_above(
+                tx,
+                "book_partition_head",
+                "partition",
+                &above,
+                "book_writer_took_over",
+                &by.member,
+            )?;
             let Some(to) = meridian_changes::captured::raise_to_token(
                 tx,
                 token,
@@ -4787,7 +4814,7 @@ fn raise(
             tx.execute(
                 "UPDATE book_partition_head SET generation = $2, epoch = $3
                   WHERE partition = ANY($1) AND epoch <> -1",
-                &[&owned, &to.0, &to.1],
+                &[&at_the_seat, &to.0, &to.1],
             )?;
             to
         }
@@ -7006,6 +7033,7 @@ impl PostgresStore {
                 why: row.get(3),
                 at_ns: row.get(4),
                 token: None,
+                items: Vec::new(),
             };
             let record = records::took_over("bor", &by, row.get(2), epoch as u64);
             owed.push(crate::control::Owed {

@@ -536,3 +536,92 @@ async fn a_book_writer_of_a_second_group_raises_by_itself_only_after_the_stamp_a
     );
     blocking(move || drop((zero, one, zero_store, one_store, migrated)));
 }
+
+/// `token(epoch)` with the group's items as a take answers them, each at
+/// its own token (M2 2.3, 4.1 step 1).
+fn with_items(epoch: u64, items: &[(&str, u64)]) -> meridian_changes::TookOver {
+    meridian_changes::TookOver {
+        items: items
+            .iter()
+            .map(|(item, epoch)| meridian_changes::assignment::ItemToken {
+                item: item.to_string(),
+                assigned: meridian_changes::assignment::Assigned {
+                    writer_group: 0,
+                    database: Some(0),
+                    moving_to: None,
+                    token: Token {
+                        generation: 1,
+                        epoch: *epoch,
+                    },
+                },
+            })
+            .collect(),
+        ..token(epoch)
+    }
+}
+
+/// Rows part 3a (M2 2.3, 3.3, 4.1 step 2): two items of one group at
+/// different tokens -- one a move raised past the seat's epoch -- are each
+/// raised to their own by the takeover, and a commit on the item above the
+/// seat compares with that item's token and passes. Before, every head was
+/// raised to the seat's token, and the writer held one token.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_item_is_raised_to_its_own_token_and_a_commit_compares_with_it() {
+    let (url, writer) = blocking(isolated);
+    let (bus, writer) = wired_with(writer);
+    assert_eq!(blocking(|| writer.take_over(&token(41))).unwrap(), 41);
+    open(&bus, &unique("ACC"), &unique("INS")).await;
+    let written: String = blocking(|| {
+        postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT partition FROM book_partition_head
+                  WHERE sequence > 0 AND partition <> 'control'",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    });
+    let by = with_items(45, &[(written.as_str(), 50), ("control", 45)]);
+    assert_eq!(blocking(|| writer.take_over(&by)).unwrap(), 45);
+    let heads = || -> Vec<(String, i64)> {
+        postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query(
+                "SELECT partition, epoch FROM book_partition_head
+                  WHERE epoch <> 45 ORDER BY partition",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    };
+    assert_eq!(
+        blocking(heads),
+        vec![(written.clone(), 50)],
+        "the item above the seat at its own token, every other at the seat's"
+    );
+    // Another account placed in that partition: its head at 50, the
+    // writer's token for it 50, so its commit passes there.
+    let sequence = || -> i64 {
+        postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT sequence FROM book_partition_head WHERE partition = $1",
+                &[&written],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let before = blocking(sequence);
+    for _ in 0..64 {
+        open(&bus, &unique("ACC"), &unique("INS")).await;
+        if blocking(sequence) > before {
+            break;
+        }
+    }
+    let after = blocking(sequence);
+    assert!(after > before, "a commit passed on {written}: {after}");
+    assert_eq!(blocking(heads), vec![(written, 50)]);
+}

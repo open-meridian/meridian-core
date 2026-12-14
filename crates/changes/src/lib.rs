@@ -572,6 +572,12 @@ pub fn now_ns() -> i64 {
 pub struct Fence {
     /// Absent (0, 0) until adopted.
     token: std::sync::Mutex<token::Token>,
+    /// A token per item where the record answered one above the seat's
+    /// (M2 2.3: "the writer holds a token per item (a map)"): an item a
+    /// move raised past the seat's epoch. An item not here is held at
+    /// [`Fence::token`], as every item is just after a take, whose epoch
+    /// is the greatest minted.
+    items: std::sync::Mutex<std::collections::BTreeMap<String, token::Token>>,
     /// Told to stop, and committing nothing more ([`Fence::stop`]).
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -583,6 +589,7 @@ impl Fence {
                 generation: 0,
                 epoch: 0,
             }),
+            items: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -627,6 +634,45 @@ impl Fence {
     /// head, and after it takes over, from the record's answer.
     pub fn adopt_token(&self, token: token::Token) {
         *self.held() = token;
+    }
+
+    fn items(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, token::Token>> {
+        self.items.lock().unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// Adopt the record's answer to a take, whole (M2 2.3, 4.1 step 1): the
+    /// seat's `by.token` and each item's token above it, replacing every
+    /// item's held before. A takeover with no token adopts nothing here.
+    pub fn adopt_taken(&self, by: &TookOver) {
+        let Some(seat) = by.token else {
+            return;
+        };
+        let mut items = self.items();
+        items.clear();
+        for held in &by.items {
+            if held.assigned.token > seat {
+                items.insert(held.item.clone(), held.assigned.token);
+            }
+        }
+        *self.held() = seat;
+    }
+
+    /// The token this writer holds for `item`: the record's answer for it
+    /// where one above the seat's was adopted, the seat's otherwise.
+    pub fn token_of(&self, item: &str) -> token::Token {
+        let seat = self.token();
+        self.items()
+            .get(item)
+            .copied()
+            .filter(|token| *token > seat)
+            .unwrap_or(seat)
+    }
+
+    /// [`Fence::compare_token`] for `item`, with the token this writer holds
+    /// for it ([`Fence::token_of`]): the commit compare per item (M2 3.3).
+    pub fn compare_item(&self, item: &str, head: token::Token) -> Result<Admitted, Fenced> {
+        let mine = self.token_of(item);
+        self.compare_held(mine, head)
     }
 
     /// Adopt `token`, which this writer raised in the transaction `commit`
@@ -692,7 +738,10 @@ impl Fence {
     /// a head the takeover did not reach. A writer told to stop passes
     /// nothing.
     pub fn compare_token(&self, head: token::Token) -> Result<Admitted, Fenced> {
-        let mine = self.token();
+        self.compare_held(self.token(), head)
+    }
+
+    fn compare_held(&self, mine: token::Token, head: token::Token) -> Result<Admitted, Fenced> {
         if self.stopped() {
             return Err(Fenced::stopped(head));
         }
@@ -742,6 +791,12 @@ pub struct TookOver {
     /// (M2 2.3, 4.1 step 1): the store raises its heads to its epoch, and
     /// mints none. None where no seat was taken through the record.
     pub token: Option<token::Token>,
+    /// The seat's group's items as the take answered them, each with its
+    /// token and database (M2 2.3, 4.1 step 1): the store raises each
+    /// item's head to that item's token, and its writer holds a token per
+    /// item. Empty where no seat was taken through the record, or the
+    /// group has none: every head is raised to `token`.
+    pub items: Vec<assignment::ItemToken>,
 }
 
 impl TookOver {
@@ -753,7 +808,22 @@ impl TookOver {
             why: why.to_string(),
             at_ns: now_ns(),
             token: None,
+            items: Vec::new(),
         }
+    }
+
+    /// The token the record answered for `item` where it is above the
+    /// seat's ([`TookOver::token`]): an item a move raised past the seat's
+    /// epoch (M2 2.3: `greatest(assignment.epoch, seat.epoch)`). None where
+    /// the item's token is the seat's, or the item is not among those the
+    /// take answered.
+    pub fn above_the_seat(&self, item: &str) -> Option<token::Token> {
+        let seat = self.token?;
+        self.items
+            .iter()
+            .find(|held| held.item == item)
+            .map(|held| held.assigned.token)
+            .filter(|token| *token > seat)
     }
 }
 

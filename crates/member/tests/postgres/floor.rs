@@ -358,8 +358,11 @@ fn a_new_control_timeline_is_raised_for_before_the_next_take() {
     let a = conductor_seat(&url, &floor, &identity, "conductor-a");
     let b = conductor_seat(&url, &floor, &identity, "conductor-b");
 
-    let taken =
-        as_a_member(|| a.take("writer-a", "the writer's lease lapsed")).expect("the first take");
+    let taken = as_a_member(|| {
+        a.take("writer-a", "the writer's lease lapsed")
+            .map(|taken| taken.token)
+    })
+    .expect("the first take");
     assert_eq!(
         taken.generation, 2,
         "the first identity raised the generation before the first take"
@@ -399,8 +402,11 @@ fn a_new_control_timeline_is_raised_for_before_the_next_take() {
         .unwrap();
     identity.set("7350000000000000001/00000002");
 
-    let again = as_a_member(|| b.take("writer-b", "the writer's lease lapsed"))
-        .expect("the take on the new timeline");
+    let again = as_a_member(|| {
+        b.take("writer-b", "the writer's lease lapsed")
+            .map(|taken| taken.token)
+    })
+    .expect("the take on the new timeline");
     assert_eq!(
         (again.generation, again.epoch),
         (3, taken.epoch),
@@ -445,9 +451,12 @@ fn an_identity_in_recovery_raises_nothing_and_takes_nothing() {
     seeded(&url, "conductor", 1);
     let floor = empty_floor();
     let a = conductor_seat(&url, &floor, &Planted::at(""), "conductor-a");
-    let refused = as_a_member(|| a.take("writer-a", "the writer's lease lapsed"))
-        .expect_err("no take on a control database with no identity")
-        .to_string();
+    let refused = as_a_member(|| {
+        a.take("writer-a", "the writer's lease lapsed")
+            .map(|taken| taken.token)
+    })
+    .expect_err("no take on a control database with no identity")
+    .to_string();
     assert!(refused.contains(IN_RECOVERY), "{refused}");
     assert_eq!(generation_and_cause(&url), (1, None), "nothing raised");
     let held = floor.0 .0.lock().unwrap();
@@ -546,9 +555,13 @@ fn a_read_back_after_a_failover_takes_nothing_at_the_old_generation() {
         },
         look,
     );
-    let said = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
-        .expect_err("nothing taken at the old generation")
-        .to_string();
+    let said = as_a_member(|| {
+        seats
+            .take("writer-a", "the writer's lease lapsed")
+            .map(|taken| taken.token)
+    })
+    .expect_err("nothing taken at the old generation")
+    .to_string();
     assert_eq!(sessions.load(Ordering::SeqCst), 2, "taken, then read back");
     assert!(said.contains("not taken"), "{said}");
     let (generation, _) = generation_and_cause(&url);
@@ -589,7 +602,12 @@ fn a_seat_holders_first_take_raises_once_for_the_databases_own_identity() {
         move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
         look,
     );
-    let first = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed")).unwrap();
+    let first = as_a_member(|| {
+        seats
+            .take("writer-a", "the writer's lease lapsed")
+            .map(|taken| taken.token)
+    })
+    .unwrap();
     assert_eq!(first.generation, 2);
     let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let own = meridian_changes::timeline::database_identity(&mut client).unwrap();
@@ -620,7 +638,11 @@ fn a_re_take_from_a_store_whose_fence_lags_the_record_takes_the_cleared_seat() {
     let floor = empty_floor();
     let identity = Planted::at("7350000000000000001/00000001");
     let a = conductor_seat(&url, &floor, &identity, "conductor-a");
-    let first = as_a_member(|| a.take("writer-a", "the writer's lease lapsed")).expect("taken");
+    let first = as_a_member(|| {
+        a.take("writer-a", "the writer's lease lapsed")
+            .map(|taken| taken.token)
+    })
+    .expect("taken");
     // One store's database moves timeline: its re-take raises the record.
     let second = as_a_member(|| a.take_again("writer-a", "a new database timeline", first.epoch))
         .expect("its own seat, taken again");
@@ -637,7 +659,11 @@ fn a_re_take_from_a_store_whose_fence_lags_the_record_takes_the_cleared_seat() {
 
     // R5 stands: a member deposed before the next raise is refused.
     let b = conductor_seat(&url, &floor, &identity, "conductor-b");
-    let over = as_a_member(|| b.take("writer-b", "the writer's lease lapsed")).expect("b takes");
+    let over = as_a_member(|| {
+        b.take("writer-b", "the writer's lease lapsed")
+            .map(|taken| taken.token)
+    })
+    .expect("b takes");
     identity.set("7350000000000000001/00000003");
     let refused = as_a_member(|| a.take_again("writer-a", "a new database timeline", third.epoch))
         .expect_err("deposed before the raise: not the seat's last holder");
@@ -672,9 +698,13 @@ fn a_raise_whose_sessions_are_on_another_identity_answers_nothing() {
         move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
         look,
     );
-    let said = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
-        .expect_err("nothing taken")
-        .to_string();
+    let said = as_a_member(|| {
+        seats
+            .take("writer-a", "the writer's lease lapsed")
+            .map(|taken| taken.token)
+    })
+    .expect_err("nothing taken")
+    .to_string();
     assert!(said.contains("7350000000000000009/00000001"), "{said}");
     assert_eq!(
         floor.0 .0.lock().unwrap().raises,
@@ -761,6 +791,7 @@ fn a_take_on_a_session_holding_no_seat_names_the_login_not_made() {
     );
     let refused = seats
         .take("bor-0", "a test's take")
+        .map(|taken| taken.token)
         .expect_err("a session holding no seat takes none");
     assert!(!refused.refused(), "no refusal of the seat: {refused:?}");
     let refused = refused.to_string();

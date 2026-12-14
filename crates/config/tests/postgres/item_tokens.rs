@@ -5,10 +5,12 @@
 //! their own index -- and a take answering its group's items, each with
 //! its token and database.
 
-use super::assignment::last_change;
+use super::assignment::{item, last_change};
 use super::ownership::{client, seed, take};
 use super::*;
-use meridian_changes::seat::{self, SHARD_SEED_REFUSED};
+use meridian_changes::assignment;
+use meridian_changes::seat::{self, Seat, SHARD_SEED_REFUSED};
+use meridian_changes::token::Token;
 
 fn shard_row(client: &mut postgres::Client, instance: &str, shard: i32) -> (Option<String>, i64) {
     let row = client
@@ -154,4 +156,90 @@ fn the_generations_rows_are_found_by_a_partial_index() {
         ),
         "{defined:?}"
     );
+}
+
+/// M2 4.1 step 1, 2.3: a take answers, in its own transaction, its group's
+/// items, each with its database and its token -- `(generation,
+/// greatest(item epoch, the seat's))`, the seat's just after a take, whose
+/// epoch is the greatest minted -- and no other group's. A list afterwards
+/// gives an item a move raised past the seat its own token, at the feed's
+/// watermark, with the seat's epoch of the same snapshot.
+#[test]
+fn a_take_answers_its_groups_items_each_with_its_token_and_database() {
+    let (url, _store) = store_at("own_take_items");
+    let mut record = client(&url);
+    seed(&mut record, "bor", 2, 0, 4).unwrap();
+    seed(&mut record, "bor", 2, 1, 9).unwrap();
+    assignment::seed(&mut record, &item("bor", "P0"), 0, 0, 3).unwrap();
+    assignment::seed(&mut record, &item("bor", "P1"), 0, 1, 4).unwrap();
+    assignment::seed(&mut record, &item("bor", "P2"), 1, 1, 9).unwrap();
+    let seat = Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 2,
+    };
+    let open =
+        || postgres::Client::connect(&url, postgres::NoTls).map_err(|failed| failed.to_string());
+    let taken = seat::take_items(&open, &seat, "bor-0", "the writer's lease lapsed").unwrap();
+    assert!(taken.token.epoch > 9, "{taken:?}");
+    let answered: Vec<(String, Option<u32>, Token)> = taken
+        .items
+        .iter()
+        .map(|held| {
+            (
+                held.item.clone(),
+                held.assigned.database,
+                held.assigned.token,
+            )
+        })
+        .collect();
+    assert_eq!(
+        answered,
+        vec![
+            ("P0".to_string(), Some(0), taken.token),
+            ("P1".to_string(), Some(1), taken.token),
+        ]
+    );
+
+    // A move raises P1 past the seat (as part 4's will, minted).
+    let moved: i64 = record
+        .query_one(
+            "UPDATE ownership_assignment SET epoch = nextval('ownership_epoch')
+              WHERE store = 'bor' AND item = 'P1' RETURNING epoch",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let listed = assignment::list(&mut record, "bor", Some(0)).unwrap();
+    assert_eq!(listed.seat_epoch, Some(taken.token.epoch));
+    assert_eq!(listed.watermark as i64, last_change(&mut record));
+    let tokens: Vec<(String, u64)> = listed
+        .items
+        .iter()
+        .map(|held| (held.item.clone(), held.assigned.token.epoch))
+        .collect();
+    assert_eq!(
+        tokens,
+        vec![
+            ("P0".to_string(), taken.token.epoch),
+            ("P1".to_string(), moved as u64),
+        ]
+    );
+    // Every group's, where none is named; a seat with no items, none.
+    assert_eq!(
+        assignment::list(&mut record, "bor", None)
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
+    seed(&mut record, "conductor", 1, 0, 2).unwrap();
+    let conductor = Seat {
+        store: "conductor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let lone =
+        seat::take_items(&open, &conductor, "conductor-0", "no member held the lease").unwrap();
+    assert!(lone.items.is_empty(), "{lone:?}");
 }

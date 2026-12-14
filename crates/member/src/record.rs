@@ -128,9 +128,11 @@ impl Seats {
     }
 
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
-    pub fn take(&self, holder: &str, why: &str) -> Result<Token, NotTaken> {
-        meridian_changes::seat::take(&|| self.looked(), &self.seat, holder, why)
-            .map(|token| self.took(token))
+    pub fn take(&self, holder: &str, why: &str) -> Result<meridian_changes::seat::Taken, NotTaken> {
+        meridian_changes::seat::take_items(&|| self.looked(), &self.seat, holder, why)
+            .inspect(|taken| {
+                self.took(taken.token);
+            })
             .map_err(|failed| self.named(failed))
     }
 
