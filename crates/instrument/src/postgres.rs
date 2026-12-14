@@ -236,6 +236,20 @@ impl PostgresStore {
     pub fn epoch(&self) -> u64 {
         self.fence.epoch()
     }
+
+    /// The token this writer commits under, both parts (M2 3.1); absent
+    /// before it adopts one.
+    pub fn token(&self) -> meridian_changes::token::Token {
+        self.fence.token()
+    }
+
+    /// The store's head token now, as its head row says: what M2 section 5
+    /// rule 5's bound reads past the bound to confirm the token held
+    /// ([`meridian_changes::held::Bound`]).
+    pub fn head_token(&self) -> Result<meridian_changes::token::Token> {
+        let mut conn = self.conn()?;
+        CHANGES.head_token(&mut *conn).map_err(unavailable)
+    }
     /// The store's watch on its database's identity: what a test marks
     /// moved, as a connection reaching a new timeline does.
     #[doc(hidden)]

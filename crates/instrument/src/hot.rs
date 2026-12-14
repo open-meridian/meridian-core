@@ -84,6 +84,9 @@ pub struct HotStore {
     inner: Arc<dyn Store>,
     layer: Mutex<Layer>,
     bound: usize,
+    /// M2 section 5 rule 5's bound on a writer's held records
+    /// ([`HotStore::held_to`]); unset, as a reader's, unbounded.
+    held_bound: std::sync::OnceLock<meridian_changes::held::Bound>,
 }
 
 impl HotStore {
@@ -92,11 +95,43 @@ impl HotStore {
             inner,
             layer: Mutex::new(Layer::default()),
             bound,
+            held_bound: std::sync::OnceLock::new(),
         }
     }
 
     fn layer(&self) -> std::sync::MutexGuard<'_, Layer> {
         self.layer.lock().expect("the hot layer is poisoned")
+    }
+
+    /// Hold a writer's records to M2 section 5 rule 5's bound, its seat's
+    /// over the instrument store's database: a record or replacement held
+    /// answers from memory only while that database confirmed its token
+    /// within one lease duration ([`meridian_changes::held::Bound`]); each
+    /// commit through it confirms. A reader member's layer is never held to
+    /// one (rules 6 and 7). Set once; a second is ignored.
+    pub fn held_to(&self, bound: meridian_changes::held::Bound) {
+        let _ = self.held_bound.set(bound);
+    }
+
+    /// Taken before a commit is sent: what it confirms if it is admitted.
+    fn sending(&self) -> Option<meridian_changes::held::Sending> {
+        self.held_bound
+            .get()
+            .map(meridian_changes::held::Bound::sending)
+    }
+
+    /// A commit sent at `sending` was admitted, if `done` is.
+    fn confirmed<T>(&self, sending: Option<meridian_changes::held::Sending>, done: &Result<T>) {
+        if let (Some(bound), Some(sending), Ok(_)) = (self.held_bound.get(), sending, done) {
+            bound.confirmed(sending);
+        }
+    }
+
+    /// The last check before an answer from memory.
+    fn answers_from_memory(&self) -> bool {
+        self.held_bound
+            .get()
+            .is_none_or(meridian_changes::held::Bound::answers_from_memory)
     }
 
     /// How many records and replacements it holds, and their bytes.
@@ -131,7 +166,7 @@ impl HotStore {
 
 impl Store for HotStore {
     fn by_id(&self, instrument_id: &str) -> Result<Option<Instrument>> {
-        {
+        let held = {
             let mut layer = self.layer();
             if let Some((held, _, used)) = layer.records.get(instrument_id) {
                 let (held, used) = (held.clone(), *used);
@@ -140,6 +175,13 @@ impl Store for HotStore {
                 if let Some(entry) = layer.records.get_mut(instrument_id) {
                     entry.2 = tick;
                 }
+                Some(held)
+            } else {
+                None
+            }
+        };
+        if let Some(held) = held {
+            if self.answers_from_memory() {
                 return Ok(held);
             }
         }
@@ -165,7 +207,7 @@ impl Store for HotStore {
     }
 
     fn replacement_of(&self, instrument_id: &str) -> Result<Option<String>> {
-        {
+        let held = {
             let mut layer = self.layer();
             if let Some((held, used)) = layer.became.get(instrument_id) {
                 let (held, used) = (held.clone(), *used);
@@ -174,6 +216,13 @@ impl Store for HotStore {
                 if let Some(entry) = layer.became.get_mut(instrument_id) {
                     entry.1 = tick;
                 }
+                Some(held)
+            } else {
+                None
+            }
+        };
+        if let Some(held) = held {
+            if self.answers_from_memory() {
                 return Ok(held);
             }
         }
@@ -195,7 +244,9 @@ impl Store for HotStore {
 
     fn write(&self, record: Instrument, expected: i64, entry: Version) -> Result<Written> {
         let id = record.instrument_id.clone();
+        let sending = self.sending();
         let written = self.inner.write(record, expected, entry);
+        self.confirmed(sending, &written);
         self.evict(&id);
         written
     }
@@ -207,7 +258,9 @@ impl Store for HotStore {
         first: Version,
     ) -> Result<(Instrument, Stood)> {
         let id = candidate.instrument_id.clone();
+        let sending = self.sending();
         let minted = self.inner.mint(candidate, set_key, first);
+        self.confirmed(sending, &minted);
         self.evict(&id);
         if let Ok((held, _)) = &minted {
             self.evict(&held.instrument_id);
@@ -261,7 +314,9 @@ impl Store for HotStore {
     }
 
     fn replace(&self, replaced_id: &str, replaced_by: &str, now_ns: i64) -> Result<Replaced> {
+        let sending = self.sending();
         let done = self.inner.replace(replaced_id, replaced_by, now_ns);
+        self.confirmed(sending, &done);
         self.clear();
         done
     }
@@ -273,15 +328,19 @@ impl Store for HotStore {
         cause: i32,
         now_ns: i64,
     ) -> Result<Replaced> {
+        let sending = self.sending();
         let done = self
             .inner
             .replace_because(replaced_id, replaced_by, cause, now_ns);
+        self.confirmed(sending, &done);
         self.clear();
         done
     }
 
     fn write_merge(&self, merge: MergeWrite) -> Result<bool> {
+        let sending = self.sending();
         let written = self.inner.write_merge(merge);
+        self.confirmed(sending, &written);
         self.clear();
         written
     }
@@ -447,6 +506,57 @@ mod tests {
             merged_instrument_id: String::new(),
             record_time_ns: 100 + version,
         }
+    }
+
+    /// M2 section 5 rule 5's bound (P-7 (b)): the writer's held records
+    /// answer from memory only within one lease duration of its database's
+    /// last confirmation, a commit of its seat counted from the send. A
+    /// raise elsewhere and the new owner's write, then the bound passing:
+    /// the record's version, where the held one answered without limit.
+    #[test]
+    fn a_deposed_writers_held_records_answer_only_within_a_lease_duration_of_its_last_commit() {
+        use meridian_changes::token::Token;
+        use meridian_clock::{Clock, ManualClock};
+        let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let hot = HotStore::new(Arc::clone(&primary), DEFAULT_BYTES);
+        let held = Token {
+            generation: 1,
+            epoch: 5,
+        };
+        let head = Arc::new(std::sync::Mutex::new(held));
+        let clock = Arc::new(ManualClock::at(1_700_000_000_000_000_000));
+        hot.held_to(meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            move || held,
+            {
+                let head = head.clone();
+                move || Ok(*head.lock().unwrap())
+            },
+        ));
+        let id = minted(&hot, 1);
+        assert_eq!(hot.by_id(&id).unwrap().unwrap().version, 1);
+        assert_eq!(hot.held().0, 1, "held");
+        // Another takes the seat, raises the head and writes.
+        *head.lock().unwrap() = Token {
+            generation: 1,
+            epoch: 9,
+        };
+        primary
+            .write(record(&id, "S1", 2), 1, entry(&id, 2))
+            .unwrap();
+        clock.advance(6_000_000_000 - 1);
+        assert_eq!(
+            hot.by_id(&id).unwrap().unwrap().version,
+            1,
+            "within one lease duration of its commit's send: held, M2 6.3's limit"
+        );
+        clock.advance(1);
+        assert_eq!(
+            hot.by_id(&id).unwrap().unwrap().version,
+            2,
+            "past it, its head raised: the record's"
+        );
     }
 
     fn minted(store: &dyn Store, n: usize) -> String {

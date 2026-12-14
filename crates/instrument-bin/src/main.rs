@@ -174,6 +174,18 @@ fn run() -> Result<(), String> {
         postgres.clone(),
         bound,
     ));
+    // M2 section 5 rule 5's bound (P-7 (b)): a writer's held records answer
+    // from memory only while its database confirmed its token within one
+    // lease duration; a reader's never are held to it.
+    if !member.is_reader() {
+        let (held, head) = (postgres.clone(), postgres.clone());
+        hot.held_to(meridian_changes::held::Bound::new(
+            clock(),
+            meridian_member::member::seen_every_and_within().1,
+            move || held.token(),
+            move || head.head_token().map_err(|failed| failed.to_string()),
+        ));
+    }
     let store: Arc<dyn meridian_instrument::Store> = hot.clone();
 
     let instance_id = var("MERIDIAN_INSTANCE_ID").unwrap_or_else(|| "instrument-1".into());

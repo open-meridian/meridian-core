@@ -271,6 +271,16 @@ fn every_kept_reference_record_names_its_writer_and_is_fenced_after_a_takeover()
             .unwrap(),
         2
     );
+    // What M2 section 5 rule 5's bound reads past the bound: the head's
+    // token, the one the new writer holds, above the deposed one's.
+    let raised = standby.head_token().unwrap();
+    if raised != standby.token() || raised <= writer.token() {
+        wrong.push(format!(
+            "the head's token {raised:?}: the new writer's {:?}, above the deposed {:?}",
+            standby.token(),
+            writer.token()
+        ));
+    }
     let held = last_sequence(&url);
     let mut fenced =
         |what: &str, refused: Option<meridian_instrument::store::StoreError>| match refused {
