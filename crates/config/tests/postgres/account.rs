@@ -1,0 +1,174 @@
+//! An account's partition in the record (M2 2.2, 2.5, 4.5; v32 item 1):
+//! the first placement, the accounts' seed from the book's journals and the
+//! read on a miss (configuration migration 0041).
+
+use super::assignment::{changed_after, item, last_change};
+use super::ownership::{client, seed};
+use super::*;
+use meridian_changes::assignment;
+
+/// The book's partitions `names` as items of one writer group in database
+/// 0, as the book's seed leaves them.
+fn book_partitions(record: &mut postgres::Client, names: &[&str]) {
+    seed(record, "bor", 1, 0, 2).unwrap();
+    for name in names {
+        assignment::seed(record, &item("bor", name), 0, 0, 2).unwrap();
+    }
+}
+
+/// M2 4.5: a first placement is the account's row and its change row; the
+/// row is unique, so a second first placement answers the first's
+/// partition and writes nothing; the read on a miss answers it, and none
+/// for an account never placed.
+#[test]
+fn a_first_placement_is_unique_and_recorded_once() {
+    use meridian_changes::account;
+    let (url, _store) = store_at("own_account_placed");
+    let mut record = client(&url);
+    book_partitions(&mut record, &["P0", "P1"]);
+    let before = last_change(&mut record);
+    assert_eq!(account::place(&mut record, "ACC-1", "P1").unwrap(), "P1");
+    assert_eq!(
+        account::place(&mut record, "ACC-1", "P0").unwrap(),
+        "P1",
+        "fixed at its first placement"
+    );
+    assert_eq!(
+        changed_after(&mut record, before),
+        vec![(
+            "account:ACC-1".to_string(),
+            None,
+            "P1".to_string(),
+            "placed".to_string()
+        )]
+    );
+    assert_eq!(
+        account::now(&mut record, "ACC-1").unwrap().as_deref(),
+        Some("P1")
+    );
+    assert_eq!(account::now(&mut record, "ACC-2").unwrap(), None);
+}
+
+/// M2 4.5: an account is placed only in a partition the record holds for
+/// the book; one named in none is refused by name and nothing is written.
+#[test]
+fn a_placement_in_a_partition_the_record_does_not_hold_is_refused() {
+    use meridian_changes::account::{self, PLACEMENT_REFUSED};
+    let (url, _store) = store_at("own_account_nowhere");
+    let mut record = client(&url);
+    book_partitions(&mut record, &["P0"]);
+    let before = last_change(&mut record);
+    let refused = account::place(&mut record, "ACC-1", "P9").expect_err("no such partition");
+    assert!(
+        refused.starts_with(PLACEMENT_REFUSED) && refused.contains("P9"),
+        "{refused}"
+    );
+    assert_eq!(last_change(&mut record), before, "nothing recorded");
+    assert_eq!(account::now(&mut record, "ACC-1").unwrap(), None);
+}
+
+/// M2 2.5 ("account rows from the journals' close and open entries";
+/// "re-runnable"): the accounts' seed makes each row once, with its change
+/// row, and a run again makes none; an account the journals now place in
+/// another partition than the record's, one open in two partitions and
+/// one in a partition the record does not hold are refused by name, and
+/// a refused batch writes nothing.
+#[test]
+fn the_accounts_seed_is_re_runnable_and_never_guesses_a_partition() {
+    use meridian_changes::account::{self, SEED_REFUSED};
+    let (url, _store) = store_at("own_account_seed");
+    let mut record = client(&url);
+    book_partitions(&mut record, &["P0", "P1"]);
+    let placed = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(account, partition)| (account.to_string(), partition.to_string()))
+            .collect()
+    };
+    let before = last_change(&mut record);
+    assert_eq!(
+        account::seed(&mut record, &placed(&[("ACC-B", "P1"), ("ACC-A", "P0")])).unwrap(),
+        2
+    );
+    assert_eq!(
+        account::seed(&mut record, &placed(&[("ACC-A", "P0"), ("ACC-B", "P1")])).unwrap(),
+        0,
+        "a run again makes nothing"
+    );
+    let seeded = last_change(&mut record);
+    assert_eq!(
+        changed_after(&mut record, before),
+        vec![
+            (
+                "account:ACC-A".to_string(),
+                None,
+                "P0".to_string(),
+                "seed".to_string()
+            ),
+            (
+                "account:ACC-B".to_string(),
+                None,
+                "P1".to_string(),
+                "seed".to_string()
+            ),
+        ]
+    );
+    for (pairs, said) in [
+        (vec![("ACC-C", "P0"), ("ACC-A", "P1")], "places it in P0"),
+        (
+            vec![("ACC-C", "P0"), ("ACC-C", "P1")],
+            "more than one partition",
+        ),
+        (
+            vec![("ACC-C", "P0"), ("ACC-D", "P7")],
+            "no book partition P7",
+        ),
+    ] {
+        let refused = account::seed(&mut record, &placed(&pairs)).expect_err(said);
+        assert!(
+            refused.starts_with(SEED_REFUSED) && refused.contains(said),
+            "{said}: {refused}"
+        );
+    }
+    assert_eq!(last_change(&mut record), seeded, "nothing recorded");
+    assert_eq!(account::now(&mut record, "ACC-C").unwrap(), None);
+    assert_eq!(
+        account::now(&mut record, "ACC-A").unwrap().as_deref(),
+        Some("P0")
+    );
+}
+
+/// M2 4.5 sizing (DL 2026-11-28 P5: 100k accounts at v32): the seed takes
+/// a batch of ten thousand accounts in one call, each row with its change
+/// row, numbered without a hole.
+#[test]
+fn the_accounts_seed_takes_a_batch_in_one_call() {
+    use meridian_changes::account;
+    let (url, _store) = store_at("own_account_batch");
+    let mut record = client(&url);
+    book_partitions(&mut record, &["P0", "P1", "P2"]);
+    let before = last_change(&mut record);
+    let placed: Vec<(String, String)> = (0..10_000)
+        .map(|n| (format!("ACC-{n:05}"), format!("P{}", n % 3)))
+        .collect();
+    assert_eq!(account::seed(&mut record, &placed).unwrap(), 10_000);
+    assert_eq!(last_change(&mut record), before + 10_000);
+    let (rows, lowest, highest): (i64, i64, i64) = {
+        let row = record
+            .query_one(
+                "SELECT count(*), min(sequence), max(sequence) FROM ownership_change
+                  WHERE sequence > $1 AND what LIKE 'account:%'",
+                &[&before],
+            )
+            .unwrap();
+        (row.get(0), row.get(1), row.get(2))
+    };
+    assert_eq!(
+        (rows, lowest, highest),
+        (10_000, before + 1, before + 10_000)
+    );
+    assert_eq!(
+        account::now(&mut record, "ACC-09998").unwrap().as_deref(),
+        Some("P2")
+    );
+}

@@ -829,6 +829,40 @@ fn a_seat_holders_login_seeds_its_own_stores_items_only() {
     assert_eq!(seed(&mut book, &p0, 0, 0, 4).expect("its own"), 4);
 }
 
+/// M2 2.1 (A12: "only the book's login writes account rows"), 4.5: the
+/// lake's login can neither place an account nor seed accounts' rows; the
+/// book's places it.
+#[test]
+fn only_the_books_login_writes_account_rows() {
+    use meridian_changes::account::{now, place, seed, PLACEMENT_REFUSED, SEED_REFUSED};
+    let deployed = deployed("accounts");
+    let seat = meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let mut book = deployed.login("meridian_bor", SERVING_PASSWORD);
+    meridian_changes::seat::seed(&mut book, &seat, 3).expect("the book seeds its own seat");
+    let p0 = meridian_changes::assignment::Item {
+        store: "bor".into(),
+        item: "P0".into(),
+    };
+    meridian_changes::assignment::seed(&mut book, &p0, 0, 0, 3).expect("its own partition");
+    let mut lake = deployed.login("meridian_lake", SERVING_PASSWORD);
+    let refused = place(&mut lake, "ACC-1", "P0").expect_err("the lake's login");
+    assert!(
+        refused.starts_with(PLACEMENT_REFUSED) && refused.contains("meridian_lake"),
+        "{refused}"
+    );
+    let refused = seed(&mut lake, &[("ACC-1".into(), "P0".into())]).expect_err("the lake's login");
+    assert!(
+        refused.starts_with(SEED_REFUSED) && refused.contains("meridian_lake"),
+        "{refused}"
+    );
+    assert_eq!(now(&mut book, "ACC-1").unwrap(), None, "nothing placed");
+    assert_eq!(place(&mut book, "ACC-1", "P0").expect("the book's"), "P0");
+}
+
 /// The rights every login and PUBLIC hold on the ownership record's
 /// objects (`kind`, `object`, the right), where they are not the expected
 /// row's: no grantee but the owner holds a right on its tables or its

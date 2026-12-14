@@ -1,4 +1,4 @@
--- The record's items (M2 2.2, 2.3, 2.5; v32 item 1, the
+-- The record's items and accounts (M2 2.2, 2.3, 2.5, 4.5; v32 item 1, the
 -- 2026-12-14 consensus on B2's question 1). A data migration's functions:
 -- a read-only review precedes the stage's first CI (M2 2.5).
 --
@@ -27,9 +27,25 @@
 --   epoch, its group's seat epoch))`, computed here in one call under the
 --   rows' shared locks (M2 2.3: the record's answer is the only source of
 --   a token; a member never combines parts it cached at different times).
--- A seat holder's login seeds only its own store's items. The owner and
--- the migrate's login are not refused by login, as 0039's functions are
--- not.
+-- - `ownership_account` (M2 2.2, 4.5): per account, its partition. An
+--   index: the journals' close and open entries are the source.
+-- - `ownership_seed_accounts(account_ids, partitions)`: the accounts' rows
+--   from the book's journals (M2 2.5), set-based, one change row per row it
+--   makes. Re-runnable: an account the record places already keeps its
+--   row; one the journals place elsewhere, one open in two partitions and
+--   one in a partition the record holds no book item for are refused by
+--   name, and the batch writes nothing.
+-- - `ownership_place_account(account_id, partition)`: a first placement
+--   (M2 4.5): the row is unique, so a second first placement answers the
+--   first's partition and writes nothing; its change row, cause `placed`,
+--   is the record of the placement (`AccountPlaced`, a name only in
+--   contract 31). Only in a partition the record holds for the book.
+-- - `ownership_account_now(account_id)`: the account's partition, or none:
+--   the read on a member's cache miss, never per act (4.5).
+--
+-- A seat holder's login seeds only its own store's items, and only the
+-- book's login writes account rows (M2 2.1, A12). The owner and the
+-- migrate's login are not refused by login, as 0039's functions are not.
 --
 -- Same rules as 0038's and 0039's: SECURITY DEFINER, search path pinned to
 -- this schema with pg_temp last, REVOKE FROM PUBLIC; each serving
@@ -260,3 +276,163 @@ $do$;
 REVOKE ALL ON FUNCTION ownership_seed_assignment(text, text, integer, integer, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_check_seed(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_item_now(text, text) FROM PUBLIC;
+
+-- Each account's partition (M2 2.2, 4.5): the index.
+CREATE TABLE ownership_account (
+    account_id text PRIMARY KEY CHECK (account_id <> ''),
+    partition  text NOT NULL CHECK (partition <> '')
+);
+
+DO $do$
+BEGIN
+    EXECUTE
+        'CREATE FUNCTION ownership_seed_accounts(account_ids text[], partitions text[])
+         RETURNS bigint
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    named    text;
+    held     text;
+    found_in text;
+    made     bigint;
+    sequence bigint;
+BEGIN
+    IF session_user::text IN ('meridian_lake', 'meridian_instrument', 'meridian_street',
+                              'meridian_conductor') THEN
+        RAISE EXCEPTION 'account seed refused: only the book''s login writes account rows, not %',
+            session_user;
+    END IF;
+    IF account_ids IS NULL OR partitions IS NULL
+       OR cardinality(account_ids) <> cardinality(partitions) THEN
+        RAISE EXCEPTION 'account seed refused: % accounts and % partitions; each account names its partition',
+            coalesce(cardinality(account_ids)::text, 'no'),
+            coalesce(cardinality(partitions)::text, 'no');
+    END IF;
+    SELECT x.account_id INTO named FROM unnest(account_ids, partitions) AS x(account_id, partition)
+     WHERE x.account_id IS NULL OR x.account_id = '' OR x.partition IS NULL OR x.partition = ''
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'account seed refused: an account % names no partition, or a partition no account',
+            coalesce(quote_literal(named), 'with no ID');
+    END IF;
+    -- One open placement per account: the journals name one partition.
+    SELECT x.account_id INTO named FROM unnest(account_ids, partitions) AS x(account_id, partition)
+     GROUP BY x.account_id HAVING count(DISTINCT x.partition) > 1 LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'account seed refused: account % is open in more than one partition: a seed never guesses which holds it',
+            named;
+    END IF;
+    -- Placed only in a partition the record holds for the book.
+    SELECT x.partition INTO found_in FROM unnest(partitions) AS x(partition)
+     WHERE NOT EXISTS (SELECT 1 FROM ownership_assignment a
+                        WHERE a.store = 'bor' AND a.item = x.partition)
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'account seed refused: the record holds no book partition %; the book''s items are seeded first',
+            found_in;
+    END IF;
+    -- The feed's head held for the rows' numbers: one change row each.
+    SELECT h.last_sequence INTO STRICT sequence FROM ownership_change_head h FOR UPDATE;
+    WITH made_rows AS (
+        INSERT INTO ownership_account (account_id, partition)
+        SELECT DISTINCT x.account_id, x.partition
+          FROM unnest(account_ids, partitions) AS x(account_id, partition)
+        ON CONFLICT ON CONSTRAINT ownership_account_pkey DO NOTHING
+        RETURNING account_id, partition
+    ), numbered AS (
+        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+        SELECT sequence + row_number() OVER (ORDER BY m.account_id), clock_timestamp(),
+               'account:' || m.account_id, NULL, m.partition, session_user, 'seed'
+          FROM made_rows m
+        RETURNING 1
+    )
+    SELECT count(*) INTO made FROM numbered;
+    -- An account the record places already keeps its row; one the
+    -- journals place elsewhere is refused, and the batch with it. Looked
+    -- at after the insert, so a first placement made meanwhile is seen
+    -- too.
+    SELECT a.account_id, a.partition, x.partition INTO named, held, found_in
+      FROM unnest(account_ids, partitions) AS x(account_id, partition)
+      JOIN ownership_account a ON a.account_id = x.account_id
+     WHERE a.partition <> x.partition
+     LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'account seed refused: account % is open in partition %, and the record places it in %: a seed never guesses which holds it',
+            named, found_in, held;
+    END IF;
+    UPDATE ownership_change_head h SET last_sequence = sequence + made;
+    RETURN made;
+END
+$body$);
+
+    EXECUTE
+        'CREATE FUNCTION ownership_place_account(account_id text, partition text)
+         RETURNS text
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    placed   text;
+    sequence bigint;
+BEGIN
+    IF session_user::text IN ('meridian_lake', 'meridian_instrument', 'meridian_street',
+                              'meridian_conductor') THEN
+        RAISE EXCEPTION 'account placement refused: only the book''s login writes account rows, not %',
+            session_user;
+    END IF;
+    IF account_id IS NULL OR account_id = '' THEN
+        RAISE EXCEPTION 'account placement refused: a placement names its account';
+    END IF;
+    IF partition IS NULL OR partition = '' THEN
+        RAISE EXCEPTION 'account placement refused: account % is placed in no partition', account_id;
+    END IF;
+    PERFORM 1 FROM ownership_assignment a WHERE a.store = 'bor' AND a.item = partition;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'account placement refused: the record holds no book partition % to place account % in',
+            partition, account_id;
+    END IF;
+    -- Placed already: fixed at its first placement (M2 4.5), which
+    -- answers, and nothing is written.
+    SELECT o.partition INTO placed FROM ownership_account o WHERE o.account_id = account_id;
+    IF FOUND THEN
+        RETURN placed;
+    END IF;
+    -- The feed's head before the row, in the order the seed takes them.
+    SELECT h.last_sequence + 1 INTO STRICT sequence FROM ownership_change_head h FOR UPDATE;
+    INSERT INTO ownership_account AS o (account_id, partition) VALUES (account_id, partition)
+        ON CONFLICT ON CONSTRAINT ownership_account_pkey DO NOTHING
+        RETURNING o.partition INTO placed;
+    IF placed IS NULL THEN
+        SELECT o.partition INTO STRICT placed FROM ownership_account o
+         WHERE o.account_id = account_id;
+        RETURN placed;
+    END IF;
+    UPDATE ownership_change_head h SET last_sequence = sequence;
+    INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+    VALUES (sequence, clock_timestamp(), 'account:' || account_id, NULL, placed, session_user,
+            'placed');
+    RETURN placed;
+END
+$body$);
+
+    EXECUTE
+        'CREATE FUNCTION ownership_account_now(account_id text)
+         RETURNS text
+         LANGUAGE sql
+         STABLE
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+    SELECT o.partition FROM ownership_account o WHERE o.account_id = $1
+$body$);
+END
+$do$;
+
+REVOKE ALL ON FUNCTION ownership_seed_accounts(text[], text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_place_account(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_account_now(text) FROM PUBLIC;
