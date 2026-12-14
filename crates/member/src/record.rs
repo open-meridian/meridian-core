@@ -117,7 +117,10 @@ impl Seats {
     /// A session on the record, looked at before anything it answers is
     /// used (M2 6.4): the take's, and the read-back's.
     fn looked(&self) -> Result<postgres::Client, String> {
-        let mut client = (self.open)()?;
+        // A session not opened is the control database not answering: the
+        // take is refused naming it (M2 6.1, T12), and the writer keeps
+        // what it holds.
+        let mut client = (self.open)().map_err(|failed| meridian_changes::seat::silent(&failed))?;
         self.look.on(&mut client)?;
         Ok(client)
     }

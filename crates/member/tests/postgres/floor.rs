@@ -803,3 +803,75 @@ fn a_take_on_a_session_holding_no_seat_names_the_login_not_made() {
         "the take names the bor's own login, the session's role and the SQL: {refused}"
     );
 }
+
+/// T12 (M2 6.1): while the control database does not answer, a take of a
+/// seat -- a failover, or a re-take on a new timeline -- is refused naming
+/// the control database, and the token the writer took before stays the
+/// one it holds: the record is off the commit path, so its writes go on
+/// under it. Once the database answers, it re-takes from that token.
+#[test]
+fn a_take_while_the_control_database_is_silent_is_refused_naming_it() {
+    let url = record_at("control_silent");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let identity = Planted::at("7350000000000000001/00000001");
+    let planted = identity.clone();
+    let look = Look::at(&url, floor.clone(), "conductor-a".into())
+        .unwrap()
+        .reading_identity(move |_| Ok(planted.0.lock().unwrap().clone()));
+    let silent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A port nothing listens on: the record's database does not answer.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (at, cut) = (url.to_string(), silent.clone());
+    let seats = Seats::through(
+        Seat {
+            store: "conductor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || {
+            let to = if cut.load(Ordering::SeqCst) {
+                format!("postgres://meridian@127.0.0.1:{closed}/meridian?connect_timeout=2")
+            } else {
+                at.clone()
+            };
+            postgres::Client::connect(&to, postgres::NoTls).map_err(|e| e.to_string())
+        },
+        look,
+    );
+    let first = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
+        .expect("taken while the record answers")
+        .token;
+
+    silent.store(true, Ordering::SeqCst);
+    for refused in [
+        as_a_member(|| {
+            seats
+                .take("writer-b", "the writer's lease lapsed")
+                .map(|_| ())
+        })
+        .expect_err("a failover while the record is silent"),
+        as_a_member(|| {
+            seats
+                .take_again("writer-a", "a new database timeline", first.epoch)
+                .map(|_| ())
+        })
+        .expect_err("a re-take while the record is silent"),
+    ] {
+        let words = refused.to_string();
+        assert!(
+            words.contains(meridian_changes::seat::CONTROL_SILENT),
+            "names the control database: {words}"
+        );
+    }
+    // Nothing changed: once the database answers, the writer re-takes from
+    // the token it held through the silence.
+    silent.store(false, Ordering::SeqCst);
+    let again = as_a_member(|| seats.take_again("writer-a", "a new database timeline", 0))
+        .expect("re-taken from what it held, once the record answers");
+    assert!(again > first, "{again:?} after {first:?}");
+}

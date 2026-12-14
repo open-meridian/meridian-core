@@ -363,6 +363,19 @@ fn taking(
     }
 }
 
+/// The words every take of a seat is refused with while the control
+/// database does not answer (M2 6.1, T12): named, so the operator's next
+/// look is at that database. Commits and reads under the tokens members
+/// hold go on: the record is off the commit path.
+pub const CONTROL_SILENT: &str = "the control database (the ownership record) does not answer: \
+     no seat, shard, item or shape can change until it does; writers keep what they hold";
+
+/// `failed`, a session on the record that could not be opened, named as
+/// the control database's silence (T12).
+pub fn silent(failed: &str) -> String {
+    format!("{CONTROL_SILENT}: {failed}")
+}
+
 /// Seed `seat`'s epoch from `epoch`, the greatest head epoch its store
 /// found for that writer group in any of its databases (M2 2.5): the count
 /// recorded, the seat's epoch raised to it where below, its holder kept,
