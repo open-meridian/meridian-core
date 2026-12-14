@@ -149,6 +149,38 @@ fn a_pointer_head_with_no_open_head_anywhere_stops_the_seed_by_name() {
     assert_eq!(assigned.token.epoch, 6);
 }
 
+/// M2 2.5 on every run (T23), review-b1-rows-1-2 F4: once the record names
+/// an item's database, a pointer head found there later -- its open head
+/// moved or lost -- clears the row's database, its group and epoch kept: an
+/// open head another database seeds names it again, and with none anywhere
+/// the check refuses the item by name.
+#[test]
+fn a_pointer_head_where_the_record_names_the_item_stops_the_seed_run_again() {
+    let (url, _store) = store_at("own_item_pointer_again");
+    let mut record = client(&url);
+    seed(&mut record, "bor", 2, 0, 3).unwrap();
+    seed(&mut record, "bor", 2, 1, 3).unwrap();
+    let p5 = item("bor", "P5");
+    assignment::seed(&mut record, &p5, 0, 0, 4).unwrap();
+    meridian_changes::seat::check_seed(&mut record, "bor").unwrap();
+    // Run again: database 0's head of P5 is a pointer now.
+    assert_eq!(assignment::seed(&mut record, &p5, 0, 0, -1).unwrap(), 4);
+    let refused = meridian_changes::seat::check_seed(&mut record, "bor")
+        .expect_err("a pointer head where the record names P5, and no open head anywhere");
+    assert!(
+        refused.starts_with(SEED_REFUSED) && refused.contains("P5"),
+        "{refused}"
+    );
+    // Its open head in database 1 names it again.
+    assignment::seed(&mut record, &p5, 0, 1, 6).unwrap();
+    meridian_changes::seat::check_seed(&mut record, "bor").expect("its open head was seeded");
+    let assigned = assignment::now(&mut record, &p5).unwrap().unwrap();
+    assert_eq!(
+        (assigned.writer_group, assigned.database, assigned.token.epoch),
+        (0, Some(1), 6)
+    );
+}
+
 /// M2 2.5, 4.7 step 5's rule at the seed: exactly one open head, where the
 /// record names it. An open head in another database than the record's is
 /// refused by name and changes nothing: a seed never guesses which owns it.

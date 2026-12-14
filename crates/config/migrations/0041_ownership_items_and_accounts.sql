@@ -25,7 +25,9 @@
 --   epoch is raised to the greater, and the record's sequence moved past
 --   it, as a seat's seed does. Re-runnable: it only ever raises. -1 says
 --   a pointer head in that database and no open head there: the row made
---   with no database, nothing raised, for the check to decide.
+--   with no database, nothing raised, for the check to decide; where the
+--   record names that database, on any run, its database is cleared (its
+--   group and epoch kept) for a later container's open head or the check.
 -- - `ownership_check_seed(store)` (0039's, made again): also refuses by
 --   name an item no database seeded an open head for, and an account
 --   placed in a partition no database of the book seeded.
@@ -119,6 +121,7 @@ DECLARE
     held_in     integer;
     held_at     bigint;
     held_written boolean;
+    held_state  text;
     raised      bigint;
     minted_last bigint;
     called      boolean;
@@ -166,8 +169,8 @@ BEGIN
             store, item;
     END IF;
 
-    SELECT a.writer_group, a.database, a.epoch, a.written
-      INTO held_group, held_in, held_at, held_written
+    SELECT a.writer_group, a.database, a.epoch, a.written, a.state
+      INTO held_group, held_in, held_at, held_written, held_state
       FROM ownership_assignment a WHERE a.store = store AND a.item = item FOR UPDATE;
     IF FOUND AND held_in IS NOT NULL AND epoch <> -1 AND held_in <> database
        AND written AND NOT held_written THEN
@@ -201,6 +204,22 @@ BEGIN
         IF epoch <> -1 AND held_in = database AND written AND NOT held_written THEN
             UPDATE ownership_assignment a SET written = true
              WHERE a.store = store AND a.item = item;
+        END IF;
+        -- A pointer head where the record names the item's database, on
+        -- any run: its open head is in another database or nowhere. The
+        -- row's database is cleared, its group and epoch kept: a later
+        -- container's open head names it again, or ownership_check_seed
+        -- refuses it (M2 2.5). A move in flight is the move's.
+        IF epoch = -1 AND held_in = database AND held_state = 'open' THEN
+            UPDATE ownership_assignment a SET database = NULL
+             WHERE a.store = store AND a.item = item;
+            UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+             RETURNING h.last_sequence INTO STRICT sequence;
+            INSERT INTO ownership_change (sequence, at, what, was, became, who, cause,
+                                          backfilled, valid_from_ns)
+            VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
+                    held_group || '/' || held_in || '@' || held_at,
+                    held_group || '/none@' || held_at, session_user, 'seed', true, NULL);
         END IF;
         -- A head that names its own group (not the rendezvous at a count)
         -- and another than the record's: the record's is kept (M2 4.5),
