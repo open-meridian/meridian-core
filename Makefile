@@ -4025,6 +4025,12 @@ chart-check:
 	done; \
 	[ "$$(echo "$$migrate" | awk '/^        - name: /{c = $$3} /name: MERIDIAN_SEED_CHECK$$/{print c}' | tr '\n' ' ')" = "bor-database-1 lake-database-1 " ] \
 		|| { echo "chart-check FAILED: each store's last migrate container, and it alone, checks its seats' seed (MERIDIAN_SEED_CHECK; M2 2.5)" >&2; exit 1; }; \
+	[ "$$(echo "$$migrate" | awk '/^        - name: /{c = $$3} /name: MERIDIAN_SEED_DATABASE$$/{getline; print c "=" $$2}' | tr '\n' ' ')" = 'bor-database-1="1" lake-database-1="1" ' ] \
+		|| { echo "chart-check FAILED: each store's migrate container past its first is not told the database it applies, 1 (MERIDIAN_SEED_DATABASE; M2 2.5: an item is seeded with the database its head is found in)" >&2; exit 1; }; \
+	for container in bor lake bor-database-1 lake-database-1; do \
+		echo "$$migrate" | awk -v c="$$container" '/^        - name: /{mine = ($$3 == c)} mine && /name: MERIDIAN_(BOR|LAKE)_DATABASES$$/{getline; if ($$0 ~ /value: "2"$$/) told = 1} END{exit !told}' \
+			|| { echo "chart-check FAILED: the migrate's $$container container is not told its store's databases, 2 (MERIDIAN_<STORE>_DATABASES), whose unwritten heads its own group's database seeds" >&2; exit 1; }; \
+	done; \
 	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUP$$' | grep -c 'value: "1"')" = 2 ] \
 		|| { echo "chart-check FAILED: the lake's and the book's group-1 writers are not told their group, 1 (MERIDIAN_WRITER_GROUP)" >&2; exit 1; }; \
 	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUP$$' | grep -c 'value: "0"')" = 2 ] \

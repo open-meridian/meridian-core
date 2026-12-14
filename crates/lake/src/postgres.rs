@@ -24,6 +24,7 @@ use meridian_domain::v1::{
 };
 
 mod moves;
+mod seed;
 pub use moves::{RangeTip, Standing, SwitchTimes, Switched};
 
 use crate::memory::{as_of, number, number_parts, served_of};

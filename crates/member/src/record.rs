@@ -221,6 +221,36 @@ pub fn seed_from_env(
     writer_groups: u32,
     epochs: &[(u32, i64)],
 ) -> Result<Option<u32>, String> {
+    seed_store_from_env(component, writer_groups, epochs, &Found::default())
+}
+
+/// What a store's migrate found in the database it applied, for the
+/// record's seed (M2 2.5): each writer group's epoch, for its seat; each
+/// item's head, in database `database`; and, for the book, each account's
+/// partition as the journals keep it.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    pub epochs: Vec<(u32, i64)>,
+    pub database: u32,
+    pub heads: Vec<meridian_changes::assignment::Head>,
+    pub accounts: Vec<meridian_changes::account::Placed>,
+}
+
+/// How many accounts' rows one call of the accounts' seed makes: set-based,
+/// never one round trip an account (DL 2026-11-28 P5: 100k at v32).
+pub const ACCOUNTS_A_CALL: usize = 10_000;
+
+/// [`seed_from_env`], and after the seats each item's head in
+/// `found.database` (`ownership_seed_assignment`), then the accounts, a
+/// batch of [`ACCOUNTS_A_CALL`] a call (`ownership_seed_accounts`); every
+/// change row marked backfilled with the store's valid time (M2 2.4). The
+/// last container's check follows them all.
+fn seed_store_from_env(
+    component: &str,
+    writer_groups: u32,
+    epochs: &[(u32, i64)],
+    found: &Found,
+) -> Result<Option<u32>, String> {
     let Some(url) = crate::var(URL_VAR) else {
         tracing::info!(
             component,
@@ -249,6 +279,45 @@ pub fn seed_from_env(
             from = epoch,
             seat_epoch = seeded,
             "the seat is seeded in the ownership record"
+        );
+    }
+    for head in &found.heads {
+        let item = meridian_changes::assignment::Item {
+            store: component.to_string(),
+            item: head.item.clone(),
+        };
+        let seeded = meridian_changes::assignment::seed_valid_from(
+            &mut client,
+            &item,
+            head.writer_group,
+            found.database,
+            head.epoch,
+            head.valid_from_ns,
+        )
+        .map_err(|failed| named(&mut client, component, failed))?;
+        tracing::debug!(
+            component,
+            item = head.item,
+            writer_group = head.writer_group,
+            database = found.database,
+            from = head.epoch,
+            item_epoch = seeded,
+            "the item is seeded in the ownership record"
+        );
+    }
+    let mut made = 0;
+    for batch in found.accounts.chunks(ACCOUNTS_A_CALL) {
+        made += meridian_changes::account::seed_valid_from(&mut client, batch)
+            .map_err(|failed| named(&mut client, component, failed))?;
+    }
+    if !found.heads.is_empty() || !found.accounts.is_empty() {
+        tracing::info!(
+            component,
+            database = found.database,
+            items = found.heads.len(),
+            accounts = found.accounts.len(),
+            accounts_made = made,
+            "the items and accounts are seeded in the ownership record"
         );
     }
     // The store's last migrate container checks its seed once every
@@ -367,24 +436,49 @@ fn databases_of(component: &str) -> u32 {
 /// ([`meridian_changes::seat::check_seed`]).
 pub const SEED_CHECK_VAR: &str = "MERIDIAN_SEED_CHECK";
 
+/// Set by the chart on each of a store's migrate containers past its first:
+/// the number of the database it applies, `d` of `<store>-database-<d>`
+/// (M2 2.5: an item is seeded with the database its head is found in). 0
+/// where unset: the store's first container, database 0's.
+pub const SEED_DATABASE_VAR: &str = "MERIDIAN_SEED_DATABASE";
+
 /// Seed a store's writer groups' seats, the book's or the lake's, at the
-/// count `MERIDIAN_WRITER_GROUPS` says (1 unset): each group's epoch as
-/// `read` finds it in the database this migrate applied, for that count
-/// ([`seed_from_env`]). Each of the store's databases seeds the groups it
-/// holds; the record keeps the greatest. Nothing read where the URL is
-/// unset. Answers the record's generation, as [`seed_from_env`] does.
+/// count `MERIDIAN_WRITER_GROUPS` says (1 unset), then its items and, for
+/// the book, its accounts: what `read` finds in the database this migrate
+/// applied, given the count, that database's number ([`SEED_DATABASE_VAR`])
+/// and the store's count of databases (`MERIDIAN_<STORE>_DATABASES`, 1
+/// unset). Each of the store's databases seeds what it holds; the record
+/// keeps the greatest. Nothing read where the URL is unset. Answers the
+/// record's generation, as [`seed_from_env`] does.
 pub fn seed_groups<F>(component: &str, read: F) -> Result<Option<u32>, String>
 where
-    F: FnOnce(u32) -> Result<Vec<(u32, i64)>, String>,
+    F: FnOnce(u32, u32, u32) -> Result<Found, String>,
 {
     if crate::var(URL_VAR).is_none() {
         return seed_from_env(component, 1, &[]);
     }
     let count = meridian_changes::groups::Groups::from_env()?.count();
-    let epochs = read(count).map_err(|failed| {
-        format!("{component}'s head epochs could not be read for its seats' seed: {failed}")
+    let databases = databases_of(component);
+    let database = match crate::var(SEED_DATABASE_VAR) {
+        None => 0,
+        Some(said) => said
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|database| *database < databases)
+            .ok_or_else(|| {
+                format!(
+                    "{SEED_DATABASE_VAR} is {said:?}: the number of one of {component}'s \
+                     {databases} databases, from 0"
+                )
+            })?,
+    };
+    let mut found = read(count, database, databases).map_err(|failed| {
+        format!("{component}'s heads could not be read for the ownership record's seed: {failed}")
     })?;
-    seed_from_env(component, count, &epochs)
+    found.database = database;
+    let epochs = std::mem::take(&mut found.epochs);
+    seed_store_from_env(component, count, &epochs, &found)
 }
 
 /// Seed a captured store's one seat (writer group 0 of 1) from the greatest

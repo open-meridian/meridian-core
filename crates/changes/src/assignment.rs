@@ -23,6 +23,19 @@ pub struct Item {
     pub item: String,
 }
 
+/// An item's head as one of its store's databases holds it, for the
+/// record's seed (M2 2.5): the group its `writer_group` names, else its
+/// rendezvous owner at the store's count; its epoch, -1 for a move's
+/// pointer; and the time of the takeover that raised it to that epoch,
+/// where the store keeps one (the change row's valid time, 2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    pub item: String,
+    pub writer_group: u32,
+    pub epoch: i64,
+    pub valid_from_ns: Option<i64>,
+}
+
 /// Where an item is, as the record holds it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assigned {
@@ -113,7 +126,14 @@ pub fn seed_valid_from(
     client
         .query_one(
             "SELECT ownership_seed_assignment($1, $2, $3, $4, $5, $6)",
-            &[&item.store, &item.item, &group, &database, &epoch, &valid_from_ns],
+            &[
+                &item.store,
+                &item.item,
+                &group,
+                &database,
+                &epoch,
+                &valid_from_ns,
+            ],
         )
         .and_then(|row| row.try_get::<_, i64>(0))
         .map(|seeded| u64::try_from(seeded).unwrap_or_default())

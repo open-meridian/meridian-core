@@ -16776,3 +16776,6 @@ mod conformance;
 
 #[path = "postgres/seats.rs"]
 mod seats;
+
+#[path = "postgres/seed.rs"]
+mod seed;

@@ -45,6 +45,7 @@ use crate::store::{
 };
 
 mod conservation;
+mod seed;
 pub use conservation::{conservation_is_on, conservation_once};
 
 thread_local! {

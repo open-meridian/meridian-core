@@ -1,0 +1,124 @@
+//! v32 item 1's stage, part 2: the ownership record seeded from the lake's
+//! databases (M2 2.4, 2.5): each dataset and range with the database its
+//! open head is in and its greatest epoch, the lake's `control` from
+//! database 0 alone, and a pointer head with no open head anywhere refused
+//! by name.
+
+use super::*;
+use meridian_changes::assignment::{self, Item};
+use meridian_changes::groups::owner;
+use meridian_changes::seat::{self, Seat};
+
+/// What one lake database's migrate seeds, as `meridian_member::record`
+/// seeds it: its groups' seats, then its items in `database`.
+fn seed_database(record: &mut postgres::Client, store: &PostgresStore, database: u32) {
+    for (group, epoch) in store.seed_epochs(2).unwrap() {
+        let seat = Seat {
+            store: "lake".into(),
+            writer_group: group,
+            writer_groups: 2,
+        };
+        seat::seed(record, &seat, epoch).unwrap();
+    }
+    for head in store.seed_heads(2, database, 2).unwrap() {
+        let item = Item {
+            store: "lake".into(),
+            item: head.item.clone(),
+        };
+        assignment::seed_valid_from(
+            record,
+            &item,
+            head.writer_group,
+            database,
+            head.epoch,
+            head.valid_from_ns,
+        )
+        .unwrap();
+    }
+}
+
+/// M2 2.5 at two writer groups and two databases: a dataset moved out of
+/// its group's home database (a pointer there, its open head written in the
+/// other) is seeded with the database its open head is in and that head's
+/// epoch, whichever database seeds first; `control` is database 0's, at
+/// group 0; and a dataset whose only head is a pointer stops the check by
+/// name.
+#[test]
+fn the_lake_seed_takes_each_datasets_open_head_and_stops_at_a_pointer_alone() {
+    clocked();
+    let urls = two_databases();
+    let named = |group: u32, tag: &str| loop {
+        let dataset = unique(&format!("{tag}-1:daily"));
+        if owner(&dataset, 2) == group {
+            break dataset;
+        }
+    };
+    // Group 1's home is database 1: moved to group 0, in database 0.
+    let (moved, alone) = (named(1, "seed-moved"), named(1, "seed-alone"));
+    let plant = |url: &Scratch, statements: &str| {
+        postgres::Client::connect(url, postgres::NoTls)
+            .unwrap()
+            .batch_execute(statements)
+            .unwrap()
+    };
+    plant(
+        &urls[1],
+        &format!(
+            "INSERT INTO lake_partition (dataset, head, epoch, writer_group) VALUES
+                 ('{moved}', 4, -1, 0), ('{alone}', 2, -1, 0)"
+        ),
+    );
+    plant(
+        &urls[0],
+        &format!(
+            "INSERT INTO lake_partition (dataset, head, epoch, writer_group) VALUES
+                 ('{moved}', 9, 17, 0)"
+        ),
+    );
+    let record_url = Scratch::ownership_record(
+        &test_database(),
+        &unique("lake_seed").replace(['-', ':'], "_"),
+    );
+    let mut record = postgres::Client::connect(&record_url, postgres::NoTls).unwrap();
+    let stores: Vec<PostgresStore> = urls
+        .iter()
+        .map(|url| PostgresStore::connect(url, 2).unwrap())
+        .collect();
+    assert!(
+        stores[1]
+            .seed_heads(2, 1, 2)
+            .unwrap()
+            .iter()
+            .all(|head| head.item != meridian_changes::CONTROL),
+        "control is database 0's alone"
+    );
+    seed_database(&mut record, &stores[1], 1);
+    seed_database(&mut record, &stores[0], 0);
+    let now = |record: &mut postgres::Client, item: &str| {
+        assignment::now(
+            record,
+            &Item {
+                store: "lake".into(),
+                item: item.into(),
+            },
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let seeded = now(&mut record, &moved);
+    assert_eq!(
+        (seeded.writer_group, seeded.database),
+        (0, Some(0)),
+        "{seeded:?}"
+    );
+    assert!(seeded.token.epoch >= 17, "{seeded:?}");
+    let control = now(&mut record, meridian_changes::CONTROL);
+    assert_eq!((control.writer_group, control.database), (0, Some(0)));
+    let refused = seat::check_seed(&mut record, "lake").expect_err("a pointer alone");
+    assert!(
+        refused.contains(&format!(
+            "item seed refused: lake's item {alone} has a pointer head and no open head anywhere"
+        )),
+        "{refused}"
+    );
+}
