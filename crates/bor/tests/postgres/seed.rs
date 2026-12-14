@@ -65,80 +65,88 @@ fn plant(url: &Scratch, statements: &str) {
 #[test]
 fn the_seed_takes_each_partitions_open_head_and_database_and_stops_at_a_pointer_alone() {
     assert_eq!((owner("P0", 2), owner("P3", 2)), (1, 0));
-    let (zero_url, zero) = isolated();
-    let (one_url, one) = isolated();
-    zero.make_partitions(4).unwrap();
-    one.make_partitions(4).unwrap();
-    // P0, group 1's (home database 1), moved to group 0 in database 0; P3
-    // group 0's at home, written; P1 and P2 whichever group's, P2 a pointer
-    // in its home and opened nowhere. Group 1's own row above every head.
-    let p2_home = meridian_changes::databases::of_group(owner("P2", 2), 2);
-    let (p2_pointer, p2_other) = if p2_home == 0 {
-        (&zero_url, &one_url)
-    } else {
-        (&one_url, &zero_url)
-    };
-    plant(
-        &zero_url,
-        "UPDATE book_partition_head SET epoch = 11, sequence = 7, writer_group = 0
-          WHERE partition = 'P0';
-         UPDATE book_partition_head SET epoch = 4, sequence = 2 WHERE partition = 'P3';",
-    );
-    plant(
-        &one_url,
-        "UPDATE book_partition_head SET epoch = -1, sequence = 5, writer_group = 0
-          WHERE partition = 'P0';
-         INSERT INTO book_writer_group (writer_group, epoch) VALUES (1, 30)
-             ON CONFLICT (writer_group) DO UPDATE SET epoch = 30;",
-    );
-    plant(
-        p2_pointer,
-        "UPDATE book_partition_head SET epoch = -1, sequence = 3 WHERE partition = 'P2'",
-    );
-    let _ = p2_other;
-    let record_url = Scratch::ownership_record(
-        &url(),
-        &unique("bor_seed_record").to_lowercase().replace('-', "_"),
-    );
-    let mut record = record_client(&record_url);
-    // Database 1 first: P0's pointer before its open head.
-    let heads = seed_database(&mut record, &one, 2, 1, 2);
-    assert!(
-        heads
-            .iter()
-            .all(|head| head.item != "control" && head.item != "P3"),
-        "database 1 seeds neither control nor a head of group 0's it never wrote: {heads:?}"
-    );
-    seed_database(&mut record, &zero, 2, 0, 2);
-    let now = |item: &str| {
-        assignment::now(
-            &mut record_client(&record_url),
-            &Item {
-                store: "bor".into(),
-                item: item.into(),
-            },
-        )
-        .unwrap()
-        .unwrap()
-    };
-    let p0 = now("P0");
-    assert_eq!((p0.writer_group, p0.database), (0, Some(0)), "{p0:?}");
-    let p3 = now("P3");
-    assert_eq!((p3.writer_group, p3.database), (0, Some(0)), "{p3:?}");
-    assert!(p0.token.epoch >= 11 && p3.token.epoch >= 4);
-    // The sequence past every epoch, group 1's row's 30 included.
-    let minted: i64 = record
-        .query_one("SELECT last_value FROM ownership_epoch", &[])
-        .unwrap()
-        .get(0);
-    assert!(minted >= 30, "the next epoch minted is above 30: {minted}");
-    let refused = seat::check_seed(&mut record, "bor").expect_err("P2 is a pointer alone");
-    assert!(
-        refused.contains(
-            "item seed refused: bor's item P2 has a pointer head and no open head anywhere"
-        ),
-        "{refused}"
-    );
+    for first in [1, 0] {
+        let (zero_url, zero) = isolated();
+        let (one_url, one) = isolated();
+        zero.make_partitions(4).unwrap();
+        one.make_partitions(4).unwrap();
+        // P0, group 1's (home database 1), moved to group 0 in database 0; P3
+        // group 0's at home, written; P1 and P2 whichever group's, P2 a pointer
+        // in its home and opened nowhere. Group 1's own row above every head.
+        let p2_home = meridian_changes::databases::of_group(owner("P2", 2), 2);
+        let (p2_pointer, p2_other) = if p2_home == 0 {
+            (&zero_url, &one_url)
+        } else {
+            (&one_url, &zero_url)
+        };
+        plant(
+            &zero_url,
+            "UPDATE book_partition_head SET epoch = 11, sequence = 7, writer_group = 0
+              WHERE partition = 'P0';
+             UPDATE book_partition_head SET epoch = 4, sequence = 2 WHERE partition = 'P3';",
+        );
+        plant(
+            &one_url,
+            "UPDATE book_partition_head SET epoch = -1, sequence = 5, writer_group = 0
+              WHERE partition = 'P0';
+             INSERT INTO book_writer_group (writer_group, epoch) VALUES (1, 30)
+                 ON CONFLICT (writer_group) DO UPDATE SET epoch = 30;",
+        );
+        plant(
+            p2_pointer,
+            "UPDATE book_partition_head SET epoch = -1, sequence = 3 WHERE partition = 'P2'",
+        );
+        let _ = p2_other;
+        let record_url = Scratch::ownership_record(
+            &url(),
+            &unique("bor_seed_record").to_lowercase().replace('-', "_"),
+        );
+        let mut record = record_client(&record_url);
+        // Database 1 first (P0's pointer before its open head), then database
+        // 0 first, as the chart runs them.
+        if first == 1 {
+            let heads = seed_database(&mut record, &one, 2, 1, 2);
+            assert!(
+                heads
+                    .iter()
+                    .all(|head| head.item != "control" && head.item != "P3"),
+                "database 1 seeds neither control nor a head of group 0's it never wrote: {heads:?}"
+            );
+            seed_database(&mut record, &zero, 2, 0, 2);
+        } else {
+            seed_database(&mut record, &zero, 2, 0, 2);
+            seed_database(&mut record, &one, 2, 1, 2);
+        }
+        let now = |item: &str| {
+            assignment::now(
+                &mut record_client(&record_url),
+                &Item {
+                    store: "bor".into(),
+                    item: item.into(),
+                },
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let p0 = now("P0");
+        assert_eq!((p0.writer_group, p0.database), (0, Some(0)), "{p0:?}");
+        let p3 = now("P3");
+        assert_eq!((p3.writer_group, p3.database), (0, Some(0)), "{p3:?}");
+        assert!(p0.token.epoch >= 11 && p3.token.epoch >= 4);
+        // The sequence past every epoch, group 1's row's 30 included.
+        let minted: i64 = record
+            .query_one("SELECT last_value FROM ownership_epoch", &[])
+            .unwrap()
+            .get(0);
+        assert!(minted >= 30, "the next epoch minted is above 30: {minted}");
+        let refused = seat::check_seed(&mut record, "bor").expect_err("P2 is a pointer alone");
+        assert!(
+            refused.contains(
+                "item seed refused: bor's item P2 has a pointer head and no open head anywhere"
+            ),
+            "{refused}"
+        );
+    }
 }
 
 /// M2 2.5, review-b1-rows-1-2 F1: a database added later (`bor.databases`
@@ -231,7 +239,8 @@ fn the_seed_reads_its_database_as_one_snapshot() {
 /// M2 2.5 (re-runnable), T23: the seed run again -- after a rollback whose
 /// writer raised a head past the record's sequence -- takes the greatest
 /// again and moves the sequence past it, so the next epoch minted is above
-/// every head; where nothing changed it writes no change row.
+/// every head, by the item's seed alone; where nothing changed it writes no
+/// change row.
 #[test]
 fn the_seed_run_again_mints_nothing_below_a_head() {
     let (url, store) = isolated();
@@ -261,11 +270,16 @@ fn the_seed_run_again_mints_nothing_below_a_head() {
         "nothing changed, nothing written"
     );
     // A writer of the release before raised P0 past the record's sequence.
+    // Its items seeded alone, without the seats' seed, which reads the same
+    // head: the item seed itself moves the sequence past it (review-b1-
+    // rows-1-2 F9).
     plant(
         &url,
         "UPDATE book_partition_head SET epoch = 900 WHERE partition = 'P0'",
     );
-    seed_database(&mut record, &store, 1, 0, 1);
+    for head in store.seed_heads(1, 0, 1).unwrap() {
+        assignment::seed_head(&mut record, "bor", 0, &head).unwrap();
+    }
     seat::check_seed(&mut record, "bor").unwrap();
     let minted: i64 = record
         .query_one("SELECT nextval('ownership_epoch')", &[])
