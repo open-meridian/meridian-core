@@ -35,9 +35,10 @@
 //! Checked on every state (7.1; each property names its invariant):
 //! - I1: at each head, runs of tokens strictly increasing (a token's run is
 //!   one holder's); the record's token for an item at or above every token
-//!   its heads hold, while the record answers;
-//! - I2: no member presents a token above every token the record has
-//!   answered for the item;
+//!   its heads hold (A6: but before a control timeline's raise);
+//! - I2: no member presents a token (at a raise or a commit) above the
+//!   record's for the item, as written (A6: but before a control
+//!   timeline's raise);
 //! - I3: no two members answered the same token for one item;
 //! - I5: the shape number never goes down within a generation; no item's
 //!   seat holder at counts neither current nor target; no head of an item
@@ -1090,6 +1091,16 @@ impl Ownership {
         }
     }
 
+    /// I2's second clause, as written: no member presents a token above
+    /// the record's for the item (A6: but between a control-database
+    /// timeline change and its raise).
+    fn presents(&self, w: &mut World, item: usize, token: Token) {
+        let window = w.new_timeline && self.amended(Amend::I1I2BeforeRaise);
+        if !window && token > w.record.token(item) {
+            w.ghost.violations |= V_I2;
+        }
+    }
+
     pub fn amended(&self, a: Amend) -> bool {
         self.amends & a.bit() != 0
     }
@@ -1174,6 +1185,7 @@ impl Ownership {
                     continue;
                 }
                 if design != Design::Lazy && head.token < h.token {
+                    self.presents(w, item, h.token);
                     let head = &mut w.dbs[di].heads[item];
                     head.token = h.token;
                     head.writer = Some(m);
@@ -1259,10 +1271,7 @@ impl Ownership {
         if h.token == head.token && head.writer.is_some_and(|wr| wr != m) {
             w.ghost.violations |= V_I1;
         }
-        let top = 127 - w.ghost.issued[ii].leading_zeros();
-        if h.token.index() > top {
-            w.ghost.violations |= V_I2;
-        }
+        self.presents(w, ii, h.token);
         // Reading (1), amended: after a 6.4 raise, only at a head raised
         // under g′ (the plain compare refuses there).
         let raised = head.token.generation >= w.ghost.required_generation;
@@ -1384,9 +1393,9 @@ impl Model for Ownership {
             w.ghost.violations & v == 0
         }
         vec![
-            Property::always("I1 one owner", |_, w: &World| {
+            Property::always("I1 one owner", |model: &Self, w: &World| {
                 bit(w, V_I1)
-                    && (w.new_timeline
+                    && ((w.new_timeline && model.amended(Amend::I1I2BeforeRaise))
                         || (0..ITEMS).all(|i| {
                             let t = w.record.token(i);
                             (0..DBS).all(|d| w.dbs[d].heads[i].token <= t)

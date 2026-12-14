@@ -4,8 +4,8 @@
 /// An amendment of M2's text, as ruled for each reading (decisions log
 /// 2026-12-14, "CONSENSUS ... on A1-A8"). Off by default until the design
 /// text lands; on only where a run asks for it. A4 (takeovers per Lease
-/// grant), A5 (reconcile by row state, epoch and group) and A6 (I1 and I2
-/// excepted before a 6.4 raise) are not yet in the model.
+/// grant) and A5 (reconcile by row state, epoch and group) are not yet in
+/// the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Amend {
     /// A1: I9 holds after a restore writes g', and after a 6.4 raise at a
@@ -24,15 +24,22 @@ pub enum Amend {
     /// A8: a member takes only its own group's seat, one seat per member
     /// (4.3 step 5), and an act reads only its own group's items.
     OwnGroupOnly,
+    /// A6: I1's third clause (the record's token at or above every head's)
+    /// and I2's second (no member presents a token above the record's) hold
+    /// while the record answers on the timeline its generation was raised
+    /// on: excepted between a control-database timeline change and its
+    /// raise, given A1's no-mint clause.
+    I1I2BeforeRaise,
 }
 
 impl Amend {
-    pub const ALL: [Amend; 5] = [
+    pub const ALL: [Amend; 6] = [
         Amend::I9AtRaisedHeads,
         Amend::StaleCountsTakeNothing,
         Amend::LoweringRefusedWhileHeld,
         Amend::HeldNamedWhereLost,
         Amend::OwnGroupOnly,
+        Amend::I1I2BeforeRaise,
     ];
 
     pub fn bit(self) -> u8 {

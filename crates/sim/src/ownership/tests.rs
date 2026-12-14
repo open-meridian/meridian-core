@@ -584,6 +584,33 @@ fn reading_e2_on_a_cross_group_act() {
     );
 }
 
+/// A6: between a control-database failover that lost a seat's take and
+/// its raise, the record's token for the item is below the token the lost
+/// take's holder, answered before the failover, raises a head to in the
+/// window: I1's third clause as written is red.
+#[test]
+fn reading_i1_before_a_64_raise() {
+    reading(
+        control(),
+        Amend::I1I2BeforeRaise,
+        "I1 one owner",
+        &["TakeSeat", "ReadBack", "CtlFailover", "Serve"],
+    );
+}
+
+/// A6: in the same window, the lost take's holder presents its token (a
+/// raise, or a commit), above the reverted record's: I2's second clause as
+/// written is red.
+#[test]
+fn reading_i2_before_a_64_raise() {
+    reading(
+        control_commit(),
+        Amend::I1I2BeforeRaise,
+        "I2 no stale write",
+        &["TakeSeat", "ReadBack", "CtlFailover", "Serve"],
+    );
+}
+
 /// A7: a lost `moving` commit leaves an item reconcile holds unserved and
 /// named (4.7 step 5); I8 as written ("exactly one open head") is red.
 #[test]
