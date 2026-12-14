@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use meridian_clock::{Clock, ManualClock, ReplayClock};
 
-use super::{Answer, Bound};
+use super::{Answer, Bound, Shown};
 
 fn memory(bound: &Bound) -> bool {
     bound.answers() == Answer::Memory
@@ -48,10 +48,11 @@ fn seat() -> Seat {
         },
         {
             let (head, reads) = (head.clone(), reads.clone());
-            move || {
+            move |held| {
                 reads.fetch_add(1, Ordering::SeqCst);
                 head.lock()
                     .unwrap()
+                    .map(|head| Shown::of(head, held))
                     .ok_or_else(|| "the store database does not answer".to_string())
             }
         },
@@ -177,7 +178,7 @@ fn a_member_with_no_token_or_no_running_reading_answers_nothing_from_memory() {
         Arc::new(ReplayClock::new([1])),
         Duration::from_secs(6),
         || HELD,
-        || Ok(HELD),
+        |held| Ok(Shown::of(HELD, held)),
     );
     let sending = replayed.sending();
     replayed.confirmed(sending);
@@ -213,9 +214,9 @@ fn a_head_read_that_does_not_answer_within_its_deadline_sends_the_read_to_the_re
         clock as Arc<dyn Clock>,
         Duration::from_millis(300),
         || HELD,
-        || {
+        |_| {
             std::thread::sleep(Duration::from_secs(3));
-            Ok(HELD)
+            Ok(Shown::Held)
         },
     );
     let asked = std::time::Instant::now();

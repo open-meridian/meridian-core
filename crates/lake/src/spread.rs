@@ -1587,8 +1587,11 @@ impl Store for Spread {
         self.own().token()
     }
 
-    fn head_token(&self) -> Result<meridian_changes::token::Token> {
-        self.own().head_token()
+    fn head_shows(
+        &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        self.own().head_shows(held)
     }
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {

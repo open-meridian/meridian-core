@@ -252,7 +252,7 @@ fn run() -> Result<(), String> {
             clock(),
             meridian_member::member::seen_every_and_within().1,
             move || held.token(),
-            move || head.head_token().map_err(|failed| failed.to_string()),
+            move |held| head.head_shows(held).map_err(|failed| failed.to_string()),
         ));
     }
     // A reader's record-read replica, made before the runtime and held here,

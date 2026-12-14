@@ -546,7 +546,12 @@ mod tests {
             move || held,
             {
                 let head = head.clone();
-                move || Ok(*head.lock().unwrap())
+                move |held| {
+                    Ok(meridian_changes::held::Shown::of(
+                        *head.lock().unwrap(),
+                        held,
+                    ))
+                }
             },
         ));
         let id = minted(&hot, 1);
@@ -598,9 +603,12 @@ mod tests {
             move || held,
             {
                 let (head, reads) = (head.clone(), reads.clone());
-                move || {
+                move |held| {
                     reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    Ok(*head.lock().unwrap())
+                    Ok(meridian_changes::held::Shown::of(
+                        *head.lock().unwrap(),
+                        held,
+                    ))
                 }
             },
         ));

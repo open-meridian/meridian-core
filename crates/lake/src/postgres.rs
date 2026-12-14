@@ -5935,27 +5935,37 @@ impl Store for PostgresStore {
         self.fence.token()
     }
 
-    fn head_token(&self) -> Result<meridian_changes::token::Token> {
+    fn head_shows(
+        &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        use meridian_changes::held::Shown;
+        // A token outside the stored range is never one held.
+        let Ok((generation, epoch)) = held.stored() else {
+            return Ok(Shown::Other);
+        };
         let mut conn = self.conn()?;
+        // The whole token compared in the statement (review-b2-part1 F8).
         let row = if self.groups.holds_control() {
             conn.query_opt(
-                "SELECT generation, epoch FROM lake_change_head WHERE partition = 'control'",
-                &[],
+                "SELECT (generation, epoch) = ($1::integer, $2::bigint), \
+                        (generation, epoch) > ($1::integer, $2::bigint) \
+                 FROM lake_change_head WHERE partition = 'control'",
+                &[&generation, &epoch],
             )
         } else {
             // A group past the first: its own row's (step 3d).
             conn.query_opt(
-                "SELECT generation, epoch FROM lake_writer_group WHERE writer_group = $1",
-                &[&(self.groups.mine() as i32)],
+                "SELECT (generation, epoch) = ($1::integer, $2::bigint), \
+                        (generation, epoch) > ($1::integer, $2::bigint) \
+                 FROM lake_writer_group WHERE writer_group = $3",
+                &[&generation, &epoch, &(self.groups.mine() as i32)],
             )
         }
         .map_err(unavailable)?;
-        let Some(row) = row else {
-            return Ok(meridian_changes::token::Token::default());
-        };
-        meridian_changes::token::Token::from_stored(row.get(0), row.get(1)).map_err(|bad| {
-            StoreError::Unavailable(format!("the head's token does not read: {bad}"))
-        })
+        Ok(row.map_or(Shown::Other, |row| {
+            Shown::from_compared(row.get(0), row.get(1))
+        }))
     }
 
     fn head_epoch(&self) -> Result<u64> {

@@ -36,9 +36,9 @@ use meridian_clock::Clock;
 use crate::token::Token;
 
 /// The token the member holds for its seat now, and a read of the seat's
-/// head at the database.
+/// head at the database compared with the token held, in its statement.
 type Held = Box<dyn Fn() -> Token + Send + Sync>;
-type Head = Arc<dyn Fn() -> Result<Token, String> + Send + Sync>;
+type Head = Arc<dyn Fn(Token) -> Result<Shown, String> + Send + Sync>;
 
 /// A seat's bound over one store database.
 pub struct Bound {
@@ -57,6 +57,42 @@ pub struct Bound {
     /// thread until it returns: one at a time.
     reading: Arc<AtomicBool>,
     head_reads: AtomicU64,
+}
+
+/// What a read of a seat's head showed: the whole token, (generation,
+/// epoch), compared with the token held inside the statement that read it
+/// (the CTO's condition 2; review-b2-part1 F8). A `let-go` head, its epoch
+/// below any token held, is never `Held`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shown {
+    /// The token held: it confirms.
+    Held,
+    /// A higher token: another holds the seat.
+    Higher,
+    /// Anything else -- a lower token, `let-go`, no head: the record's.
+    Other,
+}
+
+impl Shown {
+    /// The comparison for a store with no statement to make it in: the
+    /// memory stores, and tests.
+    pub fn of(head: Token, held: Token) -> Shown {
+        match head.cmp(&held) {
+            std::cmp::Ordering::Equal => Shown::Held,
+            std::cmp::Ordering::Greater => Shown::Higher,
+            std::cmp::Ordering::Less => Shown::Other,
+        }
+    }
+
+    /// As a head read's statement answers it: whether the head equals the
+    /// token held, and whether it is above it.
+    pub fn from_compared(equal: bool, above: bool) -> Shown {
+        match (equal, above) {
+            (true, _) => Shown::Held,
+            (false, true) => Shown::Higher,
+            (false, false) => Shown::Other,
+        }
+    }
 }
 
 /// What a held copy answers, by [`Bound::answers`].
@@ -86,12 +122,13 @@ pub struct Sending {
 impl Bound {
     /// The bound of one lease duration, `within`, on `clock`'s running
     /// reading; `held` the member's token for the seat now, `head` one read
-    /// of the seat's head at the database.
+    /// of the seat's head at the database, compared there with the token
+    /// it is given.
     pub fn new(
         clock: Arc<dyn Clock>,
         within: Duration,
         held: impl Fn() -> Token + Send + Sync + 'static,
-        head: impl Fn() -> Result<Token, String> + Send + Sync + 'static,
+        head: impl Fn(Token) -> Result<Shown, String> + Send + Sync + 'static,
     ) -> Self {
         Self {
             clock,
@@ -160,8 +197,8 @@ impl Bound {
             return Answer::Record;
         }
         self.head_reads.fetch_add(1, Ordering::Relaxed);
-        match self.head_read() {
-            Ok(head) if head == sending.token => {
+        match self.head_read(sending.token) {
+            Ok(Shown::Held) => {
                 self.confirmed(sending);
                 if self.within() {
                     Answer::Memory
@@ -169,11 +206,11 @@ impl Bound {
                     Answer::Record
                 }
             }
-            Ok(head) if head > sending.token => {
+            Ok(Shown::Higher) => {
                 *lock(&self.dropped) = Some(sending.token);
                 Answer::Dropped
             }
-            Ok(_) | Err(_) => Answer::Record,
+            Ok(Shown::Other) | Err(_) => Answer::Record,
         }
     }
 
@@ -182,13 +219,13 @@ impl Bound {
     /// confirms nothing, so past it the read is the record's, never waiting
     /// on a database that does not answer (review-b2-part1 F7). The thread
     /// clears `reading` when the read returns, so none other starts before.
-    fn head_read(&self) -> Result<Token, String> {
+    fn head_read(&self, held: Token) -> Result<Shown, String> {
         let (head, reading) = (Arc::clone(&self.head), Arc::clone(&self.reading));
         let (reply, replied) = std::sync::mpsc::channel();
         let read = std::thread::Builder::new()
             .name("held-head-read".into())
             .spawn(move || {
-                let shown = head();
+                let shown = head(held);
                 reading.store(false, Ordering::Release);
                 let _ = reply.send(shown);
             });

@@ -991,16 +991,23 @@ pub trait Store: Send + Sync {
         }
     }
 
-    /// Its writer group's head token now, as its database says: what M2
-    /// section 5 rule 5's bound reads past the bound to confirm the token
-    /// held ([`meridian_changes::held::Bound`]). Read where
+    /// Its writer group's head now, as its database says, compared with
+    /// `held` in the statement that reads it: what M2 section 5 rule 5's
+    /// bound reads past the bound to confirm the token held
+    /// ([`meridian_changes::held::Bound`]). Read where
     /// [`Store::head_epoch`] reads, at generation 0 where the heads carry
     /// none.
-    fn head_token(&self) -> Result<meridian_changes::token::Token> {
-        Ok(meridian_changes::token::Token {
-            generation: 0,
-            epoch: self.head_epoch()?,
-        })
+    fn head_shows(
+        &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        Ok(meridian_changes::held::Shown::of(
+            meridian_changes::token::Token {
+                generation: 0,
+                epoch: self.head_epoch()?,
+            },
+            held,
+        ))
     }
 
     /// Follow the database's timeline (contract v30, stage C; the

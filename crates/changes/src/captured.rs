@@ -500,6 +500,32 @@ impl Spec {
         })
     }
 
+    /// The partition's head compared with `held`, the whole token, inside
+    /// the statement (M2 section 5 rule 5's bound; review-b2-part1 F8). No
+    /// head row is [`crate::held::Shown::Other`].
+    pub fn head_shows(
+        &self,
+        client: &mut impl GenericClient,
+        held: crate::token::Token,
+    ) -> Result<crate::held::Shown, postgres::Error> {
+        // A token outside the stored range is never one held: never Held.
+        let Ok((generation, epoch)) = held.stored() else {
+            return Ok(crate::held::Shown::Other);
+        };
+        let row = client.query_opt(
+            &format!(
+                "SELECT (generation, epoch) = ($2::integer, $3::bigint), \
+                        (generation, epoch) > ($2::integer, $3::bigint) \
+                 FROM {} WHERE partition = $1",
+                self.head
+            ),
+            &[&self.partition, &generation, &epoch],
+        )?;
+        Ok(row.map_or(crate::held::Shown::Other, |row| {
+            crate::held::Shown::from_compared(row.get(0), row.get(1))
+        }))
+    }
+
     /// Whether the store's migrate has stamped the record's generation on
     /// the heads ([`Self::stamp_generation`]): the partition's head past
     /// generation 0, the token a writer would adopt. What a writer told

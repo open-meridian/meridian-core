@@ -1276,7 +1276,12 @@ fn held_to_a_bound(
         clock.clone() as Arc<dyn Clock>,
         std::time::Duration::from_secs(6),
         || HELD,
-        move || Ok(*head.lock().unwrap()),
+        move |held| {
+            Ok(meridian_changes::held::Shown::of(
+                *head.lock().unwrap(),
+                held,
+            ))
+        },
     ));
     clock
 }

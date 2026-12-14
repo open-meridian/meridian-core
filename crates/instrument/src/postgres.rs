@@ -243,12 +243,16 @@ impl PostgresStore {
         self.fence.token()
     }
 
-    /// The store's head token now, as its head row says: what M2 section 5
-    /// rule 5's bound reads past the bound to confirm the token held
-    /// ([`meridian_changes::held::Bound`]).
-    pub fn head_token(&self) -> Result<meridian_changes::token::Token> {
+    /// The store's head row now compared with `held`, the whole token, in
+    /// the statement that reads it: what M2 section 5 rule 5's bound reads
+    /// past the bound to confirm the token held
+    /// ([`meridian_changes::held::Bound`]; review-b2-part1 F8).
+    pub fn head_shows(
+        &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
         let mut conn = self.conn()?;
-        CHANGES.head_token(&mut *conn).map_err(unavailable)
+        CHANGES.head_shows(&mut *conn, held).map_err(unavailable)
     }
     /// The store's watch on its database's identity: what a test marks
     /// moved, as a connection reaching a new timeline does.

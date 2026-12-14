@@ -180,13 +180,27 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
     );
     assert_eq!(writer.follow_timeline().unwrap(), Timeline::Moved(50));
     assert_eq!(writer.epoch(), 50);
-    // What M2 section 5 rule 5's bound reads past the bound: the head's
-    // token, both parts, the token the writer holds.
+    // What M2 section 5 rule 5's bound reads past the bound: the head
+    // compared in its statement, both parts, with the token the writer
+    // holds; a lower token held sees a higher head, a higher one another.
+    use meridian_changes::held::Shown;
     let held = meridian_changes::token::Token {
         generation: 1,
         epoch: 50,
     };
-    assert_eq!((writer.token(), writer.head_token().unwrap()), (held, held));
+    assert_eq!(writer.token(), held);
+    let below = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 49,
+    };
+    let above = meridian_changes::token::Token {
+        generation: 2,
+        epoch: 1,
+    };
+    assert_eq!(
+        [held, below, above].map(|token| writer.head_shows(token).unwrap()),
+        [Shown::Held, Shown::Higher, Shown::Other]
+    );
 }
 
 /// M2 4.6 (review-b1-pr2 A-F4, B-1): while one connection's look re-takes

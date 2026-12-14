@@ -1417,8 +1417,11 @@ impl Store for HotStore {
         self.inner.token()
     }
 
-    fn head_token(&self) -> Result<meridian_changes::token::Token> {
-        self.inner.head_token()
+    fn head_shows(
+        &self,
+        held: meridian_changes::token::Token,
+    ) -> Result<meridian_changes::held::Shown> {
+        self.inner.head_shows(held)
     }
 
     fn read_changes(

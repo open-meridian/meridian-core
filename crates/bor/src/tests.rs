@@ -3013,7 +3013,12 @@ async fn a_deposed_writers_held_book_answers_only_within_a_lease_duration_of_its
         move || held,
         {
             let head = head.clone();
-            move || Ok(*head.lock().unwrap())
+            move |held| {
+                Ok(meridian_changes::held::Shown::of(
+                    *head.lock().unwrap(),
+                    held,
+                ))
+            }
         },
     ));
     serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
@@ -3081,10 +3086,10 @@ async fn a_head_read_past_the_bound_never_holds_another_book_read_back() {
         clock.clone() as Arc<dyn meridian_clock::Clock>,
         std::time::Duration::from_secs(6),
         move || held,
-        move || {
+        move |_| {
             let _ = under_way.send(());
             let _ = waiting.lock().unwrap().recv();
-            Ok(held)
+            Ok(meridian_changes::held::Shown::Held)
         },
     ));
     serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
