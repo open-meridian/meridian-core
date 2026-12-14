@@ -343,7 +343,14 @@ fn run() -> Result<(), String> {
                 )
             });
         }
-        tokio::task::block_in_place(|| install_named_administrator(store.as_ref()));
+        // What the wizard named, written before anything is served; where
+        // the store refuses, again until it is written (debug-245-r7).
+        tokio::task::block_in_place(|| {
+            meridian_conductor_bin::named::write_at_start(
+                &store,
+                meridian_conductor_bin::named::Named::from_env(),
+            )
+        });
 
         // W5.24, before anything asks the platform for anything: a fresh
         // deployment has generated a key nothing has registered, and an
@@ -806,17 +813,6 @@ async fn enrol_with_code(
     }
 }
 
-/// W7.6. Write the permission for whoever the wizard named, once.
-///
-/// Applying the configuration recorded them; the permission had to wait,
-/// because access records live in this store and this store's database was
-/// one of the things being configured. The Job writes the Secret and restarts
-/// this component, so by the time this runs there is somewhere to write to
-/// (decisions/017).
-///
-/// Never fatal. A deployment that cannot write this is a deployment somebody
-/// recovers with a claim code, and refusing to start would take away the
-/// dashboard they would redeem it in.
 /// The conductor's own store, where the usage report's setting and the
 /// reports sent are kept (W3.28).
 struct UsageBook(Arc<dyn meridian_config::Store>);
@@ -839,42 +835,6 @@ impl meridian_conductor::usage::UsageBook for UsageBook {
         self.0
             .licensed_schemes()
             .map_err(|failed| failed.to_string())
-    }
-}
-
-fn install_named_administrator(store: &dyn meridian_config::Store) {
-    let group = var("MERIDIAN_ADMINISTRATOR_DIRECTORY_GROUP").unwrap_or_default();
-    let login = var("MERIDIAN_ADMINISTRATOR_LOGIN").unwrap_or_default();
-
-    // W7.5, W7.6 (contract v26): the zone the wizard was told, the
-    // setting's first record, naming the administrator; once, where nothing
-    // set one before.
-    if let Some(zone) = var("MERIDIAN_DEPLOYMENT_TIME_ZONE") {
-        let by = if login.is_empty() { &group } else { &login };
-        match meridian_config::service::record_first_run_time_zone(store, &zone, by, now_ns()) {
-            Ok(true) => tracing::info!(
-                zone,
-                "the deployment's time zone the wizard named is recorded"
-            ),
-            Ok(false) => {}
-            Err(failed) => tracing::warn!(%failed, "the wizard's time zone could not be recorded"),
-        }
-    }
-    match meridian_config::install_named_administrator(store, &*clock(), &group, &login) {
-        // Every start after the first, and every deployment whose
-        // administrator arrived another way. The write refuses itself when one
-        // exists, which is what makes this safe to call unconditionally.
-        Ok(false) => {}
-        Ok(true) => tracing::info!(
-            directory_group = group,
-            login = login,
-            "the administrator the wizard named holds deployment admin"
-        ),
-        Err(failed) => tracing::error!(
-            %failed,
-            "the administrator the wizard named could not be written. \
-             Issue a claim code on the platform and redeem it at first sign-in"
-        ),
     }
 }
 

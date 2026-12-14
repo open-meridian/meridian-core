@@ -250,3 +250,62 @@ fn a_database_holding_another_books_tables_in_another_schema_is_blocked() {
     assert_eq!(lake.verdict, Verdict::Ready, "{lake:?}");
     assert_eq!(overall(&findings), Verdict::Blocked);
 }
+
+/// debug-245-r7's second fault (PR CI 49184770063; the coordinator and the
+/// CTO, 2026-12-13), in this module for its database: the conductor wrote
+/// the administrator the wizard named once at its start and never again,
+/// so a store that refused that one write left the deployment with none.
+/// Against a store that refuses the first write and then accepts, it is
+/// written: tried again in the background until it is, never fatal.
+#[test]
+fn what_the_wizard_named_is_written_once_a_store_that_refused_it_accepts() {
+    use meridian_conductor_bin::named::{write_at_start, Named};
+    meridian_changes::set_clock(std::sync::Arc::new(SystemClock));
+    let url = migrated("named");
+    let admins = |client: &mut postgres::Client| -> i64 {
+        client
+            .query_one("SELECT count(*) FROM config_user_group", &[])
+            .unwrap()
+            .get(0)
+    };
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let postgres = meridian_config::PostgresStore::connect(&url, 2).unwrap();
+    postgres.adopt().unwrap();
+    let store: std::sync::Arc<dyn meridian_config::Store> = std::sync::Arc::new(postgres);
+    // The store refuses the write: its table is not there to be written.
+    admin
+        .batch_execute("ALTER TABLE config_user_group RENAME TO config_user_group_away")
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    {
+        let _on = runtime.enter();
+        write_at_start(
+            &store,
+            Named {
+                login: "local|ada".into(),
+                ..Named::default()
+            },
+        );
+    }
+    // And then accepts.
+    admin
+        .batch_execute("ALTER TABLE config_user_group_away RENAME TO config_user_group")
+        .unwrap();
+    assert_eq!(admins(&mut admin), 0, "the first write was refused");
+    let started = std::time::Instant::now();
+    while admins(&mut admin) == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the administrator the wizard named was never written, though the store accepts it now"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(admins(&mut admin), 1, "written once");
+    // The store outlives the runtime (meridian_member::on_runtime).
+    drop(runtime);
+    drop(store);
+}

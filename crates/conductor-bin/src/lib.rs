@@ -5,6 +5,7 @@
 //! were.
 
 pub mod durable;
+pub mod named;
 pub mod preflight;
 pub mod replicas;
 
