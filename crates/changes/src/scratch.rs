@@ -97,7 +97,7 @@ pub const OWNERSHIP_RECORD: &[(i64, &str)] = &[
     ),
     (
         41,
-        include_str!("../../config/migrations/0041_ownership_items.sql"),
+        include_str!("../../config/migrations/0041_ownership_items_and_accounts.sql"),
     ),
 ];
 

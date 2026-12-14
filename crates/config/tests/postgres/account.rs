@@ -39,7 +39,7 @@ fn a_first_placement_is_unique_and_recorded_once() {
             "account:ACC-1".to_string(),
             None,
             "P1".to_string(),
-            "placed".to_string()
+            "first-placement".to_string()
         )]
     );
     assert_eq!(

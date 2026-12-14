@@ -37,9 +37,9 @@
 --   name, and the batch writes nothing.
 -- - `ownership_place_account(account_id, partition)`: a first placement
 --   (M2 4.5): the row is unique, so a second first placement answers the
---   first's partition and writes nothing; its change row, cause `placed`,
---   is the record of the placement (`AccountPlaced`, a name only in
---   contract 31). Only in a partition the record holds for the book.
+--   first's partition and writes nothing; its change row, cause
+--   `first-placement`, is the record of the placement (`AccountPlaced`, a
+--   name only in contract 31). Only in a partition the record holds for the book.
 -- - `ownership_account_now(account_id)`: the account's partition, or none:
 --   the read on a member's cache miss, never per act (4.5).
 --
@@ -415,7 +415,7 @@ BEGIN
     UPDATE ownership_change_head h SET last_sequence = sequence;
     INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
     VALUES (sequence, clock_timestamp(), 'account:' || account_id, NULL, placed, session_user,
-            'placed');
+            'first-placement');
     RETURN placed;
 END
 $body$);
