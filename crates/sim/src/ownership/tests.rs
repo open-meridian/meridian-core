@@ -24,6 +24,7 @@ const NONE: Budget = Budget {
     restores: 0,
     timelines: 0,
     shape_writes: 0,
+    lapses: 0,
 };
 
 /// The scopes run at PR hold about a million unique states each. With
@@ -36,6 +37,7 @@ fn scope(name: &'static str, shape_world: bool, pr: Budget, wide_budget: Budget)
     Scope {
         name,
         shape_world,
+        honest_lease: false,
         epochs: 15,
         budget: if wide() { wide_budget } else { pr },
     }
@@ -322,6 +324,22 @@ fn shape_three_restarts() -> Scope {
     }
 }
 
+/// An honest Lease (A4): from one writer group, a seat taken only under a
+/// grant, and a grant only after a lapse or a crash.
+fn lapse() -> Scope {
+    let pr = Budget {
+        takes: 2,
+        crashes: 1,
+        commits: 1,
+        lapses: 1,
+        ..NONE
+    };
+    Scope {
+        honest_lease: true,
+        ..scope("lapse", true, pr, Budget { lapses: 2, ..pr })
+    }
+}
+
 fn threads() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get())
 }
@@ -488,6 +506,11 @@ fn record_stale() {
 }
 
 #[test]
+fn record_lapse() {
+    holds(lapse());
+}
+
+#[test]
 fn record_failover_one_group() {
     holds(one_group(failover()));
 }
@@ -530,8 +553,22 @@ fn reading_i5_on_a_cancel() {
     reading(
         shape(),
         Amend::StaleCountsTakeNothing,
-        "I5 shape order",
+        "I5b stale counts",
         &["SetTarget(2)", "TakeSeat", "SetTarget(1)"],
+    );
+}
+
+/// A4: with a Lease that lies (7.4), the other member takes the seat and
+/// the first takes it back: two takeovers in one group, no item moved,
+/// against I5's bound as written ("at most one per group plus one per
+/// moved item").
+#[test]
+fn reading_i5_takeovers_with_a_lying_lease() {
+    reading(
+        one_group(failover()),
+        Amend::TakeoversPerGrant,
+        "I5d takeover bound",
+        &["TakeSeat(1, 0", "TakeSeat(0, 0"],
     );
 }
 
@@ -727,9 +764,28 @@ fn no_generation_at_all_is_red() {
     planted(Design::NoGeneration, restore(), "I9 the generation");
 }
 
+/// Today's member-row `Newer`, planted apart: a member restarted at counts
+/// neither current nor target takes a seat below them.
 #[test]
-fn held_apart_and_newer_are_red() {
-    planted(Design::CountTakes, stale(), "I5 shape order");
+fn newer_is_red() {
+    planted_by(
+        Design::Newer,
+        stale(),
+        "I5b stale counts",
+        &["Crash(", "TakeSeat"],
+    );
+}
+
+/// Today's `held_apart`, planted apart from `Newer` (the shape check
+/// kept): green on every invariant where it can act. A member at one group
+/// takes a seat only while one group is current or the target, and then
+/// (A3) no item is in another group, so taking every item takes nothing
+/// the record does not give it. 7.2's red for the pair is `Newer`'s.
+#[test]
+fn held_apart_alone_holds() {
+    for s in [stale(), shape()] {
+        holds_as(Design::HeldApart, s);
+    }
 }
 
 #[test]

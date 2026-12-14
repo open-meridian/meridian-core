@@ -109,9 +109,13 @@ impl Ownership {
                 if !self.fits(w, m, g) || w.members[m as usize].pending.is_some() {
                     return None;
                 }
-                let read = self
-                    .next_state(w, Action::ReadSeat(m, g))
+                // An honest Lease: granted first, if free.
+                let granted = self
+                    .next_state(w, Action::Grant(m, g))
                     .unwrap_or_else(|| w.clone());
+                let read = self
+                    .next_state(&granted, Action::ReadSeat(m, g))
+                    .unwrap_or(granted);
                 self.next_state(&read, Action::TakeSeat(m, g, Outcome::Won))
             })
         })

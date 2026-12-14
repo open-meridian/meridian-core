@@ -144,9 +144,13 @@ pub enum Design {
     NoGenerationRaise,
     /// A restore with no generation at all, and so no stamp (red on I9).
     NoGeneration,
-    /// Today's `held_apart` and member-row `Newer`: no shape check on a
-    /// seat, and a member at one group takes over every item (red on I5).
-    CountTakes,
+    /// Today's member-row `Newer`: no shape check on a seat; a member at
+    /// any counts takes a seat below them (red on I5b).
+    Newer,
+    /// Today's `held_apart`, planted apart from `Newer`: a member at one
+    /// group takes over every item under its seat's epoch (the shape check
+    /// kept).
+    HeldApart,
     /// The lazy raise: a takeover reads and serves without raising; each
     /// commit raises its own head (red on E2).
     Lazy,
@@ -177,6 +181,9 @@ pub struct Scope {
     pub name: &'static str,
     /// Starts at one writer group (4.3), else two.
     pub shape_world: bool,
+    /// The Lease changes hands only on a lapse or a crash (A4), else it
+    /// lies (7.4): any member may take any seat at any time.
+    pub honest_lease: bool,
     pub budget: Budget,
     /// The sequence's ceiling for the run.
     pub epochs: u8,
@@ -197,6 +204,8 @@ pub struct Budget {
     pub restores: u8,
     pub timelines: u8,
     pub shape_writes: u8,
+    /// Lease lapses (an honest Lease only).
+    pub lapses: u8,
 }
 
 /// M2 3.1: compared generation first, then epoch.
@@ -356,17 +365,25 @@ pub struct Ghost {
     pub named: u8,
     /// I10: the generation at which each item's row last passed reconcile.
     pub reconciled: [u8; ITEMS],
+    /// I5d: seat takes that fence a live holder, the Lease grants (an
+    /// honest Lease only) and the moves started.
+    pub takeovers: u8,
+    pub grants: u8,
+    pub moved: u8,
     pub violations: u16,
 }
 
 pub const V_I1: u16 = 1 << 0;
 pub const V_I2: u16 = 1 << 1;
 pub const V_I3: u16 = 1 << 2;
+/// I5a: the shape number went down within a generation.
 pub const V_I5: u16 = 1 << 3;
 pub const V_I9: u16 = 1 << 4;
 pub const V_I10: u16 = 1 << 5;
 pub const V_E2: u16 = 1 << 6;
 pub const V_STALE_TAKE: u16 = 1 << 7;
+/// I5c: a head took a token no `change` row gave its item.
+pub const V_RAISE: u16 = 1 << 8;
 
 /// A backup (4.7 step 1): the record, every store database, and what had
 /// been acknowledged by then.
@@ -392,6 +409,8 @@ pub struct World {
     /// Items not yet reconciled at this generation (a bit per item).
     pub unreconciled: u8,
     pub backup: Option<Box<Backup>>,
+    /// Each group's Lease holder, with an honest Lease (A4).
+    pub lease: [Option<u8>; GROUPS],
     pub dbs: [Db; DBS],
     pub members: [Member; MEMBERS],
     pub left: Budget,
@@ -432,6 +451,10 @@ pub enum Action {
     NewTimeline(u8, u8),
     SetTarget(u8),
     HandOver,
+    /// A group's Lease lapses (an honest Lease).
+    Lapse(u8),
+    /// A group's free Lease granted to a member (an honest Lease).
+    Grant(u8, u8),
 }
 
 pub struct Ownership {
@@ -513,7 +536,7 @@ impl World {
     /// A head of `item` takes `token` by a raise or an admit (not a stamp).
     fn head_takes(&mut self, item: usize, token: Token) {
         if self.ghost.issued[item] & token.bit() == 0 {
-            self.ghost.violations |= V_I5;
+            self.ghost.violations |= V_RAISE;
         }
     }
 
@@ -609,6 +632,7 @@ impl Ownership {
             floor: 1,
             unreconciled: 0,
             backup: None,
+            lease: [None; GROUPS],
             dbs,
             members,
             left: self.scope.budget,
@@ -619,6 +643,9 @@ impl Ownership {
                 ..Ghost::default()
             },
         };
+        if self.scope.honest_lease {
+            world.lease = world.record.seats.map(|s| s.holder);
+        }
         world.issue();
         for item in 0..ITEMS {
             let group = world.record.items[item].group as usize;
@@ -728,12 +755,16 @@ impl Ownership {
                 let fits = self.fits(w, m, g);
                 let shape = w.record.shape;
                 let stale = counts != shape.current && Some(counts) != shape.target;
-                if w.record.seats[gi] != read || (design != Design::CountTakes && !fits) {
+                if w.record.seats[gi] != read || (design != Design::Newer && !fits) {
                     // Refused: it reads again and decides again (2.3).
                     return true;
                 }
-                if design == Design::CountTakes && g >= counts {
+                if design == Design::Newer && g >= counts {
                     return true;
+                }
+                // An honest Lease: the seat is taken only under a grant.
+                if self.scope.honest_lease && w.lease[gi] != Some(m) {
+                    return false;
                 }
                 if w.left.takes == 0 {
                     return false;
@@ -746,6 +777,9 @@ impl Ownership {
                 // A2's clause: no member at stale counts takes anything.
                 if stale {
                     w.ghost.violations |= V_STALE_TAKE;
+                }
+                if w.record.seats[gi].holder.is_some_and(|h| h != m) {
+                    w.ghost.takeovers += 1;
                 }
                 w.record.seats[gi] = Seat {
                     holder: Some(m),
@@ -810,6 +844,7 @@ impl Ownership {
                     return false;
                 }
                 w.left.moves -= 1;
+                w.ghost.moved += 1;
                 let before = w.record.clone();
                 let a = &mut w.record.items[ii];
                 a.row = Row::Moving {
@@ -942,6 +977,12 @@ impl Ownership {
                     fresh.cache[item] = Some((a.group, a.epoch));
                 }
                 w.members[m as usize] = fresh;
+                // Its Lease lapses with it.
+                for holder in &mut w.lease {
+                    if *holder == Some(m) {
+                        *holder = None;
+                    }
+                }
             }
             Action::DbSilent(db) => {
                 if w.left.db_silences == 0 || w.dbs[db as usize].silent {
@@ -1044,6 +1085,22 @@ impl Ownership {
 
                 w.committed(before, Outcome::Won);
             }
+            Action::Lapse(g) => {
+                let gi = g as usize;
+                if !self.scope.honest_lease || w.left.lapses == 0 || w.lease[gi].is_none() {
+                    return false;
+                }
+                w.left.lapses -= 1;
+                w.lease[gi] = None;
+            }
+            Action::Grant(m, g) => {
+                let gi = g as usize;
+                if !self.scope.honest_lease || w.lease[gi].is_some() {
+                    return false;
+                }
+                w.lease[gi] = Some(m);
+                w.ghost.grants += 1;
+            }
             Action::HandOver => {
                 let shape = w.record.shape;
                 let Some(target) = shape.target else {
@@ -1137,7 +1194,7 @@ impl Ownership {
             }
         }
         self.learn(w, m);
-        if self.design == Design::CountTakes && w.members[mi].counts == 1 {
+        if self.design == Design::HeldApart && w.members[mi].counts == 1 {
             // Today's `held_apart`: one group takes over every item.
             let token = Token {
                 generation: w.record.generation,
@@ -1359,6 +1416,11 @@ impl Model for Ownership {
             for counts in 1..=2 {
                 actions.push(Action::Crash(m, counts));
             }
+            if self.scope.honest_lease {
+                for g in 0..GROUPS as u8 {
+                    actions.push(Action::Grant(m, g));
+                }
+            }
         }
         for db in 0..DBS as u8 {
             actions.push(Action::DbSilent(db));
@@ -1380,6 +1442,11 @@ impl Model for Ownership {
         }
         for count in 1..=2 {
             actions.push(Action::SetTarget(count));
+        }
+        if self.scope.honest_lease {
+            for g in 0..GROUPS as u8 {
+                actions.push(Action::Lapse(g));
+            }
         }
     }
 
@@ -1403,20 +1470,35 @@ impl Model for Ownership {
             }),
             Property::always("I2 no stale write", |_, w| bit(w, V_I2)),
             Property::always("I3 no token twice", |_, w| bit(w, V_I3)),
-            // "No member at counts that are neither current nor target owns
-            // anything": the seat holder of every item's group.
-            Property::always("I5 shape order", |model: &Self, w: &World| {
+            Property::always("I5a shape number", |_, w| bit(w, V_I5)),
+            // As written: "no member at counts that are neither current nor
+            // target owns anything", the seat holder of every item's group.
+            // A2: no member at stale counts takes anything.
+            Property::always("I5b stale counts", |model: &Self, w: &World| {
                 let shape = w.record.shape;
                 if model.amended(Amend::StaleCountsTakeNothing) {
-                    return bit(w, V_I5 | V_STALE_TAKE);
+                    return bit(w, V_STALE_TAKE);
                 }
-                bit(w, V_I5)
-                    && w.record.items.iter().all(|a| {
-                        let s = w.record.seats[a.group as usize];
-                        s.holder.is_none()
-                            || s.counts == shape.current
-                            || Some(s.counts) == shape.target
-                    })
+                w.record.items.iter().all(|a| {
+                    let s = w.record.seats[a.group as usize];
+                    s.holder.is_none()
+                        || s.counts == shape.current
+                        || Some(s.counts) == shape.target
+                })
+            }),
+            Property::always("I5c raises are change rows", |_, w| bit(w, V_RAISE)),
+            // As written: at most one takeover per group plus one per moved
+            // item, in any order of Lease takes. A4: every takeover follows
+            // a Lease grant to its taker, none twice under one grant (with a
+            // lying Lease each take is its own grant).
+            Property::always("I5d takeover bound", |model: &Self, w: &World| {
+                let g = &w.ghost;
+                if model.amended(Amend::TakeoversPerGrant) {
+                    return !model.scope.honest_lease || g.takeovers <= g.grants;
+                }
+                let shape = w.record.shape;
+                let groups = shape.current.max(shape.target.unwrap_or(0));
+                g.takeovers <= groups + g.moved
             }),
             Property::always("I7 nothing acknowledged lost", |_, w: &World| {
                 (0..ITEMS).all(|i| {

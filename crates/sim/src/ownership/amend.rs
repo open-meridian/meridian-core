@@ -3,9 +3,8 @@
 
 /// An amendment of M2's text, as ruled for each reading (decisions log
 /// 2026-12-14, "CONSENSUS ... on A1-A8"). Off by default until the design
-/// text lands; on only where a run asks for it. A4 (takeovers per Lease
-/// grant) and A5 (reconcile by row state, epoch and group) are not yet in
-/// the model.
+/// text lands; on only where a run asks for it. A5 (reconcile by row
+/// state, epoch and group) is not yet in the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Amend {
     /// A1: I9 holds after a restore writes g', and after a 6.4 raise at a
@@ -30,16 +29,23 @@ pub enum Amend {
     /// on: excepted between a control-database timeline change and its
     /// raise, given A1's no-mint clause.
     I1I2BeforeRaise,
+    /// A4: I5's bound is per Lease grant: every seat takeover follows a
+    /// grant to its taker, none twice under one grant. With a lying Lease
+    /// each take is its own grant (I1 to I3 are what hold there); with an
+    /// honest one, takeovers are at most the grants, which follow only a
+    /// lapse or a crash.
+    TakeoversPerGrant,
 }
 
 impl Amend {
-    pub const ALL: [Amend; 6] = [
+    pub const ALL: [Amend; 7] = [
         Amend::I9AtRaisedHeads,
         Amend::StaleCountsTakeNothing,
         Amend::LoweringRefusedWhileHeld,
         Amend::HeldNamedWhereLost,
         Amend::OwnGroupOnly,
         Amend::I1I2BeforeRaise,
+        Amend::TakeoversPerGrant,
     ];
 
     pub fn bit(self) -> u8 {
