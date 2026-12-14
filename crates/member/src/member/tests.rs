@@ -3044,6 +3044,7 @@ async fn a_writer_with_no_lease_steps_down_once_its_epoch_is_passed() {
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        record_named: false,
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3088,6 +3089,7 @@ async fn a_writer_fenced_while_it_serves_on_answers_ask_again_until_another_serv
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        record_named: false,
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3159,6 +3161,7 @@ async fn a_writer_fenced_while_it_serves_on_ends_at_the_serve_ons_own_bound() {
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        record_named: false,
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3232,6 +3235,7 @@ async fn a_writers_periodic_looks_are_made_one_at_a_time() {
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        record_named: false,
     };
     holding.keep_or(
         || 5,
@@ -4057,6 +4061,7 @@ async fn a_writer_fenced_while_it_serves_on_commits_nothing_more_through_any_dat
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        record_named: false,
     };
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
@@ -4143,6 +4148,7 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_to_be
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        record_named: false,
     };
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
@@ -4375,6 +4381,7 @@ fn a_writer_whose_seat_was_not_taken_takes_nothing() {
         serving_on: ServingOn::default(),
         seats: Some(seats.clone()),
         holder: "seat-test-a_1".into(),
+        record_named: false,
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding
@@ -4406,6 +4413,7 @@ fn a_seat_holder_with_a_lease_and_no_seat_takes_nothing() {
         serving_on: ServingOn::default(),
         seats: None,
         holder: "seat-test-b_1".into(),
+        record_named: false,
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding("bor")
@@ -4452,6 +4460,7 @@ fn a_writer_that_cannot_reach_its_stores_database_takes_no_seat() {
         serving_on: ServingOn::default(),
         seats: Some(seats),
         holder: "seat-test-c_1".into(),
+        record_named: false,
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding
@@ -4467,4 +4476,36 @@ fn a_writer_that_cannot_reach_its_stores_database_takes_no_seat() {
         "the record was called to take the seat: {said}"
     );
     assert!(said.contains("connection refused"), "{said}");
+}
+
+/// debug-245-r7: a sole writer told the record adopts only once its
+/// store's look finds the migrate's stamp, looking again where it does
+/// not or the look fails; told no record, it looks at nothing and adopts
+/// at once, generation 0 its store's for good.
+#[test]
+fn a_sole_writer_told_the_record_adopts_only_once_its_heads_are_stamped() {
+    let mut looks = 0;
+    let stamped = || {
+        looks += 1;
+        match looks {
+            1 => Ok(false),
+            2 => Err("the database does not answer".to_string()),
+            _ => Ok(true),
+        }
+    };
+    crate::record::wait_for_stamp_where(true, "street", Duration::from_millis(1), stamped).unwrap();
+    assert_eq!(looks, 3, "it looked until the stamp was there");
+    crate::record::wait_for_stamp_where(false, "street", Duration::from_millis(1), || {
+        panic!("no record is named: nothing is stamped, and nothing is looked at")
+    })
+    .unwrap();
+    let adopted = Holding::sole("street", false)
+        .epoch(
+            || panic!("no record is named"),
+            || Ok(4),
+            || Ok(()),
+            |_| Err("a sole member takes nothing over".to_string()),
+        )
+        .unwrap();
+    assert_eq!(adopted, 4);
 }

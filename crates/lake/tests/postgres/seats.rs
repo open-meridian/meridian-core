@@ -495,3 +495,77 @@ fn the_lakes_stamp_takes_the_takeovers_rows() {
         .collect();
     assert_eq!(stamped, vec![(3, 2)], "the takeover's row stamped");
 }
+
+/// The CTO's condition 4 on the stamp race's fix (2026-12-13; M2 2.5, 3.1):
+/// once the migrate has stamped the record's generation, a writer's start,
+/// a sole member's raise, a batch on a new range and a move each inherit
+/// it -- none leaves a row at generation 0, which a writer waiting for the
+/// stamp ([`PostgresStore::stamped`]) could then adopt from.
+#[test]
+fn after_the_stamp_a_start_a_sole_raise_and_a_move_leave_no_row_at_generation_0() {
+    use meridian_lake::postgres::Switched;
+    let (url, before_zero, before_one, _dataset, _lower, upper, _low, _high) =
+        two_groups_and_a_split_of("lake-stamped", 0);
+    assert!(!before_zero.stamped().unwrap(), "no stamp yet");
+    before_zero.stamp_generation(3).unwrap();
+    assert!(
+        before_zero.stamped().unwrap(),
+        "the control head is stamped"
+    );
+    drop((before_zero, before_one));
+    let member = |group: u32| {
+        PostgresStore::connect(&url, 4)
+            .unwrap()
+            .with_groups(Groups::new(group, 2).unwrap())
+    };
+    // A start, each group's.
+    let (zero, one) = (member(0), member(1));
+    zero.adopt().unwrap();
+    one.adopt().unwrap();
+    // A sole member's raise.
+    one.take_over(&meridian_changes::TookOver::unnamed("a test"))
+        .unwrap();
+    // A batch on a range not there before, in each group.
+    for (writer, group) in [(&zero, 0), (&one, 1)] {
+        let dataset = (0..)
+            .map(|n| unique(&format!("coinbase-1:st{n}")))
+            .find(|dataset| meridian_changes::groups::owner(dataset, 2) == group)
+            .unwrap();
+        let subject = unique("LCL-BTC");
+        writer
+            .record(
+                &dataset,
+                vec![close(&dataset, "a", &subject, "2026-10-01", 1)],
+                2_000,
+            )
+            .expect("a batch under the stamped generation commits");
+    }
+    // A move, group 0's range to group 1.
+    let ended = zero
+        .switch_range(
+            &zero,
+            &upper,
+            1,
+            std::time::Duration::from_secs(5),
+            false,
+            0,
+        )
+        .unwrap();
+    assert!(matches!(ended, Switched::Moved { .. }), "{ended:?}");
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    for table in [
+        "lake_change_head",
+        "lake_partition",
+        "lake_writer_group",
+        "lake_writer_took_over",
+    ] {
+        let at_none: i64 = admin
+            .query_one(
+                &format!("SELECT count(*) FROM {table} WHERE generation = 0"),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(at_none, 0, "{table} holds a row at generation 0");
+    }
+}

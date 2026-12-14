@@ -135,6 +135,11 @@ fn run() -> Result<(), String> {
         let epoch = tokio::task::block_in_place(|| {
             holding.epoch(
                 || {
+                    postgres
+                        .stamped()
+                        .map_err(|failed| format!("the street store's database: {failed}"))
+                },
+                || {
                     postgres.adopt().map_err(|failed| {
                         format!("the street store could not adopt its epoch: {failed}")
                     })

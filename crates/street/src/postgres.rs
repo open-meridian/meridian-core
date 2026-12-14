@@ -112,6 +112,15 @@ impl PostgresStore {
         })
     }
 
+    /// Whether the migrate has stamped the record's generation on this
+    /// store's heads ([`meridian_changes::captured::Spec::stamped`]): what
+    /// its writer waits for before it adopts, where a record is named. Read
+    /// on a connection as the pool gives it: a look that raises nothing.
+    pub fn stamped(&self) -> Result<bool> {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        CHANGES.stamped(&mut *conn).map_err(unavailable)
+    }
+
     /// The store's epoch, adopted: what a starting street store does before
     /// it serves (step 3a; ruling 1060).
     pub fn adopt(&self) -> Result<u64> {

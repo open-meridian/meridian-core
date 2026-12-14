@@ -545,6 +545,25 @@ impl PostgresStore {
         &self.watch
     }
 
+    /// Whether the migrate has stamped the record's generation on this
+    /// database's rows ([`Self::stamp_generation`], one transaction): its
+    /// control head past generation 0. What a writer told the record waits
+    /// for before it adopts, or raises by itself, in any of its databases
+    /// (M2 2.5, 3.1; debug-245-r7): one that did at generation 0 was
+    /// refused by its own rows once the stamp landed under it. Read on a
+    /// connection as the pool gives it: a look that raises nothing.
+    pub fn stamped(&self) -> Result<bool> {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        let generation: i32 = conn
+            .query_one(
+                "SELECT generation FROM lake_change_head WHERE partition = 'control'",
+                &[],
+            )
+            .map_err(unavailable)?
+            .get(0);
+        Ok(generation > 0)
+    }
+
     /// Stamp every head, range and writer-group row still at generation 0
     /// (absent) with the record's `generation`, epochs unchanged: the
     /// migrate's, once it has seeded the seats (M2 2.5, 3.1; the CTO's check

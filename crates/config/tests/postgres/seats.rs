@@ -773,3 +773,48 @@ fn every_function_that_mints_an_epoch_locks_the_generation_first() {
         "{planted:?}"
     );
 }
+
+/// The CTO's condition 4 on the stamp race's fix (2026-12-13; M2 2.5, 3.1):
+/// once the migrate has stamped the record's generation, a writer's start,
+/// a sole member's raise and its commits inherit it -- no head and no
+/// takeover is left at generation 0, which a writer waiting for the stamp
+/// (`PostgresStore::stamped`) could then adopt from.
+#[test]
+fn after_the_stamp_a_start_and_a_sole_raise_leave_no_row_at_generation_0() {
+    let (url, migrated) = store_at("stamped");
+    let mut record = client(&url);
+    assert!(!migrated.stamped().unwrap(), "no stamp yet");
+    seed(&mut record, "conductor", 1, 0, 1).unwrap();
+    let generation = seat_now(&mut record, "conductor", 0).2;
+    meridian_config::postgres::CHANGES
+        .stamp_generation(&mut client(&url), generation as u32)
+        .unwrap();
+    assert!(migrated.stamped().unwrap(), "the head is stamped");
+    drop(migrated);
+    // A start.
+    let writer = PostgresStore::connect(&url, 2).unwrap();
+    writer.adopt().unwrap();
+    // A sole member's raise, and a commit under it.
+    writer
+        .take_over(&meridian_changes::TookOver::unnamed("a test"))
+        .unwrap();
+    writer
+        .put_account(&AccountRecord {
+            account_id: "ACC-STAMPED".into(),
+            name: "ACC-STAMPED".into(),
+            state: AccountState::Open as i32,
+            created_at_ns: 7,
+            ..AccountRecord::default()
+        })
+        .expect("a commit under the stamped generation");
+    for table in ["config_change_head", "config_writer_took_over"] {
+        let at_none: i64 = client(&url)
+            .query_one(
+                &format!("SELECT count(*) FROM {table} WHERE generation = 0"),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(at_none, 0, "{table} holds a row at generation 0");
+    }
+}

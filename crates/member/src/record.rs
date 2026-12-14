@@ -273,6 +273,64 @@ pub fn seed_from_env(
     Ok(Some(generation))
 }
 
+/// A writer that adopts its epoch (a sole member: no lease, no seat) waits
+/// here, where a record is named ([`URL_VAR`], what the seed and the stamp
+/// are keyed on), until its store's migrate has stamped the record's
+/// generation on its heads: `stamped`, the store's own look, at once and
+/// every [`crate::WAIT_AGAIN_AFTER`], saying what it waits for as a
+/// database or a schema not there yet is said ([`crate::wait_until`]; rule
+/// 1051). A head at generation 0 with a record named is a migration not
+/// finished, as a schema not applied is (M2 2.5, 3.1: no head sits at 0
+/// with a live epoch). Before, a member that started between its migrate's
+/// schema and its stamp adopted at generation 0, the stamp moved its head
+/// to the record's generation under it, and its next commit was refused
+/// as fenced by its own head (debug-245-r7; PR CI 49184770063). The stamp
+/// is one statement or one transaction a database, and one-way, so one
+/// look that finds it removes the window. No record named: nothing is
+/// stamped, generation 0 stays for good, and nothing is waited for.
+/// Blocking.
+pub fn wait_for_stamp<S>(component: &str, stamped: S) -> Result<(), String>
+where
+    S: FnMut() -> Result<bool, String>,
+{
+    wait_for_stamp_where(
+        crate::var(URL_VAR).is_some(),
+        component,
+        crate::WAIT_AGAIN_AFTER,
+        stamped,
+    )
+}
+
+/// [`wait_for_stamp`], `named` whether a record is, looking every `every`.
+pub(crate) fn wait_for_stamp_where<S>(
+    named: bool,
+    component: &str,
+    every: std::time::Duration,
+    mut stamped: S,
+) -> Result<(), String>
+where
+    S: FnMut() -> Result<bool, String>,
+{
+    if !named {
+        return Ok(());
+    }
+    crate::wait_within(
+        &format!("the ownership record's generation on {component}'s heads"),
+        None,
+        every,
+        || match stamped() {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(crate::Wait::NotYet(format!(
+                "its migration has not stamped them yet (a head is at generation 0, and \
+                 {URL_VAR} names a record): this writer adopts no epoch before it has"
+            ))),
+            Err(failed) => Err(crate::Wait::NotYet(format!(
+                "its heads could not be read: {failed}"
+            ))),
+        },
+    )
+}
+
 /// Set by the chart on a store's last migrate container, after every one of
 /// its databases' (M2 2.5): that container checks the store's seed
 /// ([`meridian_changes::seat::check_seed`]).

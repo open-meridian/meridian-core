@@ -814,6 +814,7 @@ impl Member {
                 serving_on: ServingOn::default(),
                 seats: None,
                 holder: String::new(),
+                record_named: crate::var(crate::record::URL_VAR).is_some(),
             }));
         };
         said().set_mode(Mode::Standby);
@@ -871,6 +872,7 @@ impl Member {
             serving_on: ServingOn::default(),
             seats: self.seats.clone(),
             holder,
+            record_named: crate::var(crate::record::URL_VAR).is_some(),
         }))
     }
 }
@@ -1022,6 +1024,10 @@ pub struct Holding {
     seats: Option<crate::record::Seats>,
     /// The lease's holder, this process: the seat's holder too.
     holder: String,
+    /// Whether an ownership record is named to this member
+    /// ([`crate::record::URL_VAR`]): where one is, its migrate stamps the
+    /// record's generation on its heads, and it adopts nothing before.
+    record_named: bool,
 }
 
 /// The member a lease's holder names: its pod's name, before the process's
@@ -1038,6 +1044,23 @@ pub fn holder_member(holder: &str) -> String {
 pub const PARTITIONS_READ_EVERY: Duration = Duration::from_secs(10);
 
 impl Holding {
+    /// A sole member's hold, as [`Member::wait_to_write`] answers one with
+    /// no lease, `record_named` whether a record is named to it: what a
+    /// test starts a writer with.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn sole(component: &'static str, record_named: bool) -> Self {
+        Self {
+            elector: None,
+            component,
+            why: "",
+            previous: String::new(),
+            serving_on: ServingOn::default(),
+            seats: None,
+            holder: String::new(),
+            record_named,
+        }
+    }
+
     /// Whether this writer took a lease, and so takes the partitions over
     /// (raising their epoch) rather than adopting the epoch it finds.
     pub fn took_over(&self) -> bool {
@@ -1089,15 +1112,33 @@ impl Holding {
     /// to raise to, and is not called where the take was refused or is not
     /// settled -- this member takes nothing. The seat is taken only once
     /// `reach` proves a live connection to the store's database (4.1 step
-    /// 1, 4.1.1(a)): one that cannot reach it takes nothing. Blocking: the
-    /// store is read.
-    pub fn epoch<A, R, T>(&self, adopt: A, reach: R, take_over: T) -> Result<u64, String>
+    /// 1, 4.1.1(a)): one that cannot reach it takes nothing. Where it
+    /// adopts and a record is named, not before `stamped`, the store's own
+    /// look, finds the migrate's stamp on its heads
+    /// ([`crate::record::wait_for_stamp`]): it adopts nothing, and raises
+    /// nothing by itself, from a head at generation 0. A writer that took
+    /// a lease waits for none: it raises to the record's token, which the
+    /// stamp's rows stay below. Blocking: the store is read.
+    pub fn epoch<S, A, R, T>(
+        &self,
+        stamped: S,
+        adopt: A,
+        reach: R,
+        take_over: T,
+    ) -> Result<u64, String>
     where
+        S: FnMut() -> Result<bool, String>,
         A: FnOnce() -> Result<u64, String>,
         R: FnOnce() -> Result<(), String>,
         T: FnOnce(&meridian_changes::TookOver) -> Result<u64, String>,
     {
         if !self.took_over() {
+            crate::record::wait_for_stamp_where(
+                self.record_named,
+                self.component,
+                crate::WAIT_AGAIN_AFTER,
+                stamped,
+            )?;
             return adopt();
         }
         let by = meridian_changes::TookOver {

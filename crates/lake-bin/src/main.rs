@@ -451,6 +451,19 @@ fn run() -> Result<(), String> {
         }
         let epoch = tokio::task::block_in_place(|| {
             holding.epoch(
+                // Every database it adopts in: its own, and each its
+                // ranges' heads are ahead in (step 3d).
+                || {
+                    for database in &every_database {
+                        if !database
+                            .stamped()
+                            .map_err(|failed| format!("the lake's database: {failed}"))?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                },
                 || {
                     store
                         .adopt()

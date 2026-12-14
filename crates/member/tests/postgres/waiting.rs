@@ -454,3 +454,262 @@ fn a_migration_that_fails_once_connected_fails_at_once() {
     );
     assert!(!said.contains("panicked"), "it panicked:\n{said}");
 }
+
+/// A sole writer of `component`, told the record, started as its binary
+/// starts it ([`meridian_member::member::Holding::epoch`]) on a database its
+/// migrate has not stamped yet; `stamp`, the migrate's last step, arriving
+/// a moment later. Whether it had adopted before the stamp, and the epoch
+/// it writes under.
+fn started_before_the_stamp(
+    component: &'static str,
+    stamped: impl FnMut() -> Result<bool, String> + Send,
+    adopt: impl FnOnce() -> Result<u64, String> + Send,
+    stamp: impl FnOnce(),
+) -> (bool, u64) {
+    std::thread::scope(|scope| {
+        let starting = scope.spawn(move || {
+            meridian_member::member::Holding::sole(component, true).epoch(
+                stamped,
+                adopt,
+                || Ok(()),
+                |_| Err("a sole member takes nothing over".to_string()),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(700));
+        let adopted_before = starting.is_finished();
+        stamp();
+        let epoch = starting
+            .join()
+            .unwrap()
+            .expect("it adopts once its heads are stamped");
+        (adopted_before, epoch)
+    })
+}
+
+/// debug-245-r7 (PR CI 49184770063, the oidc arm): the conductor, a sole
+/// member told the record, started between its migrate's seed and its
+/// stamp. It adopted its head's token at generation 0, the stamp moved the
+/// head to the record's generation under it, and its next write -- the
+/// administrator the wizard named -- was refused as fenced by its own head.
+/// It waits for the stamp as it waits for its schema, and commits.
+#[test]
+fn a_writer_started_before_its_migrations_stamp_adopts_after_it_and_commits() {
+    use meridian_config::Store as _;
+    meridian_changes::set_clock(Arc::new(meridian_clock::SystemClock));
+    let schema = scratch_schema("stamp_config");
+    let url = url_for(schema.name(), None);
+    let store = meridian_config::PostgresStore::connect(&url, 2).expect("connects");
+    store
+        .migrate(&meridian_clock::SystemClock)
+        .expect("could not migrate");
+    // The migrate's seed, which the stamp follows.
+    let mut record = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let seat = meridian_changes::seat::Seat {
+        store: "conductor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let from = meridian_config::postgres::CHANGES
+        .seed_epoch(&mut record)
+        .unwrap();
+    meridian_changes::seat::seed(&mut record, &seat, from).unwrap();
+    let generation = meridian_changes::seat::now(&mut record, &seat)
+        .unwrap()
+        .generation;
+    assert!(generation > 0, "the record's generation");
+
+    let (adopted_before, _) = started_before_the_stamp(
+        "conductor",
+        || store.stamped().map_err(|failed| failed.to_string()),
+        || store.adopt().map_err(|failed| failed.to_string()),
+        || {
+            meridian_config::postgres::CHANGES
+                .stamp_generation(&mut record, generation)
+                .unwrap();
+        },
+    );
+    store
+        .put_account(&meridian_domain::v1::AccountRecord {
+            account_id: "ACC-STAMP".into(),
+            name: "ACC-STAMP".into(),
+            state: meridian_domain::v1::AccountState::Open as i32,
+            created_at_ns: 7,
+            ..Default::default()
+        })
+        .expect("its commit after the stamp is refused by its own head");
+    assert!(
+        !adopted_before,
+        "it adopted its epoch before its heads were stamped"
+    );
+}
+
+/// debug-245-r7 (the tolerant failover arm): the lake's writer of a group
+/// past the first, a sole member told the record, started on a database
+/// its migrate had not stamped. With several groups it raises by itself at
+/// the greatest generation its rows hold, 0 before the stamp; the stamp
+/// then moved its group's row to the record's generation, and its next
+/// batch on a new range was refused as fenced. It raises only once the
+/// control head is stamped, and its batch commits.
+#[test]
+fn a_lake_writer_of_a_second_group_raises_by_itself_only_after_the_stamp_and_commits() {
+    use meridian_lake::store::Store as _;
+    meridian_changes::set_clock(Arc::new(meridian_clock::SystemClock));
+    let schema = scratch_schema("stamp_lake");
+    let url = url_for(schema.name(), None);
+    let writer = meridian_lake::PostgresStore::connect(&url, 2)
+        .expect("connects")
+        .with_groups(meridian_changes::groups::Groups::new(1, 2).unwrap());
+    writer
+        .migrate(&meridian_clock::SystemClock)
+        .expect("could not migrate");
+
+    let (adopted_before, epoch) = started_before_the_stamp(
+        "lake",
+        || writer.stamped().map_err(|failed| failed.to_string()),
+        || writer.adopt().map_err(|failed| failed.to_string()),
+        || {
+            writer.stamp_generation(3).unwrap();
+        },
+    );
+    let dataset = (0..)
+        .map(|n| format!("coinbase-1:stamp-{}-{n}", schema.name()))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == 1)
+        .unwrap();
+    writer
+        .record(
+            &dataset,
+            vec![meridian_lake::row::Observation::Price(Box::new(
+                meridian_domain::v1::Price {
+                    meta: Some(meridian_domain::v1::ObservationMeta {
+                        row_key: "a".into(),
+                        subjects: vec![meridian_domain::v1::SubjectRef {
+                            entity_id: "LCL-BTC".into(),
+                            ..Default::default()
+                        }],
+                        source: Some(meridian_domain::v1::Source {
+                            instance_id: "coinbase-1".into(),
+                            dataset: dataset.clone(),
+                            ..Default::default()
+                        }),
+                        valid_from_ns: 100,
+                        valid_until_ns: 200,
+                        business_date: "2026-10-01".into(),
+                        ..Default::default()
+                    }),
+                    kind: 1,
+                    price: Some(meridian_domain::v1::Money {
+                        amount: Some(meridian_pb::v1::Decimal {
+                            high: 0,
+                            low: 1,
+                            scale: 0,
+                        }),
+                        currency_code: "USD".into(),
+                        instrument_id: "LCL-USD".into(),
+                    }),
+                    basis: 1,
+                    ..Default::default()
+                },
+            ))],
+            10,
+        )
+        .expect("its batch after the stamp is refused by its own group's row");
+    assert!(
+        !adopted_before,
+        "it raised by itself before its rows were stamped"
+    );
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let row = admin
+        .query_one(
+            "SELECT generation, epoch FROM lake_writer_group WHERE writer_group = 1",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        (row.get::<_, i32>(0), row.get::<_, i64>(1)),
+        (3, epoch as i64),
+        "its group's row is at the token it raised to, the stamp's generation"
+    );
+}
+
+/// The upgrade's shape (debug-245-r7, inferred there; the CTO's condition
+/// 4): a database a release before the generation left, its schema now at
+/// head, its login there all along, its heads at a live epoch and
+/// generation 0, and the migrate's stamp late. The real binary, told the
+/// record, waits and says what for; it adopts nothing and is not ready
+/// until the stamp, and serves after it.
+#[test]
+fn a_store_told_the_record_waits_for_its_migrations_stamp_and_serves_after() {
+    let record_schema = scratch_schema("stamp_record");
+    let record_url = url_for(record_schema.name(), None);
+    meridian_config::PostgresStore::connect(&record_url, 1)
+        .and_then(|store| store.migrate(&meridian_clock::SystemClock))
+        .expect("could not migrate the record");
+    let schema = scratch_schema("stamp_street");
+    let url = url_for(schema.name(), None);
+    meridian_street::PostgresStore::connect(&url, 1)
+        .and_then(|store| store.migrate(&meridian_clock::SystemClock))
+        .expect("could not migrate");
+    let changes = meridian_street::postgres::CHANGES;
+    let mut heads = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    heads
+        .execute(&format!("UPDATE {} SET epoch = 7", changes.head), &[])
+        .unwrap();
+    // The migrate's seed, which the stamp follows.
+    let mut record = postgres::Client::connect(&record_url, postgres::NoTls).unwrap();
+    let seat = meridian_changes::seat::Seat {
+        store: "street".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    meridian_changes::seat::seed(&mut record, &seat, changes.seed_epoch(&mut heads).unwrap())
+        .unwrap();
+    let generation = meridian_changes::seat::now(&mut record, &seat)
+        .unwrap()
+        .generation;
+    let ready = std::env::temp_dir().join(format!(
+        "meridian-street-stamp-ready-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    ));
+
+    let mut street = Running::start(
+        &crate::binary("meridian-street"),
+        &[
+            ("MERIDIAN_STREET_DATABASE_URL", url.clone()),
+            (meridian_member::record::URL_VAR, record_url.clone()),
+            ("MERIDIAN_READY_FILE", ready.display().to_string()),
+        ],
+    );
+    street.until_said(
+        "waiting for the ownership record's generation on street's heads",
+        Duration::from_secs(30),
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(street.running(), "it exited:\n{}", street.said());
+    assert!(
+        !street.said().contains("writes under its epoch"),
+        "it adopted its epoch before its heads were stamped:\n{}",
+        street.said()
+    );
+    assert!(
+        !ready.exists(),
+        "it said it was ready before it could write:\n{}",
+        street.said()
+    );
+
+    // The migrate's stamp, arriving.
+    assert_eq!(changes.stamp_generation(&mut heads, generation).unwrap(), 2);
+    street.until_said(
+        "the street store writes under its epoch",
+        Duration::from_secs(30),
+    );
+    street.until_said("the street store is serving", Duration::from_secs(30));
+    assert!(
+        street
+            .said()
+            .contains("the ownership record's generation on street's heads is there"),
+        "it never said its wait was over:\n{}",
+        street.said()
+    );
+    street.stopped();
+}

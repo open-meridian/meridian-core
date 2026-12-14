@@ -500,6 +500,16 @@ impl Spec {
         })
     }
 
+    /// Whether the store's migrate has stamped the record's generation on
+    /// the heads ([`Self::stamp_generation`]): the partition's head past
+    /// generation 0, the token a writer would adopt. What a writer told
+    /// the record waits for before it adopts (M2 2.5, 3.1; debug-245-r7):
+    /// one that adopted at generation 0 was refused by its own head once
+    /// the stamp landed under it.
+    pub fn stamped(&self, client: &mut impl GenericClient) -> Result<bool, postgres::Error> {
+        Ok(self.head_token(client)?.generation > 0)
+    }
+
     /// Stamp each head row still at generation 0 (absent) with the record's
     /// `generation`, its epoch unchanged: what the store's migrate does
     /// once it has seeded its seat (M2 2.5; the CTO's check of 2026-12-13),
