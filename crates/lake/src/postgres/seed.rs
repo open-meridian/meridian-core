@@ -74,8 +74,8 @@ impl PostgresStore {
     /// that raised it there, where `lake_writer_took_over` keeps one. A row
     /// no one has written (head 0) is this database's only where it is the
     /// home of its group, and a written row of the item in another database
-    /// outranks it. The lake's `control` (M2 2.2, a reserved item) is
-    /// database 0's, at group 0.
+    /// outranks it. A range a split closed is left out: no item. The lake's
+    /// `control` (M2 2.2, a reserved item) is database 0's, at group 0.
     pub fn seed_heads(&self, count: u32, database: u32, databases: u32) -> Result<Vec<Head>> {
         self.snapshot(|tx| heads_in(tx, count, database, databases))
     }
@@ -142,7 +142,12 @@ fn heads_in(
     }
     for row in conn
         .query(
-            "SELECT dataset, writer_group, epoch, head FROM lake_partition ORDER BY dataset",
+            // A range a split closed is no item: it admits no write and has
+            // no writer to fence; its rows are read up to its close through
+            // the store's lineage (review-b1-rows-1-2 F10; M2 2.2's states
+            // are `open` and `moving`).
+            "SELECT dataset, writer_group, epoch, head FROM lake_partition
+              WHERE closed_at IS NULL ORDER BY dataset",
             &[],
         )
         .map_err(unavailable)?
