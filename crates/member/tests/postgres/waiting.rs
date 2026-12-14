@@ -216,6 +216,17 @@ impl Running {
     }
 }
 
+/// A component a failed test leaves running is ended with it, not left
+/// holding its database's connections.
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 /// The first line of an answer at `port`, if anything answers there.
 fn answer(port: u16, path: &str) -> Option<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
@@ -947,4 +958,51 @@ fn a_street_store_told_to_stop_while_it_waits_for_its_stamp_stops_and_adopts_not
         .map(|row| row.get(0))
         .collect();
     assert_eq!(epochs, vec![7, 7], "a store told to stop raised its heads");
+}
+
+/// review-245-r6 F2: the binary's own wiring of the look, which the
+/// store-level reds never reached -- the record's name read from its
+/// environment, and every database asked, not its own alone. `store`'s
+/// writer of group 0 of 2 over two databases: with database 0 stamped,
+/// its own, and database 1 not, it still waits and adopts nothing; with
+/// both, it writes under its epoch.
+fn waits_for_every_databases_stamp(store: &'static str, writes: &str) {
+    let spread = Unstamped::two_databases(store);
+    let mut writer = spread.started(0);
+    let waiting = format!("waiting for the ownership record's generation on {store}'s heads");
+    writer.until_said(&waiting, Duration::from_secs(60));
+    spread.stamp(0);
+    // Past its next looks, every 2 s.
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(writer.running(), "it exited:\n{}", writer.said());
+    assert!(
+        !writer.said().contains(writes),
+        "it adopted its epoch with database 1 not stamped:\n{}",
+        writer.said()
+    );
+    assert_eq!(
+        spread.takeovers(),
+        0,
+        "it raised by itself with database 1 not stamped"
+    );
+    spread.stamp(1);
+    writer.until_said(writes, Duration::from_secs(30));
+    assert!(
+        writer.said().contains(&format!(
+            "the ownership record's generation on {store}'s heads is there"
+        )),
+        "it never said its wait was over:\n{}",
+        writer.said()
+    );
+    writer.stopped();
+}
+
+#[test]
+fn a_lake_writer_over_two_databases_waits_for_the_stamp_of_each() {
+    waits_for_every_databases_stamp("lake", "the lake writes under its epoch");
+}
+
+#[test]
+fn a_book_writer_over_two_databases_waits_for_the_stamp_of_each() {
+    waits_for_every_databases_stamp("bor", "the book writes under its epoch");
 }

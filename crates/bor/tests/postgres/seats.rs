@@ -448,3 +448,91 @@ async fn a_sole_writers_raise_on_a_new_timeline_is_adopted_whole() {
         "its own raise fenced the writer"
     );
 }
+
+/// review-245-r6 F2 (debug-245-r7's shape, the book's): the book's writer
+/// of a group past the first, a sole member told the record, started on a
+/// database its migrate had not stamped. With several groups it raises by
+/// itself where it adopts, at the greatest generation its rows hold -- 0
+/// before the stamp; the stamp then moved its group's row to the record's
+/// generation under it, and its next entry was refused as fenced by its
+/// own row. It adopts only once its look finds the stamp
+/// ([`PostgresStore::stamped`], what a writer told the record waits on
+/// before it adopts), and its entry commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_book_writer_of_a_second_group_raises_by_itself_only_after_the_stamp_and_commits() {
+    use meridian_bor::store::placement_of;
+    let (url, migrated) = blocking(isolated);
+    let broker = Arc::new(GroupsBroker {
+        inner: MemoryBackend::new(),
+        groups: Default::default(),
+        handed: AtomicU64::new(0),
+    });
+    // The control group's member names each partition's group, as it does
+    // before it adopts.
+    let (zero, zero_store) = blocking(|| group_member(&url, &broker, 0, 2, 8));
+    let (one, one_store) = blocking(|| group_member(&url, &broker, 1, 2, 8));
+    let (adopted_before, epoch) = blocking(|| {
+        std::thread::scope(|scope| {
+            let starting = scope.spawn(|| {
+                while !one_store.stamped().unwrap() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Store::adopt(one_store.as_ref()).unwrap()
+            });
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            let adopted_before = starting.is_finished();
+            // The migrate's stamp, arriving.
+            migrated.stamp_generation(3).unwrap();
+            (adopted_before, starting.join().unwrap())
+        })
+    });
+    let partition: String = blocking(|| {
+        postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT partition FROM book_partition_head
+                  WHERE writer_group = 1 AND partition <> 'control' ORDER BY 1 LIMIT 1",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    });
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-STAMP-{n}")))
+        .find(|a| placement_of(a, 8) == partition)
+        .unwrap();
+    blocking(|| one_store.place_first(&account, &account)).unwrap();
+    let committed = send(
+        &one,
+        RECORD_OPENING_BALANCE,
+        &opening(&account, "INS-AAPL"),
+        Some(PERSON),
+    )
+    .await
+    .map(|_| "committed");
+    assert_eq!(
+        committed,
+        Ok("committed"),
+        "its entry after the stamp is refused by its own group's row"
+    );
+    assert!(
+        !adopted_before,
+        "it raised by itself before its rows were stamped"
+    );
+    let row: (i32, i64) = blocking(|| {
+        let row = postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT generation, epoch FROM book_writer_group WHERE writer_group = 1",
+                &[],
+            )
+            .unwrap();
+        (row.get(0), row.get(1))
+    });
+    assert_eq!(
+        row,
+        (3, epoch as i64),
+        "its group's row is at the token it raised to, the stamp's generation"
+    );
+    blocking(move || drop((zero, one, zero_store, one_store, migrated)));
+}

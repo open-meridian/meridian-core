@@ -253,10 +253,14 @@ fn a_database_holding_another_books_tables_in_another_schema_is_blocked() {
 
 /// debug-245-r7's second fault (PR CI 49184770063; the coordinator and the
 /// CTO, 2026-12-13), in this module for its database: the conductor wrote
-/// the administrator the wizard named once at its start and never again,
-/// so a store that refused that one write left the deployment with none.
-/// Against a store that refuses the first write and then accepts, it is
-/// written: tried again in the background until it is, never fatal.
+/// the administrator the wizard named, and the time zone beside it, once
+/// at its start and never again, so a store that refused that one write
+/// left the deployment with neither. As it was refused there
+/// (review-245-r6 F2): the writer had adopted at generation 0, its
+/// migrate's stamp moved its heads to the record's generation under it,
+/// and its first commit was refused as fenced by its own head. Once the
+/// store accepts -- its heads at its writer's token again -- both are
+/// written: tried again in the background until they are, never fatal.
 #[test]
 fn what_the_wizard_named_is_written_once_a_store_that_refused_it_accepts() {
     use meridian_conductor_bin::named::{write_at_start, Named};
@@ -269,13 +273,28 @@ fn what_the_wizard_named_is_written_once_a_store_that_refused_it_accepts() {
             .get(0)
     };
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    let postgres = meridian_config::PostgresStore::connect(&url, 2).unwrap();
+    let postgres = std::sync::Arc::new(meridian_config::PostgresStore::connect(&url, 2).unwrap());
     postgres.adopt().unwrap();
-    let store: std::sync::Arc<dyn meridian_config::Store> = std::sync::Arc::new(postgres);
-    // The store refuses the write: its table is not there to be written.
-    admin
-        .batch_execute("ALTER TABLE config_user_group RENAME TO config_user_group_away")
-        .unwrap();
+    let store: std::sync::Arc<dyn meridian_config::Store> = postgres.clone();
+    // The migrate's stamp, landing under a writer that adopted before it.
+    assert!(
+        meridian_config::postgres::CHANGES
+            .stamp_generation(&mut admin, 1)
+            .unwrap()
+            > 0
+    );
+    let named = Named {
+        login: "local|ada".into(),
+        time_zone: Some("America/Toronto".into()),
+        ..Named::default()
+    };
+    let refused = named
+        .write(store.as_ref())
+        .expect_err("a writer at generation 0 wrote under heads at generation 1");
+    assert!(
+        refused.contains(meridian_changes::FENCED),
+        "the first write was refused, and not as fenced: {refused}"
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -283,19 +302,20 @@ fn what_the_wizard_named_is_written_once_a_store_that_refused_it_accepts() {
         .unwrap();
     {
         let _on = runtime.enter();
-        write_at_start(
-            &store,
-            Named {
-                login: "local|ada".into(),
-                ..Named::default()
-            },
-        );
+        write_at_start(&store, named);
     }
-    // And then accepts.
-    admin
-        .batch_execute("ALTER TABLE config_user_group_away RENAME TO config_user_group")
-        .unwrap();
     assert_eq!(admins(&mut admin), 0, "the first write was refused");
+    assert!(
+        store.deployment_time_zone().unwrap().is_none(),
+        "the first write of the time zone was refused"
+    );
+    // And then accepts: its heads at its writer's token again.
+    admin
+        .batch_execute(&format!(
+            "UPDATE {} SET generation = 0",
+            meridian_config::postgres::CHANGES.head
+        ))
+        .unwrap();
     let started = std::time::Instant::now();
     while admins(&mut admin) == 0 {
         assert!(
@@ -305,7 +325,22 @@ fn what_the_wizard_named_is_written_once_a_store_that_refused_it_accepts() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(admins(&mut admin), 1, "written once");
+    // The zone beside it: by the same try, or by the next where the store
+    // came to accept between that try's two writes.
+    let zone = loop {
+        if let Some(zone) = store.deployment_time_zone().unwrap() {
+            break zone;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the time zone the wizard named was never written, though the store accepts it now"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(zone.zone, "America/Toronto");
+    assert_eq!(admins(&mut admin), 1, "written once");
     // The store outlives the runtime (meridian_member::on_runtime).
     drop(runtime);
     drop(store);
+    drop(postgres);
 }
