@@ -6,7 +6,11 @@ use std::time::Duration;
 
 use meridian_clock::{Clock, ManualClock, ReplayClock};
 
-use super::Bound;
+use super::{Answer, Bound};
+
+fn memory(bound: &Bound) -> bool {
+    bound.answers() == Answer::Memory
+}
 use crate::token::Token;
 
 const SECOND: i64 = 1_000_000_000;
@@ -67,22 +71,19 @@ fn seat() -> Seat {
 #[test]
 fn a_held_copy_answers_from_memory_only_within_one_lease_duration_of_a_confirming_statement() {
     let seat = seat();
-    assert!(!seat.bound.answers_from_memory(), "nothing confirmed yet");
+    assert!(!memory(&seat.bound), "nothing confirmed yet");
     let sending = seat.bound.sending();
     seat.bound.confirmed(sending);
     seat.clock.advance(6 * SECOND - 1);
     let before = seat.reads.load(Ordering::SeqCst);
-    assert!(seat.bound.answers_from_memory(), "within the bound");
+    assert!(memory(&seat.bound), "within the bound");
     assert_eq!(
         seat.reads.load(Ordering::SeqCst),
         before,
         "no head read within it"
     );
     seat.clock.advance(1);
-    assert!(
-        !seat.bound.answers_from_memory(),
-        "one lease duration on: the record's"
-    );
+    assert!(!memory(&seat.bound), "one lease duration on: the record's");
 }
 
 /// Counted from the send: a reply delayed past the raise starts no fresh
@@ -94,10 +95,7 @@ fn the_bound_is_counted_from_the_confirming_statements_send_not_its_reply() {
     seat.clock.advance(4 * SECOND);
     seat.bound.confirmed(sending);
     seat.clock.advance(2 * SECOND);
-    assert!(
-        !seat.bound.answers_from_memory(),
-        "six seconds from the send"
-    );
+    assert!(!memory(&seat.bound), "six seconds from the send");
 }
 
 /// A process stopped (SIGSTOP, the freezer, a suspend) counts its stop: the
@@ -108,7 +106,7 @@ fn a_member_stopped_past_the_bound_answers_nothing_from_memory_on_waking() {
     let sending = seat.bound.sending();
     seat.bound.confirmed(sending);
     seat.clock.run(7 * SECOND);
-    assert!(!seat.bound.answers_from_memory());
+    assert!(!memory(&seat.bound));
 }
 
 /// Past the bound, one read of the seat's head at the database showing the
@@ -118,20 +116,17 @@ fn a_member_stopped_past_the_bound_answers_nothing_from_memory_on_waking() {
 fn past_the_bound_one_head_read_showing_the_token_held_confirms_it() {
     let seat = seat();
     *seat.head.lock().unwrap() = Some(HELD);
-    assert!(
-        seat.bound.answers_from_memory(),
-        "confirmed by the head read"
-    );
+    assert!(memory(&seat.bound), "confirmed by the head read");
     assert_eq!(seat.reads.load(Ordering::SeqCst), 1);
     seat.clock.advance(5 * SECOND);
-    assert!(seat.bound.answers_from_memory());
+    assert!(memory(&seat.bound));
     assert_eq!(
         seat.reads.load(Ordering::SeqCst),
         1,
         "one per lease duration while idle"
     );
     seat.clock.advance(SECOND);
-    assert!(seat.bound.answers_from_memory());
+    assert!(memory(&seat.bound));
     assert_eq!(seat.reads.load(Ordering::SeqCst), 2);
     assert_eq!(seat.bound.head_reads(), 2, "counted");
 }
@@ -145,8 +140,8 @@ fn a_head_raised_by_another_holder_sends_every_read_to_the_record() {
     seat.bound.confirmed(sending);
     *seat.head.lock().unwrap() = Some(RAISED);
     seat.clock.advance(6 * SECOND);
-    assert!(!seat.bound.answers_from_memory());
-    assert!(!seat.bound.answers_from_memory());
+    assert!(!memory(&seat.bound));
+    assert!(!memory(&seat.bound));
 }
 
 /// A confirmation sent under one token confirms nothing once the member
@@ -157,10 +152,7 @@ fn a_statement_sent_under_another_token_confirms_nothing() {
     let sending = seat.bound.sending();
     *seat.held.lock().unwrap() = RAISED;
     seat.bound.confirmed(sending);
-    assert!(
-        !seat.bound.answers_from_memory(),
-        "sent under the token before"
-    );
+    assert!(!memory(&seat.bound), "sent under the token before");
 
     let seat = self::seat();
     let early = seat.bound.sending();
@@ -169,7 +161,7 @@ fn a_statement_sent_under_another_token_confirms_nothing() {
     seat.bound.confirmed(late);
     seat.bound.confirmed(early);
     seat.clock.advance(5 * SECOND);
-    assert!(seat.bound.answers_from_memory(), "the later send stands");
+    assert!(memory(&seat.bound), "the later send stands");
 }
 
 /// No seat, no clock that runs: nothing from memory, and no head read.
@@ -178,7 +170,7 @@ fn a_member_with_no_token_or_no_running_reading_answers_nothing_from_memory() {
     let seat = seat();
     *seat.held.lock().unwrap() = Token::default();
     *seat.head.lock().unwrap() = Some(Token::default());
-    assert!(!seat.bound.answers_from_memory());
+    assert!(!memory(&seat.bound));
     assert_eq!(seat.reads.load(Ordering::SeqCst), 0);
 
     let replayed = Bound::new(
@@ -189,5 +181,23 @@ fn a_member_with_no_token_or_no_running_reading_answers_nothing_from_memory() {
     );
     let sending = replayed.sending();
     replayed.confirmed(sending);
-    assert!(!replayed.answers_from_memory());
+    assert!(!memory(&replayed));
+}
+
+/// review-b2-part1 F3 (the CTO's condition 4): a head showing a higher token
+/// is a drop signal. The seat's held state there is dropped once, and the
+/// seat makes no further head read until it holds a new token.
+#[test]
+fn a_head_showing_a_higher_token_drops_the_seat_and_reads_no_head_again() {
+    let seat = seat();
+    *seat.head.lock().unwrap() = Some(RAISED);
+    assert!(!memory(&seat.bound));
+    for _ in 0..3 {
+        assert!(!memory(&seat.bound));
+    }
+    assert_eq!(seat.reads.load(Ordering::SeqCst), 1, "one head read");
+    // A new token held: the seat's again, its head read again.
+    *seat.held.lock().unwrap() = RAISED;
+    assert!(memory(&seat.bound));
+    assert_eq!(seat.reads.load(Ordering::SeqCst), 2);
 }

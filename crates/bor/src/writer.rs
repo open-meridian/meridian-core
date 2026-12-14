@@ -492,12 +492,17 @@ impl Store for Writer {
         // other read waits behind that (review-b2-part1 F2).
         let held = self.books().get(account_id);
         if let Some(held) = held {
-            if self
+            use meridian_changes::held::Answer;
+            match self
                 .held_bound
                 .get()
-                .is_none_or(meridian_changes::held::Bound::answers_from_memory)
+                .map(meridian_changes::held::Bound::answers)
             {
-                return Ok(held);
+                None | Some(Answer::Memory) => return Ok(held),
+                Some(Answer::Record) => {}
+                // Another holds the seat: no book held is kept
+                // (review-b2-part1 F3).
+                Some(Answer::Dropped) => *self.books() = Books::default(),
             }
         }
         let book = self.inner.book(account_id)?;

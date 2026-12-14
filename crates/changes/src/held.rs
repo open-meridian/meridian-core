@@ -13,7 +13,7 @@
 //!   while the process is stopped, so a member frozen past the bound answers
 //!   nothing from memory on waking. A clock with none confirms nothing.
 //! - **No timer.** The check is a comparison at the answer
-//!   ([`Bound::answers_from_memory`]), the last step before it, never a flag a
+//!   ([`Bound::answers`]), the last step before it, never a flag a
 //!   loop clears. Past the bound, one read of the seat's head at the database
 //!   confirms or sends the read to the record -- at most one such read in
 //!   flight, so an idle writer reads its head about once per lease duration.
@@ -48,9 +48,28 @@ pub struct Bound {
     /// The token last confirmed there, and the running reading its
     /// confirming statement was sent at.
     confirmed: Mutex<Option<(Token, i64)>>,
+    /// The token held when a head read showed a higher one: the seat is
+    /// dropped there while the member holds it.
+    dropped: Mutex<Option<Token>>,
     /// Held while a head read past the bound is under way: one at a time.
     reading: Mutex<()>,
     head_reads: AtomicU64,
+}
+
+/// What a held copy answers, by [`Bound::answers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// From memory: within the bound.
+    Memory,
+    /// From the record.
+    Record,
+    /// From the record, the seat's held items there dropped first: its
+    /// head showed a higher token, so another holds the seat.
+    Dropped,
+}
+
+fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    held.lock().unwrap_or_else(|held| held.into_inner())
 }
 
 /// What a statement that may confirm was sent under: the token held and the
@@ -77,6 +96,7 @@ impl Bound {
             held: Box::new(held),
             head: Box::new(head),
             confirmed: Mutex::new(None),
+            dropped: Mutex::new(None),
             reading: Mutex::new(()),
             head_reads: AtomicU64::new(0),
         }
@@ -100,39 +120,51 @@ impl Bound {
         if sending.token.epoch_absent() || (self.held)() != sending.token {
             return;
         }
-        let mut confirmed = self
-            .confirmed
-            .lock()
-            .unwrap_or_else(|held| held.into_inner());
+        let mut confirmed = lock(&self.confirmed);
         match *confirmed {
             Some((token, at)) if token == sending.token && at >= sent => {}
             _ => *confirmed = Some((sending.token, sent)),
         }
     }
 
-    /// Whether a held copy may answer from memory now: the last check before
-    /// the answer. Within the bound of its last confirmation, yes; past it,
-    /// one read of the seat's head showing the token held confirms it again,
-    /// and anything else -- a higher head, a silent database, another read
-    /// under way -- sends the read to the record.
-    pub fn answers_from_memory(&self) -> bool {
+    /// What a held copy answers now: the last check before the answer.
+    /// Within the bound of its last confirmation, from memory; past it, one
+    /// read of the seat's head showing the token held confirms it again.
+    /// A head showing a higher token drops the seat there: every item it
+    /// holds there is dropped, and no head is read again while the member
+    /// holds the token it held (the CTO's condition 4; review-b2-part1 F3).
+    /// Anything else -- a silent database, another read under way -- sends
+    /// the read to the record.
+    pub fn answers(&self) -> Answer {
+        let held = (self.held)();
+        if !held.epoch_absent() && *lock(&self.dropped) == Some(held) {
+            return Answer::Dropped;
+        }
         if self.within() {
-            return true;
+            return Answer::Memory;
         }
         let Ok(_one) = self.reading.try_lock() else {
-            return false;
+            return Answer::Record;
         };
         let sending = self.sending();
         if sending.token.epoch_absent() || sending.sent.is_none() {
-            return false;
+            return Answer::Record;
         }
         self.head_reads.fetch_add(1, Ordering::Relaxed);
         match (self.head)() {
             Ok(head) if head == sending.token => {
                 self.confirmed(sending);
-                self.within()
+                if self.within() {
+                    Answer::Memory
+                } else {
+                    Answer::Record
+                }
             }
-            Ok(_) | Err(_) => false,
+            Ok(head) if head > sending.token => {
+                *lock(&self.dropped) = Some(sending.token);
+                Answer::Dropped
+            }
+            Ok(_) | Err(_) => Answer::Record,
         }
     }
 
@@ -149,10 +181,7 @@ impl Bound {
         let Some(now) = self.clock.running_ns() else {
             return false;
         };
-        let confirmed = *self
-            .confirmed
-            .lock()
-            .unwrap_or_else(|held| held.into_inner());
+        let confirmed = *lock(&self.confirmed);
         matches!(confirmed, Some((at, sent)) if at == token && now.saturating_sub(sent) < self.within_ns)
     }
 }

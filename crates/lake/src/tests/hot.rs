@@ -1354,3 +1354,31 @@ fn an_idle_writer_past_the_bound_reads_its_head_once_and_answers_from_memory_aga
     }
     assert_eq!(hot.head_reads(), 1, "one head read confirmed it");
 }
+
+/// review-b2-part1 F3 (the CTO's condition 4): past the bound, a head
+/// showing a higher token drops every latest row and listing the seat held
+/// there, and the seat reads its head no more under the token it holds.
+#[test]
+fn a_head_raised_past_the_bound_drops_what_the_seat_held() {
+    let record = Arc::new(MemoryStore::new());
+    let hot = HotStore::new(record.clone() as Arc<dyn Store>, Bounds::DEFAULT);
+    let head = Arc::new(std::sync::Mutex::new(HELD));
+    let clock = held_to_a_bound(&hot, head.clone());
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query), (vec![1], (false, "record")));
+    hot.load_wanted();
+    assert_ne!(hot.held().0 .0, 0, "held");
+    *head.lock().unwrap() = meridian_changes::token::Token {
+        generation: 1,
+        epoch: 9,
+    };
+    clock.advance(6_000_000_000);
+    assert_eq!(versions(&hot, &query).1, (false, "record"));
+    assert_eq!(hot.held(), ((0, 0), (0, 0)), "dropped");
+    for _ in 0..3 {
+        assert_eq!(versions(&hot, &query).1, (false, "record"));
+    }
+    assert_eq!(hot.head_reads(), 1, "no head read past the drop");
+}

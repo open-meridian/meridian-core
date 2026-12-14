@@ -131,11 +131,22 @@ impl HotStore {
         }
     }
 
-    /// The last check before an answer from memory.
+    /// The last check before an answer from memory. A head showing a
+    /// higher token drops everything held first (review-b2-part1 F3).
     fn answers_from_memory(&self) -> bool {
-        self.held_bound
+        use meridian_changes::held::Answer;
+        match self
+            .held_bound
             .get()
-            .is_none_or(meridian_changes::held::Bound::answers_from_memory)
+            .map(meridian_changes::held::Bound::answers)
+        {
+            None | Some(Answer::Memory) => true,
+            Some(Answer::Record) => false,
+            Some(Answer::Dropped) => {
+                self.clear();
+                false
+            }
+        }
     }
 
     /// How many records and replacements it holds, and their bytes.

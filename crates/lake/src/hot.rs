@@ -553,11 +553,18 @@ impl HotStore {
     }
 
     /// The last check before an answer from memory: within the bound, if
-    /// held to one.
+    /// held to one. A head showing a higher token drops everything held
+    /// first (review-b2-part1 F3).
     fn answers_from_memory(&self) -> bool {
-        self.bound
-            .get()
-            .is_none_or(meridian_changes::held::Bound::answers_from_memory)
+        use meridian_changes::held::Answer;
+        match self.bound.get().map(meridian_changes::held::Bound::answers) {
+            None | Some(Answer::Memory) => true,
+            Some(Answer::Record) => false,
+            Some(Answer::Dropped) => {
+                self.evict_all();
+                false
+            }
+        }
     }
 
     fn layer(&self) -> std::sync::MutexGuard<'_, Layer> {
