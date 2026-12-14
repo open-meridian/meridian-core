@@ -120,9 +120,13 @@ impl HotStore {
             .map(meridian_changes::held::Bound::sending)
     }
 
-    /// A commit sent at `sending` was admitted, if `done` is.
-    fn confirmed<T>(&self, sending: Option<meridian_changes::held::Sending>, done: &Result<T>) {
-        if let (Some(bound), Some(sending), Ok(_)) = (self.held_bound.get(), sending, done) {
+    /// A commit sent at `sending` was admitted, where `wrote`: only an
+    /// outcome that wrote the seat's captured row compared its token at the
+    /// database (review-b2-part1 F1). A stale or missing write, a key
+    /// already held, a replacement already recorded or a merge that changed
+    /// nothing wrote none, and confirms nothing.
+    fn confirmed(&self, sending: Option<meridian_changes::held::Sending>, wrote: bool) {
+        if let (Some(bound), Some(sending), true) = (self.held_bound.get(), sending, wrote) {
             bound.confirmed(sending);
         }
     }
@@ -246,7 +250,7 @@ impl Store for HotStore {
         let id = record.instrument_id.clone();
         let sending = self.sending();
         let written = self.inner.write(record, expected, entry);
-        self.confirmed(sending, &written);
+        self.confirmed(sending, matches!(written, Ok(Written::Stored)));
         self.evict(&id);
         written
     }
@@ -260,7 +264,7 @@ impl Store for HotStore {
         let id = candidate.instrument_id.clone();
         let sending = self.sending();
         let minted = self.inner.mint(candidate, set_key, first);
-        self.confirmed(sending, &minted);
+        self.confirmed(sending, matches!(minted, Ok((_, Stood::Minted))));
         self.evict(&id);
         if let Ok((held, _)) = &minted {
             self.evict(&held.instrument_id);
@@ -316,7 +320,7 @@ impl Store for HotStore {
     fn replace(&self, replaced_id: &str, replaced_by: &str, now_ns: i64) -> Result<Replaced> {
         let sending = self.sending();
         let done = self.inner.replace(replaced_id, replaced_by, now_ns);
-        self.confirmed(sending, &done);
+        self.confirmed(sending, matches!(done, Ok(Replaced::Recorded)));
         self.clear();
         done
     }
@@ -332,7 +336,7 @@ impl Store for HotStore {
         let done = self
             .inner
             .replace_because(replaced_id, replaced_by, cause, now_ns);
-        self.confirmed(sending, &done);
+        self.confirmed(sending, matches!(done, Ok(Replaced::Recorded)));
         self.clear();
         done
     }
@@ -340,7 +344,7 @@ impl Store for HotStore {
     fn write_merge(&self, merge: MergeWrite) -> Result<bool> {
         let sending = self.sending();
         let written = self.inner.write_merge(merge);
-        self.confirmed(sending, &written);
+        self.confirmed(sending, matches!(written, Ok(true)));
         self.clear();
         written
     }
@@ -556,6 +560,75 @@ mod tests {
             hot.by_id(&id).unwrap().unwrap().version,
             2,
             "past it, its head raised: the record's"
+        );
+    }
+
+    /// review-b2-part1 F1: only a commit that wrote the seat's captured row
+    /// -- compared at the database -- confirms. A stale write, or a mint of a
+    /// key already held, compared nothing there: a deposed writer's such
+    /// outcome after the raise renews nothing, and past the bound its held
+    /// record is the record's to answer.
+    #[test]
+    fn an_outcome_that_wrote_nothing_confirms_nothing() {
+        use meridian_changes::token::Token;
+        use meridian_clock::{Clock, ManualClock};
+        let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let hot = HotStore::new(Arc::clone(&primary), DEFAULT_BYTES);
+        let held = Token {
+            generation: 1,
+            epoch: 5,
+        };
+        let head = Arc::new(std::sync::Mutex::new(held));
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let clock = Arc::new(ManualClock::at(1_700_000_000_000_000_000));
+        hot.held_to(meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            move || held,
+            {
+                let (head, reads) = (head.clone(), reads.clone());
+                move || {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(*head.lock().unwrap())
+                }
+            },
+        ));
+        let x = minted(&hot, 1);
+        let y = minted(&hot, 2);
+        assert_eq!(hot.by_id(&y).unwrap().unwrap().version, 1);
+        assert_eq!(hot.held().0, 1, "held");
+        clock.advance(5_000_000_000);
+        // Another takes the seat, raises the head and writes X.
+        *head.lock().unwrap() = Token {
+            generation: 1,
+            epoch: 9,
+        };
+        primary.write(record(&x, "S1", 2), 1, entry(&x, 2)).unwrap();
+        // The deposed writer's own: stale, and a mint of a key held.
+        assert!(matches!(
+            hot.write(record(&x, "S1", 2), 1, entry(&x, 2)).unwrap(),
+            Written::Stale { .. }
+        ));
+        let key = crate::store::IdentifierSet::new([Asked {
+            scheme: "symbol".into(),
+            value: "S2".into(),
+            source: "snaptrade".into(),
+        }])
+        .key();
+        assert_eq!(
+            hot.mint(record("LCL-0009", "S2", 1), &key, entry("LCL-0009", 1))
+                .unwrap()
+                .1,
+            Stood::AlreadyHeld
+        );
+        assert_eq!(hot.by_id(&y).unwrap().unwrap().version, 1);
+        assert_eq!(hot.held().0, 1, "held again");
+        clock.advance(2_000_000_000);
+        assert_eq!(hot.by_id(&y).unwrap().unwrap().version, 1);
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "seven seconds from the last commit that wrote: past the bound, its head read, then the record"
         );
     }
 
