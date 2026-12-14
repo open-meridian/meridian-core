@@ -103,12 +103,17 @@
 //! - A move starts only to a group below the current count, and below the
 //!   target's while one is written (4.3 steps 6 and 8).
 //! - The 6.4 raise takes one past the greater of the record's generation
-//!   and the floor (open line 10.3 is not exercised: one failover per run).
+//!   and the floor kept outside (open line 10.3); it is won or not known,
+//!   and the floor is written by its own step after it: nothing is answered
+//!   under a generation until the floor holds it. A second failover can
+//!   lose the raise (`control twice`). 10.3's two variants are planted:
+//!   `RaiseFromRow` and `CleanCommitOnly`.
 //! - I4 (reads) and E1, E3, E4, I6 are the seeded worlds' (7.3), session 2.
 
 use stateright::{Model, Property};
 
 mod amend;
+mod control;
 mod settle;
 mod tests;
 
@@ -156,6 +161,13 @@ pub enum Design {
     TargetFirst,
     /// A lost `moving` commit served without reconcile (red on I8, I10).
     NoReconcile,
+    /// Open line 10.3's first variant: the 6.4 raise from the record's row
+    /// alone, the floor kept outside not read (red on I3).
+    RaiseFromRow,
+    /// Open line 10.3's second variant: no 6.4 raise; a token is used only
+    /// from a transaction whose own COMMIT returned clean on the standby,
+    /// the read back after not known included (I3's result recorded).
+    CleanCommitOnly,
 }
 
 /// The bounds of one exhaustive run.
@@ -411,7 +423,8 @@ pub enum Action {
     CtlSilent,
     CtlBack,
     CtlFailover,
-    RaiseGeneration,
+    RaiseGeneration(Outcome),
+    WriteFloor,
     Reconcile(u8),
     TakeBackup,
     Restore,
@@ -428,8 +441,10 @@ pub struct Ownership {
 }
 
 impl World {
+    /// The record answers: reachable, its timeline's raise written (A1's
+    /// no-mint clause), and its generation held outside (10.3).
     fn answering(&self) -> bool {
-        !self.ctl_silent && !self.new_timeline
+        !self.ctl_silent && !self.new_timeline && self.floor >= self.record.generation
     }
 
     fn mint(&mut self, cap: u8) -> Option<u8> {
@@ -751,6 +766,7 @@ impl Ownership {
                     return false;
                 }
                 w.members[mi].pending = None;
+                self.clean(w);
                 if w.record.seats[g as usize].holder == Some(m) {
                     self.seated(w, m, g);
                 }
@@ -759,6 +775,7 @@ impl Ownership {
                 if !w.answering() || w.members[m as usize].pending.is_some() {
                     return false;
                 }
+                self.clean(w);
                 self.learn(w, m);
             }
             Action::Refresh(m) => {
@@ -951,115 +968,12 @@ impl Ownership {
                 }
                 w.ctl_silent = false;
             }
-            Action::CtlFailover => {
-                if w.left.ctl_failovers == 0 || w.ctl_silent || w.new_timeline {
-                    return false;
-                }
-                w.left.ctl_failovers -= 1;
-                if let Some(standby) = w.standby.take() {
-                    w.record = standby;
-                    w.ghost.lost = true;
-                }
-                // 6.4: the first member to connect raises the generation.
-                w.new_timeline = design != Design::NoGenerationRaise;
-            }
-            Action::RaiseGeneration => {
-                if !w.new_timeline || w.ctl_silent {
-                    return false;
-                }
-                w.new_timeline = false;
-                // I9, as written: after g' is written, no commit under a
-                // lower generation anywhere (the checker's own number).
-                w.ghost.required_generation = w.ghost.highest_generation + 1;
-                w.ghost.raised_on_64 = true;
-                let generation = w.record.generation.max(w.floor) + 1;
-                w.record.generation = generation;
-                w.floor = w.floor.max(generation);
-                for seat in &mut w.record.seats {
-                    seat.holder = None;
-                }
-                w.unreconciled = (1 << ITEMS) - 1;
-                w.ghost.named = 0;
-                w.issue();
-            }
-            Action::Reconcile(item) => {
-                let ii = item as usize;
-                if w.unreconciled & (1 << item) == 0
-                    || !w.answering()
-                    || w.dbs.iter().any(|d| d.silent)
-                {
-                    return false;
-                }
-                if w.stray_open(ii) {
-                    // Unserved, named, never guessed (4.7 step 5).
-                    w.ghost.named |= 1 << item;
-                } else {
-                    w.unreconciled &= !(1 << item);
-                    w.ghost.reconciled[ii] = w.record.generation;
-                }
-            }
-            Action::TakeBackup => {
-                if w.left.backups == 0 || !w.answering() {
-                    return false;
-                }
-                w.left.backups -= 1;
-                let mut dbs = w.dbs.clone();
-                for d in &mut dbs {
-                    d.silent = false;
-                }
-                w.backup = Some(Box::new(Backup {
-                    record: w.record.clone(),
-                    dbs,
-                    acked: w.ghost.acked,
-                }));
-            }
-            Action::Restore => {
-                let Some(backup) = w.backup.clone() else {
-                    return false;
-                };
-                if w.left.restores == 0 || w.ctl_silent || w.dbs.iter().any(|d| d.silent) {
-                    return false;
-                }
-                w.left.restores -= 1;
-                // The checker's own number: one above every generation the
-                // record has held (4.7 step 2).
-                w.ghost.required_generation = w.ghost.highest_generation + 1;
-                w.ghost.raised_on_64 = false;
-                w.ghost.lost = true;
-                w.record = backup.record.clone();
-                w.standby = None;
-                w.new_timeline = false;
-                w.dbs = backup.dbs.clone();
-                w.ghost.acked = backup.acked;
-                if design != Design::NoGeneration {
-                    let base = if design == Design::FloorIgnored {
-                        backup.record.generation
-                    } else {
-                        w.floor.max(backup.record.generation)
-                    };
-                    let generation = base + 1;
-                    w.record.generation = generation;
-                    w.floor = w.floor.max(generation);
-                    // 4.7 step 3a: every head stamped (g', 0).
-                    for d in &mut w.dbs {
-                        for head in &mut d.heads {
-                            if head.state != State::Absent {
-                                head.token = Token {
-                                    generation,
-                                    epoch: 0,
-                                };
-                                head.writer = None;
-                            }
-                        }
-                    }
-                    w.unreconciled = (1 << ITEMS) - 1;
-                    w.ghost.named = 0;
-                }
-                for seat in &mut w.record.seats {
-                    seat.holder = None;
-                }
-                w.issue();
-            }
+            Action::CtlFailover => return self.ctl_failover(w),
+            Action::RaiseGeneration(outcome) => return self.raise(w, outcome),
+            Action::WriteFloor => return self.write_floor(w),
+            Action::Reconcile(item) => return self.reconcile(w, item),
+            Action::TakeBackup => return self.take_backup(w),
+            Action::Restore => return self.restore(w),
             Action::NewTimeline(m, db) => {
                 let mi = m as usize;
                 if w.left.timelines == 0 || w.dbs[db as usize].silent {
@@ -1166,6 +1080,14 @@ impl Ownership {
             w.left.not_known -= 1;
         }
         true
+    }
+
+    /// Under the clean-commit rule (10.3), a read the member takes a token
+    /// from commits clean on the standby: everything before it replicated.
+    fn clean(&self, w: &mut World) {
+        if self.design == Design::CleanCommitOnly {
+            w.standby = None;
+        }
     }
 
     pub fn amended(&self, a: Amend) -> bool {
@@ -1437,7 +1359,9 @@ impl Model for Ownership {
             Action::CtlSilent,
             Action::CtlBack,
             Action::CtlFailover,
-            Action::RaiseGeneration,
+            Action::RaiseGeneration(Outcome::Won),
+            Action::RaiseGeneration(Outcome::NotKnown),
+            Action::WriteFloor,
             Action::TakeBackup,
             Action::Restore,
             Action::HandOver,

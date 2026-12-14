@@ -129,6 +129,33 @@ fn control() -> Scope {
     )
 }
 
+/// Two control-database failovers: the 6.4 raise answered not known and
+/// lost with the second's tail, then raised again (open line 10.3).
+fn control_twice() -> Scope {
+    let pr = Budget {
+        takes: 1,
+        commits: 1,
+        not_known: 2,
+        ctl_failovers: 2,
+        ..NONE
+    };
+    scope("control twice", false, pr, Budget { takes: 2, ..pr })
+}
+
+/// As `control twice`, with a second take and no commit: a seat taken
+/// under a raise that is then lost, and taken again by the other member.
+fn retake_after_a_lost_raise() -> Scope {
+    Scope {
+        name: "retake after a lost raise",
+        budget: Budget {
+            takes: 2,
+            commits: 0,
+            ..control_twice().budget
+        },
+        ..one_group(control_twice())
+    }
+}
+
 /// As `control`, with a commit on either side of the raise (I9).
 fn control_commit() -> Scope {
     let pr = Budget {
@@ -335,7 +362,12 @@ fn run(
 /// on any interleaving. Each invariant is checked whole; no reading
 /// removes one.
 fn holds(scope: Scope) {
-    let checker = run(Design::Record, scope, Amend::all(), None);
+    holds_as(Design::Record, scope);
+}
+
+/// As [`holds`], for `design`.
+fn holds_as(design: Design, scope: Scope) {
+    let checker = run(design, scope, Amend::all(), None);
     let found: Vec<_> = checker
         .discoveries()
         .into_iter()
@@ -343,7 +375,7 @@ fn holds(scope: Scope) {
         .collect();
     assert!(
         found.is_empty(),
-        "M2 red in {}:\n{}",
+        "{design:?} red in {}:\n{}",
         scope.name,
         found.join("\n")
     );
@@ -413,6 +445,16 @@ fn record_control() {
 #[test]
 fn record_control_commit() {
     holds(control_commit());
+}
+
+#[test]
+fn record_control_twice() {
+    holds(control_twice());
+}
+
+#[test]
+fn record_control_twice_one_group() {
+    holds(one_group(control_twice()));
 }
 
 #[test]
@@ -533,11 +575,11 @@ fn reading_e2_on_a_cross_group_act() {
         Amend::OwnGroupOnly,
         "E2 no stale fold",
         &[
-            "TakeSeat",
-            "TakeSeat(1, 0, NotKnown)",
-            "Commit(1, 0)",
+            "TakeSeat(0",
+            "TakeSeat(1",
+            "Commit(1",
             "CtlFailover",
-            "Commit(0, 1)",
+            "Commit(0",
         ],
     );
 }
@@ -565,6 +607,60 @@ fn planted(design: Design, scope: Scope, invariant: &'static str) {
         "{design:?} red on {invariant}: {}",
         trace(&path.into_actions())
     );
+}
+
+/// As [`planted`], and the red trace holds `shows` in order: the planted
+/// fault itself, not a path that only reaches the invariant.
+fn planted_by(design: Design, scope: Scope, invariant: &'static str, shows: &[&str]) {
+    let checker = run(design, scope, Amend::all(), Some(invariant));
+    let path = checker
+        .discovery(invariant)
+        .unwrap_or_else(|| panic!("{design:?} not red on {invariant} in {}", scope.name));
+    let actions = path.into_actions();
+    eprintln!("{design:?} red on {invariant}: {}", trace(&actions));
+    assert!(
+        shown(&actions, shows),
+        "{design:?} red on {invariant} in {}, but not by its fault ({shows:?}): {}",
+        scope.name,
+        trace(&actions)
+    );
+}
+
+/// 10.3's first variant: a raise answered not known, a token answered
+/// under it, the raise lost with a second failover's tail, and the raise
+/// from the row alone minting that generation again: the epoch re-minted
+/// for another member (two holders, one token).
+#[test]
+fn a_raise_from_the_row_alone_is_red() {
+    planted_by(
+        Design::RaiseFromRow,
+        retake_after_a_lost_raise(),
+        "I3 no token twice",
+        &[
+            "CtlFailover",
+            "RaiseGeneration(NotKnown)",
+            "WriteFloor",
+            "CtlFailover",
+            "RaiseGeneration",
+        ],
+    );
+}
+
+/// 10.3's second variant: no 6.4 raise; every read a member takes a token
+/// from commits clean on the standby. Its result, recorded for 10.3 (the
+/// model's review): green on I3, and on every invariant, in each scope with
+/// a control-database failover, a raise lost with a second's tail
+/// included. 6.4 may take the narrower trigger, as far as this model sees.
+#[test]
+fn the_clean_commit_rule_holds() {
+    for s in [
+        one_group(control_twice()),
+        control_twice(),
+        control_commit(),
+        lost_move(),
+    ] {
+        holds_as(Design::CleanCommitOnly, s);
+    }
 }
 
 #[test]

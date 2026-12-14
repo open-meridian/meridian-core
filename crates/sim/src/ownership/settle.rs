@@ -32,7 +32,8 @@ impl Ownership {
             Action::CtlBack,
             Action::DbBack(0),
             Action::DbBack(1),
-            Action::RaiseGeneration,
+            Action::RaiseGeneration(Outcome::Won),
+            Action::WriteFloor,
         ];
         for m in 0..MEMBERS as u8 {
             steps.push(Action::ReadBack(m));
