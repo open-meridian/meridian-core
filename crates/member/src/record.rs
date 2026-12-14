@@ -293,31 +293,41 @@ pub fn wait_for_stamp<S>(component: &str, stamped: S) -> Result<(), String>
 where
     S: FnMut() -> Result<bool, String>,
 {
+    let (_never, told) = tokio::sync::watch::channel(false);
     wait_for_stamp_where(
         crate::var(URL_VAR).is_some(),
         component,
         crate::WAIT_AGAIN_AFTER,
+        &told,
         stamped,
     )
+    .map(|_| ())
 }
 
-/// [`wait_for_stamp`], `named` whether a record is, looking every `every`.
+/// [`wait_for_stamp`], `named` whether a record is, looking every `every`:
+/// whether the stamp is there. False where `told` -- to stop
+/// ([`crate::stopping`]) -- says so first: this runs inside the runtime,
+/// after the process listens for its signals, and a stamp landing after a
+/// stop nobody heard let a member already told to stop adopt, or raise by
+/// itself and fence its replacement (review-245-r6 F1).
 pub(crate) fn wait_for_stamp_where<S>(
     named: bool,
     component: &str,
     every: std::time::Duration,
+    told: &tokio::sync::watch::Receiver<bool>,
     mut stamped: S,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     S: FnMut() -> Result<bool, String>,
 {
     if !named {
-        return Ok(());
+        return Ok(true);
     }
-    crate::wait_within(
+    crate::wait_within_unless(
         &format!("the ownership record's generation on {component}'s heads"),
         None,
         every,
+        Some(told),
         || match stamped() {
             Ok(true) => Ok(()),
             Ok(false) => Err(crate::Wait::NotYet(format!(
@@ -329,6 +339,7 @@ where
             ))),
         },
     )
+    .map(|stamped| stamped.is_some())
 }
 
 /// Set by the chart on a store's last migrate container, after every one of

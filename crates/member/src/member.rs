@@ -1118,14 +1118,20 @@ impl Holding {
     /// ([`crate::record::wait_for_stamp`]): it adopts nothing, and raises
     /// nothing by itself, from a head at generation 0. A writer that took
     /// a lease waits for none: it raises to the record's token, which the
-    /// stamp's rows stay below. Blocking: the store is read.
+    /// stamp's rows stay below. None where it adopts and `told` -- to
+    /// stop ([`crate::stopping`]) -- says so while it waits for the stamp,
+    /// or once it has waited: a sole writer that has adopted nothing holds
+    /// nothing, and stops at once as a standby does (ruled 2026-11-15;
+    /// review-245-r6 F1), never adopting or raising on its way out.
+    /// Blocking: the store is read.
     pub fn epoch<S, A, R, T>(
         &self,
+        told: &tokio::sync::watch::Receiver<bool>,
         stamped: S,
         adopt: A,
         reach: R,
         take_over: T,
-    ) -> Result<u64, String>
+    ) -> Result<Option<u64>, String>
     where
         S: FnMut() -> Result<bool, String>,
         A: FnOnce() -> Result<u64, String>,
@@ -1133,13 +1139,23 @@ impl Holding {
         T: FnOnce(&meridian_changes::TookOver) -> Result<u64, String>,
     {
         if !self.took_over() {
-            crate::record::wait_for_stamp_where(
+            let stamped = crate::record::wait_for_stamp_where(
                 self.record_named,
                 self.component,
                 crate::WAIT_AGAIN_AFTER,
+                told,
                 stamped,
             )?;
-            return adopt();
+            // Again, right before it adopts: a stop that landed as the
+            // stamp did.
+            if !stamped || *told.borrow() {
+                tracing::info!(
+                    component = self.component,
+                    "told to stop before it adopted its epoch: it holds nothing, and adopts nothing"
+                );
+                return Ok(None);
+            }
+            return adopt().map(Some);
         }
         let by = meridian_changes::TookOver {
             member: member_name(),
@@ -1165,7 +1181,7 @@ impl Holding {
             why = self.why,
             "took the writer's partitions over: the old writer's commits are refused from here"
         );
-        Ok(epoch)
+        Ok(Some(epoch))
     }
 
     /// `by` seated ([`Self::seated`]) once `reach` proves a live connection

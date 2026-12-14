@@ -291,14 +291,38 @@ fn wait_within<T>(
     what: &str,
     at_most: Option<Duration>,
     every: Duration,
-    mut attempt: impl FnMut() -> Result<T, Wait>,
+    attempt: impl FnMut() -> Result<T, Wait>,
 ) -> Result<T, String> {
+    wait_within_unless(what, at_most, every, None, attempt)?
+        .ok_or_else(|| format!("stopped waiting for {what}, told by nobody"))
+}
+
+/// How soon a wait that hears a stop ([`wait_within_unless`]) hears it.
+const HEARS_A_STOP_WITHIN: Duration = Duration::from_millis(100);
+
+/// [`wait_within`], unless `told` -- to stop ([`stopping`]) -- says so
+/// first: none then, said once. For a wait inside the runtime, after the
+/// process listens for its signals: a stop is heard here, within
+/// [`HEARS_A_STOP_WITHIN`], or nowhere until Kubernetes kills the pod
+/// (review-245-r6 F1).
+fn wait_within_unless<T>(
+    what: &str,
+    at_most: Option<Duration>,
+    every: Duration,
+    told: Option<&tokio::sync::watch::Receiver<bool>>,
+    mut attempt: impl FnMut() -> Result<T, Wait>,
+) -> Result<Option<T>, String> {
+    let stop = || told.is_some_and(|told| *told.borrow());
     let mut waiting = Waiting::new(what);
     loop {
+        if stop() {
+            tracing::info!("told to stop while waiting for {what}: no longer waiting");
+            return Ok(None);
+        }
         match attempt() {
             Ok(done) => {
                 waiting.over();
-                return Ok(done);
+                return Ok(Some(done));
             }
             Err(Wait::Refused(why)) => return Err(why),
             Err(Wait::NotYet(why)) => {
@@ -311,7 +335,16 @@ fn wait_within<T>(
                 waiting.not_yet(&why);
             }
         }
-        std::thread::sleep(every);
+        // In one piece where nothing can tell it to stop.
+        let mut left = every;
+        while !left.is_zero() && !stop() {
+            let nap = match told {
+                Some(_) => left.min(HEARS_A_STOP_WITHIN),
+                None => left,
+            };
+            std::thread::sleep(nap);
+            left -= nap;
+        }
     }
 }
 

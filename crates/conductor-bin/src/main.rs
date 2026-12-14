@@ -32,7 +32,7 @@ use meridian_config::store::StoreError;
 use meridian_config::PostgresStore;
 use meridian_domain::v1::{EnrolWithCodeRequest, EnrolmentState};
 use meridian_member::{
-    bus_from_env, clock, now_ns, on_runtime, required, shutdown, var, wait_for_store, Ready, Wait,
+    bus_from_env, clock, now_ns, on_runtime, required, var, wait_for_store, Ready, Wait,
 };
 
 fn main() {
@@ -262,10 +262,20 @@ fn run() -> Result<(), String> {
     meridian_member::serve_metrics();
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
-        let holding = member.wait_to_write(&bus).await?;
+        // Told to stop, heard from here on: while it stands by, while it
+        // waits for its migrate's stamp, and while it serves. Before, a
+        // signal in either wait killed it where it stood (review-245-r6
+        // F1). A standby, and a sole writer that has adopted nothing, hold
+        // nothing and stop at once (ruled 2026-11-15).
+        let mut told = meridian_member::stopping();
+        let Some(holding) = member.wait_to_write_unless(&bus, &mut told).await? else {
+            tracing::info!("stopping");
+            return Ok(());
+        };
         if let Some((_, postgres)) = logged.as_ref() {
-            let epoch = tokio::task::block_in_place(|| {
+            let adopted = tokio::task::block_in_place(|| {
                 holding.epoch(
+                    &told,
                     || {
                         postgres.stamped().map_err(|failed| {
                             format!("the configuration store's database: {failed}")
@@ -288,6 +298,10 @@ fn run() -> Result<(), String> {
                     },
                 )
             })?;
+            let Some(epoch) = adopted else {
+                tracing::info!("stopping");
+                return Ok(());
+            };
             tracing::info!(epoch, "the configuration store writes under its epoch");
             // A group the release before defined or changed while the
             // upgrade ran, and nobody changed since, given its gap record
@@ -561,9 +575,9 @@ fn run() -> Result<(), String> {
             started_at_ns = now_ns(),
             "the conductor is connected"
         );
-        ready.serving_on(&bus).await;
-
-        shutdown().await;
+        if ready.serving_on_unless(&bus, &mut told).await {
+            let _ = told.wait_for(|told| *told).await;
+        }
         tracing::info!("stopping");
         holding.release().await;
         Ok(())

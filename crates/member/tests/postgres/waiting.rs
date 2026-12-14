@@ -468,7 +468,10 @@ fn started_before_the_stamp(
 ) -> (bool, u64) {
     std::thread::scope(|scope| {
         let starting = scope.spawn(move || {
+            // Never told to stop.
+            let (_never, told) = tokio::sync::watch::channel(false);
             meridian_member::member::Holding::sole(component, true).epoch(
+                &told,
                 stamped,
                 adopt,
                 || Ok(()),
@@ -481,7 +484,8 @@ fn started_before_the_stamp(
         let epoch = starting
             .join()
             .unwrap()
-            .expect("it adopts once its heads are stamped");
+            .expect("it adopts once its heads are stamped")
+            .expect("it was not told to stop");
         (adopted_before, epoch)
     })
 }
@@ -712,4 +716,235 @@ fn a_store_told_the_record_waits_for_its_migrations_stamp_and_serves_after() {
         street.said()
     );
     street.stopped();
+}
+
+/// A spread store's real binary -- the lake's or the book's -- at two
+/// writer groups and two databases, told the record: each database's schema
+/// applied by the binary's own `migrate` with no record named, so nothing
+/// is seeded and nothing stamped, as a migrate Job that has reached a
+/// store's schemas and not yet its stamps leaves them.
+struct Unstamped {
+    store: &'static str,
+    binary: String,
+    record_url: String,
+    urls: [String; 2],
+    _schemas: Vec<Scratch>,
+}
+
+impl Unstamped {
+    fn two_databases(store: &'static str) -> Self {
+        let binary = crate::binary(&format!("meridian-{store}"));
+        let record = scratch_schema(&format!("unstamped_{store}_record"));
+        let record_url = url_for(record.name(), None);
+        meridian_config::PostgresStore::connect(&record_url, 1)
+            .and_then(|store| store.migrate(&meridian_clock::SystemClock))
+            .expect("could not migrate the record");
+        let mut schemas = vec![record];
+        let urls = [0, 1].map(|d| {
+            let schema = scratch_schema(&format!("unstamped_{store}_{d}"));
+            let url = url_for(schema.name(), None);
+            schemas.push(schema);
+            let mut migration = Running::start_with(
+                &binary,
+                &["migrate"],
+                &[(
+                    meridian_changes::databases::url_var(store, 0).as_str(),
+                    url.clone(),
+                )],
+            );
+            let exited = migration.exited(Duration::from_secs(120));
+            assert!(
+                exited.success(),
+                "database {d}'s schema was not applied ({exited}):\n{}",
+                migration.said()
+            );
+            url
+        });
+        Self {
+            store,
+            binary,
+            record_url,
+            urls,
+            _schemas: schemas,
+        }
+    }
+
+    /// The store's writer of `group`, started as the chart starts it: no
+    /// lease, a sole member of its group.
+    fn started(&self, group: u32) -> Running {
+        Running::start(
+            &self.binary,
+            &[
+                (
+                    meridian_changes::databases::url_var(self.store, 0).as_str(),
+                    self.urls[0].clone(),
+                ),
+                (
+                    meridian_changes::databases::url_var(self.store, 1).as_str(),
+                    self.urls[1].clone(),
+                ),
+                (
+                    meridian_changes::databases::count_var(self.store).as_str(),
+                    "2".into(),
+                ),
+                (meridian_changes::groups::GROUP_VAR, group.to_string()),
+                (meridian_changes::groups::COUNT_VAR, "2".into()),
+                (meridian_member::record::URL_VAR, self.record_url.clone()),
+                ("MERIDIAN_INSTANCE_ID", format!("{}-{group}", self.store)),
+            ],
+        )
+    }
+
+    /// Database `d`'s migrate container, with the record named: its seats
+    /// seeded and its rows stamped with the record's generation.
+    fn stamp(&self, d: usize) {
+        let mut migration = Running::start_with(
+            &self.binary,
+            &["migrate"],
+            &[
+                (
+                    meridian_changes::databases::url_var(self.store, 0).as_str(),
+                    self.urls[d].clone(),
+                ),
+                (meridian_changes::groups::COUNT_VAR, "2".into()),
+                (meridian_member::record::URL_VAR, self.record_url.clone()),
+            ],
+        );
+        let exited = migration.exited(Duration::from_secs(120));
+        assert!(
+            exited.success(),
+            "database {d} was not stamped ({exited}):\n{}",
+            migration.said()
+        );
+        let generation: i32 = postgres::Client::connect(&self.urls[d], postgres::NoTls)
+            .unwrap()
+            .query_one(
+                &format!(
+                    "SELECT generation FROM {} WHERE partition = 'control'",
+                    self.head()
+                ),
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert!(
+            generation > 0,
+            "database {d}'s migrate, told the record, stamped nothing:\n{}",
+            migration.said()
+        );
+    }
+
+    fn head(&self) -> &'static str {
+        match self.store {
+            "lake" => "lake_change_head",
+            _ => "book_partition_head",
+        }
+    }
+
+    /// The takeovers either database holds: a sole member's raise by
+    /// itself writes one.
+    fn takeovers(&self) -> i64 {
+        let table = match self.store {
+            "lake" => "lake_writer_took_over",
+            _ => "book_writer_took_over",
+        };
+        self.urls
+            .iter()
+            .map(|url| {
+                postgres::Client::connect(url, postgres::NoTls)
+                    .unwrap()
+                    .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                    .unwrap()
+                    .get::<_, i64>(0)
+            })
+            .sum()
+    }
+}
+
+/// Asked to stop as Kubernetes asks while it waits for its migrate's
+/// stamp: it exits cleanly within 5 s, having adopted nothing.
+fn stops_while_it_waits_for_its_stamp(mut waiting: Running, component: &str) {
+    waiting.until_said(
+        &format!("waiting for the ownership record's generation on {component}'s heads"),
+        Duration::from_secs(60),
+    );
+    let pid = waiting.child.id() as libc::pid_t;
+    // SAFETY: a signal to a child this test started and still holds.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let exited = waiting.exited(Duration::from_secs(5));
+    let said = waiting.said();
+    assert!(!said.contains("panicked"), "it panicked:\n{said}");
+    assert!(
+        exited.success(),
+        "told to stop while it waited for its stamp, it exited {exited}:\n{said}"
+    );
+    assert!(
+        !said.contains("writes under its epoch"),
+        "it adopted its epoch on its way out:\n{said}"
+    );
+}
+
+/// review-245-r6 F1: a sole writer waiting for its migrate's stamp holds
+/// nothing, and told to stop stops at once (ruled 2026-11-15 for a
+/// standby). The lake's and the book's listened for the signal and never
+/// looked while they waited: Kubernetes killed them 30 s later, and a
+/// stamp landing meanwhile let a member already told to stop raise by
+/// itself and fence its replacement. The lake's writer of group 1, which
+/// raises by itself once stamped: stopped, then stamped, no takeover.
+#[test]
+fn a_lake_writer_told_to_stop_while_it_waits_for_its_stamp_stops_and_raises_nothing() {
+    let lake = Unstamped::two_databases("lake");
+    stops_while_it_waits_for_its_stamp(lake.started(1), "lake");
+    lake.stamp(0);
+    lake.stamp(1);
+    assert_eq!(lake.takeovers(), 0, "a member told to stop took over");
+}
+
+/// The same for the book's writer of group 1 (review-245-r6 F1).
+#[test]
+fn a_book_writer_told_to_stop_while_it_waits_for_its_stamp_stops_and_raises_nothing() {
+    let book = Unstamped::two_databases("bor");
+    stops_while_it_waits_for_its_stamp(book.started(1), "bor");
+    book.stamp(0);
+    book.stamp(1);
+    assert_eq!(book.takeovers(), 0, "a member told to stop took over");
+}
+
+/// And a store that listened for no signal before the wait -- the street
+/// store, as the instrument store and the conductor -- was killed by it
+/// where it stood: no clean exit (review-245-r6 F1). Stopped, then
+/// stamped: its heads' epoch is as its migrate left it.
+#[test]
+fn a_street_store_told_to_stop_while_it_waits_for_its_stamp_stops_and_adopts_nothing() {
+    let record_schema = scratch_schema("stop_record");
+    let record_url = url_for(record_schema.name(), None);
+    meridian_config::PostgresStore::connect(&record_url, 1)
+        .and_then(|store| store.migrate(&meridian_clock::SystemClock))
+        .expect("could not migrate the record");
+    let schema = scratch_schema("stop_street");
+    let url = url_for(schema.name(), None);
+    meridian_street::PostgresStore::connect(&url, 1)
+        .and_then(|store| store.migrate(&meridian_clock::SystemClock))
+        .expect("could not migrate");
+    let changes = meridian_street::postgres::CHANGES;
+    let mut heads = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    heads
+        .execute(&format!("UPDATE {} SET epoch = 7", changes.head), &[])
+        .unwrap();
+    let street = Running::start(
+        &crate::binary("meridian-street"),
+        &[
+            ("MERIDIAN_STREET_DATABASE_URL", url.clone()),
+            (meridian_member::record::URL_VAR, record_url),
+        ],
+    );
+    stops_while_it_waits_for_its_stamp(street, "street");
+    assert_eq!(changes.stamp_generation(&mut heads, 1).unwrap(), 2);
+    let epochs: Vec<i64> = heads
+        .query(&format!("SELECT epoch FROM {}", changes.head), &[])
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(epochs, vec![7, 7], "a store told to stop raised its heads");
 }

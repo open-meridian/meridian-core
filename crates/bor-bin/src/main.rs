@@ -427,8 +427,11 @@ fn run() -> Result<(), String> {
                 .map_err(|failed| failed.to_string())?;
             Ok(())
         })?;
-        let epoch = tokio::task::block_in_place(|| {
+        // A sole writer waits here for its migrate's stamp, and told to
+        // stop meanwhile adopts nothing and stops (review-245-r6 F1).
+        let adopted = tokio::task::block_in_place(|| {
             holding.epoch(
+                &told,
                 // Every database it adopts in: its own, and each its
                 // partitions' heads are ahead in (step 3d).
                 || {
@@ -457,6 +460,10 @@ fn run() -> Result<(), String> {
                 },
             )
         })?;
+        let Some(epoch) = adopted else {
+            tracing::info!("stopping");
+            return Ok(());
+        };
         tracing::info!(epoch, "the book writes under its epoch");
         let watched = record.clone();
         let writing = record.clone();

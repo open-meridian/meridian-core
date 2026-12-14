@@ -238,9 +238,19 @@ fn run() -> Result<(), String> {
         // A standby waits here (step 3b): following the writer's change log,
         // serving nothing, until it takes the lease. With no lease -- the
         // tolerant default, one member -- it writes at once, as it always has.
-        let holding = member.wait_to_write(&bus).await?;
-        let epoch = tokio::task::block_in_place(|| {
+        // Told to stop, heard from here on: while it stands by, while it
+        // waits for its migrate's stamp, and while it serves. Before, a
+        // signal in either wait killed it where it stood (review-245-r6
+        // F1). A standby, and a sole writer that has adopted nothing, hold
+        // nothing and stop at once (ruled 2026-11-15).
+        let mut told = meridian_member::stopping();
+        let Some(holding) = member.wait_to_write_unless(&bus, &mut told).await? else {
+            tracing::info!("stopping");
+            return Ok(());
+        };
+        let adopted = tokio::task::block_in_place(|| {
             holding.epoch(
+                &told,
                 || {
                     postgres
                         .stamped()
@@ -264,6 +274,10 @@ fn run() -> Result<(), String> {
                 },
             )
         })?;
+        let Some(epoch) = adopted else {
+            tracing::info!("stopping");
+            return Ok(());
+        };
         tracing::info!(epoch, "the instrument store writes under its epoch");
         let watched = postgres.clone();
         let writing = postgres.clone();
@@ -328,14 +342,14 @@ fn run() -> Result<(), String> {
         });
 
         tracing::info!(instance_id, "the instrument store is serving");
-        ready.serving_on(&bus).await;
+        let _ = ready.serving_on_unless(&bus, &mut told).await;
 
         tokio::select! {
             _ = running => {
                 tracing::warn!("the bus shut down");
                 Ok(())
             }
-            _ = shutdown() => {
+            _ = told.wait_for(|told| *told) => {
                 tracing::info!("stopping");
                 holding.release().await;
                 Ok(())

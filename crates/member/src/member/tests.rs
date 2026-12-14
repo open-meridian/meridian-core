@@ -4493,19 +4493,72 @@ fn a_sole_writer_told_the_record_adopts_only_once_its_heads_are_stamped() {
             _ => Ok(true),
         }
     };
-    crate::record::wait_for_stamp_where(true, "street", Duration::from_millis(1), stamped).unwrap();
+    let (_never, told) = tokio::sync::watch::channel(false);
+    let there = crate::record::wait_for_stamp_where(
+        true,
+        "street",
+        Duration::from_millis(1),
+        &told,
+        stamped,
+    )
+    .unwrap();
+    assert!(there, "nobody told it to stop");
     assert_eq!(looks, 3, "it looked until the stamp was there");
-    crate::record::wait_for_stamp_where(false, "street", Duration::from_millis(1), || {
+    crate::record::wait_for_stamp_where(false, "street", Duration::from_millis(1), &told, || {
         panic!("no record is named: nothing is stamped, and nothing is looked at")
     })
     .unwrap();
     let adopted = Holding::sole("street", false)
         .epoch(
+            &told,
             || panic!("no record is named"),
             || Ok(4),
             || Ok(()),
             |_| Err("a sole member takes nothing over".to_string()),
         )
         .unwrap();
-    assert_eq!(adopted, 4);
+    assert_eq!(adopted, Some(4));
+}
+
+/// review-245-r6 F1: a sole writer told to stop while it waits for its
+/// stamp stops waiting and adopts nothing, within the wait's own look and
+/// not its next; and one told as the stamp lands adopts nothing either,
+/// `told` read again right before the adopt.
+#[test]
+fn a_sole_writer_told_to_stop_while_it_waits_for_its_stamp_adopts_nothing() {
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let nothing = |told: &tokio::sync::watch::Receiver<bool>, stamped: &dyn Fn() -> bool| {
+        Holding::sole("street", true)
+            .epoch(
+                told,
+                || Ok(stamped()),
+                || panic!("told to stop, it adopted its epoch"),
+                || Ok(()),
+                |_| Err("a sole member takes nothing over".to_string()),
+            )
+            .unwrap()
+    };
+    // Told while it waits: its look every WAIT_AGAIN_AFTER, heard sooner.
+    let started = std::time::Instant::now();
+    let adopted = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| nothing(&told, &|| false));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!waiting.is_finished(), "it stopped waiting, told by nobody");
+        tell.send(true).unwrap();
+        waiting.join().unwrap()
+    });
+    assert_eq!(adopted, None);
+    assert!(
+        started.elapsed() < Duration::from_millis(300) + crate::WAIT_AGAIN_AFTER / 2,
+        "it heard the stop only at its next look: {:?}",
+        started.elapsed()
+    );
+    // Told as the stamp lands: the look answers "stamped", and it adopts
+    // nothing.
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let adopted = nothing(&told, &|| {
+        tell.send(true).unwrap();
+        true
+    });
+    assert_eq!(adopted, None);
 }
