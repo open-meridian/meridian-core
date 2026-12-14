@@ -695,6 +695,103 @@ mod tests {
         );
     }
 
+    /// review-b2-part1 F11: the window is counted from a write's send,
+    /// taken before it goes. Here the write takes four seconds (the layer
+    /// under this one stamps its own send four seconds on); two seconds
+    /// after it, six from the send, the held record is the record's, after
+    /// a head read.
+    #[test]
+    fn the_window_runs_from_a_writes_send_not_its_commit() {
+        use meridian_changes::held::{Bound, Shown};
+        use meridian_changes::token::Token;
+        use meridian_clock::{Clock, ManualClock};
+        const HELD: Token = Token {
+            generation: 1,
+            epoch: 5,
+        };
+        let clock = Arc::new(ManualClock::at(1_700_000_000_000_000_000));
+        let under = Arc::new(HotStore::new(Arc::new(MemoryStore::new()), DEFAULT_BYTES));
+        let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        under.held_to(Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            {
+                let (clock, slow) = (clock.clone(), slow.clone());
+                move || {
+                    if slow.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        clock.advance(4_000_000_000);
+                    }
+                    HELD
+                }
+            },
+            |held| Ok(Shown::of(HELD, held)),
+        ));
+        let hot = HotStore::new(under as Arc<dyn Store>, DEFAULT_BYTES);
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        hot.held_to(Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || HELD,
+            {
+                let reads = reads.clone();
+                move |_| {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err("the database does not answer".to_string())
+                }
+            },
+        ));
+        let id = minted(&hot, 1);
+        clock.advance(3_000_000_000);
+        slow.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            hot.write(record(&id, "S1", 2), 1, entry(&id, 2)).unwrap(),
+            Written::Stored
+        );
+        assert!(
+            !slow.load(std::sync::atomic::Ordering::SeqCst),
+            "the write took its time"
+        );
+        assert_eq!(hot.by_id(&id).unwrap().unwrap().version, 2);
+        clock.advance(2_000_000_000);
+        assert_eq!(hot.by_id(&id).unwrap().unwrap().version, 2);
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "six seconds from the send: the head read, then the record"
+        );
+    }
+
+    /// review-b2-part1 F3: a head showing a higher token past the bound
+    /// drops everything the writer holds, not only the record read: another
+    /// holds the seat. The record read is held again from the record.
+    #[test]
+    fn a_head_raised_past_the_bound_drops_every_record_held() {
+        use meridian_changes::held::{Bound, Shown};
+        use meridian_changes::token::Token;
+        use meridian_clock::{Clock, ManualClock};
+        let primary: Arc<dyn Store> = Arc::new(MemoryStore::new());
+        let hot = HotStore::new(Arc::clone(&primary), DEFAULT_BYTES);
+        let clock = Arc::new(ManualClock::at(1_700_000_000_000_000_000));
+        hot.held_to(Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || Token {
+                generation: 1,
+                epoch: 5,
+            },
+            |_| Ok(Shown::Higher),
+        ));
+        let (x, y) = (minted(&hot, 1), minted(&hot, 2));
+        hot.by_id(&x).unwrap();
+        hot.by_id(&y).unwrap();
+        assert_eq!(hot.held().0, 2, "both held");
+        // Another takes the seat and writes X.
+        primary.write(record(&x, "S1", 2), 1, entry(&x, 2)).unwrap();
+        clock.advance(6_000_000_000);
+        assert_eq!(hot.by_id(&x).unwrap().unwrap().version, 2, "the record's");
+        assert_eq!(hot.held().0, 1, "Y dropped with it; X held again");
+    }
+
     fn minted(store: &dyn Store, n: usize) -> String {
         let id = format!("LCL-{n:04}");
         let key = crate::store::IdentifierSet::new([Asked {

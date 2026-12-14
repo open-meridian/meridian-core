@@ -3224,3 +3224,36 @@ async fn the_window_runs_from_the_acts_send_not_its_commit() {
         "six seconds from the send: the head read, then the record"
     );
 }
+
+/// review-b2-part1 F3: a head showing a higher token past the bound drops
+/// every book the writer holds, not only the one read: another holds the
+/// seat. The book read is held again from the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_head_raised_past_the_bound_drops_every_book_held() {
+    let bus = Arc::new(Bus::single(
+        "operations-sample-1",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000)),
+    ));
+    let writer = Arc::new(crate::writer::Writer::new(
+        Arc::new(MemoryStore::new()),
+        bus.clone(),
+    ));
+    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
+    writer.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn meridian_clock::Clock>,
+            std::time::Duration::from_secs(6),
+            || HELD_TOKEN,
+            |_| Ok(meridian_changes::held::Shown::Higher),
+        ),
+    )));
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving(&bus);
+    open(&bus).await;
+    Store::book(writer.as_ref(), "ACC-2").unwrap();
+    assert_eq!(writer.held().0, 2, "both held");
+    clock.advance(6_000_000_000);
+    Store::book(writer.as_ref(), ACC).unwrap();
+    assert_eq!(writer.held().0, 1, "ACC-2 dropped with it; ACC held again");
+}

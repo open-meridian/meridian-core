@@ -1417,3 +1417,59 @@ fn a_commit_confirms_the_held_copy_with_its_database_silent() {
     assert_eq!(versions(&hot, &query).1, (true, "latest"));
     assert_eq!(hot.head_reads(), 0, "the commit confirmed it");
 }
+
+/// review-b2-part1 F11: the window is counted from the batch's send, taken
+/// before it goes. Here the commit takes four seconds (the layer under this
+/// one stamps its own send four seconds on); two seconds after it, six from
+/// the send, the held copy is the record's, after a head read.
+#[test]
+fn the_window_runs_from_the_batchs_send_not_its_commit() {
+    let clock = Arc::new(ManualClock::at(NOW));
+    let under = HotStore::new(Arc::new(MemoryStore::new()), Bounds::DEFAULT);
+    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    under.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            {
+                let (clock, slow) = (clock.clone(), slow.clone());
+                move || {
+                    if slow.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        clock.advance(4_000_000_000);
+                    }
+                    HELD
+                }
+            },
+            |held| Ok(meridian_changes::held::Shown::of(HELD, held)),
+        ),
+    )));
+    let hot = HotStore::new(under as Arc<dyn Store>, Bounds::DEFAULT);
+    hot.held_to(Arc::new(meridian_changes::held::Seat::one(
+        meridian_changes::held::Bound::new(
+            clock.clone() as Arc<dyn Clock>,
+            std::time::Duration::from_secs(6),
+            || HELD,
+            |_| Err("the database does not answer".to_string()),
+        ),
+    )));
+    let query = latest_quote(BTC);
+    hot.record(LIVE, vec![quote_of(BTC, "a", NOW, "100")], NOW)
+        .unwrap();
+    assert_eq!(versions(&hot, &query).1, (false, "record"), "not held yet");
+    hot.load_wanted();
+    clock.advance(3_000_000_000);
+    slow.store(true, std::sync::atomic::Ordering::SeqCst);
+    hot.record(LIVE, vec![quote_of(BTC, "b", NOW + 1, "101")], NOW + 1)
+        .unwrap();
+    assert!(
+        !slow.load(std::sync::atomic::Ordering::SeqCst),
+        "the commit took its time"
+    );
+    clock.advance(2_000_000_000);
+    assert_eq!(versions(&hot, &query).1, (false, "record"));
+    assert_eq!(
+        hot.head_reads(),
+        1,
+        "six seconds from the send: the head read, then the record"
+    );
+}
