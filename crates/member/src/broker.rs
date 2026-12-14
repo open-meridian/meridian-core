@@ -148,6 +148,28 @@ pub fn answer_grants(contract: &Contract, instances: &[Instance], users: &mut [U
 /// to the datasets it is entitled to alone (contract v18, W10.1).
 const DATASET: &str = "{dataset}";
 
+/// A request row's grant in the six-token form (M5 4.1, 4.2): published
+/// under `sender` alone -- the credential's own name, or for the runtime's
+/// shared credential each of its components' (Q2, condition 1) -- to any
+/// owner; heard from any sender, to any owner. Exact-length with `*`, never
+/// `>`. Every other row as it is.
+fn sent_as(topic: String, sender: &str) -> String {
+    if meridian_bus::routing::takes_tail(&topic) {
+        format!("{topic}.{sender}.*")
+    } else {
+        topic
+    }
+}
+
+/// [`sent_as`]'s subscribe side: every sender, every owner.
+fn heard_from_any(topic: String) -> String {
+    if meridian_bus::routing::takes_tail(&topic) {
+        format!("{topic}.*.*")
+    } else {
+        topic
+    }
+}
+
 /// The internal rows a credential holding `components` takes
 /// ([`tables::INTERNAL`]): published where its rows name one of them as
 /// publisher or also granted, subscribed where as subscriber or also
@@ -158,11 +180,17 @@ fn internal_subjects(components: &[&str]) -> (Vec<String>, Vec<String>) {
     let holds = |names: &[&str]| names.iter().any(|name| components.contains(name));
     let (mut publish, mut subscribe) = (Vec::new(), Vec::new());
     for row in &tables::INTERNAL {
-        if holds(row.publisher) || holds(row.also_granted) {
-            publish.push(row.topic.to_string());
+        for name in components
+            .iter()
+            .filter(|name| row.publisher.contains(name) || row.also_granted.contains(name))
+        {
+            let granted = sent_as(row.topic.to_string(), name);
+            if !publish.contains(&granted) {
+                publish.push(granted);
+            }
         }
         if holds(row.subscriber) || holds(row.also_granted) {
-            subscribe.push(row.topic.to_string());
+            subscribe.push(heard_from_any(row.topic.to_string()));
         }
     }
     (publish, subscribe)
@@ -319,14 +347,30 @@ fn scoped(pattern: &str, instance_id: &str, roles: &[String]) -> String {
     pattern.to_string()
 }
 
-/// A component's topics, in the broker's grammar.
-fn component_subjects(contract: &Contract, names: &[&str]) -> (Vec<String>, Vec<String>) {
+/// A component's topics, in the broker's grammar: each request it sends
+/// under its own name, or `sender` where its credential is an instance's.
+fn component_subjects(
+    contract: &Contract,
+    names: &[&str],
+    sender: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
     let mut publish = BTreeSet::new();
     let mut subscribe = BTreeSet::new();
     for name in names {
         let grants = contract.component(name);
-        publish.extend(grants.publish.iter().map(|topic| subject(topic)));
-        subscribe.extend(grants.subscribe.iter().map(|topic| subject(topic)));
+        let named = sender.unwrap_or(name);
+        publish.extend(
+            grants
+                .publish
+                .iter()
+                .map(|topic| sent_as(subject(topic), named)),
+        );
+        subscribe.extend(
+            grants
+                .subscribe
+                .iter()
+                .map(|topic| heard_from_any(subject(topic))),
+        );
     }
     (
         publish.into_iter().collect(),
@@ -361,7 +405,10 @@ pub fn permissions_entitled(
     let mut publish = BTreeSet::new();
     let mut subscribe = BTreeSet::new();
     for topic in granted.publish.iter().chain(&sidecar.publish) {
-        publish.insert(subject(&scoped(topic, instance_id, roles)));
+        publish.insert(sent_as(
+            subject(&scoped(topic, instance_id, roles)),
+            instance_id,
+        ));
     }
     // A data plugin's rows go by the lake's write-ahead stream in `ha`: on
     // its own instance's subjects alone, so it writes no other's datasets.
@@ -379,11 +426,11 @@ pub fn permissions_entitled(
     for topic in granted.subscribe.iter().chain(&sidecar.subscribe) {
         if topic.contains(DATASET) {
             for dataset in datasets.iter().filter(|d| dataset_reads(d)) {
-                subscribe.insert(subject(&topic.replace(DATASET, dataset)));
+                subscribe.insert(heard_from_any(subject(&topic.replace(DATASET, dataset))));
             }
             continue;
         }
-        subscribe.insert(subject(topic));
+        subscribe.insert(heard_from_any(subject(topic)));
     }
     Ok((
         publish.into_iter().collect(),
@@ -415,7 +462,7 @@ pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, S
     let mut users = Vec::new();
 
     for component in tables::OWN_CREDENTIAL {
-        let (mut publish, mut subscribe) = component_subjects(contract, &[component]);
+        let (mut publish, mut subscribe) = component_subjects(contract, &[component], None);
         if publish.is_empty() && subscribe.is_empty() {
             continue;
         }
@@ -434,8 +481,10 @@ pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, S
         });
     }
 
+    // INTERIM(v32): the runtime's shared credential may send a request under any of its four components' sender segments (lake, bor, conductor, street), so a store's sender check does not hold between those four, and it may name any client and scope on the analytics relay, until v32.8 splits the credential (M5 3.2)
     let runtime = tables::RUNTIME_CREDENTIAL;
-    let (mut publish, mut subscribe) = component_subjects(contract, &tables::RUNTIME_COMPONENTS);
+    let (mut publish, mut subscribe) =
+        component_subjects(contract, &tables::RUNTIME_COMPONENTS, None);
     let (internal_published, internal_subscribed) = internal_subjects(&tables::RUNTIME_COMPONENTS);
     publish.extend(internal_published);
     subscribe.extend(internal_subscribed);
@@ -497,7 +546,8 @@ pub fn instance_user(
                      contract does not have"
                 ));
             }
-            let (publish, subscribe) = component_subjects(contract, &[component]);
+            let (publish, subscribe) =
+                component_subjects(contract, &[component], Some(instance_id));
             (
                 publish,
                 subscribe,
