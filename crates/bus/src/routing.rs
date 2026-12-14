@@ -1,0 +1,619 @@
+//! The asker's routing (M5 sections 4.1, 4.2, 5.1, 5.2, 5.4): one module,
+//! the same for every asker's bus, a sidecar's and a component's.
+//!
+//! - **The subject.** A request subject is its topic with two tokens the
+//!   bus adds, `.<sender>.<owner>`: six tokens always (4.1). The sender is
+//!   the bus's own name; the owner is copied from the owner map, and `any`
+//!   is the only value an asker writes itself (4.2).
+//! - **The owner map** ([`OwnerMap`]): an entry per item, corrected only
+//!   upward by token (5.1). Operational state, overwritten in place.
+//! - **The routing key** ([`Key`]): each request row's, from the generated
+//!   [`crate::bus_tables::REQUESTS`], read as one of M5 5.2's four forms.
+//! - **The retry rule** ([`Retry`]): one re-route; a lower named token
+//!   changes nothing; "no responders" held at [`HOLD_EVERY`] to the deadline
+//!   less [`crate::constants::ANSWER_BACK`], not counted; no answer is "not
+//!   known" (5.4).
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::RwLock;
+use std::time::Duration;
+
+use meridian_domain::v1::OwnerMapEntry;
+use meridian_pb::v1::{OwnershipFacts, RoutedToken};
+
+use crate::bus_tables::REQUESTS;
+
+/// The owner value every member of a component serves: a request about no
+/// owned item (4.2).
+pub const ANY: &str = "any";
+
+/// The longest an owner segment may be (4.2).
+pub const OWNER_MOST: usize = 32;
+
+/// How often a request whose owner nobody serves right now is asked again
+/// (5.4, "no responders"), until its deadline less `ANSWER_BACK`: a product
+/// constant, no setting (1047).
+// INTERIM(v32): the interval is not derived from the takeover bound as M5 5.4 asks; set equal to ANSWER_BACK until the coordinator states the derivation (part 2a's question 1)
+pub const HOLD_EVERY: Duration = Duration::from_millis(250);
+
+/// Writer group `n`'s writer: writes, and reads that must see its own acts.
+pub fn writer(group: u32) -> String {
+    format!("g{group}")
+}
+
+/// Any member serving reads from writer group `n`'s database.
+pub fn readers(group: u32) -> String {
+    format!("r{group}")
+}
+
+/// Whether `segment` may stand as an owner segment: `[a-z0-9-]`, one to
+/// [`OWNER_MOST`] characters (4.2).
+pub fn is_owner(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= OWNER_MOST
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `segment` may stand as a sender: one token, no dots, no
+/// wildcard (4.1).
+pub fn is_sender(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'.' | b'*' | b'>'))
+}
+
+/// The internal request rows that take both tail tokens (4.3): a store's
+/// change-log read, and until part 4 deletes them the hand-on rows.
+const INTERNAL_REQUESTS: [&str; 4] = ["read-changes", "command", "record", "read-from-writer"];
+
+/// Whether a request on `topic` takes the tail (4.1, 4.3): a command or a
+/// query, `platform.<domain>.<kind>.<action>`, and the internal request
+/// rows that take both segments. Every other row keeps its subject as it is
+/// (an event; `raise-shard.{group}` and `standing.{member}` until their
+/// part).
+pub fn takes_tail(topic: &str) -> bool {
+    let segments: Vec<&str> = topic.split('.').collect();
+    match segments.as_slice() {
+        ["platform", _, "command" | "query", _] => true,
+        ["platform", _, "internal", action] => INTERNAL_REQUESTS.contains(action),
+        _ => false,
+    }
+}
+
+/// The subject a request on `topic` is sent on: six tokens,
+/// `<topic>.<sender>.<owner>`, where its topic takes the tail; its topic
+/// otherwise. Refused where either segment could not stand.
+pub fn request_subject(topic: &str, sender: &str, owner: &str) -> Result<String, String> {
+    if !takes_tail(topic) {
+        return Ok(topic.to_string());
+    }
+    if !is_sender(sender) {
+        return Err(format!("{sender:?} cannot stand as a sender segment"));
+    }
+    if !is_owner(owner) {
+        return Err(format!("{owner:?} cannot stand as an owner segment"));
+    }
+    Ok(format!("{topic}.{sender}.{owner}"))
+}
+
+/// The subject a member serves `topic` on for the owner value `owner`:
+/// every sender, that owner (4.2); its topic where it takes no tail.
+pub fn served_subject(topic: &str, owner: &str) -> String {
+    if takes_tail(topic) {
+        format!("{topic}.*.{owner}")
+    } else {
+        topic.to_string()
+    }
+}
+
+/// An ownership token: `generation` then `epoch`, compared in that order
+/// (M2 3.1). Both 0 is no token.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Token {
+    pub generation: u32,
+    pub epoch: u64,
+}
+
+impl Token {
+    pub fn new(generation: u32, epoch: u64) -> Self {
+        Self { generation, epoch }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.generation == 0 && self.epoch == 0
+    }
+
+    /// The token as it is stamped on a request for `item` (M2 section 5
+    /// rule 2): `routed_tokens`.
+    pub fn routed(&self, item: &str) -> RoutedToken {
+        RoutedToken {
+            generation: self.generation,
+            epoch: self.epoch,
+            item: item.to_string(),
+        }
+    }
+}
+
+/// One item's owner, as the map holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    /// Its owner segment, copied from the record: `g<n>`.
+    pub segment: String,
+    pub token: Token,
+    /// The map position this entry was read at.
+    pub map_position: u64,
+}
+
+/// What [`OwnerMap::correct`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Corrected {
+    /// Taken: the entry was absent, or its token below the one named.
+    Raised,
+    /// Left: the token named is not above the entry's (5.1).
+    Unchanged,
+}
+
+/// The owner map an asker holds (5.1): seats, assignments, ranges and
+/// accounts, by store. Corrected only upward by token; overwritten in
+/// place, no record.
+#[derive(Default)]
+pub struct OwnerMap {
+    held: RwLock<Held>,
+    /// Told whenever an entry changes: a request held for "no responders"
+    /// asks again at once (5.4).
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct Held {
+    /// By (store, item): a partition, `control`, a lake range.
+    items: HashMap<(String, String), Owner>,
+    /// By (store, account): looked up on a miss, never listed (5.1).
+    accounts: HashMap<(String, String), Owner>,
+    /// The highest map position read.
+    position: u64,
+}
+
+impl OwnerMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take `entries` read at `position` (a `ReadOwnerMap` reply, or a
+    /// seed from the record's seats and the stores' views until part 3
+    /// serves the map): each corrected upward by token.
+    pub fn seed(&self, entries: &[OwnerMapEntry], position: u64) {
+        for entry in entries {
+            self.correct(
+                &entry.store,
+                &entry.item,
+                &entry.owner_segment,
+                Token::new(entry.generation, entry.epoch),
+                entry.map_position.max(position),
+            );
+        }
+        let mut held = self.held.write().expect("owner map poisoned");
+        held.position = held.position.max(position);
+    }
+
+    /// An account's owner, looked up or seeded, corrected as an item is.
+    pub fn seed_account(&self, store: &str, account: &str, owner: Owner) {
+        let mut held = self.held.write().expect("owner map poisoned");
+        let key = (store.to_string(), account.to_string());
+        if raised(held.accounts.get(&key), owner.token) {
+            held.position = held.position.max(owner.map_position);
+            held.accounts.insert(key, owner);
+            drop(held);
+            self.changed.notify_waiters();
+        }
+    }
+
+    /// `item`'s owner in `store`, where the map holds one.
+    pub fn item(&self, store: &str, item: &str) -> Option<Owner> {
+        let held = self.held.read().expect("owner map poisoned");
+        held.items
+            .get(&(store.to_string(), item.to_string()))
+            .cloned()
+    }
+
+    /// `account`'s owner in `store`, where the map holds one.
+    pub fn account(&self, store: &str, account: &str) -> Option<Owner> {
+        let held = self.held.read().expect("owner map poisoned");
+        held.accounts
+            .get(&(store.to_string(), account.to_string()))
+            .cloned()
+    }
+
+    /// The owner segments of `store`'s items: every group a read over all
+    /// owners is sent to once (5.2, "every owner").
+    pub fn owners(&self, store: &str) -> BTreeSet<String> {
+        let held = self.held.read().expect("owner map poisoned");
+        held.items
+            .iter()
+            .filter(|((held_store, _), _)| held_store == store)
+            .map(|(_, owner)| owner.segment.clone())
+            .collect()
+    }
+
+    /// The highest map position this map has read.
+    pub fn position(&self) -> u64 {
+        self.held.read().expect("owner map poisoned").position
+    }
+
+    /// Correct `item`'s entry from a refusal's facts or the feed: taken only
+    /// where it names a token above the entry's, or the map holds none
+    /// (5.1). A lower or equal token changes nothing.
+    pub fn correct(
+        &self,
+        store: &str,
+        item: &str,
+        segment: &str,
+        token: Token,
+        map_position: u64,
+    ) -> Corrected {
+        if !is_owner(segment) {
+            return Corrected::Unchanged;
+        }
+        let mut held = self.held.write().expect("owner map poisoned");
+        let key = (store.to_string(), item.to_string());
+        let target = if held.accounts.contains_key(&key) && !held.items.contains_key(&key) {
+            &mut held.accounts
+        } else {
+            &mut held.items
+        };
+        if !raised(target.get(&key), token) {
+            return Corrected::Unchanged;
+        }
+        target.insert(
+            key,
+            Owner {
+                segment: segment.to_string(),
+                token,
+                map_position,
+            },
+        );
+        held.position = held.position.max(map_position);
+        drop(held);
+        self.changed.notify_waiters();
+        Corrected::Raised
+    }
+
+    /// Wait for the next change of any entry.
+    pub async fn changed(&self) {
+        self.changed.notified().await;
+    }
+}
+
+/// Whether `token` is taken over `held` (5.1: only upward).
+fn raised(held: Option<&Owner>, token: Token) -> bool {
+    match held {
+        None => !token.is_none(),
+        Some(held) => token > held.token,
+    }
+}
+
+/// A request row's routing key (5.2), read from the generated table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    /// One item, named by a field of the request: a book act's account.
+    Field(&'static str),
+    /// One item: the sending instance's own kept-state range (4.4).
+    SenderInstance,
+    /// One item: the store's control partition.
+    Control,
+    /// One item: the account the request names, else the control partition.
+    AccountElseControl,
+    /// Several items: a lake write, split by the asker, one request per
+    /// owner.
+    SeveralItems,
+    /// Every owner: once to each group's readers, assembled.
+    EveryOwner,
+    /// None: a take, a list, a catalogue read, addressed `any`.
+    None,
+}
+
+/// M5 5.2's four forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    OneItem,
+    SeveralItems,
+    EveryOwner,
+    None,
+}
+
+impl Key {
+    /// Its routing key as the table writes it.
+    pub fn parse(said: &'static str) -> Option<Self> {
+        Some(match said {
+            "one-item:sender-instance" => Key::SenderInstance,
+            "partition:control" => Key::Control,
+            "account:~control" => Key::AccountElseControl,
+            "several-items" => Key::SeveralItems,
+            "every-owner" => Key::EveryOwner,
+            "none" => Key::None,
+            _ => Key::Field(said.strip_prefix("one-item:")?),
+        })
+    }
+
+    /// Which of the four forms it is.
+    pub fn form(self) -> Form {
+        match self {
+            Key::Field(_) | Key::SenderInstance | Key::Control | Key::AccountElseControl => {
+                Form::OneItem
+            }
+            Key::SeveralItems => Form::SeveralItems,
+            Key::EveryOwner => Form::EveryOwner,
+            Key::None => Form::None,
+        }
+    }
+}
+
+/// Who a row is answered by (the table's `owner_form`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answerer {
+    /// `g<n>`: the item's writer.
+    Writer,
+    /// `r<n>`: any member serving reads from the item's database.
+    Readers,
+    /// `any`.
+    Any,
+}
+
+/// A request row as the asker routes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Row {
+    /// Its store: the component that serves it.
+    pub store: &'static str,
+    pub key: Key,
+    pub answerer: Answerer,
+}
+
+/// `topic`'s row, where the contract has one.
+pub fn row(topic: &str) -> Option<Row> {
+    let request = REQUESTS.iter().find(|request| request.topic == topic)?;
+    Some(Row {
+        store: request.queue_group?,
+        key: Key::parse(request.routing_key)?,
+        answerer: match request.owner_form {
+            "g<n>" => Answerer::Writer,
+            "r<n>" => Answerer::Readers,
+            _ => Answerer::Any,
+        },
+    })
+}
+
+/// The segment a row answered by `answerer` addresses, for an item whose
+/// map entry names `owner`: the entry's own for a writer, its group's
+/// readers for a read.
+// INTERIM(v32): the asker reads `r<n>` off the entry's `g<n>`, where M5 4.2 says an asker never parses a segment; until the map carries a read segment beside the writer's (part 2a's question 2)
+pub fn addressed(answerer: Answerer, owner: &Owner) -> String {
+    match answerer {
+        Answerer::Writer => owner.segment.clone(),
+        Answerer::Readers => match owner.segment.strip_prefix('g') {
+            Some(group) if group.bytes().all(|b| b.is_ascii_digit()) => format!("r{group}"),
+            _ => owner.segment.clone(),
+        },
+        Answerer::Any => ANY.to_string(),
+    }
+}
+
+/// Where one request goes: its owner segment, and the token stamped for
+/// its item (M2 section 5 rule 2), none where it is addressed `any`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Address {
+    pub owner: String,
+    pub routed: Option<RoutedToken>,
+}
+
+impl Address {
+    pub fn any() -> Self {
+        Self {
+            owner: ANY.to_string(),
+            routed: None,
+        }
+    }
+}
+
+/// The address of a one-item request for `item` of `row`'s store: its
+/// owner from the map and its token; `any` where the map holds none.
+// INTERIM(v32): an item the map holds no entry for is addressed `any`, served with the hand-on, until part 3 serves the map and an account is looked up on a miss (M5 5.1)
+pub fn address(map: &OwnerMap, row: &Row, item: &str, account: bool) -> Address {
+    if row.answerer == Answerer::Any {
+        return Address::any();
+    }
+    let owner = if account {
+        map.account(row.store, item)
+    } else {
+        map.item(row.store, item)
+    };
+    match owner {
+        Some(owner) => Address {
+            owner: addressed(row.answerer, &owner),
+            routed: Some(owner.token.routed(item)),
+        },
+        None => Address::any(),
+    }
+}
+
+/// The addresses a read over every owner of `row`'s store is sent to: once
+/// to each group's readers (5.2), `any` where the map holds none.
+pub fn every_owner(map: &OwnerMap, row: &Row) -> Vec<Address> {
+    let owners = map.owners(row.store);
+    if owners.is_empty() {
+        return vec![Address::any()];
+    }
+    owners
+        .iter()
+        .map(|segment| Address {
+            owner: addressed(
+                row.answerer,
+                &Owner {
+                    segment: segment.clone(),
+                    token: Token::default(),
+                    map_position: 0,
+                },
+            ),
+            routed: None,
+        })
+        .collect()
+}
+
+/// `items` split by owner (5.2 point 4): one part per owner, each holding
+/// the indices of its items in order, the owner's address and each item's
+/// routed token. Items the map holds no entry for go together, `any`.
+pub fn split(map: &OwnerMap, row: &Row, items: &[String]) -> Vec<(Address, Vec<usize>)> {
+    let mut parts: Vec<(Address, Vec<usize>)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let one = address(map, row, item, false);
+        match parts.iter_mut().find(|(held, _)| held.owner == one.owner) {
+            Some((held, indices)) => {
+                indices.push(index);
+                if let (Some(routed), None) = (&one.routed, &held.routed) {
+                    held.routed = Some(routed.clone());
+                }
+            }
+            None => parts.push((one, vec![index])),
+        }
+    }
+    parts
+}
+
+/// What an attempt's answer was, as the retry rule reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// An answer, or a refusal not about ownership: returned.
+    Final,
+    /// "not the owner" or "fenced", with the facts where it carries them.
+    Ownership(Option<OwnershipFacts>),
+    /// Nobody holds the owner segment asked right now.
+    NoResponders,
+    /// No answer by the deadline: "not known".
+    NotKnown,
+}
+
+/// What to do next with a request (5.4).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Next {
+    /// Return what was heard.
+    Return,
+    /// Send again, to this address.
+    Send(Address),
+    /// Ask again at [`HOLD_EVERY`], or when the map changes.
+    Hold,
+    /// The second ownership refusal: `UNAVAILABLE`, retry-after 1, with
+    /// the reason and the facts.
+    Unavailable,
+}
+
+/// One request's retry state (5.4): whether its one re-route is spent.
+#[derive(Debug, Default)]
+pub struct Retry {
+    rerouted: bool,
+}
+
+impl Retry {
+    /// What to do after `heard`, for an attempt on `item` of `store` sent
+    /// to `sent`, the map corrected from the facts upward by token. `row`
+    /// says which segment a named owner is addressed by.
+    pub fn after(
+        &mut self,
+        heard: &Heard,
+        map: &OwnerMap,
+        row: &Row,
+        item: &str,
+        sent: &Address,
+    ) -> Next {
+        match heard {
+            Heard::Final | Heard::NotKnown => Next::Return,
+            // Nothing was delivered, so nothing can double: not counted.
+            Heard::NoResponders if sent.owner != ANY => Next::Hold,
+            Heard::NoResponders => Next::Return,
+            Heard::Ownership(_) if self.rerouted => Next::Unavailable,
+            Heard::Ownership(facts) => {
+                self.rerouted = true;
+                let named = facts
+                    .as_ref()
+                    .filter(|facts| is_owner(&facts.owner_segment))
+                    .map(|facts| {
+                        (
+                            facts.owner_segment.clone(),
+                            Token::new(facts.owner_generation, facts.owner_epoch),
+                            facts.map_position,
+                        )
+                    });
+                let mapped = map.item(row.store, item);
+                if let Some((segment, token, position)) = named {
+                    let lower = mapped.as_ref().is_some_and(|held| token < held.token);
+                    if !lower {
+                        // Not lower: the map corrected where it is above,
+                        // and the named owner asked once. An equal token
+                        // naming another segment is a reader naming its
+                        // writer, followed the same.
+                        map.correct(row.store, item, &segment, token, position);
+                        let owner = Owner {
+                            segment,
+                            token,
+                            map_position: position,
+                        };
+                        return Next::Send(Address {
+                            owner: owner.segment.clone(),
+                            routed: Some(owner.token.routed(item)),
+                        });
+                    }
+                }
+                // A lower token, or no owner named: the map unchanged, and
+                // the owner it names asked once.
+                Next::Send(match mapped {
+                    Some(owner) => Address {
+                        owner: addressed(row.answerer, &owner),
+                        routed: Some(owner.token.routed(item)),
+                    },
+                    None => sent.clone(),
+                })
+            }
+        }
+    }
+}
+
+/// How much of `wait` a held request may spend asking again: its deadline
+/// less the time its answer needs to get back (5.4).
+pub fn hold_budget(wait: Duration) -> Duration {
+    let back = Duration::from_nanos(crate::constants::ANSWER_BACK.max(0) as u64);
+    wait.saturating_sub(back)
+}
+
+/// Whether a refusal's detail is about ownership (5.3, 5.4): "not the
+/// owner" by its reason, or "fenced" by its value or its words' prefix
+/// (contract 32's `REFUSAL_REASON_WRITER_FENCED`, row 20, once pinned; until
+/// then by its words, Q3). The one place a fence is known. A shard's fence
+/// is never one: its receiver stands down (`SHARD_FENCED`, 5.4).
+pub fn is_ownership_refusal(detail: &str) -> bool {
+    use meridian_pb::v1::RefusalReason;
+    let fenced = |words: &str| words.starts_with(FENCED) && !words.starts_with(SHARD_FENCED);
+    if let Some((reason, _)) = crate::backend::read_refusal(detail) {
+        return reason == RefusalReason::NotTheOwner as i32 || reason == WRITER_FENCED;
+    }
+    if let Some((status, _, words)) = crate::backend::read_refusal_status(detail) {
+        return status == crate::backend::RefusalStatus::Unavailable && fenced(words);
+    }
+    fenced(detail)
+}
+
+/// The words a fenced writer's refusal begins with (M2 3.4).
+pub const FENCED: &str = "fenced:";
+
+/// The words a shard's fence begins with (`meridian_changes::shard_fence`):
+/// never an ownership refusal.
+const SHARD_FENCED: &str = "fenced: this shard's";
+
+/// Contract 32's `REFUSAL_REASON_WRITER_FENCED` (row 20), read here before
+/// the pin carries it, so a member that sends it is understood the day it
+/// does.
+const WRITER_FENCED: i32 = 59;
+
+#[cfg(test)]
+#[path = "routing/tests.rs"]
+mod tests;
