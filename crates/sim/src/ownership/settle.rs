@@ -1,0 +1,130 @@
+//! I8's continuation: from any state, the protocol run on with no new
+//! fault, and its end.
+
+use super::*;
+
+/// Its step bound, and the epochs it may mint past the scope's ceiling (a
+/// seat per group, a switch, a re-take after a fence).
+const SETTLE_STEPS: usize = 64;
+const SETTLE_EPOCHS: u8 = 8;
+
+impl Ownership {
+    /// I8's "once its crashes are over": the protocol run on from `w` with
+    /// no new fault. Silences end, the generation is raised, read backs and
+    /// feed reads answered, reconcile run, a seat no member believes it
+    /// holds taken by a member at fitting counts, a stale-shape member
+    /// replaced by the rollout (6.6), each held item served, the source let
+    /// go and the move switched; a move nothing else ends is aborted. Each
+    /// step is the first of these that changes anything; a bounded run.
+    pub(super) fn settle(&self, w: &World) -> World {
+        let free = Ownership {
+            design: self.design,
+            scope: Scope {
+                epochs: self.scope.epochs + SETTLE_EPOCHS,
+                ..self.scope
+            },
+        };
+        let mut w = w.clone();
+        w.left.takes = u8::MAX;
+        w.left.crashes = u8::MAX;
+        let mut steps = vec![
+            Action::CtlBack,
+            Action::DbBack(0),
+            Action::DbBack(1),
+            Action::RaiseGeneration,
+        ];
+        for m in 0..MEMBERS as u8 {
+            steps.push(Action::ReadBack(m));
+            steps.push(Action::Learn(m));
+        }
+        for item in 0..ITEMS as u8 {
+            steps.push(Action::Reconcile(item));
+        }
+        for m in 0..MEMBERS as u8 {
+            for db in 0..DBS as u8 {
+                steps.push(Action::Serve(m, db));
+            }
+        }
+        for m in 0..MEMBERS as u8 {
+            for item in 0..ITEMS as u8 {
+                steps.push(Action::LetGo(m, item));
+            }
+        }
+        for m in 0..MEMBERS as u8 {
+            for item in 0..ITEMS as u8 {
+                steps.push(Action::Switch(m, item, Outcome::Won));
+            }
+        }
+        for _ in 0..SETTLE_STEPS {
+            let next = steps
+                .iter()
+                .find_map(|&a| free.next_state(&w, a))
+                .or_else(|| free.replace_stale(&w))
+                .or_else(|| free.take_free_seat(&w))
+                .or_else(|| {
+                    let moving =
+                        (0..ITEMS as u8).find(|&i| w.record.items[i as usize].row != Row::Open)?;
+                    (0..MEMBERS as u8)
+                        .find_map(|m| free.next_state(&w, Action::Abort(m, moving, Outcome::Won)))
+                });
+            match next {
+                Some(next) => w = next,
+                None => break,
+            }
+        }
+        w
+    }
+
+    /// 6.6: a member at counts neither current nor target, holding nothing,
+    /// replaced by the rollout at the counts it is rolling to.
+    fn replace_stale(&self, w: &World) -> Option<World> {
+        let shape = w.record.shape;
+        let counts = shape.target.unwrap_or(shape.current);
+        (0..MEMBERS).find_map(|m| {
+            let x = &w.members[m];
+            let stale = x.counts != shape.current && Some(x.counts) != shape.target;
+            (stale && x.seats == 0 && x.pending.is_none())
+                .then(|| self.next_state(w, Action::Crash(m as u8, counts)))
+                .flatten()
+        })
+    }
+
+    /// A seat no member believes it holds, nor waits to read back, taken
+    /// (read, then won) by the first member at counts that fit it.
+    fn take_free_seat(&self, w: &World) -> Option<World> {
+        let shape = w.record.shape;
+        (0..GROUPS as u8).find_map(|g| {
+            let claimed = w
+                .members
+                .iter()
+                .any(|x| x.seats & (1 << g) != 0 || x.pending == Some(g));
+            if claimed {
+                return None;
+            }
+            (0..MEMBERS as u8).find_map(|m| {
+                let counts = w.members[m as usize].counts;
+                let fits = (counts == shape.current && g < shape.current)
+                    || (shape.target == Some(counts) && g < counts);
+                if !fits || w.members[m as usize].pending.is_some() {
+                    return None;
+                }
+                let read = self
+                    .next_state(w, Action::ReadSeat(m, g))
+                    .unwrap_or_else(|| w.clone());
+                self.next_state(&read, Action::TakeSeat(m, g, Outcome::Won))
+            })
+        })
+    }
+
+    /// I8's end: each item has one open head where the record names it, or
+    /// reconcile holds it, named.
+    pub(super) fn ended(w: &World) -> bool {
+        (0..ITEMS).all(|item| {
+            let opens: Vec<usize> = (0..DBS)
+                .filter(|&d| w.dbs[d].heads[item].state == State::Open)
+                .collect();
+            let a = w.record.items[item];
+            (a.row == Row::Open && opens == [a.db as usize]) || w.ghost.named & (1 << item) != 0
+        })
+    }
+}

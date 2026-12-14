@@ -1,0 +1,1390 @@
+//! The exhaustive `ownership` model (M2 7.3; roadmap v32 item 1): every
+//! interleaving of the record's and the stores' actions, within each
+//! scope's bounds, checked breadth first by stateright.
+//!
+//! Read from meridian-design main at fb4caccc,
+//! `spec/ownership-is-one-record.md` (M2): 2.2 and 2.3 (the rows; one
+//! sequence mints every epoch; a compare-and-set won, refused or not
+//! known; an item's token computed by the record in one statement), 3.3
+//! (the store's compare, `let-go`, the held-state check), 4.1 (the eager
+//! raise and read per database), 4.2 (intent, let go, switch, open, abort),
+//! 4.3 (the shape number, the target, the hand-over, a stale-shape member),
+//! 4.6 (a store database on a new timeline re-taken through the record),
+//! 4.7 (a restore: the generation above the floor kept outside, holders
+//! cleared, every head stamped, reconcile), 6.4 (the control database on a
+//! new timeline), and 7.1 to 7.3 (the invariants, the planted variants and
+//! the exhaustive world). It models the design, not the code.
+//!
+//! The world (7.3): two members, two writer groups, two store databases
+//! and the control database, two items. The Lease is an input that can lie
+//! (7.4): any member may read a seat and try its compare-and-set at any
+//! time. The mover is whichever member believes it holds group 0's seat.
+//! A member's act decides from the folds of every item it serves (a
+//! group-wide act, E5), and commits on one of them.
+//!
+//! Actions: a seat's read and its compare-and-set (won, refused, not
+//! known), the read back after not known, the feed read, the raise and read
+//! per database, a commit, the move's intent, let-go, switch, open and
+//! abort (each compare-and-set won or not known), a crash and restart at
+//! any counts, a store or control database silent and back, the control
+//! database's failover with its tail lost, the generation raise of 6.4,
+//! reconcile, a backup and a restore, a store database on a new timeline,
+//! a shape target written and handed over. Each scope bounds them
+//! ([`Scope`]); within the bounds every interleaving is checked.
+//!
+//! Checked on every state (7.1; each property names its invariant):
+//! - I1: at each head, runs of tokens strictly increasing (a token's run is
+//!   one holder's); the record's token for an item at or above every token
+//!   its heads hold, while the record answers;
+//! - I2: no member presents a token above every token the record has
+//!   answered for the item;
+//! - I3: no two members answered the same token for one item;
+//! - I5: the shape number never goes down within a generation; no item's
+//!   seat holder at counts neither current nor target; no head of an item
+//!   ever takes a token the record did not answer for it (raises = change
+//!   rows);
+//! - I7: every acknowledged commit is in the chain of the head the record
+//!   names, once that head is open;
+//! - I8: never two open heads for an item; and from every state, the
+//!   protocol run on with no new fault (`settle`: silences over, seats no
+//!   member holds re-taken, the move let go and switched or else aborted)
+//!   ends with one open head per item, where the record names it, or the
+//!   item held unserved by reconcile, named. stateright's `eventually` is
+//!   not used: its own docs give false negatives where paths join;
+//! - I9: after a restore or a 6.4 raise, no commit admitted under a
+//!   generation below the one it must write (the checker keeps that number
+//!   itself);
+//! - I10: at a new generation, no item served under it before its row has
+//!   passed reconcile at it (the checker keeps each item's last pass);
+//! - E2: a member the record names as an item's holder never decides from
+//!   a fold missing an acknowledged commit.
+//!
+//! Planted variants (7.2), each red where the tests say ([`Design`]).
+//!
+//! Readings for the model's review: where M2's text, read literally, is
+//! red or not checked. The red ones are tests of their own (`known_readings`
+//! in tests.rs): every other invariant green, the named one red.
+//! - I9 is red on M2's own 6.4 (`control commit`). A 6.4 raise stamps
+//!   nothing (4.7 step 3a: "no store database went back"), so a member
+//!   holding an old-generation token commits on until the re-take raises
+//!   each head; 4.7 step 4's refusal rests on the stamp.
+//! - I5 is red on 4.3's cancel (`shape`): a target-count member takes a
+//!   seat of the target shape (step 5), the rollback writes the old counts
+//!   as the new target (step 3), and it owns that seat's items at counts
+//!   neither current nor target until the rollout replaces it (6.6).
+//! - I8 is red on a lowering (`shape`, 4.3 step 8; tolerant only, 4.3 step
+//!   2): the group that goes was handed an item and its last current-count
+//!   member restarted at the target counts; no member may take that seat
+//!   (step 5), and the item's head is never opened again.
+//! - Between a control-database failover and its 6.4 raise, a member
+//!   serves on the lost tail's assignment (a switch the reverted record
+//!   does not have): an open head where the record does not name it. I10
+//!   speaks of a new generation only, so this is not red; reconcile names
+//!   the item after the raise and I8 accepts it named.
+//! - I5's takeover bound (one per group plus one per moved item) is not
+//!   checked: the Lease lies here, so takeovers are unbounded by design.
+//!   Its second half, raises equal to change rows, is.
+//! - Reconcile passes a row when no open head lies anywhere but where the
+//!   record names it (4.7 step 5 says "exactly one open head"): a row
+//!   switched but not yet opened, or let go and not switched, passes and
+//!   the move finishes from the record (4.2).
+//! - A move starts only to a group below the current count, and below the
+//!   target's while one is written (4.3 steps 6 and 8).
+//! - The 6.4 raise takes one past the greater of the record's generation
+//!   and the floor (open line 10.3 is not exercised: one failover per run).
+//! - I4 (reads) and E1, E3, E4, I6 are the seeded worlds' (7.3), session 2.
+
+use stateright::{Model, Property};
+
+mod settle;
+mod tests;
+
+pub const MEMBERS: usize = 2;
+pub const GROUPS: usize = 2;
+pub const DBS: usize = 2;
+pub const ITEMS: usize = 2;
+
+/// M2 as written, or one planted variant (7.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Design {
+    /// M2 as written.
+    Record,
+    /// The token computed by the member as `max` of a seat epoch and an
+    /// assignment it cached at different times (red on I2).
+    CachedMax,
+    /// A store that mints its own epoch on a new timeline: one past the
+    /// greatest it can see (3.2; red on I3).
+    StoreMints,
+    /// A restore's generation taken from the restored record alone, the
+    /// floor kept outside not read (red on I3).
+    FloorIgnored,
+    /// No generation raise after a cancelled COMMIT and a control-database
+    /// failover (red on I3).
+    NoGenerationRaise,
+    /// A restore with no generation at all, and so no stamp (red on I9).
+    NoGeneration,
+    /// Today's `held_apart` and member-row `Newer`: no shape check on a
+    /// seat, and a member at one group takes over every item (red on I5).
+    CountTakes,
+    /// The lazy raise: a takeover reads and serves without raising; each
+    /// commit raises its own head (red on E2).
+    Lazy,
+    /// The held-state check removed: a member trusts a fold it kept (red on
+    /// E2).
+    NoHeldCheck,
+    /// Today's pointer-first switch: the target opens under its group's
+    /// seat epoch once the source lets go, the record switched after (red on
+    /// I1).
+    PointerFirst,
+    /// review-moves C3: the switch before the source lets go, the target
+    /// opened from the source's open head (red on I8).
+    TargetFirst,
+    /// A lost `moving` commit served without reconcile (red on I8, I10).
+    NoReconcile,
+}
+
+/// The bounds of one exhaustive run.
+#[derive(Clone, Copy, Debug)]
+pub struct Scope {
+    pub name: &'static str,
+    /// Starts at one writer group (4.3), else two.
+    pub shape_world: bool,
+    pub budget: Budget,
+    /// The sequence's ceiling for the run.
+    pub epochs: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Budget {
+    /// Seat compare-and-sets that mint (won or not known).
+    pub takes: u8,
+    pub crashes: u8,
+    pub commits: u8,
+    pub moves: u8,
+    pub not_known: u8,
+    pub db_silences: u8,
+    pub ctl_silences: u8,
+    pub ctl_failovers: u8,
+    pub backups: u8,
+    pub restores: u8,
+    pub timelines: u8,
+    pub shape_writes: u8,
+}
+
+/// M2 3.1: compared generation first, then epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Token {
+    pub generation: u8,
+    pub epoch: u8,
+}
+
+impl Token {
+    /// Its place in a `u128` set of tokens: 32 epochs a generation, four
+    /// generations (a run reaches three: two restores).
+    fn index(self) -> u32 {
+        debug_assert!(
+            self.generation < 4 && self.epoch < 32,
+            "{self:?} outside the token set"
+        );
+        self.generation as u32 * 32 + self.epoch as u32
+    }
+
+    fn bit(self) -> u128 {
+        1u128 << self.index()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Seat {
+    pub holder: Option<u8>,
+    /// The counts its holder was started with (4.3 step 5).
+    pub counts: u8,
+    pub epoch: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Row {
+    Open,
+    /// The move's target group and database (4.2 step 1).
+    Moving {
+        group: u8,
+        db: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Assignment {
+    pub group: u8,
+    pub db: u8,
+    pub epoch: u8,
+    pub row: Row,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Shape {
+    pub number: u8,
+    pub current: u8,
+    pub target: Option<u8>,
+}
+
+/// The record's rows (2.2).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Record {
+    pub generation: u8,
+    pub sequence: u8,
+    pub shape: Shape,
+    pub seats: [Seat; GROUPS],
+    pub items: [Assignment; ITEMS],
+}
+
+impl Record {
+    /// 2.3: the item's token, in one statement.
+    pub fn token(&self, item: usize) -> Token {
+        let a = self.items[item];
+        Token {
+            generation: self.generation,
+            epoch: a.epoch.max(self.seats[a.group as usize].epoch),
+        }
+    }
+
+    /// Where the record names the item's open head: its database, or the
+    /// source's while it moves.
+    fn place(&self, item: usize) -> usize {
+        self.items[item].db as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum State {
+    #[default]
+    Absent,
+    Open,
+    LetGo,
+}
+
+/// A store database's head for one item (3.3): its state, the highest
+/// token admitted, the chain of commits (a bit per commit) and who last
+/// wrote or raised it under that token.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Head {
+    pub state: State,
+    pub token: Token,
+    pub chain: u8,
+    pub writer: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Db {
+    pub heads: [Head; ITEMS],
+    pub silent: bool,
+}
+
+/// What a member holds for one item: the record's answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Held {
+    pub token: Token,
+    pub db: u8,
+    pub group: u8,
+    pub served: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Member {
+    pub counts: u8,
+    /// The seats it believes it holds (a bit per group).
+    pub seats: u8,
+    /// Each seat row as it last read it.
+    pub read: [Option<Seat>; GROUPS],
+    /// A seat compare-and-set answered not known.
+    pub pending: Option<u8>,
+    pub held: [Option<Held>; ITEMS],
+    /// The chain it folded each item to.
+    pub fold: [Option<u8>; ITEMS],
+    /// Databases on a new timeline, not yet re-taken (4.6).
+    pub retake: u8,
+    /// CachedMax only: each assignment's (group, epoch) as last read.
+    pub cache: [Option<(u8, u8)>; ITEMS],
+}
+
+/// The checker's own record of the history.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Ghost {
+    pub acked: [u8; ITEMS],
+    pub next_commit: u8,
+    /// Every token the record has answered for each item.
+    pub issued: [u128; ITEMS],
+    /// (item, token, member) for every token a member was answered.
+    pub answers: Vec<(u8, Token, u8)>,
+    pub highest_generation: u8,
+    /// I9: the generation a restore must have written.
+    pub required_generation: u8,
+    /// The shape number last seen, by generation (I5).
+    pub shape_seen: (u8, u8),
+    /// Items reconcile found mismatched, named (4.7 step 5).
+    pub named: u8,
+    /// I10: the generation at which each item's row last passed reconcile.
+    pub reconciled: [u8; ITEMS],
+    pub violations: u16,
+}
+
+pub const V_I1: u16 = 1 << 0;
+pub const V_I2: u16 = 1 << 1;
+pub const V_I3: u16 = 1 << 2;
+pub const V_I5: u16 = 1 << 3;
+pub const V_I9: u16 = 1 << 4;
+pub const V_I10: u16 = 1 << 5;
+pub const V_E2: u16 = 1 << 6;
+
+/// A backup (4.7 step 1): the record, every store database, and what had
+/// been acknowledged by then.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Backup {
+    pub record: Record,
+    pub dbs: [Db; DBS],
+    pub acked: [u8; ITEMS],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct World {
+    /// The control database's primary.
+    pub record: Record,
+    /// Its synchronous standby, where it is behind the primary: what a
+    /// change answered not known leaves (2.3).
+    pub standby: Option<Record>,
+    pub ctl_silent: bool,
+    /// On a new timeline, its generation not yet raised (6.4).
+    pub new_timeline: bool,
+    /// The highest generation issued, kept outside the databases (A16).
+    pub floor: u8,
+    /// Items not yet reconciled at this generation (a bit per item).
+    pub unreconciled: u8,
+    pub backup: Option<Box<Backup>>,
+    pub dbs: [Db; DBS],
+    pub members: [Member; MEMBERS],
+    pub left: Budget,
+    pub ghost: Ghost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Outcome {
+    Won,
+    NotKnown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    ReadSeat(u8, u8),
+    TakeSeat(u8, u8, Outcome),
+    ReadBack(u8),
+    Learn(u8),
+    Refresh(u8),
+    Serve(u8, u8),
+    Commit(u8, u8),
+    Intent(u8, u8, Outcome),
+    LetGo(u8, u8),
+    Switch(u8, u8, Outcome),
+    Abort(u8, u8, Outcome),
+    Crash(u8, u8),
+    DbSilent(u8),
+    DbBack(u8),
+    CtlSilent,
+    CtlBack,
+    CtlFailover,
+    RaiseGeneration,
+    Reconcile(u8),
+    TakeBackup,
+    Restore,
+    NewTimeline(u8, u8),
+    SetTarget(u8),
+    HandOver,
+}
+
+pub struct Ownership {
+    pub design: Design,
+    pub scope: Scope,
+}
+
+impl World {
+    fn answering(&self) -> bool {
+        !self.ctl_silent && !self.new_timeline
+    }
+
+    fn mint(&mut self, cap: u8) -> Option<u8> {
+        if self.record.sequence >= cap {
+            return None;
+        }
+        self.record.sequence += 1;
+        Some(self.record.sequence)
+    }
+
+    /// A change to the record: won replicates everything before it; not
+    /// known leaves the standby where it was (2.3).
+    fn committed(&mut self, before: Record, outcome: Outcome) {
+        match outcome {
+            Outcome::Won => self.standby = None,
+            Outcome::NotKnown => {
+                if self.standby.is_none() {
+                    self.standby = Some(before);
+                }
+            }
+        }
+        self.issue();
+    }
+
+    /// The ghost: every token the record now answers, for each item.
+    fn issue(&mut self) {
+        for item in 0..ITEMS {
+            self.ghost.issued[item] |= self.record.token(item).bit();
+        }
+        let g = &mut self.ghost;
+        g.highest_generation = g.highest_generation.max(self.record.generation);
+        let shape = (self.record.generation, self.record.shape.number);
+        if shape.0 == g.shape_seen.0 && shape.1 < g.shape_seen.1 {
+            g.violations |= V_I5;
+        }
+        g.shape_seen = shape;
+    }
+
+    /// I3's ghost: `member` answered `token` for `item`.
+    fn answer(&mut self, item: usize, token: Token, member: u8) {
+        let a = &mut self.ghost.answers;
+        if a.iter()
+            .any(|&(i, t, m)| i as usize == item && t == token && m != member)
+        {
+            self.ghost.violations |= V_I3;
+        }
+        if !a
+            .iter()
+            .any(|&(i, t, m)| i as usize == item && t == token && m == member)
+        {
+            a.push((item as u8, token, member));
+            a.sort();
+        }
+    }
+
+    /// A head of `item` takes `token` by a raise or an admit (not a stamp).
+    fn head_takes(&mut self, item: usize, token: Token) {
+        if self.ghost.issued[item] & token.bit() == 0 {
+            self.ghost.violations |= V_I5;
+        }
+    }
+
+    /// An open head of `item` somewhere the record does not name it.
+    fn stray_open(&self, item: usize) -> bool {
+        let place = self.record.place(item);
+        (0..DBS).any(|db| db != place && self.dbs[db].heads[item].state == State::Open)
+    }
+
+    /// The seat the record names `member` as holding for `item`'s group.
+    fn record_holder(&self, member: u8, item: usize) -> bool {
+        let group = self.record.items[item].group as usize;
+        self.record.seats[group].holder == Some(member)
+    }
+}
+
+impl Ownership {
+    fn initial(&self) -> World {
+        let shape_world = self.scope.shape_world;
+        let count = if shape_world { 1 } else { 2 };
+        let mut record = Record {
+            generation: 1,
+            sequence: 0,
+            shape: Shape {
+                number: 1,
+                current: count,
+                target: None,
+            },
+            seats: [Seat::default(); GROUPS],
+            items: [Assignment {
+                group: 0,
+                db: 0,
+                epoch: 0,
+                row: Row::Open,
+            }; ITEMS],
+        };
+        let mut members: [Member; MEMBERS] = Default::default();
+        for m in &mut members {
+            m.counts = count;
+        }
+        // Group g's seat held by member g (one group: member 0, the other a
+        // standby).
+        for (g, member) in members.iter_mut().enumerate().take(count as usize) {
+            record.sequence += 1;
+            record.seats[g] = Seat {
+                holder: Some(g as u8),
+                counts: count,
+                epoch: record.sequence,
+            };
+            member.seats |= 1 << g;
+        }
+        for item in 0..ITEMS {
+            record.sequence += 1;
+            let group = if shape_world { 0 } else { item as u8 };
+            record.items[item] = Assignment {
+                group,
+                db: item as u8,
+                epoch: record.sequence,
+                row: Row::Open,
+            };
+        }
+        let mut dbs: [Db; DBS] = Default::default();
+        for (item, db) in dbs.iter_mut().enumerate().take(ITEMS) {
+            let token = record.token(item);
+            let group = record.items[item].group;
+            let holder = record.seats[group as usize].holder.unwrap();
+            db.heads[item] = Head {
+                state: State::Open,
+                token,
+                chain: 0,
+                writer: Some(holder),
+            };
+            let m = &mut members[holder as usize];
+            m.held[item] = Some(Held {
+                token,
+                db: item as u8,
+                group,
+                served: true,
+            });
+            m.fold[item] = Some(0);
+        }
+        for m in &mut members {
+            for item in 0..ITEMS {
+                let a = record.items[item];
+                m.cache[item] = Some((a.group, a.epoch));
+            }
+        }
+        let mut world = World {
+            record,
+            standby: None,
+            ctl_silent: false,
+            new_timeline: false,
+            floor: 1,
+            unreconciled: 0,
+            backup: None,
+            dbs,
+            members,
+            left: self.scope.budget,
+            ghost: Ghost {
+                required_generation: 1,
+                shape_seen: (1, 1),
+                reconciled: [1; ITEMS],
+                ..Ghost::default()
+            },
+        };
+        world.issue();
+        for item in 0..ITEMS {
+            let group = world.record.items[item].group as usize;
+            let holder = world.record.seats[group].holder.unwrap();
+            world.answer(item, world.record.token(item), holder);
+        }
+        world
+    }
+
+    /// The feed read (2.3): the member's map of what it holds, as the
+    /// record answers now. Under `CachedMax`, from parts cached apart.
+    fn learn(&self, w: &mut World, m: u8) {
+        let mi = m as usize;
+        for g in 0..GROUPS {
+            if w.members[mi].seats & (1 << g) != 0 && w.record.seats[g].holder != Some(m) {
+                w.members[mi].seats &= !(1 << g);
+            }
+        }
+        for item in 0..ITEMS {
+            let a = w.record.items[item];
+            let (mut group, token) = if self.design == Design::CachedMax {
+                let (group, epoch) = w.members[mi].cache[item].unwrap();
+                let seat = w.record.seats[group as usize].epoch;
+                let token = Token {
+                    generation: w.record.generation,
+                    epoch: epoch.max(seat),
+                };
+                (group, token)
+            } else {
+                (a.group, w.record.token(item))
+            };
+            let mut mine = w.members[mi].seats & (1 << group) != 0;
+            let mut db = a.db;
+            let mut token = token;
+            if self.design == Design::PointerFirst {
+                if let Row::Moving {
+                    group: to,
+                    db: to_db,
+                } = a.row
+                {
+                    if w.members[mi].seats & (1 << to) != 0 {
+                        // Today: the target opens under its group's epoch.
+                        mine = true;
+                        group = to;
+                        db = to_db;
+                        token = Token {
+                            generation: w.record.generation,
+                            epoch: w.record.seats[to as usize].epoch,
+                        };
+                    }
+                }
+            }
+            let held = w.members[mi].held[item];
+            if !mine {
+                if held.is_some() {
+                    w.members[mi].held[item] = None;
+                }
+                continue;
+            }
+            match held {
+                Some(h) if h.token == token && h.db == db => {}
+                _ => {
+                    w.members[mi].held[item] = Some(Held {
+                        token,
+                        db,
+                        group,
+                        served: false,
+                    });
+                    w.answer(item, token, m);
+                }
+            }
+        }
+    }
+
+    /// Steps down: refused by a higher token for its own seat (3.4).
+    fn step_down(w: &mut World, m: usize) {
+        w.members[m].seats = 0;
+        w.members[m].held = [None; ITEMS];
+    }
+
+    fn act(&self, w: &mut World, action: Action) -> bool {
+        let cap = self.scope.epochs;
+        let design = self.design;
+        match action {
+            Action::ReadSeat(m, g) => {
+                if !w.answering() || w.members[m as usize].pending.is_some() {
+                    return false;
+                }
+                w.members[m as usize].read[g as usize] = Some(w.record.seats[g as usize]);
+            }
+            Action::TakeSeat(m, g, outcome) => {
+                let (mi, gi) = (m as usize, g as usize);
+                let Some(read) = w.members[mi].read[gi] else {
+                    return false;
+                };
+                if !w.answering() {
+                    return false;
+                }
+                if outcome == Outcome::NotKnown {
+                    if w.left.not_known == 0 {
+                        return false;
+                    }
+                    w.left.not_known -= 1;
+                }
+                w.members[mi].read[gi] = None;
+                let counts = w.members[mi].counts;
+                let shape = w.record.shape;
+                let fits = (counts == shape.current && g < shape.current)
+                    || (shape.target == Some(counts) && g < counts);
+                if w.record.seats[gi] != read || (design != Design::CountTakes && !fits) {
+                    // Refused: it reads again and decides again (2.3).
+                    return true;
+                }
+                if design == Design::CountTakes && g >= counts {
+                    return true;
+                }
+                if w.left.takes == 0 {
+                    return false;
+                }
+                w.left.takes -= 1;
+                let before = w.record.clone();
+                let Some(epoch) = w.mint(cap) else {
+                    return false;
+                };
+                w.record.seats[gi] = Seat {
+                    holder: Some(m),
+                    counts,
+                    epoch,
+                };
+                w.committed(before, outcome);
+                match outcome {
+                    Outcome::NotKnown => w.members[mi].pending = Some(g),
+                    Outcome::Won => self.seated(w, m, g),
+                }
+            }
+            Action::ReadBack(m) => {
+                let mi = m as usize;
+                let Some(g) = w.members[mi].pending else {
+                    return false;
+                };
+                if !w.answering() {
+                    return false;
+                }
+                w.members[mi].pending = None;
+                if w.record.seats[g as usize].holder == Some(m) {
+                    self.seated(w, m, g);
+                }
+            }
+            Action::Learn(m) => {
+                if !w.answering() || w.members[m as usize].pending.is_some() {
+                    return false;
+                }
+                self.learn(w, m);
+            }
+            Action::Refresh(m) => {
+                if design != Design::CachedMax || !w.answering() {
+                    return false;
+                }
+                for item in 0..ITEMS {
+                    let a = w.record.items[item];
+                    w.members[m as usize].cache[item] = Some((a.group, a.epoch));
+                }
+            }
+            Action::Serve(m, db) => return self.serve(w, m, db),
+            Action::Commit(m, item) => return self.commit(w, m, item),
+            Action::Intent(m, item, outcome) => {
+                let ii = item as usize;
+                if !self.mover(w, m) || w.left.moves == 0 {
+                    return false;
+                }
+                if w.record.items.iter().any(|a| a.row != Row::Open)
+                    || w.unreconciled & (1 << item) != 0
+                    || !self.spend_outcome(w, outcome)
+                {
+                    return false;
+                }
+                // 4.3 steps 6 and 8: a raise's moves start after the
+                // hand-over; a lowering's move items out of the groups that
+                // go before it.
+                let shape = w.record.shape;
+                let to = 1 - w.record.items[ii].group;
+                if to >= shape.current || shape.target.is_some_and(|t| to >= t) {
+                    return false;
+                }
+                w.left.moves -= 1;
+                let before = w.record.clone();
+                let a = &mut w.record.items[ii];
+                a.row = Row::Moving {
+                    group: 1 - a.group,
+                    db: 1 - a.db,
+                };
+                w.committed(before, outcome);
+            }
+            Action::LetGo(m, item) => {
+                let (mi, ii) = (m as usize, item as usize);
+                let Some(h) = w.members[mi].held[ii] else {
+                    return false;
+                };
+                if !h.served || !w.answering() || w.dbs[h.db as usize].silent {
+                    return false;
+                }
+                let Row::Moving { .. } = w.record.items[ii].row else {
+                    return false;
+                };
+                if h.db != w.record.items[ii].db {
+                    return false;
+                }
+                let head = &mut w.dbs[h.db as usize].heads[ii];
+                if head.state != State::Open || h.token < head.token {
+                    return false;
+                }
+                head.state = State::LetGo;
+                w.members[mi].held[ii] = None;
+                w.members[mi].fold[ii] = None;
+            }
+            Action::Switch(m, item, outcome) => {
+                let ii = item as usize;
+                if !self.mover(w, m) {
+                    return false;
+                }
+                let a = w.record.items[ii];
+                let Row::Moving { group, db } = a.row else {
+                    return false;
+                };
+                let source = w.dbs[a.db as usize].heads[ii];
+                let ready = match design {
+                    Design::TargetFirst => true,
+                    Design::PointerFirst => w.dbs[db as usize].heads[ii].state == State::Open,
+                    _ => source.state == State::LetGo,
+                };
+                if !ready || w.dbs[0].silent || w.dbs[1].silent {
+                    return false;
+                }
+                if !self.spend_outcome(w, outcome) {
+                    return false;
+                }
+                let before = w.record.clone();
+                let Some(epoch) = w.mint(cap) else {
+                    return false;
+                };
+                w.record.items[ii] = Assignment {
+                    group,
+                    db,
+                    epoch,
+                    row: Row::Open,
+                };
+                w.committed(before, outcome);
+            }
+            Action::Abort(m, item, outcome) => {
+                let ii = item as usize;
+                if !self.mover(w, m) {
+                    return false;
+                }
+                let Row::Moving { .. } = w.record.items[ii].row else {
+                    return false;
+                };
+                if !self.spend_outcome(w, outcome) {
+                    return false;
+                }
+                let before = w.record.clone();
+                w.record.items[ii].row = Row::Open;
+                w.committed(before, outcome);
+            }
+            Action::Crash(m, counts) => {
+                if w.left.crashes == 0 {
+                    return false;
+                }
+                w.left.crashes -= 1;
+                let mut fresh = Member {
+                    counts,
+                    ..Member::default()
+                };
+                for item in 0..ITEMS {
+                    let a = w.record.items[item];
+                    fresh.cache[item] = Some((a.group, a.epoch));
+                }
+                w.members[m as usize] = fresh;
+            }
+            Action::DbSilent(db) => {
+                if w.left.db_silences == 0 || w.dbs[db as usize].silent {
+                    return false;
+                }
+                w.left.db_silences -= 1;
+                w.dbs[db as usize].silent = true;
+            }
+            Action::DbBack(db) => {
+                if !w.dbs[db as usize].silent {
+                    return false;
+                }
+                w.dbs[db as usize].silent = false;
+            }
+            Action::CtlSilent => {
+                if w.left.ctl_silences == 0 || w.ctl_silent {
+                    return false;
+                }
+                w.left.ctl_silences -= 1;
+                w.ctl_silent = true;
+            }
+            Action::CtlBack => {
+                if !w.ctl_silent {
+                    return false;
+                }
+                w.ctl_silent = false;
+            }
+            Action::CtlFailover => {
+                if w.left.ctl_failovers == 0 || w.ctl_silent || w.new_timeline {
+                    return false;
+                }
+                w.left.ctl_failovers -= 1;
+                if let Some(standby) = w.standby.take() {
+                    w.record = standby;
+                }
+                // 6.4: the first member to connect raises the generation.
+                w.new_timeline = design != Design::NoGenerationRaise;
+            }
+            Action::RaiseGeneration => {
+                if !w.new_timeline || w.ctl_silent {
+                    return false;
+                }
+                w.new_timeline = false;
+                // I9, as written: after g' is written, no commit under a
+                // lower generation anywhere (the checker's own number).
+                w.ghost.required_generation = w.ghost.highest_generation + 1;
+                let generation = w.record.generation.max(w.floor) + 1;
+                w.record.generation = generation;
+                w.floor = w.floor.max(generation);
+                for seat in &mut w.record.seats {
+                    seat.holder = None;
+                }
+                w.unreconciled = (1 << ITEMS) - 1;
+                w.ghost.named = 0;
+                w.issue();
+            }
+            Action::Reconcile(item) => {
+                let ii = item as usize;
+                if w.unreconciled & (1 << item) == 0
+                    || !w.answering()
+                    || w.dbs.iter().any(|d| d.silent)
+                {
+                    return false;
+                }
+                if w.stray_open(ii) {
+                    // Unserved, named, never guessed (4.7 step 5).
+                    w.ghost.named |= 1 << item;
+                } else {
+                    w.unreconciled &= !(1 << item);
+                    w.ghost.reconciled[ii] = w.record.generation;
+                }
+            }
+            Action::TakeBackup => {
+                if w.left.backups == 0 || !w.answering() {
+                    return false;
+                }
+                w.left.backups -= 1;
+                let mut dbs = w.dbs.clone();
+                for d in &mut dbs {
+                    d.silent = false;
+                }
+                w.backup = Some(Box::new(Backup {
+                    record: w.record.clone(),
+                    dbs,
+                    acked: w.ghost.acked,
+                }));
+            }
+            Action::Restore => {
+                let Some(backup) = w.backup.clone() else {
+                    return false;
+                };
+                if w.left.restores == 0 || w.ctl_silent || w.dbs.iter().any(|d| d.silent) {
+                    return false;
+                }
+                w.left.restores -= 1;
+                // The checker's own number: one above every generation the
+                // record has held (4.7 step 2).
+                w.ghost.required_generation = w.ghost.highest_generation + 1;
+                w.record = backup.record.clone();
+                w.standby = None;
+                w.new_timeline = false;
+                w.dbs = backup.dbs.clone();
+                w.ghost.acked = backup.acked;
+                if design != Design::NoGeneration {
+                    let base = if design == Design::FloorIgnored {
+                        backup.record.generation
+                    } else {
+                        w.floor.max(backup.record.generation)
+                    };
+                    let generation = base + 1;
+                    w.record.generation = generation;
+                    w.floor = w.floor.max(generation);
+                    // 4.7 step 3a: every head stamped (g', 0).
+                    for d in &mut w.dbs {
+                        for head in &mut d.heads {
+                            if head.state != State::Absent {
+                                head.token = Token {
+                                    generation,
+                                    epoch: 0,
+                                };
+                                head.writer = None;
+                            }
+                        }
+                    }
+                    w.unreconciled = (1 << ITEMS) - 1;
+                    w.ghost.named = 0;
+                }
+                for seat in &mut w.record.seats {
+                    seat.holder = None;
+                }
+                w.issue();
+            }
+            Action::NewTimeline(m, db) => {
+                let mi = m as usize;
+                if w.left.timelines == 0 || w.dbs[db as usize].silent {
+                    return false;
+                }
+                let items: Vec<usize> = (0..ITEMS)
+                    .filter(|&i| w.members[mi].held[i].is_some_and(|h| h.served && h.db == db))
+                    .collect();
+                if items.is_empty() {
+                    return false;
+                }
+                w.left.timelines -= 1;
+                if design == Design::StoreMints {
+                    // Today: one past the greatest epoch it can see.
+                    let top = w.dbs[db as usize]
+                        .heads
+                        .iter()
+                        .map(|h| h.token.epoch)
+                        .max()
+                        .unwrap();
+                    let token = Token {
+                        generation: w.record.generation,
+                        epoch: top + 1,
+                    };
+                    for item in items {
+                        let h = w.members[mi].held[item].as_mut().unwrap();
+                        h.token = token;
+                        w.answer(item, token, m);
+                        let head = &mut w.dbs[db as usize].heads[item];
+                        head.token = head.token.max(token);
+                        head.writer = Some(m);
+                        w.head_takes(item, token);
+                    }
+                } else {
+                    // 4.6: drops its held state; re-takes through the record.
+                    for item in items {
+                        w.members[mi].held[item].as_mut().unwrap().served = false;
+                        w.members[mi].fold[item] = None;
+                    }
+                    w.members[mi].retake |= 1 << db;
+                }
+            }
+            Action::SetTarget(count) => {
+                if w.left.shape_writes == 0 || !w.answering() {
+                    return false;
+                }
+                let shape = w.record.shape;
+                if shape.target == Some(count) || (shape.target.is_none() && count == shape.current)
+                {
+                    return false;
+                }
+                w.left.shape_writes -= 1;
+                let before = w.record.clone();
+                // A cancel is the old counts as a new, higher-numbered target.
+                w.record.shape.number += 1;
+                w.record.shape.target = Some(count);
+                w.committed(before, Outcome::Won);
+            }
+            Action::HandOver => {
+                let shape = w.record.shape;
+                let Some(target) = shape.target else {
+                    return false;
+                };
+                if !w.answering() {
+                    return false;
+                }
+                let held = (0..target as usize).all(|g| {
+                    let s = w.record.seats[g];
+                    s.holder.is_some() && s.counts == target
+                });
+                let emptied = w
+                    .record
+                    .items
+                    .iter()
+                    .all(|a| a.group < target && a.row == Row::Open);
+                if !held || !emptied {
+                    return false;
+                }
+                let before = w.record.clone();
+                w.record.shape.current = target;
+                w.record.shape.target = None;
+                w.committed(before, Outcome::Won);
+            }
+        }
+        true
+    }
+
+    fn spend_outcome(&self, w: &mut World, outcome: Outcome) -> bool {
+        if outcome == Outcome::NotKnown {
+            if w.left.not_known == 0 {
+                return false;
+            }
+            w.left.not_known -= 1;
+        }
+        true
+    }
+
+    /// The mover: a member that believes it holds group 0's seat (4.2).
+    fn mover(&self, w: &World, m: u8) -> bool {
+        w.answering() && w.members[m as usize].seats & 1 != 0
+    }
+
+    /// A seat won: its answer in the same transaction (4.1 step 1).
+    fn seated(&self, w: &mut World, m: u8, g: u8) {
+        let mi = m as usize;
+        w.members[mi].seats |= 1 << g;
+        w.members[mi].retake = 0;
+        // A re-take mints afresh: every item it holds is raised again.
+        for item in 0..ITEMS {
+            if let Some(h) = w.members[mi].held[item].as_mut() {
+                if h.group == g {
+                    h.served = false;
+                }
+            }
+        }
+        self.learn(w, m);
+        if self.design == Design::CountTakes && w.members[mi].counts == 1 {
+            // Today's `held_apart`: one group takes over every item.
+            let token = Token {
+                generation: w.record.generation,
+                epoch: w.record.seats[g as usize].epoch,
+            };
+            for item in 0..ITEMS {
+                let db = w.record.items[item].db;
+                w.members[mi].held[item] = Some(Held {
+                    token,
+                    db,
+                    group: g,
+                    served: false,
+                });
+                w.answer(item, token, m);
+            }
+        }
+    }
+
+    /// 4.1 step 2: one transaction on `db` raises and reads every head of
+    /// the items the member holds there, or opens one after a switch or an
+    /// abort (4.2 step 5).
+    fn serve(&self, w: &mut World, m: u8, db: u8) -> bool {
+        let (mi, di) = (m as usize, db as usize);
+        let design = self.design;
+        if w.dbs[di].silent || w.members[mi].retake & (1 << db) != 0 {
+            return false;
+        }
+        let mut changed = false;
+        for item in 0..ITEMS {
+            let Some(h) = w.members[mi].held[item] else {
+                continue;
+            };
+            if h.served || h.db != db {
+                continue;
+            }
+            if design != Design::NoReconcile && w.unreconciled & (1 << item) != 0 {
+                continue;
+            }
+            let head = w.dbs[di].heads[item];
+            if head.state == State::Open {
+                if head.token > h.token {
+                    // Fenced: not the owner any more.
+                    w.members[mi].held[item] = None;
+                    changed = true;
+                    continue;
+                }
+                if design != Design::Lazy && head.token < h.token {
+                    let head = &mut w.dbs[di].heads[item];
+                    head.token = h.token;
+                    head.writer = Some(m);
+                    w.head_takes(item, h.token);
+                }
+            } else {
+                // Open from the newest copy let go (or, C3, still open).
+                let source = (0..DBS)
+                    .filter(|&d| {
+                        let s = w.dbs[d].heads[item].state;
+                        d != di
+                            && (s == State::LetGo
+                                || (design == Design::TargetFirst && s == State::Open))
+                    })
+                    .chain((head.state == State::LetGo).then_some(di))
+                    .max_by_key(|&d| w.dbs[d].heads[item].token);
+                let Some(source) = source else {
+                    continue;
+                };
+                if head.token > h.token {
+                    continue;
+                }
+                if w.dbs[source].silent {
+                    continue;
+                }
+                let row = w.record.items[item];
+                let switched = row.row == Row::Open && row.db == db;
+                let pointer = design == Design::PointerFirst
+                    && matches!(row.row, Row::Moving { db: to, .. } if to == db);
+                if !(switched || pointer) {
+                    continue;
+                }
+                if design != Design::TargetFirst
+                    && design != Design::NoReconcile
+                    && (0..DBS).any(|d| d != di && w.dbs[d].heads[item].state == State::Open)
+                {
+                    continue;
+                }
+                let chain = w.dbs[source].heads[item].chain;
+                w.dbs[di].heads[item] = Head {
+                    state: State::Open,
+                    token: h.token,
+                    chain,
+                    writer: Some(m),
+                };
+                w.head_takes(item, h.token);
+            }
+            if h.token.generation > w.ghost.reconciled[item] {
+                w.ghost.violations |= V_I10;
+            }
+            let chain = w.dbs[di].heads[item].chain;
+            let keep = design == Design::NoHeldCheck && w.members[mi].fold[item].is_some();
+            if !keep {
+                w.members[mi].fold[item] = Some(chain);
+            }
+            w.members[mi].held[item].as_mut().unwrap().served = true;
+            changed = true;
+        }
+        changed
+    }
+
+    /// 3.3: a commit under the held token, in the head's own transaction.
+    fn commit(&self, w: &mut World, m: u8, item: u8) -> bool {
+        let (mi, ii) = (m as usize, item as usize);
+        let Some(h) = w.members[mi].held[ii] else {
+            return false;
+        };
+        if !h.served || w.dbs[h.db as usize].silent || w.ghost.next_commit >= w.left.commits {
+            return false;
+        }
+        let di = h.db as usize;
+        let head = w.dbs[di].heads[ii];
+        if head.state != State::Open {
+            // Let go: not the owner.
+            w.members[mi].held[ii] = None;
+            return true;
+        }
+        if h.token < head.token {
+            Self::step_down(w, mi);
+            return true;
+        }
+        // Admitted. The checker's view of it first.
+        if h.token == head.token && head.writer.is_some_and(|wr| wr != m) {
+            w.ghost.violations |= V_I1;
+        }
+        let top = 127 - w.ghost.issued[ii].leading_zeros();
+        if h.token.index() > top {
+            w.ghost.violations |= V_I2;
+        }
+        if h.token.generation < w.ghost.required_generation {
+            w.ghost.violations |= V_I9;
+        }
+        if h.token > head.token {
+            w.head_takes(ii, h.token);
+        }
+        // The held-state check, both directions (3.3).
+        if self.design != Design::NoHeldCheck {
+            w.members[mi].fold[ii] = Some(head.chain);
+        }
+        // E2: the decision reads every item it serves; checked where the
+        // record names it the owner of both, under the token it holds.
+        let owns = |w: &World, j: usize| {
+            w.members[mi].held[j].is_some_and(|h| h.served && h.token == w.record.token(j))
+                && w.record_holder(m, j)
+        };
+        if owns(w, ii) {
+            for j in 0..ITEMS {
+                if owns(w, j) {
+                    let fold = w.members[mi].fold[j].unwrap_or(0);
+                    if w.ghost.acked[j] & !fold != 0 {
+                        w.ghost.violations |= V_E2;
+                    }
+                }
+            }
+        }
+        let bit = 1u8 << w.ghost.next_commit;
+        w.ghost.next_commit += 1;
+        let head = &mut w.dbs[di].heads[ii];
+        head.token = h.token;
+        head.writer = Some(m);
+        head.chain |= bit;
+        let fold = w.members[mi].fold[ii].get_or_insert(0);
+        *fold |= bit;
+        w.ghost.acked[ii] |= bit;
+        true
+    }
+}
+
+impl Model for Ownership {
+    type State = World;
+    type Action = Action;
+
+    fn init_states(&self) -> Vec<World> {
+        vec![self.initial()]
+    }
+
+    fn actions(&self, _w: &World, actions: &mut Vec<Action>) {
+        let outcomes = [Outcome::Won, Outcome::NotKnown];
+        for m in 0..MEMBERS as u8 {
+            for g in 0..GROUPS as u8 {
+                actions.push(Action::ReadSeat(m, g));
+                for o in outcomes {
+                    actions.push(Action::TakeSeat(m, g, o));
+                }
+            }
+            actions.push(Action::ReadBack(m));
+            actions.push(Action::Learn(m));
+            if self.design == Design::CachedMax {
+                actions.push(Action::Refresh(m));
+            }
+            for db in 0..DBS as u8 {
+                actions.push(Action::Serve(m, db));
+                actions.push(Action::NewTimeline(m, db));
+            }
+            for item in 0..ITEMS as u8 {
+                actions.push(Action::Commit(m, item));
+                actions.push(Action::LetGo(m, item));
+                for o in outcomes {
+                    actions.push(Action::Intent(m, item, o));
+                    actions.push(Action::Switch(m, item, o));
+                    actions.push(Action::Abort(m, item, o));
+                }
+            }
+            for counts in 1..=2 {
+                actions.push(Action::Crash(m, counts));
+            }
+        }
+        for db in 0..DBS as u8 {
+            actions.push(Action::DbSilent(db));
+            actions.push(Action::DbBack(db));
+        }
+        actions.extend([
+            Action::CtlSilent,
+            Action::CtlBack,
+            Action::CtlFailover,
+            Action::RaiseGeneration,
+            Action::TakeBackup,
+            Action::Restore,
+            Action::HandOver,
+        ]);
+        for item in 0..ITEMS as u8 {
+            actions.push(Action::Reconcile(item));
+        }
+        for count in 1..=2 {
+            actions.push(Action::SetTarget(count));
+        }
+    }
+
+    fn next_state(&self, w: &World, action: Action) -> Option<World> {
+        let mut next = w.clone();
+        (self.act(&mut next, action) && next != *w).then_some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        fn bit(w: &World, v: u16) -> bool {
+            w.ghost.violations & v == 0
+        }
+        vec![
+            Property::always("I1 one owner", |_, w: &World| {
+                bit(w, V_I1)
+                    && (w.new_timeline
+                        || (0..ITEMS).all(|i| {
+                            let t = w.record.token(i);
+                            (0..DBS).all(|d| w.dbs[d].heads[i].token <= t)
+                        }))
+            }),
+            Property::always("I2 no stale write", |_, w| bit(w, V_I2)),
+            Property::always("I3 no token twice", |_, w| bit(w, V_I3)),
+            // "No member at counts that are neither current nor target owns
+            // anything": the seat holder of every item's group.
+            Property::always("I5 shape order", |_, w: &World| {
+                let shape = w.record.shape;
+                bit(w, V_I5)
+                    && w.record.items.iter().all(|a| {
+                        let s = w.record.seats[a.group as usize];
+                        s.holder.is_none()
+                            || s.counts == shape.current
+                            || Some(s.counts) == shape.target
+                    })
+            }),
+            Property::always("I7 nothing acknowledged lost", |_, w: &World| {
+                (0..ITEMS).all(|i| {
+                    let a = w.record.items[i];
+                    let head = w.dbs[a.db as usize].heads[i];
+                    a.row != Row::Open
+                        || head.state != State::Open
+                        || w.ghost.acked[i] & !head.chain == 0
+                })
+            }),
+            Property::always("I8 every move ends", |model: &Self, w: &World| {
+                let two =
+                    (0..ITEMS).any(|i| (0..DBS).all(|d| w.dbs[d].heads[i].state == State::Open));
+                !two && (Self::ended(w) || Self::ended(&model.settle(w)))
+            }),
+            Property::always("I9 the generation", |_, w| bit(w, V_I9)),
+            Property::always("I10 reconcile", |_, w| bit(w, V_I10)),
+            Property::always("E2 no stale fold", |_, w| bit(w, V_E2)),
+        ]
+    }
+
+    fn within_boundary(&self, w: &World) -> bool {
+        w.record.sequence <= self.scope.epochs
+    }
+}
