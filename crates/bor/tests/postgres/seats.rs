@@ -625,3 +625,18 @@ async fn each_item_is_raised_to_its_own_token_and_a_commit_compares_with_it() {
     assert!(after > before, "a commit passed on {written}: {after}");
     assert_eq!(blocking(heads), vec![(written, 50)]);
 }
+
+/// Rows part 3a (M2 2.3): a rebuild compares each head with the writer's
+/// token for that item, as a commit does -- an item the record answered
+/// above the seat's is rebuilt at its own, not refused as another's.
+#[test]
+fn a_rebuild_compares_each_head_with_its_items_token() {
+    let (_url, writer) = isolated();
+    assert_eq!(writer.adopt().unwrap(), 1);
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    let by = with_items(45, &[("P0", 50)]);
+    assert_eq!(writer.take_over(&by).unwrap(), 45);
+    writer
+        .rebuild()
+        .expect("each head at the writer's token for its item");
+}

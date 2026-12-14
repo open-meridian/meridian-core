@@ -4087,17 +4087,19 @@ impl Store for PostgresStore {
                 // name, then the other heads by partition, as `raise` takes
                 // them.
                 .query(
-                    "SELECT epoch, generation FROM book_partition_head
+                    "SELECT epoch, generation, partition FROM book_partition_head
                       ORDER BY partition <> $1, partition FOR UPDATE",
                     &[&CONTROL_PARTITION],
                 )
                 .map_err(unavailable)?;
-            // Each head at it, exactly: one below it is not raised here,
-            // and refuses the rebuild as one above it does.
+            // Each head at the writer's token for its item (M2 2.3: a token
+            // per item), exactly: one below it is not raised here, and
+            // refuses the rebuild as one above it does.
             for row in epochs {
                 let held = meridian_changes::captured::stored(row.get(1), row.get(0));
-                if self.fence.compare_token(held)? != meridian_changes::Admitted::Held {
-                    let mine = self.fence.token();
+                let partition: String = row.get(2);
+                if self.fence.compare_item(&partition, held)? != meridian_changes::Admitted::Held {
+                    let mine = self.fence.token_of(&partition);
                     return Err(meridian_changes::Fenced { mine, head: held }.into());
                 }
             }
