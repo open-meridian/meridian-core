@@ -26,14 +26,17 @@ pub struct Item {
 /// An item's head as one of its store's databases holds it, for the
 /// record's seed (M2 2.5): the group its `writer_group` names, else its
 /// rendezvous owner at the store's count; its epoch, -1 for a move's
-/// pointer; and the time of the takeover that raised it to that epoch,
-/// where the store keeps one (the change row's valid time, 2.4).
+/// pointer; the time of the takeover that raised it to that epoch, where
+/// the store keeps one (the change row's valid time, 2.4); and whether it
+/// was written. A database added later holds a head no one wrote of every
+/// item: a written head outranks it, as v31's furthest head does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Head {
     pub item: String,
     pub writer_group: u32,
     pub epoch: i64,
     pub valid_from_ns: Option<i64>,
+    pub written: bool,
 }
 
 /// Where an item is, as the record holds it now.
@@ -121,18 +124,47 @@ pub fn seed_valid_from(
     epoch: i64,
     valid_from_ns: Option<i64>,
 ) -> Result<u64, String> {
-    let group = i32::try_from(writer_group).unwrap_or(i32::MAX);
+    seed_head(
+        client,
+        &item.store,
+        database,
+        &Head {
+            item: item.item.clone(),
+            writer_group,
+            epoch,
+            valid_from_ns,
+            written: true,
+        },
+    )
+}
+
+/// [`seed_valid_from`] from `head` as `store`'s database `database` holds
+/// it: a head no one wrote never displaces or contradicts a row that names
+/// a database, and a written head outranks one no one wrote, in either
+/// order (M2 2.5; v31's furthest head).
+pub fn seed_head(
+    client: &mut postgres::Client,
+    store: &str,
+    database: u32,
+    head: &Head,
+) -> Result<u64, String> {
+    let item = Item {
+        store: store.to_string(),
+        item: head.item.clone(),
+    };
+    let group = i32::try_from(head.writer_group).unwrap_or(i32::MAX);
     let database = i32::try_from(database).unwrap_or(i32::MAX);
     client
         .query_one(
-            "SELECT ownership_seed_assignment($1, $2, $3, $4, $5, $6)",
+            "SELECT ownership_seed_assignment($1, $2, $3, $4, $5, $6, $7)",
             &[
                 &item.store,
                 &item.item,
                 &group,
                 &database,
-                &epoch,
-                &valid_from_ns,
+                &head.epoch,
+                &head.valid_from_ns,
+                &head.written,
             ],
         )
         .and_then(|row| row.try_get::<_, i64>(0))

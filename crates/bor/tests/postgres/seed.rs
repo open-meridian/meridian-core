@@ -36,19 +36,7 @@ fn seed_database(
     }
     let heads = store.seed_heads(count, database, databases).unwrap();
     for head in &heads {
-        let item = Item {
-            store: "bor".into(),
-            item: head.item.clone(),
-        };
-        assignment::seed_valid_from(
-            record,
-            &item,
-            head.writer_group,
-            database,
-            head.epoch,
-            head.valid_from_ns,
-        )
-        .unwrap();
+        assignment::seed_head(record, "bor", database, head).unwrap();
     }
     let open: Vec<String> = heads
         .iter()
@@ -151,6 +139,58 @@ fn the_seed_takes_each_partitions_open_head_and_database_and_stops_at_a_pointer_
         ),
         "{refused}"
     );
+}
+
+/// M2 2.5, review-b1-rows-1-2 F1: a database added later (`bor.databases`
+/// 1 -> 2) holds a head no one wrote of every partition, and the one of a
+/// partition whose group's home it is reads as that group's. A written head
+/// outranks it, in either database's order, as v31's furthest head does
+/// (`read_owner`): the partition is where it is written, and the seed is not
+/// refused.
+#[test]
+fn a_written_head_outranks_one_no_one_wrote_in_either_databases_order() {
+    assert_eq!(owner("P0", 2), 1);
+    assert_eq!(meridian_changes::databases::of_group(1, 2), 1);
+    for first in [0, 1] {
+        let (zero_url, zero) = isolated();
+        let (_one_url, one) = isolated();
+        zero.make_partitions(4).unwrap();
+        one.make_partitions(4).unwrap();
+        // Written in database 0 only, as one database left it; database
+        // 1's head of it is as `make_partitions` made it.
+        plant(
+            &zero_url,
+            "UPDATE book_partition_head SET epoch = 11, sequence = 7 WHERE partition = 'P0'",
+        );
+        let record_url = Scratch::ownership_record(
+            &url(),
+            &unique("bor_seed_written").to_lowercase().replace('-', "_"),
+        );
+        let mut record = record_client(&record_url);
+        if first == 0 {
+            seed_database(&mut record, &zero, 2, 0, 2);
+            seed_database(&mut record, &one, 2, 1, 2);
+        } else {
+            seed_database(&mut record, &one, 2, 1, 2);
+            seed_database(&mut record, &zero, 2, 0, 2);
+        }
+        let p0 = assignment::now(
+            &mut record,
+            &Item {
+                store: "bor".into(),
+                item: "P0".into(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (p0.writer_group, p0.database),
+            (1, Some(0)),
+            "database {first} first: {p0:?}"
+        );
+        assert!(p0.token.epoch >= 11, "{p0:?}");
+        seat::check_seed(&mut record, "bor").unwrap();
+    }
 }
 
 /// M2 2.5 (re-runnable), T23: the seed run again -- after a rollback whose

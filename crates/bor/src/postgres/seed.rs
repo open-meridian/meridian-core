@@ -24,7 +24,9 @@ impl PostgresStore {
     /// (`make_partitions`): a head no one has written (sequence 0) is this
     /// database's only where it is the home of the group the row names,
     /// and is otherwise left out, as the book's own reads leave it
-    /// (`spread::follow_owner`). `control` is database 0's alone, group 0's.
+    /// (`spread::follow_owner`); where it is kept it says so, and a written
+    /// head of the item in another database outranks it (v31's furthest
+    /// head, `read_owner`). `control` is database 0's alone, group 0's.
     pub fn seed_heads(&self, count: u32, database: u32, databases: u32) -> Result<Vec<Head>> {
         let mut conn = self.conn()?;
         let took: HashMap<i64, i64> = conn
@@ -70,6 +72,7 @@ impl PostgresStore {
                 item: partition,
                 writer_group: group,
                 epoch,
+                written: sequence > 0,
             });
         }
         Ok(heads)

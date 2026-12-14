@@ -10,12 +10,16 @@
 --   lineage. No table of group -> database: the item's row names its
 --   database (A11).
 -- - `ownership_seed_assignment(store, item, writer_group, database, epoch,
---   valid_from_ns)`: run by a store's `migrate`, once per item and
+--   valid_from_ns, written)`: run by a store's `migrate`, once per item and
 --   database, after its seats' seed (M2 2.5). An open head in `database` at `epoch` names the
 --   item's group and database where the record names none yet; where it
 --   does, the record's are kept (a count changes nothing by itself, 4.3
---   step 4) and an open head in another database is refused by name: one
---   open head, where the record names it, is never guessed between. The
+--   step 4). A head no one wrote (`written` false: a database added later
+--   holds one of every item) is not where the item is found: a written
+--   head outranks it, in any container's order, as v31's furthest head
+--   does, and it never displaces or contradicts a row that names a
+--   database. Two written open heads in two databases are refused by name:
+--   one open head, where the record names it, is never guessed between. The
 --   epoch is raised to the greater, and the record's sequence moved past
 --   it, as a seat's seed does. Re-runnable: it only ever raises. -1 says
 --   a pointer head in that database and no open head there: the row made
@@ -83,6 +87,10 @@ CREATE TABLE ownership_assignment (
     target_group    integer CHECK (target_group >= 0),
     target_database integer CHECK (target_database >= 0),
     parent          text,
+    -- Whether the head the row's database was seeded from was written: the
+    -- seed's alone (M2 2.5), false only for a head no one wrote, which a
+    -- written head found later outranks.
+    written         boolean NOT NULL DEFAULT true,
     PRIMARY KEY (store, item),
     CHECK ((state = 'moving') = (target_group IS NOT NULL)),
     CHECK ((target_group IS NULL) = (target_database IS NULL)),
@@ -94,7 +102,7 @@ BEGIN
     EXECUTE
         'CREATE FUNCTION ownership_seed_assignment(store text, item text, writer_group integer,
                                                    database integer, epoch bigint,
-                                                   valid_from_ns bigint)
+                                                   valid_from_ns bigint, written boolean)
          RETURNS bigint
          LANGUAGE plpgsql
          SECURITY DEFINER
@@ -106,6 +114,7 @@ DECLARE
     held_group  integer;
     held_in     integer;
     held_at     bigint;
+    held_written boolean;
     raised      bigint;
     minted_last bigint;
     called      boolean;
@@ -148,13 +157,48 @@ BEGIN
             store;
     END IF;
 
-    SELECT a.writer_group, a.database, a.epoch INTO held_group, held_in, held_at
+    IF written IS NULL THEN
+        RAISE EXCEPTION 'item seed refused: %''s item %: a seed says whether its head was written',
+            store, item;
+    END IF;
+
+    SELECT a.writer_group, a.database, a.epoch, a.written
+      INTO held_group, held_in, held_at, held_written
       FROM ownership_assignment a WHERE a.store = store AND a.item = item FOR UPDATE;
-    IF FOUND AND held_in IS NOT NULL THEN
+    IF FOUND AND held_in IS NOT NULL AND epoch <> -1 AND held_in <> database
+       AND written AND NOT held_written THEN
+        -- A written head outranks the one no one wrote the record named
+        -- the item's database from (v31's furthest head): it names the
+        -- item's group and database, in either container's order.
+        IF writer_group IS NULL OR writer_group < 0 OR writer_group >= counted THEN
+            RAISE EXCEPTION 'item seed refused: %''s item % names writer group %, and % has % writer groups',
+                store, item, coalesce(writer_group::text, 'none'), store, counted;
+        END IF;
+        UPDATE ownership_assignment a
+           SET writer_group = writer_group, database = database, written = true,
+               epoch = greatest(a.epoch, epoch)
+         WHERE a.store = store AND a.item = item;
+        UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+         RETURNING h.last_sequence INTO STRICT sequence;
+        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause,
+                                      backfilled, valid_from_ns)
+        VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
+                held_group || '/' || held_in || '@' || held_at,
+                writer_group || '/' || database || '@' || greatest(held_at, epoch),
+                session_user, 'seed', true, valid_from_ns);
+        held_group := writer_group;
+        held_in := database;
+        held_at := greatest(held_at, epoch);
+    ELSIF FOUND AND held_in IS NOT NULL THEN
         -- The record names the item's group and database already: they are
         -- kept, whatever group the head names now (a count changes nothing
-        -- by itself, M2 4.3 step 4). An open head elsewhere is refused.
-        IF epoch <> -1 AND held_in <> database THEN
+        -- by itself, M2 4.3 step 4). A head no one wrote elsewhere is not
+        -- where the item is; a second written open head is refused.
+        IF epoch <> -1 AND held_in = database AND written AND NOT held_written THEN
+            UPDATE ownership_assignment a SET written = true
+             WHERE a.store = store AND a.item = item;
+        END IF;
+        IF epoch <> -1 AND held_in <> database AND written THEN
             RAISE EXCEPTION 'item seed refused: %''s item % has an open head in database %, and the record holds it in database %: a seed never guesses which owns it. Nothing is written and the upgrade stops here, before the store serves. Next: restore the backup taken before this upgrade (`meridian restore`) to run the release before, and report this message with the item''s head row in both databases: one is a copy a move left behind',
                 store, item, database, held_in;
         END IF;
@@ -169,13 +213,13 @@ BEGIN
             -- -1: a pointer head here and no open head here. Its open head
             -- can be in a database a later container seeds; the row is made
             -- with no database, for ownership_check_seed to decide (M2 2.5).
-            INSERT INTO ownership_assignment (store, item, writer_group, database, epoch)
+            INSERT INTO ownership_assignment (store, item, writer_group, database, epoch, written)
             VALUES (store, item, writer_group, CASE WHEN epoch = -1 THEN NULL ELSE database END,
-                    greatest(epoch, 0));
+                    greatest(epoch, 0), epoch = -1 OR written);
             held_at := 0;
         ELSIF epoch <> -1 THEN
             UPDATE ownership_assignment a
-               SET writer_group = writer_group, database = database,
+               SET writer_group = writer_group, database = database, written = written,
                    epoch = greatest(a.epoch, epoch)
              WHERE a.store = store AND a.item = item;
         END IF;
@@ -307,7 +351,8 @@ $body$);
 END
 $do$;
 
-REVOKE ALL ON FUNCTION ownership_seed_assignment(text, text, integer, integer, bigint, bigint)
+REVOKE ALL ON FUNCTION ownership_seed_assignment(text, text, integer, integer, bigint, bigint,
+                                                  boolean)
     FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_check_seed(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_item_now(text, text) FROM PUBLIC;

@@ -21,19 +21,7 @@ fn seed_database(record: &mut postgres::Client, store: &PostgresStore, database:
         seat::seed(record, &seat, epoch).unwrap();
     }
     for head in store.seed_heads(2, database, 2).unwrap() {
-        let item = Item {
-            store: "lake".into(),
-            item: head.item.clone(),
-        };
-        assignment::seed_valid_from(
-            record,
-            &item,
-            head.writer_group,
-            database,
-            head.epoch,
-            head.valid_from_ns,
-        )
-        .unwrap();
+        assignment::seed_head(record, "lake", database, &head).unwrap();
     }
 }
 

@@ -282,19 +282,9 @@ fn seed_store_from_env(
         );
     }
     for head in &found.heads {
-        let item = meridian_changes::assignment::Item {
-            store: component.to_string(),
-            item: head.item.clone(),
-        };
-        let seeded = meridian_changes::assignment::seed_valid_from(
-            &mut client,
-            &item,
-            head.writer_group,
-            found.database,
-            head.epoch,
-            head.valid_from_ns,
-        )
-        .map_err(|failed| named(&mut client, component, failed))?;
+        let seeded =
+            meridian_changes::assignment::seed_head(&mut client, component, found.database, head)
+                .map_err(|failed| named(&mut client, component, failed))?;
         tracing::debug!(
             component,
             item = head.item,

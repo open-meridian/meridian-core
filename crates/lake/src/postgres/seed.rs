@@ -19,7 +19,8 @@ impl PostgresStore {
     /// until moved); its epoch, -1 for a move's pointer; the takeover's time
     /// that raised it there, where `lake_writer_took_over` keeps one. A row
     /// no one has written (head 0) is this database's only where it is the
-    /// home of its group. The lake's `control` (M2 2.2, a reserved item) is
+    /// home of its group, and a written row of the item in another database
+    /// outranks it. The lake's `control` (M2 2.2, a reserved item) is
     /// database 0's, at group 0.
     pub fn seed_heads(&self, count: u32, database: u32, databases: u32) -> Result<Vec<Head>> {
         let mut conn = self.conn()?;
@@ -47,6 +48,7 @@ impl PostgresStore {
                     writer_group: 0,
                     epoch,
                     valid_from_ns: took.get(&epoch).copied(),
+                    written: true,
                 });
             }
         }
@@ -77,6 +79,7 @@ impl PostgresStore {
                 item: partition,
                 writer_group: group,
                 epoch,
+                written: written > 0,
             });
         }
         Ok(heads)
