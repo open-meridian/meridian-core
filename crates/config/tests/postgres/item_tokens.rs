@@ -243,3 +243,54 @@ fn a_take_answers_its_groups_items_each_with_its_token_and_database() {
         seat::take_items(&open, &conductor, "conductor-0", "no member held the lease").unwrap();
     assert!(lone.items.is_empty(), "{lone:?}");
 }
+
+/// M2 2.3, "the feed": a follower lists a store's items at the feed's
+/// watermark, then follows the changes after it -- list-then-watch, the
+/// one follower part 5's views and B2's map read reuse. Another store's
+/// change or an account's moves its watermark and leaves its map; a
+/// change of its own store's items, seats or shape lists the map again in
+/// one snapshot. Nothing is missed, and nothing is read twice.
+#[test]
+fn a_follower_lists_at_a_watermark_and_follows_the_changes_after_it() {
+    use meridian_changes::feed::Follower;
+    let (url, _store) = store_at("own_feed_follow");
+    let mut record = client(&url);
+    seed(&mut record, "bor", 1, 0, 4).unwrap();
+    seed(&mut record, "lake", 1, 0, 4).unwrap();
+    assignment::seed(&mut record, &item("bor", "P0"), 0, 0, 3).unwrap();
+    let mut follower = Follower::list(&mut record, "bor", None).unwrap();
+    assert_eq!(follower.watermark() as i64, last_change(&mut record));
+    assert_eq!(follower.items().len(), 1);
+    assert_eq!(
+        follower.follow(&mut record).unwrap(),
+        meridian_changes::feed::Followed {
+            read: 0,
+            relisted: false
+        }
+    );
+
+    // Another store's change: followed past, the map kept.
+    assignment::seed(&mut record, &item("lake", "coinbase-1:daily"), 0, 0, 3).unwrap();
+    let followed = follower.follow(&mut record).unwrap();
+    assert_eq!((followed.read, followed.relisted), (1, false));
+    assert_eq!(follower.watermark() as i64, last_change(&mut record));
+    assert_eq!(follower.items().len(), 1);
+
+    // Its own store's: listed again, the new item's token with it.
+    assignment::seed(&mut record, &item("bor", "P1"), 0, 0, 9).unwrap();
+    let followed = follower.follow(&mut record).unwrap();
+    assert_eq!((followed.read, followed.relisted), (1, true));
+    assert_eq!(follower.watermark() as i64, last_change(&mut record));
+    let held: Vec<(String, u64)> = follower
+        .items()
+        .iter()
+        .map(|held| (held.item.clone(), held.assigned.token.epoch))
+        .collect();
+    assert_eq!(held, vec![("P0".to_string(), 4), ("P1".to_string(), 9)]);
+
+    // The changes themselves, after a watermark, in order and bounded.
+    let after = meridian_changes::feed::changes_after(&mut record, 0, 2).unwrap();
+    assert_eq!(after.len(), 2);
+    assert!(after[0].sequence < after[1].sequence, "{after:?}");
+    assert_eq!(after[0].sequence, 1);
+}

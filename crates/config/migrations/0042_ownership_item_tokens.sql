@@ -34,6 +34,11 @@
 --   a taker whose take's answer was lost reads it back and holds the items
 --   only where the seat's epoch read with them is its own. One row with no
 --   item where the store has none, carrying the watermark.
+-- - `ownership_changes_after(after, most)`: the feed's changes after
+--   sequence `after`, in order, at most `most` (and 1000): what a reader
+--   follows after it lists at a watermark (M2 2.3). Sequences are taken
+--   under the feed's one head row, held to the commit, so they become
+--   visible in order and a follower misses none.
 -- - An index of the feed's generation rows by their value, partial on
 --   `what = 'generation'`: a raise's row is found by the generation it
 --   made, never by paging 100k seeded accounts' rows.
@@ -266,9 +271,24 @@ $body$);
         ON a.store = $1 AND ($2 IS NULL OR a.writer_group = $2)
      ORDER BY a.item
 $body$);
+    EXECUTE
+        'CREATE FUNCTION ownership_changes_after(after bigint, most integer)
+         RETURNS TABLE (sequence bigint, what text, was text, became text, cause text)
+         LANGUAGE sql
+         STABLE
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+    SELECT c.sequence, c.what, c.was, c.became, c.cause
+      FROM ownership_change c
+     WHERE c.sequence > $1
+     ORDER BY c.sequence
+     LIMIT least(greatest($2, 0), 1000)
+$body$);
 END
 $do$;
 
 REVOKE ALL ON FUNCTION ownership_seed_seat(text, integer, integer, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_seed_shard(text, integer, bigint, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_list_items(text, integer) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_changes_after(bigint, integer) FROM PUBLIC;
