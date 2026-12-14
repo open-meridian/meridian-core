@@ -119,10 +119,6 @@ fn the_accounts_seed_is_re_runnable_and_never_guesses_a_partition() {
             vec![("ACC-C", "P0"), ("ACC-C", "P1")],
             "more than one partition",
         ),
-        (
-            vec![("ACC-C", "P0"), ("ACC-D", "P7")],
-            "no book partition P7",
-        ),
     ] {
         let refused = account::seed(&mut record, &placed(&pairs)).expect_err(said);
         assert!(
@@ -219,7 +215,12 @@ fn a_seeds_rows_are_marked_backfilled_with_their_valid_time() {
                 true,
                 Some(1_700_000_000_000_000_000)
             ),
-            ("account:ACC-NEW".into(), "first-placement".into(), false, None),
+            (
+                "account:ACC-NEW".into(),
+                "first-placement".into(),
+                false,
+                None
+            ),
         ]
     );
     let indexed: bool = record
@@ -234,5 +235,33 @@ fn a_seeds_rows_are_marked_backfilled_with_their_valid_time() {
         )
         .unwrap()
         .get(0);
-    assert!(indexed, "the history's read of rows not backfilled has its index");
+    assert!(
+        indexed,
+        "the history's read of rows not backfilled has its index"
+    );
+}
+
+/// M2 2.5: an account is placed in a partition the record holds for the
+/// book. A move closed toward another database's partition names an item
+/// that database seeds later, so the seed takes it and the check, once
+/// every database has seeded, refuses one no database seeded, by name.
+#[test]
+fn the_check_refuses_an_account_in_a_partition_no_database_seeded() {
+    use meridian_changes::account;
+    let (url, _store) = store_at("own_account_check");
+    let mut record = client(&url);
+    book_partitions(&mut record, &["P0"]);
+    let placed = vec![
+        ("ACC-C".to_string(), "P0".to_string()),
+        ("ACC-D".to_string(), "P7".to_string()),
+    ];
+    assert_eq!(account::seed(&mut record, &placed).unwrap(), 2);
+    let refused = meridian_changes::seat::check_seed(&mut record, "bor").expect_err("P7");
+    assert!(
+        refused.contains("account seed refused: account ACC-D is placed in partition P7")
+            && refused.contains("no database of the book seeded it"),
+        "{refused}"
+    );
+    assignment::seed(&mut record, &item("bor", "P7"), 0, 0, 2).unwrap();
+    meridian_changes::seat::check_seed(&mut record, "bor").expect("every partition seeded");
 }

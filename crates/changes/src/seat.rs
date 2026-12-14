@@ -334,7 +334,8 @@ pub fn seed(client: &mut postgres::Client, seat: &Seat, epoch: i64) -> Result<u6
 /// 2.5; `ownership_check_seed`): refused by name where a seat is still at
 /// 0, or an item has no database -- a pointer head reported in some
 /// database ([`seed`] or [`crate::assignment::seed`] at -1) and no open
-/// head seeded anywhere.
+/// head seeded anywhere -- or, for the book, an account is placed in a
+/// partition no database seeded.
 pub fn check_seed(client: &mut postgres::Client, store: &str) -> Result<(), String> {
     client
         .query_one("SELECT ownership_check_seed($1)", &[&store])
@@ -342,7 +343,8 @@ pub fn check_seed(client: &mut postgres::Client, store: &str) -> Result<(), Stri
         .map_err(|failed| match failed.as_db_error() {
             Some(db)
                 if db.message().starts_with(SEED_REFUSED)
-                    || db.message().starts_with(crate::assignment::SEED_REFUSED) =>
+                    || db.message().starts_with(crate::assignment::SEED_REFUSED)
+                    || db.message().starts_with(crate::account::SEED_REFUSED) =>
             {
                 db.message().to_string()
             }

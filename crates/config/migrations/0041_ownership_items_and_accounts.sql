@@ -21,7 +21,8 @@
 --   a pointer head in that database and no open head there: the row made
 --   with no database, nothing raised, for the check to decide.
 -- - `ownership_check_seed(store)` (0039's, made again): also refuses by
---   name an item no database seeded an open head for.
+--   name an item no database seeded an open head for, and an account
+--   placed in a partition no database of the book seeded.
 -- - `ownership_item_now(store, item)`: the item's group, database, state,
 --   the move's target, and its token `(generation, greatest(the item's
 --   epoch, its group's seat epoch))`, computed here in one call under the
@@ -32,9 +33,10 @@
 -- - `ownership_seed_accounts(account_ids, partitions, valid_from_ns)`: the
 --   accounts' rows from the book's journals (M2 2.5), set-based, one change row per row it
 --   makes. Re-runnable: an account the record places already keeps its
---   row; one the journals place elsewhere, one open in two partitions and
---   one in a partition the record holds no book item for are refused by
---   name, and the batch writes nothing.
+--   row; one the journals place elsewhere and one open in two partitions
+--   are refused by name, and the batch writes nothing. One in a partition
+--   the record holds no book item for is refused by the check, once every
+--   database has seeded its items.
 -- - `ownership_place_account(account_id, partition)`: a first placement
 --   (M2 4.5): the row is unique, so a second first placement answers the
 --   first's partition and writes nothing; its change row, cause
@@ -236,6 +238,7 @@ $body$);
 DECLARE
     unseeded integer;
     no_open  text;
+    placed   text;
 BEGIN
     IF session_user::text IN ('meridian_lake', 'meridian_bor', 'meridian_instrument',
                               'meridian_street', 'meridian_conductor')
@@ -254,6 +257,18 @@ BEGIN
     IF no_open IS NOT NULL THEN
         RAISE EXCEPTION 'item seed refused: %''s item % has a pointer head and no open head anywhere: no database seeded it; a pointer head with no open head anywhere stops the migration',
             store, no_open;
+    END IF;
+    -- Every account placed in a partition the record holds for the book.
+    IF store = 'bor' THEN
+        SELECT o.account_id, o.partition INTO placed, no_open
+          FROM ownership_account o
+         WHERE NOT EXISTS (SELECT 1 FROM ownership_assignment a
+                            WHERE a.store = 'bor' AND a.item = o.partition)
+         ORDER BY o.account_id LIMIT 1;
+        IF FOUND THEN
+            RAISE EXCEPTION 'account seed refused: account % is placed in partition %, and the record holds no book partition %: no database of the book seeded it',
+                placed, no_open, no_open;
+        END IF;
     END IF;
 END
 $body$);
@@ -348,15 +363,10 @@ BEGIN
         RAISE EXCEPTION 'account seed refused: account % is open in more than one partition: a seed never guesses which holds it',
             named;
     END IF;
-    -- Placed only in a partition the record holds for the book.
-    SELECT x.partition INTO found_in FROM unnest(partitions) AS x(partition)
-     WHERE NOT EXISTS (SELECT 1 FROM ownership_assignment a
-                        WHERE a.store = 'bor' AND a.item = x.partition)
-     LIMIT 1;
-    IF FOUND THEN
-        RAISE EXCEPTION 'account seed refused: the record holds no book partition %; the book''s items are seeded first',
-            found_in;
-    END IF;
+    -- Placed in a partition the record holds for the book: checked by
+    -- ownership_check_seed once every database has seeded its items, since
+    -- a move closed toward another database's partition names an item that
+    -- database seeds later.
     -- The feed's head held for the rows' numbers: one change row each.
     SELECT h.last_sequence INTO STRICT sequence FROM ownership_change_head h FOR UPDATE;
     WITH made_rows AS (
