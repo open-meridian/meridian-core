@@ -1,6 +1,9 @@
 //! The `ownership` model's runs: M2 as written holds every invariant in
-//! each scope, but for its named readings (`known_readings`).
+//! each scope, but for its named readings (`known_readings`); and each
+//! planted variant is red on its own invariant in a scope where M2 as
+//! written holds it.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use stateright::{Checker, HasDiscoveries, Model};
@@ -431,4 +434,82 @@ fn record_shape_with_the_i5_and_i8_readings() {
 #[test]
 fn record_stale() {
     holds(stale());
+}
+
+/// A planted variant, run until it breaks `invariant`.
+fn planted(design: Design, scope: Scope, invariant: &'static str) {
+    let start = Instant::now();
+    let checker = Ownership { design, scope }
+        .checker()
+        .threads(threads())
+        .finish_when(HasDiscoveries::AnyOf(BTreeSet::from([invariant])))
+        .spawn_bfs()
+        .join();
+    let found = checker.discovery(invariant);
+    eprintln!(
+        "ownership {design:?}, {}: {} after {} states, {:.1?}",
+        scope.name,
+        if found.is_some() { "red" } else { "GREEN" },
+        checker.unique_state_count(),
+        start.elapsed()
+    );
+    let path =
+        found.unwrap_or_else(|| panic!("{design:?} not red on {invariant} in {}", scope.name));
+    eprintln!("{}", trace(path.into_actions()));
+}
+
+#[test]
+fn cached_max_is_red() {
+    planted(Design::CachedMax, moving(), "I2 no stale write");
+}
+
+#[test]
+fn a_store_minting_its_own_epoch_is_red() {
+    planted(Design::StoreMints, timeline(), "I3 no token twice");
+}
+
+#[test]
+fn a_generation_from_the_restored_record_alone_is_red() {
+    planted(Design::FloorIgnored, restore_twice(), "I3 no token twice");
+}
+
+#[test]
+fn no_generation_raise_after_a_lost_tail_is_red() {
+    planted(Design::NoGenerationRaise, control(), "I3 no token twice");
+}
+
+#[test]
+fn no_generation_at_all_is_red() {
+    planted(Design::NoGeneration, restore(), "I9 the generation");
+}
+
+#[test]
+fn held_apart_and_newer_are_red() {
+    planted(Design::CountTakes, stale(), "I5 shape order");
+}
+
+#[test]
+fn the_lazy_raise_is_red() {
+    planted(Design::Lazy, failover(), "E2 no stale fold");
+}
+
+#[test]
+fn no_held_state_check_is_red() {
+    planted(Design::NoHeldCheck, failover(), "E2 no stale fold");
+}
+
+#[test]
+fn the_pointer_first_switch_is_red() {
+    planted(Design::PointerFirst, moving(), "I1 one owner");
+}
+
+#[test]
+fn the_target_first_switch_is_red() {
+    planted(Design::TargetFirst, moving(), "I8 every move ends");
+}
+
+#[test]
+fn a_lost_moving_commit_served_without_reconcile_is_red() {
+    planted(Design::NoReconcile, lost_move(), "I10 reconcile");
+    planted(Design::NoReconcile, lost_move(), "I8 every move ends");
 }
