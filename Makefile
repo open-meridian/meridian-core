@@ -1496,6 +1496,13 @@ E2E_K3D_WHO_PULLED = echo "e2e-cluster-k3d: who pulled (time, node, pod, message
 # values by tools/test_ci_scripts.py.
 E2E_CHART_IMAGES := postgres:16-alpine nats:2.14.10-alpine registry:2.8.3
 
+# What Docker says of every node container of a failed run, one that exited
+# among them, and its k3s's last 200 lines (e2e/cluster/node-state.sh), in
+# .e2e-k3d-nodes.log, which CI keeps with the run's other logs: written
+# before anything asks the API server and before the cluster is removed. PR
+# CI 49179482006's host paths run: its one node's k3s restarted mid-run, the
+# API server answered nothing for 12 s, and the cluster was gone before
+# anything read the container's exit code, its restart count or why.
 E2E_K3D_PULLS_END = kill $$(cat .e2e-k3d-pulls.pid 2>/dev/null) 2>/dev/null; rm -f .e2e-k3d-pulls.pid
 
 e2e-cluster-k3d:
@@ -1505,7 +1512,7 @@ e2e-cluster-k3d:
 	@$(if $(E2E_K3D_SHARED),docker volume rm -f $(E2E_K3D_SHARED) >/dev/null && docker volume create $(E2E_K3D_SHARED) >/dev/null,:)
 	@echo "e2e-cluster-k3d: a cluster for $(E2E_CLUSTER_TARGET), on $(E2E_K3S_IMAGE)$(if $(E2E_K3S_AIRGAP), with its system images from $(E2E_K3S_AIRGAP))"
 	@$(if $(E2E_K3S_AIRGAP),test -s "$(E2E_K3S_AIRGAP)" || { echo "e2e-cluster-k3d: E2E_K3S_AIRGAP names $(E2E_K3S_AIRGAP): it is not there" >&2; exit 1; },:)
-	@rm -f .e2e-k3d-pulls.log; { docker events --filter type=image --filter event=pull --format '{{.Actor.ID}}' \
+	@rm -f .e2e-k3d-pulls.log .e2e-k3d-nodes.log; { docker events --filter type=image --filter event=pull --format '{{.Actor.ID}}' \
 		>.e2e-k3d-pulls.log 2>&1 & echo $$! >.e2e-k3d-pulls.pid; }; sleep 1
 	@: >.e2e-k3d.log; made=; nodes=; at=0; \
 	if [ "$(E2E_K3D_AGENTS)" != 0 ]; then nodes="--agents $(E2E_K3D_AGENTS)"; fi; \
@@ -1552,7 +1559,8 @@ e2e-cluster-k3d:
 		E2E_IMAGE_LOAD="e2e/cluster/image-load.sh $(K3D) $(E2E_K3D_CLUSTER)" E2E_CLUSTER_HTTP_PORT=$(E2E_K3D_HTTP); \
 	  held=$$?; \
 	  if [ $$held -ne 0 ]; then \
-	    echo "e2e-cluster-k3d: what the cluster said, in .e2e-cluster.log" >&2; \
+	    e2e/cluster/node-state.sh 200 $$(docker ps -a --filter label=k3d.cluster=$(E2E_K3D_CLUSTER) --format '{{.Names}}' | grep -e '-server-' -e '-agent-' | sort) > .e2e-k3d-nodes.log 2>&1; \
+	    echo "e2e-cluster-k3d: what the cluster said, in .e2e-cluster.log, and Docker of its nodes, in .e2e-k3d-nodes.log" >&2; \
 	    { KUBECONFIG=$(E2E_K3D_KUBECONFIG) kubectl get pods -A -o wide; \
 	      KUBECONFIG=$(E2E_K3D_KUBECONFIG) kubectl -n $(E2E_K3D_NAMESPACE) get events --sort-by=.lastTimestamp; \
 	      for pod in $$(KUBECONFIG=$(E2E_K3D_KUBECONFIG) kubectl -n $(E2E_K3D_NAMESPACE) get pods -o name); do \
