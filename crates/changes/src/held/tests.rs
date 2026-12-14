@@ -201,3 +201,32 @@ fn a_head_showing_a_higher_token_drops_the_seat_and_reads_no_head_again() {
     assert!(memory(&seat.bound));
     assert_eq!(seat.reads.load(Ordering::SeqCst), 2);
 }
+
+/// review-b2-part1 F7: the head read has its own deadline, one lease
+/// duration from its send, as a reply later than that confirms nothing --
+/// and past it the read goes to the record, never waiting on a database
+/// that does not answer.
+#[test]
+fn a_head_read_that_does_not_answer_within_its_deadline_sends_the_read_to_the_record() {
+    let clock = Arc::new(ManualClock::at(1_700_000_000 * SECOND));
+    let bound = Bound::new(
+        clock as Arc<dyn Clock>,
+        Duration::from_millis(300),
+        || HELD,
+        || {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(HELD)
+        },
+    );
+    let asked = std::time::Instant::now();
+    let answer = bound.answers();
+    let waited = asked.elapsed();
+    assert_eq!(answer, Answer::Record);
+    assert!(waited < Duration::from_millis(1_500), "waited {waited:?}");
+    assert_eq!(
+        bound.answers(),
+        Answer::Record,
+        "still under way: no second head read"
+    );
+    assert_eq!(bound.head_reads(), 1);
+}

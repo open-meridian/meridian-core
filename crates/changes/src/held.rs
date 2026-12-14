@@ -16,7 +16,8 @@
 //!   ([`Bound::answers`]), the last step before it, never a flag a
 //!   loop clears. Past the bound, one read of the seat's head at the database
 //!   confirms or sends the read to the record -- at most one such read in
-//!   flight, so an idle writer reads its head about once per lease duration.
+//!   flight, waited on no longer than one lease duration, so an idle writer
+//!   reads its head about once per lease duration.
 //! - **The grain** is the seat and one store database: one `Bound` per
 //!   database a writer's held copy holds items of.
 //!
@@ -26,7 +27,7 @@
 //! has) is M2 6.3's. Readers and followers hold no token to confirm: rules 6
 //! and 7, never this.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -37,11 +38,12 @@ use crate::token::Token;
 /// The token the member holds for its seat now, and a read of the seat's
 /// head at the database.
 type Held = Box<dyn Fn() -> Token + Send + Sync>;
-type Head = Box<dyn Fn() -> Result<Token, String> + Send + Sync>;
+type Head = Arc<dyn Fn() -> Result<Token, String> + Send + Sync>;
 
 /// A seat's bound over one store database.
 pub struct Bound {
     clock: Arc<dyn Clock>,
+    within: Duration,
     within_ns: i64,
     held: Held,
     head: Head,
@@ -51,8 +53,9 @@ pub struct Bound {
     /// The token held when a head read showed a higher one: the seat is
     /// dropped there while the member holds it.
     dropped: Mutex<Option<Token>>,
-    /// Held while a head read past the bound is under way: one at a time.
-    reading: Mutex<()>,
+    /// Set while a head read past the bound is under way, by its own
+    /// thread until it returns: one at a time.
+    reading: Arc<AtomicBool>,
     head_reads: AtomicU64,
 }
 
@@ -92,12 +95,13 @@ impl Bound {
     ) -> Self {
         Self {
             clock,
+            within,
             within_ns: i64::try_from(within.as_nanos()).unwrap_or(i64::MAX),
             held: Box::new(held),
-            head: Box::new(head),
+            head: Arc::new(head),
             confirmed: Mutex::new(None),
             dropped: Mutex::new(None),
-            reading: Mutex::new(()),
+            reading: Arc::new(AtomicBool::new(false)),
             head_reads: AtomicU64::new(0),
         }
     }
@@ -143,15 +147,20 @@ impl Bound {
         if self.within() {
             return Answer::Memory;
         }
-        let Ok(_one) = self.reading.try_lock() else {
+        if self
+            .reading
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return Answer::Record;
-        };
+        }
         let sending = self.sending();
         if sending.token.epoch_absent() || sending.sent.is_none() {
+            self.reading.store(false, Ordering::Release);
             return Answer::Record;
         }
         self.head_reads.fetch_add(1, Ordering::Relaxed);
-        match (self.head)() {
+        match self.head_read() {
             Ok(head) if head == sending.token => {
                 self.confirmed(sending);
                 if self.within() {
@@ -166,6 +175,30 @@ impl Bound {
             }
             Ok(_) | Err(_) => Answer::Record,
         }
+    }
+
+    /// One read of the seat's head, on its own thread, waited on no longer
+    /// than one lease duration from its send: a reply later than that
+    /// confirms nothing, so past it the read is the record's, never waiting
+    /// on a database that does not answer (review-b2-part1 F7). The thread
+    /// clears `reading` when the read returns, so none other starts before.
+    fn head_read(&self) -> Result<Token, String> {
+        let (head, reading) = (Arc::clone(&self.head), Arc::clone(&self.reading));
+        let (reply, replied) = std::sync::mpsc::channel();
+        let read = std::thread::Builder::new()
+            .name("held-head-read".into())
+            .spawn(move || {
+                let shown = head();
+                reading.store(false, Ordering::Release);
+                let _ = reply.send(shown);
+            });
+        if let Err(failed) = read {
+            self.reading.store(false, Ordering::Release);
+            return Err(format!("the head read did not start: {failed}"));
+        }
+        replied
+            .recv_timeout(self.within)
+            .map_err(|_| "the head read did not answer within one lease duration".to_string())?
     }
 
     /// How many head reads it made past the bound.
