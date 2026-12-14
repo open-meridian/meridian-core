@@ -16,6 +16,13 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
+/// Wait `for_` on the runtime's timer: a pause between asks of the same
+/// request (M5 5.4, "no responders" held), never a reading of the time. Here
+/// so the one clock stays the one place a component waits on time.
+pub async fn wait(for_: std::time::Duration) {
+    tokio::time::sleep(for_).await;
+}
+
 /// Where the time comes from: nanoseconds since the Unix epoch.
 pub trait Clock: Send + Sync {
     fn now_ns(&self) -> i64;

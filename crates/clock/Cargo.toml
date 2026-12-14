@@ -10,6 +10,9 @@ description = "The deployment's one clock: the trait every component reads time 
 # on nothing of theirs; libc alone, for the running reading the operating
 # system gives (M2 section 5 rule 5's bound: CLOCK_BOOTTIME).
 [dependencies]
+# The one wait outside a component's own timers: an asker holding a request
+# its owner nobody serves (M5 5.4), on the runtime's timer.
+tokio.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc.workspace = true

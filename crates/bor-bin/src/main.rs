@@ -275,6 +275,9 @@ fn run() -> Result<(), String> {
         // Its working budget (stage M), less the hot layer's bound.
         meridian_member::install_budget("bor", books_bound as u64)?;
         let bus = bus_from_env(&instance_id).await?;
+        // Its requests' sender segment is its component's name: the runtime's
+        // credential is shared by four (M5 4.1; Q2, condition 1).
+        bus.send_as("bor")?;
         // The revision this member runs, said in the book's database 0 for
         // as long as it runs, whatever its mode (step 3d; `book_member`,
         // ruled 2026-11-15): what the control group's sweep waits on before

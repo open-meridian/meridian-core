@@ -38,6 +38,7 @@ use crate::backend::{Answer, Backend, BusError, Delivery, DropCount, Handler, Su
 use crate::topic;
 
 mod address;
+mod owned;
 pub use address::INTERNAL_TLS_CA;
 use address::{credential_in, redacted};
 
@@ -138,6 +139,9 @@ pub struct NatsBackend {
     /// The URL it connected by, for a connection of its own to each other
     /// server of the broker's cluster ([`Backend::subscribed`]).
     url: String,
+
+    /// Its sender segment, and the owner values it serves (M5 4.1, 4.2).
+    owned: owned::Owned,
 }
 
 /// One subscription being made at the broker, counted until it is made --
@@ -308,6 +312,7 @@ impl NatsBackend {
             unmade,
             withdrawn: Arc::new(tokio::sync::watch::channel(None).0),
             url: url.to_string(),
+            owned: owned::Owned::new(url),
         })
     }
 
@@ -616,7 +621,18 @@ impl Backend for NatsBackend {
     /// different problems to whoever is holding a pager: one is a deployment
     /// missing a component, the other is a component that is too slow or gone.
     fn request<'a>(&'a self, topic: &'a str, envelope: Envelope, timeout: Duration) -> Answer<'a> {
-        self.ask(topic, envelope, timeout, None)
+        self.ask(topic, envelope, timeout, None, crate::routing::ANY)
+    }
+
+    /// The same, addressed to the owner segment `owner` (M5 4.2).
+    fn request_to<'a>(
+        &'a self,
+        topic: &'a str,
+        owner: &'a str,
+        envelope: Envelope,
+        timeout: Duration,
+    ) -> Answer<'a> {
+        self.ask(topic, envelope, timeout, None, owner)
     }
 
     /// The same, addressed to writer group `group` (step 3d, approved
@@ -629,12 +645,28 @@ impl Backend for NatsBackend {
         timeout: Duration,
         group: u32,
     ) -> Answer<'a> {
-        self.ask(topic, envelope, timeout, Some(group))
+        self.ask(topic, envelope, timeout, Some(group), crate::routing::ANY)
     }
 
     /// Offer a local handler's answer to writer group `group` alone.
     fn serve_group(&self, topic: &str, queue: &str, group: u32, handler: Handler) {
         self.offer(topic, queue, handler, None, Some(group), None);
+    }
+
+    /// Offer `topic` to requests addressed `owner`, in a queue group of
+    /// that owner's own, until [`Backend::leave_owner`].
+    fn serve_owner(&self, topic: &str, group: &str, owner: &str, handler: Handler) {
+        let left = self.owned.serving(owner);
+        let queue = format!("{group}.{owner}");
+        self.offer_to(topic, &queue, handler, None, None, None, (owner, left));
+    }
+
+    fn leave_owner(&self, owner: &str) {
+        self.owned.leave(owner);
+    }
+
+    fn send_as(&self, sender: &str) {
+        self.owned.send_as(sender);
     }
     /// Offer a local handler's answer to callers in other processes.
     fn serve(&self, topic: &str, group: &str, handler: Handler) {
@@ -976,14 +1008,19 @@ impl NatsBackend {
         envelope: Envelope,
         timeout: Duration,
         group: Option<u32>,
+        owner: &'a str,
     ) -> Answer<'a> {
         let client = self.client.clone();
         let subject = topic.to_string();
+        let sender = self.owned.sender();
 
         Box::pin(async move {
             if !topic::is_publishable(&subject) {
                 return Err(BusError::NotPublishable(subject));
             }
+            // Its topic, its sender and its owner, six tokens (M5 4.1).
+            let sent_on = crate::routing::request_subject(&subject, &sender, owner)
+                .map_err(|_| BusError::NotPublishable(subject.clone()))?;
 
             // A question past what the broker carries is refused here,
             // naming its size, rather than by the client's own words.
@@ -1005,7 +1042,7 @@ impl NatsBackend {
             let asked = tokio::time::timeout(
                 timeout,
                 client.send_request(
-                    subject.clone(),
+                    sent_on,
                     async_nats::Request::new()
                         .payload(question.into())
                         .headers({
@@ -1076,8 +1113,27 @@ impl NatsBackend {
         writer_group: Option<u32>,
         route: Option<crate::backend::PreRoute>,
     ) {
+        let any = (crate::routing::ANY, owned::staying());
+        self.offer_to(topic, group, handler, delivered, writer_group, route, any);
+    }
+
+    /// [`NatsBackend::offer`], to requests addressed `owner`, left when
+    /// `left` says so.
+    #[allow(clippy::too_many_arguments)]
+    fn offer_to(
+        &self,
+        topic: &str,
+        group: &str,
+        handler: Handler,
+        delivered: Option<Arc<Notify>>,
+        writer_group: Option<u32>,
+        route: Option<crate::backend::PreRoute>,
+        (owner, mut left): (&str, tokio::sync::watch::Receiver<bool>),
+    ) {
         let client = self.client.clone();
         let subject = topic.to_string();
+        let served_on = crate::routing::served_subject(topic, owner);
+        let sender = self.owned.sender_now();
         let group = group.to_string();
         let subscribing = Subscribing::begun(&self.pending, &self.unmade);
         let mut withdrawing = self.withdrawn.subscribe();
@@ -1085,7 +1141,7 @@ impl NatsBackend {
         self.handle.spawn(async move {
             // One of the component's queue group (contract v25): each request
             // reaches one copy of the component, which answers it.
-            let subscribed = client.queue_subscribe(subject.clone(), group).await;
+            let subscribed = client.queue_subscribe(served_on, group).await;
             let mut requests = match subscribed {
                 Ok(requests) => {
                     subscribing.made();
@@ -1101,9 +1157,18 @@ impl NatsBackend {
             // group's others ([`Backend::withdraw`]): what had already
             // arrived is still answered.
             let mut watching = true;
+            let mut owning = true;
             loop {
                 let message = tokio::select! {
                     biased;
+                    // Left first, before what was delivered is answered (5.5).
+                    told = left.changed(), if owning => {
+                        owning = false;
+                        if told.is_ok() && *left.borrow() {
+                            leave(&client, &mut requests, &subject).await;
+                        }
+                        continue;
+                    }
                     told = withdrawing.changed(), if watching => {
                         let leaves = withdrawing
                             .borrow_and_update()
@@ -1164,6 +1229,7 @@ impl NatsBackend {
                 let topic = subject.clone();
                 let delivered = delivered.clone();
                 let route = route.clone();
+                let sender = sender.clone();
                 // How long it took is counted from here, its turn included.
                 let asked_at = std::time::Instant::now();
 
@@ -1212,6 +1278,13 @@ impl NatsBackend {
                                 // What is left of it, the owner's to keep.
                                 headers.insert(TIMEOUT_HEADER, left.to_string().as_str());
                             }
+                            let named = sender.read().expect("sender poisoned").clone();
+                            let internal = crate::routing::request_subject(
+                                &internal,
+                                &named,
+                                crate::routing::ANY,
+                            )
+                            .unwrap_or(internal);
                             match client
                                 .publish_with_reply_and_headers(
                                     internal,
@@ -1362,112 +1435,5 @@ pub(crate) fn past_the_broker(topic: &str, size: usize, most: usize) -> Option<S
 }
 
 #[cfg(test)]
-mod size_tests {
-    use super::*;
-
-    #[test]
-    fn an_answer_past_the_limit_is_named_by_topic_and_size() {
-        let most = 1_048_576;
-        assert_eq!(past_the_broker("platform.x.query.y", most, most), None);
-        let said = past_the_broker(
-            "platform.config.query.read-plugin-catalogue",
-            1_050_251,
-            most,
-        )
-        .expect("past the limit");
-        assert!(
-            said.contains("`platform.config.query.read-plugin-catalogue`"),
-            "{said}"
-        );
-        assert!(said.contains("1050251 bytes"), "{said}");
-        assert!(said.contains("limit of 1048576 bytes"), "{said}");
-        // A broker that states no limit is not second-guessed.
-        assert_eq!(past_the_broker("platform.x.query.y", 5, 0), None);
-    }
-}
-
-#[cfg(test)]
-mod listening_tests {
-    use super::*;
-
-    #[test]
-    fn subscriptions_made_and_dropped_are_not_held_for_ever() {
-        let listening = Listening::default();
-        let kept = DropCount::default();
-        listening.hold(&kept);
-        for _ in 0..10_000 {
-            listening.hold(&DropCount::default());
-        }
-        let held = listening.0.lock().unwrap().len();
-        assert!(
-            held <= 8,
-            "{held} held of 10,000 made and dropped and 1 live"
-        );
-        // And the one live still counts a connection lost.
-        assert_eq!(listening.lost(), 1);
-        assert_eq!(kept.get(), 1);
-    }
-}
-
-#[cfg(test)]
-mod bounded_tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    /// A burst of requests: never more than the permits answering at once,
-    /// and every one answered, admitted at the gate as the broker's are
-    /// (the resilience spec's section 10a): one caller's burst within its
-    /// share waits its turn.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_burst_is_answered_at_most_handlers_at_once_at_a_time() {
-        let now = Arc::new(AtomicUsize::new(0));
-        let most = Arc::new(AtomicUsize::new(0));
-        let mut tasks = Vec::new();
-        for n in 0..(meridian_budget::HANDLERS_AT_ONCE * 5) {
-            let (now, most) = (now.clone(), most.clone());
-            let handler: Handler = Arc::new(move |_| {
-                let at = now.fetch_add(1, Ordering::SeqCst) + 1;
-                most.fetch_max(at, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(20));
-                now.fetch_sub(1, Ordering::SeqCst);
-                Ok((n.to_string(), Vec::new()))
-            });
-            let asked = Envelope {
-                meta: None,
-                payload_type: String::new(),
-                payload: Vec::new(),
-            };
-            tasks.push(tokio::spawn(async move {
-                crate::router::admitted(
-                    "platform.lake.query.list-quotes",
-                    asked,
-                    handler,
-                    None,
-                    None,
-                )
-                .await
-                .0
-                .unwrap()
-                .unwrap()
-                .0
-                .parse::<usize>()
-                .unwrap()
-            }));
-        }
-        let mut answered = Vec::new();
-        for task in tasks {
-            answered.push(task.await.unwrap());
-        }
-        answered.sort_unstable();
-        assert_eq!(
-            answered,
-            (0..meridian_budget::HANDLERS_AT_ONCE * 5).collect::<Vec<_>>()
-        );
-        let most = most.load(Ordering::SeqCst);
-        assert!(
-            most <= meridian_budget::HANDLERS_AT_ONCE,
-            "{most} answered at once"
-        );
-        assert!(most > 1, "answered concurrently all the same: {most}");
-    }
-}
+#[path = "nats/tests.rs"]
+mod tests;
