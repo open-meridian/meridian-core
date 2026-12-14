@@ -69,10 +69,8 @@ fn a_placement_in_a_partition_the_record_does_not_hold_is_refused() {
 
 /// M2 2.5 ("account rows from the journals' close and open entries";
 /// "re-runnable"): the accounts' seed makes each row once, with its change
-/// row, and a run again makes none; an account the journals now place in
-/// another partition than the record's, one open in two partitions and
-/// one in a partition the record does not hold are refused by name, and
-/// a refused batch writes nothing.
+/// row, and a run again makes none; an account the journals name open in
+/// two partitions is refused by name, and a refused batch writes nothing.
 #[test]
 fn the_accounts_seed_is_re_runnable_and_never_guesses_a_partition() {
     use meridian_changes::account::{self, SEED_REFUSED};
@@ -87,11 +85,15 @@ fn the_accounts_seed_is_re_runnable_and_never_guesses_a_partition() {
     };
     let before = last_change(&mut record);
     assert_eq!(
-        account::seed(&mut record, &placed(&[("ACC-B", "P1"), ("ACC-A", "P0")])).unwrap(),
+        account::seed(&mut record, &placed(&[("ACC-B", "P1"), ("ACC-A", "P0")]))
+            .unwrap()
+            .made,
         2
     );
     assert_eq!(
-        account::seed(&mut record, &placed(&[("ACC-A", "P0"), ("ACC-B", "P1")])).unwrap(),
+        account::seed(&mut record, &placed(&[("ACC-A", "P0"), ("ACC-B", "P1")]))
+            .unwrap()
+            .made,
         0,
         "a run again makes nothing"
     );
@@ -113,13 +115,10 @@ fn the_accounts_seed_is_re_runnable_and_never_guesses_a_partition() {
             ),
         ]
     );
-    for (pairs, said) in [
-        (vec![("ACC-C", "P0"), ("ACC-A", "P1")], "places it in P0"),
-        (
-            vec![("ACC-C", "P0"), ("ACC-C", "P1")],
-            "more than one partition",
-        ),
-    ] {
+    for (pairs, said) in [(
+        vec![("ACC-C", "P0"), ("ACC-C", "P1")],
+        "more than one partition",
+    )] {
         let refused = account::seed(&mut record, &placed(&pairs)).expect_err(said);
         assert!(
             refused.starts_with(SEED_REFUSED) && refused.contains(said),
@@ -128,6 +127,55 @@ fn the_accounts_seed_is_re_runnable_and_never_guesses_a_partition() {
     }
     assert_eq!(last_change(&mut record), seeded, "nothing recorded");
     assert_eq!(account::now(&mut record, "ACC-C").unwrap(), None);
+    assert_eq!(
+        account::now(&mut record, "ACC-A").unwrap().as_deref(),
+        Some("P0")
+    );
+}
+
+/// M2 4.5 ("which wins, in normal running: the record's row"), 2.5
+/// (re-runnable), review-b1-rows-1-2 F3: a seed run again whose journals
+/// place an account elsewhere than the record -- a move caught between its
+/// close and the record's switch, or one the record lags -- keeps the
+/// record's row, writes no change row for it, and reports the difference;
+/// the rest of the batch is seeded.
+#[test]
+fn a_seed_run_again_keeps_the_records_partition_and_reports_the_difference() {
+    use meridian_changes::account::{self, Seeded};
+    let (url, _store) = store_at("own_account_rerun");
+    let mut record = client(&url);
+    book_partitions(&mut record, &["P0", "P1"]);
+    let placed = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(account, partition)| (account.to_string(), partition.to_string()))
+            .collect()
+    };
+    account::seed(&mut record, &placed(&[("ACC-A", "P0")])).unwrap();
+    let before = last_change(&mut record);
+    let seeded = account::seed(&mut record, &placed(&[("ACC-A", "P1"), ("ACC-D", "P0")]))
+        .expect("the record's row wins: kept, not refused");
+    assert_eq!(
+        seeded,
+        Seeded {
+            made: 1,
+            differences: vec![
+                "account ACC-A: this database's journals place it in partition P1, and the \
+                 record places it in P0: the record's row is kept (M2 4.5)"
+                    .to_string()
+            ],
+        }
+    );
+    assert_eq!(
+        changed_after(&mut record, before),
+        vec![(
+            "account:ACC-D".to_string(),
+            None,
+            "P0".to_string(),
+            "seed".to_string()
+        )],
+        "ACC-A's row unchanged, so no change row"
+    );
     assert_eq!(
         account::now(&mut record, "ACC-A").unwrap().as_deref(),
         Some("P0")
@@ -147,7 +195,7 @@ fn the_accounts_seed_takes_a_batch_in_one_call() {
     let placed: Vec<(String, String)> = (0..10_000)
         .map(|n| (format!("ACC-{n:05}"), format!("P{}", n % 3)))
         .collect();
-    assert_eq!(account::seed(&mut record, &placed).unwrap(), 10_000);
+    assert_eq!(account::seed(&mut record, &placed).unwrap().made, 10_000);
     assert_eq!(last_change(&mut record), before + 10_000);
     let (rows, lowest, highest): (i64, i64, i64) = {
         let row = record
@@ -193,7 +241,7 @@ fn a_seeds_rows_are_marked_backfilled_with_their_valid_time() {
             valid_from_ns: None,
         },
     ];
-    assert_eq!(account::seed_valid_from(&mut record, &placed).unwrap(), 2);
+    assert_eq!(account::seed_valid_from(&mut record, &placed).unwrap().made, 2);
     assert_eq!(account::place(&mut record, "ACC-NEW", "P0").unwrap(), "P0");
     let rows: Vec<(String, String, bool, Option<i64>)> = record
         .query(
@@ -255,7 +303,7 @@ fn the_check_refuses_an_account_in_a_partition_no_database_seeded() {
         ("ACC-C".to_string(), "P0".to_string()),
         ("ACC-D".to_string(), "P7".to_string()),
     ];
-    assert_eq!(account::seed(&mut record, &placed).unwrap(), 2);
+    assert_eq!(account::seed(&mut record, &placed).unwrap().made, 2);
     let refused = meridian_changes::seat::check_seed(&mut record, "bor").expect_err("P7");
     assert!(
         refused.contains("account seed refused: account ACC-D is placed in partition P7")

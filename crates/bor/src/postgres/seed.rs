@@ -145,16 +145,16 @@ fn heads_in(
         let named: Option<i32> = row.get(1);
         let epoch: i64 = row.get(2);
         let sequence: i64 = row.get(3);
+        let named = named
+            .and_then(|group| u32::try_from(group).ok())
+            .filter(|group| *group < count && partition != CONTROL_PARTITION);
         let group = if partition == CONTROL_PARTITION {
             if database != 0 {
                 continue;
             }
             0
         } else {
-            named
-                .and_then(|group| u32::try_from(group).ok())
-                .filter(|group| *group < count)
-                .unwrap_or_else(|| meridian_changes::groups::owner(&partition, count))
+            named.unwrap_or_else(|| meridian_changes::groups::owner(&partition, count))
         };
         let pointer = epoch == meridian_changes::moves::POINTER_EPOCH;
         let home = meridian_changes::databases::of_group(group, databases.max(1)) == database;
@@ -167,6 +167,7 @@ fn heads_in(
             writer_group: group,
             epoch,
             written: sequence > 0,
+            named: named.is_some(),
         });
     }
     Ok(heads)

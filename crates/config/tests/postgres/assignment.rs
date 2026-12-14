@@ -203,6 +203,56 @@ fn a_seed_run_again_at_a_new_count_keeps_the_records_group() {
     );
 }
 
+/// M2 4.5 (the record's row wins), 4.3 step 4, review-b1-rows-1-2 F7: a
+/// seed run again whose head, in the database the record names, names its
+/// own writer group -- one a move re-pinned, not the rendezvous at a new
+/// count -- keeps the record's group, raises the epoch as ever, and
+/// reports the difference; a head naming no group defers to the record
+/// silently.
+#[test]
+fn a_head_naming_another_group_than_the_records_is_kept_and_reported() {
+    use meridian_changes::assignment::{seed_head, Head, Seeded};
+    let (url, _store) = store_at("own_item_named");
+    let mut record = client(&url);
+    seed(&mut record, "bor", 2, 0, 2).unwrap();
+    seed(&mut record, "bor", 2, 1, 2).unwrap();
+    let head = |writer_group, epoch, named| Head {
+        item: "P4".into(),
+        writer_group,
+        epoch,
+        valid_from_ns: None,
+        written: true,
+        named,
+    };
+    seed_head(&mut record, "bor", 0, &head(0, 3, false)).unwrap();
+    assert_eq!(
+        seed_head(&mut record, "bor", 0, &head(1, 3, false)).unwrap(),
+        Seeded {
+            epoch: 3,
+            difference: None
+        },
+        "the rendezvous at another count: the record's group, silently"
+    );
+    assert_eq!(
+        seed_head(&mut record, "bor", 0, &head(1, 5, true)).unwrap(),
+        Seeded {
+            epoch: 5,
+            difference: Some(
+                "bor's item P4: its head in database 0 names writer group 1, and the record \
+                 holds it at group 0: the record's group is kept (M2 4.5)"
+                    .to_string()
+            ),
+        }
+    );
+    let assigned = assignment::now(&mut record, &item("bor", "P4"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (assigned.writer_group, assigned.database, assigned.token.epoch),
+        (0, Some(0), 5)
+    );
+}
+
 /// M2 2.4, 2.5: each row an item's seed makes or raises leaves one change
 /// row, cause `seed`; a seed that changes nothing leaves none.
 #[test]

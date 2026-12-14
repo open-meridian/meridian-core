@@ -14,7 +14,9 @@
 --   database, after its seats' seed (M2 2.5). An open head in `database` at `epoch` names the
 --   item's group and database where the record names none yet; where it
 --   does, the record's are kept (a count changes nothing by itself, 4.3
---   step 4). A head no one wrote (`written` false: a database added later
+--   step 4), and a head that names another group there (`named`: its own
+--   `writer_group`, not the rendezvous) is answered as a difference to
+--   report (4.5: the record's row wins). A head no one wrote (`written` false: a database added later
 --   holds one of every item) is not where the item is found: a written
 --   head outranks it, in any container's order, as v31's furthest head
 --   does, and it never displaces or contradicts a row that names a
@@ -37,8 +39,9 @@
 -- - `ownership_seed_accounts(account_ids, partitions, valid_from_ns)`: the
 --   accounts' rows from the book's journals (M2 2.5), set-based, one change row per row it
 --   makes. Re-runnable: an account the record places already keeps its
---   row; one the journals place elsewhere and one open in two partitions
---   are refused by name, and the batch writes nothing. One in a partition
+--   row, and one the journals place elsewhere is answered as a difference
+--   to report, never refused (4.5: the record's row wins). One open in two
+--   partitions is refused by name, and the batch writes nothing. One in a partition
 --   the record holds no book item for is refused by the check, once every
 --   database has seeded its items.
 -- - `ownership_place_account(account_id, partition)`: a first placement
@@ -102,8 +105,9 @@ BEGIN
     EXECUTE
         'CREATE FUNCTION ownership_seed_assignment(store text, item text, writer_group integer,
                                                    database integer, epoch bigint,
-                                                   valid_from_ns bigint, written boolean)
-         RETURNS bigint
+                                                   valid_from_ns bigint, written boolean,
+                                                   named boolean,
+                                                   OUT seeded bigint, OUT differs text)
          LANGUAGE plpgsql
          SECURITY DEFINER
          SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
@@ -198,6 +202,13 @@ BEGIN
             UPDATE ownership_assignment a SET written = true
              WHERE a.store = store AND a.item = item;
         END IF;
+        -- A head that names its own group (not the rendezvous at a count)
+        -- and another than the record's: the record's is kept (M2 4.5),
+        -- and the difference reported.
+        IF epoch <> -1 AND held_in = database AND named AND writer_group <> held_group THEN
+            differs := format('%s''s item %s: its head in database %s names writer group %s, and the record holds it at group %s: the record''s group is kept (M2 4.5)',
+                              store, item, database, writer_group, held_group);
+        END IF;
         IF epoch <> -1 AND held_in <> database AND written THEN
             RAISE EXCEPTION 'item seed refused: %''s item % has an open head in database %, and the record holds it in database %: a seed never guesses which owns it. Nothing is written and the upgrade stops here, before the store serves. Next: restore the backup taken before this upgrade (`meridian restore`) to run the release before, and report this message with the item''s head row in both databases: one is a copy a move left behind',
                 store, item, database, held_in;
@@ -240,7 +251,8 @@ BEGIN
     END IF;
 
     IF epoch = -1 THEN
-        RETURN held_at;
+        seeded := held_at;
+        RETURN;
     END IF;
 
     -- The epoch the greater; the group and database the record's.
@@ -267,7 +279,7 @@ BEGIN
         PERFORM setval('ownership_epoch', epoch, true);
     END IF;
 
-    RETURN raised;
+    seeded := raised;
 END
 $body$);
 
@@ -352,7 +364,7 @@ END
 $do$;
 
 REVOKE ALL ON FUNCTION ownership_seed_assignment(text, text, integer, integer, bigint, bigint,
-                                                  boolean)
+                                                  boolean, boolean)
     FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_check_seed(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_item_now(text, text) FROM PUBLIC;
@@ -367,8 +379,8 @@ DO $do$
 BEGIN
     EXECUTE
         'CREATE FUNCTION ownership_seed_accounts(account_ids text[], partitions text[],
-                                                 valid_from_ns bigint[])
-         RETURNS bigint
+                                                 valid_from_ns bigint[],
+                                                 OUT made bigint, OUT differs text[])
          LANGUAGE plpgsql
          SECURITY DEFINER
          SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
@@ -376,9 +388,6 @@ BEGIN
 #variable_conflict use_variable
 DECLARE
     named    text;
-    held     text;
-    found_in text;
-    made     bigint;
     sequence bigint;
 BEGIN
     IF session_user::text IN ('meridian_lake', 'meridian_instrument', 'meridian_street',
@@ -436,21 +445,19 @@ BEGIN
         RETURNING 1
     )
     SELECT count(*) INTO made FROM numbered;
-    -- An account the record places already keeps its row; one the
-    -- journals place elsewhere is refused, and the batch with it. Looked
-    -- at after the insert, so a first placement made meanwhile is seen
-    -- too.
-    SELECT a.account_id, a.partition, x.partition INTO named, held, found_in
-      FROM unnest(account_ids, partitions) AS x(account_id, partition)
+    -- An account the record places already keeps its row (M2 4.5: the
+    -- record's row wins); one the journals place elsewhere is reported,
+    -- never refused. Looked at after the insert, so a first placement made
+    -- meanwhile is seen too.
+    SELECT coalesce(array_agg(format('account %s: this database''s journals place it in partition %s, and the record places it in %s: the record''s row is kept (M2 4.5)',
+                                     x.account_id, x.partition, a.partition)
+                              ORDER BY x.account_id), '{}')
+      INTO differs
+      FROM (SELECT DISTINCT u.account_id, u.partition
+              FROM unnest(account_ids, partitions) AS u(account_id, partition)) x
       JOIN ownership_account a ON a.account_id = x.account_id
-     WHERE a.partition <> x.partition
-     LIMIT 1;
-    IF FOUND THEN
-        RAISE EXCEPTION 'account seed refused: account % is open in partition %, and the record places it in %: a seed never guesses which holds it',
-            named, found_in, held;
-    END IF;
+     WHERE a.partition <> x.partition;
     UPDATE ownership_change_head h SET last_sequence = sequence + made;
-    RETURN made;
 END
 $body$);
 

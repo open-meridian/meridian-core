@@ -116,6 +116,7 @@ fn heads_in(
                 epoch,
                 valid_from_ns: took.get(&epoch).copied(),
                 written: true,
+                named: false,
             });
         }
     }
@@ -130,12 +131,12 @@ fn heads_in(
         let named: Option<i32> = row.get(1);
         let epoch: i64 = row.get(2);
         let written: i64 = row.get(3);
-        let group = named
+        let named = named
             .and_then(|group| u32::try_from(group).ok())
-            .filter(|group| *group < count)
-            .unwrap_or_else(|| {
-                meridian_changes::groups::owner(crate::range::dataset_of(&partition), count)
-            });
+            .filter(|group| *group < count);
+        let group = named.unwrap_or_else(|| {
+            meridian_changes::groups::owner(crate::range::dataset_of(&partition), count)
+        });
         let pointer = epoch == meridian_changes::moves::POINTER_EPOCH;
         let home = meridian_changes::databases::of_group(group, databases.max(1)) == database;
         if !pointer && written <= 0 && !home {
@@ -147,6 +148,7 @@ fn heads_in(
             writer_group: group,
             epoch,
             written: written > 0,
+            named: named.is_some(),
         });
     }
     Ok(heads)

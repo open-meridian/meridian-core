@@ -30,6 +30,8 @@ pub struct Item {
 /// the store keeps one (the change row's valid time, 2.4); and whether it
 /// was written. A database added later holds a head no one wrote of every
 /// item: a written head outranks it, as v31's furthest head does.
+/// `named` says the head's own `writer_group` named the group, rather than
+/// the rendezvous at the count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Head {
     pub item: String,
@@ -37,6 +39,16 @@ pub struct Head {
     pub epoch: i64,
     pub valid_from_ns: Option<i64>,
     pub written: bool,
+    pub named: bool,
+}
+
+/// What an item's seed did: the item's epoch after, and where the head
+/// differs from the record's row, which is kept (M2 4.5: the record's row
+/// wins), the difference, for the migrate to report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seeded {
+    pub epoch: u64,
+    pub difference: Option<String>,
 }
 
 /// Where an item is, as the record holds it now.
@@ -134,8 +146,10 @@ pub fn seed_valid_from(
             epoch,
             valid_from_ns,
             written: true,
+            named: false,
         },
     )
+    .map(|seeded| seeded.epoch)
 }
 
 /// [`seed_valid_from`] from `head` as `store`'s database `database` holds
@@ -147,7 +161,7 @@ pub fn seed_head(
     store: &str,
     database: u32,
     head: &Head,
-) -> Result<u64, String> {
+) -> Result<Seeded, String> {
     let item = Item {
         store: store.to_string(),
         item: head.item.clone(),
@@ -156,7 +170,7 @@ pub fn seed_head(
     let database = i32::try_from(database).unwrap_or(i32::MAX);
     client
         .query_one(
-            "SELECT ownership_seed_assignment($1, $2, $3, $4, $5, $6, $7)",
+            "SELECT seeded, differs FROM ownership_seed_assignment($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
                 &item.store,
                 &item.item,
@@ -165,10 +179,15 @@ pub fn seed_head(
                 &head.epoch,
                 &head.valid_from_ns,
                 &head.written,
+                &head.named,
             ],
         )
-        .and_then(|row| row.try_get::<_, i64>(0))
-        .map(|seeded| u64::try_from(seeded).unwrap_or_default())
+        .and_then(|row| {
+            Ok(Seeded {
+                epoch: u64::try_from(row.try_get::<_, i64>(0)?).unwrap_or_default(),
+                difference: row.try_get(1)?,
+            })
+        })
         .map_err(|failed| match failed.as_db_error() {
             Some(db) if db.message().starts_with(SEED_REFUSED) => db.message().to_string(),
             _ => format!(

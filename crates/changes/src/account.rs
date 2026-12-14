@@ -18,13 +18,15 @@ pub const PLACEMENT_REFUSED: &str = "account placement refused:";
 
 /// Seed the accounts' rows from the book's journals (M2 2.5): each
 /// `(account, partition)` the partition its open entry names. Set-based,
-/// one call a batch. An account the record places already keeps its row;
-/// one the journals place elsewhere, one named twice in two partitions and
-/// one in a partition the record holds no book item for are refused by
-/// name, and nothing is written. Answers how many rows it made, each with
-/// its change row, marked backfilled with no valid time:
-/// [`seed_valid_from`] gives each one.
-pub fn seed(client: &mut postgres::Client, placed: &[(String, String)]) -> Result<u64, String> {
+/// one call a batch. An account the record places already keeps its row,
+/// and one the journals place elsewhere is answered as a difference (4.5:
+/// the record's row wins); one named in two partitions is refused by name,
+/// and nothing is written. One in a partition the record holds no book
+/// item for is the check's to refuse ([`crate::seat::check_seed`]), once
+/// every database has seeded. Answers how many rows it made, each with its
+/// change row, marked backfilled with no valid time ([`seed_valid_from`]
+/// gives each one), and the differences.
+pub fn seed(client: &mut postgres::Client, placed: &[(String, String)]) -> Result<Seeded, String> {
     let placed: Vec<Placed> = placed
         .iter()
         .map(|(account, partition)| Placed {
@@ -46,19 +48,36 @@ pub struct Placed {
     pub valid_from_ns: Option<i64>,
 }
 
+/// What an accounts' seed did: how many rows it made, and, for each account
+/// the record places already in another partition than the journals do,
+/// the difference, for the migrate to report: the record's row is kept (M2
+/// 4.5: the record's row wins).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Seeded {
+    pub made: u64,
+    pub differences: Vec<String>,
+}
+
 /// [`seed`], each account's change row marked backfilled with its open
 /// entry's time as its valid time (M2 2.4, T14).
-pub fn seed_valid_from(client: &mut postgres::Client, placed: &[Placed]) -> Result<u64, String> {
+pub fn seed_valid_from(
+    client: &mut postgres::Client,
+    placed: &[Placed],
+) -> Result<Seeded, String> {
     let accounts: Vec<&str> = placed.iter().map(|one| one.account.as_str()).collect();
     let partitions: Vec<&str> = placed.iter().map(|one| one.partition.as_str()).collect();
     let valid: Vec<Option<i64>> = placed.iter().map(|one| one.valid_from_ns).collect();
     client
         .query_one(
-            "SELECT ownership_seed_accounts($1, $2, $3)",
+            "SELECT made, differs FROM ownership_seed_accounts($1, $2, $3)",
             &[&accounts, &partitions, &valid],
         )
-        .and_then(|row| row.try_get::<_, i64>(0))
-        .map(|made| u64::try_from(made).unwrap_or_default())
+        .and_then(|row| {
+            Ok(Seeded {
+                made: u64::try_from(row.try_get::<_, i64>(0)?).unwrap_or_default(),
+                differences: row.try_get(1)?,
+            })
+        })
         .map_err(|failed| match failed.as_db_error() {
             Some(db) if db.message().starts_with(SEED_REFUSED) => db.message().to_string(),
             _ => format!(

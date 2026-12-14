@@ -240,6 +240,10 @@ pub struct Found {
 /// never one round trip an account (DL 2026-11-28 P5: 100k at v32).
 pub const ACCOUNTS_A_CALL: usize = 10_000;
 
+/// How many of the accounts the record places elsewhere than the journals
+/// a migrate names one by one; the rest it counts.
+const DIFFERENCES_NAMED: usize = 100;
+
 /// [`seed_from_env`], and after the seats each item's head in
 /// `found.database` (`ownership_seed_assignment`), then the accounts, a
 /// batch of [`ACCOUNTS_A_CALL`] a call (`ownership_seed_accounts`); every
@@ -285,20 +289,47 @@ fn seed_store_from_env(
         let seeded =
             meridian_changes::assignment::seed_head(&mut client, component, found.database, head)
                 .map_err(|failed| named(&mut client, component, failed))?;
+        if let Some(difference) = &seeded.difference {
+            tracing::warn!(
+                component,
+                database = found.database,
+                "{difference}"
+            );
+        }
         tracing::debug!(
             component,
             item = head.item,
             writer_group = head.writer_group,
             database = found.database,
             from = head.epoch,
-            item_epoch = seeded,
+            item_epoch = seeded.epoch,
             "the item is seeded in the ownership record"
         );
     }
     let mut made = 0;
+    let mut differences = 0;
     for batch in found.accounts.chunks(ACCOUNTS_A_CALL) {
-        made += meridian_changes::account::seed_valid_from(&mut client, batch)
+        let seeded = meridian_changes::account::seed_valid_from(&mut client, batch)
             .map_err(|failed| named(&mut client, component, failed))?;
+        made += seeded.made;
+        // Each one the record places elsewhere: kept, and reported, the
+        // first of them by name (M2 4.5, 4.7 step 5).
+        for difference in &seeded.differences {
+            if differences < DIFFERENCES_NAMED {
+                tracing::warn!(component, database = found.database, "{difference}");
+            }
+            differences += 1;
+        }
+    }
+    if differences > DIFFERENCES_NAMED {
+        tracing::warn!(
+            component,
+            database = found.database,
+            differences,
+            "{differences} accounts in all are placed by the record in another partition than \
+             this database's journals: the record's are kept (M2 4.5); {} are named above",
+            DIFFERENCES_NAMED
+        );
     }
     if !found.heads.is_empty() || !found.accounts.is_empty() {
         tracing::info!(
