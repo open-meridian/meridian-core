@@ -313,3 +313,19 @@ fn a_noting_inside_another_adds_to_it() {
     let (_, none) = super::noting(|| ());
     assert!(none.is_empty());
 }
+
+/// verify-b2-part1-fixes V3: a head read whose thread panics lets go of its
+/// turn. Before, nothing cleared it, and every read past the bound went to
+/// the record with no head read again for the life of the process.
+#[test]
+fn a_head_read_that_panics_lets_the_next_one_be_made() {
+    let bound = Bound::new(
+        Arc::new(ManualClock::at(1_700_000_000 * SECOND)) as Arc<dyn Clock>,
+        Duration::from_secs(6),
+        || HELD,
+        |_| panic!("the head read's statement panicked"),
+    );
+    assert_eq!(bound.answers(), Answer::Record);
+    assert_eq!(bound.answers(), Answer::Record);
+    assert_eq!(bound.head_reads(), 2, "a second head read was made");
+}

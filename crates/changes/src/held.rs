@@ -223,15 +223,27 @@ impl Bound {
     /// than one lease duration from its send: a reply later than that
     /// confirms nothing, so past it the read is the record's, never waiting
     /// on a database that does not answer (review-b2-part1 F7). The thread
-    /// clears `reading` when the read returns, so none other starts before.
+    /// clears `reading` when the read returns, so none other starts before,
+    /// and when it panics too (verify-b2-part1-fixes V3): its guard is let
+    /// go as it unwinds, before the reply's sender, so the reader it
+    /// answers sees the turn free.
     fn head_read(&self, held: Token) -> Result<Shown, String> {
+        /// Clears `reading` when dropped, however the read ends.
+        struct Turn(Arc<AtomicBool>);
+        impl Drop for Turn {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
         let (head, reading) = (Arc::clone(&self.head), Arc::clone(&self.reading));
         let (reply, replied) = std::sync::mpsc::channel();
         let read = std::thread::Builder::new()
             .name("held-head-read".into())
             .spawn(move || {
+                let reply = reply;
+                let turn = Turn(reading);
                 let shown = head(held);
-                reading.store(false, Ordering::Release);
+                drop(turn);
                 let _ = reply.send(shown);
             });
         if let Err(failed) = read {
