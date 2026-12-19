@@ -13547,3 +13547,6 @@ mod seats;
 
 #[path = "postgres/seed.rs"]
 mod seed;
+
+#[path = "postgres/moves.rs"]
+mod moves;

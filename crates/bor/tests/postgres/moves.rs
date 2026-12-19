@@ -1,0 +1,207 @@
+//! B1 rows part 4c: the book's partition move through the ownership record
+//! (M2 4.2 steps 1-5, and Abort): the mover's compare-and-sets around the
+//! book's own let-go, copy, compare and open.
+
+use super::*;
+use meridian_bor::partition_moves::{Asked, Ended, Mover, Settings};
+use meridian_changes::assignment::{self, Assigned, Item};
+use meridian_changes::groups::Groups;
+use meridian_changes::seat::Seat;
+
+/// One book database, two writer groups, each started (its epoch its own
+/// there), and a record holding both groups' seats with group 0's taken:
+/// the book, each group's store, and the record.
+fn seated_book(tag: &str) -> (Scratch, [Arc<PostgresStore>; 2], Scratch) {
+    let (url, _) = isolated();
+    let member = |group: u32| {
+        let store = Arc::new(
+            PostgresStore::connect(&url, 4)
+                .unwrap()
+                .with_groups(Groups::new(group, 2).unwrap()),
+        );
+        store.make_partitions(8).unwrap();
+        store.pin_owners().unwrap();
+        Store::adopt(store.as_ref()).unwrap();
+        store
+    };
+    let stores = [member(0), member(1)];
+    let record = Scratch::ownership_record(&super::url(), &unique(tag).replace('-', "_"));
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    for group in 0..2 {
+        client
+            .execute("SELECT ownership_seed_seat('bor', 2, $1, 1)", &[&group])
+            .unwrap();
+    }
+    (url, stores, record)
+}
+
+fn opener(record: &Scratch) -> Arc<meridian_bor::partition_moves::OpenRecord> {
+    let record = record.clone();
+    Arc::new(move || {
+        postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
+    })
+}
+
+/// The mover: group 0's seat taken in the record.
+fn mover_of(record: &Scratch) -> assignment::Mover {
+    let open = opener(record);
+    let seat = Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 2,
+    };
+    let token = meridian_changes::seat::take(&*open, &seat, "bor-0", "a test's mover").unwrap();
+    assignment::Mover {
+        holder: "bor-0".into(),
+        seat: token,
+    }
+}
+
+/// A partition group 0 owns at two groups, seeded in the record at group
+/// 0, database 0.
+fn group_zeros(record: &Scratch, nth: usize) -> String {
+    let partition = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .filter(|partition| meridian_changes::groups::owner(partition, 2) == 0)
+        .nth(nth)
+        .expect("group 0 owns partitions");
+    let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    assignment::seed(&mut client, &item(&partition), 0, 0, 1).unwrap();
+    partition
+}
+
+fn item(partition: &str) -> Item {
+    Item {
+        store: "bor".into(),
+        item: partition.into(),
+    }
+}
+
+fn now(record: &Scratch, partition: &str) -> Assigned {
+    let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    assignment::now(&mut client, &item(partition))
+        .unwrap()
+        .expect("the record holds the partition")
+}
+
+/// The causes of the record's change rows for `partition`'s item, oldest
+/// first.
+fn causes(record: &Scratch, partition: &str) -> Vec<String> {
+    postgres::Client::connect(record, postgres::NoTls)
+        .unwrap()
+        .query(
+            "SELECT cause FROM ownership_change WHERE what = 'assignment:bor/' || $1
+              ORDER BY sequence",
+            &[&partition],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// The book's head of `partition`: writer group, epoch, generation, state.
+fn head(url: &str, partition: &str) -> (i32, i64, i32, String) {
+    let row = postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT writer_group, epoch, generation, state FROM book_partition_head
+              WHERE partition = $1",
+            &[&partition],
+        )
+        .unwrap();
+    (row.get(0), row.get(1), row.get(2), row.get(3))
+}
+
+/// M2 4.2 steps 1, 4 and 5: a move between writer groups is intended in
+/// the record, switched there with a new epoch, and the target's head is
+/// opened under the record's new token, both its parts. Before, the record
+/// was never asked: the head opened at the group's epoch in the book and
+/// the record still named group 0.
+#[test]
+fn a_partitions_move_is_switched_in_the_record_and_opened_under_its_new_token() {
+    let (url, stores, record) = seated_book("bor_move_record");
+    let partition = group_zeros(&record, 0);
+    let before = now(&record, &partition);
+    let mover = Mover::new(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        Settings {
+            switch: std::time::Duration::from_secs(2),
+            ..Default::default()
+        },
+        Arc::new(meridian_clock::SystemClock),
+    )
+    .through_record(opener(&record), mover_of(&record));
+    let ended = mover
+        .run(&partition, 1, &Asked::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    let after = now(&record, &partition);
+    assert_eq!(
+        (after.writer_group, after.database, after.moving_to),
+        (1, Some(0), None),
+        "the record names the target: {after:?}"
+    );
+    assert!(
+        after.token.epoch > before.token.epoch,
+        "{after:?} {before:?}"
+    );
+    let (group, epoch, generation, state) = head(&url, &partition);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, after.token.epoch, after.token.generation, "open"),
+        "the head opened under the record's new token"
+    );
+    if let Ended::Moved(moved) = ended {
+        assert_eq!(moved.epoch, after.token.epoch);
+    }
+}
+
+/// M2 4.2, Abort: a move whose digests differ is intended and then aborted
+/// in the record -- the row open under group 0 again, its token unchanged
+/// -- and the source's head is never let go. Before, the record was never
+/// asked: it held no change of the move.
+#[test]
+fn an_aborted_move_leaves_the_record_open_under_its_group_and_its_token_unchanged() {
+    let (url, stores, record) = seated_book("bor_move_abort");
+    let partition = group_zeros(&record, 0);
+    // Read after the mover's seat take, which raises the item's epoch.
+    let seat = mover_of(&record);
+    let before = now(&record, &partition);
+    let changed = causes(&record, &partition);
+    let differ = std::env::temp_dir().join(unique("bor-move-digest"));
+    std::fs::write(&differ, "differ").unwrap();
+    let mover = Mover::new(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        Settings {
+            switch: std::time::Duration::from_secs(2),
+            digest_file: Some(differ.clone()),
+            ..Default::default()
+        },
+        Arc::new(meridian_clock::SystemClock),
+    )
+    .through_record(opener(&record), seat);
+    let ended = mover.run(&partition, 1, &Asked::default());
+    let _ = std::fs::remove_file(&differ);
+    assert!(
+        matches!(ended, Ok(Ended::Aborted(..))),
+        "digests differ: {ended:?}"
+    );
+    assert_eq!(
+        causes(&record, &partition)[changed.len()..],
+        [
+            "moved by the changed count of writer groups",
+            "PartitionMoveAborted"
+        ],
+        "intended, then aborted, in the record"
+    );
+    assert_eq!(
+        now(&record, &partition),
+        before,
+        "open under group 0, unchanged"
+    );
+    let (group, _, _, state) = head(&url, &partition);
+    assert_eq!((group, state.as_str()), (0, "open"), "never let go");
+}

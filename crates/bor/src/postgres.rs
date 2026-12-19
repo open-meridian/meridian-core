@@ -5401,6 +5401,11 @@ fn keep_own_epoch(client: &mut impl GenericClient, group: u32, epoch: u64) -> Re
     Ok(())
 }
 
+/// The ownership record's switch of a move (M2 4.2 step 4), as the mover
+/// asks it: the item's new token, or why not.
+pub type Switching<'a> =
+    dyn Fn() -> std::result::Result<meridian_changes::token::Token, String> + 'a;
+
 /// How a move's switch ended (step 3d; section 6.8).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Switched {
@@ -5741,11 +5746,20 @@ impl PostgresStore {
         differ: bool,
         warmed: u64,
     ) -> Result<Switched> {
-        self.switch_partition_timed(to, partition, target, bound, differ, warmed)
+        self.switch_partition_timed(to, partition, target, bound, differ, warmed, None)
             .map(|(switched, _)| switched)
     }
 
     /// [`Self::switch_partition`], and how long each part of it took.
+    ///
+    /// `switching`, where the move runs through the ownership record (M2
+    /// 4.2): the record's switch, asked once the source has let go at N and
+    /// before the target opens; the target's head is opened at N under the
+    /// token it answers, both parts. Refused or failed, nothing opens: the
+    /// source stays let go and the record `moving`, for the mover or the
+    /// next holder of its seat to finish or undo from the record (4.2,
+    /// Crashes).
+    #[allow(clippy::too_many_arguments)]
     pub fn switch_partition_timed(
         &self,
         to: &PostgresStore,
@@ -5754,6 +5768,7 @@ impl PostgresStore {
         bound: std::time::Duration,
         differ: bool,
         warmed: u64,
+        switching: Option<&Switching<'_>>,
     ) -> Result<(Switched, SwitchTimes)> {
         let mut times = SwitchTimes::default();
         let mut locked = None;
@@ -5764,6 +5779,7 @@ impl PostgresStore {
             bound,
             differ,
             warmed,
+            switching,
             &mut times,
             &mut locked,
         );
@@ -5798,6 +5814,7 @@ impl PostgresStore {
         bound: std::time::Duration,
         differ: bool,
         warmed: u64,
+        switching: Option<&Switching<'_>>,
         times: &mut SwitchTimes,
         locked: &mut Option<std::time::Instant>,
     ) -> Result<Switched> {
@@ -5824,6 +5841,11 @@ impl PostgresStore {
             Same {
                 closing: u64,
                 epoch: u64,
+            },
+            // Let go here, the record's switch and the open owed.
+            LetGoHere {
+                closing: u64,
+                head_digest: Vec<u8>,
             },
             Home {
                 closing: u64,
@@ -5858,6 +5880,19 @@ impl PostgresStore {
                             target: target_digest,
                             at_ns: meridian_changes::now_ns(),
                         }));
+                    }
+                    if switching.is_some() {
+                        // Through the record: let go at N here first (4.2
+                        // step 2); the switch and the open follow it.
+                        tx.execute(
+                            "UPDATE book_partition_head SET state = 'let-go' WHERE partition = $1",
+                            &[&partition],
+                        )
+                        .map_err(unavailable)?;
+                        return Ok(Ending::LetGoHere {
+                            closing,
+                            head_digest: source.head_digest,
+                        });
                     }
                     let epoch = group_epoch(&mut **tx, target)?;
                     tx.execute(
@@ -6077,6 +6112,24 @@ impl PostgresStore {
                 if left(began).is_zero() {
                     return Ok(Ending::Answered(Switched::TimedOut));
                 }
+                if switching.is_some() {
+                    // Through the record (4.2 steps 2, 4, 5): the target's
+                    // head let go naming the target, so a write that finds
+                    // it there waits; the source let go at N; the record's
+                    // switch, and only then the target's open.
+                    to.point_to(partition, target)?;
+                    tx.execute(
+                        "UPDATE book_partition_head SET writer_group = $2, state = 'let-go'
+                          WHERE partition = $1",
+                        &[&partition, &(target as i32)],
+                    )
+                    .map_err(unavailable)?;
+                    return Ok(Ending::Away {
+                        closing,
+                        epoch: 0,
+                        head_digest: source.head_digest,
+                    });
+                }
                 if from == target {
                     // The same group, home: the target opened first; the
                     // source let go after, so a write routed there goes
@@ -6115,6 +6168,22 @@ impl PostgresStore {
                     Err(failed) if timed_out(&failed) => Ok(Switched::TimedOut),
                     Err(failed) => Err(unavailable(failed)),
                 },
+                Ending::LetGoHere {
+                    closing,
+                    head_digest,
+                } => {
+                    match commit.commit() {
+                        Ok(()) => {}
+                        Err(failed) if timed_out(&failed) => return Ok(Switched::TimedOut),
+                        Err(failed) => return Err(unavailable(failed)),
+                    }
+                    let switch = switching.expect("let go here only through the record");
+                    let token = switch().map_err(StoreError::Unavailable)?;
+                    self.groups.assign(partition, Some(target));
+                    let epoch =
+                        self.open_under(partition, closing, target, &head_digest, Some(token))?;
+                    Ok(Switched::Moved { closing, epoch })
+                }
                 Ending::Home { closing, epoch } => {
                     if let Err(failed) = commit.commit() {
                         tracing::warn!(partition, %failed, "a partition moved home: its old head stays its group's, level with home");
@@ -6151,6 +6220,13 @@ impl PostgresStore {
                             };
                         }
                     }
+                    // Through the record: its switch before the target opens,
+                    // and the open under the token it answers (4.2 steps 4-5).
+                    let token = match switching {
+                        Some(switch) => Some(switch().map_err(StoreError::Unavailable)?),
+                        None => None,
+                    };
+                    let epoch = token.map_or(epoch, |token| token.epoch);
                     self.groups.assign(partition, Some(target));
                     if let Err(failed) =
                         meridian_changes::moves::points::reached("book.switch.between", partition)
@@ -6162,7 +6238,7 @@ impl PostgresStore {
                         );
                         return Ok(Switched::LetGo { closing, epoch });
                     }
-                    match to.open_at(partition, closing, target, &head_digest) {
+                    match to.open_under(partition, closing, target, &head_digest, token) {
                         Ok(epoch) => Ok(Switched::Moved { closing, epoch }),
                         Err(failed) => {
                             tracing::warn!(partition, %failed, "a partition let go: its target opens on the sweep");
@@ -6292,6 +6368,20 @@ impl PostgresStore {
     /// fails as any open that fails: the caller's move fails, or lets the
     /// partition go for the sweep to open.
     pub fn open_at(&self, partition: &str, closing: u64, group: u32, digest: &[u8]) -> Result<u64> {
+        self.open_under(partition, closing, group, digest, None)
+    }
+
+    /// [`Self::open_at`], under `token` where the record's switch answered
+    /// one (M2 4.2 step 5: the target opens under the new token), else
+    /// under the group's token held in this database.
+    pub fn open_under(
+        &self,
+        partition: &str,
+        closing: u64,
+        group: u32,
+        digest: &[u8],
+        token: Option<meridian_changes::token::Token>,
+    ) -> Result<u64> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
             tx.batch_execute(&format!(
@@ -6302,7 +6392,10 @@ impl PostgresStore {
             .map_err(unavailable)?;
             // The group's token whole: the head is opened at both its
             // parts, never at generation 0 or a pointer row's (R1).
-            let token = group_token_held(tx, group)?;
+            let token = match token {
+                Some(token) => token,
+                None => group_token_held(tx, group)?,
+            };
             let epoch = token.epoch;
             meridian_changes::moves::points::reached("book.open.epoch", partition)
                 .map_err(StoreError::Unavailable)?;
