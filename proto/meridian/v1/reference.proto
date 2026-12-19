@@ -825,7 +825,7 @@ message ListInstrumentsReply {
   string next_cursor = 2;
 }
 
-// W3.34 (contract 32, a preview): a plugin finds the deployment's instrument
+// W3.34 (a preview): a plugin finds the deployment's instrument
 // records by what a person typed -- an identifier's value of any scheme, or
 // words of a name -- in the deployment's own instrument store, never the
 // platform master's.
@@ -1221,7 +1221,7 @@ message MissingInstrumentDetectedEvent {
 }
 
 // A plugin's sidecar asks the instrument store to keep a resolution it
-// missed (contract 32, R5), and publishes the event only after the store
+// missed, and publishes the event only after the store
 // answers recorded or already recorded. The instance is the envelope's
 // verified sender, never the payload's.
 message RecordMissingInstrumentRequest {
@@ -1250,7 +1250,7 @@ message PullInstrumentReply {
 }
 
 // The conductor asks the instrument store to keep the platform's answer to a
-// pull (contract 32, R6), in place of publishing instrument-pulled: answered
+// pull, in place of publishing instrument-pulled: answered
 // after commit, so a lost answer is asked again and kept once.
 message RecordPulledInstrumentRequest {
   PullInstrumentReply answer = 1;
@@ -1815,7 +1815,7 @@ message AskPlatformForInstrumentReply {
   // Contract v24 (W3.4): the platform's reply to match_or_mint.
   EscalateInstrumentReply match_or_mint_answer = 5;
 
-  // Contract 32: the venues the platform's answer names, each the venue
+  // The venues the platform's answer names, each the venue
   // master's record, kept by the asker where the instrument store is the
   // asker (W3.5), as PullInstrumentReply.venues.
   repeated VenueRecord venues = 6;

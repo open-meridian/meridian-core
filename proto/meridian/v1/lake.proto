@@ -604,7 +604,7 @@ message Rate {
   optional Money volume = 8;
   optional uint64 transaction_count = 9;
   repeated RatePercentile percentiles = 10;
-  // Contract 32: who published the rate, as the source states it; empty
+  // Who published the rate, as the source states it; empty
   // means the dataset's vendor published it, and is not refused. Not the
   // rate's administrator, and not in the row key.
   string published_by = 11;
@@ -1026,10 +1026,10 @@ enum UnansweredReason {
   // invalid: left out, never fallen back to, named so a reader can tell it from
   // silence (ruling 619 (1)).
   UNANSWERED_REASON_QUARANTINED = 8;
-  // Contract 32: nothing recorded for the subject, and the dataset's source
+  // Nothing recorded for the subject, and the dataset's source
   // was not asked; it is asked when a plugin reads it.
   UNANSWERED_REASON_NOT_ASKED = 9;
-  // Contract 32: not asked; another dataset was asked first, under the read's
+  // Not asked; another dataset was asked first, under the read's
   // priority.
   UNANSWERED_REASON_ASKED_ANOTHER_DATASET = 10;
 }
@@ -1604,7 +1604,7 @@ message ListDatasetsReply {
   repeated DatasetEntitlement entitlements = 3;
 }
 
-// Contract 32 (W10.9): the subjects a dataset holds, a page at a time after a
+// W10.9: the subjects a dataset holds, a page at a time after a
 // subject cursor, with the data types held for each. No totals. A pull
 // dataset can serve a subject not listed; a row of several subjects is held
 // under its first.
@@ -1944,10 +1944,10 @@ enum StatisticKind {
   // All shares reported to that facility on the date, the same file's total
   // (ruling 593).
   STATISTIC_KIND_TOTAL_VOLUME = 5;
-  // Contract 32: shares held short at the settlement date the source
+  // Shares held short at the settlement date the source
   // states, as reported to it (FINRA's short interest, by settlement date).
   STATISTIC_KIND_SHORT_INTEREST = 6;
-  // Contract 32: shares failed to deliver on the settlement date, as the
+  // Shares failed to deliver on the settlement date, as the
   // source states them (the SEC's fails-to-deliver data).
   STATISTIC_KIND_FAILS_TO_DELIVER = 7;
 }

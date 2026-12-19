@@ -210,7 +210,7 @@ message VenueCatalogueEvent {
 }
 
 // A connectivity plugin's sidecar asks the conductor to keep its venue
-// catalogue (contract 32, R4), and publishes the event only after the
+// catalogue, and publishes the event only after the
 // conductor answers recorded or already recorded. The instance is the
 // envelope's verified sender, never the payload's.
 message RecordVenueCatalogueRequest {

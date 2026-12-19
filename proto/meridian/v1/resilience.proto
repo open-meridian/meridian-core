@@ -366,7 +366,7 @@ message OwnerMapEntry {
   // The owner segment a read without the writer's own acts is addressed to
   // (`r<n>`): `[a-z0-9-]`, at most 32 characters. Empty where the entry
   // names none, and the asker then addresses the owner segment. Never
-  // derived from the owner segment by an asker (contract 32).
+  // derived from the owner segment by an asker.
   string read_segment = 9;
 }
 

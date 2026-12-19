@@ -420,7 +420,7 @@ message CreatePluginReply {
   bool ran_shared = 3;
 }
 
-// Contract 32 (W8.3): the conductor asks the launcher which workloads it
+// W8.3: the conductor asks the launcher which workloads it
 // launched, to compare them with the launches it recorded and report both
 // differences. Nothing is adopted and no member holds the comparison.
 message ListLaunchedWorkloadsRequest {}

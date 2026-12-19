@@ -1149,7 +1149,7 @@ message ExternalAccountsEvent {
 }
 
 // A custody plugin's sidecar asks the conductor to keep the accounts its
-// connection reaches (contract 32, R3), and publishes the event only after
+// connection reaches, and publishes the event only after
 // the conductor answers recorded or already recorded. The instance is the
 // envelope's verified sender, never the payload's.
 message RecordExternalAccountsRequest {

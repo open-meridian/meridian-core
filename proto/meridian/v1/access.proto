@@ -51,7 +51,7 @@ message SignInRecord {
   int64 signed_in_at_ns = 4;
 }
 
-// The dashboard asks the conductor to keep a sign-in (contract 32, R1), in
+// The dashboard asks the conductor to keep a sign-in, in
 // place of publishing person-signed-in: answered after commit, so a lost
 // answer is asked again and the sign-in is kept once.
 message RecordSignInRequest {
@@ -290,7 +290,7 @@ message ListAccessChangesReply {
 }
 
 // Published by the conductor after each committed transaction of the access
-// records (contract 32): it carries no rows. A dashboard replica that hears
+// records: it carries no rows. A dashboard replica that hears
 // it reads the access records again; one that misses it reads them at its
 // next interval.
 message AccessChangedEvent {
