@@ -324,27 +324,37 @@ fn taking_on(
     // the seat's row is held by the take until the commit, so no other take
     // of it falls between, and each item's token is made with this seat's
     // epoch.
-    let words = match client.transaction() {
-        Err(failed) => return Err(NotTaken::Failed(said(&failed))),
-        Ok(mut tx) => match call(&mut tx, seat, &read, holder, why) {
+    let words = match crate::transaction::write_ending(
+        &mut client,
+        // Not begun: nothing sent, and nothing the record said of the seat.
+        |failed| Take::NoRight(said(&failed)),
+        |tx| match call(&mut **tx, seat, &read, holder, why) {
             Take::Won(token) => {
-                match crate::assignment::list(&mut tx, &seat.store, Some(seat.writer_group)) {
-                    Ok(listed) => match tx.commit() {
-                        Ok(()) => {
-                            return Ok(Taken {
-                                token,
-                                items: listed.items,
-                            })
-                        }
-                        Err(failed) => format!("{CALLED}'s commit: {}", said(&failed)),
-                    },
-                    Err(failed) => failed,
-                }
+                crate::assignment::list(&mut **tx, &seat.store, Some(seat.writer_group))
+                    .map(|listed| Taken {
+                        token,
+                        items: listed.items,
+                    })
+                    .map_err(Take::NotKnown)
             }
-            Take::Refused(words) => return Err(NotTaken::Refused(words)),
-            Take::NoRight(words) => return Err(NotTaken::Failed(words)),
-            Take::NotKnown(words) => words,
+            not => Err(not),
         },
+        |taken, commit| {
+            commit
+                .commit()
+                .map(|()| taken)
+                .map_err(|failed| Take::NotKnown(format!("{CALLED}'s commit: {}", said(&failed))))
+        },
+    ) {
+        Ok(taken) => return Ok(taken),
+        Err(Take::Refused(words)) => return Err(NotTaken::Refused(words)),
+        Err(Take::NoRight(words)) => return Err(NotTaken::Failed(words)),
+        Err(Take::NotKnown(words)) => words,
+        Err(Take::Won(token)) => {
+            return Err(NotTaken::Failed(format!(
+                "{CALLED} answered {token:?} and was not kept"
+            )))
+        }
     };
     drop(client);
     let mut again = open().map_err(|failed| {
