@@ -8533,6 +8533,28 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=()):
     return state
 
 
+def went_forward(began):
+    """An upgrade as it went forward, printed and kept as a figure on every
+    run, settled or not (rollout.rolled_forward; PR 247): when the broker's
+    last server turned ready, when each member did, and the stop for
+    serving as the driver's writes met it. A read that fails is said,
+    never the run's end."""
+    try:
+        servers = [p for p in pods("broker") if p["metadata"]["labels"].get("meridian.dev/broker-set") == broker_set()]
+        members = [(component, pods(component)) for component in STORES]
+        missed = not_answered(int(began * 1000), int(time.time() * 1000)) if DRIVEN else []
+        lines, measured = rollout.rolled_forward(
+            began, servers, members,
+            [(kind, component, [at for at, said, _ in missed if said == kind]) for kind, component in SERVED_BY]
+            if DRIVEN else [], STRETCH_APART_MS)
+    except (Exception, SystemExit) as failed:
+        print(f"    forward: the upgrade's times were not read: {failed}", flush=True)
+        return
+    for line in lines:
+        print(f"    forward: {line}", flush=True)
+    figure("the ha upgrade, forward: seconds from its start", **measured)
+
+
 def upgraded_from_published(s):
     """The published chart's ha deployment written to, upgraded in place to
     this checkout's chart and images, and held to what it kept: the same
@@ -8612,6 +8634,7 @@ def upgraded_from_published(s):
     settled = happens(settled_everywhere, 900, every=5)
     s.check(settled, "after: every member ready")
     figure("the ha upgrade: every member ready", took_s=round(time.time() - began))
+    went_forward(began)
     if not settled:
         not_settled(s, "the upgrade")
         raise SystemExit("the deployment did not settle after the upgrade")

@@ -822,6 +822,31 @@ def self_test():
     rollback_settled("ns", "trial", [], ours, 0, read=lambda *args: asked.append(args[4]) or ([], [], {}),
                      excused=excused)
     holds(asked == [excused], True, "the wait passes the excused sets to each read")
+    # An upgrade as it went forward (PR 247): the broker's last server, each
+    # member, and the stop for serving, from the upgrade's start.
+    def pod_at(name, at):
+        conditions = [] if at is None else [{"type": "Ready", "status": "True", "lastTransitionTime": at}]
+        return {"metadata": {"name": name}, "status": {"conditions": conditions}}
+    start = 1766027400  # 2025-12-18T03:10:00Z
+    lines, measured = rolled_forward(
+        start, [pod_at("broker-0", "2025-12-18T03:12:33Z"), pod_at("broker-1", "2025-12-18T03:12:29Z")],
+        [("street", [pod_at("street-a", "2025-12-18T03:12:40Z"), pod_at("street-b", None)]),
+         ("launcher", [pod_at("launcher-a", "2025-12-18T03:00:00Z")])],
+        [("order", "bor", [(start + 100) * 1000, (start + 103) * 1000, (start + 160) * 1000, (start + 30) * 1000]),
+         ("price", "lake", [])])
+    holds(lines == [
+        "the broker: its last server ready +153s after the upgrade began (broker-0 ready +153s, broker-1 ready +149s)",
+        "street: street-a ready +160s, street-b not ready",
+        "launcher: launcher-a ready since before the upgrade began",
+        "the stop for serving, order (bor): writes not answered from +100s to +103s, 3.0s, the longest of 3 "
+        "run(s) and 4 write(s) not answered",
+        "the stop for serving, price (lake): every write was answered"], True,
+        f"an upgrade's forward times, each from its start: {lines}")
+    holds(measured == {"broker_last_server_ready_s": 153, "street_first_ready_s": 160, "bor_stop_s": 3.0,
+                       "lake_stop_s": 0}, True, f"and the same as a figure: {measured}")
+    holds(rolled_forward(start, [pod_at("broker-0", None)], [], [])[0]
+          == ["the broker: not every server is ready (broker-0 not ready)"], True,
+          "a broker server not ready is said, and no time given for the last")
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:
