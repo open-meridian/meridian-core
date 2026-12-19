@@ -363,6 +363,11 @@ message OwnerMapEntry {
   string target_owner_segment = 7;
   // The ownership record's change sequence the map had reached.
   uint64 map_position = 8;
+  // The owner segment a read without the writer's own acts is addressed to
+  // (`r<n>`): `[a-z0-9-]`, at most 32 characters. Empty where the entry
+  // names none, and the asker then addresses the owner segment. Never
+  // derived from the owner segment by an asker (contract 32).
+  string read_segment = 9;
 }
 
 enum OwnerMapEntryState {

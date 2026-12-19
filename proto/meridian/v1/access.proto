@@ -51,6 +51,15 @@ message SignInRecord {
   int64 signed_in_at_ns = 4;
 }
 
+// The dashboard asks the conductor to keep a sign-in (contract 32, R1), in
+// place of publishing person-signed-in: answered after commit, so a lost
+// answer is asked again and the sign-in is kept once.
+message RecordSignInRequest {
+  SignInRecord record = 1;
+}
+
+message RecordSignInReply {}
+
 // The dashboard's refresh of everything it evaluates access from, at least
 // every 30 seconds (decisions/015).
 message ReadAccessRecordsRequest {}
@@ -278,4 +287,14 @@ message ListAccessChangesReply {
   repeated AccessChange changes = 1;
   // Where the next page starts; empty on the last page.
   string next_cursor = 2;
+}
+
+// Published by the conductor after each committed transaction of the access
+// records (contract 32): it carries no rows. A dashboard replica that hears
+// it reads the access records again; one that misses it reads them at its
+// next interval.
+message AccessChangedEvent {
+  // The configuration store's change sequence the transaction committed at.
+  uint64 sequence = 1;
+  int64 committed_at_ns = 2;
 }

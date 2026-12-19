@@ -2042,8 +2042,10 @@ message Placement {
   PersonRoles person_roles = 20;
   repeated Check checks = 21;
 
-  // On a rejection: its reason, and the venue's as reported only beside
-  // REJECTION_REASON_VENUE_REJECTED.
+  // On a rejection: its reason, and the venue's as reported beside
+  // REJECTION_REASON_VENUE_REJECTED, or beside another reason where the
+  // plugin maps the venue's code to it, under AsReported.scheme naming the
+  // plugin's own code set (contract 32).
   RejectionReason rejection_reason = 22;
   AsReported rejection_as_reported = 23;
 
@@ -2541,6 +2543,10 @@ message RecordOrderRequest {
   reserved "raw_record";
   // INTERIM(v35): no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
   string idempotency_key = 13;
+  // Contract 32: an FX order's quote currency, by its cash instrument's ID,
+  // checked as ProposeOrderRequest's is. Empty keeps the behaviour before
+  // it.
+  string quote_currency_instrument_id = 14;
 }
 
 // W11.3.
@@ -2688,6 +2694,10 @@ message ReportPlacementRequest {
   string venue_order_id = 3;
   int64 routed_at_ns = 4;
   TimePrecision routed_precision = 5;
+  // On a rejection: its reason, and the venue's as reported beside
+  // REJECTION_REASON_VENUE_REJECTED, or beside another reason where the
+  // plugin maps the venue's code to it, under AsReported.scheme naming the
+  // plugin's own code set (contract 32).
   RejectionReason rejection_reason = 6;
   AsReported rejection_as_reported = 7;
   UnknownReason unknown_reason = 8;

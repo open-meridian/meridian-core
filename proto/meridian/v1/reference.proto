@@ -825,6 +825,23 @@ message ListInstrumentsReply {
   string next_cursor = 2;
 }
 
+// W3.34 (contract 32, a preview): a plugin finds the deployment's instrument
+// records by what a person typed -- an identifier's value of any scheme, or
+// words of a name -- in the deployment's own instrument store, never the
+// platform master's.
+message FindInstrumentsRequest {
+  // What was typed; never empty.
+  string query = 1;
+  // The most records answered: 1 to 25, 0 for 25.
+  int32 limit = 2;
+}
+
+message FindInstrumentsReply {
+  repeated InstrumentRecord instruments = 1;
+  // More records matched than `limit` let the reply hold.
+  bool truncated = 2;
+}
+
 // W1.6. Any identifier value, of any scheme, or a name; resolved as of a date.
 message SearchInstrumentsRequest {
   string query = 1;
@@ -1203,6 +1220,16 @@ message MissingInstrumentDetectedEvent {
   reserved "placeholder_instrument_id";
 }
 
+// A plugin's sidecar asks the instrument store to keep a resolution it
+// missed (contract 32, R5), and publishes the event only after the store
+// answers recorded or already recorded. The instance is the envelope's
+// verified sender, never the payload's.
+message RecordMissingInstrumentRequest {
+  MissingInstrumentDetectedEvent miss = 1;
+}
+
+message RecordMissingInstrumentReply {}
+
 // Reply to a pull of one instrument from the central authority.
 message PullInstrumentReply {
   bool found = 1;
@@ -1221,6 +1248,15 @@ message PullInstrumentReply {
   // replaced.
   string for_instrument_id = 3;
 }
+
+// The conductor asks the instrument store to keep the platform's answer to a
+// pull (contract 32, R6), in place of publishing instrument-pulled: answered
+// after commit, so a lost answer is asked again and kept once.
+message RecordPulledInstrumentRequest {
+  PullInstrumentReply answer = 1;
+}
+
+message RecordPulledInstrumentReply {}
 
 // Reply to a pull resolving identifiers against the central authority.
 message PullIdentifierReply {
@@ -1778,6 +1814,11 @@ message AskPlatformForInstrumentReply {
 
   // Contract v24 (W3.4): the platform's reply to match_or_mint.
   EscalateInstrumentReply match_or_mint_answer = 5;
+
+  // Contract 32: the venues the platform's answer names, each the venue
+  // master's record, kept by the asker where the instrument store is the
+  // asker (W3.5), as PullInstrumentReply.venues.
+  repeated VenueRecord venues = 6;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

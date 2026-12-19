@@ -209,6 +209,16 @@ message VenueCatalogueEvent {
   string publisher_instance_id = 2;
 }
 
+// A connectivity plugin's sidecar asks the conductor to keep its venue
+// catalogue (contract 32, R4), and publishes the event only after the
+// conductor answers recorded or already recorded. The instance is the
+// envelope's verified sender, never the payload's.
+message RecordVenueCatalogueRequest {
+  VenueCatalogueEvent catalogue = 1;
+}
+
+message RecordVenueCatalogueReply {}
+
 // W11.20. The latest per venue account code; a code the plugin has not
 // published is answered empty, not refused.
 message ReadVenueCatalogueRequest {
