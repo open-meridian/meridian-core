@@ -116,6 +116,7 @@ fn moving() -> Scope {
 fn control() -> Scope {
     let pr = Budget {
         takes: 2,
+        commits: 1,
         not_known: 1,
         ctl_failovers: 1,
         ..NONE
@@ -125,7 +126,7 @@ fn control() -> Scope {
         false,
         pr,
         Budget {
-            commits: 1,
+            commits: 2,
             crashes: 1,
             ..pr
         },
@@ -183,6 +184,8 @@ fn control_commit() -> Scope {
 /// A move whose change is lost with the control database's tail, then
 /// the raise and reconcile (4.7 step 5's "a lost `moving` commit").
 fn lost_move() -> Scope {
+    // Its commit is in the wide budget only: one at PR makes it 10.2M
+    // unique states, 45 s on 12 threads (review finding 13).
     let pr = Budget {
         takes: 1,
         moves: 1,
@@ -289,6 +292,7 @@ fn shape() -> Scope {
     let pr = Budget {
         takes: 2,
         crashes: 2,
+        commits: 1,
         moves: 1,
         shape_writes: 2,
         ..NONE
@@ -300,7 +304,7 @@ fn shape() -> Scope {
         Budget {
             takes: 3,
             crashes: 3,
-            commits: 1,
+            commits: 2,
             ..pr
         },
     )
