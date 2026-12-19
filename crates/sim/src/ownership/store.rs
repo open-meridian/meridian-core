@@ -68,16 +68,36 @@ impl Ownership {
                 if h.moving {
                     continue;
                 }
-                // Open from the newest copy let go (or, C3, still open).
-                let source = (0..DBS)
-                    .filter(|&d| {
-                        let s = w.dbs[d].heads[item].state;
-                        d != di
-                            && (s == State::LetGo
-                                || (design == Design::TargetFirst && s == State::Open))
-                    })
-                    .chain((head.state == State::LetGo).then_some(di))
-                    .max_by_key(|&d| w.dbs[d].heads[item].token);
+                // One transaction at this database (decisions log 2026-12-19,
+                // "CONSENSUS: M2 s2a's two wide reds", (A), and "CONSENSUS:
+                // (A)'s absent head is made at its own database under N1"):
+                // the head let go here opens from its own chain (4.2 step 5:
+                // the target's copied head; "Abort": the source's own), never
+                // from another database's by token, which orders owners, not
+                // data; and no head row here is made empty, under N1's check
+                // below (3.3, "a head first made"). The open cannot tell a
+                // first-placed item from a database behind the record: that is
+                // reconcile's (4.7 step 5, its hold read above).
+                // `OpenByToken`: the newest let-go head of either database;
+                // pointer-first and C3 open from the other database's head by
+                // design (C3 from one still open).
+                let across = matches!(
+                    design,
+                    Design::OpenByToken | Design::PointerFirst | Design::TargetFirst
+                );
+                let source = if across {
+                    (0..DBS)
+                        .filter(|&d| {
+                            let s = w.dbs[d].heads[item].state;
+                            d != di
+                                && (s == State::LetGo
+                                    || (design == Design::TargetFirst && s == State::Open))
+                        })
+                        .chain((head.state == State::LetGo).then_some(di))
+                        .max_by_key(|&d| w.dbs[d].heads[item].token)
+                } else {
+                    (head.state != State::Open).then_some(di)
+                };
                 let Some(source) = source else {
                     continue;
                 };
@@ -108,14 +128,34 @@ impl Ownership {
                     changed = true;
                     continue;
                 }
-                let chain = w.dbs[source].heads[item].chain;
+                if source == di
+                    && head.group.is_some()
+                    && (0..DBS).any(|d| {
+                        let c = w.dbs[d].heads[item];
+                        d != di && c.state == State::LetGo && c.token > head.token
+                    })
+                {
+                    w.ghost.reopened_below_a_copy = true;
+                }
+                if head.state == State::Absent {
+                    // The checker's: a head made beside another database's.
+                    if (0..DBS).any(|d| d != di && w.dbs[d].heads[item].state != State::Absent) {
+                        w.ghost.violations |= V_MADE_BESIDE;
+                    }
+                }
+                let (chain, last) = if source == di && head.state == State::Absent {
+                    (0, None)
+                } else {
+                    let s = w.dbs[source].heads[item];
+                    (s.chain, s.last)
+                };
                 w.dbs[di].heads[item] = Head {
                     state: State::Open,
                     token: h.token,
                     chain,
                     writer: Some(m),
                     group: Some(h.group),
-                    last: w.dbs[source].heads[item].last,
+                    last,
                 };
                 w.head_takes(item, h.token);
             }

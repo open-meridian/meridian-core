@@ -101,6 +101,12 @@ fn no_database_generation_row_is_red() {
         "I9 the generation",
         &["Copy", "Switch", "Restore", "Serve", "Commit"],
     );
+    planted_by(
+        Design::NoDatabaseGeneration,
+        shared(restore()),
+        "no head made beside another",
+        &["Restore", "Serve"],
+    );
 }
 
 #[test]
@@ -431,4 +437,207 @@ fn a_deposed_mover_wins_no_compare_and_set_of_the_move() {
     assert!(model(lost_move())
         .next_state(&w, Action::Switch(0, 0, Outcome::Won))
         .is_some());
+}
+
+/// `lost move` at its wide budget: two takes and a commit.
+fn lost_move_wide() -> Scope {
+    Scope {
+        budget: Budget {
+            takes: 2,
+            commits: 1,
+            ..lost_move().budget
+        },
+        ..lost_move()
+    }
+}
+
+/// s2a's wide red (A) in `lost move` (decisions log 2026-12-19, "CONSENSUS:
+/// M2 s2a's two wide reds"): member 0 reopens database 0 after the abort it
+/// learned and commits; the failover loses the abort; it lets go again, re-
+/// takes, aborts. Database 1's copy, fenced to (g', 0) by `Serve(0, 1)`,
+/// carries a higher token than database 0's own let-go head, which holds
+/// the acknowledged commit.
+const REOPEN_OVER_A_COPY: [Action; 19] = [
+    Action::Intent(0, 0, Outcome::Won, true),
+    Action::LetGo(0, 0),
+    Action::Copy(0),
+    Action::Abort(0, 0, Outcome::NotKnown),
+    Action::Learn(0),
+    Action::Serve(0, 0),
+    Action::Commit(0, 0, Reads::Group),
+    Action::CtlFailover,
+    Action::RaiseGeneration(Outcome::Won),
+    Action::WriteFloor,
+    Action::ReadSeat(0, 0),
+    Action::LetGo(0, 0),
+    Action::TakeSeat(0, 0, Outcome::Won),
+    Action::Abort(0, 0, Outcome::Won),
+    Action::Reconcile(0, 0),
+    Action::Reconcile(0, 1),
+    Action::Learn(0),
+    Action::Serve(0, 1),
+    Action::Serve(0, 0),
+];
+
+/// The same in `lost move, items in one database`, with no fence: the copy
+/// made after the raise, at (g', 0) under N1, outranks the source's own
+/// newer let-go head.
+const REOPEN_OVER_A_COPY_SHARED: [Action; 19] = [
+    Action::ReadSeat(0, 1),
+    Action::Intent(0, 0, Outcome::Won, true),
+    Action::LetGo(0, 0),
+    Action::Abort(0, 0, Outcome::NotKnown),
+    Action::Learn(0),
+    Action::CtlFailover,
+    Action::RaiseGeneration(Outcome::Won),
+    Action::Copy(0),
+    Action::Serve(0, 0),
+    Action::Commit(0, 0, Reads::Group),
+    Action::WriteFloor,
+    Action::ReadSeat(0, 0),
+    Action::LetGo(0, 0),
+    Action::TakeSeat(0, 0, Outcome::Won),
+    Action::Abort(0, 0, Outcome::Won),
+    Action::Reconcile(0, 0),
+    Action::Reconcile(0, 1),
+    Action::Learn(0),
+    Action::Serve(0, 0),
+];
+
+/// (A): a let-go head reopens from its own chain (4.2 step 5, "Abort"),
+/// never from another database's copy by token: after either trace the
+/// acknowledged commit is in the open head and no `always` property is
+/// broken.
+#[test]
+fn a_source_reopens_from_its_own_let_go_head() {
+    let mut reds = Vec::new();
+    for (scope, actions) in [
+        (lost_move_wide(), &REOPEN_OVER_A_COPY),
+        (shared(lost_move_wide()), &REOPEN_OVER_A_COPY_SHARED),
+    ] {
+        let model = Ownership {
+            design: Design::Record,
+            scope,
+            amends: Amend::all(),
+        };
+        let w = replay(Design::Record, scope, Amend::all(), actions);
+        assert_eq!(w.dbs[0].heads[0].state, State::Open, "{}", trace(actions));
+        let red = broken(&model, &w);
+        if !red.is_empty() {
+            reds.push(format!("{red:?} in {}: {}", scope.name, trace(actions)));
+        }
+        assert!(
+            w.ghost.reopened_below_a_copy,
+            "no reopen below the copy's token: {}",
+            trace(actions)
+        );
+        // `OpenByToken`: the copy's older chain opened, the commit lost.
+        let planted = Ownership {
+            design: Design::OpenByToken,
+            ..model
+        };
+        let w = replay(Design::OpenByToken, scope, Amend::all(), actions);
+        assert!(
+            broken(&planted, &w).contains(&"I7 nothing acknowledged lost"),
+            "OpenByToken not red on I7 in {}: {}",
+            scope.name,
+            trace(actions)
+        );
+    }
+    assert!(reds.is_empty(), "{}", reds.join("\n"));
+}
+
+/// `OpenByToken` by search (7.2), red on I7. Both recorded traces need two
+/// takes and a commit: `lost move` at its wide budget. At the PR budget the
+/// replays above are its red.
+#[test]
+fn the_open_by_token_is_red() {
+    if wide() {
+        planted(
+            Design::OpenByToken,
+            lost_move(),
+            "I7 nothing acknowledged lost",
+        );
+    }
+}
+
+/// AbsentHeadNamed, ruled 2026-12-18 (4.7 step 5's fourth bullet), with
+/// N1 beside it (decisions log 2026-12-19, "CONSENSUS: (A)'s absent head is
+/// made at its own database under N1"). The record backed up after a move's
+/// switch and the target's database before its copy leave the named head
+/// absent at the restore. A serve finding no head row at its own database
+/// makes it empty there, under N1's check: a member the restore's stop
+/// missed is fenced by N1 (with the maker's generation unchecked it makes
+/// the head under its old token and commits, red on I9: `MakerUnchecked`
+/// below). An honest owner is kept from making it by reconcile's hold
+/// alone: with the amendment off it takes the seat after reconcile and makes
+/// the head empty beside the let-go source (`ABSENT_MADE_BESIDE`, found by
+/// `restore` at its wide budget, one take), which the ghost check "no head
+/// made beside another" names. No other invariant is red there, because a
+/// restore resets `acked` (the commits it cut away are no longer
+/// acknowledged), so I7 and I8 cannot see the empty chain; I9 and I10
+/// catch a serve before reconcile. At the PR budget (no take) the search
+/// with the amendment off finds no red.
+const ABSENT_MADE_BESIDE: [Action; 13] = [
+    Action::Intent(0, 0, Outcome::Won, true),
+    Action::LetGo(0, 0),
+    Action::TakeBackup(Some(0)),
+    Action::TakeBackup(Some(1)),
+    Action::Copy(0),
+    Action::Switch(0, 0, Outcome::Won),
+    Action::TakeBackup(None),
+    Action::Restore,
+    Action::ReadSeat(1, 1),
+    Action::Reconcile(0, 0),
+    Action::Reconcile(0, 1),
+    Action::TakeSeat(1, 1, Outcome::Won),
+    Action::Serve(1, 1),
+];
+
+#[test]
+fn an_absent_head_is_named_by_reconcile_and_fenced_by_n1() {
+    planted_by(
+        Design::MakerUnchecked,
+        restore(),
+        "I9 the generation",
+        &["Intent", "Copy", "Switch", "Restore", "Serve", "Commit"],
+    );
+    let property = "no head made beside another";
+    let scope = Scope {
+        budget: Budget {
+            takes: 1,
+            commits: 2,
+            ..restore().budget
+        },
+        ..restore()
+    };
+    let off = Amend::all() & !Amend::AbsentHeadNamed.bit();
+    let model = Ownership {
+        design: Design::Record,
+        scope,
+        amends: off,
+    };
+    let w = replay(Design::Record, scope, off, &ABSENT_MADE_BESIDE);
+    let red: Vec<_> = model
+        .properties()
+        .into_iter()
+        .filter(|p| p.expectation == stateright::Expectation::Always && !(p.condition)(&model, &w))
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(red, [property], "{}", trace(&ABSENT_MADE_BESIDE));
+    // With the amendment, reconcile names the head and the serve waits.
+    let named = replay(
+        Design::Record,
+        scope,
+        Amend::all(),
+        &ABSENT_MADE_BESIDE[..ABSENT_MADE_BESIDE.len() - 1],
+    );
+    let model = Ownership {
+        amends: Amend::all(),
+        ..model
+    };
+    let made = model
+        .next_state(&named, Action::Serve(1, 1))
+        .is_some_and(|w| w.ghost.violations & V_MADE_BESIDE != 0);
+    assert!(!made, "{}", trace(&ABSENT_MADE_BESIDE));
 }

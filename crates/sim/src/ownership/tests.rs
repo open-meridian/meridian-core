@@ -444,6 +444,13 @@ fn holds(scope: Scope) {
 /// As [`holds`], for `design`.
 fn holds_as(design: Design, scope: Scope) {
     let checker = run(design, scope, Amend::all(), None);
+    let mut found: Vec<_> = checker
+        .discoveries()
+        .into_keys()
+        .filter(|name| name.starts_with("witness"))
+        .collect();
+    found.sort_unstable();
+    eprintln!("{}: found {found:?}", scope.name);
     let found: Vec<_> = checker
         .discoveries()
         .into_iter()
@@ -1113,43 +1120,6 @@ fn reading_i2_before_a_64_raise() {
     );
 }
 
-/// AbsentHeadNamed, ruled 2026-12-18 (4.7 step 5's fourth bullet) and
-/// re-seated after N1 as the ruling says. The record backed up after a
-/// move's switch and the target's database before its copy leave the named
-/// head absent at the restore. Before N1, a member the restore's stop missed
-/// made that head under its old token and committed: red on I9 (the
-/// `MakerUnchecked` run below). With N1 the store fences it, and with the
-/// amendment off an honest owner opens the head from the let-go copy with
-/// its chain: no invariant is red. The amendment stands on "never guessed";
-/// the model has no red for it.
-#[test]
-#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
-fn an_absent_head_is_fenced_by_n1_not_by_reconcile() {
-    planted_by(
-        Design::MakerUnchecked,
-        restore(),
-        "I9 the generation",
-        &["Intent", "Copy", "Switch", "Restore", "Serve", "Commit"],
-    );
-    let checker = run(
-        Design::Record,
-        restore(),
-        Amend::all() & !Amend::AbsentHeadNamed.bit(),
-        None,
-    );
-    let red: Vec<_> = checker
-        .discoveries()
-        .into_iter()
-        .filter(|(name, _)| !name.starts_with("witness"))
-        .map(|(name, path)| format!("{name}: {}", trace(&path.into_actions())))
-        .collect();
-    assert!(
-        red.is_empty(),
-        "red without AbsentHeadNamed: a reading again\n{}",
-        red.join("\n")
-    );
-}
-
 /// A5: 4.7 step 5 as written ("exactly one open head, where the record
 /// names it") names a move in flight at a 6.4 raise whose source has let
 /// go, in a history where no record commit was lost: I8 is red.
@@ -1451,5 +1421,11 @@ fn the_makers_generation_unchecked_is_red() {
         restore(),
         "I9 the generation",
         &["Restore", "Serve", "Commit"],
+    );
+    planted_by(
+        Design::MakerUnchecked,
+        restore(),
+        "no head made beside another",
+        &["Restore", "Serve"],
     );
 }

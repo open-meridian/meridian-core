@@ -153,6 +153,12 @@ impl Model for Ownership {
                 "witness: the fence finds the other head open",
                 |_, w: &World| w.ghost.fenced & FENCED_OPEN != 0,
             ),
+            // (A): a source reopens from its own let-go head while another
+            // database's let-go copy carries a higher token.
+            Property::sometimes(
+                "witness: a source reopens below a copy's token",
+                |_, w: &World| w.ghost.reopened_below_a_copy,
+            ),
             Property::always("I7 nothing acknowledged lost", |_, w: &World| {
                 (0..ITEMS).all(|i| {
                     let a = w.record.items[i];
@@ -202,6 +208,7 @@ impl Model for Ownership {
             Property::always("E2 no stale fold", |_, w| bit(w, V_E2)),
             Property::always("3.3 never folded forward", |_, w| bit(w, V_AHEAD)),
             Property::always("4.6 re-taken before a commit", |_, w| bit(w, V_RETAKE)),
+            Property::always("no head made beside another", |_, w| bit(w, V_MADE_BESIDE)),
         ]
     }
 

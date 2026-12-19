@@ -239,6 +239,11 @@ pub enum Design {
     /// fenced; a move finished after a lost abort opens its target beside
     /// the source a straggler reopened (red on I8).
     UndoFenceOnly,
+    /// 2fc5a934's open (decisions log 2026-12-19, "CONSENSUS: M2 s2a's two
+    /// wide reds", (A)): a head opened from the newest let-go head of either
+    /// database, by token; a head fenced to (g', 0), or made at g' under N1,
+    /// holds older data under a newer token (red on I7).
+    OpenByToken,
     /// Open line 10.3's first variant: the 6.4 raise from the record's row
     /// alone, the floor kept outside not read (red on I3).
     RaiseFromRow,
@@ -481,6 +486,9 @@ pub struct Ghost {
     /// The fence both ways found the other database's head let go
     /// ([`FENCED_LET_GO`]) or open ([`FENCED_OPEN`]): the witnesses.
     pub fenced: u8,
+    /// A source reopened from its own let-go head while another database's
+    /// let-go copy carried a higher token (the witness of (A)).
+    pub reopened_below_a_copy: bool,
 }
 
 pub const FENCED_LET_GO: u8 = 1 << 0;
@@ -500,6 +508,10 @@ pub const V_RAISE: u16 = 1 << 8;
 pub const V_AHEAD: u16 = 1 << 9;
 /// 4.6: a commit on a new timeline under a token minted before it.
 pub const V_RETAKE: u16 = 1 << 10;
+/// 3.3 and 4.7 step 5: a head made at a database while another database
+/// holds a head for the item (decisions log 2026-12-19, "CONSENSUS: (A)'s
+/// absent head is made at its own database under N1").
+pub const V_MADE_BESIDE: u16 = 1 << 11;
 
 /// A backup (4.7 step 1): the record and each store database, each taken
 /// by its own step, so the restored databases need not agree (4.7 step 5:
