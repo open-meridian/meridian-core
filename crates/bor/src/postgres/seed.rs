@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use meridian_changes::account::Placed;
 use meridian_changes::assignment::Head;
 use meridian_changes::groups::Groups;
+use meridian_changes::transaction;
 use postgres::GenericClient;
 
 use super::{entry_of, owned_in_row, unavailable, PostgresStore, ENTRY_COLUMNS};
@@ -59,15 +60,7 @@ impl PostgresStore {
         read: impl FnOnce(&mut postgres::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let mut conn = self.pool.get().map_err(unavailable)?;
-        let mut tx = conn
-            .build_transaction()
-            .isolation_level(postgres::IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .map_err(unavailable)?;
-        let held = read(&mut tx)?;
-        tx.commit().map_err(unavailable)?;
-        Ok(held)
+        transaction::read(&mut conn, unavailable, |tx| read(tx))
     }
 
     /// This database's heads, as items for the record's seed, at `count`
