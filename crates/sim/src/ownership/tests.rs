@@ -766,8 +766,26 @@ fn cross_database() -> Scope {
 #[test]
 fn reading_e2_on_a_cross_database_act_without_a_failover() {
     let scope = one_group(failover());
-    let shows = ["TakeSeat(1", "Serve(1", "Commit(1"];
-    let actions = reading(scope, Amend::DecidesInItsDatabase, E2, &shows);
+    // Either member may be the one deposed: the search runs on every thread
+    // and reports whichever red of the shortest depth it meets first.
+    let actions = reading(
+        scope,
+        Amend::DecidesInItsDatabase,
+        E2,
+        &["TakeSeat", "Serve", "Commit"],
+    );
+    assert!(
+        (0..2).any(|m| shown(
+            &actions,
+            &[
+                &format!("TakeSeat({m}"),
+                &format!("Serve({m}"),
+                &format!("Commit({m}")
+            ]
+        )),
+        "{}",
+        trace(&actions)
+    );
     assert!(!shown(&actions, &["CtlFailover"]), "{}", trace(&actions));
     let without = Amend::all() & !Amend::DecidesInItsDatabase.bit();
     assert!(e2_red(&replay(Design::Record, scope, without, &DEPOSED)));
