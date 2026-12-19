@@ -221,6 +221,18 @@ impl Spread {
             if Arc::ptr_eq(store, own) {
                 continue;
             }
+            if self.ahead_in(store)? {
+                away.push(store);
+            }
+        }
+        Ok(away)
+    }
+
+    /// Whether `store`, not home, holds one of this member's group's
+    /// partitions further on than home does ([`Self::ahead_away`]).
+    fn ahead_in(&self, store: &Arc<PostgresStore>) -> Result<bool> {
+        let own = self.own();
+        {
             let ahead = (0..self.partition_count())
                 .map(crate::store::partition_named)
                 .filter(|partition| self.groups.owns(partition))
@@ -240,11 +252,8 @@ impl Spread {
                     let head_home = own.tip(&partition)?.map_or(0, |tip| tip.head);
                     Ok(named_mine && head_there > head_home)
                 })?;
-            if ahead {
-                away.push(store);
-            }
+            Ok(ahead)
         }
-        Ok(away)
     }
 
     /// The database holding `partition`'s head (`control` is database
@@ -888,13 +897,48 @@ impl Store for Spread {
     }
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
-        let epoch = self.own().take_over(by)?;
-        // Its group's writer before fenced where its partitions' heads are
-        // ahead of home too (step 3d).
-        for store in self.ahead_away()? {
-            store.take_over(by)?;
+        // One transaction per database, in parallel (M2 4.1 step 2): home;
+        // each database the record names for one of the group's items, its
+        // items raised there and only there. A take not answered with its
+        // items (no seat through the record) raises too where a head of
+        // its group is ahead of home (step 3d); one answered with them is
+        // never held up by a database the record names for none (E3).
+        let own = self.own().database_number();
+        let named = by.databases();
+        let by_record = !by.items.is_empty();
+        let every: Vec<u32> = (0..self.count()).collect();
+        let mut epoch = None;
+        let mut refused = None;
+        for (d, answered) in meridian_changes::databases::in_parallel(&every, |d| {
+            let store = self.database(d);
+            if d != own && !named.contains(&d) && (by_record || !self.ahead_in(store)?) {
+                return Ok(None);
+            }
+            store.take_over(by).map(Some)
+        }) {
+            match answered {
+                Ok(raised) if d == own => epoch = raised,
+                Ok(_) => {}
+                // A database silent at the raise fails the takeover
+                // closed, naming it (T11; 6.2): nothing is served by this
+                // member until a takeover raises it.
+                Err(StoreError::Unavailable(why)) => {
+                    refused.get_or_insert(StoreError::Unavailable(
+                        meridian_changes::databases::not_raised("book", d, &why),
+                    ));
+                }
+                Err(other) => {
+                    refused.get_or_insert(other);
+                }
+            }
         }
-        Ok(epoch)
+        match (refused, epoch) {
+            (Some(refused), _) => Err(refused),
+            (None, Some(epoch)) => Ok(epoch),
+            (None, None) => Err(StoreError::Unavailable(
+                meridian_changes::databases::not_raised("book", own, "no answer"),
+            )),
+        }
     }
 
     fn head_epoch(&self) -> Result<u64> {

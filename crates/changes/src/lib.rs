@@ -828,6 +828,29 @@ impl TookOver {
     }
 }
 
+impl TookOver {
+    /// Whether the record names `item` in a database other than `here`
+    /// (M2 2.2, A11; 4.1 step 2): a raise in `here` leaves it alone, and
+    /// the item is raised where its data lives. False where the take named
+    /// no database for it, or did not answer it.
+    pub fn lives_elsewhere(&self, item: &str, here: u32) -> bool {
+        self.items.iter().any(|held| {
+            held.item == item && held.assigned.database.is_some_and(|there| there != here)
+        })
+    }
+
+    /// The databases the record names for the take's items, ascending,
+    /// each once: where its raise runs (M2 4.1 step 2).
+    pub fn databases(&self) -> Vec<u32> {
+        let named: std::collections::BTreeSet<u32> = self
+            .items
+            .iter()
+            .filter_map(|held| held.assigned.database)
+            .collect();
+        named.into_iter().collect()
+    }
+}
+
 /// The words each takeover is recorded with.
 pub const LEASE_LAPSED: &str = "the writer's lease lapsed";
 pub const LEASE_RELEASED: &str = "the writer released its lease";

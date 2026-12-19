@@ -693,3 +693,143 @@ fn a_head_is_never_made_under_a_generation_below_its_databases() {
         .get(0);
     assert_eq!(made, 0, "no head made");
 }
+
+/// Two lake databases under one member of one group, each store in its
+/// own, the second's sessions bounded by `bound` where one is given
+/// (`statement_timeout`, ms): what a silent database is made of.
+fn two_lake_databases(
+    bound: Option<u32>,
+) -> (
+    Vec<Scratch>,
+    Vec<Arc<PostgresStore>>,
+    meridian_lake::spread::Spread,
+) {
+    clocked();
+    let urls = two_databases();
+    let stores: Vec<Arc<PostgresStore>> = urls
+        .iter()
+        .enumerate()
+        .map(|(d, url)| {
+            let url = match (d, bound) {
+                (1, Some(ms)) => {
+                    let joined = if url.contains('?') { '&' } else { '?' };
+                    format!("{url}{joined}options=-c%20statement_timeout%3D{ms}")
+                }
+                _ => url.to_string(),
+            };
+            Arc::new(
+                PostgresStore::connect(&url, 4)
+                    .unwrap()
+                    .with_groups(Groups::one())
+                    .with_databases(2)
+                    .in_database(d as u32),
+            )
+        })
+        .collect();
+    let spread = meridian_lake::spread::Spread::new(stores.clone(), Groups::one());
+    (urls, stores, spread)
+}
+
+/// `token(epoch)` with the group's datasets as a take answers them, each
+/// at its own token in the database the record names for it.
+fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
+    meridian_changes::TookOver {
+        items: items
+            .iter()
+            .map(
+                |(item, database, epoch)| meridian_changes::assignment::ItemToken {
+                    item: item.to_string(),
+                    assigned: meridian_changes::assignment::Assigned {
+                        writer_group: 0,
+                        database: Some(*database),
+                        moving_to: None,
+                        token: meridian_changes::token::Token {
+                            generation: 1,
+                            epoch: *epoch,
+                        },
+                    },
+                },
+            )
+            .collect(),
+        ..token(epoch)
+    }
+}
+
+fn dataset_epoch_in(url: &str, dataset: &str) -> i64 {
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT epoch FROM lake_partition WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// Rows part 3b (M2 4.1 step 2, A11): the lake's takeover raises each
+/// dataset in the database the record names for it, one transaction per
+/// database, and only there. Before, only the member's home database (and
+/// one found ahead of it) was raised, every dataset there whatever database
+/// held its data.
+#[test]
+fn each_dataset_is_raised_in_the_database_the_record_names_and_only_there() {
+    let (urls, stores, spread) = two_lake_databases(None);
+    let (here, there) = (unique("coinbase-1:daily"), unique("coinbase-2:daily"));
+    let subject = unique("LCL-BTC");
+    for store in &stores {
+        assert_eq!(store.adopt().unwrap(), 1);
+        for dataset in [&here, &there] {
+            store
+                .record(
+                    dataset,
+                    vec![close(dataset, "a", &subject, "2026-10-01", 1)],
+                    10,
+                )
+                .unwrap();
+        }
+    }
+    let by = with_items_in(45, &[(&here, 0, 45), (&there, 1, 50)]);
+    assert_eq!(meridian_lake::Store::take_over(&spread, &by).unwrap(), 45);
+    assert_eq!(
+        dataset_epoch_in(&urls[0], &here),
+        45,
+        "raised where it lives"
+    );
+    assert_eq!(
+        dataset_epoch_in(&urls[1], &there),
+        50,
+        "raised where it lives"
+    );
+    assert!(
+        dataset_epoch_in(&urls[0], &there) < 45,
+        "not raised in a database the record does not name for it"
+    );
+    assert!(
+        dataset_epoch_in(&urls[1], &here) < 45,
+        "not raised in a database the record does not name for it"
+    );
+}
+
+/// T11 (M2 4.1 step 2, E3, 6.2): one of a group's lake databases silent at
+/// the raise -- its heads locked past its sessions' bound -- fails the
+/// takeover closed, naming that database. Before, the database was never
+/// asked, and the takeover was answered as if raised.
+#[test]
+fn a_lake_database_silent_at_the_raise_fails_the_takeover_naming_it() {
+    let (urls, _stores, spread) = two_lake_databases(Some(1000));
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(45, &[(&unique("coinbase-1:daily"), 1, 45)]);
+    let started = std::time::Instant::now();
+    let refused = meridian_lake::Store::take_over(&spread, &by).expect_err("database 1 silent");
+    let took = started.elapsed();
+    admin.batch_execute("ROLLBACK").unwrap();
+    let words = refused.to_string();
+    assert!(words.contains("lake database 1"), "{words}");
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "refused only after {took:?}"
+    );
+}

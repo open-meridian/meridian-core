@@ -190,19 +190,24 @@ impl Spread {
             if Arc::ptr_eq(store, own) {
                 continue;
             }
-            let mut ahead = false;
-            for (range, head) in store.open_ranges_of(self.groups.mine())? {
-                let home = own.range_tip(&range)?.map_or(0, |tip| tip.head);
-                if head > home {
-                    ahead = true;
-                    break;
-                }
-            }
-            if ahead {
+            if self.ahead_in(store)? {
                 away.push(store);
             }
         }
         Ok(away)
+    }
+
+    /// Whether `store`, not home, holds one of this member's group's ranges
+    /// further on than home does ([`Self::ahead_away`]).
+    fn ahead_in(&self, store: &Arc<PostgresStore>) -> Result<bool> {
+        let own = self.own();
+        for (range, head) in store.open_ranges_of(self.groups.mine())? {
+            let home = own.range_tip(&range)?.map_or(0, |tip| tip.head);
+            if head > home {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The furthest position writer group `group` keeps under `key` in any
@@ -1570,13 +1575,50 @@ impl Store for Spread {
     }
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
-        let epoch = self.own().take_over(by)?;
-        // Its group's writer before fenced where its ranges' heads are
-        // ahead of home too (step 3d).
-        for store in self.ahead_away()? {
-            store.take_over(by)?;
+        // One transaction per database, in parallel (M2 4.1 step 2): home;
+        // each database the record names for one of the group's items, its
+        // items raised there and only there. A take not answered with its
+        // items (no seat through the record) raises too where a range of
+        // its group is ahead of home (step 3d); one answered with them is
+        // never held up by a database the record names for none (E3).
+        let own = (0..self.stores.len())
+            .find(|d| Arc::ptr_eq(&self.stores[*d], self.own()))
+            .unwrap_or_default() as u32;
+        let named = by.databases();
+        let by_record = !by.items.is_empty();
+        let every: Vec<u32> = (0..self.stores.len() as u32).collect();
+        let mut epoch = None;
+        let mut refused = None;
+        for (d, answered) in meridian_changes::databases::in_parallel(&every, |d| {
+            let store = &self.stores[d as usize];
+            if d != own && !named.contains(&d) && (by_record || !self.ahead_in(store)?) {
+                return Ok(None);
+            }
+            store.take_over(by).map(Some)
+        }) {
+            match answered {
+                Ok(raised) if d == own => epoch = raised,
+                Ok(_) => {}
+                // A database silent at the raise fails the takeover
+                // closed, naming it (T11; 6.2): nothing is served by this
+                // member until a takeover raises it.
+                Err(StoreError::Unavailable(why)) => {
+                    refused.get_or_insert(StoreError::Unavailable(
+                        meridian_changes::databases::not_raised("lake", d, &why),
+                    ));
+                }
+                Err(other) => {
+                    refused.get_or_insert(other);
+                }
+            }
         }
-        Ok(epoch)
+        match (refused, epoch) {
+            (Some(refused), _) => Err(refused),
+            (None, Some(epoch)) => Ok(epoch),
+            (None, None) => Err(StoreError::Unavailable(
+                meridian_changes::databases::not_raised("lake", own, "no answer"),
+            )),
+        }
     }
 
     fn head_epoch(&self) -> Result<u64> {

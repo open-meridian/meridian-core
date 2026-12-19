@@ -738,7 +738,7 @@ impl PostgresStore {
             "lake_change_head",
             meridian_changes::CONTROL,
             mine,
-            |tx| raise(tx, &by, None, self.retakes_as),
+            |tx| raise(tx, &by, None, self.retakes_as, self.database),
         )
         .map_err(unavailable)?;
         // A new timeline: every plugin shard this database holds no row of
@@ -6109,6 +6109,7 @@ fn raise(
     by: &meridian_changes::TookOver,
     groups: Option<meridian_changes::groups::Groups>,
     retakes_as: &str,
+    here: u32,
 ) -> std::result::Result<meridian_changes::token::Token, postgres::Error> {
     // The control partition first: a dataset a deposed writer is beginning
     // holds it shared until it commits, and is then raised with the rest.
@@ -6139,6 +6140,9 @@ fn raise(
                 meridian_changes::captured::stored(row.get(3), row.get(2)),
             )
         })
+        // An item the record names in another database is raised there,
+        // where its data lives, not here (M2 2.2, A11; 4.1 step 2).
+        .filter(|(dataset, _)| !by.lives_elsewhere(dataset, here))
         .collect();
     let holds_control = groups.is_none_or(|groups| groups.holds_control());
     let (generation, epoch): (i32, i64) = match by.token {
@@ -6306,6 +6310,8 @@ fn raise(
         .iter()
         .filter(|row| groups.is_none_or(|groups| owned_in_row(groups, row)))
         .map(|row| row.get::<_, String>(0))
+        // Never one the record names in another database (above).
+        .filter(|dataset| !by.lives_elsewhere(dataset, here))
         .collect();
     if !begun.is_empty() {
         tx.execute(
@@ -6687,7 +6693,13 @@ impl PostgresStore {
                 &["lake_change_head", "lake_partition"],
             )?;
         }
-        let token = raise(&mut tx, by, Some(self.groups), self.retakes_as)?;
+        let token = raise(
+            &mut tx,
+            by,
+            Some(self.groups),
+            self.retakes_as,
+            self.database,
+        )?;
         let epoch = token.epoch;
         // A group past the first leading its database writes that
         // database's control partition under its own epoch: raised with

@@ -667,13 +667,13 @@ impl PostgresStore {
                         return Ok(Looked::Left);
                     }
                 }
-                let groups = self.groups;
+                let (groups, here) = (self.groups, self.database_number());
                 let (found, identity, raised) = meridian_changes::timeline::follow(
                     tx,
                     "book_partition_head",
                     &anchor,
                     mine,
-                    |tx| raise(tx, &by, groups, self.retakes_as),
+                    |tx| raise(tx, &by, groups, self.retakes_as, here),
                 )
                 .map_err(unavailable)?;
                 Ok(Looked::Found(found, identity, raised))
@@ -3592,7 +3592,7 @@ impl Store for PostgresStore {
                 meridian_changes::end_deposed_writers(&mut **tx, &["book_partition_head"])
                     .map_err(unavailable)?;
             }
-            raise(tx, by, self.groups, self.retakes_as).map_err(unavailable)
+            raise(tx, by, self.groups, self.retakes_as, self.database_number()).map_err(unavailable)
         })?;
         self.fence.adopt_token(epoch);
         // A token per item, as the record answered them (M2 2.3).
@@ -4722,6 +4722,7 @@ fn raise(
     by: &meridian_changes::TookOver,
     groups: Groups,
     retakes_as: &str,
+    here: u32,
 ) -> std::result::Result<meridian_changes::token::Token, postgres::Error> {
     // The lock order (above), whichever group raises. First the
     // control partition's head: every raise in a database waits here for
@@ -4760,6 +4761,9 @@ fn raise(
         .iter()
         .filter(|row| owned_in_row(groups, row))
         .map(|row| row.get::<_, String>(0))
+        // An item the record names in another database is raised there,
+        // where its data lives, not here (M2 2.2, A11; 4.1 step 2).
+        .filter(|partition| !by.lives_elsewhere(partition, here))
         .collect();
     let (generation, epoch): (i32, i64) = match by.token {
         // The record's token (M2 2.3, 4.1 step 2): this group's heads and
@@ -6498,6 +6502,20 @@ impl PostgresStore {
         let _ = self
             .databases
             .set(stores.iter().map(Arc::downgrade).collect());
+    }
+
+    /// This store's database among the book's: its place in the list it
+    /// was linked with ([`Self::link_databases`]), 0 where it was linked
+    /// with none (one database).
+    pub fn database_number(&self) -> u32 {
+        self.databases
+            .get()
+            .and_then(|linked| {
+                linked
+                    .iter()
+                    .position(|store| std::ptr::eq(store.as_ptr(), self))
+            })
+            .map_or(0, |d| d as u32)
     }
 
     /// Where `account_id` is placed as this store's database records it,

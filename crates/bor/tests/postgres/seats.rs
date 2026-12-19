@@ -686,3 +686,116 @@ fn a_head_is_never_made_under_a_generation_below_its_databases() {
         .unwrap();
     assert_eq!(store.open_at(&fresh, 0, 1, &[]).unwrap(), 5);
 }
+
+/// Two book databases, each migrated with `count` partitions, under one
+/// member of one group, the second's sessions bounded by `bound` where one
+/// is given (`statement_timeout`, ms): what a silent database is made of.
+fn two_book_databases(
+    count: u32,
+    bound: Option<u32>,
+) -> (Vec<Scratch>, meridian_bor::spread::Spread) {
+    let urls: Vec<Scratch> = (0..2)
+        .map(|_| {
+            let (url, migrated) = isolated();
+            migrated.make_partitions(count).unwrap();
+            url
+        })
+        .collect();
+    let stores = urls
+        .iter()
+        .enumerate()
+        .map(|(d, url)| {
+            let url = match (d, bound) {
+                (1, Some(ms)) => {
+                    let joined = if url.contains('?') { '&' } else { '?' };
+                    format!("{url}{joined}options=-c%20statement_timeout%3D{ms}")
+                }
+                _ => url.to_string(),
+            };
+            Arc::new(
+                PostgresStore::connect(&url, 2)
+                    .unwrap()
+                    .with_partitions(count),
+            )
+        })
+        .collect();
+    let spread = meridian_bor::spread::Spread::new(stores, meridian_changes::groups::Groups::one());
+    (urls, spread)
+}
+
+/// `with_items`, each item in the database the record names for it.
+fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
+    let mut by = with_items(
+        epoch,
+        &items
+            .iter()
+            .map(|(item, _, epoch)| (*item, *epoch))
+            .collect::<Vec<_>>(),
+    );
+    for (held, (_, database, _)) in by.items.iter_mut().zip(items) {
+        held.assigned.database = Some(*database);
+    }
+    by
+}
+
+fn epoch_in(url: &str, partition: &str) -> i64 {
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT epoch FROM book_partition_head WHERE partition = $1",
+            &[&partition],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// Rows part 3b (M2 4.1 step 2, A11): a takeover raises each item in the
+/// database the record names for it, one transaction per database, and
+/// only there. Before, only the member's home database (and one found
+/// ahead of it) was raised, every head there whatever database held the
+/// item's data.
+#[test]
+fn each_item_is_raised_in_the_database_the_record_names_and_only_there() {
+    let (urls, spread) = two_book_databases(2, None);
+    let by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 50)]);
+    assert_eq!(Store::take_over(&spread, &by).unwrap(), 45);
+    assert_eq!(epoch_in(&urls[0], "P0"), 45, "P0 raised where it lives");
+    assert_eq!(epoch_in(&urls[1], "P1"), 50, "P1 raised where it lives");
+    assert!(
+        epoch_in(&urls[0], "P1") < 45,
+        "P1 not raised in a database the record does not name for it"
+    );
+    assert!(
+        epoch_in(&urls[1], "P0") < 45,
+        "P0 not raised in a database the record does not name for it"
+    );
+}
+
+/// T11 (M2 4.1 step 2, E3, 6.2): one of a group's databases silent at the
+/// raise -- its head table locked past its sessions' bound -- fails the
+/// takeover closed, naming that database: the member serves nothing it
+/// did not raise. Before, the database was never asked, and the takeover
+/// was answered as if raised.
+#[test]
+fn a_database_silent_at_the_raise_fails_the_takeover_naming_it() {
+    let (urls, spread) = two_book_databases(2, Some(1000));
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 45)]);
+    let started = std::time::Instant::now();
+    let refused = Store::take_over(&spread, &by).expect_err("database 1 silent");
+    let took = started.elapsed();
+    admin.batch_execute("ROLLBACK").unwrap();
+    let words = refused.to_string();
+    assert!(words.contains("book database 1"), "{words}");
+    assert!(
+        matches!(refused, meridian_bor::store::StoreError::Unavailable(_)),
+        "{refused:?}"
+    );
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "refused only after {took:?}"
+    );
+}

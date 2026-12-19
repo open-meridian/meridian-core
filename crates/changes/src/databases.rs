@@ -18,6 +18,45 @@
 
 use crate::groups::Groups;
 
+/// The words a takeover is refused with where one of its databases did not
+/// answer its raise (M2 4.1 step 2, E3, 6.2; T11): `store`'s database
+/// `database`, named, and why. Its items are not served by this member.
+pub fn not_raised(store: &str, database: u32, why: &str) -> String {
+    format!(
+        "{store} database {database} did not answer the takeover's raise, and nothing of \
+         it is served until it does: {why}"
+    )
+}
+
+/// `raise` run in each of `databases` at once, one thread each, and each
+/// one's answer in the order given (M2 4.1 step 2: "one transaction per
+/// database, in parallel"): a silent database holds up its own answer, not
+/// the others' raises.
+pub fn in_parallel<T, E, F>(databases: &[u32], raise: F) -> Vec<(u32, Result<T, E>)>
+where
+    T: Send,
+    E: Send,
+    F: Fn(u32) -> Result<T, E> + Sync,
+{
+    std::thread::scope(|scope| {
+        let raise = &raise;
+        let running: Vec<_> = databases
+            .iter()
+            .map(|d| (*d, scope.spawn(move || raise(*d))))
+            .collect();
+        running
+            .into_iter()
+            .map(|(d, raising)| {
+                let answered = match raising.join() {
+                    Ok(answered) => answered,
+                    Err(panicked) => std::panic::resume_unwind(panicked),
+                };
+                (d, answered)
+            })
+            .collect()
+    })
+}
+
 /// The most databases a store takes: never more than its writer groups.
 pub const MOST: u32 = crate::groups::MOST;
 
