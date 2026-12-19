@@ -120,6 +120,7 @@ fn items(names: &'static [&'static str]) -> ItemsOf {
 
 const WANTS: &str = "platform.lake.command.register-wants";
 const ORDER: &str = "platform.book.command.record-order";
+const SPLIT: &str = "platform.lake.command.split-partition";
 
 #[tokio::test]
 async fn a_request_goes_to_its_owners_segment_with_its_token_and_a_miss_to_any() {
@@ -254,6 +255,27 @@ async fn nobody_serving_the_owner_is_held_until_somebody_does_and_never_past_the
     assert_eq!(heard.len(), 4, "{heard:?}");
 }
 
+/// Review b2-part2a F3 (M5 5.2 point 1: one item, one request, to the
+/// entry's owner): a one-item row keyed by a field that is not an account
+/// is looked up as the item it names. A split names a partition, held as
+/// an item, so it goes to that partition's writer, not `any`.
+#[tokio::test]
+async fn a_split_goes_to_its_partitions_writer() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, _, _| Some(answered())),
+    });
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "P1", "g1", 4)], 3);
+    bus.route_by(Arc::clone(&map), items(&["P1"])).unwrap();
+    bus.call(SPLIT, "t", Vec::new(), None, None).await.unwrap();
+    assert_eq!(
+        heard.lock().unwrap().clone(),
+        vec![(SPLIT.into(), "g1".into(), vec![("P1".into(), 4)])]
+    );
+}
+
 /// The owners as a fake broker over time: each attempt's owner and the
 /// time it was given, and an attempt that takes time before it answers.
 struct Timed {
@@ -337,13 +359,15 @@ async fn a_reroute_is_given_what_is_left_of_the_deadline() {
 
 /// T18 (M5 section 10): with one writer group, nothing is ever answered
 /// "not the owner". The one group's writer serves `g0`, `r0` and `any` and
-/// refuses any other address; every request row is asked through the map.
+/// refuses any other address; every request row is asked through the map,
+/// and every one-item row an owner answers goes to that owner, not `any`.
 #[tokio::test]
 async fn with_one_writer_group_nothing_is_ever_answered_not_the_owner() {
     let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&refused);
+    let heard = Heard::default();
     let bus = bus_over(Owners {
-        heard: Heard::default(),
+        heard: Arc::clone(&heard),
         answer: Box::new(move |_, owner, _| {
             Some(if ["g0", "r0", ANY].contains(&owner) {
                 answered()
@@ -382,7 +406,9 @@ async fn with_one_writer_group_nothing_is_ever_answered_not_the_owner() {
         Arc::new(
             |topic: &str, _: &Envelope| match crate::routing::row(topic).map(|row| row.key) {
                 Some(crate::routing::Key::SenderInstance) => vec!["sidecar-a".to_string()],
-                Some(crate::routing::Key::SeveralItems) => vec!["P0".to_string()],
+                Some(crate::routing::Key::SeveralItems | crate::routing::Key::Field(_)) => {
+                    vec!["P0".to_string()]
+                }
                 _ => vec!["ACC-1".to_string()],
             },
         ),
@@ -394,6 +420,14 @@ async fn with_one_writer_group_nothing_is_ever_answered_not_the_owner() {
             .unwrap_or_else(|failed| panic!("{}: {failed:?}", request.name));
     }
     assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 0);
+    for (topic, owner, _) in heard.lock().unwrap().iter() {
+        let row = crate::routing::row(topic).unwrap();
+        if row.key.form() == crate::routing::Form::OneItem
+            && row.answerer != crate::routing::Answerer::Any
+        {
+            assert_ne!(owner, ANY, "{topic} was addressed any");
+        }
+    }
 }
 
 #[test]

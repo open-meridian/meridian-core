@@ -116,9 +116,10 @@ fn each_rows_routing_key_reads_as_one_of_the_four_forms() {
         *forms.entry(format!("{:?}", key.form())).or_insert(0) += 1;
         assert!(row(request.topic).is_some(), "{}", request.name);
     }
+    assert_eq!(Key::parse("one-item:account_id"), Some(Key::Account));
     assert_eq!(
-        Key::parse("one-item:account_id"),
-        Some(Key::Field("account_id"))
+        Key::parse("one-item:partition"),
+        Some(Key::Field("partition"))
     );
     assert_eq!(
         Key::parse("partition:control").map(Key::form),
@@ -163,7 +164,7 @@ fn a_one_item_request_is_addressed_to_its_owner_with_its_token_and_a_miss_to_any
     assert_eq!(to_writer.routed, Some(Token::new(1, 3).routed("control")));
     assert_eq!(address(&map, &read, "control", false).owner, "r1");
     let order = row_of("platform.book.command.record-order");
-    assert_eq!(order.key, Key::Field("account_id"));
+    assert_eq!(order.key, Key::Account);
     let to_account = address(&map, &order, "ACC-1", true);
     assert_eq!(to_account.owner, "g2");
     assert_eq!(to_account.routed.unwrap().epoch, 8);

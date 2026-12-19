@@ -101,13 +101,14 @@ impl Bus {
                 let sent = routing::address(&asking.map, &row, &item, false);
                 (item, sent)
             }
-            (routing::Key::Field(_) | routing::Key::AccountElseControl, Some(account)) => {
+            (routing::Key::Account | routing::Key::AccountElseControl, Some(account)) => {
                 let sent = routing::address(&asking.map, &row, account, true);
                 (account.clone(), sent)
             }
-            (routing::Key::SenderInstance, Some(range)) => {
-                let sent = routing::address(&asking.map, &row, range, false);
-                (range.clone(), sent)
+            // An item the request names: a partition, the sender's range.
+            (routing::Key::Field(_) | routing::Key::SenderInstance, Some(item)) => {
+                let sent = routing::address(&asking.map, &row, item, false);
+                (item.clone(), sent)
             }
             // A row the asker splits or fans out, or names no item:
             // `any`, the member's split and hand-on answering until the

@@ -300,7 +300,11 @@ fn raised(held: Option<&Owner>, token: Token) -> bool {
 /// A request row's routing key (5.2), read from the generated table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
-    /// One item, named by a field of the request: a book act's account.
+    /// One item: the account the request names (`account_id`), a book
+    /// act's, looked up among the map's accounts (5.1).
+    Account,
+    /// One item, named by another field of the request: a lake
+    /// partition's, looked up among the map's items.
     Field(&'static str),
     /// One item: the sending instance's own kept-state range (4.4).
     SenderInstance,
@@ -330,6 +334,7 @@ impl Key {
     /// Its routing key as the table writes it.
     pub fn parse(said: &'static str) -> Option<Self> {
         Some(match said {
+            "one-item:account_id" => Key::Account,
             "one-item:sender-instance" => Key::SenderInstance,
             "partition:control" => Key::Control,
             "account:~control" => Key::AccountElseControl,
@@ -343,9 +348,11 @@ impl Key {
     /// Which of the four forms it is.
     pub fn form(self) -> Form {
         match self {
-            Key::Field(_) | Key::SenderInstance | Key::Control | Key::AccountElseControl => {
-                Form::OneItem
-            }
+            Key::Account
+            | Key::Field(_)
+            | Key::SenderInstance
+            | Key::Control
+            | Key::AccountElseControl => Form::OneItem,
             Key::SeveralItems => Form::SeveralItems,
             Key::EveryOwner => Form::EveryOwner,
             Key::None => Form::None,
