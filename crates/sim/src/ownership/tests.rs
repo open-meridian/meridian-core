@@ -900,6 +900,11 @@ fn no_held_state_check_is_red() {
     );
 }
 
+/// Pointer-first is red on I1's third clause, and on I8 by #129's fault:
+/// the target opened by the pointer once the source lets go, then the move
+/// aborted, so the source opens too. Since the continuation runs in every
+/// order (review finding 14), the open and the abort can be its own steps
+/// (abort first), and the shortest red is the let-go and the copy.
 #[test]
 fn the_pointer_first_switch_is_red() {
     planted(Design::PointerFirst, moving(), "I1 record above heads");
@@ -907,7 +912,7 @@ fn the_pointer_first_switch_is_red() {
         Design::PointerFirst,
         moving(),
         "I8 every move ends",
-        &["Intent", "Serve", "Abort"],
+        &["Intent", "LetGo", "Copy"],
     );
 }
 

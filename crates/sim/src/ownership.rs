@@ -53,7 +53,9 @@
 //! - I8: never two open heads for an item; and from every state, the
 //!   protocol run on with no new fault (`settle`: silences over, seats no
 //!   member holds re-taken, the move let go and switched or else aborted)
-//!   ends with one open head per item, where the record names it, or the
+//!   ends, in each of three step orders (`settle::Order`: switch first,
+//!   abort first, the other member first), with one open head per item,
+//!   where the record names it, or the
 //!   item held unserved by reconcile, named. stateright's `eventually` is
 //!   not used: its own docs give false negatives where paths join;
 //! - I9: after a restore or a 6.4 raise, no commit admitted under a
@@ -1397,7 +1399,12 @@ impl Model for Ownership {
                 };
                 let two = (0..ITEMS)
                     .any(|i| !held(i) && (0..DBS).all(|d| w.dbs[d].heads[i].state == State::Open));
-                !two && (model.ended(w) || model.ended(&model.settle(w)))
+                // Every order of the continuation ends, not only one (review
+                // finding 14).
+                !two && (model.ended(w)
+                    || settle::Order::ALL
+                        .iter()
+                        .all(|&o| model.ended(&model.settle(w, o))))
             }),
             Property::always("I9 the generation", |_, w| bit(w, V_I9)),
             // Over the members' holdings on every state, apart from the guard
