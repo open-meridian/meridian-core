@@ -193,8 +193,10 @@ impl Ownership {
             let generation = base + 1;
             w.record.generation = generation;
             w.floor = w.floor.max(generation);
-            // 4.7 step 3a: every head stamped (g', 0).
+            // 4.7 step 3a: every head stamped (g', 0), and each database's
+            // generation row (batch 1219b, item 2).
             for d in &mut w.dbs {
+                d.generation = generation;
                 for head in &mut d.heads {
                     if head.state != State::Absent {
                         head.token = Token {

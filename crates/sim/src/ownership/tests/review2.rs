@@ -30,30 +30,72 @@ fn record_lost_move_one_db_shared() {
 }
 
 /// `restore` with both items in database 0: database 1 holds no head until
-/// a move's copy makes one, so N1 has nothing to compare there (open line
-/// 10.14, "a database added and never written"). The model reaches it: a
-/// member the restore's stop missed makes the moved item's head there under
-/// its old token and commits (red on I9). 10.14 says a per-database
-/// generation row would close it and is a mechanism: the proposal path.
-/// Recorded, not fixed (the brief: a red the ruling did not foresee).
+/// a move's copy makes one, so before the database generation row N1 had
+/// nothing to compare there (open line 10.14, "a database added and never
+/// written"). With the row (decisions log 2026-12-19, "CONSENSUS: M2 batch
+/// 1219b", item 2), green.
 #[test]
-fn a_database_never_written_is_open_line_10_14() {
+fn record_restore_shared() {
+    holds(shared(restore()));
+}
+
+/// Open line 10.14 as the model reached it at 57b65e56: item 1 moves to
+/// database 1, which held no head at the backup; member 0 learns the switch
+/// the restore cuts away, and the restore's stop missed it. It makes item
+/// 1's head there under its old token and commits (red on I9).
+const NEVER_WRITTEN: [Action; 11] = [
+    Action::TakeBackup(None),
+    Action::Intent(0, 1, Outcome::Won, true),
+    Action::LetGo(1, 1),
+    Action::TakeBackup(Some(0)),
+    Action::TakeBackup(Some(1)),
+    Action::Copy(1),
+    Action::Switch(0, 1, Outcome::Won),
+    Action::Learn(0),
+    Action::Restore,
+    Action::Serve(0, 1),
+    Action::Commit(0, 1, Reads::Group),
+];
+
+/// The restore stamps database 1's generation row; N1 reads it, and the
+/// straggler's make is fenced: its held item dropped, the head not made,
+/// the commit refused. Without the row (`NoDatabaseGeneration`) the trace
+/// replays to its end, red on I9.
+#[test]
+fn a_database_never_written_is_fenced_by_its_generation_row() {
     let scope = shared(restore());
-    let checker = run(
-        Design::Record,
+    let w = replay(
+        Design::NoDatabaseGeneration,
         scope,
         Amend::all(),
-        Some("I9 the generation"),
+        &NEVER_WRITTEN,
     );
-    let path = checker
-        .discovery("I9 the generation")
-        .unwrap_or_else(|| panic!("10.14 not reached in {}: strike the test", scope.name));
-    let actions = path.into_actions();
-    eprintln!("10.14: {}", trace(&actions));
+    assert!(w.ghost.violations & V_I9 != 0, "{}", trace(&NEVER_WRITTEN));
+    let (last, before) = NEVER_WRITTEN.split_last().unwrap();
+    let w = replay(Design::Record, scope, Amend::all(), before);
+    assert_eq!(w.dbs[1].generation, w.record.generation);
+    assert_eq!(w.dbs[1].heads[1].state, State::Absent, "the head made");
+    assert!(w.members[0].held[1].is_none(), "the make not fenced");
+    let model = Ownership {
+        design: Design::Record,
+        scope,
+        amends: Amend::all(),
+    };
     assert!(
-        shown(&actions, &["Copy", "Switch", "Restore", "Serve", "Commit"]),
-        "{}",
-        trace(&actions)
+        model.next_state(&w, *last).is_none(),
+        "{last:?} admitted: {}",
+        trace(&NEVER_WRITTEN)
+    );
+}
+
+/// The planted variant's own red, by search (7.2).
+#[test]
+fn no_database_generation_row_is_red() {
+    planted_by(
+        Design::NoDatabaseGeneration,
+        shared(restore()),
+        "I9 the generation",
+        &["Copy", "Switch", "Restore", "Serve", "Commit"],
     );
 }
 

@@ -115,7 +115,10 @@
 //!   (g, 0) from the maker's token, and a store makes one only at or above
 //!   its rows' greatest generation. Its two variants (7.2) are planted. A
 //!   member a restore's stop missed does not ask the record, so reconcile's
-//!   hold does not stop it; the stamp and N1 do.
+//!   hold does not stop it; the stamp and N1 do. Open line 10.14 (a database
+//!   that held no head at the backup), reached by the model, is closed by
+//!   each database's generation row (batch 1219b, item 2), which a restore
+//!   stamps and N1 reads; without it (`NoDatabaseGeneration`) red on I9.
 //! - AbsentHeadNamed, ruled the same day (4.7 step 5, by row state): with
 //!   N1 the model has no red for it; it stands on "never guessed".
 //! - Between a control-database failover and its 6.4 raise, a member
@@ -214,6 +217,11 @@ pub enum Design {
     /// N1's first variant: a copy makes its target's head at (0, 0), the
     /// copier's generation compared as N1 says (red on I9).
     MadeAtZero,
+    /// Open line 10.14 as it stood: no database generation row, so a
+    /// database that held no head at the backup has nothing for N1 to
+    /// compare; a member the restore's stop missed makes a head there under
+    /// its old token and commits (red on I9).
+    NoDatabaseGeneration,
     /// N1's second: the maker's generation unchecked at the store, with a
     /// stale maker (red on I9).
     MakerUnchecked,
@@ -389,6 +397,12 @@ pub struct Head {
 pub struct Db {
     pub heads: [Head; ITEMS],
     pub silent: bool,
+    /// The database's generation row (decisions log 2026-12-19, "CONSENSUS:
+    /// M2 batch 1219b", item 2; open line 10.14): 0 from the store's
+    /// migration, part of the database's backup, written only by a
+    /// restore's stamp (4.7 step 3a); a 6.4 raise leaves it. N1's making
+    /// statement reads it as a third term beside the heads.
+    pub generation: u8,
 }
 
 /// What a member holds for one item: the record's answer.
@@ -1298,17 +1312,19 @@ impl Ownership {
     }
 
     /// N1's store side (3.3): a head row is made in `db` only under a
-    /// generation at or above the greatest any of its heads holds, compared
-    /// in the making statement; lower is "fenced". A database with no head
-    /// has nothing to compare (open line 10.14; not reachable here: every
-    /// database holds a head from the start).
+    /// generation at or above the greatest its rows hold, compared in the
+    /// making statement; lower is "fenced". The rows are its heads and its
+    /// generation row (batch 1219b, item 2): a database that held no head at
+    /// a restore's backup still compares (open line 10.14, settled).
+    /// `NoDatabaseGeneration` reads the heads alone.
     pub(super) fn makes(&self, w: &World, db: usize, generation: u8) -> bool {
-        let top = w.dbs[db]
+        let heads = w.dbs[db]
             .heads
             .iter()
             .filter(|h| h.state != State::Absent)
-            .map(|h| h.token.generation)
-            .max();
+            .map(|h| h.token.generation);
+        let row = (self.design != Design::NoDatabaseGeneration).then_some(w.dbs[db].generation);
+        let top = heads.chain(row).max();
         self.design == Design::MakerUnchecked || top.is_none_or(|g| generation >= g)
     }
 
