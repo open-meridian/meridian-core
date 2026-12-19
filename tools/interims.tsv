@@ -186,6 +186,53 @@ v35	crates/domain/src/v1.rs	removed with InstrumentRecord.exchange_mic, once MIC
 v35	crates/domain/src/v1.rs	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
 v35	crates/domain/src/v1.rs	until every kept template version reads a specified requirement.
 v35	crates/domain/src/v1.rs	until the platform's records carry listing_venue_id, stored MICs
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
 v35	proto/meridian/v1/holdings.proto	read until a street provenance backfill states each stored true.
 v35	proto/meridian/v1/holdings.proto	read until a street provenance backfill states each stored true.
 v35	proto/meridian/v1/reference.proto	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
