@@ -137,12 +137,22 @@
 //!   under a generation until the floor holds it. A second failover can
 //!   lose the raise (`control twice`). 10.3's two variants are planted:
 //!   `RaiseFromRow` and `CleanCommitOnly`.
+//! - A member acts from what it last learned (review 2, F4 and F7): it
+//!   opens a head from its learned answer, never the live record; it obeys
+//!   reconcile's hold as answered at its feed read; a let-go item stays held
+//!   unserved, so an act needing it is refused, until the switch is learned;
+//!   fenced at a raise, it steps down only if the record names another
+//!   holder for its seat. Reconcile reads each database by its own step, and
+//!   an item it names stays named until the next generation (F3). With
+//!   these, finding 4's straggler is red on I7 and I8 (tests.rs); its ruled
+//!   answer, the undo's fence, is not built yet.
 //! - I4 (reads) and E1, E3, E4, I6 are the seeded worlds' (7.3), session 2.
 
-use stateright::{Model, Property};
+use stateright::Model;
 
 mod amend;
 mod control;
+mod model;
 mod settle;
 mod store;
 mod tests;
@@ -373,6 +383,14 @@ pub struct Held {
     pub db: u8,
     pub group: u8,
     pub served: bool,
+    /// Reconcile held the item (not yet passed, or named) when the member
+    /// last read its answer (review 2, F4): the hold is the record's answer,
+    /// read at the feed read, not at the store.
+    pub hold: bool,
+    /// The row was `moving` when the member last read it (review 2, F4 and
+    /// F7): a let-go head is reopened only once it has learned the row open
+    /// again (an abort), never from the live record.
+    pub moving: bool,
     /// The checker's: the generation change it was answered after (I9).
     pub era: u8,
 }
@@ -418,8 +436,6 @@ pub struct Ghost {
     pub lost: bool,
     /// The shape number last seen, by generation (I5).
     pub shape_seen: (u8, u8),
-    /// Items reconcile found mismatched, named (4.7 step 5).
-    pub named: u8,
     /// A restore happened (the witness that reconcile can name an item).
     pub restored: bool,
     /// I10: the generation at which each item's row last passed reconcile.
@@ -479,6 +495,14 @@ pub struct World {
     pub floor: u8,
     /// Items not yet reconciled at this generation (a bit per item).
     pub unreconciled: u8,
+    /// Items reconcile found mismatched at this generation, named (4.7 step
+    /// 5): sticky until the next generation (review 2, F3).
+    pub named: u8,
+    /// Reconcile's reads so far at this generation: each item's head in
+    /// each database, as read by its own step (review 2, F4), and the row
+    /// they were read against (a row changed since starts them again).
+    pub seen: [[Option<Head>; DBS]; ITEMS],
+    pub seen_row: [Option<Assignment>; ITEMS],
     pub backup: Option<Box<Backup>>,
     /// Each group's Lease holder, with an honest Lease (A4).
     pub lease: [Option<u8>; GROUPS],
@@ -518,7 +542,9 @@ pub enum Action {
     CtlFailover,
     RaiseGeneration(Outcome),
     WriteFloor,
-    Reconcile(u8),
+    /// 4.7 step 5, one database's heads read for an item (review 2, F4):
+    /// each database by its own step; the last read decides.
+    Reconcile(u8, u8),
     /// One part of a backup: the record (`None`) or a store database.
     TakeBackup(Option<u8>),
     Restore,
@@ -620,11 +646,6 @@ impl World {
         }
     }
 
-    /// An open head of `item` somewhere the record does not name it.
-    fn stray_open(&self, item: usize) -> bool {
-        let place = self.record.place(item);
-        (0..DBS).any(|db| db != place && self.dbs[db].heads[item].state == State::Open)
-    }
 }
 
 impl Ownership {
@@ -693,6 +714,8 @@ impl Ownership {
                 db: place(item),
                 group,
                 served: true,
+                hold: false,
+                moving: false,
                 era: 0,
             });
             m.fold[item] = Some(0);
@@ -710,6 +733,9 @@ impl Ownership {
             new_timeline: false,
             floor: 1,
             unreconciled: 0,
+            named: 0,
+            seen: Default::default(),
+            seen_row: [None; ITEMS],
             backup: None,
             lease: [None; GROUPS],
             dbs,
@@ -767,6 +793,8 @@ impl Ownership {
             let mut mine = w.members[mi].seats & (1 << group) != 0;
             let mut db = a.db;
             let mut token = token;
+            let mut moving = a.row != Row::Open;
+            let hold = (w.unreconciled | w.named) & (1 << item) != 0;
             if self.design == Design::PointerFirst {
                 if let Row::Moving {
                     group: to,
@@ -778,6 +806,7 @@ impl Ownership {
                         mine = true;
                         group = to;
                         db = to_db;
+                        moving = false;
                         token = Token {
                             generation: w.record.generation,
                             epoch: w.record.seats[to as usize].epoch,
@@ -793,13 +822,21 @@ impl Ownership {
                 continue;
             }
             match held {
-                Some(h) if h.token == token && h.db == db && h.era == w.ghost.era => {}
+                Some(h) if h.token == token && h.db == db && h.era == w.ghost.era => {
+                    // The row's state as read now: an intent, or an abort;
+                    // reconcile's hold, or its pass.
+                    let h = w.members[mi].held[item].as_mut().unwrap();
+                    h.moving = moving;
+                    h.hold = hold;
+                }
                 _ => {
                     w.members[mi].held[item] = Some(Held {
                         token,
                         db,
                         group,
                         served: false,
+                        hold,
+                        moving,
                         era: w.ghost.era,
                     });
                     w.answer(token, m);
@@ -960,7 +997,11 @@ impl Ownership {
                     return false;
                 }
                 head.state = State::LetGo;
-                w.members[mi].held[ii] = None;
+                // Review 2, F7: held unserved until the switch is learned (an
+                // act needing it is refused), its fold dropped.
+                let h = w.members[mi].held[ii].as_mut().unwrap();
+                h.served = false;
+                h.moving = true;
                 w.members[mi].fold[ii] = None;
             }
             Action::Copy(item) => {
@@ -1114,7 +1155,7 @@ impl Ownership {
             Action::CtlFailover => return self.ctl_failover(w),
             Action::RaiseGeneration(outcome) => return self.raise(w, outcome),
             Action::WriteFloor => return self.write_floor(w),
-            Action::Reconcile(item) => return self.reconcile(w, item),
+            Action::Reconcile(item, db) => return self.reconcile(w, item, db),
             Action::TakeBackup(part) => return self.take_backup(w, part),
             Action::Restore => return self.restore(w),
             Action::NewTimeline(m, db) => return self.new_timeline(w, m, db),
@@ -1287,204 +1328,12 @@ impl Ownership {
                     db,
                     group: g,
                     served: false,
+                    hold: (w.unreconciled | w.named) & (1 << item) != 0,
+                    moving: false,
                     era: w.ghost.era,
                 });
                 w.answer(token, m);
             }
         }
-    }
-}
-
-impl Model for Ownership {
-    type State = World;
-    type Action = Action;
-
-    fn init_states(&self) -> Vec<World> {
-        vec![self.initial()]
-    }
-
-    fn actions(&self, _w: &World, actions: &mut Vec<Action>) {
-        let outcomes = [Outcome::Won, Outcome::NotKnown];
-        for m in 0..MEMBERS as u8 {
-            for g in 0..GROUPS as u8 {
-                actions.push(Action::ReadSeat(m, g));
-                for o in outcomes {
-                    actions.push(Action::TakeSeat(m, g, o));
-                }
-            }
-            actions.push(Action::ReadBack(m));
-            actions.push(Action::Learn(m));
-            if self.design == Design::CachedMax {
-                actions.push(Action::Refresh(m));
-            }
-            for db in 0..DBS as u8 {
-                actions.push(Action::Serve(m, db));
-                actions.push(Action::NewTimeline(m, db));
-            }
-            for item in 0..ITEMS as u8 {
-                actions.push(Action::Commit(m, item, Reads::Group));
-                actions.push(Action::Commit(m, item, Reads::Item));
-                actions.push(Action::LetGo(m, item));
-                if m == 0 {
-                    actions.push(Action::Copy(item));
-                }
-                for o in outcomes {
-                    actions.push(Action::Intent(m, item, o, !self.scope.within_db));
-                    actions.push(Action::Switch(m, item, o));
-                    actions.push(Action::Abort(m, item, o));
-                }
-            }
-            for counts in 1..=2 {
-                actions.push(Action::Crash(m, counts));
-            }
-            if self.scope.honest_lease {
-                for g in 0..GROUPS as u8 {
-                    actions.push(Action::Grant(m, g));
-                }
-            }
-        }
-        for db in 0..DBS as u8 {
-            actions.push(Action::DbSilent(db));
-            actions.push(Action::DbBack(db));
-        }
-        actions.extend([
-            Action::CtlSilent,
-            Action::CtlBack,
-            Action::CtlFailover,
-            Action::RaiseGeneration(Outcome::Won),
-            Action::RaiseGeneration(Outcome::NotKnown),
-            Action::WriteFloor,
-            Action::TakeBackup(None),
-            Action::TakeBackup(Some(0)),
-            Action::TakeBackup(Some(1)),
-            Action::Restore,
-            Action::HandOver,
-        ]);
-        for item in 0..ITEMS as u8 {
-            actions.push(Action::Reconcile(item));
-        }
-        for count in 1..=2 {
-            actions.push(Action::SetTarget(count));
-        }
-        if self.scope.honest_lease {
-            for g in 0..GROUPS as u8 {
-                actions.push(Action::Lapse(g));
-            }
-        }
-    }
-
-    fn next_state(&self, w: &World, action: Action) -> Option<World> {
-        let mut next = w.clone();
-        (self.act(&mut next, action) && next != *w).then_some(next)
-    }
-
-    fn properties(&self) -> Vec<Property<Self>> {
-        fn bit(w: &World, v: u16) -> bool {
-            w.ghost.violations & v == 0
-        }
-        vec![
-            // At each head, a token's run is one holder's.
-            Property::always("I1 one writer a token", |_, w| bit(w, V_I1)),
-            // The record's token for an item at or above every token any of
-            // its heads has admitted.
-            Property::always("I1 record above heads", |model: &Self, w: &World| {
-                (w.new_timeline && model.amended(Amend::I1I2BeforeRaise))
-                    || (0..ITEMS).all(|i| {
-                        let t = w.record.token(i);
-                        (0..DBS).all(|d| w.dbs[d].heads[i].token <= t)
-                    })
-            }),
-            Property::always("I2 no stale write", |_, w| bit(w, V_I2)),
-            Property::always("I3 no token twice", |_, w| bit(w, V_I3)),
-            Property::always("I5a shape number", |_, w| bit(w, V_I5)),
-            // As written: "no member at counts that are neither current nor
-            // target owns anything", the seat holder of every item's group.
-            // A2: no member at stale counts takes anything.
-            Property::always("I5b stale counts", |model: &Self, w: &World| {
-                let shape = w.record.shape;
-                if model.amended(Amend::StaleCountsTakeNothing) {
-                    return bit(w, V_STALE_TAKE);
-                }
-                w.record.items.iter().all(|a| {
-                    let s = w.record.seats[a.group as usize];
-                    s.holder.is_none()
-                        || s.counts == shape.current
-                        || Some(s.counts) == shape.target
-                })
-            }),
-            Property::always("I5c raises are change rows", |_, w| bit(w, V_RAISE)),
-            // As written: at most one takeover per group plus one per moved
-            // item, in any order of Lease takes. A4: every takeover follows
-            // a Lease grant to its taker, none twice under one grant (with a
-            // lying Lease each take is its own grant).
-            Property::always("I5d takeover bound", |model: &Self, w: &World| {
-                let g = &w.ghost;
-                if model.amended(Amend::TakeoversPerGrant) {
-                    return !model.scope.honest_lease || g.takeovers <= g.grants;
-                }
-                let shape = w.record.shape;
-                let groups = shape.current.max(shape.target.unwrap_or(0));
-                g.takeovers <= groups + g.moved
-            }),
-            // F7's witness: a restore can leave the record and the heads
-            // disagreeing, and reconcile names the item.
-            Property::sometimes(
-                "witness: reconcile names after a restore",
-                |_, w: &World| w.ghost.restored && w.ghost.named != 0,
-            ),
-            Property::always("I7 nothing acknowledged lost", |_, w: &World| {
-                (0..ITEMS).all(|i| {
-                    let a = w.record.items[i];
-                    let head = w.dbs[a.db as usize].heads[i];
-                    a.row != Row::Open
-                        || head.state != State::Open
-                        || w.ghost.acked[i] & !head.chain == 0
-                })
-            }),
-            Property::always("I8 every move ends", |model: &Self, w: &World| {
-                // Two open heads: never, but (A7) where a record commit was
-                // lost and the item is held unserved at this generation, not
-                // yet passed by reconcile or named (a restore from parts taken
-                // apart can leave two).
-                let held = |i: usize| {
-                    model.amended(Amend::HeldNamedWhereLost)
-                        && w.ghost.lost
-                        && (w.unreconciled | w.ghost.named) & (1 << i) != 0
-                        && w.members.iter().all(|x| {
-                            x.held[i].is_none_or(|h| {
-                                !h.served || h.token.generation < w.record.generation
-                            })
-                        })
-                };
-                let two = (0..ITEMS)
-                    .any(|i| !held(i) && (0..DBS).all(|d| w.dbs[d].heads[i].state == State::Open));
-                // Every order of the continuation ends, not only one (review
-                // finding 14).
-                !two && (model.ended(w)
-                    || settle::Order::ALL
-                        .iter()
-                        .all(|&o| model.ended(&model.settle(w, o))))
-            }),
-            Property::always("I9 the generation", |_, w| bit(w, V_I9)),
-            // Over the members' holdings on every state, apart from the guard
-            // in `serve` (review finding 12): no item held served under a
-            // generation its row has not passed reconcile at.
-            Property::always("I10 reconcile", |_, w: &World| {
-                w.members.iter().all(|x| {
-                    (0..ITEMS).all(|i| {
-                        x.held[i].is_none_or(|h| {
-                            !h.served || h.token.generation <= w.ghost.reconciled[i]
-                        })
-                    })
-                })
-            }),
-            Property::always("E2 no stale fold", |_, w| bit(w, V_E2)),
-            Property::always("3.3 never folded forward", |_, w| bit(w, V_AHEAD)),
-            Property::always("4.6 re-taken before a commit", |_, w| bit(w, V_RETAKE)),
-        ]
-    }
-
-    fn within_boundary(&self, w: &World) -> bool {
-        w.record.sequence <= self.scope.epochs
     }
 }

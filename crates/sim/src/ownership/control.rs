@@ -49,12 +49,14 @@ impl Ownership {
             seat.holder = None;
         }
         w.unreconciled = (1 << ITEMS) - 1;
+        w.seen = Default::default();
+        w.seen_row = [None; ITEMS];
         // I9 as written: after g' is written, no commit under a lower
         // generation anywhere.
         w.ghost.required_generation = generation;
         w.ghost.raised_on_64 = true;
         w.ghost.era += 1;
-        w.ghost.named = 0;
+        w.named = 0;
         w.committed(before, outcome);
         true
     }
@@ -71,19 +73,40 @@ impl Ownership {
     }
 
     /// 4.7 step 5: at a new generation, an item's row checked against its
-    /// heads in every database before it is served.
-    pub(super) fn reconcile(&self, w: &mut World, item: u8) -> bool {
-        let ii = item as usize;
-        if w.unreconciled & (1 << item) == 0 || !w.answering() || w.dbs.iter().any(|d| d.silent) {
+    /// heads in every database before it is served. Each database's heads
+    /// are read by their own step (review 2, F4: not one atomic read across
+    /// databases); the last read decides, from what each step saw.
+    pub(super) fn reconcile(&self, w: &mut World, item: u8, db: u8) -> bool {
+        let (ii, di) = (item as usize, db as usize);
+        // Naming is sticky within a generation (review 2, F3).
+        if (w.unreconciled & !w.named) & (1 << item) == 0
+            || !w.answering()
+            || w.dbs[di].silent
+            || (w.seen[ii][di].is_some() && w.seen_row[ii] == Some(w.record.items[ii]))
+        {
             return false;
         }
-        let named = w.dbs[w.record.place(ii)].heads[ii];
+        // Checked against the row as it is: a row changed since the first
+        // read (a switch, an abort) starts the reads again.
         let row = w.record.items[ii];
+        if w.seen_row[ii] != Some(row) {
+            w.seen[ii] = [None; DBS];
+            w.seen_row[ii] = Some(row);
+        }
+        w.seen[ii][di] = Some(w.dbs[di].heads[ii]);
+        let Some(seen) = w.seen[ii].iter().copied().collect::<Option<Vec<Head>>>() else {
+            return true;
+        };
+        w.seen[ii] = [None; DBS];
+        w.seen_row[ii] = None;
+        let place = w.record.place(ii);
+        let named = seen[place];
+        let stray = (0..DBS).any(|d| d != place && seen[d].state == State::Open);
         // AbsentHeadNamed (4.7 step 5's fourth bullet, by row state): an
         // open row's named head absent while another database holds one; a
         // moving row's source absent. An absent target passes.
         let absent = named.state == State::Absent
-            && (row.row != Row::Open || w.dbs.iter().any(|d| d.heads[ii].state != State::Absent));
+            && (row.row != Row::Open || seen.iter().any(|h| h.state != State::Absent));
         let mismatch = if self.amended(Amend::ReconcileByRowState) {
             // The token can't see a lost switch after the raise; the epoch
             // within the old generation and the head's group can (a move
@@ -95,9 +118,9 @@ impl Ownership {
         } else {
             named.state != State::Open
         };
-        if w.stray_open(ii) || mismatch || (self.amended(Amend::AbsentHeadNamed) && absent) {
+        if stray || mismatch || (self.amended(Amend::AbsentHeadNamed) && absent) {
             // Unserved, named, never guessed (4.7 step 5).
-            w.ghost.named |= 1 << item;
+            w.named |= 1 << item;
         } else {
             w.unreconciled &= !(1 << item);
             w.ghost.reconciled[ii] = w.record.generation;
@@ -183,7 +206,9 @@ impl Ownership {
                 }
             }
             w.unreconciled = (1 << ITEMS) - 1;
-            w.ghost.named = 0;
+            w.seen = Default::default();
+            w.seen_row = [None; ITEMS];
+            w.named = 0;
         }
         for seat in &mut w.record.seats {
             seat.holder = None;

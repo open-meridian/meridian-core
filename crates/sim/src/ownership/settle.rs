@@ -61,7 +61,9 @@ impl Ownership {
             steps.push(Action::Learn(m));
         }
         for item in 0..ITEMS as u8 {
-            steps.push(Action::Reconcile(item));
+            for db in 0..DBS as u8 {
+                steps.push(Action::Reconcile(item, db));
+            }
         }
         for &m in &members {
             for db in 0..DBS as u8 {
@@ -160,7 +162,7 @@ impl Ownership {
                 .collect();
             let a = w.record.items[item];
             (a.row == Row::Open && opens == [a.db as usize])
-                || (named_ok && w.ghost.named & (1 << item) != 0)
+                || (named_ok && w.named & (1 << item) != 0)
         })
     }
 }

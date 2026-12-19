@@ -11,6 +11,8 @@ use stateright::{Checker, HasDiscoveries, Model};
 
 use super::*;
 
+mod review2;
+
 const NONE: Budget = Budget {
     takes: 0,
     crashes: 0,
@@ -1067,16 +1069,7 @@ fn an_absent_head_is_fenced_by_n1_not_by_reconcile() {
         Design::MakerUnchecked,
         restore(),
         "I9 the generation",
-        &[
-            "Intent",
-            "TakeBackup(Some",
-            "Copy",
-            "Switch",
-            "TakeBackup(None)",
-            "Restore",
-            "Serve",
-            "Commit",
-        ],
+        &["Intent", "Copy", "Switch", "Restore", "Serve", "Commit"],
     );
     let checker = run(
         Design::Record,
@@ -1282,7 +1275,8 @@ fn no_held_state_check_is_red() {
 /// the target opened by the pointer once the source lets go, then the move
 /// aborted, so the source opens too. Since the continuation runs in every
 /// order (review finding 14), the open and the abort can be its own steps
-/// (abort first), and the shortest red is the let-go and the copy.
+/// (abort first), and the shortest red is the let-go (the target opens from
+/// the let-go source, as its member learned it: review 2, F4).
 #[test]
 fn the_pointer_first_switch_is_red() {
     planted(Design::PointerFirst, moving(), "I1 record above heads");
@@ -1290,7 +1284,7 @@ fn the_pointer_first_switch_is_red() {
         Design::PointerFirst,
         moving(),
         "I8 every move ends",
-        &["Intent", "LetGo", "Copy"],
+        &["Intent", "LetGo"],
     );
 }
 

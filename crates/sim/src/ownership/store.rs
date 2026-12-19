@@ -13,7 +13,7 @@ impl Ownership {
         if w.dbs[di].silent {
             return false;
         }
-        let mut changed = false;
+        let mut changed = self.fence_copies(w, m, db);
         for item in 0..ITEMS {
             let Some(h) = w.members[mi].held[item] else {
                 continue;
@@ -21,11 +21,12 @@ impl Ownership {
             if h.served || h.db != db {
                 continue;
             }
-            // Reconcile's hold is the record's answer: a member answered
-            // before a restore, that the restore's stop missed (restore spec
-            // 5.5), does not ask, and only the stamp and N1 fence it.
-            let stale = h.era < w.ghost.era && !w.ghost.raised_on_64;
-            if design != Design::NoReconcile && !stale && w.unreconciled & (1 << item) != 0 {
+            // Reconcile's hold is the record's answer, as the member last
+            // read it (review 2, F4): one answered before a restore, that
+            // the restore's stop missed (restore spec 5.5), or before a 6.4
+            // raise, does not ask again, and acts from what it learned: only
+            // a stamp, a raise and N1 fence it.
+            if design != Design::NoReconcile && h.hold {
                 continue;
             }
             // 4.6: not before the item is re-taken under a fresh epoch.
@@ -37,7 +38,17 @@ impl Ownership {
             let head = w.dbs[di].heads[item];
             if head.state == State::Open {
                 if head.token > h.token {
-                    // Fenced: not the owner any more.
+                    // Fenced: not the owner of this item any more. It steps
+                    // down only if the record names another holder for its
+                    // seat (review 2, F7; 3.4).
+                    let deposed = w.answering()
+                        && w.record.seats[h.group as usize]
+                            .holder
+                            .is_some_and(|x| x != m);
+                    if deposed {
+                        Self::step_down(w, mi);
+                        return true;
+                    }
                     w.members[mi].held[item] = None;
                     changed = true;
                     continue;
@@ -51,6 +62,12 @@ impl Ownership {
                     w.head_takes(item, h.token);
                 }
             } else {
+                // Let go, or never opened: opened only from what the member
+                // learned, never from the live record (review 2, F4): the
+                // row open here (a switch, or an abort), not still `moving`.
+                if h.moving {
+                    continue;
+                }
                 // Open from the newest copy let go (or, C3, still open).
                 let source = (0..DBS)
                     .filter(|&d| {
@@ -70,11 +87,17 @@ impl Ownership {
                 if w.dbs[source].silent {
                     continue;
                 }
-                let row = w.record.items[item];
-                let switched = row.row == Row::Open && row.db == db;
-                let pointer = design == Design::PointerFirst
-                    && matches!(row.row, Row::Moving { db: to, .. } if to == db);
-                if !(switched || pointer) {
+                // Review 2, F4 as ruled: a source reopened after an undo at a
+                // generation above its copy's waits until the copy has been
+                // checked and fenced at the target's database.
+                let reopen = head.state == State::LetGo && head.group.is_some();
+                let unfenced = (0..DBS).any(|d| {
+                    let c = w.dbs[d].heads[item];
+                    d != di
+                        && c.state != State::Absent
+                        && c.token.generation < h.token.generation
+                });
+                if reopen && unfenced {
                     continue;
                 }
                 // N1: a head first made here, fenced below its database's
@@ -101,6 +124,51 @@ impl Ownership {
                 w.members[mi].fold[item] = Some(chain);
             }
             w.members[mi].held[item].as_mut().unwrap().served = true;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Review 2, F4 as ruled: an undo at a generation above the copy's
+    /// checks and fences the target's copy before the source reopens, one
+    /// transaction at the target's database `db`: a let-go copy is raised to
+    /// (g', 0); an open copy (its member opened it from a switch the record
+    /// lost) names the item, and the source is not reopened. A silent
+    /// target's database leaves the reopen waiting.
+    fn fence_copies(&self, w: &mut World, m: u8, db: u8) -> bool {
+        let (mi, di) = (m as usize, db as usize);
+        let mut changed = false;
+        for item in 0..ITEMS {
+            let Some(h) = w.members[mi].held[item] else {
+                continue;
+            };
+            let source = w.dbs[h.db as usize].heads[item];
+            let copy = w.dbs[di].heads[item];
+            let undone = !h.served
+                && !h.moving
+                && !h.hold
+                && h.db != db
+                && source.state == State::LetGo
+                && source.group.is_some();
+            if !undone
+                || copy.state == State::Absent
+                || copy.token.generation >= h.token.generation
+            {
+                continue;
+            }
+            match copy.state {
+                State::LetGo => {
+                    w.dbs[di].heads[item].token = Token {
+                        generation: h.token.generation,
+                        epoch: 0,
+                    };
+                }
+                _ => {
+                    // Named in the record: unserved, never guessed (4.7).
+                    w.named |= 1 << item;
+                    w.members[mi].held[item].as_mut().unwrap().hold = true;
+                }
+            }
             changed = true;
         }
         changed
