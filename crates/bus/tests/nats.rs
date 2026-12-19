@@ -3344,7 +3344,14 @@ async fn a_member_one_server_refused_is_subscribed_once_at_a_server_that_grants(
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let caller = bus_at("asking-moved", &b).await;
+    // The member's connection names a credential, so it answers a request
+    // only on its asker's own inbox (M5 3.4, step 3): its caller asks under
+    // a credential too, the cluster's `anyone`, not with none.
+    let caller = bus_at(
+        "asking-moved",
+        &b.replacen("://", "://anyone:anyone-dev-only@", 1),
+    )
+    .await;
     for topic in &topics {
         let answered = caller
             .call(topic, "meridian.test.Question", vec![], None, None)
