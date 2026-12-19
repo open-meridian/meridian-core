@@ -1,0 +1,252 @@
+//! The store databases' own actions (3.3, 4.1, 4.6): a member's raise and
+//! read, its commit, and a store database on a new timeline.
+
+use super::*;
+
+impl Ownership {
+    /// 4.1 step 2: one transaction on `db` raises and reads every head of
+    /// the items the member holds there, or opens one after a switch or an
+    /// abort (4.2 step 5).
+    pub(super) fn serve(&self, w: &mut World, m: u8, db: u8) -> bool {
+        let (mi, di) = (m as usize, db as usize);
+        let design = self.design;
+        if w.dbs[di].silent {
+            return false;
+        }
+        let mut changed = false;
+        for item in 0..ITEMS {
+            let Some(h) = w.members[mi].held[item] else {
+                continue;
+            };
+            if h.served || h.db != db {
+                continue;
+            }
+            if design != Design::NoReconcile && w.unreconciled & (1 << item) != 0 {
+                continue;
+            }
+            // 4.6: not before the item is re-taken under a fresh epoch.
+            match w.members[mi].retake[item] {
+                Some(seen) if h.token <= seen => continue,
+                Some(_) => w.members[mi].retake[item] = None,
+                None => {}
+            }
+            let head = w.dbs[di].heads[item];
+            if head.state == State::Open {
+                if head.token > h.token {
+                    // Fenced: not the owner any more.
+                    w.members[mi].held[item] = None;
+                    changed = true;
+                    continue;
+                }
+                if design != Design::Lazy && head.token < h.token {
+                    self.presents(w, item, h.token);
+                    let head = &mut w.dbs[di].heads[item];
+                    head.token = h.token;
+                    head.writer = Some(m);
+                    head.group = Some(h.group);
+                    w.head_takes(item, h.token);
+                }
+            } else {
+                // Open from the newest copy let go (or, C3, still open).
+                let source = (0..DBS)
+                    .filter(|&d| {
+                        let s = w.dbs[d].heads[item].state;
+                        d != di
+                            && (s == State::LetGo
+                                || (design == Design::TargetFirst && s == State::Open))
+                    })
+                    .chain((head.state == State::LetGo).then_some(di))
+                    .max_by_key(|&d| w.dbs[d].heads[item].token);
+                let Some(source) = source else {
+                    continue;
+                };
+                if head.token > h.token {
+                    continue;
+                }
+                if w.dbs[source].silent {
+                    continue;
+                }
+                let row = w.record.items[item];
+                let switched = row.row == Row::Open && row.db == db;
+                let pointer = design == Design::PointerFirst
+                    && matches!(row.row, Row::Moving { db: to, .. } if to == db);
+                if !(switched || pointer) {
+                    continue;
+                }
+                let chain = w.dbs[source].heads[item].chain;
+                w.dbs[di].heads[item] = Head {
+                    state: State::Open,
+                    token: h.token,
+                    chain,
+                    writer: Some(m),
+                    group: Some(h.group),
+                };
+                w.head_takes(item, h.token);
+            }
+            if h.token.generation > w.ghost.reconciled[item] {
+                w.ghost.violations |= V_I10;
+            }
+            let chain = w.dbs[di].heads[item].chain;
+            let keep = design == Design::NoHeldCheck && w.members[mi].fold[item].is_some();
+            if !keep {
+                w.members[mi].fold[item] = Some(chain);
+            }
+            w.members[mi].held[item].as_mut().unwrap().served = true;
+            changed = true;
+        }
+        changed
+    }
+
+    /// 3.3: a commit under the held token, in the head's own transaction.
+    pub(super) fn commit(&self, w: &mut World, m: u8, item: u8) -> bool {
+        let (mi, ii) = (m as usize, item as usize);
+        let Some(h) = w.members[mi].held[ii] else {
+            return false;
+        };
+        if !h.served || w.dbs[h.db as usize].silent || w.ghost.next_commit >= w.left.commits {
+            return false;
+        }
+        let di = h.db as usize;
+        let head = w.dbs[di].heads[ii];
+        if head.state != State::Open {
+            // Let go: not the owner.
+            w.members[mi].held[ii] = None;
+            return true;
+        }
+        if h.token < head.token {
+            Self::step_down(w, mi);
+            return true;
+        }
+        // Admitted. The checker's view of it first.
+        if h.token == head.token && head.writer.is_some_and(|wr| wr != m) {
+            w.ghost.violations |= V_I1;
+        }
+        self.presents(w, ii, h.token);
+        // Reading (1), amended: after a 6.4 raise, only at a head raised
+        // under g′ (the plain compare refuses there).
+        let raised = head.token.generation >= w.ghost.required_generation;
+        let excused = self.amended(Amend::I9AtRaisedHeads) && w.ghost.raised_on_64 && !raised;
+        // I9 by provenance (finding 10): a token answered before the last
+        // restore or raise, so a new owner's first commit is never red.
+        if h.era < w.ghost.era && !excused {
+            w.ghost.violations |= V_I9;
+        }
+        if h.token > head.token {
+            w.head_takes(ii, h.token);
+        }
+        // The held-state check, both directions (3.3).
+        if self.design != Design::NoHeldCheck {
+            w.members[mi].fold[ii] = Some(head.chain);
+        }
+        // 3.3's second direction: a fold holding a commit its head lost (a
+        // store database on a new timeline) is dropped and read again, never
+        // folded forward.
+        if w.members[mi].fold[ii].is_some_and(|f| f & !head.chain != 0) {
+            w.ghost.violations |= V_AHEAD;
+        }
+        // 4.6: nothing committed on a new timeline under a token minted
+        // before it.
+        if w.ghost.timeline[di].is_some_and(|mark| h.token <= mark) {
+            w.ghost.violations |= V_RETAKE;
+        }
+        // E2: the decision reads every item it serves; checked where the
+        // record names it the owner of both, under the token it holds.
+        let owns = |w: &World, j: usize| {
+            w.members[mi].held[j].is_some_and(|h| h.served && h.token == w.record.token(j))
+                && w.record_holder(m, j)
+        };
+        let group = w.record.items[ii].group;
+        let all = !self.amended(Amend::OwnGroupOnly);
+        let read = |w: &World, j: usize| all || w.record.items[j].group == group;
+        if owns(w, ii) {
+            for j in 0..ITEMS {
+                if read(w, j) && owns(w, j) {
+                    let fold = w.members[mi].fold[j].unwrap_or(0);
+                    if w.ghost.acked[j] & !fold != 0 {
+                        w.ghost.violations |= V_E2;
+                    }
+                }
+            }
+        }
+        let bit = 1u8 << w.ghost.next_commit;
+        w.ghost.next_commit += 1;
+        let head = &mut w.dbs[di].heads[ii];
+        head.token = h.token;
+        head.writer = Some(m);
+        head.group = Some(h.group);
+        head.chain |= bit;
+        let fold = w.members[mi].fold[ii].get_or_insert(0);
+        *fold |= bit;
+        w.ghost.acked[ii] |= bit;
+        true
+    }
+
+    /// 4.6: a store database on a new timeline, first seen by member `m`
+    /// (its look, on the connection it opens). The database loses the newest
+    /// commit it holds, if any (a tolerant store's asynchronous standby): its
+    /// acknowledgement goes with it, as I7 covers only failovers that keep
+    /// the synchronous standby. Only commits are lost, not a raise, an open
+    /// or a let-go (a narrowing: a tail can hold those too).
+    pub(super) fn new_timeline(&self, w: &mut World, m: u8, db: u8) -> bool {
+        let (mi, di) = (m as usize, db as usize);
+        if w.left.timelines == 0 || w.dbs[di].silent {
+            return false;
+        }
+        let items: Vec<usize> = (0..ITEMS)
+            .filter(|&i| w.members[mi].held[i].is_some_and(|h| h.served && h.db == db))
+            .collect();
+        if items.is_empty() {
+            return false;
+        }
+        w.left.timelines -= 1;
+        let newest = w.dbs[di]
+            .heads
+            .iter()
+            .map(|h| h.chain)
+            .fold(0u8, |a, c| a | c)
+            .checked_ilog2();
+        if let Some(bit) = newest {
+            for (item, head) in w.dbs[di].heads.iter_mut().enumerate() {
+                head.chain &= !(1 << bit);
+                w.ghost.acked[item] &= !(1 << bit);
+            }
+        }
+        // 4.6's rule, checked at a commit: nothing committed here under a
+        // token minted before this.
+        w.ghost.timeline[di] = Some(Token {
+            generation: w.record.generation,
+            epoch: w.record.sequence,
+        });
+        if self.design == Design::StoreMints {
+            // Today: one past the greatest epoch it can see.
+            let top = w.dbs[di].heads.iter().map(|h| h.token.epoch).max().unwrap();
+            let token = Token {
+                generation: w.record.generation,
+                epoch: top + 1,
+            };
+            for item in items {
+                let h = w.members[mi].held[item].as_mut().unwrap();
+                h.token = token;
+                w.answer(item, token, m);
+                let head = &mut w.dbs[di].heads[item];
+                head.token = head.token.max(token);
+                head.writer = Some(m);
+                w.head_takes(item, token);
+            }
+        } else {
+            // 4.6: each member holding items there sees it on its next
+            // connection, before any commit: it drops its held state and
+            // re-takes those items through the record.
+            for x in &mut w.members {
+                for item in 0..ITEMS {
+                    if let Some(h) = x.held[item].as_mut().filter(|h| h.db == db) {
+                        h.served = false;
+                        x.retake[item] = Some(h.token);
+                        x.fold[item] = None;
+                    }
+                }
+            }
+        }
+        true
+    }
+}

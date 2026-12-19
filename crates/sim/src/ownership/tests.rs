@@ -269,6 +269,20 @@ fn timeline() -> Scope {
     )
 }
 
+/// `timeline` with a second take and commit: a seat re-taken after the new
+/// timeline, and a commit on either side of it (review finding 8).
+fn timeline_retake() -> Scope {
+    Scope {
+        name: "timeline, a re-take",
+        budget: Budget {
+            takes: 2,
+            commits: 2,
+            ..timeline().budget
+        },
+        ..timeline()
+    }
+}
+
 /// From one writer group: a raise and a lowering or cancel, the moves the
 /// new count calls for, and members restarted at either count (4.3).
 fn shape() -> Scope {
@@ -908,5 +922,40 @@ fn a_lost_moving_commit_served_without_reconcile_is_red() {
         lost_move(),
         "I8 every move ends",
         &["Switch", "CtlFailover", "RaiseGeneration", "Serve"],
+    );
+}
+
+/// Review finding 8: a member holding both seats (A8 off, so it can) whose
+/// items in one database went to a new timeline re-takes the other group's
+/// seat, which holds nothing there; that clears nothing, and it serves and
+/// commits there only after re-taking the items' own seat (4.6).
+#[test]
+fn a_retake_clears_only_its_own_items() {
+    let property = "4.6 re-taken before a commit";
+    let checker = run(
+        Design::Record,
+        timeline_retake(),
+        Amend::all() & !Amend::OwnGroupOnly.bit(),
+        Some(property),
+    );
+    if let Some(path) = checker.discovery(property) {
+        panic!("{property} red: {}", trace(&path.into_actions()));
+    }
+}
+
+/// Review finding 8: the held-state check removed, with a store database
+/// that lost a tail. A member keeps the fold it had before it was deposed;
+/// the store loses its newest commit; the member takes the seat back and
+/// decides from a fold ahead of the head (3.3's second direction). Red on
+/// 3.3's own clause, not on E2 or I7 as written: the lost commit's
+/// acknowledgement goes with the tail (I7 covers failovers that keep the
+/// synchronous standby), so neither sees it.
+#[test]
+fn no_held_state_check_folds_forward() {
+    planted_by(
+        Design::NoHeldCheck,
+        one_group(timeline_retake()),
+        "3.3 never folded forward",
+        &["NewTimeline", "Commit"],
     );
 }
