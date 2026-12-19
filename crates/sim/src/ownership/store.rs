@@ -80,11 +80,9 @@ impl Ownership {
                     chain,
                     writer: Some(m),
                     group: Some(h.group),
+                    last: w.dbs[source].heads[item].last,
                 };
                 w.head_takes(item, h.token);
-            }
-            if h.token.generation > w.ghost.reconciled[item] {
-                w.ghost.violations |= V_I10;
             }
             let chain = w.dbs[di].heads[item].chain;
             let keep = design == Design::NoHeldCheck && w.members[mi].fold[item].is_some();
@@ -117,7 +115,11 @@ impl Ownership {
             Self::step_down(w, mi);
             return true;
         }
-        // Admitted. The checker's view of it first.
+        // Admitted. The checker's view of it first: I1's runs strictly
+        // increasing, from the head's own commit history.
+        if head.last.is_some_and(|last| h.token < last) {
+            w.ghost.violations |= V_I1;
+        }
         if h.token == head.token && head.writer.is_some_and(|wr| wr != m) {
             w.ghost.violations |= V_I1;
         }
@@ -175,6 +177,7 @@ impl Ownership {
         head.writer = Some(m);
         head.group = Some(h.group);
         head.chain |= bit;
+        head.last = Some(h.token);
         let fold = w.members[mi].fold[ii].get_or_insert(0);
         *fold |= bit;
         w.ghost.acked[ii] |= bit;
@@ -227,7 +230,7 @@ impl Ownership {
             for item in items {
                 let h = w.members[mi].held[item].as_mut().unwrap();
                 h.token = token;
-                w.answer(item, token, m);
+                w.answer(token, m);
                 let head = &mut w.dbs[di].heads[item];
                 head.token = head.token.max(token);
                 head.writer = Some(m);

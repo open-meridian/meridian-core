@@ -34,13 +34,16 @@
 //! ([`Scope`]); within the bounds every interleaving is checked.
 //!
 //! Checked on every state (7.1; each property names its invariant):
-//! - I1: at each head, runs of tokens strictly increasing (a token's run is
+//! - I1: at each head, runs of tokens strictly increasing (from the head's
+//!   own last commit, apart from the compare that admits; a token's run is
 //!   one holder's); the record's token for an item at or above every token
 //!   its heads hold (A6: but before a control timeline's raise);
 //! - I2: no member presents a token (at a raise or a commit) above the
 //!   record's for the item, as written (A6: but before a control
 //!   timeline's raise);
-//! - I3: no two members answered the same token for one item;
+//! - I3: no two members answered the same token, for any item or seat
+//!   (one holder per seat row and one group per assignment are the
+//!   record's types: I1's first clause holds by construction);
 //! - I5: the shape number never goes down within a generation; no item's
 //!   seat holder at counts neither current nor target; no head of an item
 //!   ever takes a token the record did not answer for it (raises = change
@@ -56,8 +59,10 @@
 //! - I9: after a restore or a 6.4 raise, no commit admitted under a
 //!   generation below the one it must write (the checker keeps that number
 //!   itself);
-//! - I10: at a new generation, no item served under it before its row has
-//!   passed reconcile at it (the checker keeps each item's last pass);
+//! - I10: at a new generation, no item held served under it before its row
+//!   has passed reconcile at it (the checker keeps each item's last pass,
+//!   and reads the members' holdings on every state, apart from the guard
+//!   in `serve`);
 //! - E2: a member the record names as an item's holder never decides from
 //!   a fold missing an acknowledged commit.
 //! - 3.3 and 4.6, each section's own rule (7.1 names neither; review
@@ -319,6 +324,9 @@ pub struct Head {
     pub writer: Option<u8>,
     /// The group its writer raised or opened it for (A5 compares it).
     pub group: Option<u8>,
+    /// The token of the last commit admitted here (I1's runs, checked
+    /// apart from the compare that admits).
+    pub last: Option<Token>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -364,8 +372,9 @@ pub struct Ghost {
     pub next_commit: u8,
     /// Every token the record has answered for each item.
     pub issued: [u128; ITEMS],
-    /// (item, token, member) for every token a member was answered.
-    pub answers: Vec<(u8, Token, u8)>,
+    /// (token, member) for every token a member was answered, for an item
+    /// or a seat (I3 across them all).
+    pub answers: Vec<(Token, u8)>,
     pub highest_generation: u8,
     /// I9: the generation a restore must have written.
     pub required_generation: u8,
@@ -401,7 +410,6 @@ pub const V_I3: u16 = 1 << 2;
 /// I5a: the shape number went down within a generation.
 pub const V_I5: u16 = 1 << 3;
 pub const V_I9: u16 = 1 << 4;
-pub const V_I10: u16 = 1 << 5;
 pub const V_E2: u16 = 1 << 6;
 pub const V_STALE_TAKE: u16 = 1 << 7;
 /// I5c: a head took a token no `change` row gave its item.
@@ -547,23 +555,21 @@ impl World {
         g.shape_seen = shape;
     }
 
-    /// I3's ghost: `member` answered `token` for `item`.
-    fn answer(&mut self, item: usize, token: Token, member: u8) {
+    /// I3's ghost: `member` answered `token`, for an item or a seat. I3 is
+    /// "no two different holders are ever answered the same token": across
+    /// items and seats, so a seat whose group holds no item is compared too
+    /// (review finding 12).
+    fn answer(&mut self, token: Token, member: u8) {
         // A1's no-mint clause: no token answered before the raise.
         if self.new_timeline {
             self.ghost.violations |= V_I9;
         }
         let a = &mut self.ghost.answers;
-        if a.iter()
-            .any(|&(i, t, m)| i as usize == item && t == token && m != member)
-        {
+        if a.iter().any(|&(t, m)| t == token && m != member) {
             self.ghost.violations |= V_I3;
         }
-        if !a
-            .iter()
-            .any(|&(i, t, m)| i as usize == item && t == token && m == member)
-        {
-            a.push((item as u8, token, member));
+        if !a.contains(&(token, member)) {
+            a.push((token, member));
             a.sort();
         }
     }
@@ -644,6 +650,7 @@ impl Ownership {
                 chain: 0,
                 writer: Some(holder),
                 group: Some(group),
+                last: None,
             };
             let m = &mut members[holder as usize];
             m.held[item] = Some(Held {
@@ -684,10 +691,18 @@ impl Ownership {
             world.lease = world.record.seats.map(|s| s.holder);
         }
         world.issue();
+        for g in 0..count as usize {
+            let seat = world.record.seats[g];
+            let token = Token {
+                generation: 1,
+                epoch: seat.epoch,
+            };
+            world.answer(token, seat.holder.unwrap());
+        }
         for item in 0..ITEMS {
             let group = world.record.items[item].group as usize;
             let holder = world.record.seats[group].holder.unwrap();
-            world.answer(item, world.record.token(item), holder);
+            world.answer(world.record.token(item), holder);
         }
         world
     }
@@ -752,7 +767,7 @@ impl Ownership {
                         served: false,
                         era: w.ghost.era,
                     });
-                    w.answer(item, token, m);
+                    w.answer(token, m);
                 }
             }
         }
@@ -947,6 +962,7 @@ impl Ownership {
                     chain: source.chain,
                     writer: None,
                     group: None,
+                    last: source.last,
                 };
             }
             Action::Switch(m, item, outcome) => {
@@ -1184,6 +1200,11 @@ impl Ownership {
     fn seated(&self, w: &mut World, m: u8, g: u8) {
         let mi = m as usize;
         w.members[mi].seats |= 1 << g;
+        let seat = Token {
+            generation: w.record.generation,
+            epoch: w.record.seats[g as usize].epoch,
+        };
+        w.answer(seat, m);
         // A re-take mints afresh: every item it holds is raised again.
         for item in 0..ITEMS {
             if let Some(h) = w.members[mi].held[item].as_mut() {
@@ -1208,7 +1229,7 @@ impl Ownership {
                     served: false,
                     era: w.ghost.era,
                 });
-                w.answer(item, token, m);
+                w.answer(token, m);
             }
         }
     }
@@ -1379,7 +1400,18 @@ impl Model for Ownership {
                 !two && (model.ended(w) || model.ended(&model.settle(w)))
             }),
             Property::always("I9 the generation", |_, w| bit(w, V_I9)),
-            Property::always("I10 reconcile", |_, w| bit(w, V_I10)),
+            // Over the members' holdings on every state, apart from the guard
+            // in `serve` (review finding 12): no item held served under a
+            // generation its row has not passed reconcile at.
+            Property::always("I10 reconcile", |_, w: &World| {
+                w.members.iter().all(|x| {
+                    (0..ITEMS).all(|i| {
+                        x.held[i].is_none_or(|h| {
+                            !h.served || h.token.generation <= w.ghost.reconciled[i]
+                        })
+                    })
+                })
+            }),
             Property::always("E2 no stale fold", |_, w| bit(w, V_E2)),
             Property::always("3.3 never folded forward", |_, w| bit(w, V_AHEAD)),
             Property::always("4.6 re-taken before a commit", |_, w| bit(w, V_RETAKE)),
