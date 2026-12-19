@@ -904,6 +904,33 @@ impl Backend for WriteAhead {
         self.fallback.serve(topic, group, handler);
     }
 
+    /// Asked of an owner: a lake write by the stream as ever, which its
+    /// writer reads (M4); every other request by the broker.
+    fn request_to<'a>(
+        &'a self,
+        topic: &'a str,
+        owner: &'a str,
+        envelope: Envelope,
+        timeout: Duration,
+    ) -> Answer<'a> {
+        if owner == crate::routing::ANY || TOPICS.contains(&topic) {
+            return self.request(topic, envelope, timeout);
+        }
+        self.fallback.request_to(topic, owner, envelope, timeout)
+    }
+
+    fn serve_owner(&self, topic: &str, group: &str, owner: &str, handler: Handler) {
+        self.fallback.serve_owner(topic, group, owner, handler);
+    }
+
+    fn leave_owner(&self, owner: &str) {
+        self.fallback.leave_owner(owner);
+    }
+
+    fn send_as(&self, sender: &str) {
+        self.fallback.send_as(sender);
+    }
+
     fn serve_delivered(&self, topic: &str, group: &str, handler: Handler, delivered: Arc<Notify>) {
         self.fallback
             .serve_delivered(topic, group, handler, delivered);

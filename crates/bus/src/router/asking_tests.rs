@@ -1,0 +1,552 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use meridian_clock::ManualClock;
+use meridian_domain::v1::{Envelope, OwnerMapEntry};
+use meridian_pb::v1::{
+    refusal_facts::Kind, MessageMeta, OwnershipFacts, RefusalFacts, RefusalReason,
+};
+
+use super::*;
+use crate::backend::{Answer, Backend, Subscription};
+use crate::routing::{Token, ANY};
+
+/// What a fake broker heard: each request's topic, owner and routed tokens.
+type Heard = Arc<Mutex<Vec<(String, String, Vec<(String, u64)>)>>>;
+
+/// How the owners answer a request on a topic addressed to an owner; none
+/// where nobody serves that owner.
+type Answering =
+    Box<dyn Fn(&str, &str, &Envelope) -> Option<Result<Envelope, BusError>> + Send + Sync>;
+
+/// One member per owner value it serves: answers a request it is addressed
+/// with `answer`; nobody serving an owner is "no responders".
+struct Owners {
+    heard: Heard,
+    answer: Answering,
+}
+
+impl Backend for Owners {
+    fn publish(&self, _: &str, _: Envelope) -> Result<u64, BusError> {
+        Ok(0)
+    }
+    fn subscribe(&self, pattern: &str) -> Subscription {
+        crate::MemoryBackend::new().subscribe(pattern)
+    }
+    fn subscribe_shared(&self, pattern: &str, _: &str) -> Subscription {
+        self.subscribe(pattern)
+    }
+    fn request<'a>(&'a self, topic: &'a str, envelope: Envelope, timeout: Duration) -> Answer<'a> {
+        self.request_to(topic, ANY, envelope, timeout)
+    }
+    fn request_to<'a>(
+        &'a self,
+        topic: &'a str,
+        owner: &'a str,
+        envelope: Envelope,
+        _: Duration,
+    ) -> Answer<'a> {
+        let routed = envelope
+            .meta
+            .as_ref()
+            .map(|meta| {
+                meta.routed_tokens
+                    .iter()
+                    .map(|token| (token.item.clone(), token.epoch))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.heard
+            .lock()
+            .unwrap()
+            .push((topic.to_string(), owner.to_string(), routed));
+        let answered = (self.answer)(topic, owner, &envelope)
+            .unwrap_or_else(|| Err(BusError::NoHandler(topic.to_string())));
+        Box::pin(async move { answered })
+    }
+    fn dropped(&self) -> u64 {
+        0
+    }
+}
+
+fn answered() -> Result<Envelope, BusError> {
+    Ok(Envelope {
+        meta: None,
+        payload_type: "ok".into(),
+        payload: Vec::new(),
+    })
+}
+
+fn not_the_owner(segment: &str, epoch: u64) -> Result<Envelope, BusError> {
+    let facts = RefusalFacts {
+        kind: Some(Kind::Ownership(OwnershipFacts {
+            item: "control".into(),
+            owner_segment: segment.into(),
+            owner_generation: 1,
+            owner_epoch: epoch,
+            map_position: 9,
+            ..Default::default()
+        })),
+    };
+    Err(BusError::HandlerFailed {
+        topic: String::new(),
+        detail: crate::refusal_with_facts(
+            RefusalReason::NotTheOwner as i32,
+            &facts,
+            "not the owner",
+        ),
+    })
+}
+
+fn bus_over(owners: Owners) -> Bus {
+    Bus::single("sidecar-a", Arc::new(owners), Arc::new(ManualClock::at(1)))
+}
+
+fn entry(store: &str, item: &str, segment: &str, epoch: u64) -> OwnerMapEntry {
+    OwnerMapEntry {
+        store: store.into(),
+        item: item.into(),
+        owner_segment: segment.into(),
+        generation: 1,
+        epoch,
+        map_position: 3,
+        ..Default::default()
+    }
+}
+
+fn items(names: &'static [&'static str]) -> ItemsOf {
+    Arc::new(move |_: &str, _: &Envelope| names.iter().map(|name| name.to_string()).collect())
+}
+
+const WANTS: &str = "platform.lake.command.register-wants";
+const ORDER: &str = "platform.book.command.record-order";
+const SPLIT: &str = "platform.lake.command.split-partition";
+const PRICES: &str = "platform.lake.query.list-prices";
+
+#[tokio::test]
+async fn a_request_goes_to_its_owners_segment_with_its_token_and_a_miss_to_any() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, owner, _| (owner == "g1" || owner == ANY).then(answered)),
+    });
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g1", 4)], 3);
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    bus.call(WANTS, "t", Vec::new(), None, None).await.unwrap();
+    // A book act whose account the map holds no entry for: `any`.
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    let heard = heard.lock().unwrap().clone();
+    assert_eq!(
+        heard,
+        vec![
+            (WANTS.into(), "g1".into(), vec![("control".into(), 4)]),
+            (ORDER.into(), ANY.into(), vec![]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_bus_that_routes_by_no_map_asks_any_as_before() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, _, _| Some(answered())),
+    });
+    bus.call(WANTS, "t", Vec::new(), None, None).await.unwrap();
+    assert_eq!(heard.lock().unwrap()[0].1, ANY);
+}
+
+#[tokio::test]
+async fn not_the_owner_naming_a_newer_owner_is_followed_once_and_a_second_refusal_returned() {
+    let heard = Heard::default();
+    let asked = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+    let counted = Arc::clone(&asked);
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(move |_, owner, _| {
+            *counted
+                .lock()
+                .unwrap()
+                .entry(owner.to_string())
+                .or_default() += 1;
+            Some(match owner {
+                "g0" => not_the_owner("g1", 5),
+                "g1" => not_the_owner("g2", 6),
+                _ => answered(),
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g0", 4)], 3);
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    let refused = bus
+        .call(WANTS, "t", Vec::new(), None, None)
+        .await
+        .unwrap_err();
+    // Asked g0, re-routed once to g1 under g1's token, and g1's refusal is
+    // the answer: never a third send.
+    let owners: Vec<(String, Vec<(String, u64)>)> = heard
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, owner, routed)| (owner.clone(), routed.clone()))
+        .collect();
+    assert_eq!(
+        owners,
+        vec![
+            ("g0".into(), vec![("control".into(), 4)]),
+            ("g1".into(), vec![("control".into(), 5)]),
+        ]
+    );
+    let BusError::HandlerFailed { detail, .. } = refused else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(
+        crate::read_refusal(&detail).map(|(reason, _)| reason),
+        Some(RefusalReason::NotTheOwner as i32)
+    );
+    // The map took g1 (upward), not g2 (the second refusal corrects
+    // nothing it re-sends to).
+    assert_eq!(map.item("lake", "control").unwrap().token, Token::new(1, 5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn nobody_serving_the_owner_is_held_until_somebody_does_and_never_past_the_deadline() {
+    let heard = Heard::default();
+    let served = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let serving = Arc::clone(&served);
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(move |_, owner, _| {
+            (owner == "g1" && serving.load(std::sync::atomic::Ordering::SeqCst)).then(answered)
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g1", 4)], 3);
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    let asked = bus.call(WANTS, "t", Vec::new(), None, Some(Duration::from_secs(5)));
+    let held = tokio::spawn({
+        let served = Arc::clone(&served);
+        async move {
+            meridian_clock::wait(Duration::from_millis(900)).await;
+            served.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    asked.await.expect("answered once its owner served");
+    held.await.unwrap();
+    let asks = heard.lock().unwrap().len();
+    assert!((4..=6).contains(&asks), "held and asked again: {asks}");
+
+    // Nobody ever: UNAVAILABLE, retry-after 1, before the deadline less
+    // ANSWER_BACK, every ask to g1.
+    served.store(false, std::sync::atomic::Ordering::SeqCst);
+    heard.lock().unwrap().clear();
+    let refused = bus
+        .call(WANTS, "t", Vec::new(), None, Some(Duration::from_secs(1)))
+        .await
+        .unwrap_err();
+    let BusError::HandlerFailed { detail, .. } = refused else {
+        panic!("{refused:?}")
+    };
+    assert_eq!(crate::refusal_retry_after(&detail), Some(1), "{detail}");
+    let heard = heard.lock().unwrap();
+    assert!(heard.iter().all(|(_, owner, _)| owner == "g1"));
+    // 1 s less ANSWER_BACK (250 ms) at 250 ms a re-ask: the first and three.
+    assert_eq!(heard.len(), 4, "{heard:?}");
+}
+
+/// Review b2-part2a F3 (M5 5.2 point 1: one item, one request, to the
+/// entry's owner): a one-item row keyed by a field that is not an account
+/// is looked up as the item it names. A split names a partition, held as
+/// an item, so it goes to that partition's writer, not `any`.
+#[tokio::test]
+async fn a_split_goes_to_its_partitions_writer() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, _, _| Some(answered())),
+    });
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "P1", "g1", 4)], 3);
+    bus.route_by(Arc::clone(&map), items(&["P1"])).unwrap();
+    bus.call(SPLIT, "t", Vec::new(), None, None).await.unwrap();
+    assert_eq!(
+        heard.lock().unwrap().clone(),
+        vec![(SPLIT.into(), "g1".into(), vec![("P1".into(), 4)])]
+    );
+}
+
+fn owners_heard(heard: &Heard) -> Vec<String> {
+    heard
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, owner, _)| owner.clone())
+        .collect()
+}
+
+/// Review b2-part2a F4 (M5 5.4 row 3; 5.1): the retry rule reads an
+/// account-keyed row's entry among the accounts. A refusal naming an owner
+/// whose token is lower than the map's changes nothing, and the request is
+/// sent once more to the owner the map names.
+#[tokio::test]
+async fn a_lower_owner_named_for_an_account_is_not_followed() {
+    let heard = Heard::default();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(move |_, owner, _| {
+            let first = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            Some(if owner == "g2" && first {
+                not_the_owner("g0", 5)
+            } else {
+                answered()
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    map.seed_account(
+        "bor",
+        "ACC-1",
+        crate::routing::Owner {
+            segment: "g2".into(),
+            token: Token::new(1, 9),
+            map_position: 3,
+        },
+    );
+    bus.route_by(Arc::clone(&map), items(&["ACC-1"])).unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    assert_eq!(owners_heard(&heard), vec!["g2", "g2"]);
+    assert_eq!(map.account("bor", "ACC-1").unwrap().token, Token::new(1, 9));
+}
+
+/// Review b2-part2a F4 (5.1: account rows cached and corrected by a
+/// refusal): a refusal's correction of an account is filed among the
+/// accounts, where the next request about it looks.
+#[tokio::test]
+async fn an_accounts_correction_is_where_its_next_request_looks() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, owner, _| {
+            Some(if owner == "g1" {
+                answered()
+            } else {
+                not_the_owner("g1", 5)
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    bus.route_by(Arc::clone(&map), items(&["ACC-1"])).unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    // A miss asks `any`, which names g1; the next goes to g1 at once.
+    assert_eq!(owners_heard(&heard), vec![ANY, "g1", "g1"]);
+}
+
+/// Review b2-part2a F5 (M5 5.3, a read that needs the writer's own acts;
+/// 5.4's hold, "asks again ... until the deadline"): a reader that names
+/// its writer under an equal token sends the read to the writer, and a hold
+/// while that writer fails over keeps asking the writer, not the readers
+/// again.
+#[tokio::test(start_paused = true)]
+async fn a_hold_after_a_reroute_keeps_asking_where_it_was_rerouted() {
+    let heard = Heard::default();
+    let writer_asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&writer_asked);
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(move |_, owner, _| match owner {
+            "r2" => Some(not_the_owner("g2", 4)),
+            "g2" => (counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2).then(answered),
+            _ => Some(answered()),
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g2", 4)], 3);
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    bus.call(PRICES, "t", Vec::new(), None, Some(Duration::from_secs(5)))
+        .await
+        .expect("answered by the writer once it serves again");
+    assert_eq!(owners_heard(&heard), vec!["r2", "g2", "g2", "g2"]);
+}
+
+/// The owners as a fake broker over time: each attempt's owner and the
+/// time it was given, and an attempt that takes time before it answers.
+struct Timed {
+    given: Arc<Mutex<Vec<(String, Duration)>>>,
+}
+
+impl Backend for Timed {
+    fn publish(&self, _: &str, _: Envelope) -> Result<u64, BusError> {
+        Ok(0)
+    }
+    fn subscribe(&self, pattern: &str) -> Subscription {
+        crate::MemoryBackend::new().subscribe(pattern)
+    }
+    fn subscribe_shared(&self, pattern: &str, _: &str) -> Subscription {
+        self.subscribe(pattern)
+    }
+    fn request<'a>(&'a self, topic: &'a str, envelope: Envelope, timeout: Duration) -> Answer<'a> {
+        self.request_to(topic, ANY, envelope, timeout)
+    }
+    fn request_to<'a>(
+        &'a self,
+        topic: &'a str,
+        owner: &'a str,
+        _: Envelope,
+        timeout: Duration,
+    ) -> Answer<'a> {
+        self.given
+            .lock()
+            .unwrap()
+            .push((owner.to_string(), timeout));
+        let owner = owner.to_string();
+        Box::pin(async move {
+            if owner == "g1" {
+                // The writer holds it during a move, then names g2.
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                not_the_owner("g2", 6)
+            } else {
+                // g2 holds it too, for all the time it was given.
+                tokio::time::sleep(timeout).await;
+                Err(BusError::Timeout {
+                    topic: topic.to_string(),
+                    timeout_ms: timeout.as_millis() as u64,
+                })
+            }
+        })
+    }
+    fn dropped(&self) -> u64 {
+        0
+    }
+}
+
+/// Review b2-part2a F2 (M5 5.4: the whole rule inside the caller's
+/// deadline, the time left travelling with each attempt): the re-route is
+/// given what is left of the deadline, not the whole of it again, and the
+/// call ends by its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_reroute_is_given_what_is_left_of_the_deadline() {
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let bus = Bus::single(
+        "sidecar-a",
+        Arc::new(Timed {
+            given: Arc::clone(&given),
+        }),
+        Arc::new(ManualClock::at(1)),
+    );
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g1", 4)], 3);
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    let started = tokio::time::Instant::now();
+    let _ = bus
+        .call(WANTS, "t", Vec::new(), None, Some(Duration::from_secs(1)))
+        .await;
+    let took = started.elapsed();
+    let given = given.lock().unwrap().clone();
+    assert_eq!(given.len(), 2, "{given:?}");
+    assert_eq!(given[0], ("g1".to_string(), Duration::from_secs(1)));
+    assert_eq!(given[1].0, "g2");
+    assert!(given[1].1 <= Duration::from_millis(100), "{given:?}");
+    assert!(took <= Duration::from_secs(1), "the call took {took:?}");
+}
+
+/// T18 (M5 section 10): with one writer group, nothing is ever answered
+/// "not the owner". The one group's writer serves `g0`, `r0` and `any` and
+/// refuses any other address; every request row is asked through the map,
+/// and every one-item row an owner answers goes to that owner, not `any`.
+#[tokio::test]
+async fn with_one_writer_group_nothing_is_ever_answered_not_the_owner() {
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&refused);
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(move |_, owner, _| {
+            Some(if ["g0", "r0", ANY].contains(&owner) {
+                answered()
+            } else {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                not_the_owner("g0", 1)
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    let stores: std::collections::BTreeSet<&str> = crate::bus_tables::REQUESTS
+        .iter()
+        .filter_map(|request| request.queue_group)
+        .collect();
+    for store in &stores {
+        map.seed(
+            &[
+                entry(store, "control", "g0", 1),
+                entry(store, "P0", "g0", 1),
+                entry(store, "sidecar-a", "g0", 1),
+            ],
+            3,
+        );
+        map.seed_account(
+            store,
+            "ACC-1",
+            crate::routing::Owner {
+                segment: "g0".into(),
+                token: Token::new(1, 1),
+                map_position: 3,
+            },
+        );
+    }
+    bus.route_by(
+        Arc::clone(&map),
+        Arc::new(
+            |topic: &str, _: &Envelope| match crate::routing::row(topic).map(|row| row.key) {
+                Some(crate::routing::Key::SenderInstance) => vec!["sidecar-a".to_string()],
+                Some(crate::routing::Key::SeveralItems | crate::routing::Key::Field(_)) => {
+                    vec!["P0".to_string()]
+                }
+                _ => vec!["ACC-1".to_string()],
+            },
+        ),
+    )
+    .unwrap();
+    for request in crate::bus_tables::REQUESTS.iter() {
+        bus.call(request.topic, "t", Vec::new(), None, None)
+            .await
+            .unwrap_or_else(|failed| panic!("{}: {failed:?}", request.name));
+    }
+    assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 0);
+    for (topic, owner, _) in heard.lock().unwrap().iter() {
+        let row = crate::routing::row(topic).unwrap();
+        if row.key.form() == crate::routing::Form::OneItem
+            && row.answerer != crate::routing::Answerer::Any
+        {
+            assert_ne!(owner, ANY, "{topic} was addressed any");
+        }
+    }
+}
+
+#[test]
+fn a_routed_token_replaces_the_one_its_item_held_and_keeps_the_others() {
+    let envelope = Envelope {
+        meta: Some(MessageMeta {
+            routed_tokens: vec![Token::new(1, 1).routed("a"), Token::new(1, 1).routed("b")],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let to = Address {
+        owner: "g1".into(),
+        routed: Some(Token::new(2, 7).routed("a")),
+    };
+    let sent = stamped(&envelope, &to);
+    let tokens: Vec<(String, u32, u64)> = sent
+        .meta
+        .unwrap()
+        .routed_tokens
+        .into_iter()
+        .map(|token| (token.item, token.generation, token.epoch))
+        .collect();
+    assert_eq!(tokens, vec![("b".into(), 1, 1), ("a".into(), 2, 7)]);
+}

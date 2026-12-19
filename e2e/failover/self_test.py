@@ -1453,6 +1453,7 @@ from self_test_cluster import (  # noqa: E402,F401
     RolledBackBrokerLooks,
     RolledBackBrokerSecondRound,
     RolledBackAcrossNatsStep,
+    HandedOnCounts,
 )
 
 

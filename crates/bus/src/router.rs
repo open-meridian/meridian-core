@@ -373,6 +373,10 @@ pub struct Bus {
     /// What this bus may send now, asked before every publish and call
     /// ([`Bus::gate_sends`]); unset, everything.
     gate: Arc<std::sync::OnceLock<SendGate>>,
+
+    /// The owner map it routes by, and how a request's items are read
+    /// ([`Bus::route_by`]); unset, every request is addressed `any`.
+    asking: std::sync::OnceLock<asking::Asking>,
 }
 
 /// A bus's own gate on what it sends: `Err(why)` holds a topic back.
@@ -498,6 +502,7 @@ impl Bus {
             refusing: Arc::default(),
             shard: Arc::default(),
             gate: Arc::default(),
+            asking: std::sync::OnceLock::new(),
         }
     }
 
@@ -1194,10 +1199,7 @@ impl Bus {
             // Nobody here serves it. Ask whoever does, wherever they are; a
             // backend with nowhere to ask answers NoHandler, which is what the
             // caller would have been told a moment ago anyway.
-            let answered = self
-                .backend_for(topic)
-                .request(topic, envelope, timeout)
-                .await?;
+            let answered = self.ask_owner(topic, envelope, timeout).await?;
             return Ok((answered.payload_type, answered.payload));
         };
 
@@ -1315,6 +1317,9 @@ impl Bus {
         }
     }
 }
+
+mod asking;
+pub use asking::ItemsOf;
 
 #[cfg(test)]
 mod meta_carried;
@@ -1974,6 +1979,7 @@ mod tests {
             refusing: Arc::default(),
             shard: Arc::default(),
             gate: Arc::default(),
+            asking: std::sync::OnceLock::new(),
         };
 
         let mut on_reference = reference_backend.subscribe("platform.reference.**");

@@ -451,6 +451,21 @@ fn mark(tag: &str) -> String {
     format!("{tag}-{}", COUNTER.fetch_add(1, Ordering::SeqCst))
 }
 
+/// A request row's subject as `sender` asks it, unrouted (M5 4.1): the
+/// grants admit a request on its six tokens alone, under its own sender.
+fn request_on(topic: &str, sender: &str) -> String {
+    format!("{topic}.{sender}.any")
+}
+
+/// The user the credential in `variable` connects as.
+fn user_of(variable: &str) -> String {
+    let url = std::env::var(variable)
+        .unwrap_or_else(|_| panic!("{variable} is not set; run `make test-broker`."));
+    let (_, rest) = url.split_once("://").unwrap();
+    let (credential, _) = rest.rsplit_once('@').unwrap();
+    credential.split(':').next().unwrap().to_string()
+}
+
 async fn as_custody() -> NatsBackend {
     let url = std::env::var("MERIDIAN_TEST_BROKER_URL_CUSTODY").expect(
         "MERIDIAN_TEST_BROKER_URL_CUSTODY is not set. These tests need a broker \
@@ -548,13 +563,16 @@ async fn a_plugin_holding_no_role_speaks_only_its_sidecars_own_traffic() {
     let its_sidecars = "platform.deployment.event.plugin-reported";
     let a_roles = "platform.street.command.record-holding";
     let mut allowed = listening.subscribe(its_sidecars);
-    let mut refused = listening.subscribe(a_roles);
+    let mut refused = listening.subscribe(&format!("{a_roles}.>"));
     settle().await;
 
     let report = mark("reference-report");
     let holding = mark("reference-holding");
     reference.publish(its_sidecars, envelope(&report)).unwrap();
-    reference.publish(a_roles, envelope(&holding)).unwrap();
+    // As itself, which is all its credential could send it as.
+    reference
+        .publish(&request_on(a_roles, "reference-1"), envelope(&holding))
+        .unwrap();
 
     assert!(
         arrived(&mut allowed, &report).await,
@@ -944,13 +962,16 @@ async fn the_runtimes_components_may_only_touch_their_own_topics() {
     // connector. (Not missing-instrument-detected, which the instrument store now
     // publishes too, for its placeholders: W3.7.)
     let a_plugins = "platform.street.command.record-holding";
-    let mut refused = listening.subscribe(a_plugins);
+    let mut refused = listening.subscribe(&format!("{a_plugins}.>"));
     settle().await;
 
     let mine = mark("component-own");
     let theirs = mark("component-as-plugin");
     runtime.publish(its_own, envelope(&mine)).unwrap();
-    runtime.publish(a_plugins, envelope(&theirs)).unwrap();
+    // As the street, the component that serves it.
+    runtime
+        .publish(&request_on(a_plugins, "street"), envelope(&theirs))
+        .unwrap();
 
     assert!(
         arrived(&mut allowed, &mine).await,
@@ -959,6 +980,144 @@ async fn the_runtimes_components_may_only_touch_their_own_topics() {
     assert!(
         !arrived(&mut refused, &theirs).await,
         "a component published a topic the registry says a plugin publishes"
+    );
+}
+
+// ── The request subject's tail (M5 4.1, 4.2) ────────────────────────────────
+//
+// v32 B2: a request goes on `<topic>.<sender>.<owner>`, its sender the
+// credential's user, and an owner value is answered by the members serving it
+// alone; the grants admit a request under its credential's own sender alone.
+
+/// What the raw subscription saw next, as its subject.
+async fn subject_seen(subscription: &mut async_nats::Subscriber) -> Option<String> {
+    use futures_util::StreamExt;
+    tokio::time::timeout(Duration::from_secs(2), subscription.next())
+        .await
+        .ok()
+        .flatten()
+        .map(|message| message.subject.to_string())
+}
+
+#[tokio::test]
+async fn a_request_goes_on_its_tail_and_an_owner_is_answered_by_its_servers_alone() {
+    let topic = topic("query.owned");
+    let watching = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut seen = watching.subscribe(format!("{topic}.>")).await.unwrap();
+    let answer =
+        |by: &'static str| move |_| -> meridian_bus::HandlerReply { Ok((by.to_string(), vec![])) };
+    let owner = bus("owner-a").await;
+    owner.serve(&topic, answer("a"));
+    owner.serve_owner("g1", |_| true).unwrap();
+    let other = bus("owner-b").await;
+    other.serve(&topic, answer("b"));
+    settle().await;
+
+    // Unrouted, to `any`, under the asking credential's own user.
+    let asking = bus("asking-owned").await;
+    asking
+        .call(&topic, "meridian.test.Question", vec![], None, None)
+        .await
+        .expect("a member of the component answers `any`");
+    assert_eq!(
+        subject_seen(&mut seen).await.as_deref(),
+        Some(format!("{topic}.tests.any").as_str())
+    );
+
+    let asker = backend().await;
+    let ask = |to: &'static str| {
+        let (asker, topic) = (&asker, topic.clone());
+        async move {
+            asker
+                .request_to(&topic, to, envelope(to), Duration::from_secs(2))
+                .await
+        }
+    };
+    for _ in 0..8 {
+        let answered = ask("g1").await.expect("g1 is served");
+        assert_eq!(
+            answered.payload_type, "a",
+            "g1 answered by its holder alone"
+        );
+    }
+    assert_eq!(
+        subject_seen(&mut seen).await.as_deref(),
+        Some(format!("{topic}.tests.g1").as_str())
+    );
+    // The watcher is a subscriber too: while it listens on `<topic>.>` the
+    // broker holds every owner value served, and says "no responders" of none.
+    seen.unsubscribe().await.unwrap();
+    watching.flush().await.unwrap();
+    settle().await;
+    let unserved = ask("g2").await.expect_err("nobody serves g2");
+    assert!(matches!(unserved, BusError::NoHandler(_)), "{unserved:?}");
+
+    owner.leave_owner("g1");
+    settle().await;
+    let left = ask("g1").await.expect_err("g1 was left");
+    assert!(matches!(left, BusError::NoHandler(_)), "{left:?}");
+    ask("any").await.expect("`any` is still served");
+}
+
+/// Q2, condition 1: the runtime's shared credential sends a request under
+/// each of its four components' names, never under its own.
+#[tokio::test]
+async fn the_runtimes_credential_sends_a_request_as_its_components_and_not_as_itself() {
+    let row = "platform.config.query.read-plugin-catalogue";
+    let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut heard_as = listening.subscribe(format!("{row}.>")).await.unwrap();
+    settle().await;
+    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    for sender in ["runtime", "lake"] {
+        runtime
+            .publish(format!("{row}.{sender}.any"), sender.into())
+            .await
+            .unwrap();
+    }
+    runtime.flush().await.unwrap();
+    assert_eq!(
+        subject_seen(&mut heard_as).await.as_deref(),
+        Some(format!("{row}.lake.any").as_str()),
+        "the runtime's credential sent as itself, or not as the lake"
+    );
+    assert_eq!(subject_seen(&mut heard_as).await, None);
+}
+
+/// T24 (M5 7.5): a v31 member's request on its bare four-token topic is
+/// refused by the six-token grants and reaches nobody, under a credential
+/// that may send the same row on its six tokens.
+#[tokio::test]
+async fn a_four_token_request_is_delivered_to_nobody() {
+    let row = "platform.config.query.read-plugin-catalogue";
+    let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut bare = listening.subscribe(row).await.unwrap();
+    let mut tailed = listening.subscribe(format!("{row}.>")).await.unwrap();
+    listening.flush().await.unwrap();
+    settle().await;
+    for variable in [
+        "MERIDIAN_TEST_BROKER_URL_RUNTIME",
+        "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
+    ] {
+        let asking = raw(variable).await;
+        let old = mark("a-four-token-request");
+        asking.publish(row, old.clone().into()).await.unwrap();
+        asking.flush().await.unwrap();
+        assert!(
+            !heard(&mut bare, &old).await,
+            "{variable}'s four-token request was delivered"
+        );
+    }
+    // The same credential's six-token request is: the refusal is the form's.
+    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let new = mark("a-six-token-request");
+    runtime
+        .publish(request_on(row, "lake"), new.clone().into())
+        .await
+        .unwrap();
+    runtime.flush().await.unwrap();
+    assert!(
+        heard(&mut tailed, &new).await,
+        "the six-token request was refused"
     );
 }
 
@@ -1171,12 +1330,20 @@ struct InFlight {
 
 async fn in_flight(
     asking: &async_nats::Client,
-    asker: &str,
+    (asker, sender): (&str, &str),
     answering: async_nats::Client,
     topic: &str,
 ) -> InFlight {
     use futures_util::StreamExt;
-    let mut asked = answering.subscribe(topic.to_string()).await.unwrap();
+    // A request row goes on its six tokens, under the sender its grant
+    // names (M5 4.1); an event on its topic.
+    let request = topic.contains(".command.") || topic.contains(".query.");
+    let (sent_on, heard_on) = if request {
+        (request_on(topic, sender), format!("{topic}.*.any"))
+    } else {
+        (topic.to_string(), topic.to_string())
+    };
+    let mut asked = answering.subscribe(heard_on).await.unwrap();
     answering.flush().await.unwrap();
     let reply = format!("_INBOX.{asker}.{}", mark("across-a-reload"));
     let answers = asking.subscribe(reply.clone()).await.unwrap();
@@ -1184,7 +1351,7 @@ async fn in_flight(
     settle().await;
     let question = mark("asked-before-the-reload");
     asking
-        .publish_with_reply(topic.to_string(), reply, question.clone().into())
+        .publish_with_reply(sent_on, reply, question.clone().into())
         .await
         .unwrap();
     asking.flush().await.unwrap();
@@ -1250,21 +1417,21 @@ async fn answers_in_flight_across_a_configuration_reload() {
     let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
     let ticket = in_flight(
         &custody,
-        "custody-test-1",
+        ("custody-test-1", "custody-test-1"),
         raw("MERIDIAN_TEST_BROKER_URL_DASHBOARD").await,
         "platform.config.command.file-ticket",
     )
     .await;
     let launch = in_flight(
         &runtime,
-        "runtime",
+        ("runtime", "conductor"),
         raw("MERIDIAN_TEST_BROKER_URL_LAUNCHER").await,
         "platform.deployment.command.create-plugin",
     )
     .await;
     let plugins = in_flight(
         &runtime,
-        "runtime",
+        ("runtime", "runtime"),
         custody.clone(),
         "platform.config.event.plugin-configuration-changed",
     )
@@ -1430,7 +1597,7 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     };
     forging
         .publish_with_reply(
-            topic,
+            request_on(topic, "custody-test-1"),
             "_INBOX.custody-test-2.x",
             prost::Message::encode_to_vec(&take).into(),
         )
@@ -1456,10 +1623,11 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
 async fn only_the_dashboard_may_publish_an_access_change() {
     let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
     let topic = "platform.config.command.define-user-group";
-    let mut heard_on = listening.subscribe(topic).await.unwrap();
+    let mut heard_on = listening.subscribe(format!("{topic}.>")).await.unwrap();
     listening.flush().await.unwrap();
     settle().await;
 
+    let dashboards = user_of("MERIDIAN_TEST_BROKER_URL_DASHBOARD");
     let mut withheld = Vec::new();
     for credential in [
         "MERIDIAN_TEST_BROKER_URL_CUSTODY",
@@ -1469,15 +1637,21 @@ async fn only_the_dashboard_may_publish_an_access_change() {
         "MERIDIAN_TEST_BROKER_URL_ANALYTICS",
     ] {
         let client = raw(credential).await;
-        let sent = mark(&format!("access-change-by-{credential}"));
-        client.publish(topic, sent.clone().into()).await.unwrap();
+        // Under its own sender, and under the dashboard's.
+        for sender in [user_of(credential), dashboards.clone()] {
+            let sent = mark(&format!("access-change-by-{credential}-as-{sender}"));
+            client
+                .publish(request_on(topic, &sender), sent.clone().into())
+                .await
+                .unwrap();
+            withheld.push((credential, sent));
+        }
         client.flush().await.unwrap();
-        withheld.push((credential, sent));
     }
     let dashboard = raw("MERIDIAN_TEST_BROKER_URL_DASHBOARD").await;
     let carried = mark("access-change-by-the-dashboard");
     dashboard
-        .publish(topic, carried.clone().into())
+        .publish(request_on(topic, &dashboards), carried.clone().into())
         .await
         .unwrap();
     dashboard.flush().await.unwrap();
@@ -1519,7 +1693,7 @@ async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credent
     let listening = backend().await;
 
     let catalogue = "platform.config.query.read-plugin-catalogue";
-    let mut asked = listening.subscribe(catalogue);
+    let mut asked = listening.subscribe(&format!("{catalogue}.>"));
     let applied = "platform.reference.event.instrument-applied";
     let mut heard = listening.subscribe(applied);
     // A street topic, which is not the instrument store's.
@@ -1528,7 +1702,9 @@ async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credent
     settle().await;
 
     let ask = mark("instrument-asks-the-catalogue");
-    instrument.publish(catalogue, envelope(&ask)).unwrap();
+    instrument
+        .publish(&request_on(catalogue, "instrument"), envelope(&ask))
+        .unwrap();
     assert!(
         arrived(&mut asked, &ask).await,
         "the instrument store was refused the plugin catalogue with its own credential"
@@ -3027,8 +3203,9 @@ async fn a_call_made_once_subscribed_returns_is_never_told_nothing_serves() {
 /// Stage T's review, finding 5: a subscription the broker refused is never
 /// counted as made. Its refusal is said after the fact, and the round trip
 /// that follows the subscriptions still comes back; a member said it
-/// served a topic the broker did not hold for it. It is never made later,
-/// so the member never says it serves.
+/// served a topic the broker did not hold for it. On the connection it was
+/// refused on it is never made later, so there the member never says it
+/// serves (on its next: the two tests of the test cluster below).
 #[tokio::test]
 async fn a_member_whose_subscription_the_broker_refused_never_says_it_is_subscribed() {
     let custody = as_custody().await;
@@ -3045,11 +3222,156 @@ async fn a_member_whose_subscription_the_broker_refused_never_says_it_is_subscri
     let Err(BusError::HandlerFailed { detail, .. }) = &said else {
         panic!("a refused subscription counted as made: {said:?}");
     };
-    assert!(detail.contains("could not be made"), "{detail}");
+    assert!(
+        detail.contains("refused 1 of its subscriptions"),
+        "{detail}"
+    );
     assert!(
         custody.subscribed().await.is_err(),
-        "never made later: asked again, refused again"
+        "never made later on this connection: asked again, refused again"
     );
+}
+
+/// The cluster's first server, under one of its two test users
+/// (crates/bus/tests/cluster): a member's URL names where it starts, and
+/// the client library learns the other servers from that one.
+fn cluster_as(user: &str) -> String {
+    let (a, _) = cluster();
+    a.replacen("://", &format!("://{user}:{user}-dev-only@"), 1)
+}
+
+/// The server of the test cluster whose grants are behind the others'.
+const REFUSES: &str = "core-test-nats-a";
+
+/// `member`'s connection given up and made again, at whichever server the
+/// client library picks: returned once it is made, with that server's name.
+async fn made_again(member: &NatsBackend) -> String {
+    let (before, _) = member.connection();
+    member.reconnect().await.expect("the client is still there");
+    for _ in 0..100 {
+        let (made, server) = member.connection();
+        if made > before {
+            return server;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no connection was made again within 10 s");
+}
+
+/// PR 247's upgrade (run 50433152347; the decisions log, 2026-12-18): new
+/// members started against a broker's servers of the release before, whose
+/// grants refused every one of their request subscriptions; the servers
+/// were replaced seconds later and no member was ever ready. A refusal is
+/// a server's answer under the grants it holds, and the client sends every
+/// subscription again on each connection it makes: so a member refused at
+/// one server and moved to one that grants is subscribed, with no restart,
+/// and every topic it serves answers a call. Here the first server of the
+/// test cluster refuses `moved` what the other two grant it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_one_server_refused_is_subscribed_once_at_a_server_that_grants() {
+    let (_, b) = cluster();
+    let backend = Arc::new(
+        NatsBackend::connect(&cluster_as("moved"))
+            .await
+            .expect("could not reach the test cluster as `moved`"),
+    );
+    assert_eq!(
+        backend.connection().1,
+        REFUSES,
+        "it starts where it is refused"
+    );
+    let member = Bus::single(
+        "moved",
+        Arc::clone(&backend) as Arc<dyn Backend>,
+        Arc::new(meridian_clock::SystemClock),
+    );
+    let topics: Vec<String> = (0..3)
+        .map(|n| format!("platform.moved.query.held-{n}-{}", mark("moved")))
+        .collect();
+    for topic in &topics {
+        member.serve(topic, |_| Ok(("meridian.test.Answer".to_string(), vec![])));
+    }
+    let said = member.subscribed().await;
+    let Err(BusError::HandlerFailed { detail, .. }) = &said else {
+        panic!("subscribed at a server that refused every subscription: {said:?}");
+    };
+    assert!(detail.contains("3 of its subscriptions"), "{detail}");
+
+    // Moved: the library picks among the three, so asked until it is at one
+    // of the two that grant. Back at the first, it is refused there again.
+    let mut moves = 0;
+    while made_again(&backend).await == REFUSES {
+        moves += 1;
+        assert!(
+            moves < 30,
+            "never moved off {REFUSES} in {moves} connections"
+        );
+        assert!(member.subscribed().await.is_err(), "refused there again");
+    }
+    // The same member, asked again as it asks every second: no restart.
+    let mut asked = 0;
+    while let Err(failed) = member.subscribed().await {
+        asked += 1;
+        assert!(
+            asked < 20,
+            "at {}, which grants every subscription, and still not subscribed: {failed}",
+            backend.connection().1
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let caller = bus_at("asking-moved", &b).await;
+    for topic in &topics {
+        let answered = caller
+            .call(topic, "meridian.test.Question", vec![], None, None)
+            .await;
+        assert!(answered.is_ok(), "{topic}, once subscribed: {answered:?}");
+    }
+}
+
+/// The converse: a refusal counts on the connection it was said on, and a
+/// member whose next connection is refused the same is still not
+/// subscribed. `refused` is refused its subjects at all three servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_refused_again_on_its_next_connection_is_still_not_subscribed() {
+    let backend = Arc::new(
+        NatsBackend::connect(&cluster_as("refused"))
+            .await
+            .expect("could not reach the test cluster as `refused`"),
+    );
+    let member = Bus::single(
+        "refused",
+        Arc::clone(&backend) as Arc<dyn Backend>,
+        Arc::new(meridian_clock::SystemClock),
+    );
+    for n in 0..2 {
+        let topic = format!("platform.refused.query.held-{n}-{}", mark("refused"));
+        member.serve(&topic, |_| Ok((String::new(), vec![])));
+    }
+    // Asked until the answer is of a connection that stayed while it was
+    // asked: what it says, and how many connections had been made by then.
+    async fn said(member: &Bus, backend: &NatsBackend) -> (String, u64) {
+        for _ in 0..20 {
+            let (before, _) = backend.connection();
+            let said = member.subscribed().await;
+            let Err(BusError::HandlerFailed { detail, .. }) = said else {
+                panic!("subscribed with its subscriptions refused: {said:?}");
+            };
+            if detail.contains("of its subscriptions") && backend.connection().0 == before {
+                return (detail, before);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("never said its subscriptions were refused");
+    }
+    let (first, made) = said(&member, &backend).await;
+    assert!(first.contains("2 of its subscriptions"), "{first}");
+    for _ in 0..3 {
+        made_again(&backend).await;
+        let (again, now) = said(&member, &backend).await;
+        assert!(now > made, "asked on a connection made since");
+        // Two, not four: counted on this connection, from none.
+        assert!(again.contains("2 of its subscriptions"), "{again}");
+    }
 }
 
 /// Two servers of the test broker's three-server cluster.

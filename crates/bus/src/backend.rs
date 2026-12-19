@@ -956,6 +956,40 @@ pub trait Backend: Send + Sync {
         Box::pin(async move { Err(BusError::NoHandler(topic.to_string())) })
     }
 
+    /// Ask whoever serves `topic` for the owner segment `owner` (M5 4.2):
+    /// `g<n>`, `r<n>` or `any`. Defaulted to an unaddressed ask: a backend
+    /// with no wire has one member of everything.
+    fn request_to<'a>(
+        &'a self,
+        topic: &'a str,
+        owner: &'a str,
+        envelope: Envelope,
+        timeout: Duration,
+    ) -> Answer<'a> {
+        let _ = owner;
+        self.request(topic, envelope, timeout)
+    }
+
+    /// Offer `topic` to requests addressed `owner` alone (M5 4.2), one
+    /// member of the queue group `group` and `owner` taking each, until
+    /// [`Backend::leave_owner`]. Defaulted to nothing: an in-process
+    /// backend's router already answers every owner.
+    fn serve_owner(&self, topic: &str, group: &str, owner: &str, handler: Handler) {
+        let _ = (topic, group, owner, handler);
+    }
+
+    /// Stop offering every topic served to `owner`, before what was
+    /// delivered is answered (M5 5.5, the drain).
+    fn leave_owner(&self, owner: &str) {
+        let _ = owner;
+    }
+
+    /// Send as `sender` from now on (M5 4.1): the sender segment of every
+    /// request. Defaulted to nothing: a backend with no wire names none.
+    fn send_as(&self, sender: &str) {
+        let _ = sender;
+    }
+
     /// Ask writer group `group` of whoever serves `topic` (step 3d; the
     /// resilience spec's section 6.7): a write handed to its partition's
     /// owner. Defaulted to an unaddressed ask: a backend with one member of

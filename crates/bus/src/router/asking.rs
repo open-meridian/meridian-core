@@ -1,0 +1,238 @@
+//! The bus as an asker routes and as a member serves by owner (M5 4.2,
+//! 5.2, 5.4): its sender, its owner values, and each request sent to its
+//! owner by the map, re-routed once and held while nobody serves.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use meridian_domain::v1::Envelope;
+
+use super::Bus;
+use crate::backend::{BusError, Handler};
+use crate::routing::{self, Address, Heard, Next, OwnerMap, Retry};
+
+/// The items a request names, in its row's order: an account, a range, the
+/// sender's kept-state range. Given by the asker's caller, which reads its
+/// requests (the sidecar's typed operations); until one is given every
+/// request is addressed `any`.
+pub type ItemsOf = Arc<dyn Fn(&str, &Envelope) -> Vec<String> + Send + Sync>;
+
+/// What the asker's routing holds: its map, and how a request's items are
+/// read.
+#[derive(Clone)]
+pub(super) struct Asking {
+    pub(super) map: Arc<OwnerMap>,
+    pub(super) items_of: ItemsOf,
+}
+
+impl Bus {
+    /// Send as `sender` from now on (M5 4.1): the component's name where
+    /// its credential is the runtime's shared one (Q2, condition 1), else
+    /// the credential's user, which the bus takes from its URL by itself.
+    pub fn send_as(&self, sender: &str) -> Result<(), String> {
+        if !routing::is_sender(sender) {
+            return Err(format!("{sender:?} cannot stand as a sender segment"));
+        }
+        for backend in self.backends.values() {
+            backend.send_as(sender);
+        }
+        Ok(())
+    }
+
+    /// Serve every topic served here that `serves` names to requests
+    /// addressed `owner` too (M5 4.2): `g<n>` once the seat's eager raise is
+    /// done, `r<n>` for a member serving reads from group n's database. Each
+    /// in a queue group of that owner's own, so one member answers it.
+    pub fn serve_owner(&self, owner: &str, serves: impl Fn(&str) -> bool) -> Result<(), String> {
+        if !routing::is_owner(owner) {
+            return Err(format!("{owner:?} cannot stand as an owner segment"));
+        }
+        let handlers: Vec<(String, Handler)> = self
+            .handlers
+            .read()
+            .expect("handler lock poisoned")
+            .iter()
+            .filter(|(topic, _)| routing::takes_tail(topic) && serves(topic))
+            .map(|(topic, handler)| (topic.clone(), Arc::clone(handler)))
+            .collect();
+        for (topic, handler) in handlers {
+            self.backend_for(&topic)
+                .serve_owner(&topic, &self.instance_id, owner, handler);
+        }
+        Ok(())
+    }
+
+    /// Stop serving requests addressed `owner`, first, before what was
+    /// delivered is answered (M5 5.5: letting a seat go is a drain).
+    pub fn leave_owner(&self, owner: &str) {
+        for backend in self.backends.values() {
+            backend.leave_owner(owner);
+        }
+    }
+
+    /// Route each request this bus asks by `map` (M5 5.1, 5.2), its items
+    /// read by `items_of`. Set once; unset, every request is addressed
+    /// `any`, as before.
+    pub fn route_by(&self, map: Arc<OwnerMap>, items_of: ItemsOf) -> Result<(), String> {
+        self.asking
+            .set(Asking { map, items_of })
+            .map_err(|_| "this bus already routes by a map".to_string())
+    }
+
+    /// Ask `topic` of whoever owns what it names (M5 5.2, 5.4): to the
+    /// owner its map names, the routed token stamped; re-routed once on an
+    /// ownership refusal; held while nobody serves the owner asked, to the
+    /// deadline less `ANSWER_BACK`. Unrouted, or a row the map says nothing
+    /// of, asked of `any`.
+    pub(super) async fn ask_owner(
+        &self,
+        topic: &str,
+        envelope: Envelope,
+        timeout: Duration,
+    ) -> crate::Result<Envelope> {
+        let backend = Arc::clone(self.backend_for(topic));
+        let Some((asking, row)) = self.asking.get().zip(routing::row(topic)) else {
+            return backend.request(topic, envelope, timeout).await;
+        };
+        let items = (asking.items_of)(topic, &envelope);
+        // The item, and whether it is an account: its entry read and
+        // corrected among the map's accounts everywhere after (5.1).
+        let (item, account) = match (row.key, items.first()) {
+            (routing::Key::Control, _) | (routing::Key::AccountElseControl, None) => {
+                ("control".to_string(), false)
+            }
+            (routing::Key::Account | routing::Key::AccountElseControl, Some(account)) => {
+                (account.clone(), true)
+            }
+            // An item the request names: a partition, the sender's range.
+            (routing::Key::Field(_) | routing::Key::SenderInstance, Some(item)) => {
+                (item.clone(), false)
+            }
+            // A row the asker splits or fans out, or names no item:
+            // `any`, the member's split and hand-on answering until the
+            // asker's split and assembly land.
+            _ => (String::new(), false),
+        };
+        let sent = if item.is_empty() {
+            Address::any()
+        } else {
+            routing::address(&asking.map, &row, &item, account)
+        };
+        self.asked_of(
+            &backend,
+            topic,
+            envelope,
+            timeout,
+            &asking.map,
+            &row,
+            (&item, account),
+            sent,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn asked_of(
+        &self,
+        backend: &Arc<dyn crate::Backend>,
+        topic: &str,
+        envelope: Envelope,
+        timeout: Duration,
+        map: &OwnerMap,
+        row: &routing::Row,
+        (item, account): (&str, bool),
+        mut sent: Address,
+    ) -> crate::Result<Envelope> {
+        let mut retry = Retry::default();
+        // One deadline for every attempt: each is given what is left of it,
+        // time spent inside an attempt counted as time spent holding is
+        // (5.4, "the time left travels with each attempt").
+        let deadline = meridian_clock::Deadline::after(timeout);
+        loop {
+            let left = deadline.left();
+            let answered = backend
+                .request_to(topic, &sent.owner, stamped(&envelope, &sent), left)
+                .await;
+            let heard = match &answered {
+                Ok(_) => Heard::Final,
+                Err(BusError::NoHandler(_)) => Heard::NoResponders,
+                Err(BusError::Timeout { .. }) => Heard::NotKnown,
+                Err(BusError::HandlerFailed { detail, .. })
+                    if routing::is_ownership_refusal(detail) =>
+                {
+                    Heard::Ownership(crate::backend::refusal_facts(detail).and_then(|facts| {
+                        match facts.kind {
+                            Some(meridian_pb::v1::refusal_facts::Kind::Ownership(said)) => {
+                                Some(said)
+                            }
+                            _ => None,
+                        }
+                    }))
+                }
+                Err(_) => Heard::Final,
+            };
+            match retry.after(&heard, map, row, item, account, &sent) {
+                Next::Return => return answered,
+                Next::Send(to) => sent = to,
+                // The second ownership refusal, as it came: "not the owner"
+                // and "fenced" each reach the plugin UNAVAILABLE, retry-after
+                // 1, with the reason and the facts (5.3; the sidecar's
+                // refusals table).
+                Next::Unavailable => return answered,
+                Next::Hold => {
+                    // Nothing was delivered: asked again at the interval or
+                    // when the map changes, never past the deadline less
+                    // ANSWER_BACK (5.4).
+                    if routing::HOLD_EVERY > routing::hold_budget(deadline.left()) {
+                        return Err(BusError::HandlerFailed {
+                            topic: topic.to_string(),
+                            detail: crate::backend::refusal_status_retrying(
+                                crate::backend::RefusalStatus::Unavailable,
+                                1,
+                                format!(
+                                    "{topic} was held for {}, whom nobody served before its deadline",
+                                    sent.owner
+                                ),
+                            ),
+                        });
+                    }
+                    tokio::select! {
+                        () = meridian_clock::wait(routing::HOLD_EVERY) => {}
+                        () = map.changed() => {}
+                    }
+                    // Re-addressed only where the map now names a newer
+                    // owner: a re-route followed at an equal token (a
+                    // reader naming its writer) keeps asking where it went.
+                    let sent_token = sent
+                        .routed
+                        .as_ref()
+                        .map(|routed| routing::Token::new(routed.generation, routed.epoch));
+                    if let Some(owner) = map
+                        .owner(row.store, item, account)
+                        .filter(|owner| sent_token.is_none_or(|sent| owner.token > sent))
+                    {
+                        sent = Address {
+                            owner: routing::addressed(row.answerer, &owner),
+                            routed: Some(owner.token.routed(item)),
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The request as sent to `to`: its routed token stamped (M2 section 5
+/// rule 2), on writes as on reads.
+fn stamped(envelope: &Envelope, to: &Address) -> Envelope {
+    let mut envelope = envelope.clone();
+    if let (Some(meta), Some(routed)) = (envelope.meta.as_mut(), to.routed.as_ref()) {
+        meta.routed_tokens.retain(|held| held.item != routed.item);
+        meta.routed_tokens.push(routed.clone());
+    }
+    envelope
+}
+
+#[cfg(test)]
+#[path = "asking_tests.rs"]
+mod tests;

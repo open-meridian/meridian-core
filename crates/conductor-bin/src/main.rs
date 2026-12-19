@@ -262,6 +262,9 @@ fn run() -> Result<(), String> {
     meridian_member::serve_metrics();
     on_runtime(async {
         let bus = bus_from_env(&instance_id).await?;
+        // Its requests' sender segment is its component's name: the runtime's
+        // credential is shared by four (M5 4.1; Q2, condition 1).
+        bus.send_as("conductor")?;
         // Told to stop, heard from here on: while it stands by, while it
         // waits for its migrate's stamp, and while it serves. Before, a
         // signal in either wait killed it where it stood (review-245-r6

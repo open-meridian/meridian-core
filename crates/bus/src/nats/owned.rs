@@ -1,0 +1,120 @@
+//! What a member of a store serves by owner value, and the name it sends
+//! as (M5 4.1, 4.2): its request subscriptions to `g<n>` and `r<n>`, each in
+//! a queue group of its own, and the sender segment its requests carry.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+use tokio::sync::watch;
+
+/// The sender a client presents where its URL names no user: a development
+/// broker with no authorization, where no grant reads it.
+const NO_USER: &str = "anonymous";
+
+pub(super) struct Owned {
+    /// Its sender segment: the credential's user name, or for the four
+    /// components sharing the runtime's credential, the component's
+    /// ([`crate::Bus::send_as`]; Q2, condition 1).
+    sender: Arc<RwLock<String>>,
+    /// Each owner value served, and what tells each of its subscriptions to
+    /// leave it.
+    leaving: Mutex<HashMap<String, Vec<watch::Sender<bool>>>>,
+}
+
+impl Owned {
+    pub(super) fn new(url: &str) -> Self {
+        Self {
+            sender: Arc::new(RwLock::new(
+                user_in(url).unwrap_or_else(|| NO_USER.to_string()),
+            )),
+            leaving: Mutex::default(),
+        }
+    }
+
+    pub(super) fn sender(&self) -> String {
+        self.sender.read().expect("sender poisoned").clone()
+    }
+
+    /// The same, read when it is used: a member told its name after it
+    /// offered a topic sends as that name from then on.
+    pub(super) fn sender_now(&self) -> Arc<RwLock<String>> {
+        Arc::clone(&self.sender)
+    }
+
+    pub(super) fn send_as(&self, sender: &str) {
+        *self.sender.write().expect("sender poisoned") = sender.to_string();
+    }
+
+    /// What tells one new subscription to `owner` to leave it.
+    pub(super) fn serving(&self, owner: &str) -> watch::Receiver<bool> {
+        let (tell, told) = watch::channel(false);
+        self.leaving
+            .lock()
+            .expect("owners poisoned")
+            .entry(owner.to_string())
+            .or_default()
+            .push(tell);
+        told
+    }
+
+    /// Tell every subscription to `owner` to leave it: what a writer does
+    /// first when it lets its seat go (5.5, the drain).
+    pub(super) fn leave(&self, owner: &str) {
+        let told = self
+            .leaving
+            .lock()
+            .expect("owners poisoned")
+            .remove(owner)
+            .unwrap_or_default();
+        for tell in told {
+            let _ = tell.send(true);
+        }
+    }
+}
+
+/// What a subscription that is never told to leave watches: its sender
+/// gone, it hears nothing more.
+pub(super) fn staying() -> watch::Receiver<bool> {
+    watch::channel(false).1
+}
+
+/// The user a broker URL names, `nats://user:password@host`.
+fn user_in(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let (credential, _) = rest.rsplit_once('@')?;
+    let user = credential
+        .split_once(':')
+        .map_or(credential, |(user, _)| user);
+    (!user.is_empty()).then(|| user.to_string())
+}
+
+#[cfg(test)]
+mod owned_tests {
+    use super::*;
+
+    #[test]
+    fn a_client_sends_as_its_credentials_user_until_told_its_component() {
+        let owned = Owned::new("nats://runtime:pw@b-0.m:4222,b-1.m:4222");
+        assert_eq!(owned.sender(), "runtime");
+        owned.send_as("lake");
+        assert_eq!(owned.sender(), "lake");
+        assert_eq!(Owned::new("nats://127.0.0.1:4222").sender(), NO_USER);
+        assert_eq!(Owned::new("nats://tests@nats:4222").sender(), "tests");
+    }
+
+    #[test]
+    fn leaving_an_owner_tells_each_of_its_subscriptions_and_no_other() {
+        let owned = Owned::new("nats://a:b@c");
+        let (g1_a, g1_b, r1) = (
+            owned.serving("g1"),
+            owned.serving("g1"),
+            owned.serving("r1"),
+        );
+        owned.leave("g1");
+        assert!(*g1_a.borrow() && *g1_b.borrow());
+        assert!(!*r1.borrow());
+        // Served again after a raise: a fresh subscription, not yet left.
+        let again = owned.serving("g1");
+        assert!(!*again.borrow());
+    }
+}

@@ -18,6 +18,10 @@ v32	crates/bus/src/owners.rs	removed by contract 31's row 24; v32 item 3 deletes
 v32	crates/bus/src/router.rs	[`crate::inbox::asked_by`]).
 v32	crates/bus/src/router.rs	a lake write that committed and was never acknowledged, sent again on a new incarnation's chain, leaves a second version of the same values, until v32 item 5's sameness (decision 8) leaves one version for each kind it covers (M4 3.2)
 v32	crates/bus/src/router.rs	past the history depth and reader count at which the commit-curve bench first met the lock shortage, a caller is answered overloaded here and a retry can't succeed, until v32 item 2's stage 2 closes the lake's recorded statement gaps (M4 section 2, row e)
+v32	crates/bus/src/routing.rs	a member answers a request without reading its sender segment, its scope taken from what the envelope says rather than the credential that published it, until B3's check of the sender (M5 3.4: the sender, then its grant, then ownership) lands; B2 and B3 reach main with no release and no dev upgrade between (Q2, condition 4)
+v32	crates/bus/src/routing.rs	an item the map holds no entry for is addressed `any`, served with the hand-on, until part 3 serves the map and an account is looked up on a miss (M5 5.1)
+v32	crates/bus/src/routing.rs	an ownership refusal is followed on what the map already holds, without first reading the map where the answer's map position is above the map's own (M5 5.4 rows 3 and 4), until part 3 serves the map
+v32	crates/bus/src/routing.rs	the asker reads `r<n>` off the entry's `g<n>`, where M5 4.2 says an asker never parses a segment; until the map carries a read segment beside the writer's (part 2a's question 2)
 v32	crates/bus/src/write_ahead.rs	
 v32	crates/bus/src/write_ahead.rs	
 v32	crates/bus/src/write_ahead.rs	
@@ -90,6 +94,8 @@ v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's wri
 v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's write path and this guard with it.
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
+v32	crates/member/src/broker.rs	the four read-changes askers of contract 32 row 32 are granted from this list, by hand, until core's pin carries the row's publisher cells; deleted by that re-pin, inside v32
+v32	crates/member/src/broker.rs	the runtime's shared credential may send a request under any of its four components' sender segments (lake, bor, conductor, street), so a store's sender check does not hold between those four, and it may name any client and scope on the analytics relay, until v32.8 splits the credential (M5 3.2)
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
@@ -126,6 +132,7 @@ v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its
 v33	deploy/chart/templates/backup.yaml	with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10) */}}
 v33	deploy/chart/templates/database.yaml	the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10) */}}
 v33	deploy/chart/templates/preflight-job.yaml	the launched plugins' sidecars (review-core-2c, finding
+v33	e2e/cluster/rollout.py	across the bus's grammar change (four-token request subjects to six) the rollback arms hold each pod that is not ready to a schema ahead of it or to the upgraded broker having refused its subscriptions, by its log, restart nothing and assert nothing served while rolled back, until v33 item 3 has `meridian rollback-deployment` name or restart a member the broker refused
 v33	e2e/cluster/rollout.py	the rollback arms excuse the book's workload (bor, and its readers') when the checkout carries a book migration
 v33	e2e/cluster/rollout.py	the rollback arms excuse the conductor's workload, and the dashboard waiting on it, when the checkout carries a config migration
 v33	e2e/cluster/rollout.py	the rollback arms excuse the dashboard's workload when the checkout carries a dashboard migration

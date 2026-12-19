@@ -304,6 +304,9 @@ fn run() -> Result<(), String> {
             (bounds.latest_bytes + bounds.listings_bytes + meridian_lake::pages::MOST_BYTES) as u64,
         )?;
         let bus = bus_from_env(&instance_id).await?;
+        // Its requests' sender segment is its component's name: the runtime's
+        // credential is shared by four (M5 4.1; Q2, condition 1).
+        bus.send_as("lake")?;
         // The revision this member runs, said in the lake's database 0 for
         // as long as it runs, whatever its mode (step 3d; `lake_member`,
         // ruled 2026-11-15): what the control group's sweep waits on before

@@ -173,8 +173,15 @@ pub fn configuration(
     let mut admitted = users(contract, chart)?;
     let mut instances = chart.to_vec();
     let mut left_out = Vec::new();
+    let releases = releases(chart);
     for plugin in launched {
         let id = &plugin.instance_id;
+        if is_reserved(contract, &releases, id) {
+            left_out.push(format!(
+                "{id} is a name the deployment's own components send under"
+            ));
+            continue;
+        }
         if admitted.iter().any(|user| &user.user == id) {
             left_out.push(format!("{id} is already one of the chart's instances"));
             continue;
@@ -195,6 +202,53 @@ pub fn configuration(
     // runtime, and by each core credential serving a request it may send.
     answer_grants(contract, &instances, &mut admitted);
     Ok((rendered(header, &admitted), left_out))
+}
+
+/// The releases the chart's component instances are named under:
+/// `<release>-<component>`.
+fn releases(chart: &[Instance]) -> Vec<String> {
+    chart
+        .iter()
+        .filter_map(|instance| match instance {
+            Instance::Component {
+                instance_id,
+                component,
+            } => instance_id
+                .strip_suffix(component.as_str())
+                .and_then(|release| release.strip_suffix('-'))
+                .filter(|release| !release.is_empty())
+                .map(String::from),
+            Instance::Plugin { .. } => None,
+        })
+        .collect()
+}
+
+/// Whether `id` is a name the deployment's own components send under, so
+/// never a launched plugin's (M5 3.2, T22: "the broker's configuration
+/// process mints nothing for one", the broker, not the launcher, being the
+/// boundary): a component's name, the runtime's and the book's,
+/// `<release>-<component>` and `<component>-<n>`. The launcher refuses the
+/// same names (meridian-config's `is_reserved`).
+fn is_reserved(contract: &meridian_grants::Contract, releases: &[String], id: &str) -> bool {
+    use meridian_grants::broker_tables as tables;
+    let component = |name: &str| {
+        contract.is_component(name)
+            || tables::RUNTIME_COMPONENTS.contains(&name)
+            || tables::OWN_CREDENTIAL.contains(&name)
+    };
+    if id == tables::RUNTIME_CREDENTIAL || id == "book" || component(id) {
+        return true;
+    }
+    if releases.iter().any(|release| {
+        id.strip_prefix(release.as_str())
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(component)
+    }) {
+        return true;
+    }
+    id.rsplit_once('-').is_some_and(|(head, tail)| {
+        !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && component(head)
+    })
 }
 
 /// The bcrypt cost a launched plugin's password is hashed at: bcrypt's

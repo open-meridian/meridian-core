@@ -71,6 +71,7 @@ pub mod constants;
 pub mod inbox;
 pub mod owners;
 pub mod read_after;
+pub mod routing;
 pub mod topic;
 pub mod write_ahead;
 
@@ -88,7 +89,7 @@ pub use backend::{
 };
 pub use memory::MemoryBackend;
 pub use nats::{header_words, servers_asked, NatsBackend, INTERNAL_TLS_CA};
-pub use router::{caller_of, kind_of, CANCELLED_QUERY};
+pub use router::{caller_of, kind_of, ItemsOf, CANCELLED_QUERY};
 pub use router::{
     calls_by_topic, calls_said, expired_requests, timed, Bus, CallObserver, RouteRule, SendGate,
     Stamp, TimedCall,

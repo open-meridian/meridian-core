@@ -30,6 +30,7 @@ the objects. `rollout.py --self-test` holds the judgment to cases, no
 cluster.
 """
 
+import calendar
 import json
 import os
 import subprocess
@@ -127,6 +128,67 @@ SCHEMAS_SQL = (
 )
 
 
+# A rollback across the bus's grammar change: v31 asks and serves a request
+# on its topic's four tokens, v32 on six (the sender and the routed segment
+# after them; M5 3.1), and neither is granted the other's (M5 7.5). So the
+# rolled-back release's members and the upgraded copies a stalled rollout
+# keeps do not hear each other, and a rolled-back member that subscribed
+# while its broker server was still the upgraded release's was refused, and
+# on that release is never ready again: a race for each pod. Until v33
+# item 3 the rollback arms assert, across this change and no other, that
+# the rollback applies and nothing is lost, hold each pod that is not ready
+# to one of two reasons by what it said, restart nothing, assert nothing
+# served while rolled back, and assert the second upgrade whole (Q80, by
+# consensus; decisions log 2026-12-18, the CTO's option 6).
+# INTERIM(v33): across the bus's grammar change (four-token request subjects to six) the rollback arms hold each pod that is not ready to a schema ahead of it or to the upgraded broker having refused its subscriptions, by its log, restart nothing and assert nothing served while rolled back, until v33 item 3 has `meridian rollback-deployment` name or restart a member the broker refused
+# What a member says, once for each, as the broker refuses a subscription
+# of its (crates/bus/src/nats.rs): on the release before this checkout it
+# then never says it serves.
+BROKER_REFUSED = "the broker refused a subscription"
+# The second reason, as the arms say it.
+REFUSED_BY_THE_UPGRADED_BROKER = "refused by the upgraded broker before its server was rolled back"
+
+
+def request_topics(contract):
+    """Each topic the contract's topics.json (as read) gives the subject
+    form `request`."""
+    return sorted({row["topic"] for row in contract.get("rows", []) if row.get("subject_form") == "request"})
+
+
+def granted_whole(permissions, topics):
+    """Those of `topics` a broker's permissions (its configuration's text)
+    name as a whole subject, nothing after the topic: the four-token
+    grammar's grants."""
+    return [topic for topic in topics if f'"{topic}"' in permissions]
+
+
+CHECKOUT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def rolls_back_across_the_grammar(published):
+    """Whether a rollback from this checkout onto a release whose broker
+    runs with `published` (a server's configuration, as it wrote it at its
+    start) crosses the bus's grammar change, and what was read, counts
+    alone: this checkout's request topics (deploy/contract/topics.json)
+    against the published broker's permissions and this checkout's own
+    (deploy/nats/permissions.conf, what its broker generates)."""
+    with open(os.path.join(CHECKOUT, "deploy", "contract", "topics.json"), encoding="utf-8") as contract:
+        topics = request_topics(json.load(contract))
+    with open(os.path.join(CHECKOUT, "deploy", "nats", "permissions.conf"), encoding="utf-8") as generated:
+        ours = generated.read()
+    return crosses_the_grammar(published, ours, topics), (
+        f"of {len(topics)} request topics the published broker grants {len(granted_whole(published, topics))} on "
+        f"four tokens, this checkout's {len(granted_whole(ours, topics))}")
+
+
+def crosses_the_grammar(published, ours, topics):
+    """Whether a rollback from a release whose broker's permissions are
+    `ours` onto one whose are `published` crosses the bus's grammar change:
+    the published one grants a request topic whole and ours grants none so.
+    Never where the published broker's were not read."""
+    return bool(granted_whole(published, topics)) and not granted_whole(ours, topics)
+
+
 def migration_table(store):
     """The table a store's migrations are recorded in: `<store>_schema_migration`,
     or the street store's `schema_migration` (UNPREFIXED)."""
@@ -208,7 +270,7 @@ def none_serving(moved, deployments, ruled=None):
                   and not left_by_a_stalled_rollout(d)[0])
 
 
-def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=None):
+def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=None, across=False):
     """Why a release rolled back across the migrations of `moved` (stores,
     each in the ruled map, RULED_AHEAD unless `ruled`) is not in the state
     ruled for it; nothing when it is. From its Deployments, StatefulSets and
@@ -231,7 +293,17 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
       never restarted, none saying SCHEMA_AHEAD -- its own schema did not
       move, and it did not refuse.
 
-    With nothing moved it is `unfinished`."""
+    With nothing moved it is `unfinished`.
+
+    `across` the bus's grammar change (BROKER_REFUSED's note), every other
+    Deployment is rolled out or held to why it is not, pod by pod: each of
+    its pods that is not ready is the rolled-back release's, Running, and
+    said BROKER_REFUSED in this run of its container. One that waits on a
+    component (WAITS_ON) no rolled-back copy of which is ready is held as a
+    waiting one is: Running, never restarted, not saying SCHEMA_AHEAD. A
+    pod not ready for any other reason, or on the upgraded release, is
+    named; so is a Deployment still rolling with no pod to say why. The
+    moved stores' workloads and the StatefulSets are held as before."""
     ruled = RULED_AHEAD if ruled is None else ruled
     if not_ruled(moved, ruled):
         raise ValueError(f"a rollback across a migration of {', '.join(not_ruled(moved, ruled))} is not ruled")
@@ -251,6 +323,27 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
         containers = pod.get("status", {}).get("containerStatuses") or []
         return ([c[state]["terminated"].get("exitCode") for c in containers for state in ("state", "lastState")
                  if "terminated" in (c.get(state) or {})], sum(c.get("restartCount", 0) for c in containers))
+
+    def held_to_a_reason(own, waits):
+        still = unfinished([own], [])
+        unready = [p for p in live(component(own)) if not pod_ready(p)]
+        if not still or not unready:
+            return still
+        faults = []
+        for pod in unready:
+            who, (exits, restarts) = pod["metadata"]["name"], ended(pod)
+            if on_ours(pod) or pod.get("status", {}).get("phase") != "Running":
+                faults.append(f"{who}: not ready, {pod.get('status', {}).get('phase')}, on the "
+                              f"{'upgraded' if on_ours(pod) else 'rolled-back'} release; only a Running pod of the "
+                              f"rolled-back release is held to a reason")
+            elif waits and (restarts or exits or SCHEMA_AHEAD in said.get(who, "")):
+                faults.append(f"{who}: restarted {restarts} times, ended with {exits or 'no exit'}; up, not ready "
+                              f"and never restarted wanted while no rolled-back copy of the {', '.join(waits)} "
+                              f"is ready")
+            elif not waits and BROKER_REFUSED not in said.get(who, ""):
+                faults.append(f"{who}: not ready, and it has not said \"{BROKER_REFUSED}\": neither a schema "
+                              f"ahead of it nor {REFUSED_BY_THE_UPGRADED_BROKER}")
+        return faults
     left, waiting = [], set()
     readers = {workload + READER for workload in excused} & {component(d) for d in deployments}
     for workload in sorted(excused | readers):
@@ -283,11 +376,19 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
                             f"restart wanted")
             elif SCHEMA_AHEAD not in said.get(pod, ""):
                 left.append(f"{pod}: ended with exit 1, not saying its schema is \"{SCHEMA_AHEAD}\"")
-    left[:0] = unfinished([d for d in deployments if component(d) not in excused | readers | waiting], statefulsets)
+    if across:
+        waiting = {waits for workload, each in WAITS_ON.items() for waits in each
+                   if not any(pod_ready(p) and not on_ours(p) for p in live(workload))} - excused
+    others = [d for d in deployments if component(d) not in excused | readers | waiting]
+    left[:0] = (unfinished([], statefulsets) + [why for own in others for why in held_to_a_reason(own, ())]
+                if across else unfinished(others, statefulsets))
     for workload in sorted(waiting):
         own = [d for d in deployments if component(d) == workload]
         if len(own) != 1:
             left.append(f"{workload}: {len(own)} Deployments of it, one wanted")
+            continue
+        if across:
+            left += held_to_a_reason(own[0], sorted(w for w, each in WAITS_ON.items() if workload in each))
             continue
         name = own[0]["metadata"]["name"]
         if own[0]["metadata"].get("generation", 0) > own[0].get("status", {}).get("observedGeneration", 0):
@@ -368,7 +469,7 @@ def excusing(statefulsets, excused):
     return [item for item in statefulsets if item["metadata"]["name"] not in excused]
 
 
-def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.run):
+def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.run, across=False):
     """A rolled-back release as its cluster holds it now: what of it has not
     rolled out (`unfinished`), why it is not refused as ruled across the
     migrations of `moved` (`refused_as_ruled`), and what each pod of a moved
@@ -377,7 +478,12 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
     (`excusing`): the names given, never the moved stores' workloads (until
     2026-12-12 these replaced them, and the ha arm's broker set was waited
     for across NATS's one-way step). RuntimeError where the cluster does not
-    answer; `run` is how kubectl is run."""
+    answer; `run` is how kubectl is run.
+
+    `across` the bus's grammar change, every other pod of the rolled-back
+    release that is not ready is read too: what this run of its container
+    said, whole, kept as its lines saying BROKER_REFUSED or SCHEMA_AHEAD
+    (the first three) and its last forty."""
     def asked(*args):
         done = run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True,
                               errors="replace")
@@ -398,9 +504,16 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
             said[name] = "".join(run(
                 ["kubectl", "--namespace", namespace, "logs", name, "--all-containers", "--tail=40", *which],
                 capture_output=True, text=True, errors="replace").stdout for which in (["--previous"], []))
+        elif across and workload and not pod_ready(pod) and not pod["metadata"].get("deletionTimestamp") \
+                and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]:
+            lines = run(["kubectl", "--namespace", namespace, "logs", pod["metadata"]["name"], "--all-containers"],
+                        capture_output=True, text=True, errors="replace").stdout.splitlines()
+            named = [line for line in lines[:-40] if BROKER_REFUSED in line or SCHEMA_AHEAD in line][:3]
+            said[pod["metadata"]["name"]] = "\n".join(named + lines[-40:])
     statefulsets = excusing(items["statefulsets"], excused)
     return (unfinished(items["deployments"], statefulsets),
-            refused_as_ruled(moved, items["deployments"], statefulsets, items["pods"], ours, said), said)
+            refused_as_ruled(moved, items["deployments"], statefulsets, items["pods"], ours, said, across=across),
+            said)
 
 
 # The generation floor (v32 item 1; the chart's generation-floor.yaml): a
@@ -660,34 +773,39 @@ def floor_asked(namespace, full, write=False, run=subprocess.run):
 
 
 def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep,
-                     excused=()):
+                     excused=(), across=False):
     """A rollback waited for, within `seconds`, until every workload of the
     release has rolled out or, across the migrations of `moved`, it is
     refused as ruled; read once where `seconds` is 0. The StatefulSets
     named in `excused` are not waited for. Answers which ("rolled out",
     "refused as ruled", or "" for neither), what was left at the last look,
-    and what the refused pods said."""
+    and what the refused pods said. `across` the bus's grammar change it is
+    refused as ruled where each pod not ready is held to its reason, a
+    migration moved or none."""
     left, said = ["not read"], {}
     for look in range(max(1, seconds // every)):
         if look:
             sleep(every)
         try:
-            whole, ruled, said = read(namespace, release, moved, ours, excused)
+            whole, ruled, said = read(namespace, release, moved, ours, excused, **({"across": True} if across else {}))
         except (RuntimeError, ValueError, KeyError) as failed:
             left = [str(failed)[:200]]
             continue
         if not whole:
             return "rolled out", [], said
-        if moved and not ruled:
+        if (moved or across) and not ruled:
             return "refused as ruled", whole, said
-        left = ruled if moved else whole
+        left = ruled if moved or across else whole
     return "", left, said
 
 
 def refusal_said(said):
-    """Each refused pod's line saying SCHEMA_AHEAD, `pod: line`, once."""
+    """Each refused pod's line saying SCHEMA_AHEAD, `pod: line`, once, and
+    the first of each pod's saying BROKER_REFUSED."""
     return sorted({f"{pod}: {line.strip()[:300]}" for pod, lines in said.items() for line in lines.splitlines()
-                   if SCHEMA_AHEAD in line})
+                   if SCHEMA_AHEAD in line}
+                  | {f"{pod}: {next(line for line in lines.splitlines() if BROKER_REFUSED in line).strip()[:300]}"
+                     for pod, lines in said.items() if BROKER_REFUSED in lines})
 
 
 def waited_only_for(told, names):
@@ -843,6 +961,74 @@ def hook_never_ran(names, pods, events):
 RECREATE = {"type": "Recreate"}
 NO_SURGE = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
 SURGE = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 0}}
+
+
+def ready_at(pod):
+    """When a pod (as the API answers it) last turned Ready, in unix
+    seconds, or None while it is not."""
+    for c in pod.get("status", {}).get("conditions") or []:
+        if c.get("type") == "Ready" and c.get("status") == "True" and c.get("lastTransitionTime"):
+            return calendar.timegm(time.strptime(c["lastTransitionTime"], "%Y-%m-%dT%H:%M:%SZ"))
+    return None
+
+
+def longest_run(times_ms, apart_ms):
+    """The longest run of `times_ms`, each within `apart_ms` of the one
+    before: (when it began, when it ended, how many runs there are), or
+    (None, None, 0) for no times."""
+    best, runs, began, last = (None, None), 0, None, None
+    for at in sorted(times_ms):
+        if last is None or at - last > apart_ms:
+            runs, began = runs + 1, at
+        last = at
+        if best[0] is None or at - began > best[1] - best[0]:
+            best = (began, at)
+    return best[0], best[1], runs
+
+
+def rolled_forward(began, servers, members, unanswered, apart_ms=5000):
+    """An upgrade as it went forward, for the job's log, each time counted
+    in seconds from `began`, the upgrade's start (unix seconds): when the
+    broker's last server turned ready, as the pods now there say (`servers`);
+    when each member did (`members`: each component and its pods); and the
+    stop for serving as callers met it (`unanswered`: each kind of write,
+    the component serving it, and the unix ms of each write not answered
+    since `began`), its longest run. PR 247: new members were ready only
+    once the broker's servers were this release's too, so the stop ends at
+    the first member ready and not at the first seat taken (M2 2.5).
+    Returned as (the lines, the same as a figure)."""
+    def since(at):
+        return "not ready" if at is None else ("ready since before the upgrade began" if at < began
+                                               else f"ready +{round(at - began)}s")
+
+    def named(pods):
+        return ", ".join(f"{p['metadata']['name']} {since(ready_at(p))}" for p in pods) or "no pod running"
+
+    lines, measured = [], {}
+    rolled = [ready_at(p) for p in servers]
+    if servers and None not in rolled:
+        measured["broker_last_server_ready_s"] = round(max(rolled) - began)
+        last = f"its last server ready +{measured['broker_last_server_ready_s']}s after the upgrade began"
+    else:
+        last = "not every server is ready"
+    lines.append(f"the broker: {last} ({named(servers)})")
+    for component, pods in members:
+        turned = [at for at in map(ready_at, pods) if at is not None and at >= began]
+        if turned:
+            measured[f"{component}_first_ready_s"] = round(min(turned) - began)
+        lines.append(f"{component}: {named(pods)}")
+    for kind, component, times_ms in unanswered:
+        first, last, runs = longest_run(times_ms, apart_ms)
+        if first is None:
+            lines.append(f"the stop for serving, {kind} ({component}): every write was answered")
+            measured[f"{component}_stop_s"] = 0
+            continue
+        measured[f"{component}_stop_s"] = round((last - first) / 1000, 1)
+        lines.append(f"the stop for serving, {kind} ({component}): writes not answered from "
+                     f"+{round(first / 1000 - began)}s to +{round(last / 1000 - began)}s, "
+                     f"{measured[f'{component}_stop_s']}s, the longest of {runs} run(s) and "
+                     f"{len(times_ms)} write(s) not answered")
+    return lines, measured
 
 
 def deployment(name, replicas, updated, ready, available=None, total=None, generation=1, observed=1, strategy=None):
