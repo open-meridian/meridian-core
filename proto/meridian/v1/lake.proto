@@ -1610,8 +1610,8 @@ message ListDatasetsReply {
 // under its first.
 message ListDatasetSubjectsRequest {
   string dataset = 1;
-  // `next` from the page before; empty for the first page.
-  string after = 2;
+  // next_cursor from the page before; empty for the first page.
+  string cursor = 2;
   // 1 to 500; 0 for 500.
   uint32 limit = 3;
 }
@@ -1619,7 +1619,7 @@ message ListDatasetSubjectsRequest {
 message ListDatasetSubjectsReply {
   repeated DatasetSubject subjects = 1;
   // Where the next page starts; empty on the last page.
-  string next = 2;
+  string next_cursor = 2;
 }
 
 // A subject a dataset holds, and the data types held for it.
