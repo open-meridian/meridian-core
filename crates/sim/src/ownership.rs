@@ -98,9 +98,13 @@
 //!   reverted record names it holder of a seat whose new holder committed
 //!   under the lost take. M2 does not say an act reads within its seat's
 //!   group (4.1's "makes the group's hot layer exclusive" presumes it).
-//! - A move's target head first made after a restore (the backup taken
-//!   between let-go and the copy) is not stamped by 3a: no row existed. The
-//!   model gives it the copier's generation, epoch 0; M2 names no token.
+//! - N1, ruled 2026-12-18 (3.3, "a head first made"): a head is made at
+//!   (g, 0) from the maker's token, and a store makes one only at or above
+//!   its rows' greatest generation. Its two variants (7.2) are planted. A
+//!   member a restore's stop missed does not ask the record, so reconcile's
+//!   hold does not stop it; the stamp and N1 do.
+//! - AbsentHeadNamed, ruled the same day (4.7 step 5, by row state): with
+//!   N1 the model has no red for it; it stands on "never guessed".
 //! - Between a control-database failover and its 6.4 raise, a member
 //!   serves on the lost tail's assignment (a switch the reverted record
 //!   does not have): an open head where the record does not name it. I10
@@ -170,6 +174,12 @@ pub enum Design {
     /// The held-state check removed: a member trusts a fold it kept (red on
     /// E2).
     NoHeldCheck,
+    /// N1's first variant: a copy makes its target's head at (0, 0), the
+    /// copier's generation compared as N1 says (red on I9).
+    MadeAtZero,
+    /// N1's second: the maker's generation unchecked at the store, with a
+    /// stale maker (red on I9).
+    MakerUnchecked,
     /// Today's pointer-first switch: the target opens under its group's
     /// seat epoch once the source lets go, the record switched after (red on
     /// I1).
@@ -946,18 +956,28 @@ impl Ownership {
                 {
                     return false;
                 }
-                // A head first made after a restore takes the generation the
-                // copy runs under, epoch 0, as 3a's stamp would have (a
-                // reading: M2 names no token for it).
-                let floor = Token {
-                    generation: w.record.generation,
+                // N1 (3.3, "a head first made"): made at (g, 0), g the
+                // generation the record answers the copy under; a store makes
+                // a head only at or above every generation its rows hold.
+                let made = Token {
+                    generation: if design == Design::MadeAtZero {
+                        0
+                    } else {
+                        w.record.generation
+                    },
                     epoch: 0,
                 };
-                let target = &mut w.dbs[db as usize].heads[ii];
+                let target = w.dbs[db as usize].heads[ii];
                 // Within one database the source's row is the target's.
                 if target.state == State::Open || db == a.db {
                     return false;
                 }
+                if target.state == State::Absent && !self.makes(w, db as usize, w.record.generation)
+                {
+                    return false;
+                }
+                let floor = made;
+                let target = &mut w.dbs[db as usize].heads[ii];
                 *target = Head {
                     state: State::LetGo,
                     token: target.token.max(floor),
@@ -1191,6 +1211,21 @@ impl Ownership {
             || (shape.target == Some(counts) && g < counts);
         fits && (!self.amended(Amend::OwnGroupOnly)
             || (g == m % counts && x.seats & !(1 << g) == 0))
+    }
+
+    /// N1's store side (3.3): a head row is made in `db` only under a
+    /// generation at or above the greatest any of its heads holds, compared
+    /// in the making statement; lower is "fenced". A database with no head
+    /// has nothing to compare (open line 10.14; not reachable here: every
+    /// database holds a head from the start).
+    pub(super) fn makes(&self, w: &World, db: usize, generation: u8) -> bool {
+        let top = w.dbs[db]
+            .heads
+            .iter()
+            .filter(|h| h.state != State::Absent)
+            .map(|h| h.token.generation)
+            .max();
+        self.design == Design::MakerUnchecked || top.is_none_or(|g| generation >= g)
     }
 
     /// The mover: a member that believes it holds group 0's seat (4.2).

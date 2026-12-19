@@ -21,7 +21,11 @@ impl Ownership {
             if h.served || h.db != db {
                 continue;
             }
-            if design != Design::NoReconcile && w.unreconciled & (1 << item) != 0 {
+            // Reconcile's hold is the record's answer: a member answered
+            // before a restore, that the restore's stop missed (restore spec
+            // 5.5), does not ask, and only the stamp and N1 fence it.
+            let stale = h.era < w.ghost.era && !w.ghost.raised_on_64;
+            if design != Design::NoReconcile && !stale && w.unreconciled & (1 << item) != 0 {
                 continue;
             }
             // 4.6: not before the item is re-taken under a fresh epoch.
@@ -71,6 +75,13 @@ impl Ownership {
                 let pointer = design == Design::PointerFirst
                     && matches!(row.row, Row::Moving { db: to, .. } if to == db);
                 if !(switched || pointer) {
+                    continue;
+                }
+                // N1: a head first made here, fenced below its database's
+                // greatest generation.
+                if head.state == State::Absent && !self.makes(w, di, h.token.generation) {
+                    w.members[mi].held[item] = None;
+                    changed = true;
                     continue;
                 }
                 let chain = w.dbs[source].heads[item].chain;

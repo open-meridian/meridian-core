@@ -701,17 +701,20 @@ fn reading_i2_before_a_64_raise() {
     );
 }
 
-/// A new reading (candidate amendment, not ruled): the record backed up
-/// after a move's switch and the target's database before its copy; the
-/// restore leaves the target's head absent, so 3a stamps nothing there, and
-/// reconcile (4.7 step 5, as A5 too: no open head anywhere) passes the
-/// item. A member still holding its old-generation token opens the head
-/// from the let-go source and commits: red on I9 as written.
+/// AbsentHeadNamed, ruled 2026-12-18 (4.7 step 5's fourth bullet) and
+/// re-seated after N1 as the ruling says. The record backed up after a
+/// move's switch and the target's database before its copy leave the named
+/// head absent at the restore. Before N1, a member the restore's stop missed
+/// made that head under its old token and committed: red on I9 (the
+/// `MakerUnchecked` run below). With N1 the store fences it, and with the
+/// amendment off an honest owner opens the head from the let-go copy with
+/// its chain: no invariant is red. The amendment stands on "never guessed";
+/// the model has no red for it.
 #[test]
-fn reading_i9_on_a_head_absent_at_a_restore() {
-    reading(
+fn an_absent_head_is_fenced_by_n1_not_by_reconcile() {
+    planted_by(
+        Design::MakerUnchecked,
         restore(),
-        Amend::AbsentHeadNamed,
         "I9 the generation",
         &[
             "Intent",
@@ -723,6 +726,23 @@ fn reading_i9_on_a_head_absent_at_a_restore() {
             "Serve",
             "Commit",
         ],
+    );
+    let checker = run(
+        Design::Record,
+        restore(),
+        Amend::all() & !Amend::AbsentHeadNamed.bit(),
+        None,
+    );
+    let red: Vec<_> = checker
+        .discoveries()
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with("witness"))
+        .map(|(name, path)| format!("{name}: {}", trace(&path.into_actions())))
+        .collect();
+    assert!(
+        red.is_empty(),
+        "red without AbsentHeadNamed: a reading again\n{}",
+        red.join("\n")
     );
 }
 
@@ -966,5 +986,32 @@ fn no_held_state_check_folds_forward() {
         one_group(timeline_retake()),
         "3.3 never folded forward",
         &["NewTimeline", "Commit"],
+    );
+}
+
+/// N1's first variant (7.2): a move's target made by a copy after a
+/// restore at (0, 0), not (g', 0), and switched again: a member answered
+/// before the restore (it learned the switch the restore cut away) opens it
+/// under its old token and commits.
+#[test]
+fn a_head_made_at_zero_is_red() {
+    planted_by(
+        Design::MadeAtZero,
+        restore(),
+        "I9 the generation",
+        &["Restore", "Copy", "Commit"],
+    );
+}
+
+/// N1's second variant (7.2): the store makes a head under any generation;
+/// a member the restore's stop missed makes the absent target's head under
+/// its old token and commits.
+#[test]
+fn the_makers_generation_unchecked_is_red() {
+    planted_by(
+        Design::MakerUnchecked,
+        restore(),
+        "I9 the generation",
+        &["Restore", "Serve", "Commit"],
     );
 }

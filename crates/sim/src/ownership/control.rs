@@ -78,9 +78,12 @@ impl Ownership {
             return false;
         }
         let named = w.dbs[w.record.place(ii)].heads[ii];
-        let absent = named.state == State::Absent
-            && w.dbs.iter().any(|d| d.heads[ii].state != State::Absent);
         let row = w.record.items[ii];
+        // AbsentHeadNamed (4.7 step 5's fourth bullet, by row state): an
+        // open row's named head absent while another database holds one; a
+        // moving row's source absent. An absent target passes.
+        let absent = named.state == State::Absent
+            && (row.row != Row::Open || w.dbs.iter().any(|d| d.heads[ii].state != State::Absent));
         let mismatch = if self.amended(Amend::ReconcileByRowState) {
             // The token can't see a lost switch after the raise; the epoch
             // within the old generation and the head's group can (a move

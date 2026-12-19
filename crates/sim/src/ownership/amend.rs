@@ -34,11 +34,11 @@ pub enum Amend {
     /// honest one, takeovers are at most the grants, which follow only a
     /// lapse or a crash.
     TakeoversPerGrant,
-    /// A candidate, not ruled (a reading of this session, for the
-    /// coordinator): at a new generation, an item whose named head is
-    /// absent while another database holds a copy of it is a mismatch,
-    /// named (4.7 step 5). A head absent at a restore is not stamped (3a
-    /// stamps rows), so an old-generation token would open it.
+    /// AbsentHeadNamed (decisions log 2026-12-18, "CONSENSUS"): 4.7 step
+    /// 5's fourth bullet, by row state. An open row whose named head is
+    /// absent while another database holds one is a mismatch, named, never
+    /// re-made; a moving row's source must exist; an absent target passes.
+    /// After N1 the model has no red without it (the test says so).
     AbsentHeadNamed,
     /// A5: 4.7 step 5 by row state. An item passes when no head is open
     /// anywhere but where the record names it; an open head there carries
