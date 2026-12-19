@@ -1006,11 +1006,29 @@ fn reading_e2_on_a_cross_group_act() {
     )));
     // Where the groups share a database, A8 is what keeps E2 green: a
     // member holding both seats decides from the other group's item there.
-    reading(
-        shared(cross_group()),
-        Amend::OwnGroupOnly,
-        E2,
-        &["TakeSeat(0, 1", "Commit(1", "Commit(0"],
+    // Either member can be the one that takes the other's seat: the search
+    // (on many threads) finds either mirror first.
+    let shared_scope = shared(cross_group());
+    let checker = run(
+        Design::Record,
+        shared_scope,
+        Amend::all() & !Amend::OwnGroupOnly.bit(),
+        Some(E2),
+    );
+    let path = checker.discovery(E2).unwrap_or_else(|| {
+        panic!(
+            "{E2} holds in {} without OwnGroupOnly: strike the reading",
+            shared_scope.name
+        )
+    });
+    let actions = path.into_actions();
+    eprintln!("reading OwnGroupOnly, {E2}: {}", trace(&actions));
+    assert!(
+        shown(&actions, &["TakeSeat(0, 1", "Commit(1", "Commit(0"])
+            || shown(&actions, &["TakeSeat(1, 0", "Commit(0", "Commit(1"]),
+        "{E2} red in {} without OwnGroupOnly, but not by a cross-group act: {}",
+        shared_scope.name,
+        trace(&actions)
     );
     // Exhaustive (11.8M unique states): wide only.
     if !wide() {
