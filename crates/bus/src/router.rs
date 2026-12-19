@@ -182,8 +182,8 @@ fn expired(topic: &str, caller: &str) -> String {
 /// `handler` on the blocking pool within its reservation; refused for load,
 /// with its retry-after, where it waited its while (section 10a).
 ///
-/// `asker` is the credential whose inbox it is answered on, where it came
-/// by the broker (INTERIM(v32): [`crate::inbox::asked_by`]).
+/// `asker` is who asked it, as the sender check read its subject (M5 3.4),
+/// given to its handler through [`crate::sender::verified`].
 ///
 /// Its answer, and whether the shed line cancelled it while it ran (section
 /// 10a's last line).
@@ -192,7 +192,7 @@ pub(crate) async fn admitted(
     envelope: Envelope,
     handler: Handler,
     deadline: Option<std::time::Instant>,
-    asker: Option<String>,
+    asker: crate::sender::Verified,
 ) -> (
     std::result::Result<HandlerReply, tokio::task::JoinError>,
     bool,
@@ -233,7 +233,7 @@ pub(crate) async fn admitted(
             let reservation = meridian_budget::Handle::clone(&admitted.reservation);
             let answered = tokio::task::spawn_blocking(move || {
                 admitted.within(|| {
-                    crate::inbox::within_asker(asker, || {
+                    crate::sender::within(asker, || {
                         crate::read_after::within_deadline(deadline, || handler(envelope))
                     })
                 })
@@ -1351,7 +1351,7 @@ mod expired_tests {
             Envelope::default(),
             handler,
             Some(gone),
-            None,
+            crate::sender::Verified::Here,
         )
         .await
         .0

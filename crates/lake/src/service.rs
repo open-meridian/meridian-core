@@ -6080,11 +6080,10 @@ impl Lake {
         until: std::time::Instant,
     ) -> Result<meridian_domain::v1::ShardTookOver, String> {
         let meta = envelope.meta.clone().unwrap_or_default();
-        // INTERIM(v32): sent by the instance's own credential -- the owner
-        // of the inbox the take is answered on -- or refused before anything
-        // is numbered (v31a, item 3; the access audit's mismatch 1). Deleted
-        // when v32 binds the sender at the broker by the request's subject.
-        if !meridian_bus::inbox::asked_as(&meta.publisher_instance_id) {
+        // Sent by the instance's own credential -- its subject's sender
+        // segment, the broker's to bind (M5 3.4) -- or refused before
+        // anything is numbered (v31a, item 3; the access audit's mismatch 1).
+        if !meridian_bus::sender::sent_by(&meta.publisher_instance_id) {
             // The envelope's sender (M5 3.4 step 2), named as config's
             // same check names it; the request's `instance` is the next.
             return Err(meridian_bus::refusal_naming(

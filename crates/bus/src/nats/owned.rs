@@ -78,6 +78,13 @@ pub(super) fn staying() -> watch::Receiver<bool> {
     watch::channel(false).1
 }
 
+/// Whether a client sending as `sender` presents a credential: on a
+/// development broker with no authorization nothing binds a sender, and a
+/// client makes its inboxes under a random token (M5 3.4, step 3).
+pub(super) fn bound(sender: &str) -> bool {
+    sender != NO_USER
+}
+
 /// The user a broker URL names, `nats://user:password@host`.
 fn user_in(url: &str) -> Option<String> {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);

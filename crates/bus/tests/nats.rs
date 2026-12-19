@@ -1511,11 +1511,11 @@ async fn an_answer_reaches_its_caller_on_the_callers_own_inbox() {
     assert_eq!(payload, format!("{tag}:mine").into_bytes());
 }
 
-/// v31a, item 3 (INTERIM(v32)): a handler knows which credential asked, as
-/// the owner of the inbox its answer goes to -- whatever sender the request
-/// names, which its sidecar sets.
+/// M5 3.4 (steps 1 and 7): a handler knows which credential asked, by the
+/// sender segment of the subject it was delivered on, which the broker
+/// binds -- whatever sender the bus or the request names.
 #[tokio::test]
-async fn a_handler_knows_the_credential_that_asked_by_its_inbox() {
+async fn a_handler_knows_the_credential_that_asked_by_its_subject() {
     let asking = Bus::single(
         "custody-test-2",
         Arc::new(as_custody().await),
@@ -1538,9 +1538,11 @@ async fn a_handler_knows_the_credential_that_asked_by_its_inbox() {
     answering.serve(topic, |_| {
         Ok((
             "meridian.test.Asker".to_string(),
-            meridian_bus::inbox::asked_by()
-                .unwrap_or_else(|| "nobody".into())
-                .into_bytes(),
+            match meridian_bus::sender::verified() {
+                meridian_bus::sender::Verified::Sender(sender) => sender.name,
+                other => format!("{other:?}"),
+            }
+            .into_bytes(),
         ))
     });
     settle().await;
@@ -1581,7 +1583,10 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     let topic = "platform.lake.command.take-shard";
     let (told, mut asked) = tokio::sync::mpsc::unbounded_channel();
     answering.serve(topic, move |_| {
-        let _ = told.send(meridian_bus::inbox::asked_by());
+        let _ = told.send(match meridian_bus::sender::verified() {
+            meridian_bus::sender::Verified::Sender(sender) => Some(sender.name),
+            _ => None,
+        });
         Ok(("meridian.test.Taken".to_string(), Vec::new()))
     });
     settle().await;

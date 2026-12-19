@@ -183,12 +183,11 @@ async fn a_take_a_writer_group_does_not_confirm_is_refused_and_another_s_shard_i
 }
 
 /// v31a, item 3 (the access audit's mismatch 1): a take names its own
-/// instance, and its sender is the credential the request's reply inbox is
-/// under; a take sent by another instance's credential, naming this one, is
+/// instance, and its sender is the credential its subject's sender segment
+/// names (M5 3.4); a take sent by another instance's credential, naming this one, is
 /// refused before anything is numbered or raised. It is the envelope's
 /// check (M5 3.4 step 2), so it names `publisher_instance_id`, as config's
 /// does (review-p31b-2 F4).
-/// INTERIM(v32): deleted with the reply-inbox check.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_take_asked_as_another_instance_is_refused_naming_the_envelopes_sender() {
     let (_bus, _zero, _one, lake) = two_groups();
@@ -207,9 +206,11 @@ async fn a_take_asked_as_another_instance_is_refused_naming_the_envelopes_sender
         ..Default::default()
     };
     let forged = tokio::task::spawn_blocking(move || {
-        meridian_bus::inbox::within_asker(Some("feed-2".into()), || {
-            lake.take_shard(request, &envelope)
-        })
+        let feed_2 = meridian_bus::sender::Verified::Sender(meridian_bus::sender::Sender {
+            name: "feed-2".into(),
+            class: meridian_bus::sender::Class::Plugin,
+        });
+        meridian_bus::sender::within(feed_2, || lake.take_shard(request, &envelope))
     })
     .await
     .unwrap();

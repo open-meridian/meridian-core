@@ -1175,6 +1175,7 @@ impl NatsBackend {
         let client = self.client.clone();
         let subject = topic.to_string();
         let served_on = crate::routing::served_subject(topic, owner);
+        let owner = owner.to_string();
         let sender = self.owned.sender_now();
         let group = group.to_string();
         let subscribing = Subscribing::begun(&self.pending, &self.unmade);
@@ -1233,6 +1234,24 @@ impl NatsBackend {
                 // to answer, so there is nothing to do with it here.
                 let Some(reply_to) = message.reply.clone() else {
                     continue;
+                };
+
+                // The sender check (M5 3.4, steps 1, 3 and 4), before anything
+                // else is done with the request: who asked is what its subject
+                // says, and its answer goes to that credential's own inbox.
+                let bound = owned::bound(&sender.read().expect("sender poisoned"));
+                let asked_by = match crate::sender::check(
+                    message.subject.as_str(),
+                    &subject,
+                    &owner,
+                    reply_to.as_str(),
+                    bound,
+                ) {
+                    Ok(verified) => verified,
+                    Err(why) => {
+                        crate::sender::count(why, message.subject.as_str(), &subject);
+                        continue;
+                    }
                 };
 
                 // A hand-off addressed to another writer group (step 3d):
@@ -1348,16 +1367,8 @@ impl NatsBackend {
                             }
                         }
                     }
-                    // INTERIM(v32): who asked, by the inbox its answer goes
-                    // to, which only its credential hears; empty where that
-                    // inbox is no user's (v31a, item 3).
-                    let asker = Some(
-                        crate::inbox::owner(&reply_to)
-                            .unwrap_or_default()
-                            .to_string(),
-                    );
                     let (answered, shed) = crate::router::admitted(
-                        &topic, asked, handler, deadline, asker,
+                        &topic, asked, handler, deadline, asked_by,
                     )
                     .await;
 
