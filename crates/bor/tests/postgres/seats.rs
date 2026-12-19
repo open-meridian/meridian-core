@@ -792,10 +792,16 @@ fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_ser
             break account;
         }
     };
-    // P0 written at home once while every database answers: where its head
-    // is is settled, as a running book's partitions are. An unsettled one
-    // is found by asking every database's head (step 3d's routing), which
-    // a silent database holds up whatever this test's case (the handover).
+    // Placed and acted on: placing it is the act's first need of its item.
+    let acted_in = |partition: &str| loop {
+        let account = unique("ACC-silent");
+        if placement_of(&account, 2) == partition {
+            break Store::place_first(&spread, &account, &account)
+                .and_then(|_| act_once(&spread, &account));
+        }
+    };
+    // P0 written at home once while every database answers, as a running
+    // book's partitions are.
     assert!(Store::adopt(&spread).unwrap() > 0);
     act_once(&spread, &placed_in("P0")).expect("every database answers");
     let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
@@ -814,7 +820,7 @@ fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_ser
         "answered only after {took:?}"
     );
     act_once(&spread, &placed_in("P0")).expect("P0's database answered: served");
-    let refused = act_once(&spread, &placed_in("P1")).expect_err("P1's database is silent");
+    let refused = acted_in("P1").expect_err("P1's database is silent");
     let words = refused.to_string();
     assert!(
         matches!(refused, meridian_bor::store::StoreError::Unavailable(_)),
@@ -830,6 +836,60 @@ fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_ser
         epoch_in(&urls[1], "P1"),
         45,
         "raised where the record names it"
+    );
+}
+
+/// Rows part 4a (A11; 3c's finding 1): an item the record names is written
+/// in the database the record names for it, found without reading any
+/// other database's head. With one database silent, a commit on an item not
+/// yet settled at home commits where the record names an answering
+/// database, and is refused naming the item and the silent database where
+/// it names that one; neither waits on the silent database unnamed. Before,
+/// the book found each partition by reading every database's head, and a
+/// commit at home on one not settled there was refused UNAVAILABLE, the
+/// silent database's head read timed out, the item not named.
+#[test]
+fn a_record_named_item_is_routed_to_its_database_and_a_silent_one_holds_up_no_other() {
+    use meridian_bor::store::placement_of;
+    let (urls, spread) = two_book_databases(2, Some(1000));
+    let placed_in = |partition: &str| loop {
+        let account = unique("ACC-routed");
+        if placement_of(&account, 2) == partition {
+            assert_eq!(
+                Store::place_first(&spread, &account, &account).unwrap(),
+                partition
+            );
+            break account;
+        }
+    };
+    assert!(Store::adopt(&spread).unwrap() > 0);
+    // Taken while every database answers, and placed where the record
+    // names each item; nothing written, so no head yet to find either by.
+    let by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 45)]);
+    assert_eq!(Store::take_over(&spread, &by).unwrap(), 45);
+    let (p0, p1) = (placed_in("P0"), placed_in("P1"));
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(46, &[("P0", 0, 46), ("P1", 1, 46)]);
+    assert_eq!(
+        Store::take_over(&spread, &by).expect("the answering database's items are served"),
+        46
+    );
+    act_once(&spread, &p0).expect("P0's database, which the record names, answers");
+    let refused = act_once(&spread, &p1).expect_err("P1's database is silent");
+    let words = refused.to_string();
+    assert!(
+        words.contains("P1") && words.contains("book database 1"),
+        "{words}"
+    );
+    admin.batch_execute("ROLLBACK").unwrap();
+    act_once(&spread, &p1).expect("served once its database answers");
+    assert_eq!(
+        epoch_in(&urls[1], "P1"),
+        46,
+        "written where the record names it"
     );
 }
 

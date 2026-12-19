@@ -294,6 +294,15 @@ impl Spread {
         if partition == crate::store::CONTROL_PARTITION {
             return 0;
         }
+        // An item the record names: the database it names (A11; rows part
+        // 4a), no head read in any database.
+        if let Some(named) = self
+            .own()
+            .placed_in(partition)
+            .filter(|named| *named < self.count())
+        {
+            return named;
+        }
         let owner = self.groups.owner(partition);
         let home = meridian_changes::databases::of_group(owner, self.count());
         let key = (partition.to_string(), owner);
@@ -349,6 +358,12 @@ impl Spread {
             .lock()
             .expect("settled poisoned")
             .retain(|(held, _)| held != partition);
+        // Where the record named it, a move's pointer may have let it go
+        // there: found by its heads until a move's switch updates the
+        // record (rows part 4).
+        for store in &self.stores {
+            store.unplace(partition);
+        }
     }
 
     /// The database a read naming an account of `partition` is sent to, by
@@ -716,15 +731,21 @@ impl Store for Spread {
             if crate::moves::is_book_open(idempotency_key, &caller.sender) {
                 self.bring_in(account_id, d)?;
             }
-            match store.act_stamped(
-                account_id,
-                message_id,
-                idempotency_key,
-                request,
-                caller,
-                shard,
-                decide,
-            ) {
+            // An item its member does not serve is refused by name before
+            // its database is asked: a silent one is never waited on (E3).
+            let acted = match store.serves(&partition) {
+                Err(why) => Err(StoreError::Unavailable(why)),
+                Ok(()) => store.act_stamped(
+                    account_id,
+                    message_id,
+                    idempotency_key,
+                    request,
+                    caller,
+                    shard,
+                    decide,
+                ),
+            };
+            match acted {
                 // Its own group's partition headed elsewhere: moved home, or
                 // not yet -- routed again.
                 Err(StoreError::NotOwned { partition, group }) if group == self.groups.mine() => {
@@ -881,9 +902,16 @@ impl Store for Spread {
     fn place_first(&self, account_id: &str, key: &str) -> Result<String> {
         // In the database its partition is in, with its journal.
         let partition = crate::store::placement_of(key, self.partition_count());
-        let placed = self
-            .database(self.of(&partition))
-            .place_first(account_id, key)?;
+        let store = self.database(self.of(&partition));
+        // Its item not served (E3): its database raised again, once, and
+        // placed there if it answers; else refused by name, never waited on.
+        if let Err(why) = store.serves(&partition) {
+            if !self.raise_again()? {
+                return Err(StoreError::Unavailable(why));
+            }
+            store.serves(&partition).map_err(StoreError::Unavailable)?;
+        }
+        let placed = store.place_first(account_id, key)?;
         self.own().learn_placement(account_id, &placed);
         Ok(placed)
     }

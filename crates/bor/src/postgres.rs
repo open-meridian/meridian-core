@@ -6527,6 +6527,25 @@ impl PostgresStore {
         self.fence.serve(items);
     }
 
+    /// Whether this store's writer serves `item`
+    /// ([`meridian_changes::Fence::serves`]): asked before a commit touches
+    /// the database, so an item whose database is silent is refused by
+    /// name without waiting on it.
+    pub fn serves(&self, item: &str) -> std::result::Result<(), String> {
+        self.fence.serves(item)
+    }
+
+    /// The database the record named for `item` in the take adopted here
+    /// ([`meridian_changes::Fence::placed_in`]).
+    pub fn placed_in(&self, item: &str) -> Option<u32> {
+        self.fence.placed_in(item)
+    }
+
+    /// `item` found by its heads from here ([`meridian_changes::Fence::unplace`]).
+    pub fn unplace(&self, item: &str) -> bool {
+        self.fence.unplace(item)
+    }
+
     /// This store's database among the book's: its place in the list it
     /// was linked with ([`Self::link_databases`]), 0 where it was linked
     /// with none (one database).
@@ -6880,6 +6899,11 @@ impl PostgresStore {
         };
         if linked.len() < 2 {
             return Ok(false);
+        }
+        // An item the record names: written in the database it names, no
+        // other database's head read (A11; rows part 4a).
+        if let Some(named) = self.fence.placed_in(partition) {
+            return Ok(named != self.database_number());
         }
         let stores: Vec<Arc<PostgresStore>> =
             linked.iter().filter_map(std::sync::Weak::upgrade).collect();

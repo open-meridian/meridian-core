@@ -605,6 +605,11 @@ pub struct Fence {
     /// of a head the take did not reach (3.3). A commit needing one held
     /// here is refused naming it ([`Fence::serves`]).
     unserved: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// The database the record named for each item of the take (M2 2.3,
+    /// A11): where the item is written, found without reading any other
+    /// database's head. An item not here is found by its heads (step 3d's
+    /// routing): a take not answered with its items.
+    placed: std::sync::Mutex<std::collections::BTreeMap<String, u32>>,
     /// Told to stop, and committing nothing more ([`Fence::stop`]).
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -618,6 +623,7 @@ impl Fence {
             }),
             items: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             unserved: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            placed: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -679,12 +685,34 @@ impl Fence {
         items.clear();
         // A take whose raise committed here serves every item it raised.
         self.unserved().clear();
+        let mut placed = self.placed();
+        placed.clear();
         for held in &by.items {
             if held.assigned.token > seat {
                 items.insert(held.item.clone(), held.assigned.token);
             }
+            if let Some(database) = held.assigned.database {
+                placed.insert(held.item.clone(), database);
+            }
         }
         *self.held() = seat;
+    }
+
+    fn placed(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, u32>> {
+        self.placed.lock().unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// The database the record named for `item` in the take this writer
+    /// adopted (A11); none where the take named none for it.
+    pub fn placed_in(&self, item: &str) -> Option<u32> {
+        self.placed().get(item).copied()
+    }
+
+    /// Find `item` by its heads from here: a move between databases let it
+    /// go where the take named it (step 3d's pointer, until a move's switch
+    /// updates the record: rows part 4). Whether one was named.
+    pub fn unplace(&self, item: &str) -> bool {
+        self.placed().remove(item).is_some()
     }
 
     /// The token this writer holds for `item`: the record's answer for it
