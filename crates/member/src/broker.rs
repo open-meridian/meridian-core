@@ -497,7 +497,14 @@ pub fn instance_user(
                      contract does not have"
                 ));
             }
-            let (publish, subscribe) = component_subjects(contract, &[component]);
+            let (mut publish, mut subscribe) = component_subjects(contract, &[component]);
+            // Its component's internal rows, as the `component-instance`
+            // class's internal-rows rule says (contract 32, row 28): a
+            // dashboard replica's own row; the launcher has none.
+            let (internal_published, internal_subscribed) =
+                internal_subjects(&[component.as_str()]);
+            publish.extend(internal_published);
+            subscribe.extend(internal_subscribed);
             (
                 publish,
                 subscribe,
@@ -562,3 +569,7 @@ fn list(subjects: &[String]) -> String {
 #[cfg(test)]
 #[path = "broker/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "broker/rows_32.rs"]
+mod rows_32;

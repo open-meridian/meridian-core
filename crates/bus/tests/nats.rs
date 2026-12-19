@@ -962,6 +962,30 @@ async fn the_runtimes_components_may_only_touch_their_own_topics() {
     );
 }
 
+#[tokio::test]
+async fn the_lake_asks_the_list_of_replacements_on_the_runtimes_credential() {
+    // Contract 32, row 27: the lake joins list-replacements' publishers, and
+    // the right lands on the runtime's shared credential until the
+    // credential split. A broker running the generated permissions admits it.
+    let runtime = NatsBackend::connect(
+        &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
+            .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`."),
+    )
+    .await
+    .expect("could not reach the test broker as the runtime");
+    let listening = backend().await;
+    let asked = "platform.reference.query.list-replacements";
+    let mut heard = listening.subscribe(asked);
+    settle().await;
+
+    let mine = mark("lake-asks-replacements");
+    runtime.publish(asked, envelope(&mine)).unwrap();
+    assert!(
+        arrived(&mut heard, &mine).await,
+        "the runtime's credential was refused list-replacements"
+    );
+}
+
 // ── Each credential's own inboxes ───────────────────────────────────────────
 //
 // v31a, item 2 (the access audit's S1): with `_INBOX.>` on every credential,

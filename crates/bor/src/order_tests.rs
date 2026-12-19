@@ -660,6 +660,39 @@ async fn a_telephoned_order_is_the_oms_s_for_a_user_and_its_venue_order_id_recor
         .is_empty());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recorded_orders_quote_currency_is_refused_until_it_is_served() {
+    // Contract 32, row 17: no field is accepted and dropped. Until its own
+    // build applies the quote currency's checks, a recorded order naming one
+    // is refused naming the field, and nothing is recorded.
+    let w = wired();
+    let mut quoted = telephoned("ALP-55021-893");
+    quoted.quote_currency_instrument_id = "INS-USD".into();
+    let refused = send_from(
+        &w.bus,
+        RECORD_ORDER,
+        "meridian.v1.RecordOrderRequest",
+        &quoted,
+        &person(TRADER),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        status_of(&refused).unwrap().1,
+        vec!["quote_currency_instrument_id".to_string()]
+    );
+    // Empty keeps today's behaviour.
+    send_from(
+        &w.bus,
+        RECORD_ORDER,
+        "meridian.v1.RecordOrderRequest",
+        &telephoned("ALP-55021-893"),
+        &person(TRADER),
+    )
+    .await
+    .unwrap();
+}
+
 // ── W11.9: a placement's change requests ────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
