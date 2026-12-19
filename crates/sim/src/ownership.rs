@@ -18,7 +18,8 @@
 //! The world (7.3): two members, two writer groups, two store databases
 //! and the control database, two items. The Lease is an input that can lie
 //! (7.4): any member may read a seat and try its compare-and-set at any
-//! time. The mover is whichever member believes it holds group 0's seat.
+//! time. The mover is a member that believes it holds group 0's seat; the
+//! move's compare-and-sets are won only if the record names it holder.
 //! A member's act decides from the folds of every item of its seat it holds
 //! (a group-wide act, E5; one not served, from what it kept) or of its own
 //! item only ([`Reads`]), and commits on one of them.
@@ -151,6 +152,10 @@
 //!   the copy's opens only after the item's head in the other database is
 //!   checked and fenced there; the undo's side alone (`UndoFenceOnly`) is
 //!   red on I8 by a lost abort's straggler.
+//! - Not checked: a switch decided on an earlier read of the heads. The
+//!   model's `Switch` reads the live heads in its own step (an
+//!   idealisation); the seat compare closes it, by reasoning (batch 1219b,
+//!   item 1: a deposed mover winning a re-intended move's switch).
 //! - I4 (reads) and E1, E3, E4, I6 are the seeded worlds' (7.3), session 2.
 
 use stateright::Model;
@@ -1307,9 +1312,15 @@ impl Ownership {
         self.design == Design::MakerUnchecked || top.is_none_or(|g| generation >= g)
     }
 
-    /// The mover: a member that believes it holds group 0's seat (4.2).
+    /// The mover (4.2): a member that believes it holds group 0's seat
+    /// acts as the mover, and the move's compare-and-sets (intent, switch,
+    /// abort) are won only by the record's current holder of that seat,
+    /// compared in the same statement under a lock on the seat row (decisions
+    /// log 2026-12-19, "CONSENSUS: M2 batch 1219b", item 1). A raise clears
+    /// every holder, so a mover seated before it is refused until it re-takes
+    /// the seat.
     fn mover(&self, w: &World, m: u8) -> bool {
-        w.answering() && w.members[m as usize].seats & 1 != 0
+        w.answering() && w.members[m as usize].seats & 1 != 0 && w.record.seats[0].holder == Some(m)
     }
 
     /// A seat won: its answer in the same transaction (4.1 step 1).

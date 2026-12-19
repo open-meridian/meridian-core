@@ -1296,13 +1296,38 @@ fn the_target_first_switch_is_red() {
 #[test]
 fn a_lost_moving_commit_served_without_reconcile_is_red() {
     // I10 as written is red at any serve before reconcile (definitional);
-    // I8 is red only through the lost `moving` commit served.
+    // I8 is red only through the lost `moving` commit served: the switch or
+    // the abort that ended `moving`, answered not known and lost with the
+    // control database's tail. Since the seat compare (batch 1219b, item
+    // 1), the shortest is the lost abort's: the fence names the item and
+    // the target is opened regardless.
     planted(Design::NoReconcile, lost_move(), "I10 reconcile");
-    planted_by(
+    let property = "I8 every move ends";
+    let checker = run(
         Design::NoReconcile,
         lost_move(),
-        "I8 every move ends",
-        &["Switch", "CtlFailover", "RaiseGeneration", "Serve"],
+        Amend::all(),
+        Some(property),
+    );
+    let path = checker
+        .discovery(property)
+        .unwrap_or_else(|| panic!("NoReconcile not red on I8 in {}", lost_move().name));
+    let actions = path.into_actions();
+    eprintln!("NoReconcile red on I8: {}", trace(&actions));
+    let at = |f: &dyn Fn(&Action) -> bool| actions.iter().position(f);
+    let lost = at(&|a| {
+        matches!(
+            a,
+            Action::Switch(_, _, Outcome::NotKnown) | Action::Abort(_, _, Outcome::NotKnown)
+        )
+    });
+    let failover = at(&|a| matches!(a, Action::CtlFailover));
+    let raise = at(&|a| matches!(a, Action::RaiseGeneration(_)));
+    let serve = actions.iter().rposition(|a| matches!(a, Action::Serve(..)));
+    assert!(
+        matches!((lost, failover, raise, serve), (Some(l), Some(f), Some(r), Some(s)) if l < f && f < r && r < s),
+        "NoReconcile red on I8, but not by a lost `moving` commit served: {}",
+        trace(&actions)
     );
 }
 

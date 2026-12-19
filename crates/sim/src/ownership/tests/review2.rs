@@ -315,3 +315,72 @@ fn the_fence_finds_the_other_head_let_go_and_open() {
         eprintln!("{witness}: {}", trace(&path.into_actions()));
     }
 }
+
+/// The move's compare-and-sets (intent, switch, abort) are won only by the
+/// record's current holder of the mover's seat (decisions log 2026-12-19,
+/// "CONSENSUS: M2 batch 1219b", item 1, the seat compare). A member that
+/// believes it holds group 0's seat after a 6.4 raise cleared every holder
+/// is refused: at dba278e4 the model's `Intent`, `Switch` and `Abort` read
+/// the member's belief alone, and the lost abort's mover finished the move
+/// without re-taking its seat. (With A8 a member takes only its own group's
+/// seat, so in a world with moves only a raise or a lost tail deposes the
+/// mover.)
+#[test]
+fn a_deposed_mover_wins_no_compare_and_set_of_the_move() {
+    let model = |scope| Ownership {
+        design: Design::Record,
+        scope,
+        amends: Amend::all(),
+    };
+    // A 6.4 raise cleared every holder: the old mover's intent refused
+    // (item 0 passed by reconcile), until it re-takes its seat.
+    let cleared = [
+        Action::CtlFailover,
+        Action::RaiseGeneration(Outcome::Won),
+        Action::WriteFloor,
+        Action::Reconcile(0, 0),
+        Action::Reconcile(0, 1),
+    ];
+    let w = replay(Design::Record, lost_move(), Amend::all(), &cleared);
+    assert!(w.members[0].seats & 1 != 0, "member 0 believes it moves");
+    let intent = Action::Intent(0, 0, Outcome::Won, true);
+    assert!(
+        model(lost_move()).next_state(&w, intent).is_none(),
+        "{intent:?} won by a deposed mover: {}",
+        trace(&cleared)
+    );
+    let mut retaken = cleared.to_vec();
+    retaken.extend([Action::ReadSeat(0, 0), Action::TakeSeat(0, 0, Outcome::Won)]);
+    let w = replay(Design::Record, lost_move(), Amend::all(), &retaken);
+    assert!(model(lost_move()).next_state(&w, intent).is_some());
+    // The same after a lost abort: the switch and the abort refused.
+    // A 6.4 raise cleared every holder: the switch and the abort refused
+    // until the mover re-takes its seat.
+    let raised = [
+        Action::Intent(0, 0, Outcome::Won, true),
+        Action::LetGo(0, 0),
+        Action::Copy(0),
+        Action::Abort(0, 0, Outcome::NotKnown),
+        Action::Learn(0),
+        Action::CtlFailover,
+        Action::RaiseGeneration(Outcome::Won),
+        Action::WriteFloor,
+    ];
+    let w = replay(Design::Record, lost_move(), Amend::all(), &raised);
+    for act in [
+        Action::Switch(0, 0, Outcome::Won),
+        Action::Abort(0, 0, Outcome::Won),
+    ] {
+        assert!(
+            model(lost_move()).next_state(&w, act).is_none(),
+            "{act:?} won with no seat: {}",
+            trace(&raised)
+        );
+    }
+    let mut retaken = raised.to_vec();
+    retaken.extend([Action::ReadSeat(0, 0), Action::TakeSeat(0, 0, Outcome::Won)]);
+    let w = replay(Design::Record, lost_move(), Amend::all(), &retaken);
+    assert!(model(lost_move())
+        .next_state(&w, Action::Switch(0, 0, Outcome::Won))
+        .is_some());
+}
