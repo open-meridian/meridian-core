@@ -1511,11 +1511,11 @@ async fn an_answer_reaches_its_caller_on_the_callers_own_inbox() {
     assert_eq!(payload, format!("{tag}:mine").into_bytes());
 }
 
-/// v31a, item 3 (INTERIM(v32)): a handler knows which credential asked, as
-/// the owner of the inbox its answer goes to -- whatever sender the request
-/// names, which its sidecar sets.
+/// M5 3.4 (steps 1 and 7): a handler knows which credential asked, by the
+/// sender segment of the subject it was delivered on, which the broker
+/// binds -- whatever sender the bus or the request names.
 #[tokio::test]
-async fn a_handler_knows_the_credential_that_asked_by_its_inbox() {
+async fn a_handler_knows_the_credential_that_asked_by_its_subject() {
     let asking = Bus::single(
         "custody-test-2",
         Arc::new(as_custody().await),
@@ -1538,9 +1538,11 @@ async fn a_handler_knows_the_credential_that_asked_by_its_inbox() {
     answering.serve(topic, |_| {
         Ok((
             "meridian.test.Asker".to_string(),
-            meridian_bus::inbox::asked_by()
-                .unwrap_or_else(|| "nobody".into())
-                .into_bytes(),
+            match meridian_bus::sender::verified() {
+                meridian_bus::sender::Verified::Sender(sender) => sender.name,
+                other => format!("{other:?}"),
+            }
+            .into_bytes(),
         ))
     });
     settle().await;
@@ -1553,17 +1555,18 @@ async fn a_handler_knows_the_credential_that_asked_by_its_inbox() {
     assert_eq!(String::from_utf8_lossy(&payload), "custody-test-1");
 }
 
-/// The review of v31a-core-2, F1(c), a known gap (INTERIM(v32)): the broker
-/// checks no publisher's right on a reply subject, so a credential that names
-/// another's inbox as its reply-to is read as that other. custody-test-1
-/// sends a take-shard naming custody-test-2, answered on custody-test-2's
-/// inbox, and is asked as custody-test-2: the lake would number a new epoch
-/// and fence custody-test-2's live holder, as often as it is sent. Ignored
-/// until v32 binds the sender at the broker (S2) and its ownership record
-/// replaces this take (v32.8); it then passes, and the ignore is removed.
+/// The review of v31a-core-2, F1(c); M5 T14 and T17: the broker checks no
+/// publisher's right on a reply subject, so a credential could name
+/// another's inbox as its reply-to. custody-test-1 sends a take-shard naming
+/// custody-test-2, to be answered on custody-test-2's inbox. Its sender is
+/// read from its subject, never its inbox, and a reply subject outside the
+/// sender's own prefix is dropped before any handler runs (M5 3.4, step 3):
+/// it is never asked as custody-test-2, and the lake numbers nothing. The
+/// same take on custody-test-1's own inbox reaches the handler, as
+/// custody-test-1's, so the drop is the check's and not a take never heard.
 #[tokio::test]
-#[ignore = "INTERIM(v32): a known gap, the asker read from the reply inbox; v32.8 turns it green"]
 async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
+    use meridian_bus::sender::{self, Dropped, Verified};
     let forging = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
     let runtime = NatsBackend::connect(
         &std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
@@ -1581,7 +1584,7 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     let topic = "platform.lake.command.take-shard";
     let (told, mut asked) = tokio::sync::mpsc::unbounded_channel();
     answering.serve(topic, move |_| {
-        let _ = told.send(meridian_bus::inbox::asked_by());
+        let _ = told.send(sender::verified());
         Ok(("meridian.test.Taken".to_string(), Vec::new()))
     });
     settle().await;
@@ -1595,24 +1598,46 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
         payload_type: "meridian.v1.TakeShardRequest".into(),
         payload: b"instance: custody-test-2".to_vec(),
     };
+    let take = prost::Message::encode_to_vec(&take);
+
+    // The control: on its own inbox, custody-test-1's take is heard, and
+    // asked as custody-test-1.
     forging
         .publish_with_reply(
             request_on(topic, "custody-test-1"),
-            "_INBOX.custody-test-2.x",
-            prost::Message::encode_to_vec(&take).into(),
+            format!("_INBOX.custody-test-1.{}", mark("own")),
+            take.clone().into(),
         )
         .await
         .unwrap();
     forging.flush().await.unwrap();
+    match tokio::time::timeout(Duration::from_secs(10), asked.recv()).await {
+        Ok(Some(Verified::Sender(asker))) => assert_eq!(asker.name, "custody-test-1"),
+        other => panic!("custody-test-1's take on its own inbox was not asked as it: {other:?}"),
+    }
 
-    let asker = tokio::time::timeout(Duration::from_secs(5), asked.recv())
+    let dropped = sender::dropped(Dropped::Reply);
+    let dropped_from = sender::dropped_from("custody-test-1", Dropped::Reply);
+    forging
+        .publish_with_reply(
+            request_on(topic, "custody-test-1"),
+            "_INBOX.custody-test-2.y",
+            take.into(),
+        )
         .await
-        .expect("the take reached the lake")
-        .expect("its handler said who asked");
-    assert_ne!(
-        asker.as_deref(),
-        Some("custody-test-2"),
-        "custody-test-1's take was asked as custody-test-2"
+        .unwrap();
+    forging.flush().await.unwrap();
+    if let Ok(Some(asker)) = tokio::time::timeout(Duration::from_secs(3), asked.recv()).await {
+        panic!("custody-test-1's take on custody-test-2's inbox reached the lake's handler, asked as {asker:?}");
+    }
+    assert_eq!(
+        sender::dropped_from("custody-test-1", Dropped::Reply),
+        dropped_from + 1,
+        "the forged reply subject was not counted as custody-test-1's drop"
+    );
+    assert!(
+        sender::dropped(Dropped::Reply) > dropped,
+        "the forged reply subject was not counted as dropped"
     );
 }
 
@@ -3319,7 +3344,14 @@ async fn a_member_one_server_refused_is_subscribed_once_at_a_server_that_grants(
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let caller = bus_at("asking-moved", &b).await;
+    // The member's connection names a credential, so it answers a request
+    // only on its asker's own inbox (M5 3.4, step 3): its caller asks under
+    // a credential too, the cluster's `anyone`, not with none.
+    let caller = bus_at(
+        "asking-moved",
+        &b.replacen("://", "://anyone:anyone-dev-only@", 1),
+    )
+    .await;
     for topic in &topics {
         let answered = caller
             .call(topic, "meridian.test.Question", vec![], None, None)

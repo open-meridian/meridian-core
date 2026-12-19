@@ -1310,15 +1310,12 @@ fn book_reading(envelope: &Envelope) -> bool {
 /// The plugin a sidecar's ask for its configuration is for: the instance it
 /// says it is, where its own credential asked.
 ///
-/// INTERIM(v32): the sender a request names is its sidecar's to set, and
-/// the answer carries that plugin's secret settings opened, so a request
-/// naming another instance is refused unless that instance's credential
-/// asked -- the owner of the inbox it is answered on (v31a, item 3; the
-/// access audit's mismatch 1). Deleted when v32 binds the sender at the
-/// broker by the request's subject.
+/// The answer carries that plugin's secret settings opened, so a request
+/// naming another instance than the credential that published it -- its
+/// subject's sender segment, the broker's to bind (M5 3.4) -- is refused.
 pub(crate) fn asking_plugin(envelope: &Envelope) -> Result<String, String> {
     let plugin = publisher(envelope);
-    if !meridian_bus::inbox::asked_as(&plugin) {
+    if !meridian_bus::sender::sent_by(&plugin) {
         return Err(meridian_bus::refusal_naming(
             meridian_pb::v1::RefusalReason::SenderMismatch as i32,
             &["publisher_instance_id".to_string()],

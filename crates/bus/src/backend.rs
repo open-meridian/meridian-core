@@ -990,6 +990,14 @@ pub trait Backend: Send + Sync {
         let _ = sender;
     }
 
+    /// Keep time by `clock` from now on: the bus's, which it is given when
+    /// the bus is made. A backend that checks the requests it delivers
+    /// logs what it drops by it (M5 3.4). Defaulted to nothing: a backend
+    /// with no wire checks none.
+    fn keep_time_by(&self, clock: Arc<dyn meridian_clock::Clock>) {
+        let _ = clock;
+    }
+
     /// Ask writer group `group` of whoever serves `topic` (step 3d; the
     /// resilience spec's section 6.7): a write handed to its partition's
     /// owner. Defaulted to an unaddressed ask: a backend with one member of

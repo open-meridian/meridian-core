@@ -16,6 +16,9 @@ pub(super) struct Owned {
     /// components sharing the runtime's credential, the component's
     /// ([`crate::Bus::send_as`]; Q2, condition 1).
     sender: Arc<RwLock<String>>,
+    /// Whether its connection names a credential, read once from its URL:
+    /// never from the name it is told to send as (M5 3.4, step 3).
+    bound: bool,
     /// Each owner value served, and what tells each of its subscriptions to
     /// leave it.
     leaving: Mutex<HashMap<String, Vec<watch::Sender<bool>>>>,
@@ -23,10 +26,10 @@ pub(super) struct Owned {
 
 impl Owned {
     pub(super) fn new(url: &str) -> Self {
+        let user = user_in(url);
         Self {
-            sender: Arc::new(RwLock::new(
-                user_in(url).unwrap_or_else(|| NO_USER.to_string()),
-            )),
+            bound: user.is_some(),
+            sender: Arc::new(RwLock::new(user.unwrap_or_else(|| NO_USER.to_string()))),
             leaving: Mutex::default(),
         }
     }
@@ -43,6 +46,14 @@ impl Owned {
 
     pub(super) fn send_as(&self, sender: &str) {
         *self.sender.write().expect("sender poisoned") = sender.to_string();
+    }
+
+    /// Whether a client of this connection presents a credential: on a
+    /// development broker with no authorization nothing binds a sender, and
+    /// a client makes its inboxes under a random token, whatever sender
+    /// segment it presents (M5 3.4, step 3).
+    pub(super) fn bound(&self) -> bool {
+        self.bound
     }
 
     /// What tells one new subscription to `owner` to leave it.
@@ -100,6 +111,25 @@ mod owned_tests {
         assert_eq!(owned.sender(), "lake");
         assert_eq!(Owned::new("nats://127.0.0.1:4222").sender(), NO_USER);
         assert_eq!(Owned::new("nats://tests@nats:4222").sender(), "tests");
+    }
+
+    /// M5 3.4, step 3: whether the connection names a credential is read
+    /// from its URL, never from the name it is told to send as; a client
+    /// of a broker with no authorization makes its inboxes under a random
+    /// token, whatever sender segment it presents.
+    #[test]
+    fn a_client_is_bound_by_its_url_whatever_it_sends_as() {
+        let open = Owned::new("nats://127.0.0.1:4222");
+        open.send_as("lake");
+        assert!(!open.bound(), "no user in the URL, so no inbox of its own");
+        let runtime = Owned::new("nats://runtime:pw@b-0.m:4222");
+        runtime.send_as("lake");
+        assert!(runtime.bound());
+        let anonymous = Owned::new("nats://anonymous:pw@b-0.m:4222");
+        assert!(
+            anonymous.bound(),
+            "a credential named anonymous is a credential"
+        );
     }
 
     #[test]

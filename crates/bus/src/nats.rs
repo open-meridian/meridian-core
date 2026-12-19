@@ -148,6 +148,11 @@ pub struct NatsBackend {
 
     /// Its sender segment, and the owner values it serves (M5 4.1, 4.2).
     owned: owned::Owned,
+
+    /// The bus's clock, once the bus is made with it
+    /// ([`Backend::keep_time_by`]): what the sender check's drops are
+    /// logged by (M5 3.4).
+    clock: Arc<std::sync::OnceLock<Arc<dyn meridian_clock::Clock>>>,
 }
 
 /// One subscription being made at the broker, counted until the client
@@ -328,6 +333,7 @@ impl NatsBackend {
             withdrawn: Arc::new(tokio::sync::watch::channel(None).0),
             url: url.to_string(),
             owned: owned::Owned::new(url),
+            clock: Arc::default(),
         })
     }
 
@@ -689,6 +695,10 @@ impl Backend for NatsBackend {
 
     fn send_as(&self, sender: &str) {
         self.owned.send_as(sender);
+    }
+
+    fn keep_time_by(&self, clock: Arc<dyn meridian_clock::Clock>) {
+        let _ = self.clock.set(clock);
     }
     /// Offer a local handler's answer to callers in other processes.
     fn serve(&self, topic: &str, group: &str, handler: Handler) {
@@ -1175,7 +1185,10 @@ impl NatsBackend {
         let client = self.client.clone();
         let subject = topic.to_string();
         let served_on = crate::routing::served_subject(topic, owner);
+        let owner = owner.to_string();
         let sender = self.owned.sender_now();
+        let bound = self.owned.bound();
+        let clock = Arc::clone(&self.clock);
         let group = group.to_string();
         let subscribing = Subscribing::begun(&self.pending, &self.unmade);
         let mut withdrawing = self.withdrawn.subscribe();
@@ -1232,6 +1245,19 @@ impl NatsBackend {
                 // A publish on a topic somebody also serves: there is nobody
                 // to answer, so there is nothing to do with it here.
                 let Some(reply_to) = message.reply.clone() else {
+                    continue;
+                };
+
+                // The sender check (M5 3.4, steps 1, 3 and 4), before anything
+                // else is done with the request: a dropped one is counted there.
+                let Some(asked_by) = crate::sender::admit(
+                    message.subject.as_str(),
+                    &subject,
+                    &owner,
+                    reply_to.as_str(),
+                    bound,
+                    clock.get(),
+                ) else {
                     continue;
                 };
 
@@ -1348,16 +1374,8 @@ impl NatsBackend {
                             }
                         }
                     }
-                    // INTERIM(v32): who asked, by the inbox its answer goes
-                    // to, which only its credential hears; empty where that
-                    // inbox is no user's (v31a, item 3).
-                    let asker = Some(
-                        crate::inbox::owner(&reply_to)
-                            .unwrap_or_default()
-                            .to_string(),
-                    );
                     let (answered, shed) = crate::router::admitted(
-                        &topic, asked, handler, deadline, asker,
+                        &topic, asked, handler, deadline, asked_by,
                     )
                     .await;
 

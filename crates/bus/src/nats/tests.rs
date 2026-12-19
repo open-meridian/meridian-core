@@ -82,7 +82,7 @@ mod bounded_tests {
                     asked,
                     handler,
                     None,
-                    None,
+                    crate::sender::Verified::Here,
                 )
                 .await
                 .0
