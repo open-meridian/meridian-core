@@ -206,6 +206,18 @@ struct Drops {
 /// Each (sender, reason) pair's drops.
 static BY_SENDER: Mutex<Option<HashMap<(String, Dropped), Drops>>> = Mutex::new(None);
 
+/// How many requests from `sender` this process has dropped for `why`;
+/// past the pairs kept apart, a sender's drops are counted as nobody's
+/// (`""`).
+pub fn dropped_from(sender: &str, why: Dropped) -> u64 {
+    BY_SENDER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .and_then(|counts| counts.get(&(sender.to_string(), why)))
+        .map_or(0, |drops| drops.count)
+}
+
 /// Whether a pair's drop at `now` is logged, its last line logged at
 /// `last`: its first, then one a minute has passed since the last, so a
 /// sender that keeps forging is still seen, its count growing, and the log
@@ -513,13 +525,16 @@ mod tests {
         assert_eq!(verified(), Verified::Here);
     }
 
-    /// Counted by its reason.
+    /// Counted by its reason, and by its sender and reason.
     #[test]
     fn a_dropped_request_is_counted() {
         let before = dropped(Dropped::Reply);
-        count(Dropped::Reply, &sent("custody-test-1", "any"), TAKE, None);
-        count(Dropped::Reply, &sent("custody-test-1", "any"), TAKE, None);
+        let from = dropped_from("count-test-1", Dropped::Reply);
+        count(Dropped::Reply, &sent("count-test-1", "any"), TAKE, None);
+        count(Dropped::Reply, &sent("count-test-1", "any"), TAKE, None);
         assert!(dropped(Dropped::Reply) >= before + 2);
+        assert_eq!(dropped_from("count-test-1", Dropped::Reply), from + 2);
+        assert_eq!(dropped_from("count-test-1", Dropped::Unparsed), 0);
     }
 
     /// 3.4: one log line per (sender, reason) per minute, by the bus's
