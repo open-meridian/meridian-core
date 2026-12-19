@@ -192,6 +192,7 @@ impl OwnerMap {
             self.correct(
                 &entry.store,
                 &entry.item,
+                false,
                 &entry.owner_segment,
                 Token::new(entry.generation, entry.epoch),
                 entry.map_position.max(position),
@@ -229,6 +230,17 @@ impl OwnerMap {
             .cloned()
     }
 
+    /// `item`'s owner in `store`: among the accounts where `account`, else
+    /// among the items. The one lookup the address, the retry rule and the
+    /// hold each make (5.1).
+    pub fn owner(&self, store: &str, item: &str, account: bool) -> Option<Owner> {
+        if account {
+            self.account(store, item)
+        } else {
+            self.item(store, item)
+        }
+    }
+
     /// The owner segments of `store`'s items: every group a read over all
     /// owners is sent to once (5.2, "every owner").
     pub fn owners(&self, store: &str) -> BTreeSet<String> {
@@ -247,11 +259,13 @@ impl OwnerMap {
 
     /// Correct `item`'s entry from a refusal's facts or the feed: taken only
     /// where it names a token above the entry's, or the map holds none
-    /// (5.1). A lower or equal token changes nothing.
+    /// (5.1). A lower or equal token changes nothing. Filed among the
+    /// accounts where `account`, else among the items.
     pub fn correct(
         &self,
         store: &str,
         item: &str,
+        account: bool,
         segment: &str,
         token: Token,
         map_position: u64,
@@ -261,7 +275,7 @@ impl OwnerMap {
         }
         let mut held = self.held.write().expect("owner map poisoned");
         let key = (store.to_string(), item.to_string());
-        let target = if held.accounts.contains_key(&key) && !held.items.contains_key(&key) {
+        let target = if account {
             &mut held.accounts
         } else {
             &mut held.items
@@ -433,12 +447,7 @@ pub fn address(map: &OwnerMap, row: &Row, item: &str, account: bool) -> Address 
     if row.answerer == Answerer::Any {
         return Address::any();
     }
-    let owner = if account {
-        map.account(row.store, item)
-    } else {
-        map.item(row.store, item)
-    };
-    match owner {
+    match map.owner(row.store, item, account) {
         Some(owner) => Address {
             owner: addressed(row.answerer, &owner),
             routed: Some(owner.token.routed(item)),
@@ -526,13 +535,16 @@ pub struct Retry {
 impl Retry {
     /// What to do after `heard`, for an attempt on `item` of `store` sent
     /// to `sent`, the map corrected from the facts upward by token. `row`
-    /// says which segment a named owner is addressed by.
+    /// says which segment a named owner is addressed by; `account`, whether
+    /// `item` is an account (its entry read and corrected among the
+    /// accounts, 5.1).
     pub fn after(
         &mut self,
         heard: &Heard,
         map: &OwnerMap,
         row: &Row,
         item: &str,
+        account: bool,
         sent: &Address,
     ) -> Next {
         match heard {
@@ -553,7 +565,7 @@ impl Retry {
                             facts.map_position,
                         )
                     });
-                let mapped = map.item(row.store, item);
+                let mapped = map.owner(row.store, item, account);
                 if let Some((segment, token, position)) = named {
                     let lower = mapped.as_ref().is_some_and(|held| token < held.token);
                     if !lower {
@@ -561,7 +573,7 @@ impl Retry {
                         // and the named owner asked once. An equal token
                         // naming another segment is a reader naming its
                         // writer, followed the same.
-                        map.correct(row.store, item, &segment, token, position);
+                        map.correct(row.store, item, account, &segment, token, position);
                         let owner = Owner {
                             segment,
                             token,

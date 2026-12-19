@@ -95,25 +95,28 @@ impl Bus {
             return backend.request(topic, envelope, timeout).await;
         };
         let items = (asking.items_of)(topic, &envelope);
-        let (item, sent) = match (row.key, items.first()) {
+        // The item, and whether it is an account: its entry read and
+        // corrected among the map's accounts everywhere after (5.1).
+        let (item, account) = match (row.key, items.first()) {
             (routing::Key::Control, _) | (routing::Key::AccountElseControl, None) => {
-                let item = "control".to_string();
-                let sent = routing::address(&asking.map, &row, &item, false);
-                (item, sent)
+                ("control".to_string(), false)
             }
             (routing::Key::Account | routing::Key::AccountElseControl, Some(account)) => {
-                let sent = routing::address(&asking.map, &row, account, true);
-                (account.clone(), sent)
+                (account.clone(), true)
             }
             // An item the request names: a partition, the sender's range.
             (routing::Key::Field(_) | routing::Key::SenderInstance, Some(item)) => {
-                let sent = routing::address(&asking.map, &row, item, false);
-                (item.clone(), sent)
+                (item.clone(), false)
             }
             // A row the asker splits or fans out, or names no item:
             // `any`, the member's split and hand-on answering until the
             // asker's split and assembly land.
-            _ => (String::new(), Address::any()),
+            _ => (String::new(), false),
+        };
+        let sent = if item.is_empty() {
+            Address::any()
+        } else {
+            routing::address(&asking.map, &row, &item, account)
         };
         self.asked_of(
             &backend,
@@ -122,7 +125,7 @@ impl Bus {
             timeout,
             &asking.map,
             &row,
-            &item,
+            (&item, account),
             sent,
         )
         .await
@@ -137,7 +140,7 @@ impl Bus {
         timeout: Duration,
         map: &OwnerMap,
         row: &routing::Row,
-        item: &str,
+        (item, account): (&str, bool),
         mut sent: Address,
     ) -> crate::Result<Envelope> {
         let mut retry = Retry::default();
@@ -168,7 +171,7 @@ impl Bus {
                 }
                 Err(_) => Heard::Final,
             };
-            match retry.after(&heard, map, row, item, &sent) {
+            match retry.after(&heard, map, row, item, account, &sent) {
                 Next::Return => return answered,
                 Next::Send(to) => sent = to,
                 // The second ownership refusal, as it came: "not the owner"
@@ -197,10 +200,7 @@ impl Bus {
                         () = meridian_clock::wait(routing::HOLD_EVERY) => {}
                         () = map.changed() => {}
                     }
-                    if let Some(owner) = map
-                        .item(row.store, item)
-                        .or_else(|| map.account(row.store, item))
-                    {
+                    if let Some(owner) = map.owner(row.store, item, account) {
                         sent = Address {
                             owner: routing::addressed(row.answerer, &owner),
                             routed: Some(owner.token.routed(item)),

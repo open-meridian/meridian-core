@@ -276,6 +276,75 @@ async fn a_split_goes_to_its_partitions_writer() {
     );
 }
 
+fn owners_heard(heard: &Heard) -> Vec<String> {
+    heard
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, owner, _)| owner.clone())
+        .collect()
+}
+
+/// Review b2-part2a F4 (M5 5.4 row 3; 5.1): the retry rule reads an
+/// account-keyed row's entry among the accounts. A refusal naming an owner
+/// whose token is lower than the map's changes nothing, and the request is
+/// sent once more to the owner the map names.
+#[tokio::test]
+async fn a_lower_owner_named_for_an_account_is_not_followed() {
+    let heard = Heard::default();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(move |_, owner, _| {
+            let first = counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            Some(if owner == "g2" && first {
+                not_the_owner("g0", 5)
+            } else {
+                answered()
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    map.seed_account(
+        "bor",
+        "ACC-1",
+        crate::routing::Owner {
+            segment: "g2".into(),
+            token: Token::new(1, 9),
+            map_position: 3,
+        },
+    );
+    bus.route_by(Arc::clone(&map), items(&["ACC-1"])).unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    assert_eq!(owners_heard(&heard), vec!["g2", "g2"]);
+    assert_eq!(map.account("bor", "ACC-1").unwrap().token, Token::new(1, 9));
+}
+
+/// Review b2-part2a F4 (5.1: account rows cached and corrected by a
+/// refusal): a refusal's correction of an account is filed among the
+/// accounts, where the next request about it looks.
+#[tokio::test]
+async fn an_accounts_correction_is_where_its_next_request_looks() {
+    let heard = Heard::default();
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|_, owner, _| {
+            Some(if owner == "g1" {
+                answered()
+            } else {
+                not_the_owner("g1", 5)
+            })
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    bus.route_by(Arc::clone(&map), items(&["ACC-1"])).unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
+    // A miss asks `any`, which names g1; the next goes to g1 at once.
+    assert_eq!(owners_heard(&heard), vec![ANY, "g1", "g1"]);
+}
+
 /// The owners as a fake broker over time: each attempt's owner and the
 /// time it was given, and an attempt that takes time before it answers.
 struct Timed {

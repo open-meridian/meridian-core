@@ -75,21 +75,21 @@ fn the_map_is_corrected_only_upward_by_token() {
     assert_eq!(map.position(), 7);
     // Lower and equal change nothing.
     assert_eq!(
-        map.correct("bor", "P3", "g2", Token::new(1, 3), 9),
+        map.correct("bor", "P3", false, "g2", Token::new(1, 3), 9),
         Corrected::Unchanged
     );
     assert_eq!(
-        map.correct("bor", "P3", "g2", Token::new(1, 4), 9),
+        map.correct("bor", "P3", false, "g2", Token::new(1, 4), 9),
         Corrected::Unchanged
     );
     assert_eq!(map.item("bor", "P3").unwrap().segment, "g1");
     // A higher epoch, and a higher generation over any epoch, are taken.
     assert_eq!(
-        map.correct("bor", "P3", "g2", Token::new(1, 5), 9),
+        map.correct("bor", "P3", false, "g2", Token::new(1, 5), 9),
         Corrected::Raised
     );
     assert_eq!(
-        map.correct("bor", "P3", "g0", Token::new(2, 1), 11),
+        map.correct("bor", "P3", false, "g0", Token::new(2, 1), 11),
         Corrected::Raised
     );
     let owner = map.item("bor", "P3").unwrap();
@@ -100,7 +100,7 @@ fn the_map_is_corrected_only_upward_by_token() {
     assert_eq!(map.position(), 11);
     // A segment that could not stand is never taken.
     assert_eq!(
-        map.correct("bor", "P3", "G9", Token::new(9, 9), 12),
+        map.correct("bor", "P3", false, "G9", Token::new(9, 9), 12),
         Corrected::Unchanged
     );
     // The stores are kept apart.
@@ -250,6 +250,7 @@ fn an_ownership_refusal_naming_a_higher_owner_is_followed_once_and_the_second_is
         &map,
         &write,
         "control",
+        false,
         &sent,
     );
     assert_eq!(
@@ -262,7 +263,14 @@ fn an_ownership_refusal_naming_a_higher_owner_is_followed_once_and_the_second_is
     assert_eq!(map.item("lake", "control").unwrap().segment, "g1");
     // The second ownership refusal for the same request.
     assert_eq!(
-        retry.after(&Heard::Ownership(None), &map, &write, "control", &sent),
+        retry.after(
+            &Heard::Ownership(None),
+            &map,
+            &write,
+            "control",
+            false,
+            &sent
+        ),
         Next::Unavailable
     );
 }
@@ -281,6 +289,7 @@ fn a_lower_named_token_changes_nothing_and_the_maps_own_owner_is_asked_once() {
         &map,
         &write,
         "control",
+        false,
         &sent,
     );
     assert_eq!(
@@ -299,6 +308,7 @@ fn a_lower_named_token_changes_nothing_and_the_maps_own_owner_is_asked_once() {
         &map,
         &read,
         "control",
+        false,
         &Address {
             owner: "r2".into(),
             routed: None,
@@ -321,7 +331,7 @@ fn no_responders_on_an_owner_is_held_and_not_counted_and_no_answer_is_not_known(
     let mut retry = Retry::default();
     for _ in 0..3 {
         assert_eq!(
-            retry.after(&Heard::NoResponders, &map, &write, "control", &to_g1),
+            retry.after(&Heard::NoResponders, &map, &write, "control", false, &to_g1),
             Next::Hold
         );
     }
@@ -332,6 +342,7 @@ fn no_responders_on_an_owner_is_held_and_not_counted_and_no_answer_is_not_known(
             &map,
             &write,
             "control",
+            false,
             &to_g1
         ),
         Next::Send(_)
@@ -343,12 +354,13 @@ fn no_responders_on_an_owner_is_held_and_not_counted_and_no_answer_is_not_known(
             &map,
             &write,
             "control",
+            false,
             &Address::any()
         ),
         Next::Return
     );
     assert_eq!(
-        Retry::default().after(&Heard::NotKnown, &map, &write, "control", &to_g1),
+        Retry::default().after(&Heard::NotKnown, &map, &write, "control", false, &to_g1),
         Next::Return
     );
     assert_eq!(
