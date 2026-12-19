@@ -140,10 +140,12 @@ impl Bus {
         mut sent: Address,
     ) -> crate::Result<Envelope> {
         let mut retry = Retry::default();
-        let mut held = Duration::ZERO;
-        let budget = routing::hold_budget(timeout);
+        // One deadline for every attempt: each is given what is left of it,
+        // time spent inside an attempt counted as time spent holding is
+        // (5.4, "the time left travels with each attempt").
+        let deadline = meridian_clock::Deadline::after(timeout);
         loop {
-            let left = timeout.saturating_sub(held);
+            let left = deadline.left();
             let answered = backend
                 .request_to(topic, &sent.owner, stamped(&envelope, &sent), left)
                 .await;
@@ -177,7 +179,7 @@ impl Bus {
                     // Nothing was delivered: asked again at the interval or
                     // when the map changes, never past the deadline less
                     // ANSWER_BACK (5.4).
-                    if held + routing::HOLD_EVERY > budget {
+                    if routing::HOLD_EVERY > routing::hold_budget(deadline.left()) {
                         return Err(BusError::HandlerFailed {
                             topic: topic.to_string(),
                             detail: crate::backend::refusal_status_retrying(
@@ -194,7 +196,6 @@ impl Bus {
                         () = meridian_clock::wait(routing::HOLD_EVERY) => {}
                         () = map.changed() => {}
                     }
-                    held += routing::HOLD_EVERY;
                     if let Some(owner) = map
                         .item(row.store, item)
                         .or_else(|| map.account(row.store, item))

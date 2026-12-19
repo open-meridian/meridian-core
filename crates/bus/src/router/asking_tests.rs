@@ -254,6 +254,87 @@ async fn nobody_serving_the_owner_is_held_until_somebody_does_and_never_past_the
     assert_eq!(heard.len(), 4, "{heard:?}");
 }
 
+/// The owners as a fake broker over time: each attempt's owner and the
+/// time it was given, and an attempt that takes time before it answers.
+struct Timed {
+    given: Arc<Mutex<Vec<(String, Duration)>>>,
+}
+
+impl Backend for Timed {
+    fn publish(&self, _: &str, _: Envelope) -> Result<u64, BusError> {
+        Ok(0)
+    }
+    fn subscribe(&self, pattern: &str) -> Subscription {
+        crate::MemoryBackend::new().subscribe(pattern)
+    }
+    fn subscribe_shared(&self, pattern: &str, _: &str) -> Subscription {
+        self.subscribe(pattern)
+    }
+    fn request<'a>(&'a self, topic: &'a str, envelope: Envelope, timeout: Duration) -> Answer<'a> {
+        self.request_to(topic, ANY, envelope, timeout)
+    }
+    fn request_to<'a>(
+        &'a self,
+        topic: &'a str,
+        owner: &'a str,
+        _: Envelope,
+        timeout: Duration,
+    ) -> Answer<'a> {
+        self.given
+            .lock()
+            .unwrap()
+            .push((owner.to_string(), timeout));
+        let owner = owner.to_string();
+        Box::pin(async move {
+            if owner == "g1" {
+                // The writer holds it during a move, then names g2.
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                not_the_owner("g2", 6)
+            } else {
+                // g2 holds it too, for all the time it was given.
+                tokio::time::sleep(timeout).await;
+                Err(BusError::Timeout {
+                    topic: topic.to_string(),
+                    timeout_ms: timeout.as_millis() as u64,
+                })
+            }
+        })
+    }
+    fn dropped(&self) -> u64 {
+        0
+    }
+}
+
+/// Review b2-part2a F2 (M5 5.4: the whole rule inside the caller's
+/// deadline, the time left travelling with each attempt): the re-route is
+/// given what is left of the deadline, not the whole of it again, and the
+/// call ends by its deadline.
+#[tokio::test(start_paused = true)]
+async fn a_reroute_is_given_what_is_left_of_the_deadline() {
+    let given = Arc::new(Mutex::new(Vec::new()));
+    let bus = Bus::single(
+        "sidecar-a",
+        Arc::new(Timed {
+            given: Arc::clone(&given),
+        }),
+        Arc::new(ManualClock::at(1)),
+    );
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g1", 4)], 3);
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    let started = tokio::time::Instant::now();
+    let _ = bus
+        .call(WANTS, "t", Vec::new(), None, Some(Duration::from_secs(1)))
+        .await;
+    let took = started.elapsed();
+    let given = given.lock().unwrap().clone();
+    assert_eq!(given.len(), 2, "{given:?}");
+    assert_eq!(given[0], ("g1".to_string(), Duration::from_secs(1)));
+    assert_eq!(given[1].0, "g2");
+    assert!(given[1].1 <= Duration::from_millis(100), "{given:?}");
+    assert!(took <= Duration::from_secs(1), "the call took {took:?}");
+}
+
 /// T18 (M5 section 10): with one writer group, nothing is ever answered
 /// "not the owner". The one group's writer serves `g0`, `r0` and `any` and
 /// refuses any other address; every request row is asked through the map.
