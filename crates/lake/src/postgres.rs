@@ -936,6 +936,10 @@ impl PostgresStore {
                     .to_string(),
             ));
         }
+        // An item its member holds and does not serve -- its database's
+        // raise not committed for it (M2 4.1, the new owner's side, per
+        // item; E3) -- is refused by name, never written without it.
+        self.fence.serves(key).map_err(StoreError::Unavailable)?;
         // This writer's token for this item (M2 2.3: a token per item).
         match self
             .fence
@@ -6723,6 +6727,17 @@ impl PostgresStore {
 /// Where a range's head is, over the lake's several databases (step 3d;
 /// ruled 2026-11-14: each range is written and read where its head is).
 impl PostgresStore {
+    /// Hold `items` unserved by this store's writer, each with why
+    /// ([`meridian_changes::Fence::hold_unserved`]).
+    pub fn hold_unserved(&self, items: std::collections::BTreeMap<String, String>) {
+        self.fence.hold_unserved(items);
+    }
+
+    /// Serve `items` from here ([`meridian_changes::Fence::serve`]).
+    pub fn serve<'a>(&self, items: impl IntoIterator<Item = &'a str>) {
+        self.fence.serve(items);
+    }
+
     /// Every database's store, this one's among them.
     pub fn link_databases(&self, stores: &[std::sync::Arc<PostgresStore>]) {
         let _ = self

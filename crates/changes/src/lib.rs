@@ -186,6 +186,24 @@ impl std::fmt::Display for ReadError {
 
 impl std::error::Error for ReadError {}
 
+/// What an act is refused with where it needs an item its writer holds and
+/// does not serve (M2 4.1, the new owner's side, per item).
+pub const NOT_SERVED: &str = "is not served by its writer yet";
+
+/// The words an act needing `item` is refused with, `UNAVAILABLE` and
+/// retryably, where its writer holds it and does not serve it, and `why`
+/// (DL 2026-12-19: "naming the item and why, and the database only where
+/// the database is the cause").
+pub fn not_served(item: &str, why: &str) -> String {
+    format!("{item} {NOT_SERVED}, and nothing that needs it is decided: {why}")
+}
+
+/// Whether a refusal's words say an item its writer does not serve yet
+/// ([`not_served`]).
+pub fn is_not_served(detail: &str) -> bool {
+    detail.contains(NOT_SERVED)
+}
+
 /// Whether a refusal's words say the asker is behind retention.
 pub fn is_behind(detail: &str) -> bool {
     detail.contains(BEHIND)
@@ -579,6 +597,14 @@ pub struct Fence {
     /// [`Fence::token`], as every item is just after a take, whose epoch
     /// is the greatest minted.
     items: std::sync::Mutex<std::collections::BTreeMap<String, token::Token>>,
+    /// The items of its seat this writer holds and does not serve, each
+    /// with why (M2 4.1, "the new owner's side, per item"; DL 2026-12-19,
+    /// an act needing an item its member has not served): an item the take
+    /// answered whose database's raise has not committed (E3). Every other
+    /// item it holds it serves: raised by its take, or by a commit's raise
+    /// of a head the take did not reach (3.3). A commit needing one held
+    /// here is refused naming it ([`Fence::serves`]).
+    unserved: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
     /// Told to stop, and committing nothing more ([`Fence::stop`]).
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -591,6 +617,7 @@ impl Fence {
                 epoch: 0,
             }),
             items: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            unserved: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -650,6 +677,8 @@ impl Fence {
         };
         let mut items = self.items();
         items.clear();
+        // A take whose raise committed here serves every item it raised.
+        self.unserved().clear();
         for held in &by.items {
             if held.assigned.token > seat {
                 items.insert(held.item.clone(), held.assigned.token);
@@ -667,6 +696,40 @@ impl Fence {
             .copied()
             .filter(|token| *token > seat)
             .unwrap_or(seat)
+    }
+
+    fn unserved(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> {
+        self.unserved
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// Hold `items` unserved, each with why ([`not_served`]'s words),
+    /// replacing those held before: what a take whose raise did not commit
+    /// in one of its databases leaves (M2 4.1 step 2, E3).
+    pub fn hold_unserved(&self, items: std::collections::BTreeMap<String, String>) {
+        *self.unserved() = items;
+    }
+
+    /// Serve `items` from here: their database's raise has committed for
+    /// this writer at last (4.1 step 2). The open after a move (4.2 step
+    /// 5) serves its item the same way (rows part 4).
+    pub fn serve<'a>(&self, items: impl IntoIterator<Item = &'a str>) {
+        let mut unserved = self.unserved();
+        for item in items {
+            unserved.remove(item);
+        }
+    }
+
+    /// Whether this writer serves `item` (M2 4.1, the new owner's side, per
+    /// item): refused where it holds it unserved, with the words naming the
+    /// item and why, the database where the database is the cause. Never
+    /// [`Fenced`]: nothing newer took it, and the writer does not step down.
+    pub fn serves(&self, item: &str) -> Result<(), String> {
+        match self.unserved().get(item) {
+            Some(why) => Err(why.clone()),
+            None => Ok(()),
+        }
     }
 
     /// [`Fence::compare_token`] for `item`, with the token this writer holds

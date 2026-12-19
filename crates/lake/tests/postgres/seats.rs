@@ -810,28 +810,85 @@ fn each_dataset_is_raised_in_the_database_the_record_names_and_only_there() {
     );
 }
 
-/// T11 (M2 4.1 step 2, E3, 6.2): one of a group's lake databases silent at
-/// the raise -- its heads locked past its sessions' bound -- fails the
-/// takeover closed, naming that database. Before, the database was never
-/// asked, and the takeover was answered as if raised.
+/// T11 and E3 (M2 4.1 step 2, 6.2; DL 2026-12-19, an act needing an item
+/// its member has not served): one of a group's lake databases silent at
+/// the raise -- its heads locked past its sessions' bound -- leaves the
+/// member serving the other's datasets. A write needing one of its datasets
+/// is refused UNAVAILABLE naming the dataset and that database, until the
+/// database answers; then the raise commits there and the write goes on.
+/// Before (rows part 3b), the whole takeover failed closed.
 #[test]
-fn a_lake_database_silent_at_the_raise_fails_the_takeover_naming_it() {
-    let (urls, _stores, spread) = two_lake_databases(Some(1000));
+fn a_lake_database_silent_at_the_raise_refuses_its_datasets_by_name_and_serves_the_rest() {
+    let (urls, stores, spread) = two_lake_databases(Some(1000));
+    let (here, there) = (unique("coinbase-1:daily"), unique("coinbase-2:daily"));
+    let subject = unique("LCL-BTC");
+    let mut n = 0;
+    let mut record = |dataset: &str| {
+        n += 1;
+        meridian_lake::Store::record(
+            &spread,
+            dataset,
+            vec![close(dataset, "a", &subject, &format!("2026-10-{n:02}"), n)],
+            10 * n,
+        )
+    };
+    // Each begun in the database the record names for it, and written once
+    // through the member while both answer: where its head is is found, as
+    // a running lake's datasets are.
+    assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);
+    assert!(stores[1].adopt().unwrap() > 0);
+    stores[1]
+        .record(
+            &there,
+            vec![close(&there, "a", &subject, "2026-09-01", 1)],
+            1,
+        )
+        .unwrap();
+    record(&here).expect("both answer");
+    record(&there).expect("both answer");
     let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     admin
         .batch_execute("BEGIN; LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE")
         .unwrap();
-    let by = with_items_in(45, &[(&unique("coinbase-1:daily"), 1, 45)]);
+    let by = with_items_in(45, &[(&here, 0, 45), (&there, 1, 45)]);
     let started = std::time::Instant::now();
-    let refused = meridian_lake::Store::take_over(&spread, &by).expect_err("database 1 silent");
+    assert_eq!(
+        meridian_lake::Store::take_over(&spread, &by)
+            .expect("the answering database's datasets are served"),
+        45
+    );
     let took = started.elapsed();
-    admin.batch_execute("ROLLBACK").unwrap();
-    let words = refused.to_string();
-    assert!(words.contains("lake database 1"), "{words}");
     assert!(
         took < std::time::Duration::from_secs(10),
-        "refused only after {took:?}"
+        "answered only after {took:?}"
     );
+    record(&here).expect("its database answered: served");
+    let refused = record(&there).expect_err("its database is silent");
+    let words = refused.to_string();
+    assert!(
+        matches!(refused, meridian_lake::store::StoreError::Unavailable(_)),
+        "{refused:?}"
+    );
+    assert!(
+        words.contains(&there) && words.contains("lake database 1"),
+        "{words}"
+    );
+    admin.batch_execute("ROLLBACK").unwrap();
+    record(&there).expect("served once its database answers");
+    assert_eq!(
+        dataset_epoch_in(&urls[1], &there),
+        45,
+        "raised where the record names it"
+    );
+    let at_home: i64 = postgres::Client::connect(&urls[0], postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM lake_partition WHERE dataset = $1",
+            &[&there],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(at_home, 0, "never written at home, while silent or after");
 }
 
 /// T17 per item (M2 2.3, 3.3; rows part 3b): a dataset the record answered

@@ -46,6 +46,9 @@ pub struct Spread {
     /// move to another database waits until every member seen within that
     /// long runs it. None set, nothing is waited on.
     rollout: Option<(String, std::time::Duration, Arc<dyn meridian_clock::Clock>)>,
+    /// The take's databases that did not answer its raise (M2 E3): their
+    /// items unserved, each raised again when an act is refused for one.
+    unraised: meridian_changes::databases::Unraised,
 }
 
 /// How many times an act is routed again to the database its partition's
@@ -134,6 +137,7 @@ impl Spread {
             groups,
             settled: Default::default(),
             rollout: None,
+            unraised: Default::default(),
         }
     }
 
@@ -226,6 +230,31 @@ impl Spread {
             }
         }
         Ok(away)
+    }
+
+    /// The take's databases that did not answer its raise, raised again
+    /// (M2 4.1 step 2, E3): each that answers now has its items served by
+    /// every database's writer. Whether one answered. Refused where the
+    /// raise is (a newer take: [`StoreError::Fenced`]).
+    fn raise_again(&self) -> Result<bool> {
+        let Some((by, silent)) = self.unraised.take() else {
+            return Ok(false);
+        };
+        let mut answered = false;
+        for d in silent {
+            match self.database(d).take_over(&by) {
+                Ok(_) => {
+                    let items = self.unraised.answered(&by, d);
+                    for store in &self.stores {
+                        store.serve(items.iter().map(String::as_str));
+                    }
+                    answered = true;
+                }
+                Err(StoreError::Unavailable(_)) => {}
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(answered)
     }
 
     /// Whether `store`, not home, holds one of this member's group's
@@ -665,6 +694,7 @@ impl Store for Spread {
         // database's store holds it that long, and so does this.
         let deadline = std::time::Instant::now() + crate::moves::hold_now();
         let mut routed = 0;
+        let mut raised_again = false;
         while routed < ROUTED_AGAIN {
             // Its partition's head's database (step 3d; ruled 2026-11-14):
             // where its group writes it until it moves home.
@@ -704,6 +734,18 @@ impl Store for Spread {
                 Err(StoreError::Held(_)) if std::time::Instant::now() < deadline => {
                     self.route_again(&partition);
                     std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                // It needs an item whose database did not answer the take's
+                // raise (E3): that database raised again, once, and the act
+                // goes on where it now answers; else refused, naming the
+                // item and the database.
+                Err(StoreError::Unavailable(words))
+                    if meridian_changes::is_not_served(&words) && !raised_again =>
+                {
+                    raised_again = true;
+                    if !self.raise_again()? {
+                        return Err(StoreError::Unavailable(words));
+                    }
                 }
                 other => return other,
             }
@@ -909,6 +951,7 @@ impl Store for Spread {
         let every: Vec<u32> = (0..self.count()).collect();
         let mut epoch = None;
         let mut refused = None;
+        let mut silent = std::collections::BTreeMap::new();
         for (d, answered) in meridian_changes::databases::in_parallel(&every, |d| {
             let store = self.database(d);
             if d != own && !named.contains(&d) && (by_record || !self.ahead_in(store)?) {
@@ -919,9 +962,14 @@ impl Store for Spread {
             match answered {
                 Ok(raised) if d == own => epoch = raised,
                 Ok(_) => {}
-                // A database silent at the raise fails the takeover
-                // closed, naming it (T11; 6.2): nothing is served by this
-                // member until a takeover raises it.
+                // Another of the group's databases silent at the raise
+                // (E3; T11; 6.2): the member serves the others' items, and
+                // refuses each of its items by name until it answers.
+                Err(StoreError::Unavailable(why)) if d != own => {
+                    silent.insert(d, meridian_changes::databases::not_raised("book", d, &why));
+                }
+                // Home silent: the seat is not served from a database its
+                // member does not reach (4.1.1(a)); refused, naming it.
                 Err(StoreError::Unavailable(why)) => {
                     refused.get_or_insert(StoreError::Unavailable(
                         meridian_changes::databases::not_raised("book", d, &why),
@@ -932,13 +980,27 @@ impl Store for Spread {
                 }
             }
         }
-        match (refused, epoch) {
-            (Some(refused), _) => Err(refused),
-            (None, Some(epoch)) => Ok(epoch),
-            (None, None) => Err(StoreError::Unavailable(
-                meridian_changes::databases::not_raised("book", own, "no answer"),
-            )),
+        let epoch = match (refused, epoch) {
+            (Some(refused), _) => return Err(refused),
+            (None, Some(epoch)) => epoch,
+            (None, None) => {
+                return Err(StoreError::Unavailable(
+                    meridian_changes::databases::not_raised("book", own, "no answer"),
+                ))
+            }
+        };
+        if !silent.is_empty() {
+            tracing::warn!(
+                databases = ?silent.keys().collect::<Vec<_>>(),
+                "a book database did not answer the takeover's raise: its items are refused by \
+                 name until it answers, and the others' are served"
+            );
         }
+        let unserved = self.unraised.keep(by, silent);
+        for store in &self.stores {
+            store.hold_unserved(unserved.clone());
+        }
+        Ok(epoch)
     }
 
     fn head_epoch(&self) -> Result<u64> {

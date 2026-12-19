@@ -771,41 +771,79 @@ fn each_item_is_raised_in_the_database_the_record_names_and_only_there() {
     );
 }
 
-/// T11 (M2 4.1 step 2, E3, 6.2): one of a group's databases silent at the
-/// raise -- its head table locked past its sessions' bound -- fails the
-/// takeover closed, naming that database: the member serves nothing it
-/// did not raise. Before, the database was never asked, and the takeover
-/// was answered as if raised.
+/// T11 and E3 (M2 4.1 step 2, 6.2; DL 2026-12-19, an act needing an item
+/// its member has not served): one of a group's databases silent at the
+/// raise -- its head table locked past its sessions' bound -- leaves the
+/// member serving the others' items. An act needing one of its items is
+/// refused UNAVAILABLE naming the item and that database, until the
+/// database answers; then the raise commits there and the act goes on.
+/// Before (rows part 3b), the whole takeover failed closed.
 #[test]
-fn a_database_silent_at_the_raise_fails_the_takeover_naming_it() {
+fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_served() {
+    use meridian_bor::store::placement_of;
     let (urls, spread) = two_book_databases(2, Some(1000));
+    let placed_in = |partition: &str| loop {
+        let account = unique("ACC-silent");
+        if placement_of(&account, 2) == partition {
+            assert_eq!(
+                Store::place_first(&spread, &account, &account).unwrap(),
+                partition
+            );
+            break account;
+        }
+    };
+    // P0 written at home once while every database answers: where its head
+    // is is settled, as a running book's partitions are. An unsettled one
+    // is found by asking every database's head (step 3d's routing), which
+    // a silent database holds up whatever this test's case (the handover).
+    assert!(Store::adopt(&spread).unwrap() > 0);
+    act_once(&spread, &placed_in("P0")).expect("every database answers");
     let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     admin
         .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
         .unwrap();
     let by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 45)]);
     let started = std::time::Instant::now();
-    let refused = Store::take_over(&spread, &by).expect_err("database 1 silent");
+    assert_eq!(
+        Store::take_over(&spread, &by).expect("the answering database's items are served"),
+        45
+    );
     let took = started.elapsed();
-    admin.batch_execute("ROLLBACK").unwrap();
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "answered only after {took:?}"
+    );
+    act_once(&spread, &placed_in("P0")).expect("P0's database answered: served");
+    let refused = act_once(&spread, &placed_in("P1")).expect_err("P1's database is silent");
     let words = refused.to_string();
-    assert!(words.contains("book database 1"), "{words}");
     assert!(
         matches!(refused, meridian_bor::store::StoreError::Unavailable(_)),
         "{refused:?}"
     );
     assert!(
-        took < std::time::Duration::from_secs(10),
-        "refused only after {took:?}"
+        words.contains("P1") && words.contains("book database 1"),
+        "{words}"
+    );
+    admin.batch_execute("ROLLBACK").unwrap();
+    act_once(&spread, &placed_in("P1")).expect("served once its database answers");
+    assert_eq!(
+        epoch_in(&urls[1], "P1"),
+        45,
+        "raised where the record names it"
     );
 }
 
 /// One act on a new account by `writer`, as the shared suite's book hook
 /// acts: an attribute set. The store's error, said, when refused.
-fn act_once(writer: &PostgresStore) -> Result<(), String> {
+fn act_once_said(writer: &PostgresStore) -> Result<(), String> {
+    act_once(writer, &unique("ACC-item")).map_err(|refused| refused.to_string())
+}
+
+/// One act on `account` by `writer`: an attribute set.
+fn act_once(writer: &dyn Store, account: &str) -> Result<(), meridian_bor::store::StoreError> {
     use meridian_bor::decide::{set_attribute, Context};
     use meridian_bor::store::Decided;
-    let account = unique("ACC-item");
+    let account = account.to_string();
     let request = SetAccountAttributeRequest {
         account_id: account.clone(),
         attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
@@ -836,7 +874,6 @@ fn act_once(writer: &PostgresStore) -> Result<(), String> {
         },
     )
     .map(|_| ())
-    .map_err(|refused| refused.to_string())
 }
 
 /// T17 per item (M2 2.3, 3.3; rows part 3b): an item the record answered
@@ -862,14 +899,14 @@ fn an_items_own_token_compares_equal_higher_and_by_generation() {
         .collect();
     let items: Vec<(&str, u64)> = partitions.iter().map(|p| (p.as_str(), 50)).collect();
     assert_eq!(writer.take_over(&with_items(45, &items)).unwrap(), 45);
-    act_once(&writer).expect("equal: the item's own token");
+    act_once_said(&writer).expect("equal: the item's own token");
     admin
         .execute(
             "UPDATE book_partition_head SET epoch = 40 WHERE partition <> 'control'",
             &[],
         )
         .unwrap();
-    act_once(&writer).expect("higher: a head below the item's token is raised to it");
+    act_once_said(&writer).expect("higher: a head below the item's token is raised to it");
     let held: Vec<i64> = admin
         .query(
             "SELECT DISTINCT epoch FROM book_partition_head
@@ -899,7 +936,7 @@ fn an_items_own_token_compares_equal_higher_and_by_generation() {
             .unwrap(),
         1
     );
-    let refused = act_once(&writer).expect_err("an old generation");
+    let refused = act_once_said(&writer).expect_err("an old generation");
     assert!(refused.contains(meridian_changes::FENCED), "{refused}");
 }
 
@@ -946,7 +983,7 @@ fn a_re_take_on_a_new_timeline_raises_an_item_above_the_seat_to_its_token() {
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(60));
     assert_eq!(store.epoch(), 60);
-    act_once(&store).expect("a commit under the re-take's token");
+    act_once_said(&store).expect("a commit under the re-take's token");
     let below: i64 = admin
         .query_one(
             "SELECT count(*) FROM book_partition_head WHERE epoch <> 60",

@@ -2663,6 +2663,13 @@ impl PostgresStore {
                         }));
                     }
                 }
+                // An item its member holds and does not serve -- its
+                // database's raise not committed for it (M2 4.1, the new
+                // owner's side, per item; E3) -- is refused by name, never
+                // decided without it, and never looked for or raised elsewhere.
+                if let Err(why) = self.fence.serves(partition) {
+                    return Err(Unbatched::Whole(StoreError::Unavailable(why)));
+                }
                 // Written where its head is (step 3d; ruled 2026-11-14): another
                 // of the book's databases holding it further on under this group --
                 // the database count was raised and it is not moved home yet, or a
@@ -6507,6 +6514,17 @@ impl PostgresStore {
         let _ = self
             .databases
             .set(stores.iter().map(Arc::downgrade).collect());
+    }
+
+    /// Hold `items` unserved by this store's writer, each with why
+    /// ([`meridian_changes::Fence::hold_unserved`]).
+    pub fn hold_unserved(&self, items: std::collections::BTreeMap<String, String>) {
+        self.fence.hold_unserved(items);
+    }
+
+    /// Serve `items` from here ([`meridian_changes::Fence::serve`]).
+    pub fn serve<'a>(&self, items: impl IntoIterator<Item = &'a str>) {
+        self.fence.serve(items);
     }
 
     /// This store's database among the book's: its place in the list it
