@@ -1,0 +1,221 @@
+// What a deployment admin authors, and what the conductor's configuration
+// store serves from it: a connectivity plugin's link to its `ems`, the
+// `ems`'s venue account map and the venue's catalogue.
+//
+// Derived from workflow W11.20 to W11.22 (contract v22). Every message here
+// traces to a matrix row; see matrix/matrix.tsv.
+//
+// Everything here lives in the conductor's configuration store. The dashboard
+// writes it by command and reads it by query; a sidecar reads its own plugin's
+// part by query, answered for the instance the envelope names and no other.
+
+syntax = "proto3";
+
+package meridian.v1;
+
+// A connectivity plugin's users (W11.21). Plugin-facing, and imported from
+// there at the revision this repository pins.
+import "meridian/v1/sidecar.proto";
+
+// The order path's order types, times in force and strategy kinds (W11,
+// contract v22), which a venue's catalogue lists.
+import "meridian/v1/book.proto";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// W11.20 to W11.22 — a connectivity plugin's `ems`, and its venue's catalogue,
+// contract v22
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Ruled 2026-10-10 (step 5's Q14 extended; the order-path plan's Q20): the
+// deployment admin makes a connectivity plugin available; the `ems` plugin's
+// admin links an available one to their `ems` and makes it available to the
+// `ems`'s users; each connectivity plugin is linked to exactly one `ems`,
+// and an `ems`, usually a desk, may have many. The `ems` maps its accounts to
+// the venue account codes they trade under, so it sets the venue's account
+// field and the sidecar stamps a venue fact's account
+// (`venue-account-map`); a connectivity plugin links no account of its own.
+// The conductor keeps each, every change its own record (decisions/031:
+// ConnectivityLinkChange and VenueAccountMapChange, kept by the conductor and
+// named in the dictionary with `kept_by: conductor`, which no proto carries,
+// as the dashboard keeps ServiceAccountChange), and delivers them beside
+// each plugin's scope (W4.11). ConnectivityLink and
+// VenueAccountMap ride that delivery, so they are plugin-facing, declared in
+// meridian-schema's sidecar.proto and imported from there.
+
+// W11.21. For a deployment admin, at the page only (access): makes an
+// instance holding `connectivity` available, or withdraws it. Answered by
+// its link as recorded. Nothing is available by default.
+message SetConnectivityAvailableRequest {
+  string connectivity_instance_id = 1;
+  bool available = 2;
+  // Why, kept with the change's record.
+  string note = 3;
+}
+
+// W11.21. For the `ems` plugin's admin, at the page only (access): links an
+// available connectivity plugin to their `ems`, or unlinks it (an empty
+// ems_instance_id), and makes it available to the `ems`'s users. Refused
+// REFUSAL_REASON_CONNECTIVITY_LINKED for one already linked to another
+// `ems`. Unlinking leaves the placements already made as they are.
+message LinkConnectivityRequest {
+  string connectivity_instance_id = 1;
+  string ems_instance_id = 2;
+  // The whole set, replacing the last.
+  repeated ConnectivityUser users = 3;
+  string note = 4;
+}
+
+// W11.22. Sent by the `ems` acting for the admin viewing its page (W4.9):
+// maps an account to the venue account code it trades under at one of the
+// `ems`'s connectivity plugins, or removes the mapping (an empty
+// account_id). Answered by the `ems`'s map as recorded; refused
+// REFUSAL_REASON_ACCOUNT_NOT_LINKABLE for an account not granted to the
+// `ems`'s instance (W6.30), REFUSAL_REASON_CONNECTIVITY_NOT_ALLOWED for a
+// connectivity plugin not linked to it, ALREADY_EXISTS for a code mapped on
+// that plugin already.
+message MapVenueAccountRequest {
+  string connectivity_instance_id = 1;
+  string venue_account_code = 2;
+  string account_id = 3;
+  // Stamped by the sidecar: the sending instance.
+  string ems_instance_id = 4;
+}
+
+// A venue's offering per venue account code (W11.20), converted at the edge
+// from the venue's own definitions: not a capability, and nothing declared
+// about the role. What is not listed is rejected unsupported if sent.
+message VenueCatalogue {
+  // The connectivity plugin it came from: the stamped publisher's.
+  string connectivity_instance_id = 1;
+  string venue_account_code = 2;
+  repeated VenueOrderType order_types = 3;
+  repeated VenueStrategy strategies = 4;
+  repeated VenueEligibility eligibility = 5;
+  // Contract v23 (W11.20, W11.23, W11.24): what the connectivity plugin
+  // sends its venue when the `ems` accepts a venue-originated fill or
+  // answers it DK. Unspecified, as a v22 catalogue is, reads as none.
+  ExecutionAcknowledgement execution_acknowledgement = 6;
+  // Contract v26 (W11.20; G1 question 5, approved 2026-10-14): the
+  // environment the plugin's session actually reached, read from the
+  // vendor's host, in the role-common setting's values -- `live`,
+  // `sandbox` or `paper`; empty, as a v25 catalogue is, is no report. A
+  // connection is demo only while its setting and this both say `sandbox`
+  // or `paper`.
+  string environment = 7;
+  // Contract v27 (W11.20; the gaps spec's B4): the placement types the
+  // venue takes beside its order types; one not listed is rejected
+  // unsupported by the connectivity plugin. Empty, as a v26 catalogue is,
+  // reads as DMA alone.
+  repeated PlacementType placement_types = 8;
+}
+
+// The acknowledgement a venue takes of an execution it originated (W11.20;
+// contract v23). Never a record of one sent: FIX answers BN with nothing.
+enum ExecutionAcknowledgement {
+  // Not said: read as EXECUTION_ACKNOWLEDGEMENT_NONE, the venue not told.
+  EXECUTION_ACKNOWLEDGEMENT_UNSPECIFIED = 0;
+  // The venue takes neither message: nothing is sent at an accept or a DK.
+  EXECUTION_ACKNOWLEDGEMENT_NONE = 1;
+  // FIX's ExecutionAcknowledgement (35=BN): ExecAckStatus (1036) Accepted
+  // at an accept, Don't know / Rejected with DKReason (127) at a DK.
+  EXECUTION_ACKNOWLEDGEMENT_BN = 2;
+  // FIX's DontKnowTrade (35=Q) at a DK, and nothing at an accept.
+  EXECUTION_ACKNOWLEDGEMENT_DONT_KNOW_TRADE = 3;
+}
+
+// An order type the venue offers, with the times in force it takes.
+message VenueOrderType {
+  OrderType order_type = 1;
+  repeated TimeInForce times_in_force = 2;
+  int64 stated_at_ns = 3;
+}
+
+// A broker's strategy (the order-path plan's refresh, Q31, as refined and
+// ruled 2026-10-12): the strategy and its parameters on the model of FIXatdl,
+// the FIX Trading Community's standard for describing algorithmic strategies,
+// or mapping one to one onto it, so a broker's published definitions are
+// imported at the edge rather than keyed again.
+message VenueStrategy {
+  // Which of the contract's kinds it is the broker's, where it is one.
+  StrategyKind kind = 1;
+  // The broker's name for it.
+  string name = 2;
+  int64 stated_at_ns = 3;
+  // Its parameters, as FIXatdl's Parameter elements describe them.
+  repeated StrategyParameter parameters = 4;
+}
+
+// One parameter of a broker's strategy, on FIXatdl's Parameter: its name,
+// type, whether required (use="required"), its range (minValue, maxValue),
+// its allowed values (EnumPair) and its default (initValue). FIXatdl's
+// fixTag and the strategy's wireValue stay at the edge: an `ems` never
+// meets a FIX tag (W11.20).
+message StrategyParameter {
+  string name = 1;
+  StrategyParameterType type = 2;
+  bool required = 3;
+  // In the type's text form; empty where unbounded.
+  string min_value = 4;
+  string max_value = 5;
+  // Empty where any value of the type is allowed.
+  repeated string allowed_values = 6;
+  string default_value = 7;
+}
+
+// FIXatdl's parameter types (Int_t, Float_t, Qty_t, Price_t, PriceOffset_t,
+// Amt_t, Percentage_t, Boolean_t, Char_t, String_t, UTCTimestamp_t,
+// LocalMktDate_t), in the contract's spelling.
+enum StrategyParameterType {
+  STRATEGY_PARAMETER_TYPE_UNSPECIFIED = 0;
+  STRATEGY_PARAMETER_TYPE_INT = 1;
+  STRATEGY_PARAMETER_TYPE_FLOAT = 2;
+  STRATEGY_PARAMETER_TYPE_QTY = 3;
+  STRATEGY_PARAMETER_TYPE_PRICE = 4;
+  STRATEGY_PARAMETER_TYPE_PRICE_OFFSET = 5;
+  STRATEGY_PARAMETER_TYPE_AMOUNT = 6;
+  STRATEGY_PARAMETER_TYPE_PERCENTAGE = 7;
+  STRATEGY_PARAMETER_TYPE_BOOLEAN = 8;
+  STRATEGY_PARAMETER_TYPE_CHAR = 9;
+  STRATEGY_PARAMETER_TYPE_STRING = 10;
+  STRATEGY_PARAMETER_TYPE_UTC_TIMESTAMP = 11;
+  STRATEGY_PARAMETER_TYPE_LOCAL_MARKET_DATE = 12;
+}
+
+// The venue's eligibility for one instrument.
+message VenueEligibility {
+  string instrument_id = 1;
+  bool fractionable = 2;
+  bool shortable = 3;
+  int64 stated_at_ns = 4;
+  BorrowStatus borrow_status = 5;
+  // The options level the venue states for the account; 0 where none.
+  uint32 options_level = 6;
+}
+
+// A venue's borrow status for an instrument (W11.18's easy- and
+// hard-to-borrow).
+enum BorrowStatus {
+  BORROW_STATUS_UNSPECIFIED = 0;
+  BORROW_STATUS_EASY_TO_BORROW = 1;
+  BORROW_STATUS_HARD_TO_BORROW = 2;
+}
+
+// W11.20. Published by a connectivity plugin, per venue account code its
+// `ems` mapped; kept by the conductor, latest per code, each change its own
+// record; heard by the `ems` and the `oms`.
+message VenueCatalogueEvent {
+  VenueCatalogue catalogue = 1;
+  // Stamped by the sidecar, whatever the plugin sent.
+  string publisher_instance_id = 2;
+}
+
+// W11.20. The latest per venue account code; a code the plugin has not
+// published is answered empty, not refused.
+message ReadVenueCatalogueRequest {
+  string connectivity_instance_id = 1;
+  string venue_account_code = 2;
+}
+
+message ReadVenueCatalogueReply {
+  VenueCatalogue catalogue = 1;
+}

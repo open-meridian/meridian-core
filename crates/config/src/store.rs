@@ -1,9 +1,9 @@
 //! What the configuration store holds, and what any store of it must provide.
 //!
-//! The records are the contract's own messages (`meridian.v1`, config.proto),
-//! held as they are rather than mapped into a second set of types: they are
-//! core's types already, and a copy would be a second place for a field to be
-//! missing.
+//! The records are the contract's own messages (`meridian.v1`, the conductor's
+//! protos), held as they are rather than mapped into a second set of types:
+//! they are core's types already, and a copy would be a second place for a
+//! field to be missing.
 //!
 //! Most rules are checked above the store, in [`crate::rules`], against a
 //! snapshot. Two are not, because a check and a write in separate steps would
