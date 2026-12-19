@@ -128,6 +128,7 @@ pub fn check(
     bound: bool,
 ) -> Result<Verified, Dropped> {
     if !crate::routing::takes_tail(topic) {
+        // INTERIM(v32): a row that carries no sender segment (the stores' `platform.{lake,book}.internal.raise-shard.*` and analytics' standing relay, `platform.analytics.internal.standing.*`) is answered as nobody's with its reply subject unread, step 3 not applied to it, until B3 part 2 holds its reply subject to the inboxes of the credentials its row grants, from 32.0's generated tables (M5 3.6, row 4)
         return Ok(Verified::Unnamed);
     }
     let tokens: Vec<&str> = delivered.split('.').collect();
