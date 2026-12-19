@@ -270,9 +270,9 @@ impl Spread {
                         return Ok(true);
                     }
                     let there = store.tip(&partition)?;
-                    // A move's pointer (its epoch `POINTER_EPOCH`) is never written there.
+                    // A head a move let go is never written there.
                     let named_mine = there.as_ref().is_some_and(|tip| {
-                        tip.epoch != meridian_changes::moves::POINTER
+                        !tip.let_go
                             && tip
                                 .writer_group
                                 .is_none_or(|group| group == self.groups.mine())
@@ -320,8 +320,8 @@ impl Spread {
         // it further on (3c's finding 2).
         let mut unread = false;
         for (d, store) in self.stores.iter().enumerate() {
-            // A pointer (its epoch `POINTER_EPOCH`) is where a move let it go, never where
-            // it is written.
+            // A head let go (its state `let-go`) is where a move let it go, never
+            // where it is written.
             let tip = match store.tip(partition) {
                 Ok(Some(tip)) => tip,
                 Ok(None) => continue,
@@ -330,7 +330,7 @@ impl Spread {
                     continue;
                 }
             };
-            if tip.epoch == meridian_changes::moves::POINTER {
+            if tip.let_go {
                 continue;
             }
             let named = tip

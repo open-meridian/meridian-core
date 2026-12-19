@@ -105,7 +105,7 @@ impl Writes for Hook {
             .unwrap()
             .execute(
                 "UPDATE book_partition_head SET generation = $1, epoch = $2
-                  WHERE epoch <> -1 AND partition <> 'control'",
+                  WHERE state = 'open' AND partition <> 'control'",
                 &[&(token.generation as i32), &(token.epoch as i64)],
             )
             .unwrap();

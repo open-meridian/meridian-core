@@ -87,14 +87,14 @@ fn the_seed_takes_each_partitions_open_head_and_database_and_stops_at_a_pointer_
         );
         plant(
             &one_url,
-            "UPDATE book_partition_head SET epoch = -1, sequence = 5, writer_group = 0
+            "UPDATE book_partition_head SET state = 'let-go', sequence = 5, writer_group = 0
               WHERE partition = 'P0';
              INSERT INTO book_writer_group (writer_group, epoch) VALUES (1, 30)
                  ON CONFLICT (writer_group) DO UPDATE SET epoch = 30;",
         );
         plant(
             p2_pointer,
-            "UPDATE book_partition_head SET epoch = -1, sequence = 3 WHERE partition = 'P2'",
+            "UPDATE book_partition_head SET state = 'let-go', sequence = 3 WHERE partition = 'P2'",
         );
         let _ = p2_other;
         let record_url = Scratch::ownership_record(
@@ -449,6 +449,25 @@ fn an_upgrade_from_v31_takes_the_greatest_epoch_and_refuses_a_pointer_alone_by_n
     store
         .migrate(&meridian_clock::SystemClock)
         .expect("v31's book migrates to this release");
+    // The pointer let go at its sequence, its epoch as v31 left it; the open
+    // head open (M2 3.3, 2.5; rows part 4b).
+    let states: Vec<(String, String, i64, i64)> = client
+        .query(
+            "SELECT partition, state, sequence, epoch FROM book_partition_head
+              WHERE partition IN ('P1', 'P2') ORDER BY partition",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            ("P1".to_string(), "let-go".to_string(), 3, -1),
+            ("P2".to_string(), "open".to_string(), 6, 9),
+        ]
+    );
     let record_url = Scratch::ownership_record(
         &super::url(),
         &unique("bor_from_v31_record")

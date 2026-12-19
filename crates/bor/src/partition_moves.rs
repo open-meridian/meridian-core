@@ -224,7 +224,7 @@ impl Mover {
             }
         }
         Ok(at_home
-            .filter(|tip| tip.epoch == meridian_changes::moves::POINTER && named(tip) == owner)
+            .filter(|tip| tip.let_go && named(tip) == owner)
             .map(|_| home))
     }
 
@@ -237,7 +237,7 @@ impl Mover {
         let home = meridian_changes::databases::of_group(owner, self.stores.len() as u32) as usize;
         let opened = self.stores[home]
             .tip(partition)?
-            .filter(|tip| tip.epoch != meridian_changes::moves::POINTER)
+            .filter(|tip| !tip.let_go)
             .map(|tip| tip.head);
         let Some(opened) = opened else {
             return Ok(0);
@@ -247,9 +247,9 @@ impl Mover {
             if d == home {
                 continue;
             }
-            let pointer = store.tip(partition)?.is_some_and(|tip| {
-                tip.epoch == meridian_changes::moves::POINTER && tip.head <= opened
-            });
+            let pointer = store
+                .tip(partition)?
+                .is_some_and(|tip| tip.let_go && tip.head <= opened);
             if pointer {
                 gone += store.forget_partition(partition)?;
             }
@@ -547,8 +547,7 @@ impl Mover {
     /// go there, where its head is not written (the review's M4, C5).
     fn let_go_aborted(&self, to: &PostgresStore, partition: &str) {
         let written = to.tip(partition).ok().flatten().is_some_and(|tip| {
-            tip.epoch != meridian_changes::moves::POINTER
-                && tip.writer_group == Some(self.owner_now(partition).unwrap_or(u32::MAX))
+            !tip.let_go && tip.writer_group == Some(self.owner_now(partition).unwrap_or(u32::MAX))
         });
         if written {
             return;
@@ -807,7 +806,7 @@ fn rebalance_one(mover: &Mover, partition: &str) -> Option<Result<Ended>> {
             .tip(partition)
             .ok()
             .flatten()
-            .is_some_and(|tip| tip.epoch != meridian_changes::moves::POINTER);
+            .is_some_and(|tip| !tip.let_go);
         if written_there && !mover.rolled_out(partition) {
             return None;
         }

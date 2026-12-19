@@ -1088,3 +1088,60 @@ fn a_re_take_on_a_new_timeline_raises_an_item_above_the_seat_to_its_token() {
         .get(0);
     assert_eq!(below, 0, "every head at the re-take's token");
 }
+
+/// Each head's (partition, sequence, epoch, state), the control's left out.
+fn heads_held(admin: &mut postgres::Client) -> Vec<(String, i64, i64, String)> {
+    admin
+        .query(
+            "SELECT partition, sequence, epoch, state FROM book_partition_head
+              WHERE partition <> 'control' ORDER BY partition",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
+}
+
+/// M2 3.3, 4.2 step 2 (rows part 4b): a head a move let go (state
+/// `let-go`) admits nothing, whatever token is presented. At its writer's
+/// own token (equal) and below it (the writer's higher) the commit is
+/// refused, nothing written and the head not raised; it keeps the token it
+/// was let go under. Before, a head let go was an epoch of -1 (a pointer),
+/// and a head at a writer's epoch was let go by nothing.
+#[test]
+fn a_let_go_head_admits_nothing_at_an_equal_or_a_higher_token() {
+    use meridian_bor::store::StoreError;
+    let (url, writer) = isolated();
+    assert_eq!(writer.adopt().unwrap(), 1);
+    assert_eq!(writer.take_over(&token(45)).unwrap(), 45);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET state = 'let-go' WHERE partition <> 'control'",
+            &[],
+        )
+        .unwrap();
+    let account = unique("ACC-let-go");
+    let before = heads_held(&mut admin);
+    let refused = act_once(&*writer, &account).expect_err("equal: a let-go head");
+    assert!(matches!(refused, StoreError::Held(_)), "{refused}");
+    assert_eq!(heads_held(&mut admin), before, "nothing written");
+    admin
+        .execute(
+            "UPDATE book_partition_head SET epoch = 40 WHERE partition <> 'control'",
+            &[],
+        )
+        .unwrap();
+    let before = heads_held(&mut admin);
+    let refused = act_once(&*writer, &account).expect_err("higher: a let-go head");
+    assert!(matches!(refused, StoreError::Held(_)), "{refused}");
+    assert_eq!(
+        heads_held(&mut admin),
+        before,
+        "nothing written, and the let-go head not raised to the writer's token"
+    );
+    assert!(before
+        .iter()
+        .all(|(_, _, epoch, state)| *epoch == 40 && state == "let-go"));
+}

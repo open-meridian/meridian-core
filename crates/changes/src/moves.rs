@@ -212,3 +212,9 @@ pub const POINTER_EPOCH: i64 = -1;
 
 /// [`POINTER_EPOCH`] as a head's epoch is read (`as u64`).
 pub const POINTER: u64 = POINTER_EPOCH as u64;
+
+/// The state of a head a move let go (spec M2 3.3, 4.2 step 2; `let-go` a
+/// candidate name, M2 11): nothing commits under it, whatever token is
+/// presented, and it keeps the token it was let go under. The book and the
+/// lake keep it in each head row's `state`, beside `open`.
+pub const LET_GO: &str = "let-go";

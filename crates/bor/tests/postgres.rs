@@ -9007,7 +9007,7 @@ async fn review_c3_a_switch_stopped_between_its_two_databases_leaves_one_owner()
     let top = tips.iter().map(|tip| tip.head).max().unwrap();
     let written: std::collections::BTreeSet<Option<u32>> = tips
         .iter()
-        .filter(|tip| tip.head == top && tip.epoch != meridian_changes::moves::POINTER)
+        .filter(|tip| tip.head == top && !tip.let_go)
         .map(|tip| tip.writer_group)
         .collect();
     assert!(written.len() <= 1, "two owners at {top}: {tips:?}");
@@ -9903,12 +9903,12 @@ async fn a_mover_frozen_at_its_open_holds_no_other_groups_takeover_past_the_open
     let raised = ones_took.expect("group 1's takeover in database 1");
     zeros_took.expect("group 0's takeover in database 1");
     assert!(raised > held, "{raised}");
-    // The open failed as a move's open does: let go, a pointer still.
+    // The open failed as a move's open does: let go, and let go still.
     assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
     let tips = blocking(|| heads_of(&h.urls, &partition));
     assert_eq!(
-        (tips[1].writer_group, tips[1].epoch),
-        (Some(1), meridian_changes::moves::POINTER),
+        (tips[1].writer_group, tips[1].let_go),
+        (Some(1), true),
         "let go, its target not opened: {tips:?}"
     );
     // The sweep opens it, at the epoch the takeover raised.
@@ -10324,8 +10324,8 @@ async fn review_c8_moves_by_hand_back_and_forth_are_each_recorded_and_kept() {
     blocking(move || drop((zero, one, zero_store, one_store, migrated)));
 }
 
-/// No written head ever carries a move's pointer epoch
-/// (`meridian_changes::moves::POINTER_EPOCH`, negative): a fresh install of
+/// No written head ever carries v31's pointer epoch (negative; a head a
+/// move let go is a state now, `let-go`): a fresh install of
 /// one writer group, and a database shaped as 3c left it (no writer group
 /// named, no group's own epoch) migrated forward and started at two groups,
 /// each commit normally, every head's epoch at least 1.
@@ -10707,7 +10707,7 @@ async fn a_writer_taken_over_at_home_that_follows_another_databases_new_timeline
             .unwrap()
             .query_one(
                 "SELECT min(epoch) FROM book_partition_head
-                  WHERE epoch <> -1 AND coalesce(writer_group, 1) = 1 AND partition <> 'control'
+                  WHERE state = 'open' AND coalesce(writer_group, 1) = 1 AND partition <> 'control'
                     AND partition = ANY ($1)",
                 &[&(0..8)
                     .map(meridian_bor::store::partition_named)
@@ -11314,7 +11314,7 @@ async fn a_read_naming_an_account_follows_its_partition_past_a_stale_view_of_its
         let written = h.one.1.database(1).tip(&partition).unwrap().unwrap();
         assert_eq!(written.writer_group, Some(1));
         let closed = h.one.1.database(0).tip(&partition).unwrap().unwrap();
-        assert_eq!(closed.epoch, meridian_changes::moves::POINTER);
+        assert!(closed.let_go, "{closed:?}");
         assert!(written.head > closed.head, "{written:?} {closed:?}");
         // The reader's `read_after` passes: every database's heads.
         assert!(Store::heads(view.as_ref()).unwrap()[&partition] >= written.head);
@@ -11661,7 +11661,7 @@ async fn a_head_left_written_behind_a_moves_pointers_is_never_read_as_the_partit
         let mut admin = postgres::Client::connect(&h.urls[2], postgres::NoTls).unwrap();
         let left = admin
             .execute(
-                "UPDATE book_partition_head SET sequence = 1 WHERE partition = $1 AND epoch <> -1",
+                "UPDATE book_partition_head SET sequence = 1 WHERE partition = $1 AND state = 'open'",
                 &[&partition],
             )
             .unwrap();
@@ -11688,10 +11688,9 @@ async fn a_head_left_written_behind_a_moves_pointers_is_never_read_as_the_partit
             "{switched:?}"
         );
         let tips = heads_of(&h.urls, &partition);
-        let pointer = meridian_changes::moves::POINTER;
-        assert!(tips[0].epoch == pointer && tips[0].head >= 3, "{tips:?}");
-        assert_eq!(tips[1].epoch, pointer, "{tips:?}");
-        assert!(tips[2].epoch != pointer && tips[2].head == 1, "{tips:?}");
+        assert!(tips[0].let_go && tips[0].head >= 3, "{tips:?}");
+        assert!(tips[1].let_go, "{tips:?}");
+        assert!(!tips[2].let_go && tips[2].head == 1, "{tips:?}");
         // A member started now: its view read from these heads.
         let groups = Groups::new(0, 2).unwrap();
         let stores = reading(&h.urls, groups);
@@ -12178,8 +12177,7 @@ async fn a_read_where_every_head_is_a_pointer_goes_to_the_pointer_furthest_on() 
             "{switched:?}"
         );
         let tips = heads_of(&h.urls, &partition);
-        let pointer = meridian_changes::moves::POINTER;
-        assert!(tips.iter().all(|tip| tip.epoch == pointer), "{tips:?}");
+        assert!(tips.iter().all(|tip| tip.let_go), "{tips:?}");
         assert!(
             tips[0].head < tips[1].head && tips[2].head <= tips[1].head,
             "{tips:?}"

@@ -69,7 +69,7 @@ impl PostgresStore {
     /// This database's heads, as items for the record's seed, at `count`
     /// writer groups, this database `database` of `databases` (M2 2.5):
     /// each partition's group its `writer_group`, else its rendezvous owner
-    /// at the count; its epoch, -1 for a move's pointer; the takeover's time
+    /// at the count; its epoch, -1 for a head a move let go; the takeover's time
     /// that raised it there, where `book_writer_took_over` keeps one.
     ///
     /// Every database of the book holds a head row of every partition
@@ -111,7 +111,7 @@ impl PostgresStore {
     /// (M2 2.5; `ownership_seed_seat`): the greatest of the open heads the group
     /// owns in this database (`owned_in_row`) and its own row
     /// (`book_writer_group`; group 0's is the control head). -1 for a group
-    /// that holds only pointer heads here and no row: reported, not refused
+    /// that holds only heads let go here and no row: reported, not refused
     /// here, since the store's last migrate container decides across its
     /// databases (`ownership_check_seed`). A group holding nothing here is
     /// left out: another of the book's databases seeds it, and the record
@@ -154,7 +154,7 @@ fn heads_in(
         .collect();
     let rows = conn
         .query(
-            "SELECT partition, writer_group, epoch, sequence FROM book_partition_head
+            "SELECT partition, writer_group, epoch, sequence, state FROM book_partition_head
               ORDER BY partition",
             &[],
         )
@@ -163,8 +163,11 @@ fn heads_in(
     for row in rows {
         let partition: String = row.get(0);
         let named: Option<i32> = row.get(1);
-        let epoch: i64 = row.get(2);
         let sequence: i64 = row.get(3);
+        let pointer = row.get::<_, &str>(4) == meridian_changes::moves::LET_GO;
+        // A head a move let go is reported at -1, the seed's word for it
+        // (`meridian_changes::assignment::seed`), whatever token it keeps.
+        let epoch: i64 = if pointer { -1 } else { row.get(2) };
         let named = named
             .and_then(|group| u32::try_from(group).ok())
             .filter(|group| *group < count && partition != CONTROL_PARTITION);
@@ -176,7 +179,6 @@ fn heads_in(
         } else {
             named.unwrap_or_else(|| meridian_changes::groups::owner(&partition, count))
         };
-        let pointer = epoch == meridian_changes::moves::POINTER_EPOCH;
         let home = meridian_changes::databases::of_group(group, databases.max(1)) == database;
         if !pointer && sequence <= 0 && !home && partition != CONTROL_PARTITION {
             continue;
@@ -325,7 +327,11 @@ fn accounts_in(conn: &mut impl GenericClient, partitions: &[String]) -> Result<V
 fn epochs_in(conn: &mut impl GenericClient, count: u32) -> Result<Vec<(u32, i64)>> {
     let heads = conn
         .query(
-            "SELECT partition, writer_group, epoch FROM book_partition_head",
+            // A head a move let go reads -1, the seed's word for it
+            // (`meridian_changes::assignment::seed`).
+            "SELECT partition, writer_group,
+                    CASE WHEN state = 'let-go' THEN -1 ELSE epoch END
+               FROM book_partition_head",
             &[],
         )
         .map_err(unavailable)?;
@@ -352,7 +358,8 @@ fn epochs_in(conn: &mut impl GenericClient, count: u32) -> Result<Vec<(u32, i64)
         };
         match (open.max(row), owned.is_empty()) {
             (Some(epoch), _) => seeds.push((group, epoch)),
-            (None, false) => seeds.push((group, meridian_changes::moves::POINTER_EPOCH)),
+            // Only heads let go here: -1, the seed's word for them.
+            (None, false) => seeds.push((group, -1)),
             (None, true) => {}
         }
     }
