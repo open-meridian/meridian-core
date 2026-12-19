@@ -1555,16 +1555,14 @@ async fn a_handler_knows_the_credential_that_asked_by_its_subject() {
     assert_eq!(String::from_utf8_lossy(&payload), "custody-test-1");
 }
 
-/// The review of v31a-core-2, F1(c), a known gap (INTERIM(v32)): the broker
-/// checks no publisher's right on a reply subject, so a credential that names
-/// another's inbox as its reply-to is read as that other. custody-test-1
-/// sends a take-shard naming custody-test-2, answered on custody-test-2's
-/// inbox, and is asked as custody-test-2: the lake would number a new epoch
-/// and fence custody-test-2's live holder, as often as it is sent. Ignored
-/// until v32 binds the sender at the broker (S2) and its ownership record
-/// replaces this take (v32.8); it then passes, and the ignore is removed.
+/// The review of v31a-core-2, F1(c); M5 T14 and T17: the broker checks no
+/// publisher's right on a reply subject, so a credential could name
+/// another's inbox as its reply-to. custody-test-1 sends a take-shard naming
+/// custody-test-2, to be answered on custody-test-2's inbox. Its sender is
+/// read from its subject, never its inbox, and a reply subject outside the
+/// sender's own prefix is dropped before any handler runs (M5 3.4, step 3):
+/// it is never asked as custody-test-2, and the lake numbers nothing.
 #[tokio::test]
-#[ignore = "INTERIM(v32): a known gap, the asker read from the reply inbox; v32.8 turns it green"]
 async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     let forging = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
     let runtime = NatsBackend::connect(
@@ -1583,10 +1581,7 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     let topic = "platform.lake.command.take-shard";
     let (told, mut asked) = tokio::sync::mpsc::unbounded_channel();
     answering.serve(topic, move |_| {
-        let _ = told.send(match meridian_bus::sender::verified() {
-            meridian_bus::sender::Verified::Sender(sender) => Some(sender.name),
-            _ => None,
-        });
+        let _ = told.send(meridian_bus::sender::verified());
         Ok(("meridian.test.Taken".to_string(), Vec::new()))
     });
     settle().await;
@@ -1600,24 +1595,22 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
         payload_type: "meridian.v1.TakeShardRequest".into(),
         payload: b"instance: custody-test-2".to_vec(),
     };
+    let dropped = meridian_bus::sender::dropped(meridian_bus::sender::Dropped::Reply);
     forging
         .publish_with_reply(
             request_on(topic, "custody-test-1"),
-            "_INBOX.custody-test-2.x",
+            "_INBOX.custody-test-2.y",
             prost::Message::encode_to_vec(&take).into(),
         )
         .await
         .unwrap();
     forging.flush().await.unwrap();
-
-    let asker = tokio::time::timeout(Duration::from_secs(5), asked.recv())
-        .await
-        .expect("the take reached the lake")
-        .expect("its handler said who asked");
-    assert_ne!(
-        asker.as_deref(),
-        Some("custody-test-2"),
-        "custody-test-1's take was asked as custody-test-2"
+    if let Ok(Some(asker)) = tokio::time::timeout(Duration::from_secs(3), asked.recv()).await {
+        panic!("custody-test-1's take on custody-test-2's inbox reached the lake's handler, asked as {asker:?}");
+    }
+    assert!(
+        meridian_bus::sender::dropped(meridian_bus::sender::Dropped::Reply) > dropped,
+        "the forged reply subject was not counted as dropped"
     );
 }
 
