@@ -162,23 +162,19 @@ impl Ownership {
         if w.ghost.timeline[di].is_some_and(|mark| h.token <= mark) {
             w.ghost.violations |= V_RETAKE;
         }
-        // E2: the decision reads every item it serves; checked where the
-        // record names it the owner of both, under the token it holds.
-        let owns = |w: &World, j: usize| {
-            w.members[mi].held[j].is_some_and(|h| h.served && h.token == w.record.token(j))
-                && w.record_holder(m, j)
-        };
-        let group = w.record.items[ii].group;
+        // E2 (7.1, reworded 2026-12-19): no member decides from a fold,
+        // among the items its act reads, missing an acknowledged commit. Any
+        // member, named by the record or not: the act reads its seat's items
+        // it holds (A8: its own group's; else every item it holds), one not
+        // served from what it kept.
         let all = !self.amended(Amend::OwnGroupOnly);
-        let read = |w: &World, j: usize| all || w.record.items[j].group == group;
-        if owns(w, ii) {
-            for j in 0..ITEMS {
-                if read(w, j) && owns(w, j) {
-                    let fold = w.members[mi].fold[j].unwrap_or(0);
-                    if w.ghost.acked[j] & !fold != 0 {
-                        w.ghost.violations |= V_E2;
-                    }
-                }
+        for j in 0..ITEMS {
+            let Some(x) = w.members[mi].held[j] else {
+                continue;
+            };
+            let fold = w.members[mi].fold[j].unwrap_or(0);
+            if (all || x.group == h.group) && w.ghost.acked[j] & !fold != 0 {
+                w.ghost.violations |= V_E2;
             }
         }
         let bit = 1u8 << w.ghost.next_commit;

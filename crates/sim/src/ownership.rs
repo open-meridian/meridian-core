@@ -19,8 +19,9 @@
 //! and the control database, two items. The Lease is an input that can lie
 //! (7.4): any member may read a seat and try its compare-and-set at any
 //! time. The mover is whichever member believes it holds group 0's seat.
-//! A member's act decides from the folds of every item it serves (a
-//! group-wide act, E5), and commits on one of them.
+//! A member's act decides from the folds of every item it holds (a
+//! group-wide act, E5; one not served, from what it kept), and commits on
+//! one of them.
 //!
 //! Actions: a seat's read and its compare-and-set (won, refused, not
 //! known), the read back after not known, the feed read, the raise and read
@@ -65,8 +66,9 @@
 //!   has passed reconcile at it (the checker keeps each item's last pass,
 //!   and reads the members' holdings on every state, apart from the guard
 //!   in `serve`);
-//! - E2: a member the record names as an item's holder never decides from
-//!   a fold missing an acknowledged commit.
+//! - E2 (reworded 2026-12-19): no member decides from a fold, among the
+//!   items its act reads, missing an acknowledged commit (any member, not
+//!   only one the record names).
 //! - 3.3 and 4.6, each section's own rule (7.1 names neither; review
 //!   finding 8): no decision from a fold holding a commit its head lost
 //!   (the held-state check's second direction), and no commit on a store
@@ -599,11 +601,6 @@ impl World {
         (0..DBS).any(|db| db != place && self.dbs[db].heads[item].state == State::Open)
     }
 
-    /// The seat the record names `member` as holding for `item`'s group.
-    fn record_holder(&self, member: u8, item: usize) -> bool {
-        let group = self.record.items[item].group as usize;
-        self.record.seats[group].holder == Some(member)
-    }
 }
 
 impl Ownership {

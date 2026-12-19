@@ -674,6 +674,125 @@ fn reading_e2_on_a_cross_group_act() {
     );
 }
 
+const E2: &str = "E2 no stale fold";
+
+/// The cross-database act's deposed side (2026-12-19, the reading): member
+/// 1 takes group 0's seat and raises database 1 only; member 0, never told,
+/// commits item 0 at database 0, deciding from a fold of item 1 that lacks
+/// member 1's acknowledged commit. No control-database failover.
+const DEPOSED: [Action; 5] = [
+    Action::ReadSeat(1, 0),
+    Action::TakeSeat(1, 0, Outcome::Won),
+    Action::Serve(1, 1),
+    Action::Commit(1, 1),
+    Action::Commit(0, 0),
+];
+
+/// Its new owner's side (the CTO's addition 1): member 0 commits item 0;
+/// member 1 takes the seat, raises database 1 only, and decides there
+/// without database 0's item.
+const NEW_OWNER: [Action; 5] = [
+    Action::Commit(0, 0),
+    Action::ReadSeat(1, 0),
+    Action::TakeSeat(1, 0, Outcome::Won),
+    Action::Serve(1, 1),
+    Action::Commit(1, 1),
+];
+
+/// The red the wide `control, one group` found at de91c418: the deposed
+/// side, the take lost with a control-database failover.
+const CONTROL: [Action; 7] = [
+    Action::ReadSeat(1, 0),
+    Action::TakeSeat(1, 0, Outcome::NotKnown),
+    Action::ReadBack(1),
+    Action::Serve(1, 1),
+    Action::Commit(1, 1),
+    Action::CtlFailover,
+    Action::Commit(0, 0),
+];
+
+/// `actions` run in order from the initial state, each enabled: the state
+/// after the last.
+fn replay(design: Design, scope: Scope, amends: u16, actions: &[Action]) -> World {
+    let model = Ownership {
+        design,
+        scope,
+        amends,
+    };
+    let mut w = model.init_states().remove(0);
+    for (n, &a) in actions.iter().enumerate() {
+        w = model.next_state(&w, a).unwrap_or_else(|| {
+            panic!("step {n}, {a:?}, not enabled in {}: {}", scope.name, trace(actions))
+        });
+    }
+    w
+}
+
+fn e2_red(w: &World) -> bool {
+    w.ghost.violations & V_E2 != 0
+}
+
+/// `one_group(control_commit())` with a second commit: the reading's scope
+/// for the act after the failover (its own test only).
+fn cross_database() -> Scope {
+    let s = one_group(control_commit());
+    Scope {
+        name: "cross database",
+        budget: Budget {
+            commits: 2,
+            ..s.budget
+        },
+        ..s
+    }
+}
+
+/// E2 as reworded (2026-12-19, (b)): in `failover, one group`, with no
+/// control-database failover, a member decides from a fold of its seat's
+/// item in another database missing an acknowledged commit. The primary
+/// witness: no `CtlFailover` in the red, and the deposed side's own trace
+/// red when replayed.
+#[test]
+fn reading_e2_on_a_cross_database_act_without_a_failover() {
+    let scope = one_group(failover());
+    let checker = run(Design::Record, scope, Amend::all(), Some(E2));
+    let path = checker
+        .discovery(E2)
+        .unwrap_or_else(|| panic!("{E2} holds in {}", scope.name));
+    let actions = path.into_actions();
+    eprintln!("{E2}: {}", trace(&actions));
+    assert!(
+        !shown(&actions, &["CtlFailover"]) && shown(&actions, &["TakeSeat(1", "Serve(1", "Commit(1"]),
+        "{E2} red in {}, but not by a cross-database act: {}",
+        scope.name,
+        trace(&actions)
+    );
+    assert!(e2_red(&replay(Design::Record, scope, Amend::all(), &DEPOSED)));
+}
+
+/// The second witness: the wide `control, one group` red, its take lost
+/// with a control-database failover, replayed.
+#[test]
+fn reading_e2_on_a_cross_database_act() {
+    assert!(e2_red(&replay(
+        Design::Record,
+        cross_database(),
+        Amend::all(),
+        &CONTROL
+    )));
+}
+
+/// The new owner's side: raised at database 1 and not at 0, it decides
+/// there without item 0, which member 0 committed before the take.
+#[test]
+fn a_new_owner_never_decides_without_an_unraised_databases_item() {
+    assert!(e2_red(&replay(
+        Design::Record,
+        one_group(failover()),
+        Amend::all(),
+        &NEW_OWNER
+    )));
+}
+
 /// A6: between a control-database failover that lost a seat's take and
 /// its raise, the record's token for the item is below the token the lost
 /// take's holder, answered before the failover, raises a head to in the
