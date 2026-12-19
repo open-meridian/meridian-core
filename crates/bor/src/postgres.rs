@@ -2745,12 +2745,17 @@ impl PostgresStore {
                 };
                 if let Some(to) = to {
                     let own = own_epoch(&mut **tx, self.groups.mine()).map_err(Unbatched::Whole)?;
+                    // The group's own epoch is its seat's: compared with the
+                    // seat's token this writer holds, never an item's above
+                    // it, which a move raised past the seat (M2 2.3; T17
+                    // per item).
+                    let seat = self.fence.token().epoch;
                     let ours = self.groups.owns(partition)
                         && named.is_none_or(|group| group == self.groups.mine())
                         && if unwritten_above {
-                            own == Some(to.epoch)
+                            own == Some(seat)
                         } else {
-                            own.is_none_or(|own| own == to.epoch)
+                            own.is_none_or(|own| own == seat)
                         }
                         && !raised_by_a_takeover(&mut **tx, partition, head_token)
                             .map_err(Unbatched::Whole)?;

@@ -799,3 +799,160 @@ fn a_database_silent_at_the_raise_fails_the_takeover_naming_it() {
         "refused only after {took:?}"
     );
 }
+
+/// One act on a new account by `writer`, as the shared suite's book hook
+/// acts: an attribute set. The store's error, said, when refused.
+fn act_once(writer: &PostgresStore) -> Result<(), String> {
+    use meridian_bor::decide::{set_attribute, Context};
+    use meridian_bor::store::Decided;
+    let account = unique("ACC-item");
+    let request = SetAccountAttributeRequest {
+        account_id: account.clone(),
+        attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
+        reason: "an item's token".into(),
+        idempotency_key: String::new(),
+    };
+    let now = meridian_changes::now_ns();
+    let ctx = Context {
+        acting_for: PERSON.into(),
+        received_at_ns: now,
+        committed_at_ns: now,
+        ..Default::default()
+    };
+    Store::act(
+        writer,
+        &account,
+        "",
+        &format!("{account}-key"),
+        &request.encode_to_vec(),
+        &mut |book, head| {
+            let made = set_attribute(book, head, &ctx, &request)?;
+            Ok(Decided {
+                entry: made.entry,
+                book: made.book,
+                changes: made.changes,
+                reply: Vec::new(),
+            })
+        },
+    )
+    .map(|_| ())
+    .map_err(|refused| refused.to_string())
+}
+
+/// T17 per item (M2 2.3, 3.3; rows part 3b): an item the record answered
+/// above the seat's token compares with its own, both ways. Equal passes; a
+/// head below it -- one its take did not reach -- is raised to the item's
+/// token and passes (higher); a take at a later generation, its epoch below
+/// both, fences it (an old generation). Before, the higher case was refused:
+/// a head is raised only to the group's own epoch, the seat's, never to an
+/// item's above it.
+#[test]
+fn an_items_own_token_compares_equal_higher_and_by_generation() {
+    let (url, writer) = isolated();
+    assert_eq!(writer.adopt().unwrap(), 1);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let partitions: Vec<String> = admin
+        .query(
+            "SELECT partition FROM book_partition_head WHERE partition <> 'control'",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let items: Vec<(&str, u64)> = partitions.iter().map(|p| (p.as_str(), 50)).collect();
+    assert_eq!(writer.take_over(&with_items(45, &items)).unwrap(), 45);
+    act_once(&writer).expect("equal: the item's own token");
+    admin
+        .execute(
+            "UPDATE book_partition_head SET epoch = 40 WHERE partition <> 'control'",
+            &[],
+        )
+        .unwrap();
+    act_once(&writer).expect("higher: a head below the item's token is raised to it");
+    let held: Vec<i64> = admin
+        .query(
+            "SELECT DISTINCT epoch FROM book_partition_head
+              WHERE partition <> 'control' AND sequence > 0",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(
+        held,
+        vec![50],
+        "the head written raised to the item's token"
+    );
+    let later = meridian_changes::TookOver {
+        token: Some(Token {
+            generation: 2,
+            epoch: 1,
+        }),
+        ..meridian_changes::TookOver::unnamed("a test")
+    };
+    assert_eq!(
+        PostgresStore::connect(&url, 1)
+            .unwrap()
+            .take_over(&later)
+            .unwrap(),
+        1
+    );
+    let refused = act_once(&writer).expect_err("an old generation");
+    assert!(refused.contains(meridian_changes::FENCED), "{refused}");
+}
+
+/// T26 per item (M2 4.6, 2.3; rows part 3b): an item the record answered
+/// above the seat's token, on a new database timeline, is raised with the
+/// rest to the re-take's fresh token -- the greatest minted, above every
+/// item's -- and the writer's commits on it pass under that token, not the
+/// item's old one.
+#[test]
+fn a_re_take_on_a_new_timeline_raises_an_item_above_the_seat_to_its_token() {
+    let (url, migrated) = isolated();
+    drop(migrated);
+    let store = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("bor-seat-test-retake-item");
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let partitions: Vec<String> = admin
+        .query(
+            "SELECT partition FROM book_partition_head WHERE partition <> 'control'",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let items: Vec<(&str, u64)> = partitions.iter().map(|p| (p.as_str(), 50)).collect();
+    assert_eq!(store.take_over(&with_items(45, &items)).unwrap(), 45);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    admin
+        .execute(
+            "UPDATE book_partition_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    meridian_changes::seat::retake_through(
+        "bor-seat-test-retake-item",
+        Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            Ok(Token {
+                generation: 1,
+                epoch: 60,
+            })
+        }),
+    );
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(60));
+    assert_eq!(store.epoch(), 60);
+    act_once(&store).expect("a commit under the re-take's token");
+    let below: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM book_partition_head WHERE epoch <> 60",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(below, 0, "every head at the re-take's token");
+}

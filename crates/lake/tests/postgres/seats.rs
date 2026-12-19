@@ -833,3 +833,67 @@ fn a_lake_database_silent_at_the_raise_fails_the_takeover_naming_it() {
         "refused only after {took:?}"
     );
 }
+
+/// T17 per item (M2 2.3, 3.3; rows part 3b): a dataset the record answered
+/// above the seat's token compares with its own, both ways. Equal passes;
+/// its row below it -- one its take did not reach -- is raised to the
+/// dataset's token and passes (higher); a take at a later generation, its
+/// epoch below both, fences it (an old generation).
+#[test]
+fn a_datasets_own_token_compares_equal_higher_and_by_generation() {
+    let (url, writer) = isolated("lake-item-t17");
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    let mut n = 0;
+    let mut record = |writer: &PostgresStore| {
+        n += 1;
+        writer
+            .record(
+                &dataset,
+                vec![close(
+                    &dataset,
+                    "a",
+                    &subject,
+                    &format!("2026-10-{n:02}"),
+                    n,
+                )],
+                10 * n,
+            )
+            .map(|_| ())
+            .map_err(|refused| refused.to_string())
+    };
+    record(&writer).unwrap();
+    let by = with_items_in(45, &[(&dataset, 0, 50)]);
+    assert_eq!(writer.take_over(&by).unwrap(), 45);
+    record(&writer).expect("equal: the dataset's own token");
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE lake_partition SET epoch = 40 WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap();
+    record(&writer).expect("higher: a row below the dataset's token is raised to it");
+    assert_eq!(
+        dataset_epoch_in(&url, &dataset),
+        50,
+        "raised to the dataset's token"
+    );
+    let later = meridian_changes::TookOver {
+        token: Some(meridian_changes::token::Token {
+            generation: 2,
+            epoch: 1,
+        }),
+        ..meridian_changes::TookOver::unnamed("a test")
+    };
+    assert_eq!(
+        PostgresStore::connect(&url, 1)
+            .unwrap()
+            .take_over(&later)
+            .unwrap(),
+        1
+    );
+    let refused = record(&writer).expect_err("an old generation");
+    assert!(refused.contains(meridian_changes::FENCED), "{refused}");
+}
