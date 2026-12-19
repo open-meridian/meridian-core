@@ -87,17 +87,18 @@ impl Ownership {
                 if w.dbs[source].silent {
                     continue;
                 }
-                // Review 2, F4 as ruled: a source reopened after an undo at a
-                // generation above its copy's waits until the copy has been
-                // checked and fenced at the target's database.
+                // The fence both ways (review 2, F4; decisions log
+                // 2026-12-19, "CONSENSUS: M2 batch 1219b", item 1): a move
+                // finished or undone under a generation above the copy's
+                // opens only once the item's head in the other database has
+                // been checked and fenced there. `UndoFenceOnly`: the source's
+                // reopen alone waits.
                 let reopen = head.state == State::LetGo && head.group.is_some();
                 let unfenced = (0..DBS).any(|d| {
                     let c = w.dbs[d].heads[item];
-                    d != di
-                        && c.state != State::Absent
-                        && c.token.generation < h.token.generation
+                    d != di && c.state != State::Absent && c.token.generation < h.token.generation
                 });
-                if reopen && unfenced {
+                if unfenced && (reopen || design != Design::UndoFenceOnly) {
                     continue;
                 }
                 // N1: a head first made here, fenced below its database's
@@ -129,44 +130,53 @@ impl Ownership {
         changed
     }
 
-    /// Review 2, F4 as ruled: an undo at a generation above the copy's
-    /// checks and fences the target's copy before the source reopens, one
-    /// transaction at the target's database `db`: a let-go copy is raised to
-    /// (g', 0); an open copy (its member opened it from a switch the record
-    /// lost) names the item, and the source is not reopened. A silent
-    /// target's database leaves the reopen waiting.
+    /// The fence both ways (review 2, F4; decisions log 2026-12-19,
+    /// "CONSENSUS: M2 batch 1219b", item 1): a move finished or undone
+    /// under a generation above the copy's. The side that opens (the target
+    /// at step 5, the source at an abort's reopen) first checks and fences
+    /// the item's head in the other database `db`, in one transaction there:
+    /// a let-go head is raised to (g', 0), state unchanged; an open head (its
+    /// member opened it from a change the record lost) names the item and is
+    /// fenced at (g', 0), state and group unchanged, and the opening side
+    /// does not open. A silent database leaves the open waiting.
+    /// `UndoFenceOnly` (57b65e56): only an undo's reopen fences, and an open
+    /// copy is named, not fenced.
     fn fence_copies(&self, w: &mut World, m: u8, db: u8) -> bool {
         let (mi, di) = (m as usize, db as usize);
+        let undo_only = self.design == Design::UndoFenceOnly;
         let mut changed = false;
         for item in 0..ITEMS {
             let Some(h) = w.members[mi].held[item] else {
                 continue;
             };
+            let opens = !h.served && !h.moving && !h.hold && h.db != db;
             let source = w.dbs[h.db as usize].heads[item];
-            let copy = w.dbs[di].heads[item];
-            let undone = !h.served
-                && !h.moving
-                && !h.hold
-                && h.db != db
-                && source.state == State::LetGo
-                && source.group.is_some();
-            if !undone
-                || copy.state == State::Absent
-                || copy.token.generation >= h.token.generation
+            let undone = source.state == State::LetGo && source.group.is_some();
+            let other = w.dbs[di].heads[item];
+            if !opens
+                || (undo_only && !undone)
+                || other.state == State::Absent
+                || other.token.generation >= h.token.generation
             {
                 continue;
             }
-            match copy.state {
+            let fenced = Token {
+                generation: h.token.generation,
+                epoch: 0,
+            };
+            match other.state {
                 State::LetGo => {
-                    w.dbs[di].heads[item].token = Token {
-                        generation: h.token.generation,
-                        epoch: 0,
-                    };
+                    w.dbs[di].heads[item].token = fenced;
+                    w.ghost.fenced |= FENCED_LET_GO;
                 }
                 _ => {
                     // Named in the record: unserved, never guessed (4.7).
                     w.named |= 1 << item;
                     w.members[mi].held[item].as_mut().unwrap().hold = true;
+                    if !undo_only {
+                        w.dbs[di].heads[item].token = fenced;
+                    }
+                    w.ghost.fenced |= FENCED_OPEN;
                 }
             }
             changed = true;

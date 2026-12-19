@@ -144,6 +144,15 @@ impl Model for Ownership {
                 "witness: reconcile names after a restore",
                 |_, w: &World| w.ghost.restored && w.named != 0,
             ),
+            // The fence both ways (batch 1219b, item 1) reaches each case.
+            Property::sometimes(
+                "witness: the fence finds the other head let go",
+                |_, w: &World| w.ghost.fenced & FENCED_LET_GO != 0,
+            ),
+            Property::sometimes(
+                "witness: the fence finds the other head open",
+                |_, w: &World| w.ghost.fenced & FENCED_OPEN != 0,
+            ),
             Property::always("I7 nothing acknowledged lost", |_, w: &World| {
                 (0..ITEMS).all(|i| {
                     let a = w.record.items[i];

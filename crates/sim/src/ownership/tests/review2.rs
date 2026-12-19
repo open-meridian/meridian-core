@@ -39,7 +39,12 @@ fn record_lost_move_one_db_shared() {
 #[test]
 fn a_database_never_written_is_open_line_10_14() {
     let scope = shared(restore());
-    let checker = run(Design::Record, scope, Amend::all(), Some("I9 the generation"));
+    let checker = run(
+        Design::Record,
+        scope,
+        Amend::all(),
+        Some("I9 the generation"),
+    );
     let path = checker
         .discovery("I9 the generation")
         .unwrap_or_else(|| panic!("10.14 not reached in {}: strike the test", scope.name));
@@ -97,7 +102,9 @@ fn an_act_is_refused_between_the_let_go_and_the_switch() {
     let act = Action::Commit(1, 1, Reads::Group);
     assert!(model.next_state(&w, act).is_none(), "{act:?} admitted");
     // An act on its own item alone goes on.
-    assert!(model.next_state(&w, Action::Commit(1, 1, Reads::Item)).is_some());
+    assert!(model
+        .next_state(&w, Action::Commit(1, 1, Reads::Item))
+        .is_some());
 }
 
 /// Review 2, finding 4, with the model honest (F4 as ruled: a member opens
@@ -159,10 +166,152 @@ fn a_straggler_after_a_64_raise_never_has_the_source_reopened() {
     let (last, before) = STRAGGLER.split_last().unwrap();
     let w = replay(Design::Record, scope, Amend::all(), before);
     // The reopen waits for the check at the target's database.
-    assert!(model.next_state(&w, *last).is_none(), "{}", trace(&STRAGGLER));
-    let w = model.next_state(&w, Action::Serve(0, 1)).expect("the check");
+    assert!(
+        model.next_state(&w, *last).is_none(),
+        "{}",
+        trace(&STRAGGLER)
+    );
+    let w = model
+        .next_state(&w, Action::Serve(0, 1))
+        .expect("the check");
     assert!(w.named & 1 != 0, "item 0 not named");
     assert!(model.next_state(&w, *last).is_none(), "the source reopened");
     let red = broken(&model, &w);
     assert!(red.is_empty(), "{red:?}: {}", trace(&STRAGGLER));
+}
+
+/// The lost-abort straggler (decisions log 2026-12-19, "CONSENSUS: M2 batch
+/// 1219b", item 1; the CTO's item-1 trace): item 1 moves toward group 0;
+/// member 1 lets it go and learns an abort answered not known; the
+/// control database's failover loses the abort (the row `moving` again);
+/// after the 6.4 raise member 0 re-takes group 0's seat and finishes the
+/// move from the record. Member 1, still acting on the abort it learned,
+/// reopens the let-go source between reconcile's two reads, and reconcile
+/// passes on its earlier read. Without the finishing side's fence the
+/// target opens too: two open heads (red on I8 at 57b65e56). With it, the
+/// target's open waits on the source's database, where the fence finds the
+/// source open and names the item.
+const LOST_ABORT: [Action; 15] = [
+    Action::Intent(0, 1, Outcome::Won, true),
+    Action::LetGo(1, 1),
+    Action::Copy(1),
+    Action::Abort(0, 1, Outcome::NotKnown),
+    Action::Learn(1),
+    Action::CtlFailover,
+    Action::RaiseGeneration(Outcome::Won),
+    Action::WriteFloor,
+    Action::ReadSeat(0, 0),
+    Action::TakeSeat(0, 0, Outcome::Won),
+    Action::Switch(0, 1, Outcome::Won),
+    Action::Reconcile(1, 1),
+    Action::Serve(1, 1),
+    Action::Reconcile(1, 0),
+    Action::Learn(0),
+];
+
+#[test]
+fn a_move_finished_after_a_lost_abort_fences_the_source_first() {
+    let scope = lost_move();
+    let model = Ownership {
+        design: Design::Record,
+        scope,
+        amends: Amend::all(),
+    };
+    let w = replay(Design::Record, scope, Amend::all(), &LOST_ABORT);
+    // The straggler reopened the source under the copy's generation.
+    assert_eq!(
+        w.dbs[1].heads[1].state,
+        State::Open,
+        "{}",
+        trace(&LOST_ABORT)
+    );
+    // The target's open waits on the source's database.
+    let open = Action::Serve(0, 0);
+    assert!(
+        model.next_state(&w, open).is_none(),
+        "the target opened beside the reopened source: {}",
+        trace(&LOST_ABORT)
+    );
+    // The fence there finds the source open: the item named, the source
+    // fenced at (g', 0), state and group unchanged.
+    let w = model
+        .next_state(&w, Action::Serve(0, 1))
+        .expect("the fence");
+    assert!(w.named & 2 != 0, "item 1 not named");
+    let source = w.dbs[1].heads[1];
+    assert_eq!(source.state, State::Open);
+    assert_eq!(source.group, Some(1));
+    assert_eq!(
+        source.token,
+        Token {
+            generation: w.record.generation,
+            epoch: 0
+        }
+    );
+    assert!(model.next_state(&w, open).is_none(), "the target opened");
+    // The straggler's next commit is refused there.
+    let w = model
+        .next_state(&w, Action::Commit(1, 1, Reads::Item))
+        .map_or(w, |next| next);
+    assert_eq!(w.ghost.next_commit, 0, "the straggler committed");
+    let red = broken(&model, &w);
+    assert!(red.is_empty(), "{red:?}: {}", trace(&LOST_ABORT));
+}
+
+/// 57b65e56's fence planted (`UndoFenceOnly`: the undo's side alone): the
+/// lost abort's straggler leaves two open heads, red on I8. The replayed
+/// trace above, its target opened; and the search's own red in `lost move`
+/// at PR budget, its trace holding the abort answered not known, the
+/// failover and a switch after the raise.
+#[test]
+fn the_undo_side_fence_alone_is_red() {
+    let scope = lost_move();
+    let model = Ownership {
+        design: Design::UndoFenceOnly,
+        scope,
+        amends: Amend::all(),
+    };
+    let w = replay(Design::UndoFenceOnly, scope, Amend::all(), &LOST_ABORT);
+    let w = model
+        .next_state(&w, Action::Serve(0, 0))
+        .expect("the target opens");
+    let red = broken(&model, &w);
+    assert!(red.contains(&"I8 every move ends"), "{red:?}");
+
+    let property = "I8 every move ends";
+    let checker = run(Design::UndoFenceOnly, scope, Amend::all(), Some(property));
+    let path = checker
+        .discovery(property)
+        .unwrap_or_else(|| panic!("UndoFenceOnly not red on I8 in {}", scope.name));
+    let actions = path.into_actions();
+    eprintln!("UndoFenceOnly red on I8: {}", trace(&actions));
+    let at = |f: &dyn Fn(&Action) -> bool| actions.iter().position(f);
+    let lost = at(&|a| matches!(a, Action::Abort(_, _, Outcome::NotKnown)));
+    let failover = at(&|a| matches!(a, Action::CtlFailover));
+    let raise = at(&|a| matches!(a, Action::RaiseGeneration(_)));
+    let switch = actions
+        .iter()
+        .rposition(|a| matches!(a, Action::Switch(..)));
+    assert!(
+        matches!((lost, failover, raise, switch), (Some(l), Some(f), Some(r), Some(s)) if l < f && f < r && r < s),
+        "UndoFenceOnly red on I8, but not by a lost abort: {}",
+        trace(&actions)
+    );
+}
+
+/// The fence both ways reaches both of its cases in `lost move` at PR
+/// budget: the other database's head let go (raised to (g', 0)), and open
+/// (the item named).
+#[test]
+fn the_fence_finds_the_other_head_let_go_and_open() {
+    for witness in [
+        "witness: the fence finds the other head let go",
+        "witness: the fence finds the other head open",
+    ] {
+        let checker = run(Design::Record, lost_move(), Amend::all(), Some(witness));
+        let path = checker
+            .discovery(witness)
+            .unwrap_or_else(|| panic!("{witness}: not found in {}", lost_move().name));
+        eprintln!("{witness}: {}", trace(&path.into_actions()));
+    }
 }

@@ -144,8 +144,13 @@
 //!   fenced at a raise, it steps down only if the record names another
 //!   holder for its seat. Reconcile reads each database by its own step, and
 //!   an item it names stays named until the next generation (F3). With
-//!   these, finding 4's straggler is red on I7 and I8 (tests.rs); its ruled
-//!   answer, the undo's fence, is not built yet.
+//!   these, finding 4's straggler is red on I7 and I8 without the undo's
+//!   fence (review2.rs).
+//! - The fence both ways (decisions log 2026-12-19, "CONSENSUS: M2 batch
+//!   1219b", item 1): a move finished or undone under a generation above
+//!   the copy's opens only after the item's head in the other database is
+//!   checked and fenced there; the undo's side alone (`UndoFenceOnly`) is
+//!   red on I8 by a lost abort's straggler.
 //! - I4 (reads) and E1, E3, E4, I6 are the seeded worlds' (7.3), session 2.
 
 use stateright::Model;
@@ -216,6 +221,11 @@ pub enum Design {
     TargetFirst,
     /// A lost `moving` commit served without reconcile (red on I8, I10).
     NoReconcile,
+    /// 57b65e56's fence (review 2, F4 as first ruled): only an undo's
+    /// reopen fences the other database's copy, an open copy named but not
+    /// fenced; a move finished after a lost abort opens its target beside
+    /// the source a straggler reopened (red on I8).
+    UndoFenceOnly,
     /// Open line 10.3's first variant: the 6.4 raise from the record's row
     /// alone, the floor kept outside not read (red on I3).
     RaiseFromRow,
@@ -449,7 +459,13 @@ pub struct Ghost {
     /// generation and sequence then.
     pub timeline: [Option<Token>; DBS],
     pub violations: u16,
+    /// The fence both ways found the other database's head let go
+    /// ([`FENCED_LET_GO`]) or open ([`FENCED_OPEN`]): the witnesses.
+    pub fenced: u8,
 }
+
+pub const FENCED_LET_GO: u8 = 1 << 0;
+pub const FENCED_OPEN: u8 = 1 << 1;
 
 pub const V_I1: u16 = 1 << 0;
 pub const V_I2: u16 = 1 << 1;
@@ -645,7 +661,6 @@ impl World {
             self.ghost.violations |= V_RAISE;
         }
     }
-
 }
 
 impl Ownership {
