@@ -9498,7 +9498,9 @@ WRITES_HANDED_ON = ("platform.lake.internal.record", "platform.book.internal.com
 def handed_on_counts():
     """Each internal hand-off topic's messages, by its subscription's queue
     group, as the broker's own monitoring counts them (`/connz`, on the
-    server's loopback)."""
+    server's loopback). A store serves the topic on its six-token subject,
+    `<topic>.<sender>.<owner>` (every sender, an owner), counted under its
+    topic (PR CI 50433152347: asked for the bare topic, none found)."""
     counts = {}
     for server in broker_servers():
         said = monitored(server, ["/connz?subs=detail&limit=4096"])
@@ -9507,8 +9509,10 @@ def handed_on_counts():
             continue
         for connection in json.loads(text).get("connections", []):
             for sub in connection.get("subscriptions_list_detail", []) or []:
-                if sub.get("subject") in WRITES_HANDED_ON:
-                    key = (sub["subject"], sub.get("qgroup", ""))
+                topic, _, tail = (sub.get("subject") or "").rpartition(".")
+                topic = topic.rpartition(".")[0]
+                if topic in WRITES_HANDED_ON and tail:
+                    key = (topic, sub.get("qgroup", ""))
                     counts[key] = counts.get(key, 0) + int(sub.get("msgs", 0))
     return counts
 

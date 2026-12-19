@@ -867,3 +867,32 @@ class RolledBackAcrossNatsStep(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, buffer=True)
+
+
+class HandedOnCounts(unittest.TestCase):
+    """What PR CI 50433152347 (failover, tolerant and ha part 2) met: from
+    the request tail on, a store serves a hand-on topic on its six-token
+    subject (`<topic>.*.any`), and the count, which asked the broker for
+    the bare topic, found no subscription at all ("0 as the broker
+    counts", `{}`), while group 1 committed what was handed to it."""
+
+    def counted(self, subs):
+        said = {"/connz?subs=detail&limit=4096": (200, json.dumps({"connections": [
+            {"subscriptions_list_detail": [{"subject": s, "qgroup": q, "msgs": n} for s, q, n in subs]}]}))}
+        with mock.patch.object(run, "broker_servers", lambda: ["a"]), \
+                mock.patch.object(run, "monitored", lambda server, paths: said):
+            return run.handed_on_counts()
+
+    def test_a_hand_on_served_on_its_six_token_subject_is_counted_under_its_topic(self):
+        counts = self.counted([("platform.book.internal.command.*.any", "bor.group-1", 7),
+                               ("platform.book.internal.command.*.any", "bor.group-0", 2),
+                               ("platform.lake.internal.record.*.any", "lake.group-1", 5)])
+        self.assertEqual(counts, {("platform.book.internal.command", "bor.group-1"): 7,
+                                  ("platform.book.internal.command", "bor.group-0"): 2,
+                                  ("platform.lake.internal.record", "lake.group-1"): 5})
+
+    def test_another_row_that_begins_as_a_hand_on_topic_is_not_counted(self):
+        counts = self.counted([("platform.book.internal.command-log.*.any", "bor.group-1", 3),
+                               ("platform.book.internal.command.*.any.more", "bor.group-1", 3),
+                               ("platform.book.internal.read-changes.*.any", "bor.group-1", 3)])
+        self.assertEqual(counts, {})
