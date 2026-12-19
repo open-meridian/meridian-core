@@ -151,7 +151,22 @@ pub fn check(
     }))
 }
 
-/// Whether `reply` is an inbox of `sender`'s own credential (step 3).
+/// [`check`] as a member's subscription runs it: who asked, or none where
+/// the request is dropped, which is counted ([`count`]) by `clock`, the
+/// bus's, where the bus gave its backend one.
+pub fn admit(
+    delivered: &str,
+    topic: &str,
+    owner: &str,
+    reply: &str,
+    bound: bool,
+    clock: Option<&std::sync::Arc<dyn meridian_clock::Clock>>,
+) -> Option<Verified> {
+    check(delivered, topic, owner, reply, bound)
+        .map_err(|why| count(why, delivered, topic, clock.map(|clock| clock.now_ns())))
+        .ok()
+}
+
 fn answered_to_its_own(sender: &str, reply: &str) -> bool {
     if crate::inbox::owner(reply) == Some(sender) {
         return true;

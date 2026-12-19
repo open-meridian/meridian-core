@@ -1249,25 +1249,16 @@ impl NatsBackend {
                 };
 
                 // The sender check (M5 3.4, steps 1, 3 and 4), before anything
-                // else is done with the request: who asked is what its subject
-                // says, and its answer goes to that credential's own inbox.
-                let asked_by = match crate::sender::check(
+                // else is done with the request: a dropped one is counted there.
+                let Some(asked_by) = crate::sender::admit(
                     message.subject.as_str(),
                     &subject,
                     &owner,
                     reply_to.as_str(),
                     bound,
-                ) {
-                    Ok(verified) => verified,
-                    Err(why) => {
-                        crate::sender::count(
-                            why,
-                            message.subject.as_str(),
-                            &subject,
-                            clock.get().map(|clock| clock.now_ns()),
-                        );
-                        continue;
-                    }
+                    clock.get(),
+                ) else {
+                    continue;
                 };
 
                 // A hand-off addressed to another writer group (step 3d):
