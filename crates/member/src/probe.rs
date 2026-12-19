@@ -484,8 +484,9 @@ fn archived(client: &mut postgres::Client) -> Value {
     }
 }
 
-/// Ask the component's change log on the bus, as a follower asks it.
-async fn answers(domain: &str) -> Value {
+/// Ask the component's change log on the bus, as a follower asks it:
+/// sent as `component`, the sender its grant names (M5 4.1, 4.3).
+async fn answers(domain: &str, component: &str) -> Value {
     let topic = meridian_changes::read_changes_topic(domain);
     let Some(url) = var("MERIDIAN_BROKER_URL") else {
         return json!({ "topic": topic, "ok": false, "why": "no broker is set" });
@@ -501,8 +502,10 @@ async fn answers(domain: &str) -> Value {
             return json!({ "topic": topic, "ok": false, "why": "the broker did not answer within 2 s" })
         }
     };
-    let probing = format!("{}-probe", var("MERIDIAN_INSTANCE_ID").unwrap_or_default());
-    let bus = meridian_bus::Bus::single(&probing, std::sync::Arc::new(backend), crate::clock());
+    let bus = match asking_bus(std::sync::Arc::new(backend), component) {
+        Ok(bus) => bus,
+        Err(why) => return json!({ "topic": topic, "ok": false, "why": why }),
+    };
     let asked = meridian_changes::ReadChangesRequest {
         partition: meridian_changes::CONTROL.to_string(),
         after_sequence: i64::MAX as u64,
@@ -529,6 +532,19 @@ async fn answers(domain: &str) -> Value {
                                "why": failed.to_string() })
         }
     }
+}
+
+/// The bus the probe asks on, over `backend`: sending as `component`, as
+/// the component's own bus does. The URL's user is the runtime's shared
+/// one for four of them, and holds no request grant under its own name.
+fn asking_bus(
+    backend: std::sync::Arc<dyn meridian_bus::Backend>,
+    component: &str,
+) -> Result<meridian_bus::Bus, String> {
+    let probing = format!("{}-probe", var("MERIDIAN_INSTANCE_ID").unwrap_or_default());
+    let bus = meridian_bus::Bus::single(&probing, backend, crate::clock());
+    bus.send_as(component)?;
+    Ok(bus)
 }
 
 /// What this member wrote of itself beside its readiness.
@@ -577,7 +593,7 @@ pub fn run(paths: &Paths) -> Result<(), String> {
                 .enable_all()
                 .build()
                 .map_err(|failed| failed.to_string())?;
-            let answered = runtime.block_on(answers(domain));
+            let answered = runtime.block_on(answers(domain, paths.component));
             // Never waiting on a lookup the broker's client left running
             // on the blocking pool: the answer is in, within its bound.
             runtime.shutdown_background();
@@ -687,6 +703,44 @@ mod tests {
             partitions(&[("P0".into(), None, Some(1))], 1, 1),
             json!([{"partition": "P0", "group": 0, "database": 0, "accounts": 1}])
         );
+    }
+
+    /// A backend that remembers whom its bus sends as.
+    #[derive(Default)]
+    struct SentAs(std::sync::Mutex<Vec<String>>);
+
+    impl meridian_bus::Backend for SentAs {
+        fn publish(
+            &self,
+            _: &str,
+            _: meridian_bus::Envelope,
+        ) -> Result<u64, meridian_bus::BusError> {
+            Ok(0)
+        }
+        fn subscribe(&self, pattern: &str) -> meridian_bus::Subscription {
+            meridian_bus::MemoryBackend::new().subscribe(pattern)
+        }
+        fn subscribe_shared(&self, pattern: &str, _: &str) -> meridian_bus::Subscription {
+            self.subscribe(pattern)
+        }
+        fn dropped(&self) -> u64 {
+            0
+        }
+        fn send_as(&self, sender: &str) {
+            self.0.lock().unwrap().push(sender.to_string());
+        }
+    }
+
+    /// Review b2-part2a F1: the probe asks its change log as the component,
+    /// the sender its grant names, never as the credential's user: the
+    /// runtime's four share one credential and send as their own names.
+    #[test]
+    fn the_probe_asks_as_its_component() {
+        for component in ["lake", "bor", "street", "conductor", "instrument"] {
+            let backend = std::sync::Arc::new(SentAs::default());
+            asking_bus(backend.clone(), component).unwrap();
+            assert_eq!(*backend.0.lock().unwrap(), vec![component.to_string()]);
+        }
     }
 
     #[test]
