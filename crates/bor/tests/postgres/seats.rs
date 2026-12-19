@@ -640,3 +640,49 @@ fn a_rebuild_compares_each_head_with_its_items_token() {
         .rebuild()
         .expect("each head at the writer's token for its item");
 }
+
+/// M2 3.3, a head first made (DL 2026-12-18 CONSENSUS N1, the store's
+/// side): a head row is made only under a generation at or above the
+/// greatest any head of its database holds, compared in the statement that
+/// makes it. A mover a restore's stop missed, its group's row at an old
+/// generation, opens a partition the database had no head for: refused as
+/// fenced, the generation it lost to carried and the epoch absent, and no
+/// row made. A row already there is not made, and opens as before.
+#[test]
+fn a_head_is_never_made_under_a_generation_below_its_databases() {
+    let (url, store) = isolated();
+    let fresh = unique("P-made");
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute(
+            "INSERT INTO book_writer_group (writer_group, epoch, generation) VALUES (1, 5, 1)
+               ON CONFLICT (writer_group) DO UPDATE SET epoch = 5, generation = 1;
+             UPDATE book_partition_head SET generation = 2, epoch = 3 WHERE partition = 'control'",
+        )
+        .unwrap();
+    let refused = store
+        .open_at(&fresh, 0, 1, &[])
+        .expect_err("a head made under generation 1 where the database holds 2");
+    let words = refused.to_string();
+    assert!(words.contains(meridian_changes::FENCED), "{words}");
+    assert!(
+        words.contains("the partition's generation 2 epoch 0"),
+        "the generation it lost to, the epoch absent: {words}"
+    );
+    let made: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM book_partition_head WHERE partition = $1",
+            &[&fresh],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(made, 0, "no head made");
+    // At the database's generation it is made, at the group's token.
+    admin
+        .execute(
+            "UPDATE book_writer_group SET generation = 2 WHERE writer_group = 1",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(store.open_at(&fresh, 0, 1, &[]).unwrap(), 5);
+}

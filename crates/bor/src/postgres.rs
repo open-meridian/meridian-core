@@ -5310,6 +5310,11 @@ fn own_epoch(client: &mut impl GenericClient, group: u32) -> Result<Option<u64>>
 ///
 /// The row's whole token, generation and epoch from the one row read: what
 /// a head opened under the group is made at (R1; M2 2.3).
+/// The book's head tables, each with its generation (M2 3.3, a head first
+/// made): each partition's head, control's among them, and each writer
+/// group's row. The shard fences keep no generation.
+const BOOK_HEADS: &[&str] = &["book_partition_head", "book_writer_group"];
+
 fn group_token_held(
     tx: &mut postgres::Transaction<'_>,
     group: u32,
@@ -6272,26 +6277,44 @@ impl PostgresStore {
             let epoch = token.epoch;
             meridian_changes::moves::points::reached("book.open.epoch", partition)
                 .map_err(StoreError::Unavailable)?;
-            tx.execute(
-                "INSERT INTO book_partition_head (partition, sequence, epoch, origin,
-                                                  last_digest, writer_group, generation)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (partition) DO UPDATE
-                    SET sequence = EXCLUDED.sequence, epoch = EXCLUDED.epoch,
-                        last_digest = EXCLUDED.last_digest,
-                        writer_group = EXCLUDED.writer_group,
-                        generation = EXCLUDED.generation",
-                &[
-                    &partition,
-                    &(closing as i64),
-                    &(epoch as i64),
-                    &meridian_changes::origin(),
-                    &digest,
-                    &(group as i32),
-                    &i32::try_from(token.generation).unwrap_or(i32::MAX),
-                ],
-            )
-            .map_err(unavailable)?;
+            // A head this database had none of is made only at or above
+            // the greatest generation of its heads, compared in the
+            // statement that makes it (M2 3.3; DL 2026-12-18 N1): a mover
+            // a restore's stop missed makes none. One there is opened.
+            let opened = tx
+                .execute(
+                    &format!(
+                        "INSERT INTO book_partition_head (partition, sequence, epoch, origin,
+                                                          last_digest, writer_group, generation)
+                         SELECT $1::text, $2::bigint, $3::bigint, $4::text, $5::bytea,
+                                $6::integer, $7::integer
+                          WHERE $7::integer >= {}
+                             OR EXISTS (SELECT 1 FROM book_partition_head WHERE partition = $1)
+                         ON CONFLICT (partition) DO UPDATE
+                            SET sequence = EXCLUDED.sequence, epoch = EXCLUDED.epoch,
+                                last_digest = EXCLUDED.last_digest,
+                                writer_group = EXCLUDED.writer_group,
+                                generation = EXCLUDED.generation",
+                        meridian_changes::captured::greatest_generation_of(BOOK_HEADS)
+                    ),
+                    &[
+                        &partition,
+                        &(closing as i64),
+                        &(epoch as i64),
+                        &meridian_changes::origin(),
+                        &digest,
+                        &(group as i32),
+                        &i32::try_from(token.generation).unwrap_or(i32::MAX),
+                    ],
+                )
+                .map_err(unavailable)?;
+            if opened == 0 {
+                return Err(
+                    meridian_changes::captured::made_below(tx, BOOK_HEADS, token)
+                        .map_err(unavailable)?
+                        .into(),
+                );
+            }
             Ok(epoch)
         })
     }

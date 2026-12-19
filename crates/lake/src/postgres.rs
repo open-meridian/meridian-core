@@ -1132,16 +1132,36 @@ impl PostgresStore {
                 let anchor = anchor.unwrap_or((0, 0));
                 // Held shared: compared exactly, never raised here.
                 self.exactly(anchor)?;
-                tx.execute(
-                    "INSERT INTO lake_partition (dataset, head, epoch, origin, generation)
-                     VALUES ($1, 0, $2, $3, $4)
-                     ON CONFLICT DO NOTHING",
-                    &[&dataset, &anchor.1, &meridian_changes::origin(), &anchor.0],
-                )
-                .map_err(unavailable)?;
-                held(tx)?.ok_or_else(|| {
-                    StoreError::Unavailable(format!("range {dataset} was not begun: ask again"))
-                })?
+                // Made only at or above the greatest generation of this
+                // database's heads, compared in the statement that makes it
+                // (M2 3.3; DL 2026-12-18 N1): a writer a restore's stop
+                // missed makes none.
+                let made = tx
+                    .execute(
+                        &format!(
+                            "INSERT INTO lake_partition (dataset, head, epoch, origin, generation)
+                             SELECT $1::text, 0, $2::bigint, $3::text, $4::integer
+                              WHERE $4::integer >= {}
+                             ON CONFLICT DO NOTHING",
+                            meridian_changes::captured::greatest_generation_of(LAKE_HEADS)
+                        ),
+                        &[&dataset, &anchor.1, &meridian_changes::origin(), &anchor.0],
+                    )
+                    .map_err(unavailable)?;
+                match held(tx)? {
+                    Some(row) => row,
+                    None if made == 0 => {
+                        let mine = meridian_changes::captured::stored(anchor.0, anchor.1);
+                        return Err(meridian_changes::captured::made_below(tx, LAKE_HEADS, mine)
+                            .map_err(unavailable)?
+                            .into());
+                    }
+                    None => {
+                        return Err(StoreError::Unavailable(format!(
+                            "range {dataset} was not begun: ask again"
+                        )))
+                    }
+                }
             }
         };
         // The group the row names, read under its lock, before its epoch
@@ -6079,6 +6099,11 @@ impl Store for PostgresStore {
 /// who raised it and why (step 3b, `WriterTookOver`): answer the epoch. What
 /// a takeover does, and a writer on a new database timeline (contract v30,
 /// stage C).
+/// The lake's head tables, each with its generation (M2 3.3, a head first
+/// made): the control head, each range's row, each writer group's row. The
+/// shard fences keep no generation.
+const LAKE_HEADS: &[&str] = &["lake_partition", "lake_change_head", "lake_writer_group"];
+
 fn raise(
     tx: &mut Transaction<'_>,
     by: &meridian_changes::TookOver,

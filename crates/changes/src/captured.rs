@@ -756,6 +756,42 @@ pub fn raise_items_above(
     Ok(())
 }
 
+/// The greatest generation any of `heads` -- a database's head tables,
+/// each with its `generation` -- holds, as a subquery: what a statement
+/// that makes a head row compares the maker's generation with, in itself
+/// (M2 3.3, a head first made; DL 2026-12-18 N1). A head is made only at or
+/// above it; a database with no head row has nothing to compare (M2 10.14).
+pub fn greatest_generation_of(heads: &[&str]) -> String {
+    let each: Vec<String> = heads
+        .iter()
+        .map(|table| format!("SELECT generation FROM {table}"))
+        .collect();
+    format!(
+        "(SELECT coalesce(max(generation), 0) FROM ({}) AS heads)",
+        each.join(" UNION ALL ")
+    )
+}
+
+/// A head not made under `mine` because `heads` hold a later generation
+/// ([`greatest_generation_of`]): refused as fenced, that generation carried
+/// and the epoch absent, as a stamped head refuses (M2 3.3).
+pub fn made_below(
+    tx: &mut postgres::Transaction<'_>,
+    heads: &[&str],
+    mine: crate::token::Token,
+) -> std::result::Result<crate::Fenced, postgres::Error> {
+    let greatest: i32 = tx
+        .query_one(&format!("SELECT {}", greatest_generation_of(heads)), &[])?
+        .get(0);
+    Ok(crate::Fenced {
+        mine,
+        head: crate::token::Token {
+            generation: u32::try_from(greatest).unwrap_or_default(),
+            epoch: 0,
+        },
+    })
+}
+
 /// A token as a head row stores it, either part read below 0 as absent.
 pub fn stored(generation: i32, epoch: i64) -> crate::token::Token {
     crate::token::Token {

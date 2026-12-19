@@ -640,3 +640,56 @@ fn each_dataset_is_raised_to_its_own_token_and_a_batch_compares_with_it() {
         (50, 41)
     );
 }
+
+/// M2 3.3, a head first made (DL 2026-12-18 CONSENSUS N1, the store's
+/// side): a head row is made only under a generation at or above the
+/// greatest any head of its database holds, compared in the statement that
+/// makes it. A member a restore's stop missed, holding an old-generation
+/// token, begins a dataset the database had no head for: refused as
+/// fenced, the generation it lost to carried and the epoch absent, and no
+/// row made.
+#[test]
+fn a_head_is_never_made_under_a_generation_below_its_databases() {
+    let (url, writer) = isolated("lake-made-head");
+    let (written, fresh) = (unique("coinbase-1:daily"), unique("coinbase-2:daily"));
+    let subject = unique("LCL-BTC");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    writer
+        .record(
+            &written,
+            vec![close(&written, "a", &subject, "2026-10-01", 1)],
+            10,
+        )
+        .unwrap();
+    // A later generation's head in the same database: the restored
+    // deployment's, which this writer's stop missed.
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE lake_partition SET generation = 2, epoch = 3 WHERE dataset = $1",
+            &[&written],
+        )
+        .unwrap();
+    let refused = writer
+        .record(
+            &fresh,
+            vec![close(&fresh, "a", &subject, "2026-10-01", 1)],
+            10,
+        )
+        .expect_err("a head made under generation 1 where the database holds 2");
+    let words = refused.to_string();
+    assert!(words.contains(meridian_changes::FENCED), "{words}");
+    assert!(
+        words.contains("the partition's generation 2 epoch 0"),
+        "the generation it lost to, the epoch absent: {words}"
+    );
+    let made: i64 = admin
+        .query_one(
+            "SELECT count(*) FROM lake_partition WHERE dataset = $1",
+            &[&fresh],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(made, 0, "no head made");
+}
