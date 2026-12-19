@@ -552,6 +552,7 @@ impl Retry {
     /// says which segment a named owner is addressed by; `account`, whether
     /// `item` is an account (its entry read and corrected among the
     /// accounts, 5.1).
+    // INTERIM(v32): an ownership refusal is followed on what the map already holds, without first reading the map where the answer's map position is above the map's own (M5 5.4 rows 3 and 4), until part 3 serves the map
     pub fn after(
         &mut self,
         heard: &Heard,
