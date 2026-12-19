@@ -439,9 +439,9 @@ impl Spread {
             let Ok(Some(tip)) = store.range_tip(partition) else {
                 continue;
             };
-            // A move's pointer is where it let go, never where it is
+            // A row a move let go is where it let go, never where it is
             // written (the review's C3).
-            if tip.epoch == meridian_changes::moves::POINTER {
+            if tip.let_go {
                 continue;
             }
             let named = tip

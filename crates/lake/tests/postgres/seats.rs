@@ -286,10 +286,11 @@ fn a_seated_lake_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() 
     );
 }
 
-/// M2 3.3 (review-b1-pr2 B-4): a head let go by a move -- a pointer, epoch
-/// -1 -- admits nothing: retention over a dataset holding one leaves it a
-/// pointer. Before, its compare read -1 as 0 and raised it to the writer's
-/// epoch, opening the range in a second database.
+/// M2 3.3 (review-b1-pr2 B-4): a head let go by a move (state `let-go`)
+/// admits nothing: retention over a dataset holding one leaves it let go,
+/// at the token it keeps. Before (a pointer, epoch -1), its compare read -1
+/// as 0 and raised it to the writer's epoch, opening the range in a second
+/// database.
 #[test]
 fn retention_never_raises_a_pointer_to_the_writers_epoch() {
     use meridian_lake::Store as _;
@@ -301,24 +302,24 @@ fn retention_never_raises_a_pointer_to_the_writers_epoch() {
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
-            "INSERT INTO lake_partition (dataset, head, epoch, writer_group) VALUES ($1, 0, $2, 0)",
-            &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
+            "INSERT INTO lake_partition (dataset, head, epoch, writer_group, state)
+             VALUES ($1, 0, 7, 0, 'let-go')",
+            &[&dataset],
         )
         .unwrap();
     writer
         .remove_before(dataset, 2_000, "retention", 3_000)
-        .expect("retention over a dataset holding a pointer");
-    let held: i64 = admin
+        .expect("retention over a dataset holding a range let go");
+    let row = admin
         .query_one(
-            "SELECT epoch FROM lake_partition WHERE dataset = $1",
+            "SELECT epoch, state FROM lake_partition WHERE dataset = $1",
             &[&dataset],
         )
-        .unwrap()
-        .get(0);
+        .unwrap();
     assert_eq!(
-        held,
-        meridian_changes::moves::POINTER_EPOCH,
-        "the pointer was raised to the writer's epoch"
+        (row.get::<_, i64>(0), row.get::<_, String>(1)),
+        (7, "let-go".to_string()),
+        "the range let go was raised to the writer's epoch, or opened"
     );
 }
 
@@ -953,4 +954,84 @@ fn a_datasets_own_token_compares_equal_higher_and_by_generation() {
     );
     let refused = record(&writer).expect_err("an old generation");
     assert!(refused.contains(meridian_changes::FENCED), "{refused}");
+}
+
+/// Each of `dataset`'s rows: (dataset, head, epoch, state).
+fn rows_held(admin: &mut postgres::Client, dataset: &str) -> Vec<(String, i64, i64, String)> {
+    admin
+        .query(
+            "SELECT dataset, head, epoch, state FROM lake_partition
+              WHERE dataset = $1 OR starts_with(dataset, $1 || '/') ORDER BY dataset",
+            &[&dataset],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
+}
+
+/// M2 3.3, 4.2 step 2 (rows part 4b): a range's row a move let go (state
+/// `let-go`) admits nothing, whatever token is presented. At its writer's
+/// own token (equal) and below it (the writer's higher) the write is
+/// refused, nothing written and the row not raised; it keeps the token it
+/// was let go under. Before, a row let go was an epoch of -1 (a pointer),
+/// and a row at a writer's epoch was let go by nothing.
+#[test]
+fn a_let_go_range_admits_nothing_at_an_equal_or_a_higher_token() {
+    use meridian_lake::store::StoreError;
+    let (url, writer) = isolated("lake-let-go");
+    let dataset = unique("coinbase-1:daily");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    let subject = unique("LCL-BTC");
+    writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "a", &subject, "2026-10-01", 1)],
+            10,
+        )
+        .unwrap();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE lake_partition SET state = 'let-go'
+              WHERE dataset = $1 OR starts_with(dataset, $1 || '/')",
+            &[&dataset],
+        )
+        .unwrap();
+    let before = rows_held(&mut admin, &dataset);
+    assert!(!before.is_empty());
+    let refused = writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "b", &subject, "2026-10-02", 2)],
+            20,
+        )
+        .expect_err("equal: a let-go range");
+    assert!(matches!(refused, StoreError::Held(_)), "{refused}");
+    assert_eq!(rows_held(&mut admin, &dataset), before, "nothing written");
+    admin
+        .execute(
+            "UPDATE lake_partition SET epoch = 30
+              WHERE dataset = $1 OR starts_with(dataset, $1 || '/')",
+            &[&dataset],
+        )
+        .unwrap();
+    let before = rows_held(&mut admin, &dataset);
+    let refused = writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "c", &subject, "2026-10-03", 3)],
+            30,
+        )
+        .expect_err("higher: a let-go range");
+    assert!(matches!(refused, StoreError::Held(_)), "{refused}");
+    assert_eq!(
+        rows_held(&mut admin, &dataset),
+        before,
+        "nothing written, and the let-go range not raised to the writer's token"
+    );
+    assert!(before
+        .iter()
+        .all(|(_, _, epoch, state)| *epoch == 30 && state == "let-go"));
 }

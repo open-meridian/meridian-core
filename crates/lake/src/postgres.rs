@@ -314,9 +314,9 @@ fn open_ranges(client: &mut impl GenericClient, dataset: &str) -> Result<Vec<cra
 /// reads it across a switch committing between its snapshot and its take.
 pub const OPEN_RANGES_TAKEN: &str =
     "SELECT p.dataset, p.lo, p.hi, l.writer_group, l.taken IS NOT NULL,
-            coalesce(l.head, p.head), coalesce(l.epoch = $2, false)
+            coalesce(l.head, p.head), coalesce(l.state = 'let-go', false)
        FROM lake_partition p
-       LEFT JOIN LATERAL (SELECT true AS taken, q.writer_group, q.head, q.epoch
+       LEFT JOIN LATERAL (SELECT true AS taken, q.writer_group, q.head, q.state
                             FROM lake_partition q
                            WHERE q.dataset = p.dataset
                              FOR UPDATE SKIP LOCKED) AS l ON true
@@ -348,10 +348,7 @@ fn open_ranges_taken(
     BTreeMap<String, (Option<u32>, bool, u64, bool)>,
 )> {
     let rows = client
-        .query(
-            OPEN_RANGES_TAKEN,
-            &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
-        )
+        .query(OPEN_RANGES_TAKEN, &[&dataset])
         .map_err(unavailable)?;
     let mut open = Vec::new();
     let mut states = BTreeMap::new();
@@ -816,8 +813,8 @@ impl PostgresStore {
                 let held_apart: bool = conn
                     .query_one(
                         "SELECT EXISTS (SELECT 1 FROM lake_partition
-                                         WHERE epoch <> $1 AND epoch <> $2)",
-                        &[&epoch, &meridian_changes::moves::POINTER_EPOCH],
+                                         WHERE epoch <> $1 AND state = 'open')",
+                        &[&epoch],
                     )
                     .map_err(unavailable)?
                     .get(0);
@@ -930,12 +927,6 @@ impl PostgresStore {
         raise: &str,
         key: &str,
     ) -> Result<(i32, i64)> {
-        if held == meridian_changes::moves::POINTER_EPOCH {
-            return Err(StoreError::Held(
-                "a range let go by a move admits nothing: its head is in another database"
-                    .to_string(),
-            ));
-        }
         // An item its member holds and does not serve -- its database's
         // raise not committed for it (M2 4.1, the new owner's side, per
         // item; E3) -- is refused by name, never written without it.
@@ -1104,7 +1095,7 @@ impl PostgresStore {
         self.epoch_now()?;
         let held = |tx: &mut Transaction<'_>| {
             tx.query_opt(
-                "SELECT head, epoch, closed_at, writer_group, generation FROM lake_partition
+                "SELECT head, epoch, closed_at, writer_group, generation, state FROM lake_partition
                   WHERE dataset = $1 FOR UPDATE",
                 &[&dataset],
             )
@@ -1184,8 +1175,9 @@ impl PostgresStore {
                 });
             }
         }
-        // A move's pointer: never written under, never a fence (C3).
-        if row.get::<_, i64>(1) == meridian_changes::moves::POINTER_EPOCH {
+        // Let go by a move (M2 3.3): admitting nothing under any token,
+        // never a fence (C3).
+        if row.get::<_, &str>(5) == meridian_changes::moves::LET_GO {
             return Err(StoreError::Held(format!(
                 "range {dataset} is moving between databases: ask again in a moment"
             )));
@@ -4213,7 +4205,7 @@ impl Store for PostgresStore {
         lock_dataset(&mut tx, dataset)?;
         let held = tx
             .query_opt(
-                "SELECT head, epoch, origin, closed_at, lo, hi, writer_group, generation
+                "SELECT head, epoch, origin, closed_at, lo, hi, writer_group, generation, state
                    FROM lake_partition WHERE dataset = $1 FOR UPDATE",
                 &[&partition],
             )
@@ -4244,8 +4236,8 @@ impl Store for PostgresStore {
             }
         }
         let epoch: i64 = held.get(1);
-        // A move's pointer: moving between databases, split where it goes.
-        if epoch == meridian_changes::moves::POINTER_EPOCH {
+        // Let go by a move: moving between databases, split where it goes.
+        if held.get::<_, &str>(8) == meridian_changes::moves::LET_GO {
             return Err(StoreError::Held(format!(
                 "range {partition} is moving between databases: ask again in a moment"
             )));
@@ -5117,7 +5109,7 @@ impl Store for PostgresStore {
             let mut ours: Vec<String> = Vec::new();
             for held in tx
                 .query(
-                    "SELECT dataset, epoch, writer_group, generation FROM lake_partition
+                    "SELECT dataset, epoch, writer_group, generation, state FROM lake_partition
                   WHERE dataset = ANY($1) ORDER BY dataset FOR UPDATE",
                     &[&partitions],
                 )
@@ -5138,7 +5130,7 @@ impl Store for PostgresStore {
                 // A range let go by a move: its rows here go by the same
                 // retention, as a copy's do, and its pointer admits nothing
                 // and is never raised (3.3; review-b1-pr2 B-4).
-                if held.get::<_, i64>(1) != meridian_changes::moves::POINTER_EPOCH {
+                if held.get::<_, &str>(4) != meridian_changes::moves::LET_GO {
                     self.compared(
                         tx,
                         (held.get(3), held.get(1)),
@@ -6132,16 +6124,20 @@ fn raise(
         .get(0);
     let owned: Vec<(String, meridian_changes::token::Token)> = tx
         .query(
-            "SELECT dataset, writer_group, epoch, generation FROM lake_partition
+            "SELECT dataset, writer_group, epoch, generation, state FROM lake_partition
               ORDER BY dataset FOR UPDATE",
             &[],
         )?
         .iter()
         .filter(|row| groups.is_none_or(|groups| owned_in_row(groups, row)))
         .map(|row| {
+            // A range let go by a move holds no writer's epoch: compared at
+            // its generation's lowest, as its pointer epoch was.
+            let let_go = row.get::<_, &str>(4) == meridian_changes::moves::LET_GO;
+            let epoch: i64 = if let_go { 0 } else { row.get(2) };
             (
                 row.get::<_, String>(0),
-                meridian_changes::captured::stored(row.get(3), row.get(2)),
+                meridian_changes::captured::stored(row.get(3), epoch),
             )
         })
         // An item the record names in another database is raised there,
@@ -6243,16 +6239,11 @@ fn raise(
             &[&epoch, &generation],
         )?;
     }
-    // A move's pointer is under no writer's epoch.
+    // A range let go by a move is under no writer's epoch.
     tx.execute(
-        "UPDATE lake_partition SET epoch = $1, generation = $4
-          WHERE dataset = ANY($2) AND epoch <> $3",
-        &[
-            &epoch,
-            &at_the_seat,
-            &meridian_changes::moves::POINTER_EPOCH,
-            &generation,
-        ],
+        "UPDATE lake_partition SET epoch = $1, generation = $3
+          WHERE dataset = ANY($2) AND state = 'open'",
+        &[&epoch, &at_the_seat, &generation],
     )?;
     match groups {
         // Every group's own epoch with the rest: each writer past the first
@@ -6319,14 +6310,9 @@ fn raise(
         .collect();
     if !begun.is_empty() {
         tx.execute(
-            "UPDATE lake_partition SET epoch = $1, generation = $4
-              WHERE dataset = ANY($2) AND epoch <> $3",
-            &[
-                &epoch,
-                &begun,
-                &meridian_changes::moves::POINTER_EPOCH,
-                &generation,
-            ],
+            "UPDATE lake_partition SET epoch = $1, generation = $3
+              WHERE dataset = ANY($2) AND state = 'open'",
+            &[&epoch, &begun, &generation],
         )?;
     }
     let mut partitions = datasets;
@@ -6512,14 +6498,14 @@ fn epochs_of(
     let mut mine = Vec::new();
     for row in client
         .query(
-            "SELECT dataset, writer_group, epoch FROM lake_partition",
+            "SELECT dataset, writer_group, epoch, state FROM lake_partition",
             &[],
         )
         .map_err(unavailable)?
     {
         let epoch: i64 = row.get(2);
-        // A move's pointer is under no writer's epoch.
-        if epoch == meridian_changes::moves::POINTER_EPOCH {
+        // A range let go by a move is under no writer's epoch.
+        if row.get::<_, &str>(3) == meridian_changes::moves::LET_GO {
             continue;
         }
         if owned_in_row(groups, &row) {
@@ -6840,7 +6826,7 @@ impl PostgresStore {
                 .flatten()
                 .is_some_and(|tip| {
                     !tip.closed
-                        && tip.epoch != meridian_changes::moves::POINTER
+                        && !tip.let_go
                         && tip
                             .writer_group
                             .filter(|named| *named < count)
@@ -6867,8 +6853,8 @@ impl PostgresStore {
             .conn()?
             .query(
                 "SELECT dataset, head, writer_group FROM lake_partition
-                  WHERE closed_at IS NULL AND epoch <> $1",
-                &[&meridian_changes::moves::POINTER_EPOCH],
+                  WHERE closed_at IS NULL AND state = 'open'",
+                &[],
             )
             .map_err(unavailable)?
             .iter()
@@ -6939,9 +6925,9 @@ impl PostgresStore {
         // over several databases is held to ([`standing_during`]).
         let mut rows: Vec<Standing> = client
             .query(
-                "SELECT dataset, head, epoch <> $2, writer_group, closed_at IS NOT NULL
+                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL
                    FROM lake_partition WHERE dataset = ANY($1)",
-                &[&every, &meridian_changes::moves::POINTER_EPOCH],
+                &[&every],
             )
             .map_err(unavailable)?
             .iter()

@@ -718,7 +718,7 @@ impl Spec {
 
 /// Raise each of `above` -- an item the record answered above the seat's
 /// token (M2 2.3, 4.1 step 2) -- to its own token, in `table` keyed by
-/// `key`, a move's pointer left as it is; one whose head holds a token
+/// `key`, a head a move let go (state `let-go`) left as it is; one whose head holds a token
 /// above the item's is another writer's, and refused as a fenced raise is
 /// (`raise_to_token`), nothing written.
 pub fn raise_items_above(
@@ -731,7 +731,7 @@ pub fn raise_items_above(
 ) -> std::result::Result<(), postgres::Error> {
     for (item, token) in above {
         let Some(row) = tx.query_opt(
-            &format!("SELECT generation, epoch FROM {table} WHERE {key} = $1 AND epoch <> -1"),
+            &format!("SELECT generation, epoch FROM {table} WHERE {key} = $1 AND state = 'open'"),
             &[item],
         )?
         else {

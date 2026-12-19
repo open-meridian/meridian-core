@@ -146,7 +146,7 @@ fn heads_in(
             // no writer to fence; its rows are read up to its close through
             // the store's lineage (review-b1-rows-1-2 F10; M2 2.2's states
             // are `open` and `moving`).
-            "SELECT dataset, writer_group, epoch, head FROM lake_partition
+            "SELECT dataset, writer_group, epoch, head, state FROM lake_partition
               WHERE closed_at IS NULL ORDER BY dataset",
             &[],
         )
@@ -154,15 +154,17 @@ fn heads_in(
     {
         let partition: String = row.get(0);
         let named: Option<i32> = row.get(1);
-        let epoch: i64 = row.get(2);
         let written: i64 = row.get(3);
+        let pointer = row.get::<_, &str>(4) == meridian_changes::moves::LET_GO;
+        // A row a move let go is reported at -1, the seed's word for it
+        // (`meridian_changes::assignment::seed`), whatever token it keeps.
+        let epoch: i64 = if pointer { -1 } else { row.get(2) };
         let named = named
             .and_then(|group| u32::try_from(group).ok())
             .filter(|group| *group < count);
         let group = named.unwrap_or_else(|| {
             meridian_changes::groups::owner(crate::range::dataset_of(&partition), count)
         });
-        let pointer = epoch == meridian_changes::moves::POINTER_EPOCH;
         let home = meridian_changes::databases::of_group(group, databases.max(1)) == database;
         if !pointer && written <= 0 && !home {
             continue;
@@ -189,7 +191,11 @@ fn epochs_in(conn: &mut impl GenericClient, count: u32) -> Result<Vec<(u32, i64)
         .map(|row| row.get(0));
     let ranges = conn
         .query(
-            "SELECT dataset, writer_group, epoch FROM lake_partition",
+            // A row a move let go reads -1, the seed's word for it
+            // (`meridian_changes::assignment::seed`).
+            "SELECT dataset, writer_group,
+                    CASE WHEN state = 'let-go' THEN -1 ELSE epoch END
+               FROM lake_partition",
             &[],
         )
         .map_err(unavailable)?;
@@ -217,7 +223,8 @@ fn epochs_in(conn: &mut impl GenericClient, count: u32) -> Result<Vec<(u32, i64)
         let control = control.filter(|_| group == 0);
         match (open.max(own).max(control), owned.is_empty()) {
             (Some(epoch), _) => seeds.push((group, epoch)),
-            (None, false) => seeds.push((group, meridian_changes::moves::POINTER_EPOCH)),
+            // Only rows let go here: -1, the seed's word for them.
+            (None, false) => seeds.push((group, -1)),
             (None, true) => {}
         }
     }

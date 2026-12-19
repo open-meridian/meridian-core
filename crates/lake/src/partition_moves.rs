@@ -224,9 +224,7 @@ impl Mover {
             // review's C3).
             let home = self.database_of(owner);
             let at_home = home.range_tip(partition)?;
-            let pointed = at_home
-                .as_ref()
-                .is_some_and(|at| at.epoch == meridian_changes::moves::POINTER);
+            let pointed = at_home.as_ref().is_some_and(|at| at.let_go);
             if !Arc::ptr_eq(store, home)
                 && !tip.closed
                 && (at_home.as_ref().map_or(0, |at| at.head) < tip.head
@@ -611,7 +609,7 @@ impl Mover {
                 .range_tip(partition)
                 .ok()
                 .flatten()
-                .is_some_and(|tip| tip.epoch != meridian_changes::moves::POINTER);
+                .is_some_and(|tip| !tip.let_go);
             if written_there && !self.rolled_out(partition) {
                 return None;
             }

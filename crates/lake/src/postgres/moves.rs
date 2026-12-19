@@ -15,6 +15,8 @@ pub struct RangeTip {
     pub epoch: u64,
     pub writer_group: Option<u32>,
     pub closed: bool,
+    /// Let go by a move (M2 3.3): nothing commits under it.
+    pub let_go: bool,
     pub held: u64,
     pub held_digest: Vec<u8>,
     pub held_at_ns: i64,
@@ -91,7 +93,7 @@ const STANDING_CHECKOUT: std::time::Duration = std::time::Duration::from_secs(1)
 fn range_tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<RangeTip>> {
     let Some(row) = client
         .query_opt(
-            "SELECT head, epoch, writer_group, closed_at FROM lake_partition WHERE dataset = $1",
+            "SELECT head, epoch, writer_group, closed_at, state FROM lake_partition WHERE dataset = $1",
             &[&partition],
         )
         .map_err(unavailable)?
@@ -104,6 +106,7 @@ fn range_tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Opti
         epoch: row.get::<_, i64>(1) as u64,
         writer_group: row.get::<_, Option<i32>>(2).map(|group| group as u32),
         closed: row.get::<_, Option<i64>>(3).is_some(),
+        let_go: row.get::<_, &str>(4) == meridian_changes::moves::LET_GO,
         held,
         held_digest,
         held_at_ns,
@@ -265,14 +268,14 @@ impl PostgresStore {
     }
 
     /// `dataset`'s rows here, its own and each range's: its head, and
-    /// whether it is written (not a move's pointer).
+    /// whether it is written (not let go by a move).
     pub fn rows_of(&self, dataset: &str) -> Result<Vec<(String, u64, bool)>> {
         Ok(self
             .conn()?
             .query(
-                "SELECT dataset, head, epoch <> $2 FROM lake_partition
+                "SELECT dataset, head, state = 'open' FROM lake_partition
                   WHERE dataset = $1 OR starts_with(dataset, $1 || '/')",
-                &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
+                &[&dataset],
             )
             .map_err(unavailable)?
             .iter()
@@ -300,10 +303,10 @@ impl PostgresStore {
         };
         Ok(conn
             .query(
-                "SELECT dataset, head, epoch <> $2, writer_group, closed_at IS NOT NULL
+                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL
                    FROM lake_partition
                   WHERE dataset = $1 OR starts_with(dataset, $1 || '/')",
-                &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
+                &[&dataset],
             )
             .map_err(unavailable)?
             .iter()
@@ -312,7 +315,7 @@ impl PostgresStore {
             .collect())
     }
 
-    /// A row of `lake_partition` read as `dataset, head, epoch <> pointer,
+    /// A row of `lake_partition` read as `dataset, head, state = 'open',
     /// writer_group, closed_at IS NOT NULL`, with whether it is answered
     /// here by the row alone ([`Standing`]).
     pub(super) fn standing_from(&self, row: &postgres::Row) -> Standing {
@@ -342,22 +345,22 @@ impl PostgresStore {
         Ok(self
             .conn()?
             .query_opt(
-                "SELECT 1 FROM lake_partition WHERE writer_group = $1 AND epoch = $2 LIMIT 1",
-                &[&(group as i32), &meridian_changes::moves::POINTER_EPOCH],
+                "SELECT 1 FROM lake_partition WHERE writer_group = $1 AND state = 'let-go' LIMIT 1",
+                &[&(group as i32)],
             )
             .map_err(unavailable)?
             .is_some())
     }
 
     /// Every range's row here: its group as named, its head, and whether
-    /// it is written (not a move's pointer).
+    /// it is written (not let go by a move).
     #[allow(clippy::type_complexity)]
     pub fn owner_rows(&self) -> Result<Vec<(String, Option<u32>, u64, bool)>> {
         Ok(self
             .conn()?
             .query(
-                "SELECT dataset, writer_group, head, epoch <> $1 FROM lake_partition",
-                &[&meridian_changes::moves::POINTER_EPOCH],
+                "SELECT dataset, writer_group, head, state = 'open' FROM lake_partition",
+                &[],
             )
             .map_err(unavailable)?
             .iter()
@@ -414,10 +417,9 @@ impl PostgresStore {
     /// close at its head N; the digests at N taken again on each side and
     /// compared (the review's C9). Within one database, the row named the
     /// target's at its group's epoch. Across two, never two owners (C3): the
-    /// target's row first made a pointer to the target
-    /// ([`meridian_changes::moves::POINTER_EPOCH`], under which nothing
-    /// commits), then the source lets go -- its row a pointer to the target
-    /// -- and is committed; only then is the target's row opened at N under
+    /// target's row first let go naming the target (its state `let-go`,
+    /// under which nothing commits), then the source lets go -- its row let
+    /// go naming the target -- and is committed; only then is the target's row opened at N under
     /// its group's epoch, its write-ahead position taken back to the
     /// source's in the same transaction (C4). A failure between leaves the
     /// source's pointer, the durable intent the control group's sweep
@@ -667,9 +669,7 @@ impl PostgresStore {
         // owed (the review's C3 and C4). Its own source's, where this source
         // is a pointer already, the open owed.
         let kept = match ours_key.as_deref() {
-            Some(ours_key) if source.epoch == meridian_changes::moves::POINTER => {
-                stream_position(&mut tx, ours_key)?
-            }
+            Some(ours_key) if source.let_go => stream_position(&mut tx, ours_key)?,
             _ => None,
         };
         let keep = if from != target { at } else { None };
@@ -700,12 +700,8 @@ impl PostgresStore {
             }
             .map_err(unavailable)?;
             tx.execute(
-                "UPDATE lake_partition SET writer_group = $2, epoch = $3 WHERE dataset = $1",
-                &[
-                    &partition,
-                    &(target as i32),
-                    &meridian_changes::moves::POINTER_EPOCH,
-                ],
+                "UPDATE lake_partition SET writer_group = $2, state = 'let-go' WHERE dataset = $1",
+                &[&partition, &(target as i32)],
             )
             .map_err(unavailable)?;
             Ok(())
@@ -746,9 +742,9 @@ impl PostgresStore {
         if let Err((timed_out, failed)) = committed {
             // Committed, its answer lost, or not: as the source's row says
             // now (the review's A1), never undone on the target's side.
-            let let_go = self.range_tip(partition)?.is_some_and(|tip| {
-                tip.writer_group == Some(target) && tip.epoch == meridian_changes::moves::POINTER
-            });
+            let let_go = self
+                .range_tip(partition)?
+                .is_some_and(|tip| tip.writer_group == Some(target) && tip.let_go);
             if !let_go {
                 // The target's pointer named the source again, so its
                 // database never answers the range.
@@ -1247,10 +1243,10 @@ impl PostgresStore {
         target: u32,
         taken_back: Option<(&str, Option<WriteAheadPosition>, i64)>,
     ) -> Result<u64> {
-        self.moved_in(from, partition, closing, target, None, taken_back)
+        self.moved_in(from, partition, closing, target, false, taken_back)
     }
 
-    /// Range `partition`'s row here a pointer to writer group `group` at
+    /// Range `partition`'s row here let go, naming writer group `group`, at
     /// `closing`, as `from`'s database holds it otherwise: nothing commits
     /// under it, and a write that finds it waits (the review's C3).
     pub fn point_moved_in(
@@ -1260,14 +1256,7 @@ impl PostgresStore {
         closing: u64,
         group: u32,
     ) -> Result<()> {
-        self.moved_in(
-            from,
-            partition,
-            closing,
-            group,
-            Some(meridian_changes::moves::POINTER_EPOCH),
-            None,
-        )?;
+        self.moved_in(from, partition, closing, group, true, None)?;
         Ok(())
     }
 
@@ -1277,7 +1266,7 @@ impl PostgresStore {
         partition: &str,
         closing: u64,
         group: u32,
-        epoch: Option<i64>,
+        let_go: bool,
         taken_back: Option<(&str, Option<WriteAheadPosition>, i64)>,
     ) -> Result<u64> {
         use std::io::{Read, Write};
@@ -1303,16 +1292,20 @@ impl PostgresStore {
             .write_all(&row)
             .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
         writer.finish().map_err(unavailable)?;
-        // A pointer keeps the generation its source row holds, and is under
-        // no writer's token; a range opened here takes the target group's
+        // A row let go keeps the token its source row holds, and admits
+        // nothing under it; a range opened here takes the target group's
         // token whole, never the source row's generation with the target's
         // epoch (R1).
-        let (generation, epoch) = match epoch {
-            Some(epoch) => (None, epoch),
-            None => {
-                let (generation, epoch) = group_token(&mut tx, group)?;
-                (Some(generation), epoch)
-            }
+        let (generation, epoch) = if let_go {
+            (None, None)
+        } else {
+            let (generation, epoch) = group_token(&mut tx, group)?;
+            (Some(generation), Some(epoch))
+        };
+        let state = if let_go {
+            meridian_changes::moves::LET_GO
+        } else {
+            "open"
         };
         tx.batch_execute(
             "DELETE FROM lake_partition WHERE dataset IN (SELECT dataset FROM moving_range);
@@ -1320,8 +1313,8 @@ impl PostgresStore {
         )
         .map_err(unavailable)?;
         tx.execute(
-            "UPDATE lake_partition SET head = $2, epoch = $3, writer_group = $4, closed_at = NULL,
-                    generation = coalesce($5, generation)
+            "UPDATE lake_partition SET head = $2, epoch = coalesce($3, epoch), writer_group = $4,
+                    closed_at = NULL, generation = coalesce($5, generation), state = $6
               WHERE dataset = $1",
             &[
                 &partition,
@@ -1329,6 +1322,7 @@ impl PostgresStore {
                 &epoch,
                 &(group as i32),
                 &generation,
+                &state,
             ],
         )
         .map_err(unavailable)?;
@@ -1348,6 +1342,6 @@ impl PostgresStore {
             .map_err(unavailable)?;
         }
         tx.commit().map_err(unavailable)?;
-        Ok(epoch.max(0) as u64)
+        Ok(epoch.unwrap_or_default().max(0) as u64)
     }
 }

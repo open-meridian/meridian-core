@@ -88,7 +88,7 @@ impl Writes for Hook {
             .unwrap()
             .batch_execute(&format!(
                 "UPDATE lake_change_head SET generation = {g}, epoch = {e};
-                 UPDATE lake_partition SET generation = {g}, epoch = {e} WHERE epoch <> -1;
+                 UPDATE lake_partition SET generation = {g}, epoch = {e} WHERE state = 'open';
                  UPDATE lake_writer_group SET generation = {g}, epoch = {e}",
                 g = token.generation,
                 e = token.epoch

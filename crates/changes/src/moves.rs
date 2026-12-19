@@ -203,16 +203,6 @@ pub mod points {
     }
 }
 
-/// The epoch a move's pointer carries (step 3d; the review's C3): a head
-/// a move let go, naming the group it went to, under which nothing ever
-/// commits. Negative, so never a writer's: every epoch a writer holds is
-/// at least 1 (the stores' migrations default it to 1; a takeover raises
-/// it past the greatest).
-pub const POINTER_EPOCH: i64 = -1;
-
-/// [`POINTER_EPOCH`] as a head's epoch is read (`as u64`).
-pub const POINTER: u64 = POINTER_EPOCH as u64;
-
 /// The state of a head a move let go (spec M2 3.3, 4.2 step 2; `let-go` a
 /// candidate name, M2 11): nothing commits under it, whatever token is
 /// presented, and it keeps the token it was let go under. The book and the
