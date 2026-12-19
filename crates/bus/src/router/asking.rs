@@ -200,7 +200,17 @@ impl Bus {
                         () = meridian_clock::wait(routing::HOLD_EVERY) => {}
                         () = map.changed() => {}
                     }
-                    if let Some(owner) = map.owner(row.store, item, account) {
+                    // Re-addressed only where the map now names a newer
+                    // owner: a re-route followed at an equal token (a
+                    // reader naming its writer) keeps asking where it went.
+                    let sent_token = sent
+                        .routed
+                        .as_ref()
+                        .map(|routed| routing::Token::new(routed.generation, routed.epoch));
+                    if let Some(owner) = map
+                        .owner(row.store, item, account)
+                        .filter(|owner| sent_token.is_none_or(|sent| owner.token > sent))
+                    {
                         sent = Address {
                             owner: routing::addressed(row.answerer, &owner),
                             routed: Some(owner.token.routed(item)),

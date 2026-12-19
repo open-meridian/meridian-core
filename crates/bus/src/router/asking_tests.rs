@@ -121,6 +121,7 @@ fn items(names: &'static [&'static str]) -> ItemsOf {
 const WANTS: &str = "platform.lake.command.register-wants";
 const ORDER: &str = "platform.book.command.record-order";
 const SPLIT: &str = "platform.lake.command.split-partition";
+const PRICES: &str = "platform.lake.query.list-prices";
 
 #[tokio::test]
 async fn a_request_goes_to_its_owners_segment_with_its_token_and_a_miss_to_any() {
@@ -343,6 +344,33 @@ async fn an_accounts_correction_is_where_its_next_request_looks() {
     bus.call(ORDER, "t", Vec::new(), None, None).await.unwrap();
     // A miss asks `any`, which names g1; the next goes to g1 at once.
     assert_eq!(owners_heard(&heard), vec![ANY, "g1", "g1"]);
+}
+
+/// Review b2-part2a F5 (M5 5.3, a read that needs the writer's own acts;
+/// 5.4's hold, "asks again ... until the deadline"): a reader that names
+/// its writer under an equal token sends the read to the writer, and a hold
+/// while that writer fails over keeps asking the writer, not the readers
+/// again.
+#[tokio::test(start_paused = true)]
+async fn a_hold_after_a_reroute_keeps_asking_where_it_was_rerouted() {
+    let heard = Heard::default();
+    let writer_asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&writer_asked);
+    let bus = bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(move |_, owner, _| match owner {
+            "r2" => Some(not_the_owner("g2", 4)),
+            "g2" => (counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2).then(answered),
+            _ => Some(answered()),
+        }),
+    });
+    let map = Arc::new(OwnerMap::new());
+    map.seed(&[entry("lake", "control", "g2", 4)], 3);
+    bus.route_by(Arc::clone(&map), items(&[])).unwrap();
+    bus.call(PRICES, "t", Vec::new(), None, Some(Duration::from_secs(5)))
+        .await
+        .expect("answered by the writer once it serves again");
+    assert_eq!(owners_heard(&heard), vec!["r2", "g2", "g2", "g2"]);
 }
 
 /// The owners as a fake broker over time: each attempt's owner and the
