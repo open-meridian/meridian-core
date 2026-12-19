@@ -163,7 +163,7 @@ fn answered_to_its_own(sender: &str, reply: &str) -> bool {
 /// Whether `topic` is a row a store's member hands a request on by, to its
 /// owner, keeping its first asker's reply subject (`nats.rs`'s pass).
 fn handed_on(topic: &str) -> bool {
-    // INTERIM(v32): a request a store's member hands on to its owner keeps its first asker's reply subject, so on the three hand-on rows (granted to the stores' own components alone) step 3 is not applied, until B2 part 4 deletes the hand-on (M5 3.6, section 9)
+    // INTERIM(v32): a request a store's member hands on to its owner keeps its first asker's reply subject, so on the three hand-on rows (granted to the stores' own components alone) step 3 is not applied; and the owner's handler is given the forwarding store as the verified sender, not the plugin that first asked, whose name its envelope still carries, so steps 2, 5 and 6 cannot be checked there; until B2 part 4 deletes the hand-on, before B3 part 2 places them (M5 3.4 step 7, 3.6, section 9)
     matches!(
         topic.split('.').collect::<Vec<_>>().as_slice(),
         [
