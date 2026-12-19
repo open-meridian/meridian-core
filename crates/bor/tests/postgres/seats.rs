@@ -893,6 +893,41 @@ fn a_record_named_item_is_routed_to_its_database_and_a_silent_one_holds_up_no_ot
     );
 }
 
+/// Rows part 4a (3c's finding 2): a partition found by its heads -- no
+/// record names it -- is not settled where a head read failed. Its head
+/// further on in database 1, that database silent: routed home for now,
+/// and found in database 1 once it answers. Before, the failed read was
+/// skipped and home settled for good, so a write to it went on at home
+/// while its head was further on in database 1: a split chain, but for
+/// the commit's own look at the other heads.
+#[test]
+fn a_silent_head_read_settles_nothing() {
+    let (urls, spread) = two_book_databases(2, None);
+    let mut one = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    one.execute(
+        "UPDATE book_partition_head SET sequence = 5, writer_group = 0 WHERE partition = 'P1'",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(spread.of("P1"), 1, "found where its head is furthest on");
+    let (urls, spread) = two_book_databases(2, Some(1000));
+    let mut one = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    one.execute(
+        "UPDATE book_partition_head SET sequence = 5, writer_group = 0 WHERE partition = 'P1'",
+        &[],
+    )
+    .unwrap();
+    one.batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    assert_eq!(spread.of("P1"), 0, "database 1 silent: home, for now");
+    one.batch_execute("ROLLBACK").unwrap();
+    assert_eq!(
+        spread.of("P1"),
+        1,
+        "found where its head is once database 1 answers"
+    );
+}
+
 /// One act on a new account by `writer`, as the shared suite's book hook
 /// acts: an attribute set. The store's error, said, when refused.
 fn act_once_said(writer: &PostgresStore) -> Result<(), String> {

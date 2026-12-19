@@ -316,11 +316,19 @@ impl Spread {
             return home;
         }
         let mut best = (0u64, home);
+        // A head read that failed settles nothing: that database may hold
+        // it further on (3c's finding 2).
+        let mut unread = false;
         for (d, store) in self.stores.iter().enumerate() {
             // A pointer (its epoch `POINTER_EPOCH`) is where a move let it go, never where
             // it is written.
-            let Ok(Some(tip)) = store.tip(partition) else {
-                continue;
+            let tip = match store.tip(partition) {
+                Ok(Some(tip)) => tip,
+                Ok(None) => continue,
+                Err(_) => {
+                    unread = true;
+                    continue;
+                }
             };
             if tip.epoch == meridian_changes::moves::POINTER {
                 continue;
@@ -345,7 +353,7 @@ impl Spread {
         {
             best.1 = home;
         }
-        if best.1 == home {
+        if best.1 == home && !unread {
             self.settled.lock().expect("settled poisoned").insert(key);
         }
         best.1
