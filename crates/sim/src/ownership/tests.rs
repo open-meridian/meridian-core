@@ -29,8 +29,11 @@ const NONE: Budget = Budget {
     lapses: 0,
 };
 
-/// The scopes run at PR hold about a million unique states each. With
-/// `SIM_WIDE` set (NIGHT, or by hand), each runs at its wider budget.
+/// The scopes run at PR held about a million unique states each when
+/// sized; since review 2's F4 and F7 the largest hold 5 to 15 million, and
+/// their tests run alone under `make test-sim-ownership` (each `#[ignore]`
+/// names it), not in the lib tier. With `SIM_WIDE` set (NIGHT, or by hand),
+/// each runs at its wider budget.
 fn wide() -> bool {
     std::env::var_os("SIM_WIDE").is_some()
 }
@@ -513,6 +516,7 @@ fn record_move() {
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_control() {
     holds(control());
 }
@@ -523,11 +527,13 @@ fn record_control_commit() {
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_control_twice() {
     holds(control_twice());
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_control_twice_one_group() {
     holds(one_group(control_twice()));
 }
@@ -545,21 +551,25 @@ fn record_move_one_db_shared() {
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_lost_move_one_db() {
     holds(one_db(lost_move()));
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_lost_move() {
     holds(lost_move());
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_restore() {
     holds(restore());
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_restore_twice() {
     holds(restore_twice());
 }
@@ -595,11 +605,13 @@ fn record_failover_one_group_shared() {
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_control_one_group() {
     holds(one_group(control()));
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_restore_twice_one_group() {
     holds(one_group(restore_twice()));
 }
@@ -1111,6 +1123,7 @@ fn reading_i2_before_a_64_raise() {
 /// its chain: no invariant is red. The amendment stands on "never guessed";
 /// the model has no red for it.
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn an_absent_head_is_fenced_by_n1_not_by_reconcile() {
     planted_by(
         Design::MakerUnchecked,
@@ -1341,6 +1354,7 @@ fn the_target_first_switch_is_red() {
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn a_lost_moving_commit_served_without_reconcile_is_red() {
     // I10 as written is red at any serve before reconcile (definitional);
     // I8 is red only through the lost `moving` commit served: the switch or

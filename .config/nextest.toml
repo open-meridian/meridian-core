@@ -73,3 +73,22 @@ junit = { store-success-output = true }
 [[profile.default.overrides]]
 filter = 'package(meridian-bus) & binary(nats) & test(/^heartbeat::/)'
 threads-required = 'num-test-threads'
+
+# The ownership model's heavy searches (crates/sim/src/ownership/tests.rs,
+# each `#[ignore]` naming make test-sim-ownership; decisions log 2026-12-19,
+# "RULING (A): the ownership model's heavy PR searches get their own named
+# target"): at their PR budgets each holds 5 to 15 million unique states and
+# takes every thread it is given, so four at once on four CPUs went past the
+# lib tier's two minutes above (gate at 2fc5a934). The target runs them under
+# this profile, each alone, with every test thread its own. The two minutes
+# still hold: no bound is changed. A search is deterministic in what it finds,
+# so no retry.
+[profile.sim-ownership]
+junit = { path = "junit.xml", store-success-output = false, store-failure-output = true }
+failure-output = "immediate-final"
+fail-fast = false
+
+[[profile.sim-ownership.overrides]]
+filter = 'package(meridian-sim) & test(/^ownership::/)'
+threads-required = 'num-test-threads'
+success-output = 'immediate'

@@ -15,16 +15,19 @@ fn record_control_commit_shared() {
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_control_twice_shared() {
     holds(shared(one_group(control_twice())));
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_lost_move_shared() {
     holds(shared(lost_move()));
 }
 
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_lost_move_one_db_shared() {
     holds(shared(one_db(lost_move())));
 }
@@ -35,6 +38,7 @@ fn record_lost_move_one_db_shared() {
 /// written"). With the row (decisions log 2026-12-19, "CONSENSUS: M2 batch
 /// 1219b", item 2), green.
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn record_restore_shared() {
     holds(shared(restore()));
 }
@@ -306,6 +310,7 @@ fn a_move_finished_after_a_lost_abort_fences_the_source_first() {
 /// at PR budget, its trace holding the abort answered not known, the
 /// failover and a switch after the raise.
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn the_undo_side_fence_alone_is_red() {
     let scope = lost_move();
     let model = Ownership {
@@ -345,6 +350,7 @@ fn the_undo_side_fence_alone_is_red() {
 /// budget: the other database's head let go (raised to (g', 0)), and open
 /// (the item named).
 #[test]
+#[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn the_fence_finds_the_other_head_let_go_and_open() {
     for witness in [
         "witness: the fence finds the other head let go",
