@@ -6177,6 +6177,11 @@ impl PostgresStore {
                         Err(failed) if timed_out(&failed) => return Ok(Switched::TimedOut),
                         Err(failed) => return Err(unavailable(failed)),
                     }
+                    // A mover stopped here leaves the record `moving` and
+                    // its source let go, finished from the record (M2 4.2,
+                    // Crashes): a test stops it here.
+                    meridian_changes::moves::points::reached("book.switch.let-go", partition)
+                        .map_err(StoreError::Unavailable)?;
                     let switch = switching.expect("let go here only through the record");
                     let token = switch().map_err(StoreError::Unavailable)?;
                     self.groups.assign(partition, Some(target));

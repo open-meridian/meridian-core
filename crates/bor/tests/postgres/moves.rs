@@ -47,15 +47,20 @@ fn opener(record: &Scratch) -> Arc<meridian_bor::partition_moves::OpenRecord> {
 
 /// The mover: group 0's seat taken in the record.
 fn mover_of(record: &Scratch) -> assignment::Mover {
+    taken_by(record, "bor-0")
+}
+
+/// Group 0's seat taken in the record by `holder`.
+fn taken_by(record: &Scratch, holder: &str) -> assignment::Mover {
     let open = opener(record);
     let seat = Seat {
         store: "bor".into(),
         writer_group: 0,
         writer_groups: 2,
     };
-    let token = meridian_changes::seat::take(&*open, &seat, "bor-0", "a test's mover").unwrap();
+    let token = meridian_changes::seat::take(&*open, &seat, holder, "a test's mover").unwrap();
     assignment::Mover {
-        holder: "bor-0".into(),
+        holder: holder.into(),
         seat: token,
     }
 }
@@ -311,4 +316,92 @@ async fn a_move_asked_of_the_running_book_is_intended_and_switched_in_the_record
         "the head opened under the record's new token"
     );
     blocking(move || drop((mover, bus, store, stores, record, url)));
+}
+
+/// M2 4.2, Crashes, before step 4: a mover stopped after its intent and
+/// before the switch -- once before its source let go, once after --
+/// leaves each row `moving` in the record; the next holder of its seat,
+/// reading them there, undoes the first (its source never let go: open
+/// under group 0 again, its token unchanged) and finishes the second
+/// (switched, the head opened under the switch's token): each row open at
+/// exactly one group, with one open head, the one the record names.
+/// Before, nothing read a `moving` row: each stayed moving for ever, the
+/// second's head let go.
+#[test]
+fn a_move_its_mover_stopped_in_before_the_switch_is_undone_or_finished_from_the_record() {
+    use meridian_changes::moves::points;
+    let (url, stores, record) = seated_book("bor_move_crash");
+    let (undone, finished) = (group_zeros(&record, 0), group_zeros(&record, 1));
+    let mover = |seat: assignment::Mover| {
+        Mover::new(
+            vec![Arc::clone(&stores[0])],
+            stores[0].groups(),
+            Settings {
+                switch: std::time::Duration::from_secs(2),
+                ..Default::default()
+            },
+            Arc::new(meridian_clock::SystemClock),
+        )
+        .through_record(opener(&record), fixed(seat))
+    };
+    let first = mover(mover_of(&record));
+    let stops = |point: &str, partition: &str| {
+        points::arm(
+            point,
+            partition,
+            Arc::new(|_: &str| -> Result<(), String> { Err("the mover stopped here".into()) }),
+        );
+        let ran = first.run(partition, 1, &Asked::default());
+        points::disarm(point, partition);
+        assert!(ran.is_err(), "stopped at {point}: {ran:?}");
+    };
+    stops("book.move.intended", &undone);
+    stops("book.switch.let-go", &finished);
+    for partition in [&undone, &finished] {
+        let row = now(&record, partition);
+        assert_eq!(row.moving_to, Some((1, 0)), "{partition} moving: {row:?}");
+    }
+    assert_eq!(head(&url, &undone).3, "open");
+    assert_eq!(head(&url, &finished).3, "let-go");
+    let (undone_was, finished_causes) = (causes(&record, &undone), causes(&record, &finished));
+    // The next holder of the mover's seat.
+    let next = mover(taken_by(&record, "bor-0-next"));
+    let before = now(&record, &undone);
+    let ended = next.finish_or_undo();
+    let row = now(&record, &undone);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to, row.token),
+        (0, Some(0), None, before.token),
+        "undone: open under group 0, its token unchanged"
+    );
+    assert_eq!(
+        causes(&record, &undone)[undone_was.len()..],
+        ["PartitionMoveAborted"]
+    );
+    let (group, _, _, state) = head(&url, &undone);
+    assert_eq!((group, state.as_str()), (0, "open"), "never let go");
+    let row = now(&record, &finished);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (1, Some(0), None),
+        "finished: open under the target"
+    );
+    assert_eq!(
+        causes(&record, &finished)[finished_causes.len()..],
+        ["PartitionMoved"]
+    );
+    let (group, epoch, generation, state) = head(&url, &finished);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "the head opened under the switch's token"
+    );
+    assert!(
+        matches!(ended.as_slice(), [Ended::Moved(moved)]
+            if moved.partition == finished && moved.to_group == 1 && moved.epoch == row.token.epoch),
+        "{ended:?}"
+    );
+    // Nothing more to finish or undo.
+    assert!(next.finish_or_undo().is_empty());
+    assert_eq!(now(&record, &undone).moving_to, None);
 }
