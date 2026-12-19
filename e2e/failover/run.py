@@ -3671,16 +3671,18 @@ def names_of(pods_said):
     return ", ".join(p["metadata"]["name"] for p in pods_said) or "none"
 
 
-def unsettled(broker=True, held=()):
+def unsettled(broker=True, held=(), members=True):
     """Why the deployment is not settled everywhere: the first clause that
     does not hold and what it saw, or "" where every one holds. Without
     `broker`, the broker's servers are left out (the ha arm rolled back
     across NATS's one-way step: rolled_back_and_upgraded_again). The
     workloads `held` are left out too: rolled back across a ruled
-    migration, refused_as_ruled judges them (rolled_back_as_ruled)."""
-    if not all_ready(held):
+    migration, refused_as_ruled judges them (rolled_back_as_ruled).
+    Without `members`, every Deployment is: rolled back across the bus's
+    grammar change, each is judged there too, pod by pod."""
+    if members and not all_ready(held):
         return "not every Deployment of the release is Available"
-    for component in STORES:
+    for component in STORES if members else ():
         if component in held:
             continue
         if not members_settled(component):
@@ -3706,8 +3708,8 @@ def unsettled(broker=True, held=()):
     return ""
 
 
-def settled_everywhere(broker=True, held=()):
-    UNSETTLED["why"], UNSETTLED["at"] = unsettled(broker, held), time.time()
+def settled_everywhere(broker=True, held=(), members=True):
+    UNSETTLED["why"], UNSETTLED["at"] = unsettled(broker, held, members), time.time()
     return not UNSETTLED["why"]
 
 
@@ -8505,7 +8507,7 @@ def session_read(s, dash, when):
             f"{when}: the dashboard answers, and the session made before the rollback is still read ({status})")
 
 
-def rolled_back_as_ruled(s, what, moved, seconds=600, excused=()):
+def rolled_back_as_ruled(s, what, moved, seconds=600, excused=(), across=False):
     """After a rollback: every workload of the release rolled out
     (upgrade_rolled_out), or, where the upgrade moved a ruled store's schema
     (`moved`, moved_by_the_upgrade), the state ruled until v33 item 2:
@@ -8515,13 +8517,24 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=()):
     upgraded release's and ready (rollout.refused_as_ruled). The
     StatefulSets named in `excused` are not waited for. Waited for within
     upgrade_rolled_out's limit, no longer; what the refused pod said is
-    printed, so the run's log keeps it."""
+    printed, so the run's log keeps it.
+
+    `across` the bus's grammar change (rollout.py, BROKER_REFUSED): every
+    other workload rolled out too, or each of its pods that is not ready
+    the rolled-back release's and refused by the upgraded broker, by what
+    it said; nothing is restarted."""
     state, left, said = rollout.rollback_settled(NAMESPACE, RELEASE, sorted(moved), IMAGE, seconds,
-                                                 excused=list(excused))
+                                                 excused=list(excused), across=across)
     but = f", but {', '.join(excused)}, not waited for" if excused else ""
     for pod, lines in sorted(said.items()):
         print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
-    if state == "refused as ruled":
+    if state == "refused as ruled" and across:
+        s.check(True, f"{what}, across the bus's grammar change: every workload of the release rolled out, or each "
+                f"of its pods that is not ready held to its reason by what it said, a schema ahead of it"
+                f"{' (' + ', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved)) + ', as ruled)' if moved else ''}"
+                f" or {rollout.REFUSED_BY_THE_UPGRADED_BROKER}, and any waiting on one of those; nothing restarted"
+                f"{but} ({'; '.join(left[:6])}; {'; '.join(rollout.refusal_said(said)[:8])})")
+    elif state == "refused as ruled":
         s.check(True, f"{what}: every workload of the release rolled out but the "
                 f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, its readers' too, the copy "
                 f"made on the rolled-back release refused on a schema ahead of it with exit 1 and the upgraded "
@@ -8614,6 +8627,14 @@ def upgraded_from_published(s):
     base_nats = broker_nats(release_images(), broker_servers())
     s.check(len(base_nats) == 1, "before: the published chart's broker servers run one NATS version ("
             + (", ".join(".".join(map(str, v)) for v in sorted(base_nats)) or "none read") + ")")
+
+    # Whether the rollback crosses the bus's grammar change, from what a
+    # server of the published broker granted at its start (rollout.py,
+    # BROKER_REFUSED): counts are said, never the configuration.
+    across, granted = rollout.rolls_back_across_the_grammar(
+        next((said for said in (said_in(server, "broker", "cat", "/etc/nats/nats.conf") for server in broker_servers())
+              if said != "unread"), ""))
+    s.note(f"before: {granted}: the rollback {'crosses' if across else 'does not cross'} the bus's grammar change")
 
     print("U: upgraded in place to this checkout's chart and images", flush=True)
     schemas = schemas_now()
@@ -8732,7 +8753,7 @@ def upgraded_from_published(s):
     s.check(not any(gone.values()), "after: every order, placement and price acknowledged before the upgrade "
             "is kept (" + ", ".join(f"{k} {len(acked[k])}, {len(v)} lost" for k, v in sorted(gone.items())) + ")")
 
-    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats)
+    rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across)
 
 
 # Each path's mode, user:group, size, time last changed and name, a line each.
@@ -9015,7 +9036,7 @@ def on_the_checkouts_nats(s, when, servers):
             + ", ".join(f"{k}: {image}, says {running}" for k, (image, running) in sorted(said.items())) + ")")
 
 
-def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats):
+def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, base_nats, across=False):
     """The way back. Rolled back to the published chart's revision, whose
     pods run as they ran before the upgrade (`base_users`, by component):
     every member ready and every workload of the release rolled out, the
@@ -9052,7 +9073,19 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     copies is replaced and refused, the other, the upgraded release's,
     serves (rolled_back_as_ruled), and a session made before the rollback is
     read while rolled back and after the second upgrade, whose migration
-    applies nothing."""
+    applies nothing.
+
+    `across` the bus's grammar change (Q80; rollout.py, BROKER_REFUSED) no
+    store serves while rolled back: the rolled-back release's members and
+    the upgraded copies a stalled rollout keeps do not hear each other.
+    Held then: the rollback applies; the database's set and the broker's
+    roll out; every Deployment is rolled out or each of its pods that is
+    not ready is held to its reason by what it said (rolled_back_as_ruled);
+    nothing is restarted; and nothing is lost -- each lease where it was,
+    the floor, the stream holding to the mark what its age limit owes,
+    never made again, a backup taken. Not asked: a write acknowledged, the
+    stream appended to, the session read, the conductor's user. Everything
+    after the second upgrade is asserted whole."""
     print("U: rolled back to the published chart, written to, and upgraded again", flush=True)
     moved = moved_by_the_upgrade(s, schemas)
     if moved is None:
@@ -9097,34 +9130,48 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
             + ("" if back.returncode == 0 else f": {back.stderr.decode(errors='replace')[-400:]}"))
     if back.returncode != 0:
         raise SystemExit("the rollback did not apply")
-    settled = happens(lambda: settled_everywhere(broker=not one_way, held=held), 900, every=5)
-    s.check(settled, "rolled back: every member ready, " + (
+    if across:
+        s.note("== the rollback crosses the bus's grammar change: while rolled back no store is asked to serve; "
+               "each pod not ready is held to its reason by what it said, and nothing is restarted")
+    settled = happens(lambda: settled_everywhere(broker=not one_way, held=held, members=not across), 900, every=5)
+    s.check(settled, "rolled back: " + ("every database member ready, " if across else "every member ready, ") + (
         "but the broker's JetStream servers, not waited for across NATS's one-way step" if one_way
-        else "the broker's servers included") + (f", but {', '.join(held)}, held to their refusal" if held else ""))
+        else "the broker's servers included") + (f", but {', '.join(held)}, held to their refusal" if held else "")
+        + ("; the members judged pod by pod" if across else ""))
     if not settled:
         not_settled(s, "the rollback")
         raise SystemExit("the deployment did not settle after the rollback")
-    rolled_back_as_ruled(s, "the rollback", moved, excused=[broker_set()] if one_way else ())
+    rolled_back_as_ruled(s, "the rollback", moved, excused=[broker_set()] if one_way else (), across=across)
     for workload, (was, at) in sorted(leases.items()):
         # The rollback rolls the database's set too: the holder raises its
         # epoch on each new timeline, and that is no takeover
         # (rollout.lease_kept; PR CI 49038371918, 49038635563).
-        now = (holder(workload), epoch_now(workload))
-        raised = took_over_records(workload, at, now[1])
+        # Across the grammar change no copy answers a probe's request (the
+        # upgraded copies are not heard at the rolled-back broker): the
+        # epoch is the newest the store recorded a takeover at, and every
+        # takeover it recorded since is held to the same rule.
+        raised = took_over_records(workload, at, 2 ** 62) if across else None
+        now = (holder(workload), max([at, *raised]) if across else epoch_now(workload))
+        raised = took_over_records(workload, at, now[1]) if raised is None else raised
         lost = rollout.lease_kept((was, at), now, raised)
         s.check(not lost, f"rolled back: the {workload}'s lease held by the same upgraded copy, its epoch raised "
                 f"only by it on a new database timeline, the copy made on the rolled-back release refused "
                 f"({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
+                f"{', as its store recorded it' if across else ''}"
                 + (f", {len(raised)} raise(s) on a new timeline" if raised and not lost else "")
                 + (f"; {'; '.join(lost[:3])}" if lost else "") + ")")
     floor_held(s, "rolled back", rolled_back=True)
-    if dash:
+    if dash and not across:
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
-    users = {component: got for component, got in volume_users().items() if component not in held}
-    if held:
-        s.note(f"rolled back: {', '.join(held)} held to their refusal, their users read after the second upgrade")
-    base_users = {component: got for component, got in base_users.items() if component not in held}
+    # Across the grammar change the conductor's rollout may stand stalled, a
+    # copy of each release running: its users are read after the second
+    # upgrade, as a held workload's are.
+    unread = sorted(set(held) | ({"conductor"} if across else set()))
+    users = {component: got for component, got in volume_users().items() if component not in unread}
+    if unread:
+        s.note(f"rolled back: {', '.join(unread)} held to their refusal, their users read after the second upgrade")
+    base_users = {component: got for component, got in base_users.items() if component not in unread}
     if one_way:
         rest = {component: got for component, got in users.items() if component != "broker"}
         before = {component: got for component, got in base_users.items() if component != "broker"}
@@ -9134,7 +9181,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
                   f"{base_users.get('broker')}")
         rolled_back_broker_said("rolled back, every other set settled")
     else:
-        s.check(users == base_users, f"rolled back: the conductor, broker and database run as the published chart "
+        s.check(users == base_users, f"rolled back: the {', '.join(sorted(base_users))} run as the published chart "
                 f"ran them before the upgrade ({users}; before: {base_users})")
     each = {}
 
@@ -9157,17 +9204,19 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
                 readings.append((asked_at, max(holds[1] for holds in kept.values())))
             return len(kept) == servers and holds_to(kept, list(kept), still["owed"], mark)
         return on_every_server
-    card.check(happens(past(mark), 180, every=3),
-               f"rolled back: the stream appended to past {mark}, the last appended before the rollback, by the "
-               f"servers the rollback rolled, on every server "
-               f"({', '.join(f'{k}: {v}' for k, v in sorted(each.items()))})")
+    if not across:
+        card.check(happens(past(mark), 180, every=3),
+                   f"rolled back: the stream appended to past {mark}, the last appended before the rollback, by the "
+                   f"servers the rollback rolled, on every server "
+                   f"({', '.join(f'{k}: {v}' for k, v in sorted(each.items()))})")
     card.check(happens(kept_to(mark, record=not one_way), 180, every=3),
                f"rolled back: the stream holds every message its age limit ({age}) still owes, from "
                f"{still.get('owed')} to {mark}, the last appended before the rollback, on every server, none "
                f"missing (first, last, count: {kept})")
-    acknowledged = acks_again(int(time.time() * 1000), seconds=180)
-    card.check(acknowledged, "rolled back: the write driver acknowledged by the book and the lake")
-    if "bor" in leases:
+    acknowledged = None if across else acks_again(int(time.time() * 1000), seconds=180)
+    if not across:
+        card.check(acknowledged, "rolled back: the write driver acknowledged by the book and the lake")
+    if "bor" in leases and not across:
         s.check(acknowledged, "rolled back across the book's migration: a posting acknowledged by the book's "
                 "upgraded copies, the copy made on the rolled-back release refused")
 
@@ -9184,8 +9233,13 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     made_again_since(card, rolled, "the rollback")
     asked_at = time.time()
     mark2, held_rolled_back = write_ahead_mark()
-    card.check(mark2 > mark, f"rolled back: at least two broker servers say the write-ahead stream has reached "
-               f"{mark2}, past {mark}, the last appended before the rollback (first, last, count: {held_rolled_back})")
+    if across:
+        s.note(f"rolled back: the write-ahead stream's mark read again, {mark2 or 'not read'}; {mark} before the "
+               f"rollback (first, last, count: {held_rolled_back})")
+    else:
+        card.check(mark2 > mark, f"rolled back: at least two broker servers say the write-ahead stream has reached "
+                   f"{mark2}, past {mark}, the last appended before the rollback (first, last, count: "
+                   f"{held_rolled_back})")
     # The second half holds the stream to mark2 where at least two servers
     # said it, and never to less than the mark before the rollback.
     upto = max(mark, mark2)

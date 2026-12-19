@@ -132,6 +132,7 @@ v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its
 v33	deploy/chart/templates/backup.yaml	with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10) */}}
 v33	deploy/chart/templates/database.yaml	the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10) */}}
 v33	deploy/chart/templates/preflight-job.yaml	the launched plugins' sidecars (review-core-2c, finding
+v33	e2e/cluster/rollout.py	across the bus's grammar change (four-token request subjects to six) the rollback arms hold each pod that is not ready to a schema ahead of it or to the upgraded broker having refused its subscriptions, by its log, restart nothing and assert nothing served while rolled back, until v33 item 3 has `meridian rollback-deployment` name or restart a member the broker refused
 v33	e2e/cluster/rollout.py	the rollback arms excuse the book's workload (bor, and its readers') when the checkout carries a book migration
 v33	e2e/cluster/rollout.py	the rollback arms excuse the conductor's workload, and the dashboard waiting on it, when the checkout carries a config migration
 v33	e2e/cluster/rollout.py	the rollback arms excuse the dashboard's workload when the checkout carries a dashboard migration

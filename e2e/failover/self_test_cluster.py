@@ -851,6 +851,35 @@ class RolledBackAcrossNatsStep(unittest.TestCase):
         self.assertIn("evidence, not asserted: NOT held: rolled back: the stream appended to past 256", kept)
         self.assertIn("evidence, not asserted: held: rolled back: the write driver acknowledged", kept)
 
+    def test_across_the_grammar_change_the_arm_asks_no_store_to_serve_and_restarts_nothing(self):
+        """Q80 (decisions log 2026-12-18): rolled back across the bus's
+        grammar change, the settle wait leaves every Deployment to the
+        judgment of its pods, each check of a store serving is asked only
+        where the rollback does not cross it, nothing is restarted, and
+        everything after the second upgrade is asked whatever was crossed."""
+        import inspect
+        up = {"metadata": {"name": "database-0", "labels": {}},
+              "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+        with mock.patch.object(run, "all_ready", lambda held=(): False), \
+                mock.patch.object(run, "database_members", lambda: 1), \
+                mock.patch.object(run, "pods", lambda component: [up] if component == "database" else []):
+            self.assertEqual(run.unsettled(broker=False, members=False), "")
+            self.assertIn("not every Deployment", run.unsettled(broker=False))
+        back = inspect.getsource(run.rolled_back_and_upgraded_again)
+        rolled, again = back.split('print("U: upgraded again', 1)
+        lines = rolled.splitlines()
+        for served in ('session_read(s, dash, "rolled back")', "happens(past(mark)", "acks_again(",
+                       "a posting acknowledged by the book's", "epoch_now(workload)", "card.check(mark2 > mark"):
+            at = [n for n, line in enumerate(lines) if served in line]
+            self.assertEqual(len(at), 1, served)
+            self.assertTrue(any("across" in line for line in lines[at[0] - 4:at[0] + 1]),
+                            f"{served} is asked across the grammar change too")
+        self.assertIn("members=not across", rolled)
+        self.assertIn("across=across", rolled)
+        for restarts in ('"restart"', '"delete"', "rollout restart"):
+            self.assertNotIn(restarts, rolled)
+        self.assertNotIn("across", again, "the second upgrade is asserted whole")
+
     def test_the_interim_marker_sits_beside_the_switch(self):
         with open(run.__file__, encoding="utf-8") as source:
             lines = source.read().splitlines()
