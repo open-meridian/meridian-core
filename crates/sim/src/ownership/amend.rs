@@ -47,10 +47,19 @@ pub enum Amend {
     /// unopened. As written: exactly one open head, where the record names
     /// it.
     ReconcileByRowState,
+    /// (a) of the decisions log 2026-12-19, "CONSENSUS: M2's cross-database
+    /// act" (4.1, A8's paragraph; E3; 6.3): an act decides from its seat's
+    /// items in the database of the head it commits on. Another database's
+    /// item is read under section 5: a copy that database confirmed (raised
+    /// and read under the token held) under rule 5's bound, what it can miss
+    /// being 6.3's limit, not E2's; one it has not (not raised) refuses the
+    /// act `UNAVAILABLE` naming that database. As written, an act decides
+    /// from every item of its seat it holds, raised or not.
+    DecidesInItsDatabase,
 }
 
 impl Amend {
-    pub const ALL: [Amend; 9] = [
+    pub const ALL: [Amend; 10] = [
         Amend::I9AtRaisedHeads,
         Amend::StaleCountsTakeNothing,
         Amend::LoweringRefusedWhileHeld,
@@ -60,6 +69,7 @@ impl Amend {
         Amend::TakeoversPerGrant,
         Amend::AbsentHeadNamed,
         Amend::ReconcileByRowState,
+        Amend::DecidesInItsDatabase,
     ];
 
     pub fn bit(self) -> u16 {

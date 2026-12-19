@@ -39,6 +39,7 @@ fn scope(name: &'static str, shape_world: bool, pr: Budget, wide_budget: Budget)
         shape_world,
         honest_lease: false,
         within_db: false,
+        shared_db: false,
         epochs: 15,
         budget: if wide() { wide_budget } else { pr },
     }
@@ -353,6 +354,16 @@ fn one_group(s: Scope) -> Scope {
     }
 }
 
+/// `s` with both items in database 0 from the start: one group's two
+/// items share a database (the lazy raise's two-partition act, E5).
+fn shared(s: Scope) -> Scope {
+    Scope {
+        name: Box::leak(format!("{}, items in one database", s.name).into_boxed_str()),
+        shared_db: true,
+        ..s
+    }
+}
+
 /// `shape` with a third restart: under A8 each member restarts to its own
 /// group's seat, so a lowering after a raise needs three (A3's reading).
 fn shape_three_restarts() -> Scope {
@@ -443,10 +454,10 @@ fn holds_as(design: Design, scope: Scope) {
 }
 
 /// A reading: M2 with every amendment but `amend` is red on `property` in
-/// `scope`, and the red trace holds `shows` in order (each the start of an
-/// action's name). The day M2 changes so
-/// that it holds, this test fails and its reading is struck.
-fn reading(scope: Scope, amend: Amend, property: &'static str, shows: &[&str]) {
+/// `scope`, and the red trace (returned) holds `shows` in order (each the
+/// start of an action's name). The day M2 changes so that it holds, this
+/// test fails and its reading is struck.
+fn reading(scope: Scope, amend: Amend, property: &'static str, shows: &[&str]) -> Vec<Action> {
     let checker = run(
         Design::Record,
         scope,
@@ -467,6 +478,7 @@ fn reading(scope: Scope, amend: Amend, property: &'static str, shows: &[&str]) {
         scope.name,
         trace(&actions)
     );
+    actions
 }
 
 /// `shows` in order in `actions`.
@@ -569,6 +581,11 @@ fn record_failover_one_group() {
 }
 
 #[test]
+fn record_failover_one_group_shared() {
+    holds(shared(one_group(failover())));
+}
+
+#[test]
 fn record_control_one_group() {
     holds(one_group(control()));
 }
@@ -655,48 +672,30 @@ fn cross_group() -> Scope {
     }
 }
 
-/// A8: a member that took the other group's seat acts on its item from
-/// the first group's fold, after a control-database failover lost the take
-/// that deposed it there and before the 6.4 raise.
-#[test]
-fn reading_e2_on_a_cross_group_act() {
-    reading(
-        cross_group(),
-        Amend::OwnGroupOnly,
-        "E2 no stale fold",
-        &[
-            "TakeSeat(0",
-            "TakeSeat(1",
-            "Commit(1",
-            "CtlFailover",
-            "Commit(0",
-        ],
-    );
-}
-
 const E2: &str = "E2 no stale fold";
 
 /// The cross-database act's deposed side (2026-12-19, the reading): member
-/// 1 takes group 0's seat and raises database 1 only; member 0, never told,
-/// commits item 0 at database 0, deciding from a fold of item 1 that lacks
-/// member 1's acknowledged commit. No control-database failover.
+/// 1 takes group 0's seat, raises database 1 only and commits there an act
+/// on item 1 alone; member 0, never told, commits a group-wide act at
+/// database 0, deciding from a fold of item 1 that lacks member 1's
+/// acknowledged commit. No control-database failover.
 const DEPOSED: [Action; 5] = [
     Action::ReadSeat(1, 0),
     Action::TakeSeat(1, 0, Outcome::Won),
     Action::Serve(1, 1),
-    Action::Commit(1, 1),
-    Action::Commit(0, 0),
+    Action::Commit(1, 1, Reads::Item),
+    Action::Commit(0, 0, Reads::Group),
 ];
 
 /// Its new owner's side (the CTO's addition 1): member 0 commits item 0;
-/// member 1 takes the seat, raises database 1 only, and decides there
-/// without database 0's item.
+/// member 1 takes the seat, raises database 1 only, and decides a
+/// group-wide act there without database 0's item.
 const NEW_OWNER: [Action; 5] = [
-    Action::Commit(0, 0),
+    Action::Commit(0, 0, Reads::Item),
     Action::ReadSeat(1, 0),
     Action::TakeSeat(1, 0, Outcome::Won),
     Action::Serve(1, 1),
-    Action::Commit(1, 1),
+    Action::Commit(1, 1, Reads::Group),
 ];
 
 /// The red the wide `control, one group` found at de91c418: the deposed
@@ -706,9 +705,9 @@ const CONTROL: [Action; 7] = [
     Action::TakeSeat(1, 0, Outcome::NotKnown),
     Action::ReadBack(1),
     Action::Serve(1, 1),
-    Action::Commit(1, 1),
+    Action::Commit(1, 1, Reads::Item),
     Action::CtlFailover,
-    Action::Commit(0, 0),
+    Action::Commit(0, 0, Reads::Group),
 ];
 
 /// `actions` run in order from the initial state, each enabled: the state
@@ -722,7 +721,11 @@ fn replay(design: Design, scope: Scope, amends: u16, actions: &[Action]) -> Worl
     let mut w = model.init_states().remove(0);
     for (n, &a) in actions.iter().enumerate() {
         w = model.next_state(&w, a).unwrap_or_else(|| {
-            panic!("step {n}, {a:?}, not enabled in {}: {}", scope.name, trace(actions))
+            panic!(
+                "step {n}, {a:?}, not enabled in {}: {}",
+                scope.name,
+                trace(actions)
+            )
         });
     }
     w
@@ -754,26 +757,33 @@ fn cross_database() -> Scope {
 #[test]
 fn reading_e2_on_a_cross_database_act_without_a_failover() {
     let scope = one_group(failover());
-    let checker = run(Design::Record, scope, Amend::all(), Some(E2));
-    let path = checker
-        .discovery(E2)
-        .unwrap_or_else(|| panic!("{E2} holds in {}", scope.name));
-    let actions = path.into_actions();
-    eprintln!("{E2}: {}", trace(&actions));
-    assert!(
-        !shown(&actions, &["CtlFailover"]) && shown(&actions, &["TakeSeat(1", "Serve(1", "Commit(1"]),
-        "{E2} red in {}, but not by a cross-database act: {}",
-        scope.name,
-        trace(&actions)
-    );
-    assert!(e2_red(&replay(Design::Record, scope, Amend::all(), &DEPOSED)));
+    let shows = ["TakeSeat(1", "Serve(1", "Commit(1"];
+    let actions = reading(scope, Amend::DecidesInItsDatabase, E2, &shows);
+    assert!(!shown(&actions, &["CtlFailover"]), "{}", trace(&actions));
+    let without = Amend::all() & !Amend::DecidesInItsDatabase.bit();
+    assert!(e2_red(&replay(Design::Record, scope, without, &DEPOSED)));
+    // With (a), member 0's act at database 0 is admitted (the window ruled
+    // on 2026-12-08), item 1 read under rule 5's bound.
+    assert!(!e2_red(&replay(
+        Design::Record,
+        scope,
+        Amend::all(),
+        &DEPOSED
+    )));
 }
 
 /// The second witness: the wide `control, one group` red, its take lost
 /// with a control-database failover, replayed.
 #[test]
 fn reading_e2_on_a_cross_database_act() {
+    let without = Amend::all() & !Amend::DecidesInItsDatabase.bit();
     assert!(e2_red(&replay(
+        Design::Record,
+        cross_database(),
+        without,
+        &CONTROL
+    )));
+    assert!(!e2_red(&replay(
         Design::Record,
         cross_database(),
         Amend::all(),
@@ -782,15 +792,95 @@ fn reading_e2_on_a_cross_database_act() {
 }
 
 /// The new owner's side: raised at database 1 and not at 0, it decides
-/// there without item 0, which member 0 committed before the take.
+/// there without item 0, which member 0 committed before the take. With (a)
+/// the act is refused (`UNAVAILABLE`, naming database 0).
 #[test]
 fn a_new_owner_never_decides_without_an_unraised_databases_item() {
+    let scope = one_group(failover());
+    let without = Amend::all() & !Amend::DecidesInItsDatabase.bit();
+    assert!(e2_red(&replay(Design::Record, scope, without, &NEW_OWNER)));
+    let (last, before) = NEW_OWNER.split_last().unwrap();
+    let w = replay(Design::Record, scope, Amend::all(), before);
+    let model = Ownership {
+        design: Design::Record,
+        scope,
+        amends: Amend::all(),
+    };
+    assert!(model.next_state(&w, *last).is_none(), "{last:?} admitted");
+}
+
+/// 7.2's plant (2026-12-19): an act reads its seat's item in another
+/// database from memory, that database not having confirmed its token. With
+/// every amendment on, red on E2 by the new owner's side.
+#[test]
+fn another_databases_item_read_from_memory_is_red() {
+    planted_by(
+        Design::OtherDatabaseFromMemory,
+        one_group(failover()),
+        E2,
+        &["TakeSeat(1", "Serve(1", "Commit(1"],
+    );
+}
+
+/// A8's reading: member 0 takes group 1's seat as well, and acts on item 1
+/// from the fold of group 0's item 0, after a control-database failover
+/// lost the take that deposed it from group 0 and before the 6.4 raise.
+const CROSS_GROUP: [Action; 10] = [
+    Action::ReadSeat(0, 1),
+    Action::TakeSeat(0, 1, Outcome::Won),
+    Action::ReadSeat(1, 0),
+    Action::TakeSeat(1, 0, Outcome::NotKnown),
+    Action::ReadBack(1),
+    Action::Serve(1, 0),
+    Action::Commit(1, 0, Reads::Item),
+    Action::CtlFailover,
+    Action::Serve(0, 1),
+    Action::Commit(0, 1, Reads::Group),
+];
+
+/// A8, re-seated 2026-12-19. With each group's item in its own database
+/// (`cross group` moves nothing), a cross-group input is always another
+/// database's: with (a) on it is read under rule 5's bound, and without A8
+/// nothing is red on E2 (the trace above red with both off, green with (a);
+/// the exhaustive check runs wide). With the groups' items in one database
+/// (the build's `g mod count` at one database), A8's reading is red.
+#[test]
+fn reading_e2_on_a_cross_group_act() {
+    let both = Amend::OwnGroupOnly.bit() | Amend::DecidesInItsDatabase.bit();
+    let s = cross_group();
     assert!(e2_red(&replay(
         Design::Record,
-        one_group(failover()),
-        Amend::all(),
-        &NEW_OWNER
+        s,
+        Amend::all() & !both,
+        &CROSS_GROUP
     )));
+    assert!(!e2_red(&replay(
+        Design::Record,
+        s,
+        Amend::all() & !Amend::OwnGroupOnly.bit(),
+        &CROSS_GROUP
+    )));
+    // Where the groups share a database, A8 is what keeps E2 green: a
+    // member holding both seats decides from the other group's item there.
+    reading(
+        shared(cross_group()),
+        Amend::OwnGroupOnly,
+        E2,
+        &["TakeSeat(0, 1", "Commit(1", "Commit(0"],
+    );
+    // Exhaustive (11.8M unique states): wide only.
+    if !wide() {
+        return;
+    }
+    let checker = run(
+        Design::Record,
+        s,
+        Amend::all() & !Amend::OwnGroupOnly.bit(),
+        Some(E2),
+    );
+    if let Some(path) = checker.discovery(E2) {
+        panic!("{E2} red without A8 alone: {}", trace(&path.into_actions()));
+    }
 }
 
 /// A6: between a control-database failover that lost a seat's take and
@@ -1025,9 +1115,16 @@ fn held_apart_alone_holds() {
     }
 }
 
+/// E5's two-partition act, within one database: with (a), another
+/// database's item is read under rule 5's bound, so the lazy raise's red
+/// needs the group's two items in one database (2026-12-19).
 #[test]
 fn the_lazy_raise_is_red() {
-    planted(Design::Lazy, one_group(failover()), "E2 no stale fold");
+    planted(
+        Design::Lazy,
+        shared(one_group(failover())),
+        "E2 no stale fold",
+    );
 }
 
 #[test]

@@ -106,13 +106,34 @@ impl Ownership {
         changed
     }
 
-    /// 3.3: a commit under the held token, in the head's own transaction.
-    pub(super) fn commit(&self, w: &mut World, m: u8, item: u8) -> bool {
+    /// 3.3: a commit under the held token, in the head's own transaction,
+    /// decided from what `reads` names.
+    pub(super) fn commit(&self, w: &mut World, m: u8, item: u8, reads: Reads) -> bool {
         let (mi, ii) = (m as usize, item as usize);
         let Some(h) = w.members[mi].held[ii] else {
             return false;
         };
         if !h.served || w.dbs[h.db as usize].silent || w.ghost.next_commit >= w.left.commits {
+            return false;
+        }
+        // The items the act reads: its own, or its seat's it holds (A8: its
+        // own group's; else every item it holds).
+        let read = |j: usize, x: &Held| match reads {
+            Reads::Item => j == ii,
+            Reads::Group => !self.amended(Amend::OwnGroupOnly) || x.group == h.group,
+        };
+        // (a): another database's item its database has not confirmed (not
+        // raised) refuses the act UNAVAILABLE, naming that database: never
+        // decided without it (rule 8).
+        let per_db = self.amended(Amend::DecidesInItsDatabase);
+        let held = w.members[mi].held;
+        let unraised = |(j, x): (usize, &Held)| read(j, x) && x.db != h.db && !x.served;
+        if per_db
+            && self.design != Design::OtherDatabaseFromMemory
+            && (0..ITEMS)
+                .filter_map(|j| held[j].as_ref().map(|x| (j, x)))
+                .any(unraised)
+        {
             return false;
         }
         let di = h.db as usize;
@@ -164,16 +185,16 @@ impl Ownership {
         }
         // E2 (7.1, reworded 2026-12-19): no member decides from a fold,
         // among the items its act reads, missing an acknowledged commit. Any
-        // member, named by the record or not: the act reads its seat's items
-        // it holds (A8: its own group's; else every item it holds), one not
-        // served from what it kept.
-        let all = !self.amended(Amend::OwnGroupOnly);
+        // member, named by the record or not; an item not served, from what
+        // it kept. (a): a copy another database confirmed is read under rule
+        // 5's bound, and what it can miss is 6.3's limit.
         for j in 0..ITEMS {
             let Some(x) = w.members[mi].held[j] else {
                 continue;
             };
+            let bounded = per_db && x.db != h.db && x.served;
             let fold = w.members[mi].fold[j].unwrap_or(0);
-            if (all || x.group == h.group) && w.ghost.acked[j] & !fold != 0 {
+            if read(j, &x) && !bounded && w.ghost.acked[j] & !fold != 0 {
                 w.ghost.violations |= V_E2;
             }
         }

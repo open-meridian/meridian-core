@@ -19,9 +19,9 @@
 //! and the control database, two items. The Lease is an input that can lie
 //! (7.4): any member may read a seat and try its compare-and-set at any
 //! time. The mover is whichever member believes it holds group 0's seat.
-//! A member's act decides from the folds of every item it holds (a
-//! group-wide act, E5; one not served, from what it kept), and commits on
-//! one of them.
+//! A member's act decides from the folds of every item of its seat it holds
+//! (a group-wide act, E5; one not served, from what it kept) or of its own
+//! item only ([`Reads`]), and commits on one of them.
 //!
 //! Actions: a seat's read and its compare-and-set (won, refused, not
 //! known), the read back after not known, the feed read, the raise and read
@@ -100,6 +100,12 @@
 //!   reverted record names it holder of a seat whose new holder committed
 //!   under the lost take. M2 does not say an act reads within its seat's
 //!   group (4.1's "makes the group's hot layer exclusive" presumes it).
+//! - E2 is red on a cross-database act (2026-12-19; `failover, one
+//!   group`, no control-database failover): within one group, a member
+//!   decides at one database from its seat's item in another, where the
+//!   other member has raised and committed (the deposed side), or before it
+//!   has raised there itself (the new owner's). The raise is per database
+//!   (4.1 step 2), so the hot layer is exclusive per database only.
 //! - N1, ruled 2026-12-18 (3.3, "a head first made"): a head is made at
 //!   (g, 0) from the maker's token, and a store makes one only at or above
 //!   its rows' greatest generation. Its two variants (7.2) are planted. A
@@ -176,6 +182,11 @@ pub enum Design {
     /// The held-state check removed: a member trusts a fold it kept (red on
     /// E2).
     NoHeldCheck,
+    /// 7.2 (2026-12-19): an act reads its seat's item in another database
+    /// from memory, that database not having confirmed its token (rule 5's
+    /// grain taken per seat, not per seat and database): a new owner raised
+    /// at one database decides from what it kept of another's (red on E2).
+    OtherDatabaseFromMemory,
     /// N1's first variant: a copy makes its target's head at (0, 0), the
     /// copier's generation compared as N1 says (red on I9).
     MadeAtZero,
@@ -212,6 +223,8 @@ pub struct Scope {
     /// Moves stay within their database (4.2: "and perhaps database"),
     /// else each changes database too.
     pub within_db: bool,
+    /// Both items start in database 0, else item i in database i.
+    pub shared_db: bool,
     pub budget: Budget,
     /// The sequence's ceiling for the run.
     pub epochs: u8,
@@ -485,7 +498,7 @@ pub enum Action {
     Learn(u8),
     Refresh(u8),
     Serve(u8, u8),
-    Commit(u8, u8),
+    Commit(u8, u8, Reads),
     /// A move's intent; to the other database, or within the same one
     /// (4.2: "and perhaps database").
     Intent(u8, u8, Outcome, bool),
@@ -512,6 +525,14 @@ pub enum Action {
     Lapse(u8),
     /// A group's free Lease granted to a member (an honest Lease).
     Grant(u8, u8),
+}
+
+/// What an act decides from: every item of its seat the member holds (a
+/// group-wide act, E5), or its own item only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reads {
+    Group,
+    Item,
 }
 
 pub struct Ownership {
@@ -600,7 +621,6 @@ impl World {
         let place = self.record.place(item);
         (0..DBS).any(|db| db != place && self.dbs[db].heads[item].state == State::Open)
     }
-
 }
 
 impl Ownership {
@@ -638,18 +658,20 @@ impl Ownership {
             };
             member.seats |= 1 << g;
         }
+        let place = |item: usize| if self.scope.shared_db { 0 } else { item as u8 };
         for item in 0..ITEMS {
             record.sequence += 1;
             let group = if shape_world { 0 } else { item as u8 };
             record.items[item] = Assignment {
                 group,
-                db: item as u8,
+                db: place(item),
                 epoch: record.sequence,
                 row: Row::Open,
             };
         }
         let mut dbs: [Db; DBS] = Default::default();
-        for (item, db) in dbs.iter_mut().enumerate().take(ITEMS) {
+        for item in 0..ITEMS {
+            let db = &mut dbs[place(item) as usize];
             let token = record.token(item);
             let group = record.items[item].group;
             let holder = record.seats[group as usize].holder.unwrap();
@@ -664,7 +686,7 @@ impl Ownership {
             let m = &mut members[holder as usize];
             m.held[item] = Some(Held {
                 token,
-                db: item as u8,
+                db: place(item),
                 group,
                 served: true,
                 era: 0,
@@ -885,7 +907,7 @@ impl Ownership {
                 }
             }
             Action::Serve(m, db) => return self.serve(w, m, db),
-            Action::Commit(m, item) => return self.commit(w, m, item),
+            Action::Commit(m, item, reads) => return self.commit(w, m, item, reads),
             Action::Intent(m, item, outcome, cross) => {
                 let ii = item as usize;
                 if !self.mover(w, m) || w.left.moves == 0 {
@@ -1296,7 +1318,8 @@ impl Model for Ownership {
                 actions.push(Action::NewTimeline(m, db));
             }
             for item in 0..ITEMS as u8 {
-                actions.push(Action::Commit(m, item));
+                actions.push(Action::Commit(m, item, Reads::Group));
+                actions.push(Action::Commit(m, item, Reads::Item));
                 actions.push(Action::LetGo(m, item));
                 if m == 0 {
                     actions.push(Action::Copy(item));
