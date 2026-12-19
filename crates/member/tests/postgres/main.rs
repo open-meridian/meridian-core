@@ -6,6 +6,8 @@
 //! that module's tests, and a module added here is named by a target or runs
 //! nowhere (tools/check_test_targets.py).
 
+// Against the broker, not Postgres: run by `make test-broker`.
+mod broker_reads;
 mod database_rights;
 mod floor;
 mod grants;

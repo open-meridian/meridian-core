@@ -170,6 +170,21 @@ fn heard_from_any(topic: String) -> String {
     }
 }
 
+/// The askers contract 32's row 32 adds to three stores' change-log rows
+/// (M5 4.3, "who may send"), each publishing under its own sender alone, no
+/// subscribe: the book reads the lake's (its plugin shard fences raised to
+/// the lake's records of the takes, review c5a H1); the conductor reads the
+/// lake's, the book's and the street's (the Resilience reads). Not the
+/// instrument store's: the conductor's read of it stays refused, a known
+/// gap.
+// INTERIM(v32): the four read-changes askers of contract 32 row 32 are granted from this list, by hand, until core's pin carries the row's publisher cells; deleted by that re-pin, inside v32
+pub(crate) const READ_CHANGES_ASKERS: [(&str, &str); 4] = [
+    ("platform.lake.internal.read-changes", "bor"),
+    ("platform.lake.internal.read-changes", "conductor"),
+    ("platform.book.internal.read-changes", "conductor"),
+    ("platform.street.internal.read-changes", "conductor"),
+];
+
 /// The internal rows a credential holding `components` takes
 /// ([`tables::INTERNAL`]): published where its rows name one of them as
 /// publisher or also granted, subscribed where as subscriber or also
@@ -191,6 +206,12 @@ fn internal_subjects(components: &[&str]) -> (Vec<String>, Vec<String>) {
         }
         if holds(row.subscriber) || holds(row.also_granted) {
             subscribe.push(heard_from_any(row.topic.to_string()));
+        }
+    }
+    for (topic, asker) in READ_CHANGES_ASKERS {
+        let granted = sent_as(topic.to_string(), asker);
+        if components.contains(&asker) && !publish.contains(&granted) {
+            publish.push(granted);
         }
     }
     (publish, subscribe)

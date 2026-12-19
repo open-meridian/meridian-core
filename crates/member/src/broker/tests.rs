@@ -1156,6 +1156,89 @@ fn each_stores_change_log_is_held_by_its_members_and_no_plugin() {
     }
 }
 
+/// Review b2-part2a F1, contract 32 row 32 (M5 4.3, "who may send"): the
+/// book reads the lake's change log (review c5a H1, its shard fences
+/// raised to the lake's records of the takes) and the conductor reads the
+/// lake's, the book's and the street's (the Resilience reads), each under
+/// its own sender, publish alone. Exactly those four are added to the
+/// runtime's credential: no subscribe, nothing on the instrument store's
+/// log, and no other credential's grants.
+#[test]
+fn the_book_and_the_conductor_ask_other_stores_change_logs_as_themselves_alone() {
+    let contract = Contract::embedded();
+    let users = users(
+        contract,
+        &[
+            Instance::plugin("reporting-1", &["reporting"]),
+            Instance::component("dashboard-1", "dashboard"),
+        ],
+    )
+    .expect("generates");
+    let read_changes = |grant: &str| grant.contains(".internal.read-changes");
+    let runtime = user(&users, "runtime");
+    let published: BTreeSet<&str> = runtime
+        .publish
+        .iter()
+        .map(String::as_str)
+        .filter(|grant| read_changes(grant))
+        .collect();
+    let expected: BTreeSet<&str> = [
+        "platform.lake.internal.read-changes.lake.*",
+        "platform.lake.internal.read-changes.bor.*",
+        "platform.lake.internal.read-changes.conductor.*",
+        "platform.book.internal.read-changes.bor.*",
+        "platform.book.internal.read-changes.conductor.*",
+        "platform.street.internal.read-changes.street.*",
+        "platform.street.internal.read-changes.conductor.*",
+        "platform.config.internal.read-changes.conductor.*",
+    ]
+    .into();
+    assert_eq!(published, expected);
+    // Heard as before: each store's own log, from any sender.
+    let subscribed: BTreeSet<&str> = runtime
+        .subscribe
+        .iter()
+        .map(String::as_str)
+        .filter(|grant| read_changes(grant))
+        .collect();
+    let heard_before: BTreeSet<&str> = [
+        "platform.lake.internal.read-changes.*.*",
+        "platform.book.internal.read-changes.*.*",
+        "platform.street.internal.read-changes.*.*",
+        "platform.config.internal.read-changes.*.*",
+    ]
+    .into();
+    assert_eq!(subscribed, heard_before);
+    // No other credential asks as the book or the conductor.
+    for other in users.iter().filter(|user| user.user != "runtime") {
+        for grant in other.publish.iter().chain(&other.subscribe) {
+            assert!(
+                !(read_changes(grant)
+                    && (grant.contains(".bor.") || grant.contains(".conductor."))),
+                "{} holds {grant}",
+                other.user
+            );
+        }
+    }
+}
+
+/// The four pairs above are a bridge until core's pin carries contract 32
+/// row 32: the day the vendored table names them itself, this fails, and
+/// the bridge (broker.rs `READ_CHANGES_ASKERS`) and its interim line go.
+#[test]
+fn the_read_changes_bridge_goes_once_the_table_names_its_askers() {
+    for (topic, sender) in READ_CHANGES_ASKERS {
+        let row = tables::INTERNAL
+            .iter()
+            .find(|row| row.topic == topic)
+            .unwrap_or_else(|| panic!("{topic} is not a row"));
+        assert!(
+            !row.publisher.contains(&sender) && !row.also_granted.contains(&sender),
+            "the vendored table names {sender} on {topic}: delete READ_CHANGES_ASKERS"
+        );
+    }
+}
+
 /// Step 3d (section 6.7): a write is passed to its owner on the store's
 /// internal topic with its caller's own envelope and reply address, so only
 /// the store's own members may publish there -- the book's

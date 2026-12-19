@@ -2016,6 +2016,15 @@ test-broker: network runtime-image tests-image
 		>.test-broker.log 2>&1 \
 		|| { echo "test-broker FAILED. The last 40 lines, and the whole of it in .test-broker.log:" >&2; \
 		     tail -40 .test-broker.log >&2; exit 1; }
+	@# The book's and the conductor's reads of other stores' change logs
+	@# under the generated grants (review b2-part2a F1; contract 32 row 32).
+	@$(COMPOSE_TEST) run --rm -T tests \
+		run-tests -p meridian-member --test postgres -- broker_reads:: \
+		>.test-broker-reads.log 2>&1 \
+		|| { echo "test-broker FAILED: the change-log reads. The last 40 lines, and the whole of it in .test-broker-reads.log:" >&2; \
+		     tail -40 .test-broker-reads.log >&2; exit 1; }
+	@grep -q 'the_book_and_the_conductor_read_other_stores_change_logs_as_themselves' .test-broker-reads.log \
+		|| { echo "test-broker FAILED: the change-log reads' test did not run (.test-broker-reads.log)" >&2; exit 1; }
 	@# Answers in flight across a configuration reload (v31a, item 2): the
 	@# test, alone, puts its requests in flight and says RELOAD-NOW; the
 	@# broker is then given the configuration a launch would give it -- one
