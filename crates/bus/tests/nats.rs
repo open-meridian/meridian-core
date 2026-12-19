@@ -451,6 +451,21 @@ fn mark(tag: &str) -> String {
     format!("{tag}-{}", COUNTER.fetch_add(1, Ordering::SeqCst))
 }
 
+/// A request row's subject as `sender` asks it, unrouted (M5 4.1): the
+/// grants admit a request on its six tokens alone, under its own sender.
+fn request_on(topic: &str, sender: &str) -> String {
+    format!("{topic}.{sender}.any")
+}
+
+/// The user the credential in `variable` connects as.
+fn user_of(variable: &str) -> String {
+    let url = std::env::var(variable)
+        .unwrap_or_else(|_| panic!("{variable} is not set; run `make test-broker`."));
+    let (_, rest) = url.split_once("://").unwrap();
+    let (credential, _) = rest.rsplit_once('@').unwrap();
+    credential.split(':').next().unwrap().to_string()
+}
+
 async fn as_custody() -> NatsBackend {
     let url = std::env::var("MERIDIAN_TEST_BROKER_URL_CUSTODY").expect(
         "MERIDIAN_TEST_BROKER_URL_CUSTODY is not set. These tests need a broker \
@@ -548,13 +563,16 @@ async fn a_plugin_holding_no_role_speaks_only_its_sidecars_own_traffic() {
     let its_sidecars = "platform.deployment.event.plugin-reported";
     let a_roles = "platform.street.command.record-holding";
     let mut allowed = listening.subscribe(its_sidecars);
-    let mut refused = listening.subscribe(a_roles);
+    let mut refused = listening.subscribe(&format!("{a_roles}.>"));
     settle().await;
 
     let report = mark("reference-report");
     let holding = mark("reference-holding");
     reference.publish(its_sidecars, envelope(&report)).unwrap();
-    reference.publish(a_roles, envelope(&holding)).unwrap();
+    // As itself, which is all its credential could send it as.
+    reference
+        .publish(&request_on(a_roles, "reference-1"), envelope(&holding))
+        .unwrap();
 
     assert!(
         arrived(&mut allowed, &report).await,
@@ -944,13 +962,16 @@ async fn the_runtimes_components_may_only_touch_their_own_topics() {
     // connector. (Not missing-instrument-detected, which the instrument store now
     // publishes too, for its placeholders: W3.7.)
     let a_plugins = "platform.street.command.record-holding";
-    let mut refused = listening.subscribe(a_plugins);
+    let mut refused = listening.subscribe(&format!("{a_plugins}.>"));
     settle().await;
 
     let mine = mark("component-own");
     let theirs = mark("component-as-plugin");
     runtime.publish(its_own, envelope(&mine)).unwrap();
-    runtime.publish(a_plugins, envelope(&theirs)).unwrap();
+    // As the street, the component that serves it.
+    runtime
+        .publish(&request_on(a_plugins, "street"), envelope(&theirs))
+        .unwrap();
 
     assert!(
         arrived(&mut allowed, &mine).await,
@@ -1023,6 +1044,11 @@ async fn a_request_goes_on_its_tail_and_an_owner_is_answered_by_its_servers_alon
         subject_seen(&mut seen).await.as_deref(),
         Some(format!("{topic}.tests.g1").as_str())
     );
+    // The watcher is a subscriber too: while it listens on `<topic>.>` the
+    // broker holds every owner value served, and says "no responders" of none.
+    seen.unsubscribe().await.unwrap();
+    watching.flush().await.unwrap();
+    settle().await;
     let unserved = ask("g2").await.expect_err("nobody serves g2");
     assert!(matches!(unserved, BusError::NoHandler(_)), "{unserved:?}");
 
@@ -1266,12 +1292,20 @@ struct InFlight {
 
 async fn in_flight(
     asking: &async_nats::Client,
-    asker: &str,
+    (asker, sender): (&str, &str),
     answering: async_nats::Client,
     topic: &str,
 ) -> InFlight {
     use futures_util::StreamExt;
-    let mut asked = answering.subscribe(topic.to_string()).await.unwrap();
+    // A request row goes on its six tokens, under the sender its grant
+    // names (M5 4.1); an event on its topic.
+    let request = topic.contains(".command.") || topic.contains(".query.");
+    let (sent_on, heard_on) = if request {
+        (request_on(topic, sender), format!("{topic}.*.any"))
+    } else {
+        (topic.to_string(), topic.to_string())
+    };
+    let mut asked = answering.subscribe(heard_on).await.unwrap();
     answering.flush().await.unwrap();
     let reply = format!("_INBOX.{asker}.{}", mark("across-a-reload"));
     let answers = asking.subscribe(reply.clone()).await.unwrap();
@@ -1279,7 +1313,7 @@ async fn in_flight(
     settle().await;
     let question = mark("asked-before-the-reload");
     asking
-        .publish_with_reply(topic.to_string(), reply, question.clone().into())
+        .publish_with_reply(sent_on, reply, question.clone().into())
         .await
         .unwrap();
     asking.flush().await.unwrap();
@@ -1345,21 +1379,21 @@ async fn answers_in_flight_across_a_configuration_reload() {
     let custody = raw("MERIDIAN_TEST_BROKER_URL_CUSTODY").await;
     let ticket = in_flight(
         &custody,
-        "custody-test-1",
+        ("custody-test-1", "custody-test-1"),
         raw("MERIDIAN_TEST_BROKER_URL_DASHBOARD").await,
         "platform.config.command.file-ticket",
     )
     .await;
     let launch = in_flight(
         &runtime,
-        "runtime",
+        ("runtime", "conductor"),
         raw("MERIDIAN_TEST_BROKER_URL_LAUNCHER").await,
         "platform.deployment.command.create-plugin",
     )
     .await;
     let plugins = in_flight(
         &runtime,
-        "runtime",
+        ("runtime", "runtime"),
         custody.clone(),
         "platform.config.event.plugin-configuration-changed",
     )
@@ -1525,7 +1559,7 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
     };
     forging
         .publish_with_reply(
-            topic,
+            request_on(topic, "custody-test-1"),
             "_INBOX.custody-test-2.x",
             prost::Message::encode_to_vec(&take).into(),
         )
@@ -1551,10 +1585,11 @@ async fn a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it() {
 async fn only_the_dashboard_may_publish_an_access_change() {
     let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
     let topic = "platform.config.command.define-user-group";
-    let mut heard_on = listening.subscribe(topic).await.unwrap();
+    let mut heard_on = listening.subscribe(format!("{topic}.>")).await.unwrap();
     listening.flush().await.unwrap();
     settle().await;
 
+    let dashboards = user_of("MERIDIAN_TEST_BROKER_URL_DASHBOARD");
     let mut withheld = Vec::new();
     for credential in [
         "MERIDIAN_TEST_BROKER_URL_CUSTODY",
@@ -1564,15 +1599,21 @@ async fn only_the_dashboard_may_publish_an_access_change() {
         "MERIDIAN_TEST_BROKER_URL_ANALYTICS",
     ] {
         let client = raw(credential).await;
-        let sent = mark(&format!("access-change-by-{credential}"));
-        client.publish(topic, sent.clone().into()).await.unwrap();
+        // Under its own sender, and under the dashboard's.
+        for sender in [user_of(credential), dashboards.clone()] {
+            let sent = mark(&format!("access-change-by-{credential}-as-{sender}"));
+            client
+                .publish(request_on(topic, &sender), sent.clone().into())
+                .await
+                .unwrap();
+            withheld.push((credential, sent));
+        }
         client.flush().await.unwrap();
-        withheld.push((credential, sent));
     }
     let dashboard = raw("MERIDIAN_TEST_BROKER_URL_DASHBOARD").await;
     let carried = mark("access-change-by-the-dashboard");
     dashboard
-        .publish(topic, carried.clone().into())
+        .publish(request_on(topic, &dashboards), carried.clone().into())
         .await
         .unwrap();
     dashboard.flush().await.unwrap();
@@ -1614,7 +1655,7 @@ async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credent
     let listening = backend().await;
 
     let catalogue = "platform.config.query.read-plugin-catalogue";
-    let mut asked = listening.subscribe(catalogue);
+    let mut asked = listening.subscribe(&format!("{catalogue}.>"));
     let applied = "platform.reference.event.instrument-applied";
     let mut heard = listening.subscribe(applied);
     // A street topic, which is not the instrument store's.
@@ -1623,7 +1664,9 @@ async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credent
     settle().await;
 
     let ask = mark("instrument-asks-the-catalogue");
-    instrument.publish(catalogue, envelope(&ask)).unwrap();
+    instrument
+        .publish(&request_on(catalogue, "instrument"), envelope(&ask))
+        .unwrap();
     assert!(
         arrived(&mut asked, &ask).await,
         "the instrument store was refused the plugin catalogue with its own credential"
