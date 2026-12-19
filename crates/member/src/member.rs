@@ -1044,6 +1044,31 @@ pub fn holder_member(holder: &str) -> String {
 pub const PARTITIONS_READ_EVERY: Duration = Duration::from_secs(10);
 
 impl Holding {
+    /// This writer as its store's mover through the ownership record (M2
+    /// 4.2): sessions there, each looked at first (6.4), and its seat as it
+    /// holds it at each ask -- its holder, and the token it last took the
+    /// seat at, a re-take's included (4.6). None where it takes no seat.
+    pub fn mover(
+        &self,
+    ) -> Option<(
+        Arc<crate::record::Open>,
+        Arc<meridian_changes::assignment::Seated>,
+    )> {
+        let seats = self.seats.clone()?;
+        let sessions = seats.clone();
+        let holder = self.holder.clone();
+        let open: Arc<crate::record::Open> = Arc::new(move || sessions.session());
+        let seated: Arc<meridian_changes::assignment::Seated> = Arc::new(move || {
+            seats
+                .last_taken()
+                .map(|seat| meridian_changes::assignment::Mover {
+                    holder: holder.clone(),
+                    seat,
+                })
+        });
+        Some((open, seated))
+    }
+
     /// A sole member's hold, as [`Member::wait_to_write`] answers one with
     /// no lease, `record_named` whether a record is named to it: what a
     /// test starts a writer with.

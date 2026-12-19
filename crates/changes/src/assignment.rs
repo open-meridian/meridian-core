@@ -311,6 +311,12 @@ pub struct Mover {
     pub seat: Token,
 }
 
+/// The mover as its member holds its seat at each ask (M2 4.2): its
+/// holder, and the token it last took the seat at -- a re-take's for a new
+/// database timeline (4.6) -- so each compare-and-set of a move is made at
+/// the seat's token as held then. None before its first take.
+pub type Seated = dyn Fn() -> Option<Mover> + Send + Sync;
+
 /// What a move's switch records (M2 4.2 step 4): a partition's move, or an
 /// account's (`MoveAccount`, 4.2's last paragraph).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -640,19 +640,25 @@ fn run() -> Result<(), String> {
         // A partition's move (step 3d; section 6.8): the control partition's
         // group runs each, one at a time, over every database.
         if groups.holds_control() {
-            let mover = Arc::new(
-                meridian_bor::partition_moves::Mover::new(
-                    every_database.clone(),
-                    groups,
-                    meridian_bor::partition_moves::Settings::from_env(),
-                    clock(),
-                )
-                .waiting_for_rollout(
-                    revision.clone(),
-                    meridian_member::member::seen_every_and_within().1,
-                )
-                .journalling(bus.clone(), Arc::clone(&store)),
-            );
+            let mover = meridian_bor::partition_moves::Mover::new(
+                every_database.clone(),
+                groups,
+                meridian_bor::partition_moves::Settings::from_env(),
+                clock(),
+            )
+            .waiting_for_rollout(
+                revision.clone(),
+                meridian_member::member::seen_every_and_within().1,
+            )
+            .journalling(bus.clone(), Arc::clone(&store));
+            // Through the ownership record where this writer took its seat
+            // there (M2 4.2): each move intended, switched or aborted by
+            // the holder of the book's group-0 seat, at its token as held
+            // at each ask.
+            let mover = Arc::new(match holding.mover() {
+                Some((open, seated)) => mover.through_record(open, seated),
+                None => mover,
+            });
             meridian_bor::partition_moves::serve(&bus, &store, &mover);
             // A changed count of writer groups (section 6.8, Triggers): each
             // partition its head names for another group than its owner at

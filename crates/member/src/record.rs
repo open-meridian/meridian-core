@@ -130,6 +130,20 @@ impl Seats {
         &self.seat
     }
 
+    /// A session on the record, looked at first (M2 6.4), as the take's
+    /// are: what its store's mover makes each compare-and-set of a move on
+    /// (4.2).
+    pub fn session(&self) -> Result<postgres::Client, String> {
+        self.looked()
+    }
+
+    /// The token this member last took the seat at, through this `Seats`
+    /// or a clone of it: a re-take's after a take (4.6). None before its
+    /// first take.
+    pub fn last_taken(&self) -> Option<Token> {
+        *self.taken.lock().unwrap_or_else(|held| held.into_inner())
+    }
+
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
     pub fn take(&self, holder: &str, why: &str) -> Result<meridian_changes::seat::Taken, NotTaken> {
         meridian_changes::seat::take_items(&|| self.looked(), &self.seat, holder, why)

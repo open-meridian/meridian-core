@@ -31,7 +31,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet};
+use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::groups::Groups;
 use meridian_domain::v1::{
     IntegrityFinding, MoveAbortCause, MoveBookPartitionReply, MoveBookPartitionRequest,
@@ -86,10 +86,10 @@ pub struct Mover {
     /// How long the last switch took, part by part.
     switched: Mutex<Option<crate::postgres::SwitchTimes>>,
     /// The ownership record each move runs through, and the mover's seat
-    /// in it (M2 4.2), where set: its intent, switch and abort are the
-    /// record's compare-and-sets, won only by the holder of the store's
-    /// group-0 seat at its token.
-    record: Option<(Arc<OpenRecord>, assignment::Mover)>,
+    /// in it as held at each ask (M2 4.2), where set: its intent, switch
+    /// and abort are the record's compare-and-sets, won only by the holder
+    /// of the store's group-0 seat at its token.
+    record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
 }
 
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
@@ -127,14 +127,25 @@ impl Mover {
         }
     }
 
-    /// Each move run through the ownership record `open` reaches, by
-    /// `mover`, the holder of the store's group-0 seat (M2 4.2): intended
-    /// there before it warms, switched there once the source has let go and
-    /// before the target opens -- under the token the switch answers -- and
-    /// aborted there where it does not switch.
-    pub fn through_record(mut self, open: Arc<OpenRecord>, mover: assignment::Mover) -> Self {
-        self.record = Some((open, mover));
+    /// Each move run through the ownership record `open` reaches, by the
+    /// holder of the store's group-0 seat as `seated` answers it at each
+    /// compare-and-set (M2 4.2): intended there before it warms, switched
+    /// there once the source has let go and before the target opens --
+    /// under the token the switch answers -- and aborted there where it
+    /// does not switch.
+    pub fn through_record(mut self, open: Arc<OpenRecord>, seated: Arc<Seated>) -> Self {
+        self.record = Some((open, seated));
         self
+    }
+
+    /// The mover as `seated` answers it now: refused by name before its
+    /// seat is taken.
+    fn seated(seated: &Arc<Seated>) -> std::result::Result<assignment::Mover, String> {
+        seated().ok_or_else(|| {
+            "the mover holds no seat in the ownership record yet: a move is made only by the \
+             holder of the book's group-0 seat"
+                .to_string()
+        })
     }
 
     /// The move's intent (M2 4.2 step 1): `partition`'s row `open` under
@@ -148,9 +159,10 @@ impl Mover {
         to_database: u32,
         asked: &Asked,
     ) -> Result<Option<Intended>> {
-        let Some((open, mover)) = &self.record else {
+        let Some((open, seated)) = &self.record else {
             return Ok(None);
         };
+        let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
         let item = Item {
             store: "bor".into(),
             item: partition.to_string(),
@@ -178,7 +190,7 @@ impl Mover {
             to,
             why,
         };
-        assignment::set(&**open, &item, &intent, mover).map_err(not_set)?;
+        assignment::set(&**open, &item, &intent, &mover).map_err(not_set)?;
         Ok(Some(Intended {
             item,
             moving: Assigned {
@@ -194,12 +206,12 @@ impl Mover {
         &self,
         intended: &Intended,
     ) -> std::result::Result<meridian_changes::token::Token, String> {
-        let (open, mover) = self.record.as_ref().expect("intended through the record");
+        let (open, seated) = self.record.as_ref().expect("intended through the record");
         let switch = Change::Switch {
             read: intended.moving.clone(),
             kind: assignment::Moved::Partition,
         };
-        assignment::set(&**open, &intended.item, &switch, mover)
+        assignment::set(&**open, &intended.item, &switch, &Self::seated(seated)?)
             .map_err(|failed| failed.to_string())
     }
 
@@ -208,11 +220,16 @@ impl Mover {
     /// the row stays `moving`, for the mover or the next holder of its seat
     /// to undo from the record (Crashes); said.
     fn abort_record(&self, intended: &Intended) {
-        let (open, mover) = self.record.as_ref().expect("intended through the record");
+        let (open, seated) = self.record.as_ref().expect("intended through the record");
         let abort = Change::Abort {
             read: intended.moving.clone(),
         };
-        if let Err(failed) = assignment::set(&**open, &intended.item, &abort, mover) {
+        let aborted = Self::seated(seated).and_then(|mover| {
+            assignment::set(&**open, &intended.item, &abort, &mover)
+                .map(|_| ())
+                .map_err(|failed| failed.to_string())
+        });
+        if let Err(failed) = aborted {
             tracing::warn!(
                 partition = intended.item.item,
                 %failed,

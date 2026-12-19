@@ -4,7 +4,7 @@
 
 use super::*;
 use meridian_bor::partition_moves::{Asked, Ended, Mover, Settings};
-use meridian_changes::assignment::{self, Assigned, Item};
+use meridian_changes::assignment::{self, Assigned, Item, Seated};
 use meridian_changes::groups::Groups;
 use meridian_changes::seat::Seat;
 
@@ -17,7 +17,8 @@ fn seated_book(tag: &str) -> (Scratch, [Arc<PostgresStore>; 2], Scratch) {
         let store = Arc::new(
             PostgresStore::connect(&url, 4)
                 .unwrap()
-                .with_groups(Groups::new(group, 2).unwrap()),
+                .with_groups(Groups::new(group, 2).unwrap())
+                .with_partitions(8),
         );
         store.make_partitions(8).unwrap();
         store.pin_owners().unwrap();
@@ -35,8 +36,10 @@ fn seated_book(tag: &str) -> (Scratch, [Arc<PostgresStore>; 2], Scratch) {
     (url, stores, record)
 }
 
+/// Sessions on `record`, by its text: a mover a bus serves is held by it
+/// past the test, and never holds the Scratch.
 fn opener(record: &Scratch) -> Arc<meridian_bor::partition_moves::OpenRecord> {
-    let record = record.clone();
+    let record = record.to_string();
     Arc::new(move || {
         postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
     })
@@ -55,6 +58,11 @@ fn mover_of(record: &Scratch) -> assignment::Mover {
         holder: "bor-0".into(),
         seat: token,
     }
+}
+
+/// `mover`, as held at every ask.
+fn fixed(mover: assignment::Mover) -> Arc<Seated> {
+    Arc::new(move || Some(mover.clone()))
 }
 
 /// A partition group 0 owns at two groups, seeded in the record at group
@@ -132,7 +140,7 @@ fn a_partitions_move_is_switched_in_the_record_and_opened_under_its_new_token() 
         },
         Arc::new(meridian_clock::SystemClock),
     )
-    .through_record(opener(&record), mover_of(&record));
+    .through_record(opener(&record), fixed(mover_of(&record)));
     let ended = mover
         .run(&partition, 1, &Asked::default())
         .expect("the move ran");
@@ -182,7 +190,7 @@ fn an_aborted_move_leaves_the_record_open_under_its_group_and_its_token_unchange
         },
         Arc::new(meridian_clock::SystemClock),
     )
-    .through_record(opener(&record), seat);
+    .through_record(opener(&record), fixed(seat));
     let ended = mover.run(&partition, 1, &Asked::default());
     let _ = std::fs::remove_file(&differ);
     assert!(
@@ -204,4 +212,103 @@ fn an_aborted_move_leaves_the_record_open_under_its_group_and_its_token_unchange
     );
     let (group, _, _, state) = head(&url, &partition);
     assert_eq!((group, state.as_str()), (0, "open"), "never let go");
+}
+
+/// bor-bin's mover (M2 4.2, 4.6): a move asked of the running book over
+/// the bus, by its mover through the record whose seat was taken again
+/// since it was made (a new database timeline), is intended there with the
+/// asker's reason and switched to the target, the head opened under the
+/// switch's token. Before, the binary's mover never asked the record; and
+/// a mover holding its seat's token as it was when made was refused at its
+/// intent once the seat was taken again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_asked_of_the_running_book_is_intended_and_switched_in_the_record_at_its_seat_now() {
+    use meridian_bor::partition_moves::{serve, MOVE_PARTITION};
+    let (url, stores, record) = blocking(|| seated_book("bor_move_running"));
+    let partition = blocking(|| group_zeros(&record, 1));
+    let open = opener(&record);
+    let seat = Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 2,
+    };
+    let taken = blocking(|| {
+        meridian_changes::seat::take(&*open, &seat, "bor-0", "a test's writer").unwrap()
+    });
+    let held = Arc::new(std::sync::Mutex::new(Some(taken)));
+    let seated: Arc<Seated> = {
+        let held = Arc::clone(&held);
+        Arc::new(move || {
+            held.lock().unwrap().map(|seat| assignment::Mover {
+                holder: "bor-0".into(),
+                seat,
+            })
+        })
+    };
+    let bus = Arc::new(Bus::single(
+        "bor-move-record-test",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    let store: Arc<dyn Store> = stores[0].clone();
+    let mover = Arc::new(
+        Mover::new(
+            vec![Arc::clone(&stores[0])],
+            stores[0].groups(),
+            Settings {
+                switch: std::time::Duration::from_secs(2),
+                ..Default::default()
+            },
+            Arc::new(meridian_clock::SystemClock),
+        )
+        .journalling(Arc::clone(&bus), Arc::clone(&store))
+        .through_record(Arc::clone(&open), seated),
+    );
+    serve(&bus, &store, &mover);
+    // Its seat taken again, as on a new database timeline (4.6).
+    let again = blocking(|| {
+        meridian_changes::seat::take_again(&*open, &seat, "bor-0", "a new timeline", taken.epoch)
+            .unwrap()
+    });
+    assert!(again > taken, "{again:?} {taken:?}");
+    *held.lock().unwrap() = Some(again);
+    let changed = blocking(|| causes(&record, &partition));
+    let reason = "spread the book over both writer groups";
+    send(
+        &bus,
+        MOVE_PARTITION,
+        &MoveBookPartitionRequest {
+            partition: partition.clone(),
+            target_group: 1,
+            reason: reason.into(),
+        },
+        Some(PERSON),
+    )
+    .await
+    .expect("the move is begun");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let after = loop {
+        let after = blocking(|| now(&record, &partition));
+        if after.writer_group == 1 && after.moving_to.is_none() {
+            break after;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the record names the target: {after:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert_eq!(after.database, Some(0));
+    assert_eq!(
+        blocking(|| causes(&record, &partition))[changed.len()..],
+        [reason, "PartitionMoved"],
+        "intended with the asker's reason, then switched"
+    );
+    let (group, epoch, generation, state) = blocking(|| head(&url, &partition));
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, after.token.epoch, after.token.generation, "open"),
+        "the head opened under the record's new token"
+    );
+    blocking(move || drop((mover, bus, store, stores, record, url)));
 }
