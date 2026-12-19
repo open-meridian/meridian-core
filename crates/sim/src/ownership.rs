@@ -242,8 +242,17 @@ pub enum Design {
     /// 2fc5a934's open (decisions log 2026-12-19, "CONSENSUS: M2 s2a's two
     /// wide reds", (A)): a head opened from the newest let-go head of either
     /// database, by token; a head fenced to (g', 0), or made at g' under N1,
-    /// holds older data under a newer token (red on I7).
+    /// holds older data under a newer token (red on I7). Red by search only
+    /// while a member could let go on the live row: once the let-go follows
+    /// its own reading of `moving`, `lost move` at its wide budget (281
+    /// million unique states) reaches no red, so it is no plant of 7.2.
     OpenByToken,
+    /// 2fc5a934's let-go (decisions log 2026-12-19, "CONSENSUS: M2 s2a's
+    /// two wide reds", (B)): a member lets an item go on the live record's
+    /// `moving`, an intent it may never have read, and the mover is not
+    /// told its own; deposed before the intent, a member lets go the head
+    /// the new holder believes open (red on I8).
+    LetGoFromLiveRow,
     /// Open line 10.3's first variant: the 6.4 raise from the record's row
     /// alone, the floor kept outside not read (red on I3).
     RaiseFromRow,
@@ -489,6 +498,13 @@ pub struct Ghost {
     /// A source reopened from its own let-go head while another database's
     /// let-go copy carried a higher token (the witness of (A)).
     pub reopened_below_a_copy: bool,
+    /// Per member and item (bit `m * ITEMS + item`): it read the row
+    /// `moving` since it last learned the item afresh.
+    pub read_moving: u8,
+    /// A member that learned the item afresh after an abort, never having
+    /// read the row `moving`, reopened the let-go source (the CTO's witness
+    /// for (B): such a member must still reopen).
+    pub late_seat_reopened: bool,
 }
 
 pub const FENCED_LET_GO: u8 = 1 << 0;
@@ -874,8 +890,17 @@ impl Ownership {
                     let h = w.members[mi].held[item].as_mut().unwrap();
                     h.moving = moving;
                     h.hold = hold;
+                    if moving {
+                        w.ghost.read_moving |= 1 << (mi * ITEMS + item);
+                    }
                 }
                 _ => {
+                    let bit = 1 << (mi * ITEMS + item);
+                    if moving {
+                        w.ghost.read_moving |= bit;
+                    } else {
+                        w.ghost.read_moving &= !bit;
+                    }
                     w.members[mi].held[item] = Some(Held {
                         token,
                         db,
@@ -1022,7 +1047,21 @@ impl Ownership {
                     group: 1 - a.group,
                     db: if cross { 1 - a.db } else { a.db },
                 };
+                let won = matches!(outcome, Outcome::Won);
                 w.committed(before, outcome);
+                // (B): the mover that wins its own compare-and-set learns
+                // the intent in that step; `NotKnown` learns by read-back.
+                // Safety does not rest on it: a let-go needs a learned
+                // `moving` either way.
+                if won && design != Design::LetGoFromLiveRow {
+                    let mi = m as usize;
+                    if let Some(h) = w.members[mi].held[ii].as_mut() {
+                        if h.db == w.record.items[ii].db && h.era == w.ghost.era {
+                            h.moving = true;
+                            w.ghost.read_moving |= 1 << (mi * ITEMS + ii);
+                        }
+                    }
+                }
             }
             Action::LetGo(m, item) => {
                 let (mi, ii) = (m as usize, item as usize);
@@ -1032,10 +1071,18 @@ impl Ownership {
                 if !h.served || !w.answering() || w.dbs[h.db as usize].silent {
                     return false;
                 }
-                let Row::Moving { .. } = w.record.items[ii].row else {
-                    return false;
-                };
-                if h.db != w.record.items[ii].db {
+                // 4.2 step 2 (review 2, F7; decisions log 2026-12-19,
+                // "CONSENSUS: M2 s2a's two wide reds", (B)): the let-go
+                // follows the member's own reading of `moving`, at the
+                // database it learned, never the live record.
+                if design == Design::LetGoFromLiveRow {
+                    let Row::Moving { .. } = w.record.items[ii].row else {
+                        return false;
+                    };
+                    if h.db != w.record.items[ii].db {
+                        return false;
+                    }
+                } else if !h.moving {
                     return false;
                 }
                 let head = &mut w.dbs[h.db as usize].heads[ii];

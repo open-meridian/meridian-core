@@ -47,9 +47,10 @@ fn record_restore_shared() {
 /// database 1, which held no head at the backup; member 0 learns the switch
 /// the restore cuts away, and the restore's stop missed it. It makes item
 /// 1's head there under its old token and commits (red on I9).
-const NEVER_WRITTEN: [Action; 11] = [
+const NEVER_WRITTEN: [Action; 12] = [
     Action::TakeBackup(None),
     Action::Intent(0, 1, Outcome::Won, true),
+    Action::Learn(1),
     Action::LetGo(1, 1),
     Action::TakeBackup(Some(0)),
     Action::TakeBackup(Some(1)),
@@ -146,6 +147,7 @@ fn an_act_is_refused_between_the_let_go_and_the_switch() {
             Action::Learn(1),
             Action::Serve(1, 1),
             Action::Intent(0, 0, Outcome::Won, true),
+            Action::Learn(1),
             Action::LetGo(1, 0),
         ],
     );
@@ -243,8 +245,9 @@ fn a_straggler_after_a_64_raise_never_has_the_source_reopened() {
 /// target opens too: two open heads (red on I8 at 57b65e56). With it, the
 /// target's open waits on the source's database, where the fence finds the
 /// source open and names the item.
-const LOST_ABORT: [Action; 15] = [
+const LOST_ABORT: [Action; 16] = [
     Action::Intent(0, 1, Outcome::Won, true),
+    Action::Learn(1),
     Action::LetGo(1, 1),
     Action::Copy(1),
     Action::Abort(0, 1, Outcome::NotKnown),
@@ -504,60 +507,56 @@ const REOPEN_OVER_A_COPY_SHARED: [Action; 19] = [
     Action::Serve(0, 0),
 ];
 
-/// (A): a let-go head reopens from its own chain (4.2 step 5, "Abort"),
-/// never from another database's copy by token: after either trace the
-/// acknowledged commit is in the open head and no `always` property is
-/// broken.
+/// (A)'s two recorded traces (decisions log 2026-12-19, "CONSENSUS: M2
+/// s2a's two wide reds", (A)), proven at (A)'s commit: a let-go head
+/// reopens from its own chain, and `OpenByToken` opens the copy's older
+/// chain (red on I7). Both reach the token inversion through a let-go on
+/// the live record's `moving` by a member that never learned it, which
+/// (B) closes: under `Record` and `OpenByToken` alike each trace now stops
+/// at that let-go. No other path reaches it: `OpenByToken` holds in `lost
+/// move` at its wide budget (281,105,792 unique states, depth 36).
 #[test]
 fn a_source_reopens_from_its_own_let_go_head() {
-    let mut reds = Vec::new();
     for (scope, actions) in [
         (lost_move_wide(), &REOPEN_OVER_A_COPY),
         (shared(lost_move_wide()), &REOPEN_OVER_A_COPY_SHARED),
     ] {
-        let model = Ownership {
-            design: Design::Record,
-            scope,
-            amends: Amend::all(),
-        };
-        let w = replay(Design::Record, scope, Amend::all(), actions);
-        assert_eq!(w.dbs[0].heads[0].state, State::Open, "{}", trace(actions));
-        let red = broken(&model, &w);
-        if !red.is_empty() {
-            reds.push(format!("{red:?} in {}: {}", scope.name, trace(actions)));
+        for design in [Design::Record, Design::OpenByToken] {
+            let model = Ownership {
+                design,
+                scope,
+                amends: Amend::all(),
+            };
+            let mut w = model.init_states().remove(0);
+            let stop = actions.iter().position(|&a| match model.next_state(&w, a) {
+                Some(next) => {
+                    w = next;
+                    false
+                }
+                None => true,
+            });
+            assert!(
+                stop.is_some_and(|n| matches!(actions[n], Action::LetGo(..))),
+                "{design:?} in {}: the trace not stopped at a let-go ({stop:?}): {}",
+                scope.name,
+                trace(actions)
+            );
         }
-        assert!(
-            w.ghost.reopened_below_a_copy,
-            "no reopen below the copy's token: {}",
-            trace(actions)
-        );
-        // `OpenByToken`: the copy's older chain opened, the commit lost.
-        let planted = Ownership {
-            design: Design::OpenByToken,
-            ..model
-        };
-        let w = replay(Design::OpenByToken, scope, Amend::all(), actions);
-        assert!(
-            broken(&planted, &w).contains(&"I7 nothing acknowledged lost"),
-            "OpenByToken not red on I7 in {}: {}",
-            scope.name,
-            trace(actions)
-        );
+        let w = replay(Design::LetGoFromLiveRow, scope, Amend::all(), actions);
+        assert!(w.ghost.reopened_below_a_copy, "{}", trace(actions));
     }
-    assert!(reds.is_empty(), "{}", reds.join("\n"));
 }
 
-/// `OpenByToken` by search (7.2), red on I7. Both recorded traces need two
-/// takes and a commit: `lost move` at its wide budget. At the PR budget the
-/// replays above are its red.
-#[test]
-fn the_open_by_token_is_red() {
-    if wide() {
-        planted(
-            Design::OpenByToken,
-            lost_move(),
-            "I7 nothing acknowledged lost",
-        );
+/// `shape` at its wide budget: three takes, three crashes, two commits.
+fn shape_wide() -> Scope {
+    Scope {
+        budget: Budget {
+            takes: 3,
+            crashes: 3,
+            commits: 2,
+            ..shape().budget
+        },
+        ..shape()
     }
 }
 
@@ -640,4 +639,101 @@ fn an_absent_head_is_named_by_reconcile_and_fenced_by_n1() {
         .next_state(&named, Action::Serve(1, 1))
         .is_some_and(|w| w.ghost.violations & V_MADE_BESIDE != 0);
     assert!(!made, "{}", trace(&ABSENT_MADE_BESIDE));
+}
+
+/// s2a's wide red (B) in `shape` (decisions log 2026-12-19, "CONSENSUS: M2
+/// s2a's two wide reds"): member 0 re-takes group 0's seat and, as mover,
+/// writes the intent; member 1, deposed from that seat before the intent
+/// and never told, lets item 1 go on the live record's `moving`; member 0,
+/// whose belief predates the intent, reopens the let-go source while the
+/// switch has moved the item: two open heads.
+const LET_GO_DEPOSED: [Action; 18] = [
+    Action::ReadSeat(0, 0),
+    Action::Crash(1, 2),
+    Action::ReadSeat(1, 1),
+    Action::SetTarget(2),
+    Action::TakeSeat(1, 1, Outcome::Won),
+    Action::Crash(1, 1),
+    Action::ReadSeat(1, 0),
+    Action::Crash(0, 2),
+    Action::TakeSeat(1, 0, Outcome::Won),
+    Action::ReadSeat(0, 0),
+    Action::TakeSeat(0, 0, Outcome::Won),
+    Action::Serve(1, 1),
+    Action::HandOver,
+    Action::Intent(0, 1, Outcome::Won, true),
+    Action::LetGo(1, 1),
+    Action::Copy(1),
+    Action::Switch(0, 1, Outcome::Won),
+    Action::Serve(0, 1),
+];
+
+/// (B): a member lets an item go only on the `moving` it learned (4.2 step
+/// 2; review 2, F7), never on the live record: the deposed member, which
+/// cannot have read an intent written after its deposal, does not let go.
+#[test]
+fn a_let_go_follows_the_members_own_reading_of_moving() {
+    let scope = shape_wide();
+    let model = Ownership {
+        design: Design::Record,
+        scope,
+        amends: Amend::all(),
+    };
+    let at = LET_GO_DEPOSED
+        .iter()
+        .position(|a| matches!(a, Action::LetGo(..)))
+        .unwrap();
+    let w = replay(Design::Record, scope, Amend::all(), &LET_GO_DEPOSED[..at]);
+    assert!(
+        model.next_state(&w, LET_GO_DEPOSED[at]).is_none(),
+        "{:?} by a member that never read the intent: {}",
+        LET_GO_DEPOSED[at],
+        trace(&LET_GO_DEPOSED)
+    );
+    let plant = Ownership {
+        design: Design::LetGoFromLiveRow,
+        scope,
+        amends: Amend::all(),
+    };
+    let w = replay(
+        Design::LetGoFromLiveRow,
+        scope,
+        Amend::all(),
+        &LET_GO_DEPOSED,
+    );
+    let red = broken(&plant, &w);
+    assert!(
+        red.contains(&"I8 every move ends"),
+        "LetGoFromLiveRow not red on I8: {red:?}"
+    );
+}
+
+/// `LetGoFromLiveRow` by search (7.2), red on I8: three takes and three
+/// crashes, `shape` at its wide budget only. At the PR budget the replay
+/// above is its red.
+#[test]
+fn the_let_go_from_the_live_row_is_red() {
+    if wide() {
+        planted(Design::LetGoFromLiveRow, shape(), "I8 every move ends");
+    }
+}
+
+/// (B)'s witness (the CTO's, decisions log 2026-12-19, "CONSENSUS: M2 s2a's
+/// two wide reds"): a member that learned the item afresh after an abort,
+/// never having read the row `moving`, still reopens the let-go source. An
+/// abort mints no epoch, so a "saw it moving" flag would leave such an item
+/// unserved for good; this is found, or this fails.
+#[test]
+fn a_member_seated_after_an_abort_reopens_the_source() {
+    let witness = "witness: a member seated after an abort reopens the let-go source";
+    let found = [moving(), lost_move(), shape()]
+        .into_iter()
+        .find_map(|scope| {
+            let checker = run(Design::Record, scope, Amend::all(), Some(witness));
+            checker
+                .discovery(witness)
+                .map(|path| (scope.name, trace(&path.into_actions())))
+        });
+    let (name, path) = found.expect("no member seated after an abort reopens the source");
+    eprintln!("{witness} in {name}: {path}");
 }

@@ -882,9 +882,10 @@ fn refused_with_a(scope: Scope, actions: &[Action]) {
 /// 1; member 1 learns it holds it but has not opened its head (4.2 step 5),
 /// and decides a group-wide act at database 1 without it. Database 1 is
 /// raised, so the refusal by database did not stop it.
-const MOVED_IN: [Action; 7] = [
+const MOVED_IN: [Action; 8] = [
     Action::Commit(0, 0, Reads::Group),
     Action::Intent(0, 0, Outcome::NotKnown, true),
+    Action::Learn(0),
     Action::LetGo(0, 0),
     Action::Copy(0),
     Action::Switch(0, 0, Outcome::Won),
@@ -960,6 +961,7 @@ fn an_act_never_decides_without_an_item_reopened_after_an_abort() {
         Action::Serve(1, 1),
         Action::Commit(1, 0, Reads::Item),
         Action::Intent(0, 0, Outcome::Won, true),
+        Action::Learn(1),
         Action::LetGo(1, 0),
         Action::Abort(0, 0, Outcome::Won),
         Action::Learn(1),

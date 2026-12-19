@@ -159,6 +159,10 @@ impl Model for Ownership {
                 "witness: a source reopens below a copy's token",
                 |_, w: &World| w.ghost.reopened_below_a_copy,
             ),
+            Property::sometimes(
+                "witness: a member seated after an abort reopens the let-go source",
+                |_, w: &World| w.ghost.late_seat_reopened,
+            ),
             Property::always("I7 nothing acknowledged lost", |_, w: &World| {
                 (0..ITEMS).all(|i| {
                     let a = w.record.items[i];

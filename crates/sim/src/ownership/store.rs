@@ -137,6 +137,13 @@ impl Ownership {
                 {
                     w.ghost.reopened_below_a_copy = true;
                 }
+                if source == di
+                    && head.state == State::LetGo
+                    && head.group.is_some()
+                    && w.ghost.read_moving & (1 << (mi * ITEMS + item)) == 0
+                {
+                    w.ghost.late_seat_reopened = true;
+                }
                 if head.state == State::Absent {
                     // The checker's: a head made beside another database's.
                     if (0..DBS).any(|d| d != di && w.dbs[d].heads[item].state != State::Absent) {
