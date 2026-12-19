@@ -1303,7 +1303,8 @@
         "ReadChangesReply"
       ],
       "publisher": [
-        "bor"
+        "bor",
+        "conductor"
       ],
       "publisher_scoped": false,
       "queue_group": "bor",
@@ -4022,7 +4023,9 @@
         "ReadChangesReply"
       ],
       "publisher": [
-        "lake"
+        "lake",
+        "bor",
+        "conductor"
       ],
       "publisher_scoped": false,
       "queue_group": "lake",
@@ -5787,7 +5790,8 @@
         "ReadChangesReply"
       ],
       "publisher": [
-        "street"
+        "street",
+        "conductor"
       ],
       "publisher_scoped": false,
       "queue_group": "street",

@@ -98,7 +98,12 @@
     {
       "name": "conductor",
       "proto_files": [
-        "meridian/v1/config.proto"
+        "meridian/v1/access.proto",
+        "meridian/v1/connectivity.proto",
+        "meridian/v1/deployment_accounts.proto",
+        "meridian/v1/deployment_settings.proto",
+        "meridian/v1/plugin_configuration.proto",
+        "meridian/v1/resilience.proto"
       ],
       "records": [
         {

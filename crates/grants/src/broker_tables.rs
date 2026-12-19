@@ -1893,7 +1893,7 @@ pub static INTERNAL: [Internal; 18] = [
     },
     Internal {
         topic: "platform.book.internal.read-changes",
-        publisher: &["bor"],
+        publisher: &["bor", "conductor"],
         subscriber: &["bor"],
         also_granted: &["analytics"],
     },
@@ -1923,7 +1923,7 @@ pub static INTERNAL: [Internal; 18] = [
     },
     Internal {
         topic: "platform.lake.internal.read-changes",
-        publisher: &["lake"],
+        publisher: &["bor", "conductor", "lake"],
         subscriber: &["lake"],
         also_granted: &["analytics"],
     },
@@ -1959,7 +1959,7 @@ pub static INTERNAL: [Internal; 18] = [
     },
     Internal {
         topic: "platform.street.internal.read-changes",
-        publisher: &["street"],
+        publisher: &["conductor", "street"],
         subscriber: &["street"],
         also_granted: &[],
     },
