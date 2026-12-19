@@ -18,7 +18,7 @@
 //! | Name | Instrument | Unit | Attributes |
 //! |---|---|---|---|
 //! | `meridian.request.duration` | Histogram | `s` | `meridian.topic`, `meridian.outcome` |
-//! | `meridian.request.refusals` | Counter | `{request}` | `meridian.reason` |
+//! | `meridian.request.refusals` | Counter | `{request}` | `meridian.reason`, `meridian.plugin.instance` |
 //! | `meridian.request.sheds` | Counter | `{request}` | none |
 //! | `process.memory.usage` | asynchronous UpDownCounter | `By` | none |
 //! | `meridian.memory.limit` | asynchronous UpDownCounter | `By` | none |
@@ -114,7 +114,9 @@ pub enum Measure {
     /// A request answered, after `seconds`: carries `meridian.topic` and
     /// `meridian.outcome`.
     RequestDuration { seconds: f64 },
-    /// A request refused: carries `meridian.reason`.
+    /// A request refused: carries `meridian.reason`, and
+    /// `meridian.plugin.instance` where it is a plugin's request the bus's
+    /// sender check dropped (M5 3.4).
     RequestRefused,
     /// A request shed: carries nothing.
     RequestShed,
@@ -264,7 +266,8 @@ impl Telemetry {
                 }
             }
             Measure::RequestRefused => {
-                let held = attributes::guard(REQUEST_REFUSALS, &[REASON], attributes)?;
+                let held =
+                    attributes::guard(REQUEST_REFUSALS, &[REASON, PLUGIN_INSTANCE], attributes)?;
                 inner.refusals.add(1, &held);
             }
             Measure::RequestShed => {

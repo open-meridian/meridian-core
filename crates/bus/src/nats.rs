@@ -148,6 +148,11 @@ pub struct NatsBackend {
 
     /// Its sender segment, and the owner values it serves (M5 4.1, 4.2).
     owned: owned::Owned,
+
+    /// The bus's clock, once the bus is made with it
+    /// ([`Backend::keep_time_by`]): what the sender check's drops are
+    /// logged by (M5 3.4).
+    clock: Arc<std::sync::OnceLock<Arc<dyn meridian_clock::Clock>>>,
 }
 
 /// One subscription being made at the broker, counted until the client
@@ -328,6 +333,7 @@ impl NatsBackend {
             withdrawn: Arc::new(tokio::sync::watch::channel(None).0),
             url: url.to_string(),
             owned: owned::Owned::new(url),
+            clock: Arc::default(),
         })
     }
 
@@ -689,6 +695,10 @@ impl Backend for NatsBackend {
 
     fn send_as(&self, sender: &str) {
         self.owned.send_as(sender);
+    }
+
+    fn keep_time_by(&self, clock: Arc<dyn meridian_clock::Clock>) {
+        let _ = self.clock.set(clock);
     }
     /// Offer a local handler's answer to callers in other processes.
     fn serve(&self, topic: &str, group: &str, handler: Handler) {
@@ -1178,6 +1188,7 @@ impl NatsBackend {
         let owner = owner.to_string();
         let sender = self.owned.sender_now();
         let bound = self.owned.bound();
+        let clock = Arc::clone(&self.clock);
         let group = group.to_string();
         let subscribing = Subscribing::begun(&self.pending, &self.unmade);
         let mut withdrawing = self.withdrawn.subscribe();
@@ -1249,7 +1260,12 @@ impl NatsBackend {
                 ) {
                     Ok(verified) => verified,
                     Err(why) => {
-                        crate::sender::count(why, message.subject.as_str(), &subject);
+                        crate::sender::count(
+                            why,
+                            message.subject.as_str(),
+                            &subject,
+                            clock.get().map(|clock| clock.now_ns()),
+                        );
                         continue;
                     }
                 };

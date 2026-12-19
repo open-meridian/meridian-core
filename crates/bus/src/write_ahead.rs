@@ -931,6 +931,10 @@ impl Backend for WriteAhead {
         self.fallback.send_as(sender);
     }
 
+    fn keep_time_by(&self, clock: Arc<dyn meridian_clock::Clock>) {
+        self.fallback.keep_time_by(clock);
+    }
+
     fn serve_delivered(&self, topic: &str, group: &str, handler: Handler, delivered: Arc<Notify>) {
         self.fallback
             .serve_delivered(topic, group, handler, delivered);

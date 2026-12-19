@@ -189,20 +189,40 @@ pub fn dropped(why: Dropped) -> u64 {
 /// a sender's drops are logged as nobody's, so the table stays bounded.
 const SENDERS_KEPT: usize = 1024;
 
-/// How many requests each (sender, reason) has had dropped.
-static BY_SENDER: Mutex<Option<HashMap<(String, Dropped), u64>>> = Mutex::new(None);
+/// How long after a (sender, reason) pair's line is logged its next drop
+/// may be logged, by the bus's clock: a minute (3.4).
+const LOGGED_EVERY_NS: i64 = 60_000_000_000;
 
-/// Whether a pair's `n`th drop is logged: the 1st, 2nd, 4th, 8th and so on,
-/// so a sender that keeps forging is still seen, its count growing, and the
-/// log is not flooded. Counted, not timed: no clock but the deployment's.
-fn logged_at(n: u64) -> bool {
-    n.is_power_of_two()
+/// A (sender, reason) pair's drops.
+struct Drops {
+    /// How many.
+    count: u64,
+    /// When its last line was logged, by the bus's clock; none before the
+    /// first.
+    logged: Option<i64>,
 }
 
-/// Count a request dropped for `why`, and log it per sender and reason at
-/// the 1st, 2nd, 4th, 8th... drop: a security event, never silent, and
-/// never a flood (3.4).
-pub fn count(why: Dropped, delivered: &str, topic: &str) {
+/// Each (sender, reason) pair's drops.
+static BY_SENDER: Mutex<Option<HashMap<(String, Dropped), Drops>>> = Mutex::new(None);
+
+/// Whether a pair's drop at `now` is logged, its last line logged at
+/// `last`: its first, then one a minute has passed since the last, so a
+/// sender that keeps forging is still seen, its count growing, and the log
+/// is not flooded. A bus given no clock logs a pair's first drop alone.
+fn logged_now(last: Option<i64>, now: Option<i64>) -> bool {
+    match (last, now) {
+        (None, _) => true,
+        (Some(last), Some(now)) => now.saturating_sub(last) >= LOGGED_EVERY_NS,
+        (Some(_), None) => false,
+    }
+}
+
+/// Count a request dropped for `why`, at `now_ns` by the bus's clock (none
+/// where the bus gave its backend none): by its reason and its sender, in
+/// the process's telemetry too, and logged per sender and reason at most
+/// once a minute. A security event, never silent, and never a flood (3.4).
+/// Whether it was logged.
+pub fn count(why: Dropped, delivered: &str, topic: &str, now_ns: Option<i64>) -> bool {
     match why {
         Dropped::Unparsed => DROPPED_SUBJECT.fetch_add(1, Ordering::Relaxed),
         Dropped::Reply => DROPPED_REPLY.fetch_add(1, Ordering::Relaxed),
@@ -214,7 +234,7 @@ pub fn count(why: Dropped, delivered: &str, topic: &str) {
         .nth(4)
         .filter(|segment| crate::routing::is_sender(segment))
         .unwrap_or("");
-    let n = {
+    let (n, logged) = {
         let mut held = BY_SENDER
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -223,11 +243,21 @@ pub fn count(why: Dropped, delivered: &str, topic: &str) {
         if !counts.contains_key(&key) && counts.len() >= SENDERS_KEPT {
             key.0.clear();
         }
-        let n = counts.entry(key).or_insert(0);
-        *n += 1;
-        *n
+        let drops = counts.entry(key).or_insert(Drops {
+            count: 0,
+            logged: None,
+        });
+        drops.count += 1;
+        let logged = logged_now(drops.logged, now_ns);
+        if logged {
+            drops.logged = Some(now_ns.unwrap_or_default());
+        }
+        (drops.count, logged)
     };
-    if logged_at(n) {
+    if let Some(telemetry) = meridian_telemetry::installed() {
+        export(telemetry, why, named);
+    }
+    if logged {
         tracing::warn!(
             topic,
             sender = named,
@@ -237,6 +267,22 @@ pub fn count(why: Dropped, delivered: &str, topic: &str) {
             "a request was dropped by the sender check before it was answered (M5 3.4)"
         );
     }
+    logged
+}
+
+/// A drop in the process's telemetry, as a refusal by its reason, and by
+/// its sender where that is a plugin (`meridian.plugin.instance`); a
+/// component's, by its reason alone.
+fn export(telemetry: &meridian_telemetry::Telemetry, why: Dropped, named: &str) {
+    let reason = (meridian_telemetry::REASON, why.reason());
+    let _ = if !named.is_empty() && class_of(named) == Class::Plugin {
+        telemetry.record(
+            meridian_telemetry::Measure::RequestRefused,
+            &[reason, (meridian_telemetry::PLUGIN_INSTANCE, named)],
+        )
+    } else {
+        telemetry.record(meridian_telemetry::Measure::RequestRefused, &[reason])
+    };
 }
 
 thread_local! {
@@ -466,14 +512,59 @@ mod tests {
         assert_eq!(verified(), Verified::Here);
     }
 
-    /// Counted, and logged once a minute per sender and reason.
+    /// Counted by its reason.
     #[test]
     fn a_dropped_request_is_counted() {
         let before = dropped(Dropped::Reply);
-        count(Dropped::Reply, &sent("custody-test-1", "any"), TAKE);
-        count(Dropped::Reply, &sent("custody-test-1", "any"), TAKE);
+        count(Dropped::Reply, &sent("custody-test-1", "any"), TAKE, None);
+        count(Dropped::Reply, &sent("custody-test-1", "any"), TAKE, None);
         assert!(dropped(Dropped::Reply) >= before + 2);
-        let logged: Vec<u64> = (1..=20).filter(|n| logged_at(*n)).collect();
-        assert_eq!(logged, [1, 2, 4, 8, 16]);
+    }
+
+    /// 3.4: one log line per (sender, reason) per minute, by the bus's
+    /// clock: the first drop, then none until a minute has passed.
+    #[test]
+    fn a_drop_is_logged_once_a_minute_per_sender_and_reason() {
+        const S: i64 = 1_000_000_000;
+        let forged = sent("clock-test-1", "any");
+        let logged: Vec<bool> = [0, 10 * S, 61 * S]
+            .into_iter()
+            .map(|at| count(Dropped::Reply, &forged, TAKE, Some(at)))
+            .collect();
+        assert_eq!(logged, [true, false, true]);
+        // Its other reason, and another sender, are lines of their own.
+        assert!(count(Dropped::Unparsed, &forged, TAKE, Some(62 * S)));
+        assert!(count(
+            Dropped::Reply,
+            &sent("clock-test-2", "any"),
+            TAKE,
+            Some(62 * S)
+        ));
+    }
+
+    /// 3.4: a drop is counted in the process's telemetry by its reason and
+    /// the plugin that sent it.
+    #[test]
+    fn a_drop_is_exported_by_reason_and_sender() {
+        let telemetry =
+            meridian_telemetry::Telemetry::start(Default::default(), "meridian-bus", "0.0.0")
+                .unwrap();
+        export(&telemetry, Dropped::Reply, "custody-test-1");
+        export(&telemetry, Dropped::Unparsed, "lake");
+        let text = telemetry.render().unwrap();
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("meridian_request_refusals_total{")
+                    && line.contains("meridian_reason=\"reply-subject\"")
+                    && line.contains("meridian_plugin_instance=\"custody-test-1\"")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("meridian_request_refusals_total{")
+                    && line.contains("meridian_reason=\"subject\"")
+                    && !line.contains("meridian_plugin_instance")),
+            "a component's drop is counted by its reason: {text}"
+        );
     }
 }

@@ -484,6 +484,7 @@ impl Bus {
         backend: Arc<dyn Backend>,
         clock: Arc<dyn Clock>,
     ) -> Self {
+        backend.keep_time_by(Arc::clone(&clock));
         let mut backends = HashMap::new();
         backends.insert("default".to_string(), backend);
         Self {
@@ -556,6 +557,7 @@ impl Bus {
     /// ([`crate::write_ahead`]). Everything above the backends -- stamping,
     /// `read_after`, the gate -- is the bus's, whichever carries a message.
     pub fn with_backend(mut self, name: impl Into<String>, backend: Arc<dyn Backend>) -> Self {
+        backend.keep_time_by(Arc::clone(&self.clock));
         self.backends.insert(name.into(), backend);
         self
     }
