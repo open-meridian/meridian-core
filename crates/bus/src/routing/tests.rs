@@ -214,7 +214,7 @@ fn a_write_naming_several_owners_is_split_one_part_per_owner_in_order() {
     let parts = split(&map, &write, &items);
     let said: Vec<(String, Vec<usize>)> = parts
         .iter()
-        .map(|(address, indices)| (address.owner.clone(), indices.clone()))
+        .map(|part| (part.owner.clone(), part.indices.clone()))
         .collect();
     assert_eq!(
         said,
@@ -224,7 +224,48 @@ fn a_write_naming_several_owners_is_split_one_part_per_owner_in_order() {
             ("any".to_string(), vec![3]),
         ]
     );
-    assert_eq!(parts[1].0.routed.as_ref().unwrap().epoch, 4);
+    assert_eq!(
+        parts[1].routed,
+        vec![Token::new(1, 4).routed("a/8000-ffff")]
+    );
+}
+
+/// Review b2-part2a F8 (M2 section 5 rule 2: a token stamped per item): a
+/// lake write over two ranges of one owner carries both ranges' tokens, not
+/// the first's alone; an item the map holds no entry for carries none.
+#[test]
+fn a_part_carries_every_items_routed_token() {
+    let map = OwnerMap::new();
+    map.seed(
+        &[
+            entry("lake", "a/0000-7fff", "g1", 1, 3),
+            entry("lake", "a/8000-ffff", "g1", 1, 5),
+        ],
+        7,
+    );
+    let write = row_of("platform.lake.command.record-prices");
+    let items: Vec<String> = ["a/0000-7fff", "a/8000-ffff", "z/0000-ffff"]
+        .map(String::from)
+        .to_vec();
+    let parts = split(&map, &write, &items);
+    assert_eq!(
+        parts,
+        vec![
+            Part {
+                owner: "g1".into(),
+                indices: vec![0, 1],
+                routed: vec![
+                    Token::new(1, 3).routed("a/0000-7fff"),
+                    Token::new(1, 5).routed("a/8000-ffff"),
+                ],
+            },
+            Part {
+                owner: ANY.into(),
+                indices: vec![2],
+                routed: vec![],
+            },
+        ]
+    );
 }
 
 fn facts(segment: &str, generation: u32, epoch: u64) -> OwnershipFacts {

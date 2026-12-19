@@ -479,22 +479,36 @@ pub fn every_owner(map: &OwnerMap, row: &Row) -> Vec<Address> {
         .collect()
 }
 
+/// One part of a split request: the owner it goes to, the indices of its
+/// items in the request's order, and each item's routed token (M2 section 5
+/// rule 2), none for an item the map holds no entry for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub owner: String,
+    pub indices: Vec<usize>,
+    pub routed: Vec<RoutedToken>,
+}
+
 /// `items` split by owner (5.2 point 4): one part per owner, each holding
-/// the indices of its items in order, the owner's address and each item's
-/// routed token. Items the map holds no entry for go together, `any`.
-pub fn split(map: &OwnerMap, row: &Row, items: &[String]) -> Vec<(Address, Vec<usize>)> {
-    let mut parts: Vec<(Address, Vec<usize>)> = Vec::new();
+/// the indices of its items in order and every item's routed token. Items
+/// the map holds no entry for go together, `any`.
+pub fn split(map: &OwnerMap, row: &Row, items: &[String]) -> Vec<Part> {
+    let mut parts: Vec<Part> = Vec::new();
     for (index, item) in items.iter().enumerate() {
         let one = address(map, row, item, false);
-        match parts.iter_mut().find(|(held, _)| held.owner == one.owner) {
-            Some((held, indices)) => {
-                indices.push(index);
-                if let (Some(routed), None) = (&one.routed, &held.routed) {
-                    held.routed = Some(routed.clone());
-                }
+        let part = match parts.iter_mut().position(|held| held.owner == one.owner) {
+            Some(at) => &mut parts[at],
+            None => {
+                parts.push(Part {
+                    owner: one.owner.clone(),
+                    indices: Vec::new(),
+                    routed: Vec::new(),
+                });
+                parts.last_mut().expect("just pushed")
             }
-            None => parts.push((one, vec![index])),
-        }
+        };
+        part.indices.push(index);
+        part.routed.extend(one.routed);
     }
     parts
 }
