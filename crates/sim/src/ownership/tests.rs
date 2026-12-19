@@ -958,11 +958,22 @@ fn an_act_not_needing_the_moved_in_item_goes_on() {
 /// every amendment on, red on E2 by the new owner's side.
 #[test]
 fn another_databases_item_read_from_memory_is_red() {
-    planted_by(
-        Design::OtherDatabaseFromMemory,
-        one_group(failover()),
-        E2,
-        &["TakeSeat(1", "Serve(1", "Commit(1"],
+    // The new owner is either member (member 0 after its own crash
+    // included): the search, on many threads, finds either first.
+    let scope = one_group(failover());
+    let design = Design::OtherDatabaseFromMemory;
+    let checker = run(design, scope, Amend::all(), Some(E2));
+    let path = checker
+        .discovery(E2)
+        .unwrap_or_else(|| panic!("{design:?} not red on {E2} in {}", scope.name));
+    let actions = path.into_actions();
+    eprintln!("{design:?} red on {E2}: {}", trace(&actions));
+    assert!(
+        shown(&actions, &["TakeSeat(1", "Serve(1", "Commit(1"])
+            || shown(&actions, &["TakeSeat(0", "Serve(0", "Commit(0"]),
+        "{design:?} red on {E2} in {}, but not by a new owner's act: {}",
+        scope.name,
+        trace(&actions)
     );
 }
 
