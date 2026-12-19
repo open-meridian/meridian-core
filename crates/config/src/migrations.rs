@@ -283,6 +283,14 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0042_ownership_item_tokens.sql"),
         then: None,
     },
+    // A move's compare-and-sets and a new item's assignment, each the
+    // mover's alone (M2 4.2 steps 1 and 4, Abort, 10.7; v32 item 1, part 4).
+    Migration {
+        version: 43,
+        name: "ownership_moves",
+        sql: include_str!("../migrations/0043_ownership_moves.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account

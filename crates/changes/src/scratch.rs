@@ -103,6 +103,10 @@ pub const OWNERSHIP_RECORD: &[(i64, &str)] = &[
         42,
         include_str!("../../config/migrations/0042_ownership_item_tokens.sql"),
     ),
+    (
+        43,
+        include_str!("../../config/migrations/0043_ownership_moves.sql"),
+    ),
 ];
 
 fn made(url: &str, statement: &str) {

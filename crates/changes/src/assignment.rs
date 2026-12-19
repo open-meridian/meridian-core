@@ -14,8 +14,19 @@
 //! [`crate::seat::take`]): the writer holds a token per item (M2 2.3, 4.1
 //! step 1), and a reader of the owner map lists the record at a watermark
 //! before it follows the feed after it ([`crate::feed`]).
+//!
+//! A move changes an item's row by three compare-and-sets (M2 4.2 steps 1
+//! and 4, and Abort), and a new item is assigned by a compare-and-set
+//! insert (10.7): [`set`], through `ownership_move_intent`,
+//! `ownership_move_switch`, `ownership_move_abort` and
+//! `ownership_assign_item` (configuration migration 0043). Each is won only
+//! by the record's current holder of the mover's seat, its store's group 0,
+//! at the token it holds it under, compared in the same statement under a
+//! lock on that seat's row (DL 2026-12-19, "CONSENSUS: M2 batch 1219b",
+//! item 1); each refuses a stale expectation by name, and an answer not
+//! known is read back before anything else (2.3). Nothing calls them yet.
 
-use crate::generation::said;
+use crate::generation::{end, said, session, Session};
 use crate::token::Token;
 
 /// Every refusal of an item's seed begins with this.
@@ -284,4 +295,339 @@ pub fn list(
         Ok(listed)
     };
     read().map_err(|failed| format!("{READ}: {}", said(&failed)))
+}
+
+/// Every refusal of a move's compare-and-set begins with this.
+pub const MOVE_REFUSED: &str = "item move refused:";
+
+/// Every refusal of an item's assignment begins with this.
+pub const ASSIGN_REFUSED: &str = "item assignment refused:";
+
+/// The mover (M2 4.2): the member holding its store's group-0 seat, and
+/// the token it holds the seat under, as its take answered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mover {
+    pub holder: String,
+    pub seat: Token,
+}
+
+/// What a move's switch records (M2 4.2 step 4): a partition's move, or an
+/// account's (`MoveAccount`, 4.2's last paragraph).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moved {
+    Partition,
+    Account,
+}
+
+impl Moved {
+    /// The record's kind, as the switch's change row names it.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Partition => "PartitionMoved",
+            Self::Account => "AccountMoved",
+        }
+    }
+}
+
+/// One compare-and-set on an item's row: of a move, from the row as the
+/// mover read it ([`now`]); or the insert that assigns a new item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// 4.2 step 1: `open` under its group -> `moving`, naming the target
+    /// writer group and database (`to`). No epoch is minted.
+    Intent {
+        read: Assigned,
+        to: (u32, u32),
+        why: String,
+    },
+    /// 4.2 step 4: `moving` -> `open` under the target, with a new epoch.
+    Switch { read: Assigned, kind: Moved },
+    /// 4.2, Abort: `moving` -> `open` under its group, its token unchanged.
+    Abort { read: Assigned },
+    /// 10.7: the item's row inserted, refused where it exists.
+    Assign { writer_group: u32, database: u32 },
+}
+
+impl Change {
+    /// The function it calls.
+    fn function(&self) -> &'static str {
+        match self {
+            Self::Intent { .. } => "ownership_move_intent",
+            Self::Switch { .. } => "ownership_move_switch",
+            Self::Abort { .. } => "ownership_move_abort",
+            Self::Assign { .. } => "ownership_assign_item",
+        }
+    }
+
+    /// The words every refusal of it begins with.
+    fn refused(&self) -> &'static str {
+        match self {
+            Self::Assign { .. } => ASSIGN_REFUSED,
+            _ => MOVE_REFUSED,
+        }
+    }
+}
+
+/// How a compare-and-set came back (M2 2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Set {
+    /// Won: the item's token after.
+    Won(Token),
+    /// Refused, and nothing written: its words.
+    Refused(String),
+    /// Not made, and known not made: the login lacks a right the call
+    /// needs, or the record has no such function (configuration migration
+    /// 0043 not applied). Nothing written.
+    NotMade(String),
+    /// Not known whether it landed: read back before anything else.
+    NotKnown(String),
+}
+
+/// Why a compare-and-set changed nothing, with its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotSet {
+    /// The record answered, and refused it: the mover's seat is not the
+    /// mover's at its token, or the row is not as the mover read it; or
+    /// its answer was lost and the row is read back unchanged.
+    Refused(String),
+    /// Nothing the record said of the row.
+    Failed(String),
+}
+
+impl NotSet {
+    /// Whether the record refused it.
+    pub fn refused(&self) -> bool {
+        matches!(self, Self::Refused(_))
+    }
+}
+
+impl std::fmt::Display for NotSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(words) | Self::Failed(words) => f.write_str(words),
+        }
+    }
+}
+
+/// Call `change` on `item` for `mover`.
+pub fn call(
+    client: &mut impl postgres::GenericClient,
+    item: &Item,
+    change: &Change,
+    mover: &Mover,
+) -> Set {
+    let called = format!("the compare-and-set (SELECT {})", change.function());
+    let (mover_generation, mover_epoch) = match mover.seat.stored() {
+        Ok(stored) => stored,
+        Err(odd) => return Set::Refused(format!("{} the mover's token {odd}", change.refused())),
+    };
+    let signed = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
+    let expected = |read: &Assigned| {
+        (
+            signed(read.writer_group),
+            read.database.map(signed),
+            i64::try_from(read.token.epoch).unwrap_or(i64::MAX),
+            read.moving_to.map(|(group, _)| signed(group)),
+            read.moving_to.map(|(_, database)| signed(database)),
+        )
+    };
+    let answered = match change {
+        Change::Intent { read, to, why } => {
+            let (group, database, epoch, ..) = expected(read);
+            client.query_one(
+                "SELECT generation, epoch
+                   FROM ownership_move_intent($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                &[
+                    &item.store,
+                    &item.item,
+                    &group,
+                    &database,
+                    &epoch,
+                    &signed(to.0),
+                    &signed(to.1),
+                    &mover.holder,
+                    &mover_generation,
+                    &mover_epoch,
+                    why,
+                ],
+            )
+        }
+        Change::Switch { read, kind } => {
+            let (group, database, epoch, to_group, to_database) = expected(read);
+            client.query_one(
+                "SELECT generation, epoch
+                   FROM ownership_move_switch($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                &[
+                    &item.store,
+                    &item.item,
+                    &group,
+                    &database,
+                    &epoch,
+                    &to_group,
+                    &to_database,
+                    &kind.kind(),
+                    &mover.holder,
+                    &mover_generation,
+                    &mover_epoch,
+                ],
+            )
+        }
+        Change::Abort { read } => {
+            let (group, database, epoch, to_group, to_database) = expected(read);
+            client.query_one(
+                "SELECT generation, epoch
+                   FROM ownership_move_abort($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                &[
+                    &item.store,
+                    &item.item,
+                    &group,
+                    &database,
+                    &epoch,
+                    &to_group,
+                    &to_database,
+                    &mover.holder,
+                    &mover_generation,
+                    &mover_epoch,
+                ],
+            )
+        }
+        Change::Assign {
+            writer_group,
+            database,
+        } => client.query_one(
+            "SELECT generation, epoch FROM ownership_assign_item($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &item.store,
+                &item.item,
+                &signed(*writer_group),
+                &signed(*database),
+                &mover.holder,
+                &mover_generation,
+                &mover_epoch,
+            ],
+        ),
+    };
+    match answered {
+        Ok(row) => match row
+            .try_get::<_, i32>(0)
+            .and_then(|generation| Ok((generation, row.try_get::<_, i64>(1)?)))
+        {
+            Ok((generation, epoch)) => match Token::from_stored(generation, epoch) {
+                Ok(token) => Set::Won(token),
+                Err(odd) => Set::NotKnown(format!("{called} answered {odd}")),
+            },
+            Err(failed) => Set::NotKnown(format!("{called}: {}", said(&failed))),
+        },
+        Err(failed) => match failed.as_db_error() {
+            Some(db)
+                if db.code() == &postgres::error::SqlState::RAISE_EXCEPTION
+                    && db.message().starts_with(change.refused()) =>
+            {
+                Set::Refused(db.message().to_string())
+            }
+            // Refused before the function ran: nothing written, known.
+            Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
+                Set::NotMade(format!(
+                    "{called}: {} {}: {}",
+                    crate::serving::NO_EXECUTE,
+                    change.function(),
+                    db.message()
+                ))
+            }
+            // A record without the function: nothing ran, known.
+            Some(db) if db.code() == &postgres::error::SqlState::UNDEFINED_FUNCTION => {
+                Set::NotMade(format!(
+                    "{called}: the record has no {} (configuration migration 0043): {}",
+                    change.function(),
+                    db.message()
+                ))
+            }
+            _ => Set::NotKnown(format!("{called}: {}", said(&failed))),
+        },
+    }
+}
+
+/// Whether `change` on `item` landed, for one whose answer is not known:
+/// the item's token where the row reads as the change left it, none where
+/// it does not. `lost`, the session it was sent on, is ended first, so a
+/// call sent and not yet run never lands after this answers; the row is
+/// read FOR SHARE ([`now`]), so a change in flight settles first. Only the
+/// holder of the mover's seat changes the row (0043), so a row as this
+/// change leaves it is this change's.
+pub fn landed(
+    client: &mut postgres::Client,
+    item: &Item,
+    change: &Change,
+    lost: Option<&Session>,
+) -> Result<Option<Token>, String> {
+    if let Some(lost) = lost {
+        end(client, lost)?;
+    }
+    let Some(after) = now(client, item)? else {
+        return Ok(None);
+    };
+    let landed = match change {
+        Change::Intent { read, to, .. } => {
+            after.writer_group == read.writer_group
+                && after.database == read.database
+                && after.moving_to == Some(*to)
+        }
+        Change::Switch { read, .. } => read.moving_to.is_some_and(|(group, database)| {
+            after.writer_group == group
+                && after.database == Some(database)
+                && after.moving_to.is_none()
+                && after.token.epoch > read.token.epoch
+        }),
+        Change::Abort { read } => {
+            read.moving_to.is_some()
+                && after.writer_group == read.writer_group
+                && after.database == read.database
+                && after.moving_to.is_none()
+        }
+        Change::Assign {
+            writer_group,
+            database,
+        } => after.writer_group == *writer_group && after.database == Some(*database),
+    };
+    Ok(landed.then_some(after.token))
+}
+
+/// `change` on `item` for `mover`, on a session `open` makes; on an answer
+/// not known, read back on another, the lost one ended first (M2 2.3). The
+/// item's token where it was won or read back landed; why not otherwise
+/// ([`NotSet`]), and the mover holds nothing new.
+pub fn set(
+    open: &dyn Fn() -> Result<postgres::Client, String>,
+    item: &Item,
+    change: &Change,
+    mover: &Mover,
+) -> Result<Token, NotSet> {
+    let failed = |words: String| NotSet::Failed(crate::seat::silent_where_cancelled(words));
+    let mut client = open().map_err(|words| NotSet::Failed(crate::seat::silent(&words)))?;
+    let sent_on = session(&mut client).map_err(failed)?;
+    let words = match call(&mut client, item, change, mover) {
+        Set::Won(token) => return Ok(token),
+        Set::Refused(words) => return Err(NotSet::Refused(words)),
+        Set::NotMade(words) => return Err(NotSet::Failed(words)),
+        Set::NotKnown(words) => words,
+    };
+    drop(client);
+    let mut again = open().map_err(|connect| {
+        failed(format!(
+            "{words}; the read-back could not connect: {connect}"
+        ))
+    })?;
+    match landed(&mut again, item, change, Some(&sent_on)) {
+        Ok(Some(token)) => Ok(token),
+        Ok(None) => Err(NotSet::Refused(format!(
+            "{} not made: its answer was lost ({words}), and the read-back finds {}'s item {} \
+             not as it would leave it",
+            change.refused(),
+            item.store,
+            item.item
+        ))),
+        Err(read) => Err(failed(format!(
+            "{words}; not known whether it landed: the read-back failed: {read}"
+        ))),
+    }
 }
