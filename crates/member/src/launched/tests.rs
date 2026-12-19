@@ -313,3 +313,52 @@ fn a_launched_credential_is_hashed_at_bcrypts_minimum_cost() {
         "{LAUNCHED_HASH_COST} is not bcrypt's minimum"
     );
 }
+
+/// Review b2-part2a F6 (M5 3.2, T22: "the broker's configuration process
+/// mints nothing for one"): a launched plugin named as one of the
+/// deployment's own senders -- a runtime component, the runtime, the book,
+/// `<component>-<n>` or `<release>-<component>` -- is left out and named,
+/// whatever the launcher let through, so no credential sends under a
+/// component's sender segment.
+#[test]
+fn a_launched_plugin_named_as_a_component_is_never_admitted() {
+    let contract = meridian_grants::Contract::embedded();
+    let reserved = [
+        "lake",
+        "bor",
+        "street",
+        "conductor",
+        "runtime",
+        "book",
+        "lake-2",
+        "acme-street",
+    ];
+    let launched: Vec<Launched> = reserved
+        .iter()
+        .chain(&["snaptrade-2"])
+        .map(|id| Launched {
+            instance_id: id.to_string(),
+            roles: vec!["custody".into()],
+            datasets: vec![],
+        })
+        .collect();
+    let hashes: BTreeMap<String, String> = launched
+        .iter()
+        .map(|plugin| (plugin.instance_id.clone(), "$2b$12$abc".to_string()))
+        .collect();
+    // The chart names the release's dashboard `acme-dashboard`.
+    let chart = [Instance::component("acme-dashboard", "dashboard")];
+    let (written, left_out) = configuration("", contract, &chart, &launched, &hashes).unwrap();
+    for id in reserved {
+        // The runtime's own user is there, once: never a second.
+        let users = written.matches(&format!("user: {id},")).count();
+        assert_eq!(users, usize::from(id == "runtime"), "{id} was admitted");
+        assert!(
+            left_out
+                .iter()
+                .any(|why| why.starts_with(&format!("{id} "))),
+            "{id} was not named: {left_out:?}"
+        );
+    }
+    assert!(written.contains("user: snaptrade-2,"), "{written}");
+}
