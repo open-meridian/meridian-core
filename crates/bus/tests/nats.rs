@@ -1083,6 +1083,44 @@ async fn the_runtimes_credential_sends_a_request_as_its_components_and_not_as_it
     assert_eq!(subject_seen(&mut heard_as).await, None);
 }
 
+/// T24 (M5 7.5): a v31 member's request on its bare four-token topic is
+/// refused by the six-token grants and reaches nobody, under a credential
+/// that may send the same row on its six tokens.
+#[tokio::test]
+async fn a_four_token_request_is_delivered_to_nobody() {
+    let row = "platform.config.query.read-plugin-catalogue";
+    let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut bare = listening.subscribe(row).await.unwrap();
+    let mut tailed = listening.subscribe(format!("{row}.>")).await.unwrap();
+    listening.flush().await.unwrap();
+    settle().await;
+    for variable in [
+        "MERIDIAN_TEST_BROKER_URL_RUNTIME",
+        "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
+    ] {
+        let asking = raw(variable).await;
+        let old = mark("a-four-token-request");
+        asking.publish(row, old.clone().into()).await.unwrap();
+        asking.flush().await.unwrap();
+        assert!(
+            !heard(&mut bare, &old).await,
+            "{variable}'s four-token request was delivered"
+        );
+    }
+    // The same credential's six-token request is: the refusal is the form's.
+    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let new = mark("a-six-token-request");
+    runtime
+        .publish(request_on(row, "lake"), new.clone().into())
+        .await
+        .unwrap();
+    runtime.flush().await.unwrap();
+    assert!(
+        heard(&mut tailed, &new).await,
+        "the six-token request was refused"
+    );
+}
+
 // ── Each credential's own inboxes ───────────────────────────────────────────
 //
 // v31a, item 2 (the access audit's S1): with `_INBOX.>` on every credential,
