@@ -106,6 +106,10 @@
 //!   other member has raised and committed (the deposed side), or before it
 //!   has raised there itself (the new owner's). The raise is per database
 //!   (4.1 step 2), so the hot layer is exclusive per database only.
+//! - E2 is red on a moved-in item (2026-12-19; `move`, also with one
+//!   database): a member learns it holds an item moved into its group and
+//!   decides a group-wide act before opening its head (4.2 step 5). The
+//!   refusal is per needed item not served, not per database.
 //! - N1, ruled 2026-12-18 (3.3, "a head first made"): a head is made at
 //!   (g, 0) from the maker's token, and a store makes one only at or above
 //!   its rows' greatest generation. Its two variants (7.2) are planted. A
@@ -182,10 +186,10 @@ pub enum Design {
     /// The held-state check removed: a member trusts a fold it kept (red on
     /// E2).
     NoHeldCheck,
-    /// 7.2 (2026-12-19): an act reads its seat's item in another database
-    /// from memory, that database not having confirmed its token (rule 5's
-    /// grain taken per seat, not per seat and database): a new owner raised
-    /// at one database decides from what it kept of another's (red on E2).
+    /// 7.2 (2026-12-19): an act reads an item it needs and does not serve
+    /// from memory, e.g. another database's, unconfirmed (rule 5's grain
+    /// taken per seat, not per item): a new owner raised at one database
+    /// decides from what it kept of another's (red on E2).
     OtherDatabaseFromMemory,
     /// N1's first variant: a copy makes its target's head at (0, 0), the
     /// copier's generation compared as N1 says (red on I9).

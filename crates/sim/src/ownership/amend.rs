@@ -52,9 +52,13 @@ pub enum Amend {
     /// items in the database of the head it commits on. Another database's
     /// item is read under section 5: a copy that database confirmed (raised
     /// and read under the token held) under rule 5's bound, what it can miss
-    /// being 6.3's limit, not E2's; one it has not (not raised) refuses the
-    /// act `UNAVAILABLE` naming that database. As written, an act decides
-    /// from every item of its seat it holds, raised or not.
+    /// being 6.3's limit, not E2's. Widened the same day ("CONSENSUS: M2, an
+    /// act needing a moved-in item its member has not opened"): an item the
+    /// act needs that its member has not served (raised, or opened after a
+    /// move or an abort; re-taken, 4.6; passed by reconcile) refuses the act
+    /// `UNAVAILABLE`, naming the item and why, per needed item, not per
+    /// seat. As written, an act decides from every item of its seat it
+    /// holds, served or not.
     DecidesInItsDatabase,
 }
 

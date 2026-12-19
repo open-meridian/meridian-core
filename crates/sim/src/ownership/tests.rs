@@ -535,6 +535,13 @@ fn record_move_one_db() {
     holds(one_db(moving()));
 }
 
+/// The default deployment: both items in one database, a move within it
+/// (decisions log 2026-12-19, the moved-in item).
+#[test]
+fn record_move_one_db_shared() {
+    holds(move_in_one_database());
+}
+
 #[test]
 fn record_lost_move_one_db() {
     holds(one_db(lost_move()));
@@ -796,17 +803,152 @@ fn reading_e2_on_a_cross_database_act() {
 /// the act is refused (`UNAVAILABLE`, naming database 0).
 #[test]
 fn a_new_owner_never_decides_without_an_unraised_databases_item() {
-    let scope = one_group(failover());
+    refused_with_a(one_group(failover()), &NEW_OWNER);
+}
+
+/// `s` with a second commit: a replayed red's scope, whatever the run.
+fn two_commits(s: Scope) -> Scope {
+    Scope {
+        budget: Budget {
+            commits: 2,
+            ..s.budget
+        },
+        ..s
+    }
+}
+
+/// Decisions log 2026-12-19, "CONSENSUS: M2, an act needing a moved-in item
+/// its member has not opened": `actions` red on E2 without (a); with it,
+/// every act but the last enabled and the last refused (`UNAVAILABLE`,
+/// naming the item and why), the state before it held as it was.
+fn refused_with_a(scope: Scope, actions: &[Action]) {
     let without = Amend::all() & !Amend::DecidesInItsDatabase.bit();
-    assert!(e2_red(&replay(Design::Record, scope, without, &NEW_OWNER)));
-    let (last, before) = NEW_OWNER.split_last().unwrap();
+    assert!(e2_red(&replay(Design::Record, scope, without, actions)));
+    let (last, before) = actions.split_last().unwrap();
     let w = replay(Design::Record, scope, Amend::all(), before);
     let model = Ownership {
         design: Design::Record,
         scope,
         amends: Amend::all(),
     };
-    assert!(model.next_state(&w, *last).is_none(), "{last:?} admitted");
+    assert!(
+        model.next_state(&w, *last).is_none(),
+        "{last:?} admitted in {}: {}",
+        scope.name,
+        trace(actions)
+    );
+}
+
+/// The wide `move` red at fc763a6b: item 0 moves into group 1, at database
+/// 1; member 1 learns it holds it but has not opened its head (4.2 step 5),
+/// and decides a group-wide act at database 1 without it. Database 1 is
+/// raised, so the refusal by database did not stop it.
+const MOVED_IN: [Action; 7] = [
+    Action::Commit(0, 0, Reads::Group),
+    Action::Intent(0, 0, Outcome::NotKnown, true),
+    Action::LetGo(0, 0),
+    Action::Copy(0),
+    Action::Switch(0, 0, Outcome::Won),
+    Action::Learn(1),
+    Action::Commit(1, 1, Reads::Group),
+];
+
+/// The wide `silence` red: the same, the intent won.
+const MOVED_IN_WON: [Action; 7] = [
+    Action::Commit(0, 0, Reads::Group),
+    Action::Intent(0, 0, Outcome::Won, true),
+    Action::LetGo(0, 0),
+    Action::Copy(0),
+    Action::Switch(0, 0, Outcome::Won),
+    Action::Learn(1),
+    Action::Commit(1, 1, Reads::Group),
+];
+
+/// The default deployment's: both items in database 0, the move within it
+/// (no copy). The same act, the same database, no other database raised.
+const MOVED_IN_ONE_DATABASE: [Action; 6] = [
+    Action::Commit(0, 0, Reads::Group),
+    Action::Intent(0, 0, Outcome::Won, false),
+    Action::LetGo(0, 0),
+    Action::Switch(0, 0, Outcome::Won),
+    Action::Learn(1),
+    Action::Commit(1, 1, Reads::Group),
+];
+
+/// `move, items in one database`: the default deployment (one database),
+/// a move within it.
+fn move_in_one_database() -> Scope {
+    shared(one_db(moving()))
+}
+
+/// The wide `move`, `silence` and `restore` reds at fc763a6b, replayed:
+/// an act never decides without a moved-in item its member has not served.
+#[test]
+fn an_act_never_decides_without_a_moved_in_item() {
+    refused_with_a(two_commits(moving()), &MOVED_IN);
+    refused_with_a(two_commits(silence()), &MOVED_IN_WON);
+    let mut restored = vec![Action::ReadSeat(0, 1)];
+    restored.extend(MOVED_IN_WON);
+    refused_with_a(two_commits(restore()), &restored);
+}
+
+/// The same in the default deployment: reachable with one database.
+#[test]
+fn an_act_never_decides_without_a_moved_in_item_in_one_database() {
+    refused_with_a(two_commits(move_in_one_database()), &MOVED_IN_ONE_DATABASE);
+}
+
+/// The same after an abort, before the source's member reopens the head: a
+/// second move of item 0, back toward group 0, let go by member 1 and
+/// aborted. Member 1 learns item 0 again, unserved, and its group-wide act
+/// at database 1 is refused until it serves it.
+#[test]
+fn an_act_never_decides_without_an_item_reopened_after_an_abort() {
+    let scope = Scope {
+        budget: Budget {
+            moves: 2,
+            commits: 2,
+            ..moving().budget
+        },
+        ..moving()
+    };
+    let actions = [
+        Action::Intent(0, 0, Outcome::Won, true),
+        Action::LetGo(0, 0),
+        Action::Copy(0),
+        Action::Switch(0, 0, Outcome::Won),
+        Action::Learn(1),
+        Action::Serve(1, 1),
+        Action::Commit(1, 0, Reads::Item),
+        Action::Intent(0, 0, Outcome::Won, true),
+        Action::LetGo(1, 0),
+        Action::Abort(0, 0, Outcome::Won),
+        Action::Learn(1),
+        Action::Commit(1, 1, Reads::Group),
+    ];
+    refused_with_a(scope, &actions);
+    // Served again, the act goes on.
+    let model = Ownership {
+        design: Design::Record,
+        scope,
+        amends: Amend::all(),
+    };
+    let (last, before) = actions.split_last().unwrap();
+    let w = replay(Design::Record, scope, Amend::all(), before);
+    let w = model.next_state(&w, Action::Serve(1, 1)).unwrap();
+    let w = model.next_state(&w, *last).unwrap();
+    assert!(!e2_red(&w), "{}", trace(&actions));
+}
+
+/// Per needed item, not per seat: beside the moved-in item not yet opened,
+/// an act on member 1's own item alone goes on.
+#[test]
+fn an_act_not_needing_the_moved_in_item_goes_on() {
+    let scope = two_commits(moving());
+    let mut actions = MOVED_IN.to_vec();
+    *actions.last_mut().unwrap() = Action::Commit(1, 1, Reads::Item);
+    let w = replay(Design::Record, scope, Amend::all(), &actions);
+    assert!(!e2_red(&w), "{}", trace(&actions));
 }
 
 /// 7.2's plant (2026-12-19): an act reads its seat's item in another

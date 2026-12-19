@@ -122,17 +122,21 @@ impl Ownership {
             Reads::Item => j == ii,
             Reads::Group => !self.amended(Amend::OwnGroupOnly) || x.group == h.group,
         };
-        // (a): another database's item its database has not confirmed (not
-        // raised) refuses the act UNAVAILABLE, naming that database: never
-        // decided without it (rule 8).
+        // (a), widened 2026-12-19 (the moved-in item): an item the act
+        // needs that its member has not served refuses the act UNAVAILABLE,
+        // naming the item and why: never decided without it. One predicate,
+        // per needed item: its database not raised (4.1 step 2), its head
+        // not opened after a switch or reopened after an abort (4.2 step 5),
+        // awaiting its re-take (4.6), held by reconcile (4.7 step 5). An act
+        // not needing it goes on.
         let per_db = self.amended(Amend::DecidesInItsDatabase);
         let held = w.members[mi].held;
-        let unraised = |(j, x): (usize, &Held)| read(j, x) && x.db != h.db && !x.served;
+        let unserved = |(j, x): (usize, &Held)| read(j, x) && !x.served;
         if per_db
             && self.design != Design::OtherDatabaseFromMemory
             && (0..ITEMS)
                 .filter_map(|j| held[j].as_ref().map(|x| (j, x)))
-                .any(unraised)
+                .any(unserved)
         {
             return false;
         }
