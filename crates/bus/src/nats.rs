@@ -39,6 +39,7 @@ use crate::topic;
 
 mod address;
 mod owned;
+mod refused;
 pub use address::INTERNAL_TLS_CA;
 use address::{credential_in, redacted};
 
@@ -125,11 +126,16 @@ pub struct NatsBackend {
     /// the broker has them ([`Backend::subscribed`]).
     pending: Arc<tokio::sync::watch::Sender<usize>>,
 
-    /// The subscriptions asked for that were not made: the broker refused
-    /// one, or its task never ran. None is ever made later, so a backend
-    /// with any is never [`Backend::subscribed`] (stage T's review,
-    /// finding 5).
+    /// The subscriptions asked for whose task never ran, or whose client
+    /// was gone: the client library never had them, so it never sends
+    /// them, on this connection or the next, and a backend with any is
+    /// never [`Backend::subscribed`] (stage T's review, finding 5).
     unmade: Arc<AtomicU64>,
+
+    /// The subscriptions a server of the broker refused, counted on the
+    /// connection each refusal was said on: sent again on the next, where
+    /// a server holding the grants takes them (`nats/refused.rs`).
+    refused: Arc<refused::Refused>,
 
     /// What this member has left to its group's other members
     /// ([`Backend::withdraw`]); every offer and shared subscription
@@ -144,9 +150,10 @@ pub struct NatsBackend {
     owned: owned::Owned,
 }
 
-/// One subscription being made at the broker, counted until it is made --
-/// or counted unmade, where the broker refused it or its task was dropped
-/// unrun.
+/// One subscription being made at the broker, counted until the client
+/// library has it -- or counted unmade for good, where its task was dropped
+/// unrun or the client was gone. One a server refuses is not counted here:
+/// the library has it, and its refusal is counted on its connection.
 struct Subscribing {
     pending: Arc<tokio::sync::watch::Sender<usize>>,
     unmade: Arc<AtomicU64>,
@@ -253,22 +260,28 @@ impl NatsBackend {
         let listening = Arc::new(Listening::default());
         let dropped = Arc::new(AtomicU64::new(0));
         let unmade = Arc::new(AtomicU64::new(0));
+        let refused = Arc::new(refused::Refused::default());
         let options = options.event_callback({
             let (listening, dropped) = (Arc::clone(&listening), Arc::clone(&dropped));
-            let unmade = Arc::clone(&unmade);
+            let refused = Arc::clone(&refused);
             move |event| {
                 let (listening, dropped) = (Arc::clone(&listening), Arc::clone(&dropped));
-                let unmade = Arc::clone(&unmade);
+                let refused = Arc::clone(&refused);
                 async move {
                     // A subscription the server refused -- this member's
                     // login may not subscribe there -- is said so here, and
-                    // nowhere else: counted, so the member never says it
-                    // serves a topic the broker does not hold for it.
-                    if let async_nats::Event::ServerError(error) = &event {
-                        if refused_a_subscription(error) {
-                            unmade.fetch_add(1, Ordering::SeqCst);
+                    // nowhere else: counted on this connection, so the
+                    // member never says it serves a topic the broker does
+                    // not hold for it.
+                    match &event {
+                        async_nats::Event::ServerError(error) if refused_a_subscription(error) => {
+                            refused.said();
                             tracing::error!(%error, "the broker refused a subscription");
                         }
+                        async_nats::Event::Connected | async_nats::Event::Disconnected => {
+                            refused.renewed();
+                        }
+                        _ => {}
                     }
                     if matches!(event, async_nats::Event::Disconnected) {
                         let lost = listening.lost();
@@ -289,6 +302,7 @@ impl NatsBackend {
                 topic: redacted(url),
                 detail: failed.to_string(),
             })?;
+        refused.of(client.statistics());
         let heartbeat = tokio::spawn(heartbeat(client.clone())).abort_handle();
 
         let (outbox, mut sending) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
@@ -310,6 +324,7 @@ impl NatsBackend {
             listening,
             pending: Arc::new(tokio::sync::watch::channel(0).0),
             unmade,
+            refused,
             withdrawn: Arc::new(tokio::sync::watch::channel(None).0),
             url: url.to_string(),
             owned: owned::Owned::new(url),
@@ -327,6 +342,13 @@ impl NatsBackend {
                 topic: "the broker".into(),
                 detail: failed.to_string(),
             })
+    }
+
+    /// The connections it has made, by the client library's count, and the
+    /// name of the server the last was made at.
+    pub fn connection(&self) -> (u64, String) {
+        let made = self.client.statistics().connects.load(Ordering::Relaxed);
+        (made, self.client.server_info().server_name)
     }
 
     /// A client of its own on the broker the URL names, with its credential,
@@ -706,10 +728,15 @@ impl Backend for NatsBackend {
     /// Every subscription asked for so far made at the broker, and every
     /// server of the broker shown to hold them.
     ///
-    /// **Made.** Each is sent on this connection in order. One the broker
-    /// refused, or whose task never ran, is never made later: with any, this
-    /// is refused for good, and the member never says it serves (stage T's
-    /// review, finding 5).
+    /// **Made.** Each is sent on this connection in order. One whose task
+    /// never ran is never sent: with any, this is refused for good (stage
+    /// T's review, finding 5). One a server refused is refused on that
+    /// connection: with any refused on the connection asked on, this is
+    /// refused, and the member does not say it serves. The client sends
+    /// every subscription again on each connection it makes, so on one to
+    /// a server that holds the grants none is refused and this returns,
+    /// with no restart (`nats/refused.rs`, which also states what is not
+    /// covered: a grant widened on a connection that stays).
     ///
     /// **Held by the server it is connected to.** A message of this
     /// client's own, published after them to a subject subscribed after
@@ -742,6 +769,7 @@ impl Backend for NatsBackend {
                 .await
                 .map_err(|_| unsettled("its subscriptions were not made in time".into()))?
                 .map_err(|_| unsettled("the connection is gone".into()))?;
+            let connection = self.refused.connection();
             let inbox = self.client.new_inbox();
             let mut back = self
                 .client
@@ -775,8 +803,22 @@ impl Backend for NatsBackend {
             let unmade = self.unmade.load(Ordering::SeqCst);
             if unmade > 0 {
                 return Err(unsettled(format!(
-                    "{unmade} of its subscriptions could not be made at the broker, and are \
-                     never made later: this member does not serve"
+                    "{unmade} of its subscriptions were never sent to the broker, and are \
+                     never sent later: this member does not serve"
+                )));
+            }
+            // Judged on one connection: what was heard back above went
+            // through the server the refusals counted are of.
+            if self.refused.connection() != connection {
+                return Err(unsettled(
+                    "its connection to the broker was made again while it was asked".into(),
+                ));
+            }
+            let refused = self.refused.on(connection);
+            if refused > 0 {
+                return Err(unsettled(format!(
+                    "the broker refused {refused} of its subscriptions on this connection; it \
+                     serves once the broker holds them"
                 )));
             }
             self.held_by_every_server(&inbox, &mut back).await
