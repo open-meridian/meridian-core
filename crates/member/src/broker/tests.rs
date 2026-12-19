@@ -656,6 +656,8 @@ fn only_the_dashboards_credential_may_publish_an_access_change() {
             "first-run",
             "instrument",
             "analytics",
+            // Contract 32, row 15: the broker's own report credential.
+            "broker",
             "runtime",
             "every-role-1",
             "dashboard-1",

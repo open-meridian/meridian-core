@@ -1022,6 +1022,28 @@ pub struct CreatePluginReply {
     #[prost(bool, tag = "3")]
     pub ran_shared: bool,
 }
+/// W8.3: the conductor asks the launcher which workloads it
+/// launched, to compare them with the launches it recorded and report both
+/// differences. Nothing is adopted and no member holds the comparison.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListLaunchedWorkloadsRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListLaunchedWorkloadsReply {
+    /// Every workload the launcher finds marked as launched, bounded by the
+    /// instances launched.
+    #[prost(message, repeated, tag = "1")]
+    pub workloads: ::prost::alloc::vec::Vec<LaunchedWorkload>,
+}
+/// A workload the launcher launched, by the labels its launch wrote.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LaunchedWorkload {
+    #[prost(string, tag = "1")]
+    pub instance: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub launch_id: ::prost::alloc::string::String,
+    #[prost(int64, tag = "3")]
+    pub created_at_ns: i64,
+}
 /// A deployment admin allows an edge instance an archive, or changes its
 /// bound, from its Manage page; the conductor records it and restarts the
 /// instance through CreatePlugin carrying it.
@@ -3797,6 +3819,27 @@ pub struct ListInstrumentsReply {
     #[prost(string, tag = "2")]
     pub next_cursor: ::prost::alloc::string::String,
 }
+/// W3.34 (a preview): a plugin finds the deployment's instrument
+/// records by what a person typed -- an identifier's value of any scheme, or
+/// words of a name -- in the deployment's own instrument store, never the
+/// platform master's.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FindInstrumentsRequest {
+    /// What was typed; never empty.
+    #[prost(string, tag = "1")]
+    pub query: ::prost::alloc::string::String,
+    /// The most records answered: 1 to 25, 0 for 25.
+    #[prost(int32, tag = "2")]
+    pub limit: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct FindInstrumentsReply {
+    #[prost(message, repeated, tag = "1")]
+    pub instruments: ::prost::alloc::vec::Vec<InstrumentRecord>,
+    /// More records matched than `limit` let the reply hold.
+    #[prost(bool, tag = "2")]
+    pub truncated: bool,
+}
 /// W1.6. Any identifier value, of any scheme, or a name; resolved as of a date.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SearchInstrumentsRequest {
@@ -4221,6 +4264,17 @@ pub struct MissingInstrumentDetectedEvent {
     #[prost(message, optional, tag = "10")]
     pub asset_class_as_reported: ::core::option::Option<::meridian_pb::v1::AsReported>,
 }
+/// A plugin's sidecar asks the instrument store to keep a resolution it
+/// missed, and publishes the event only after the store
+/// answers recorded or already recorded. The instance is the envelope's
+/// verified sender, never the payload's.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RecordMissingInstrumentRequest {
+    #[prost(message, optional, tag = "1")]
+    pub miss: ::core::option::Option<MissingInstrumentDetectedEvent>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RecordMissingInstrumentReply {}
 /// Reply to a pull of one instrument from the central authority.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PullInstrumentReply {
@@ -4242,6 +4296,16 @@ pub struct PullInstrumentReply {
     #[prost(string, tag = "3")]
     pub for_instrument_id: ::prost::alloc::string::String,
 }
+/// The conductor asks the instrument store to keep the platform's answer to a
+/// pull, in place of publishing instrument-pulled: answered
+/// after commit, so a lost answer is asked again and kept once.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RecordPulledInstrumentRequest {
+    #[prost(message, optional, tag = "1")]
+    pub answer: ::core::option::Option<PullInstrumentReply>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RecordPulledInstrumentReply {}
 /// Reply to a pull resolving identifiers against the central authority.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PullIdentifierReply {
@@ -4819,6 +4883,11 @@ pub struct AskPlatformForInstrumentReply {
     /// Contract v24 (W3.4): the platform's reply to match_or_mint.
     #[prost(message, optional, tag = "5")]
     pub match_or_mint_answer: ::core::option::Option<EscalateInstrumentReply>,
+    /// The venues the platform's answer names, each the venue
+    /// master's record, kept by the asker where the instrument store is the
+    /// asker (W3.5), as PullInstrumentReply.venues.
+    #[prost(message, repeated, tag = "6")]
+    pub venues: ::prost::alloc::vec::Vec<VenueRecord>,
 }
 /// A venue's trading sessions (contract v27; W1.20, W3.19; ruling 419): the
 /// minimal kind staleness needs, sessions a day in local time.
@@ -8583,6 +8652,17 @@ pub struct SyncStatusEvent {
     #[prost(string, tag = "11")]
     pub history_from: ::prost::alloc::string::String,
 }
+/// A custody plugin's sidecar asks the street to keep a sync status (contract
+/// 32, R2), and publishes the event only after the street answers recorded or
+/// already recorded. The instance is the envelope's verified sender, never
+/// the payload's.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RecordSyncStatusRequest {
+    #[prost(message, optional, tag = "1")]
+    pub status: ::core::option::Option<SyncStatusEvent>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RecordSyncStatusReply {}
 /// Open one statement: the connector's snapshot of one account, at one moment.
 ///
 /// A statement is the connector's, not the venue's: none of the eight venues
@@ -9490,6 +9570,17 @@ pub struct ExternalAccountsEvent {
     #[prost(message, repeated, tag = "1")]
     pub accounts: ::prost::alloc::vec::Vec<ExternalAccount>,
 }
+/// A custody plugin's sidecar asks the conductor to keep the accounts its
+/// connection reaches, and publishes the event only after
+/// the conductor answers recorded or already recorded. The instance is the
+/// envelope's verified sender, never the payload's.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RecordExternalAccountsRequest {
+    #[prost(message, optional, tag = "1")]
+    pub accounts: ::core::option::Option<ExternalAccountsEvent>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RecordExternalAccountsReply {}
 /// One account a connection reaches, as the custodian presents it.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ExternalAccount {
@@ -11632,8 +11723,10 @@ pub struct Placement {
     pub person_roles: ::core::option::Option<PersonRoles>,
     #[prost(message, repeated, tag = "21")]
     pub checks: ::prost::alloc::vec::Vec<Check>,
-    /// On a rejection: its reason, and the venue's as reported only beside
-    /// REJECTION_REASON_VENUE_REJECTED.
+    /// On a rejection: its reason, and the venue's as reported beside
+    /// REJECTION_REASON_VENUE_REJECTED, or beside another reason where the
+    /// plugin maps the venue's code to it, under AsReported.scheme naming the
+    /// plugin's own code set.
     #[prost(enumeration = "RejectionReason", tag = "22")]
     pub rejection_reason: i32,
     #[prost(message, optional, tag = "23")]
@@ -12305,6 +12398,11 @@ pub struct RecordOrderRequest {
     /// INTERIM(v35): no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
     #[prost(string, tag = "13")]
     pub idempotency_key: ::prost::alloc::string::String,
+    /// An FX order's quote currency, by its cash instrument's ID,
+    /// checked as ProposeOrderRequest's is. Empty keeps the behaviour before
+    /// it.
+    #[prost(string, tag = "14")]
+    pub quote_currency_instrument_id: ::prost::alloc::string::String,
 }
 /// W11.3.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -12521,6 +12619,10 @@ pub struct ReportPlacementRequest {
     pub routed_at_ns: i64,
     #[prost(enumeration = "TimePrecision", tag = "5")]
     pub routed_precision: i32,
+    /// On a rejection: its reason, and the venue's as reported beside
+    /// REJECTION_REASON_VENUE_REJECTED, or beside another reason where the
+    /// plugin maps the venue's code to it, under AsReported.scheme naming the
+    /// plugin's own code set.
     #[prost(enumeration = "RejectionReason", tag = "6")]
     pub rejection_reason: i32,
     #[prost(message, optional, tag = "7")]
@@ -17579,6 +17681,11 @@ pub struct Rate {
     pub transaction_count: ::core::option::Option<u64>,
     #[prost(message, repeated, tag = "10")]
     pub percentiles: ::prost::alloc::vec::Vec<RatePercentile>,
+    /// Who published the rate, as the source states it; empty
+    /// means the dataset's vendor published it, and is not refused. Not the
+    /// rate's administrator, and not in the row key.
+    #[prost(string, tag = "11")]
+    pub published_by: ::prost::alloc::string::String,
 }
 /// One percentile of a rate's distribution, as the source states it.
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -18635,6 +18742,37 @@ pub struct ListDatasetsReply {
     /// To the dashboard every entitlement; to a plugin, its own.
     #[prost(message, repeated, tag = "3")]
     pub entitlements: ::prost::alloc::vec::Vec<DatasetEntitlement>,
+}
+/// W10.9: the subjects a dataset holds, a page at a time after a
+/// subject cursor, with the data types held for each. No totals. A pull
+/// dataset can serve a subject not listed; a row of several subjects is held
+/// under its first.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListDatasetSubjectsRequest {
+    #[prost(string, tag = "1")]
+    pub dataset: ::prost::alloc::string::String,
+    /// next_cursor from the page before; empty for the first page.
+    #[prost(string, tag = "2")]
+    pub cursor: ::prost::alloc::string::String,
+    /// 1 to 500; 0 for 500.
+    #[prost(uint32, tag = "3")]
+    pub limit: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListDatasetSubjectsReply {
+    #[prost(message, repeated, tag = "1")]
+    pub subjects: ::prost::alloc::vec::Vec<DatasetSubject>,
+    /// Where the next page starts; empty on the last page.
+    #[prost(string, tag = "2")]
+    pub next_cursor: ::prost::alloc::string::String,
+}
+/// A subject a dataset holds, and the data types held for it.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DatasetSubject {
+    #[prost(message, optional, tag = "1")]
+    pub subject: ::core::option::Option<SubjectRef>,
+    #[prost(string, repeated, tag = "2")]
+    pub data_types: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// One read-only query over one of the lake's kinds, within the asking
 /// instance's entitlements and its roles' kinds, capped in rows and columns.
@@ -20808,6 +20946,12 @@ pub enum UnansweredReason {
     /// invalid: left out, never fallen back to, named so a reader can tell it from
     /// silence (ruling 619 (1)).
     Quarantined = 8,
+    /// Nothing recorded for the subject, and the dataset's source
+    /// was not asked; it is asked when a plugin reads it.
+    NotAsked = 9,
+    /// Not asked; another dataset was asked first, under the read's
+    /// priority.
+    AskedAnotherDataset = 10,
 }
 impl UnansweredReason {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -20825,6 +20969,8 @@ impl UnansweredReason {
             Self::BeyondHistory => "UNANSWERED_REASON_BEYOND_HISTORY",
             Self::NotKept => "UNANSWERED_REASON_NOT_KEPT",
             Self::Quarantined => "UNANSWERED_REASON_QUARANTINED",
+            Self::NotAsked => "UNANSWERED_REASON_NOT_ASKED",
+            Self::AskedAnotherDataset => "UNANSWERED_REASON_ASKED_ANOTHER_DATASET",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -20839,6 +20985,8 @@ impl UnansweredReason {
             "UNANSWERED_REASON_BEYOND_HISTORY" => Some(Self::BeyondHistory),
             "UNANSWERED_REASON_NOT_KEPT" => Some(Self::NotKept),
             "UNANSWERED_REASON_QUARANTINED" => Some(Self::Quarantined),
+            "UNANSWERED_REASON_NOT_ASKED" => Some(Self::NotAsked),
+            "UNANSWERED_REASON_ASKED_ANOTHER_DATASET" => Some(Self::AskedAnotherDataset),
             _ => None,
         }
     }
@@ -20898,6 +21046,12 @@ pub enum StatisticKind {
     /// All shares reported to that facility on the date, the same file's total
     /// (ruling 593).
     TotalVolume = 5,
+    /// Shares held short at the settlement date the source
+    /// states, as reported to it (FINRA's short interest, by settlement date).
+    ShortInterest = 6,
+    /// Shares failed to deliver on the settlement date, as the
+    /// source states them (the SEC's fails-to-deliver data).
+    FailsToDeliver = 7,
 }
 impl StatisticKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -20912,6 +21066,8 @@ impl StatisticKind {
             Self::BlockVolume => "STATISTIC_KIND_BLOCK_VOLUME",
             Self::ShortVolume => "STATISTIC_KIND_SHORT_VOLUME",
             Self::TotalVolume => "STATISTIC_KIND_TOTAL_VOLUME",
+            Self::ShortInterest => "STATISTIC_KIND_SHORT_INTEREST",
+            Self::FailsToDeliver => "STATISTIC_KIND_FAILS_TO_DELIVER",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -20923,6 +21079,8 @@ impl StatisticKind {
             "STATISTIC_KIND_BLOCK_VOLUME" => Some(Self::BlockVolume),
             "STATISTIC_KIND_SHORT_VOLUME" => Some(Self::ShortVolume),
             "STATISTIC_KIND_TOTAL_VOLUME" => Some(Self::TotalVolume),
+            "STATISTIC_KIND_SHORT_INTEREST" => Some(Self::ShortInterest),
+            "STATISTIC_KIND_FAILS_TO_DELIVER" => Some(Self::FailsToDeliver),
             _ => None,
         }
     }
@@ -21833,6 +21991,16 @@ pub struct SignInRecord {
     #[prost(int64, tag = "4")]
     pub signed_in_at_ns: i64,
 }
+/// The dashboard asks the conductor to keep a sign-in, in
+/// place of publishing person-signed-in: answered after commit, so a lost
+/// answer is asked again and the sign-in is kept once.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RecordSignInRequest {
+    #[prost(message, optional, tag = "1")]
+    pub record: ::core::option::Option<SignInRecord>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RecordSignInReply {}
 /// The dashboard's refresh of everything it evaluates access from, at least
 /// every 30 seconds (decisions/015).
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
@@ -22087,6 +22255,18 @@ pub struct ListAccessChangesReply {
     /// Where the next page starts; empty on the last page.
     #[prost(string, tag = "2")]
     pub next_cursor: ::prost::alloc::string::String,
+}
+/// Published by the conductor after each committed transaction of the access
+/// records: it carries no rows. A dashboard replica that hears
+/// it reads the access records again; one that misses it reads them at its
+/// next interval.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct AccessChangedEvent {
+    /// The configuration store's change sequence the transaction committed at.
+    #[prost(uint64, tag = "1")]
+    pub sequence: u64,
+    #[prost(int64, tag = "2")]
+    pub committed_at_ns: i64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -24801,6 +24981,17 @@ pub struct VenueCatalogueEvent {
     #[prost(string, tag = "2")]
     pub publisher_instance_id: ::prost::alloc::string::String,
 }
+/// A connectivity plugin's sidecar asks the conductor to keep its venue
+/// catalogue, and publishes the event only after the
+/// conductor answers recorded or already recorded. The instance is the
+/// envelope's verified sender, never the payload's.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RecordVenueCatalogueRequest {
+    #[prost(message, optional, tag = "1")]
+    pub catalogue: ::core::option::Option<VenueCatalogueEvent>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct RecordVenueCatalogueReply {}
 /// W11.20. The latest per venue account code; a code the plugin has not
 /// published is answered empty, not refused.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -25821,6 +26012,12 @@ pub struct OwnerMapEntry {
     /// The ownership record's change sequence the map had reached.
     #[prost(uint64, tag = "8")]
     pub map_position: u64,
+    /// The owner segment a read without the writer's own acts is addressed to
+    /// (`r<n>`): `\[a-z0-9-\]`, at most 32 characters. Empty where the entry
+    /// names none, and the asker then addresses the owner segment. Never
+    /// derived from the owner segment by an asker.
+    #[prost(string, tag = "9")]
+    pub read_segment: ::prost::alloc::string::String,
 }
 /// The owner map, read from the conductor by an asker with no login to the
 /// control database: the entries changed after a position, one item's entry

@@ -185,6 +185,7 @@ async fn harness(deployment_admin: bool) -> Harness {
                 loopback_port: plugin_port.into(),
                 title: "Operations".into(),
                 pages: vec![],
+                ..Default::default()
             }),
             tools: vec![
                 // Preparable (contract v20): its check is the plugin's read.

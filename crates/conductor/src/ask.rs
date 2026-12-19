@@ -340,6 +340,7 @@ impl Conductor {
                 instrument: None,
                 detail: "the record carries no open identifier to ask by".into(),
                 match_or_mint_answer: None,
+                venues: Vec::new(),
             };
         }
         let now_ns = self.clock.now_ns();
@@ -366,6 +367,7 @@ impl Conductor {
                     instrument: None,
                     detail: "the platform holds no record by these identifiers".into(),
                     match_or_mint_answer: None,
+                    venues: Vec::new(),
                 }
             }
             Ok(Ok(Some(record))) => record,
@@ -399,6 +401,7 @@ impl Conductor {
             instrument: Some(record),
             detail: String::new(),
             match_or_mint_answer: None,
+            venues: Vec::new(),
         }
     }
 }
@@ -427,6 +430,7 @@ impl Conductor {
                 instrument: None,
                 detail: "nothing on the licence list to look for".into(),
                 match_or_mint_answer: None,
+                venues: Vec::new(),
             };
         }
         let asking = meridian_domain::v1::EscalateInstrumentRequest {
@@ -473,6 +477,7 @@ impl Conductor {
                 String::new()
             },
             match_or_mint_answer: Some(answer),
+            venues: Vec::new(),
         }
     }
 }
@@ -520,6 +525,7 @@ fn unreachable(detail: String) -> AskPlatformForInstrumentReply {
         instrument: None,
         detail,
         match_or_mint_answer: None,
+        venues: Vec::new(),
     }
 }
 

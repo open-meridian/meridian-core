@@ -256,6 +256,7 @@ async fn harness() -> Harness {
                 loopback_port: plugin_port.into(),
                 title: "Operations".into(),
                 pages: vec![],
+                ..Default::default()
             }),
             tools: vec![
                 tool(
