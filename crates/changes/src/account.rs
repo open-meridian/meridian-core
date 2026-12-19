@@ -102,10 +102,10 @@ pub fn place(
         .and_then(|row| row.try_get::<_, String>(0))
         .map_err(|failed| match failed.as_db_error() {
             Some(db) if db.message().starts_with(PLACEMENT_REFUSED) => db.message().to_string(),
-            _ => format!(
+            _ => crate::seat::silent_where_cancelled(format!(
                 "the first placement of account {account} (SELECT ownership_place_account): {}",
                 said(&failed)
-            ),
+            )),
         })
 }
 
@@ -116,9 +116,9 @@ pub fn now(client: &mut postgres::Client, account: &str) -> Result<Option<String
         .query_one("SELECT ownership_account_now($1)", &[&account])
         .and_then(|row| row.try_get::<_, Option<String>>(0))
         .map_err(|failed| {
-            format!(
+            crate::seat::silent_where_cancelled(format!(
                 "the read of account {account}'s partition (SELECT ownership_account_now): {}",
                 said(&failed)
-            )
+            ))
         })
 }

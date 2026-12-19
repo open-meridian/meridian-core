@@ -313,3 +313,33 @@ fn the_check_refuses_an_account_in_a_partition_no_database_seeded() {
     assignment::seed(&mut record, &item("bor", "P7"), 0, 0, 2).unwrap();
     meridian_changes::seat::check_seed(&mut record, "bor").expect("every partition seeded");
 }
+
+/// T12 (M2 6.1, 4.5; rows part 3b): a first placement, and the read on a
+/// miss, whose statement on the record runs past its timeout are refused
+/// naming the control database, as a take is: no first placement can
+/// happen until it answers. Before, they were refused as any failed
+/// statement, the control database not named.
+#[test]
+fn a_placement_and_a_miss_on_a_silent_record_name_the_control_database() {
+    use meridian_changes::account;
+    use meridian_changes::seat::CONTROL_SILENT;
+    let (url, _store) = store_at("own_account_silent");
+    let mut record = client(&url);
+    book_partitions(&mut record, &["P0"]);
+    let mut bounded = client(&url);
+    bounded
+        .batch_execute("SET statement_timeout = 300")
+        .unwrap();
+    record
+        .batch_execute("BEGIN; LOCK TABLE ownership_account IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let placed = account::place(&mut bounded, "ACC-silent", "P0").expect_err("the record silent");
+    assert!(placed.contains(CONTROL_SILENT), "{placed}");
+    let read = account::now(&mut bounded, "ACC-silent").expect_err("the record silent");
+    assert!(read.contains(CONTROL_SILENT), "{read}");
+    record.batch_execute("ROLLBACK").unwrap();
+    assert_eq!(
+        account::place(&mut bounded, "ACC-silent", "P0").unwrap(),
+        "P0"
+    );
+}

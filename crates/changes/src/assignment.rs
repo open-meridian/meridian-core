@@ -80,7 +80,9 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
                FROM ownership_item_now($1, $2)",
             &[&item.store, &item.item],
         )
-        .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
+        .map_err(|failed| {
+            crate::seat::silent_where_cancelled(format!("{READ}: {}", said(&failed)))
+        })?;
     let read = || -> Result<Option<Assigned>, postgres::Error> {
         let Some(group) = row.try_get::<_, Option<i32>>(0)? else {
             return Ok(None);

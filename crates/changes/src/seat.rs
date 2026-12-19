@@ -409,6 +409,18 @@ pub fn silent(failed: &str) -> String {
     format!("{CONTROL_SILENT}: {failed}")
 }
 
+/// `failed`, an act's statement on the record, named as the control
+/// database's silence where it ran past its timeout ([`silent`]), and as
+/// it is otherwise: a first placement's, a read on a miss's (M2 6.1, 4.5;
+/// T12).
+pub fn silent_where_cancelled(failed: String) -> String {
+    if failed.contains(crate::serving::CANCELLED) && !failed.contains(CONTROL_SILENT) {
+        silent(&failed)
+    } else {
+        failed
+    }
+}
+
 /// Seed `seat`'s epoch from `epoch`, the greatest head epoch its store
 /// found for that writer group in any of its databases (M2 2.5): the count
 /// recorded, the seat's epoch raised to it where below, its holder kept,
