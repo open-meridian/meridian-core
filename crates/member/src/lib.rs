@@ -2628,7 +2628,7 @@ mod tests {
     /// said as that, by the wait and by the migration's.
     #[test]
     fn a_database_whose_name_cannot_be_looked_up_is_waited_for_saying_so() {
-        let url = "postgres://meridian@no-such-host.invalid:5432/meridian";
+        let url = "postgres://meridian@no-such-host..invalid:5432/meridian";
         for (asked, waits) in [
             ("database_answers", super::database_answers(url)),
             (
@@ -2783,7 +2783,7 @@ mod tests {
              given up on"
         );
         let said = super::grant_serving(
-            "postgres://migrator@no-such-host.invalid:5432/meridian",
+            "postgres://migrator@no-such-host..invalid:5432/meridian",
             serving,
         )
         .unwrap_err();
