@@ -1177,6 +1177,7 @@ impl NatsBackend {
         let served_on = crate::routing::served_subject(topic, owner);
         let owner = owner.to_string();
         let sender = self.owned.sender_now();
+        let bound = self.owned.bound();
         let group = group.to_string();
         let subscribing = Subscribing::begun(&self.pending, &self.unmade);
         let mut withdrawing = self.withdrawn.subscribe();
@@ -1239,7 +1240,6 @@ impl NatsBackend {
                 // The sender check (M5 3.4, steps 1, 3 and 4), before anything
                 // else is done with the request: who asked is what its subject
                 // says, and its answer goes to that credential's own inbox.
-                let bound = owned::bound(&sender.read().expect("sender poisoned"));
                 let asked_by = match crate::sender::check(
                     message.subject.as_str(),
                     &subject,
