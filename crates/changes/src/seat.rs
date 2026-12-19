@@ -279,6 +279,28 @@ fn taking(
     why: &str,
     again: Option<u64>,
 ) -> Result<Taken, NotTaken> {
+    taking_on(open, seat, holder, why, again).map_err(|failed| match failed {
+        // A statement on an open session to the record that ran past its
+        // timeout is the control database not answering too (T12; DL
+        // 2026-12-14, "RULING (A) on v32-b1-rows-part3a's questions"):
+        // named as a session not opened is. A refusal stays one: the
+        // record answered it.
+        NotTaken::Failed(words)
+            if words.contains(crate::serving::CANCELLED) && !words.contains(CONTROL_SILENT) =>
+        {
+            NotTaken::Failed(silent(&words))
+        }
+        other => other,
+    })
+}
+
+fn taking_on(
+    open: &dyn Fn() -> Result<postgres::Client, String>,
+    seat: &Seat,
+    holder: &str,
+    why: &str,
+    again: Option<u64>,
+) -> Result<Taken, NotTaken> {
     let mut client = open().map_err(NotTaken::Failed)?;
     let read = now(&mut client, seat).map_err(NotTaken::Failed)?;
     match (again, read.holder.as_deref()) {
@@ -370,8 +392,9 @@ fn taking(
 pub const CONTROL_SILENT: &str = "the control database (the ownership record) does not answer: \
      no seat, shard, item or shape can change until it does; writers keep what they hold";
 
-/// `failed`, a session on the record that could not be opened, named as
-/// the control database's silence (T12).
+/// `failed`, a session on the record that could not be opened, or a
+/// statement on one that ran past its timeout, named as the control
+/// database's silence (T12).
 pub fn silent(failed: &str) -> String {
     format!("{CONTROL_SILENT}: {failed}")
 }

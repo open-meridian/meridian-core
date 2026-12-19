@@ -875,3 +875,81 @@ fn a_take_while_the_control_database_is_silent_is_refused_naming_it() {
         .expect("re-taken from what it held, once the record answers");
     assert!(again > first, "{again:?} after {first:?}");
 }
+
+/// T12 (M2 6.1; DL 2026-12-14, "RULING (A) on v32-b1-rows-part3a's
+/// questions" (2)): a statement on an open session to the record that runs
+/// past its statement timeout is the control database not answering too.
+/// The take is refused with the same words as a session not opened, and
+/// the writer keeps what it holds; once the record answers, it takes.
+#[test]
+fn a_take_whose_statement_on_the_record_times_out_is_refused_naming_the_control_database() {
+    let url = record_at("control_timed_out");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let identity = Planted::at("7350000000000000001/00000001");
+    let planted = identity.clone();
+    let look = Look::at(&url, floor.clone(), "conductor-a".into())
+        .unwrap()
+        .reading_identity(move |_| Ok(planted.0.lock().unwrap().clone()));
+    let at = url.to_string();
+    let seats = Seats::through(
+        Seat {
+            store: "conductor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || {
+            let mut client =
+                postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string())?;
+            // The serving session's bound, made short for the test.
+            client
+                .batch_execute("SET statement_timeout = 500")
+                .map_err(|e| e.to_string())?;
+            Ok(client)
+        },
+        look,
+    );
+    let first = as_a_member(|| seats.take("writer-a", "the writer's lease lapsed"))
+        .expect("taken while the record answers")
+        .token;
+
+    // Another session holds the seat's row: every read of it, FOR SHARE,
+    // waits past the session's bound.
+    let mut holding = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut held = holding.transaction().unwrap();
+    held.execute(
+        "SELECT 1 FROM ownership_seat WHERE store = 'conductor' AND writer_group = 0 FOR UPDATE",
+        &[],
+    )
+    .unwrap();
+    let refusals = [
+        as_a_member(|| {
+            seats
+                .take("writer-b", "the writer's lease lapsed")
+                .map(|_| ())
+        })
+        .expect_err("a failover while the record's statements time out"),
+        as_a_member(|| {
+            seats
+                .take_again("writer-a", "a new database timeline", first.epoch)
+                .map(|_| ())
+        })
+        .expect_err("a re-take while the record's statements time out"),
+    ];
+    held.rollback().unwrap();
+    for refused in refusals {
+        assert!(!refused.refused(), "not the record's refusal: {refused}");
+        let words = refused.to_string();
+        assert!(
+            words.contains(meridian_changes::seat::CONTROL_SILENT),
+            "names the control database: {words}"
+        );
+        assert!(
+            words.contains("statement timeout"),
+            "and what it ran past: {words}"
+        );
+    }
+    let again = as_a_member(|| seats.take_again("writer-a", "a new database timeline", 0))
+        .expect("re-taken from what it held, once the record answers");
+    assert!(again > first, "{again:?} after {first:?}");
+}

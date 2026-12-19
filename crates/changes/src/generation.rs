@@ -209,5 +209,11 @@ pub(crate) fn said(failed: &postgres::Error) -> String {
         said = format!("{said}: {cause}");
         source = cause.source();
     }
+    // A statement that ran past its session's statement timeout carries
+    // the mark every cancelled query's words carry (SQLSTATE 57014): a
+    // take reads it as the control database not answering (T12).
+    if failed.code() == Some(&postgres::error::SqlState::QUERY_CANCELED) {
+        said = format!("{said} {}", crate::serving::CANCELLED);
+    }
     said
 }
