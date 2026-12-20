@@ -687,3 +687,54 @@ fn an_act_needing_an_item_a_move_holds_is_held_then_refused_naming_it() {
     ));
     assert_eq!(stores[0].serves(&partition), Ok(()), "served once opened");
 }
+
+/// The absent-head consensus (DL 2026-12-19), in the book: an act finding
+/// no head row for its partition at its own database makes it there,
+/// empty, under 3.3's making rule (N1), in its own transaction, and
+/// commits; where the database holds a later generation than the writer's,
+/// none is made and the act is refused as fenced. Before, the act was
+/// refused: "the book has no partition".
+#[test]
+fn an_act_finding_no_head_makes_it_empty_at_its_own_database_under_its_generation() {
+    // An account placed in P1, then its database without P1's head: a
+    // database behind the record, which an open cannot tell from a first
+    // placement (the head's row taken out with its references unchecked).
+    let headless = || {
+        let (url, migrated) = isolated();
+        migrated.make_partitions(4).unwrap();
+        let store = Arc::new(PostgresStore::connect(&url, 2).unwrap().with_partitions(4));
+        Store::adopt(store.as_ref()).unwrap();
+        let account = placed_in(store.as_ref(), "P1", 4);
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        admin
+            .batch_execute(
+                "SET session_replication_role = replica;
+                 DELETE FROM book_partition_head WHERE partition = 'P1';
+                 SET session_replication_role = origin;",
+            )
+            .unwrap();
+        assert_eq!(store.tip("P1").unwrap(), None);
+        (url, store, admin, account)
+    };
+    let (url, store, _admin, account) = headless();
+    super::seats::act_once(store.as_ref(), &account).expect("its head made, and the act committed");
+    assert_eq!(head(&url, "P1").3, "open");
+    assert!(
+        store.tip("P1").unwrap().expect("a head").head > 0,
+        "written"
+    );
+    // A later generation in the database than the writer's: none made.
+    let (_url, store, mut admin, account) = headless();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET generation = generation + 1 WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap();
+    let refused = super::seats::act_once(store.as_ref(), &account).expect_err("made below");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+    assert_eq!(store.tip("P1").unwrap(), None, "no head made");
+}

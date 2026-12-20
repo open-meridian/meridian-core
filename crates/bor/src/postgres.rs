@@ -2638,18 +2638,30 @@ impl PostgresStore {
                 // The head under its lock, its epoch the writer's (step 3a), checked
                 // once for the batch (section 6.5): a batch commits only while the
                 // head row's epoch is its own.
-                let held = tx
-                    .query_opt(
+                let read_head = |tx: &mut postgres::Transaction<'_>| {
+                    tx.query_opt(
                         "SELECT sequence, epoch, last_digest, writer_group, generation, state
                    FROM book_partition_head WHERE partition = $1 FOR UPDATE",
                         &[&partition],
                     )
-                    .map_err(whole)?
-                    .ok_or_else(|| {
-                        Unbatched::Whole(StoreError::Unavailable(format!(
-                            "the book has no partition {partition}"
-                        )))
-                    })?;
+                    .map_err(whole)
+                };
+                let held = match read_head(tx)? {
+                    Some(held) => held,
+                    // None at this database: made here, empty, under N1's
+                    // check, in this transaction, nothing read elsewhere
+                    // (DL 2026-12-19, the absent-head consensus); then read
+                    // as any head is.
+                    None => {
+                        self.make_absent_head(tx, partition)
+                            .map_err(Unbatched::Whole)?;
+                        read_head(tx)?.ok_or_else(|| {
+                            Unbatched::Whole(StoreError::Unavailable(format!(
+                                "the book has no partition {partition}"
+                            )))
+                        })?
+                    }
+                };
                 // Another writer group named the partition's owner (step 3d; ruled
                 // 2026-11-14): moved to it, so the batch is handed to it -- read
                 // before the epoch, as a move is never a fence.
@@ -6614,6 +6626,68 @@ impl PostgresStore {
             partition,
             meridian_changes::not_served(partition, meridian_changes::moves::OPENED_NOT_YET),
         );
+    }
+
+    /// `partition`'s head made here, empty, where this database holds none
+    /// and an act needs it (DL 2026-12-19, the absent-head consensus: a
+    /// serve finding no head row at its own database makes it there): one
+    /// of the book's partitions this writer's group owns, at sequence 0,
+    /// named its group, under this writer's token for it, made only at or
+    /// above the greatest generation of this database's heads, compared in
+    /// the statement that makes it (M2 3.3; N1). Nothing is read from
+    /// another database. Made below, refused as fenced, nothing made; a
+    /// partition the book does not have or another group's, refused as
+    /// the book having none.
+    fn make_absent_head(&self, tx: &mut postgres::Transaction<'_>, partition: &str) -> Result<()> {
+        let named =
+            (0..self.partition_count()).any(|n| crate::store::partition_named(n) == partition);
+        if !named || !self.groups.owns(partition) {
+            return Err(StoreError::Unavailable(format!(
+                "the book has no partition {partition}"
+            )));
+        }
+        let token = self.fence.token_of(partition);
+        let made = tx
+            .execute(
+                &format!(
+                    "INSERT INTO book_partition_head (partition, sequence, epoch, origin,
+                                                      writer_group, generation)
+                     SELECT $1::text, 0, $2::bigint, $3::text, $4::integer, $5::integer
+                      WHERE $5::integer >= {}
+                     ON CONFLICT (partition) DO NOTHING",
+                    meridian_changes::captured::greatest_generation_of(BOOK_HEADS)
+                ),
+                &[
+                    &partition,
+                    &(token.epoch as i64),
+                    &meridian_changes::origin(),
+                    &(self.groups.mine() as i32),
+                    &i32::try_from(token.generation).unwrap_or(i32::MAX),
+                ],
+            )
+            .map_err(unavailable)?;
+        if made == 0
+            && tx
+                .query_opt(
+                    "SELECT 1 FROM book_partition_head WHERE partition = $1",
+                    &[&partition],
+                )
+                .map_err(unavailable)?
+                .is_none()
+        {
+            return Err(
+                meridian_changes::captured::made_below(tx, BOOK_HEADS, token)
+                    .map_err(unavailable)?
+                    .into(),
+            );
+        }
+        tracing::info!(
+            partition,
+            generation = token.generation,
+            epoch = token.epoch,
+            "an act found no head of its partition at its own database: made there, empty"
+        );
+        Ok(())
     }
 
     /// The partitions whose head this database holds let go by a move (M2
