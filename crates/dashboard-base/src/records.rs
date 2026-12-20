@@ -21,7 +21,9 @@
 //! announcements says some were lost -- its connection to the broker was
 //! lost and made again, or its queue was full -- and when a subscription
 //! that ended is made again: an announcement made meanwhile was never
-//! heard.
+//! heard. A subscription the broker would not make, or that ended, is said
+//! in the dashboard's health: until it is made, access changes reach this
+//! replica at the 30-second read.
 //!
 //! A read made on a change that finds the records as they were is not a
 //! read tried for what is checked again on each ([`RecordsCache::reads`]):
@@ -76,6 +78,9 @@ pub enum Stale {
 #[derive(Default)]
 pub struct RecordsCache {
     held: Mutex<Option<(AccessRecords, i64)>>,
+    /// Why the store's announcements are not heard, where they are not:
+    /// said in the dashboard's health.
+    unheard: Mutex<Option<String>>,
     /// How many reads have been tried, answered or not: what a response
     /// still open through a plugin's host is checked again on, as the reads
     /// are -- every 30 seconds, and at once on each change that alters the
@@ -95,6 +100,22 @@ impl RecordsCache {
         let differ = held.as_ref().is_none_or(|(before, _)| *before != records);
         *held = Some((records, read_at_ns));
         differ
+    }
+
+    /// The store's announcements are not heard, for `why`: said in health
+    /// until they are again.
+    pub fn not_heard(&self, why: impl Into<String>) {
+        *self.unheard.lock().expect("records lock poisoned") = Some(why.into());
+    }
+
+    /// The store's announcements are heard again.
+    pub fn heard(&self) {
+        *self.unheard.lock().expect("records lock poisoned") = None;
+    }
+
+    /// Why the store's announcements are not heard, or none where they are.
+    pub fn unheard(&self) -> Option<String> {
+        self.unheard.lock().expect("records lock poisoned").clone()
     }
 
     /// What access is evaluated from now, or a refusal naming why not.
@@ -167,7 +188,7 @@ async fn refresh_counting(
     clock: Arc<dyn Clock>,
     lost: impl Fn(&Subscription) -> u64,
 ) {
-    let mut changed = Some(subscribe(&bus));
+    let mut changed = Some(subscribe(&bus, &cache));
     // What the subscription had lost when last looked at.
     let mut losses = changed.as_ref().map(&lost).unwrap_or_default();
     let mut every = tokio::time::interval(Duration::from_nanos(TICK_NS as u64));
@@ -202,6 +223,10 @@ async fn refresh_counting(
                         "the configuration store's changes are no longer heard; subscribing again"
                     );
                 }
+                cache.not_heard(
+                    "the configuration store's announcements are not heard (its subscription \
+                     ended): access changes reach this replica at the 30-second read",
+                );
                 changed = None;
                 (false, false, false)
             }
@@ -228,7 +253,7 @@ async fn refresh_counting(
                 // since what was announced meanwhile was never heard.
                 let missed = match changed.as_ref() {
                     None if ended <= 1 || every_30_seconds => {
-                        let made = subscribe(&bus);
+                        let made = subscribe(&bus, &cache);
                         losses = lost(&made);
                         changed = Some(made);
                         true
@@ -267,9 +292,29 @@ async fn refresh_counting(
     }
 }
 
-/// The store's announcements, subscribed to.
-fn subscribe(bus: &Bus) -> Subscription {
-    bus.subscribe_every(ACCESS_CHANGED)
+/// The store's announcements, subscribed to; and whether the bus holds the
+/// subscription, said in health where it does not (a broker that refused
+/// it), from a task of its own.
+fn subscribe(bus: &Arc<Bus>, cache: &Arc<RecordsCache>) -> Subscription {
+    let changed = bus.subscribe_every(ACCESS_CHANGED);
+    let (bus, cache) = (Arc::clone(bus), Arc::clone(cache));
+    tokio::spawn(async move {
+        match bus.subscribed().await {
+            Ok(()) => cache.heard(),
+            Err(failed) => {
+                tracing::error!(
+                    %failed,
+                    "the configuration store's announcements are not heard: access changes \
+                     reach this replica at the 30-second read"
+                );
+                cache.not_heard(format!(
+                    "the configuration store's announcements are not heard ({failed}): access \
+                     changes reach this replica at the 30-second read"
+                ));
+            }
+        }
+    });
+    changed
 }
 
 enum Came {
@@ -631,6 +676,18 @@ mod tests {
         conductor.withdraw(false);
         within("the withdrawal", Duration::from_secs(2), || !holds(&cache)).await;
         assert!(reads.has_changed().unwrap(), "a read that changed them is");
+    }
+
+    /// The review of C1 part 3, M2: why the store's announcements are not
+    /// heard is held until they are again.
+    #[test]
+    fn announcements_not_heard_are_held_until_heard_again() {
+        let cache = RecordsCache::default();
+        assert_eq!(cache.unheard(), None);
+        cache.not_heard("refused");
+        assert_eq!(cache.unheard().as_deref(), Some("refused"));
+        cache.heard();
+        assert_eq!(cache.unheard(), None);
     }
 
     #[test]
