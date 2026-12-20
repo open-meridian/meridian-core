@@ -501,11 +501,17 @@ fn insert_step(client: &mut impl postgres::GenericClient, step: &Step) -> Result
     Ok(())
 }
 
+/// Each takes its person's next number as it is inserted (migration 21's
+/// trigger), holding that person's head row until the transaction ends: in
+/// the people's order, so two transactions telling the same people take
+/// their heads in one order and never deadlock on them.
 fn insert_notices(
     client: &mut impl postgres::GenericClient,
     notices: &[PreparedNotice],
 ) -> Result<(), String> {
-    for notice in notices {
+    let mut in_order: Vec<&PreparedNotice> = notices.iter().collect();
+    in_order.sort_by(|a, b| a.subject.cmp(&b.subject));
+    for notice in in_order {
         client
             .execute(
                 "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, prepared_call_id, kind,

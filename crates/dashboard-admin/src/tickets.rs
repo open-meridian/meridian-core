@@ -2008,25 +2008,60 @@ pub async fn work(
 
 // ── ReadInbox, MarkNoticesRead (W6.24) ───────────────────────────────────────
 
+/// What is new in a person's inbox for one reader, by kind: every kind is
+/// numbered in the person's one sequence and read after one place (the
+/// dashboard event stream spec, ruling 3).
+#[derive(Debug, Default)]
+pub struct Inbox {
+    /// A ticket's notices, cut to the tickets the reader may see, each with
+    /// its ticket as it stands.
+    pub tickets: Vec<(Notice, Ticket)>,
+    /// A service account's, to its owner.
+    pub service_accounts: Vec<crate::service_accounts::store::Notice>,
+    /// A prepared change's.
+    pub prepared: Vec<crate::prepared::store::PreparedNotice>,
+    /// A latency or backlog episode's, a component's or a plugin's health,
+    /// a dataset's gap.
+    pub episodes: Vec<crate::latency::notices::Notice>,
+}
+
+impl Inbox {
+    /// As `dashboard__read_inbox` and the Inbox page's JSON answer it.
+    pub fn json(&self) -> Value {
+        json!({
+            "notices": self.tickets.iter().map(|(n, t)| notice_json(n, Some(t), true)).collect::<Vec<_>>(),
+            "service_account_notices": self.service_accounts.iter().map(crate::service_accounts::notice_json).collect::<Vec<_>>(),
+            "prepared_notices": self.prepared.iter().map(crate::prepared::notice_json).collect::<Vec<_>>(),
+            "latency_notices": self.episodes.iter().map(crate::latency::notices::json).collect::<Vec<_>>(),
+        })
+    }
+}
+
 /// What is new in a person's inbox for one reader -- a delegation, or the
-/// person's pages (`reader` empty) -- cut to the tickets the reader may see,
-/// and the reader's place advanced past it, so each client sees every new
-/// notice once. With each notice, its ticket as it stands.
-pub async fn read_inbox(
-    app: &Admin,
-    reader: &Reader,
-    place: &str,
-) -> Result<Vec<(Notice, Ticket)>, Refused> {
+/// person's pages (`reader` empty) -- of every kind, a ticket's cut to the
+/// tickets the reader may see, and the reader's place advanced past it, so
+/// each client sees every new notice once.
+pub async fn read_inbox(app: &Admin, reader: &Reader, place: &str) -> Result<Inbox, Refused> {
     let (subject, place_of) = (reader.subject.clone(), place.to_string());
     let notices = app
         .tickets
         .blocking(move |store| store::read_new(store, &subject, &place_of, INBOX_PAGE))
         .await?;
     let visible = app.tickets.visible_by_id(reader).await?;
-    Ok(notices
-        .into_iter()
-        .filter_map(|n| visible.get(&n.ticket_id).cloned().map(|t| (n, t)))
-        .collect())
+    let mut inbox = Inbox::default();
+    for notice in notices {
+        match notice {
+            store::InboxNotice::Ticket(n) => {
+                if let Some(t) = visible.get(&n.ticket_id) {
+                    inbox.tickets.push((n, t.clone()));
+                }
+            }
+            store::InboxNotice::ServiceAccount(n) => inbox.service_accounts.push(n),
+            store::InboxNotice::Prepared(n) => inbox.prepared.push(n),
+            store::InboxNotice::Episode(n) => inbox.episodes.push(n),
+        }
+    }
+    Ok(inbox)
 }
 
 /// A person's latest notices, newest first, for their Inbox page.

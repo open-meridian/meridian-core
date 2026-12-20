@@ -149,7 +149,7 @@ dev = ["meridian-budget"]
 [crates.meridian-dashboard-base]
 kind = "component"
 component = "dashboard"
-deps = ["meridian-bus", "meridian-clock", "meridian-domain"]
+deps = ["meridian-bus", "meridian-changes", "meridian-clock", "meridian-domain"]
 relinks = ["meridian-dashboard-bin", "meridian-first-run-bin"]
 
 # Who is signed in, and how: accounts, the directory, OIDC, sessions,

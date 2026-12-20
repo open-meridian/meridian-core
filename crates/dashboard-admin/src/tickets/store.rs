@@ -14,6 +14,34 @@ use std::sync::Mutex;
 use super::{Author, Change, Note, Notice, Provenance, Reference, State, Subject, Ticket};
 use crate::database::{said, Database};
 
+/// One notice in a person's inbox, of whichever kind: every kind is
+/// numbered in the person's one sequence and read after a place (the
+/// dashboard event stream spec, ruling 3; migration 21).
+#[derive(Debug, Clone, PartialEq)]
+pub enum InboxNotice {
+    /// A ticket's.
+    Ticket(Notice),
+    /// A service account's, to its owner: disabled or removed, or one of
+    /// its prepared changes lapsed with it.
+    ServiceAccount(crate::service_accounts::store::Notice),
+    /// A prepared change's, to everyone it is shown to.
+    Prepared(crate::prepared::store::PreparedNotice),
+    /// A latency or backlog episode's, a component's or a plugin's health,
+    /// or a dataset's gap: what the latency notices' store keeps.
+    Episode(crate::latency::notices::Notice),
+}
+
+impl InboxNotice {
+    pub fn notice_id(&self) -> &str {
+        match self {
+            InboxNotice::Ticket(notice) => &notice.notice_id,
+            InboxNotice::ServiceAccount(notice) => &notice.notice_id,
+            InboxNotice::Prepared(notice) => &notice.notice_id,
+            InboxNotice::Episode(notice) => &notice.notice_id,
+        }
+    }
+}
+
 /// What filing a new ticket came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inserted {
@@ -81,17 +109,19 @@ pub trait TicketStore: Send + Sync {
         notices: &[Notice],
     ) -> Result<bool, String>;
 
-    /// A person's notices after `after` -- a number of the person's inbox,
-    /// 0 for all -- in the order they were kept, at most `limit`, each with
-    /// its number. A person's notices are numbered as they are kept, inside
-    /// the keeping transaction, so a number is never kept after a higher one
-    /// (W6.24; review-E F2): never by their IDs, which are minted earlier.
+    /// A person's notices of every kind after `after` -- a number of the
+    /// person's inbox, 0 for all -- in the order they were kept, at most
+    /// `limit`, each with its number. A person's notices are numbered as
+    /// they are kept, inside the keeping transaction, so a number is never
+    /// kept after a higher one (W6.24; review-E F2): never by their IDs,
+    /// which are minted earlier. Held in memory, a ticket's notices alone
+    /// are numbered: the other kinds are kept by their own stores there.
     fn notices(
         &self,
         subject: &str,
         after: i64,
         limit: usize,
-    ) -> Result<Vec<(i64, Notice)>, String>;
+    ) -> Result<Vec<(i64, InboxNotice)>, String>;
 
     /// A person's latest notices, newest first, at most `limit`.
     fn latest_notices(&self, subject: &str, limit: usize) -> Result<Vec<Notice>, String>;
@@ -104,13 +134,18 @@ pub trait TicketStore: Send + Sync {
     /// never back, and the notice ID kept beside it never a lower one.
     fn advance(&self, subject: &str, reader: &str, to: i64, notice_id: &str) -> Result<(), String>;
 
-    /// What is new for one reader, at most `limit`, oldest first, and its
-    /// place moved past it, as one step: the reader's place held from its
-    /// read to its move, so one reader's reads at once -- an agent's two
-    /// calls through one delegation, on two copies of the dashboard --
-    /// return each notice to one of them (the review of v31a-core-1,
-    /// finding 4).
-    fn read_new(&self, subject: &str, reader: &str, limit: usize) -> Result<Vec<Notice>, String>;
+    /// What is new for one reader, of every kind, at most `limit`, oldest
+    /// first, and its place moved past it, as one step: the reader's place
+    /// held from its read to its move, so one reader's reads at once -- an
+    /// agent's two calls through one delegation, on two copies of the
+    /// dashboard -- return each notice to one of them (the review of
+    /// v31a-core-1, finding 4).
+    fn read_new(
+        &self,
+        subject: &str,
+        reader: &str,
+        limit: usize,
+    ) -> Result<Vec<InboxNotice>, String>;
 
     /// Mark a person's notices of these tickets read. How many were unread.
     fn mark_read(&self, subject: &str, ticket_ids: &[String]) -> Result<usize, String>;
@@ -125,14 +160,15 @@ pub trait TicketStore: Send + Sync {
 }
 
 /// What is new in `subject`'s inbox for one reader -- a delegation, or
-/// empty for the person's pages -- at most `limit`, oldest first, and the
-/// reader's place advanced past it (W6.24).
+/// empty for the person's pages -- of every kind, at most `limit`, oldest
+/// first, and the reader's place advanced past it (W6.24; the event stream
+/// spec's ruling 3).
 pub fn read_new(
     store: &dyn TicketStore,
     subject: &str,
     reader: &str,
     limit: usize,
-) -> Result<Vec<Notice>, String> {
+) -> Result<Vec<InboxNotice>, String> {
     store.read_new(subject, reader, limit)
 }
 
@@ -343,7 +379,7 @@ impl TicketStore for InMemory {
         subject: &str,
         after: i64,
         limit: usize,
-    ) -> Result<Vec<(i64, Notice)>, String> {
+    ) -> Result<Vec<(i64, InboxNotice)>, String> {
         let kept = self.lock();
         let mut found: Vec<(i64, Notice)> = kept
             .notices
@@ -353,7 +389,10 @@ impl TicketStore for InMemory {
             .collect();
         found.sort_by_key(|(number, _)| *number);
         found.truncate(limit);
-        Ok(found)
+        Ok(found
+            .into_iter()
+            .map(|(number, notice)| (number, InboxNotice::Ticket(notice)))
+            .collect())
     }
 
     fn latest_notices(&self, subject: &str, limit: usize) -> Result<Vec<Notice>, String> {
@@ -389,7 +428,12 @@ impl TicketStore for InMemory {
         Ok(())
     }
 
-    fn read_new(&self, subject: &str, reader: &str, limit: usize) -> Result<Vec<Notice>, String> {
+    fn read_new(
+        &self,
+        subject: &str,
+        reader: &str,
+        limit: usize,
+    ) -> Result<Vec<InboxNotice>, String> {
         // One lock from the read to the move.
         let mut kept = self.lock();
         let place = (subject.to_string(), reader.to_string());
@@ -405,7 +449,10 @@ impl TicketStore for InMemory {
         if let Some((to, _)) = found.last() {
             kept.cursors.insert(place, *to);
         }
-        Ok(found.into_iter().map(|(_, notice)| notice).collect())
+        Ok(found
+            .into_iter()
+            .map(|(_, notice)| InboxNotice::Ticket(notice))
+            .collect())
     }
 
     fn mark_read(&self, subject: &str, ticket_ids: &[String]) -> Result<usize, String> {
@@ -567,6 +614,77 @@ fn notice_of(row: &postgres::Row) -> Notice {
     }
 }
 
+/// A notice of any kind as the inbox reads it: a ticket's columns first, as
+/// [`NOTICE_COLUMNS`] (a ticket's ID empty where there is none), then its
+/// number and what the other kinds name.
+const INBOX_COLUMNS: &str = "notice_id, subject, coalesce(ticket_id, ''), kind, \
+     author_provenance, author_subject, author_person, author_delegation, author_client, \
+     author_instance, changed_ns, read, inbox_seq, service_account_id, prepared_call_id, \
+     plugin_instance_id, about";
+
+/// A notice by what it names: a ticket, a service account, a prepared
+/// change, or else an episode -- a plugin's or a component's -- with its
+/// number.
+fn inbox_notice_of(row: &postgres::Row) -> (i64, InboxNotice) {
+    let number: i64 = row.get(12);
+    let ticket_id: String = row.get(2);
+    let service_account_id: String = row.get(13);
+    let prepared_call_id: String = row.get(14);
+    let (notice_id, subject, kind): (String, String, String) = (row.get(0), row.get(1), row.get(3));
+    let changed_ns: i64 = row.get(10);
+    let notice = if !ticket_id.is_empty() {
+        InboxNotice::Ticket(notice_of(row))
+    } else if !service_account_id.is_empty() {
+        InboxNotice::ServiceAccount(crate::service_accounts::store::Notice {
+            notice_id,
+            subject,
+            service_account_id,
+            kind,
+            prepared_call_id,
+            by_subject: row.get(5),
+            by_name: row.get(6),
+            changed_ns,
+        })
+    } else if !prepared_call_id.is_empty() {
+        InboxNotice::Prepared(crate::prepared::store::PreparedNotice {
+            notice_id,
+            subject,
+            prepared_call_id,
+            kind,
+            by_subject: row.get(5),
+            by_name: row.get(6),
+            through_delegation: row.get(7),
+            client_name: row.get(8),
+            changed_ns,
+            read: row.get(11),
+        })
+    } else {
+        InboxNotice::Episode(crate::latency::notices::Notice {
+            notice_id,
+            subject,
+            plugin_instance_id: row.get(15),
+            kind,
+            about: row.get(16),
+            changed_ns,
+        })
+    };
+    (number, notice)
+}
+
+/// Said in a transaction that moves a reader's place: this release reads
+/// every kind, so migration 21's trigger keeps its move as it is. A move
+/// not said so is the release before's, which reads a ticket's notices
+/// alone, and stops before the first notice of another kind it passed.
+fn reads_every_kind(client: &mut impl postgres::GenericClient) -> Result<(), String> {
+    client
+        .execute(
+            "SELECT set_config('meridian.inbox_every_kind', 'on', true)",
+            &[],
+        )
+        .map_err(said)?;
+    Ok(())
+}
+
 /// The references of these tickets, in place, by one read.
 fn with_references(
     conn: &mut impl postgres::GenericClient,
@@ -632,7 +750,7 @@ fn insert_note(
 }
 
 /// Each takes its person's next number as it is inserted (migration 15's
-/// trigger), holding that person's head row until the transaction ends: in
+/// trigger, every kind since migration 21), holding that person's head row until the transaction ends: in
 /// the people's order, so two transactions telling the same people take
 /// their heads in one order and never deadlock on them: the second waits.
 fn insert_notices(tx: &mut postgres::Transaction<'_>, notices: &[Notice]) -> Result<(), String> {
@@ -982,22 +1100,19 @@ impl TicketStore for InPostgres {
         subject: &str,
         after: i64,
         limit: usize,
-    ) -> Result<Vec<(i64, Notice)>, String> {
+    ) -> Result<Vec<(i64, InboxNotice)>, String> {
         let mut conn = self.database.conn()?;
         let rows = conn
             .query(
                 &format!(
-                    "SELECT {NOTICE_COLUMNS}, inbox_seq FROM dashboard_notice
-                      WHERE subject = $1 AND ticket_id IS NOT NULL AND inbox_seq > $2
+                    "SELECT {INBOX_COLUMNS} FROM dashboard_notice
+                      WHERE subject = $1 AND inbox_seq > $2
                       ORDER BY inbox_seq LIMIT $3"
                 ),
                 &[&subject, &after, &(limit as i64)],
             )
             .map_err(said)?;
-        Ok(rows
-            .iter()
-            .map(|row| (row.get(12), notice_of(row)))
-            .collect())
+        Ok(rows.iter().map(inbox_notice_of).collect())
     }
 
     fn latest_notices(&self, subject: &str, limit: usize) -> Result<Vec<Notice>, String> {
@@ -1028,11 +1143,13 @@ impl TicketStore for InPostgres {
 
     fn advance(&self, subject: &str, reader: &str, to: i64, notice_id: &str) -> Result<(), String> {
         let mut conn = self.database.conn()?;
+        let mut tx = conn.transaction().map_err(said)?;
+        reads_every_kind(&mut tx)?;
         // The notice's ID kept beside its number, as the release before
         // this one reads a place: never a lower one than it holds, since
         // the numbers' order is not the IDs' (review 2 of v31a-core-1,
         // finding 3).
-        conn.execute(
+        tx.execute(
             "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (subject, reader) DO UPDATE
@@ -1042,12 +1159,18 @@ impl TicketStore for InPostgres {
             &[&subject, &reader, &notice_id, &to],
         )
         .map_err(said)?;
-        Ok(())
+        tx.commit().map_err(said)
     }
 
-    fn read_new(&self, subject: &str, reader: &str, limit: usize) -> Result<Vec<Notice>, String> {
+    fn read_new(
+        &self,
+        subject: &str,
+        reader: &str,
+        limit: usize,
+    ) -> Result<Vec<InboxNotice>, String> {
         let mut conn = self.database.conn()?;
         let mut tx = conn.transaction().map_err(said)?;
+        reads_every_kind(&mut tx)?;
         // The place made where it is the reader's first, then held to the
         // end: another read by the same reader waits, and reads on from
         // where this one moved it.
@@ -1068,8 +1191,8 @@ impl TicketStore for InPostgres {
         let rows = tx
             .query(
                 &format!(
-                    "SELECT {NOTICE_COLUMNS}, inbox_seq FROM dashboard_notice
-                      WHERE subject = $1 AND ticket_id IS NOT NULL AND inbox_seq > $2
+                    "SELECT {INBOX_COLUMNS} FROM dashboard_notice
+                      WHERE subject = $1 AND inbox_seq > $2
                       ORDER BY inbox_seq LIMIT $3"
                 ),
                 &[&subject, &after, &(limit as i64)],
@@ -1097,7 +1220,7 @@ impl TicketStore for InPostgres {
             .map_err(said)?;
         }
         tx.commit().map_err(said)?;
-        Ok(rows.iter().map(notice_of).collect())
+        Ok(rows.iter().map(|row| inbox_notice_of(row).1).collect())
     }
 
     fn mark_read(&self, subject: &str, ticket_ids: &[String]) -> Result<usize, String> {
