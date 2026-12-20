@@ -998,3 +998,120 @@ async fn a_write_to_a_range_its_move_let_go_is_held_for_the_hold_then_refused_na
     });
     assert_eq!(zero.item_served(&dataset), Ok(()), "served once opened");
 }
+
+/// 4d-iii's open point 2 (DL 2026-12-19, M2 batch 1219b item 1; M2 4.2,
+/// Abort): a lake range's move between databases left `moving` after its
+/// source let go is run again at a later generation; that re-run fences the
+/// source at the new generation before the record's switch and is deposed
+/// there, the switch refused; the next re-run ends Aborted -- its target's
+/// lag above readyLagMs -- and undoes the move. The undo opens the source
+/// again from its own rows, and its writes land there. Green when written:
+/// the record answers an item's token at its generation now, its epoch the
+/// greater of the item's and its group's seat's (`ownership_list_items`,
+/// M2 2.3), so the undo's reopen is under a token at or above the fence's
+/// (g', 0). It would fail if the fence outlived its attempt above the
+/// token the undo reads: the record open at the source, its row let go,
+/// the range served by no one.
+#[test]
+fn a_ranges_move_whose_rerun_fenced_its_source_then_aborted_reopens_the_source_and_its_writes_land()
+{
+    use meridian_changes::moves::points;
+    let a = across("lake-fence-abort", false);
+    let partition = a.dataset.clone();
+    let record = record_of("lake_fence_abort_record", &partition, 2, (0, 0));
+    deposed_across(&a, &record, "lake-0-next");
+    let g = raised(&record);
+    // A re-run at the later generation: its switch fences the source, and
+    // its seat is taken before the record's switch.
+    let third = a
+        .mover()
+        .through_record(opener(&record), taken_by(&record, "lake-0-third"));
+    let deposing = record.clone();
+    points::arm(
+        "lake.switch.committed",
+        &partition,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            let seat = Seat {
+                store: "lake".into(),
+                writer_group: 0,
+                writer_groups: 2,
+            };
+            meridian_changes::seat::take(&*opener(&deposing), &seat, "lake-0-between", "a mover")
+                .map(|_| ())
+                .map_err(|refused| format!("{refused:?}"))
+        }),
+    );
+    let ended = third.finish_or_undo();
+    points::disarm("lake.switch.committed", &partition);
+    assert!(ended.is_empty(), "not switched: {ended:?}");
+    assert_eq!(now(&record, &partition).moving_to, Some((1, 1)), "moving");
+    let (_, epoch, generation, state) = range_row(&a.urls[0], &partition);
+    assert_eq!(
+        (generation as u32, epoch, state.as_str()),
+        (g, 0, "let-go"),
+        "the source fenced at the later generation, still let go"
+    );
+    // The next re-run ends Aborted: its target's lag stays above readyLagMs.
+    let lag = std::env::temp_dir().join(unique("lake-move-lag"));
+    std::fs::write(&lag, "600000").unwrap();
+    let fourth = Mover::new(
+        a.zeros.clone(),
+        a.zeros[0].groups(),
+        Settings {
+            switch: std::time::Duration::from_secs(1),
+            lag_file: Some(lag.clone()),
+            ..Default::default()
+        },
+        Arc::new(SystemClock),
+    )
+    .through_record(opener(&record), taken_by(&record, "lake-0-fourth"));
+    let undone = fourth.finish_or_undo();
+    let _ = std::fs::remove_file(&lag);
+    assert!(undone.is_empty(), "undone, nothing moved: {undone:?}");
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (0, Some(0), None),
+        "undone"
+    );
+    assert_eq!(open_in(&a.urls, &partition), [0], "the source open again");
+    assert_eq!(a.zeros[0].item_served(&partition), Ok(()), "served");
+    // Its writes land: group 0's writer, its seat taken at the later
+    // generation (M2 4.6), writes the range in the source's database.
+    let seat = Seat {
+        store: "lake".into(),
+        writer_group: 0,
+        writer_groups: 2,
+    };
+    let taken =
+        meridian_changes::seat::take_items(&*opener(&record), &seat, "lake-0-writer", "a writer")
+            .unwrap();
+    Store::take_over(
+        a.zero.as_ref(),
+        &meridian_changes::TookOver {
+            member: "lake-0-writer".into(),
+            previous: String::new(),
+            why: "a test's takeover".into(),
+            at_ns: 1,
+            token: Some(taken.token),
+            items: taken.items,
+        },
+    )
+    .unwrap();
+    for store in a.zeros.iter() {
+        store.read_owners().unwrap();
+    }
+    let rows = a.rows(0, &partition).len();
+    a.zero
+        .record(
+            &partition,
+            vec![trade(&partition, "after", &a.low, 30)],
+            3_000,
+        )
+        .expect("written once open again");
+    assert_eq!(
+        a.rows(0, &partition).len(),
+        rows + 1,
+        "written at the source"
+    );
+}
