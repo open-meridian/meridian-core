@@ -1115,3 +1115,70 @@ fn a_ranges_move_whose_rerun_fenced_its_source_then_aborted_reopens_the_source_a
         "written at the source"
     );
 }
+
+/// The absent-head consensus (DL 2026-12-18 N1, DL 2026-12-19), in the
+/// lake (rows part 4d, L7; the book's 840a9938): a write finding no row
+/// for its range at its own database -- a database behind the record, as
+/// restored to before the range's first write: its row and rows taken out
+/// with their references unchecked -- makes it there, empty,
+/// under 3.3's making rule, in the write's own transaction, and commits;
+/// where a row of that database is at a later generation than the
+/// writer's, none is made and the write is refused as fenced. Green when
+/// written: the lake's first-write make already compares under N1 (4d's
+/// plan, L7). It would fail if a write finding no row were refused, or if
+/// one were made below the database's greatest generation.
+#[test]
+fn a_write_finding_no_row_for_its_range_makes_it_empty_at_its_own_database_under_its_generation() {
+    let headless = |tag: &str| {
+        let (url, store) = isolated(tag);
+        Store::adopt(&store).unwrap();
+        let dataset = unique("coinbase-1:headless");
+        store
+            .record(&dataset, vec![trade(&dataset, "r0", "BTC-USD", 10)], 1_000)
+            .unwrap();
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        admin
+            .execute("SET session_replication_role = replica", &[])
+            .unwrap();
+        for table in ["lake_partition", "lake_row", "lake_latest"] {
+            admin
+                .execute(
+                    &format!("DELETE FROM {table} WHERE dataset = $1"),
+                    &[&dataset],
+                )
+                .unwrap();
+        }
+        admin
+            .execute("SET session_replication_role = origin", &[])
+            .unwrap();
+        assert_eq!(store.range_tip(&dataset).unwrap(), None);
+        (url, store, admin, dataset)
+    };
+    let (_url, store, _admin, dataset) = headless("lake-headless");
+    store
+        .record(&dataset, vec![trade(&dataset, "r1", "BTC-USD", 20)], 2_000)
+        .expect("its row made, and the write committed");
+    let tip = store.range_tip(&dataset).unwrap().expect("a row");
+    assert!(!tip.let_go && tip.head > 0, "made and written: {tip:?}");
+    // Another range's row at a later generation than the writer's: none
+    // made (N1: the greatest generation of the database's heads).
+    let (_url, store, mut admin, dataset) = headless("lake-headless-later");
+    let other = unique("coinbase-1:later");
+    store
+        .record(&other, vec![trade(&other, "o0", "ETH-USD", 10)], 1_500)
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE lake_partition SET generation = generation + 1 WHERE dataset = $1",
+            &[&other],
+        )
+        .unwrap();
+    let refused = store
+        .record(&dataset, vec![trade(&dataset, "r1", "BTC-USD", 20)], 2_000)
+        .expect_err("made below");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+    assert_eq!(store.range_tip(&dataset).unwrap(), None, "no row made");
+}
