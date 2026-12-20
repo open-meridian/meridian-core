@@ -1133,3 +1133,92 @@ fn a_database_an_account_plays_no_part_in_refuses_none_of_its_writes() {
         "handed to its home's group, never refused for another database: {refused}"
     );
 }
+
+// ---- Rows part 4c-v -------------------------------------------------------
+
+/// The record's generation raised, as a control database's new timeline
+/// raises it: the new one.
+fn raised(record: &Scratch) -> u32 {
+    let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    let g = meridian_changes::generation::generation(&mut client).unwrap();
+    let raised = meridian_changes::generation::call(
+        &mut client,
+        meridian_changes::generation::CONTROL_TIMELINE,
+        None,
+        g,
+        g + 1,
+    );
+    assert_eq!(raised, meridian_changes::generation::Raise::Won(g + 1));
+    g + 1
+}
+
+/// `partition`'s row in `record` taken back to `row`: a lost tail, or a
+/// restore to before a move, as the record would hold it.
+fn lost_to(record: &Scratch, partition: &str, row: &Assigned) {
+    postgres::Client::connect(record, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE ownership_assignment
+                SET writer_group = $2, database = $3, epoch = $4, state = 'open',
+                    target_group = NULL, target_database = NULL
+              WHERE store = 'bor' AND item = $1",
+            &[
+                &partition,
+                &(row.writer_group as i32),
+                &(row.database.unwrap_or(0) as i32),
+                &(row.token.epoch as i64),
+            ],
+        )
+        .unwrap();
+}
+
+/// M2 T22 (4.7 step 5, A9), the book's side: a lost `moving` commit -- the
+/// record taken back, by a restore or a lost tail, to before a move whose
+/// switch the stores went past -- leaves the item unserved and named, never
+/// guessed. The record says the source, open; the source's head is let go
+/// and the target's is open. The sweep reopens nothing beside the open
+/// head, and holds the item unserved naming the database it is open in.
+/// Before, the source was reopened from its own chain beside the target's:
+/// two heads open, and what the target had committed guessed away.
+#[test]
+fn a_lost_moving_commit_leaves_the_item_unserved_and_named_never_reopened_beside_the_target() {
+    let (urls, stores, record) = seated_two_databases("bor_move_lost");
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
+    let before = now(&record, &partition);
+    let first = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    let moved = first.run(&partition, 1, &Asked::default());
+    assert!(matches!(moved, Ok(Ended::Moved(_))), "moved: {moved:?}");
+    assert_eq!(open_in(&urls, &partition), [1]);
+    assert_eq!(head(&urls[0], &partition).3, "let-go");
+    lost_to(&record, &partition, &before);
+    raised(&record);
+    let next = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        taken_by(&record, "bor-0-next"),
+    );
+    assert!(next.finish_or_undo().is_empty(), "nothing finished");
+    assert_eq!(
+        open_in(&urls, &partition),
+        [1],
+        "never reopened beside the target's"
+    );
+    assert_eq!(head(&urls[0], &partition).3, "let-go");
+    let words = stores[0]
+        .serves(&partition)
+        .expect_err("unserved where the record names it");
+    assert!(
+        meridian_changes::is_not_served(&words)
+            && words.contains(&partition)
+            && words.contains("book database 1"),
+        "named: {words}"
+    );
+}

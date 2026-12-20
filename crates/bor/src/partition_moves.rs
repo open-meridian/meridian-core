@@ -307,7 +307,7 @@ impl Mover {
                     .get(here)
                     .is_some_and(|heads| heads.contains(&partition))
                 {
-                    if let Err(failed) = self.reopen(&partition, &held.assigned) {
+                    if let Err(failed) = self.open_let_go(&partition, &held.assigned) {
                         tracing::warn!(
                             partition,
                             %failed,
@@ -469,6 +469,41 @@ impl Mover {
             reason: String::new(),
             moved_at_ns: self.clock.now_ns(),
         })))
+    }
+
+    /// `partition`'s head let go in the database its `open` row names,
+    /// opened again there ([`Self::reopen`]) where no other database holds
+    /// its head open and written past sequence 0 (every database is made
+    /// with an unwritten head of each partition). One that does is a
+    /// mismatch the record does not settle
+    /// (M2 4.7 step 5, T22: a lost `moving` commit -- the record taken back
+    /// to the source while the target opened): the item is held unserved
+    /// on both sides, naming the two databases, never guessed. A database
+    /// not read reopens nothing this time.
+    fn open_let_go(&self, partition: &str, row: &Assigned) -> Result<()> {
+        let here = row.database.unwrap_or(0) as usize;
+        for (d, other) in self.stores.iter().enumerate() {
+            if d == here
+                || !other
+                    .tip(partition)?
+                    .is_some_and(|tip| !tip.let_go && tip.head > 0)
+            {
+                continue;
+            }
+            let words = meridian_changes::not_served(
+                partition,
+                &format!(
+                    "the record names book database {here}, where its head is let go, and its \
+                     head is open in book database {d}: unserved until it is reconciled"
+                ),
+            );
+            other.hold_one(partition, words.clone());
+            if let Some(named) = self.stores.get(here) {
+                named.hold_one(partition, words.clone());
+            }
+            return Err(StoreError::Unavailable(words));
+        }
+        self.reopen(partition, row)
     }
 
     /// `partition`'s head let go in the database its `row` names, opened
