@@ -16773,6 +16773,9 @@ fn months_made_before_a_write_ahead_batch_wait_as_long_as_it_does() {
 #[path = "postgres/conformance.rs"]
 mod conformance;
 
+#[path = "postgres/moves.rs"]
+mod moves;
+
 #[path = "postgres/seats.rs"]
 mod seats;
 

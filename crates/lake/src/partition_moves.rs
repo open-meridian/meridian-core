@@ -20,11 +20,18 @@
 //!    digests at N compared, the row named the target's at its group's
 //!    epoch. The held parts then find the target named and are handed to
 //!    it, never fenced.
+//!
+//! Through the ownership record (M2 4.2), where the mover is set to run
+//! there: the move is intended in the record before it warms; the source
+//! lets go at N, the record's switch answers the target's token, and the
+//! target opens at N under it; a move that does not switch is aborted in
+//! the record.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::groups::Groups;
 pub use meridian_changes::moves::{Asked, Settings};
 use meridian_domain::v1::{
@@ -33,8 +40,20 @@ use meridian_domain::v1::{
 };
 use prost::Message;
 
-use crate::postgres::{PostgresStore, Switched};
+use crate::postgres::{PostgresStore, Switched, Switching};
 use crate::store::{Result, StoreError};
+
+/// A compare-and-set on the record that changed nothing, as the store says
+/// it: refused by the record by name, or not answered.
+fn not_set(failed: NotSet) -> StoreError {
+    match failed {
+        NotSet::Refused(words) => StoreError::FailedPrecondition {
+            field: "partition",
+            words,
+        },
+        NotSet::Failed(words) => StoreError::Unavailable(words),
+    }
+}
 
 /// The act's topic (W6.39; approved 2026-11-09).
 pub const MOVE_PARTITION: &str = "platform.lake.command.move-lake-partition";
@@ -42,6 +61,9 @@ pub const MOVE_PARTITION: &str = "platform.lake.command.move-lake-partition";
 /// The record kinds a move logs in the lake's `control`.
 pub const MOVED: &str = "meridian.v1.PartitionMoved";
 pub const ABORTED: &str = "meridian.v1.PartitionMoveAborted";
+
+/// How the mover opens a session on the ownership record.
+pub type OpenRecord = dyn Fn() -> std::result::Result<postgres::Client, String> + Send + Sync;
 
 /// How a move ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +109,18 @@ pub struct Mover {
     rollout: Option<(String, std::time::Duration)>,
     /// How long the last switch took, part by part.
     switched: Mutex<Option<crate::postgres::SwitchTimes>>,
+    /// The ownership record each move runs through, and the mover's seat
+    /// in it as held at each ask (M2 4.2), where set: its intent, switch
+    /// and abort are the record's compare-and-sets, won only by the holder
+    /// of the lake's group-0 seat at its token.
+    record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+}
+
+/// A move intended in the record (M2 4.2 step 1): its item, and its row as
+/// the intent left it, which the switch or the abort compares.
+struct Intended {
+    item: Item,
+    moving: Assigned,
 }
 
 impl Mover {
@@ -114,6 +148,124 @@ impl Mover {
             logs: false,
             rollout: None,
             switched: Mutex::default(),
+            record: None,
+        }
+    }
+
+    /// Each move run through the ownership record `open` reaches, by the
+    /// holder of the lake's group-0 seat as `seated` answers it at each
+    /// compare-and-set (M2 4.2): intended there before it warms, switched
+    /// there once the source has let go and before the target opens --
+    /// under the token the switch answers -- and aborted there where it
+    /// does not switch.
+    pub fn through_record(mut self, open: Arc<OpenRecord>, seated: Arc<Seated>) -> Self {
+        self.record = Some((open, seated));
+        self
+    }
+
+    /// The mover as `seated` answers it now: refused by name before its
+    /// seat is taken.
+    fn seated(seated: &Arc<Seated>) -> std::result::Result<assignment::Mover, String> {
+        seated().ok_or_else(|| {
+            "the mover holds no seat in the ownership record yet: a move is made only by the \
+             holder of the lake's group-0 seat"
+                .to_string()
+        })
+    }
+
+    /// The move's intent (M2 4.2 step 1): `partition`'s row `open` under
+    /// its group -> `moving` to `target` in database `to_database`. None
+    /// where the moves are not run through the record, or where the record
+    /// names that group and database already (a range moved home to the
+    /// database its row names). Refused by name where the record holds no
+    /// row for it, or refuses the intent.
+    fn intend(
+        &self,
+        partition: &str,
+        target: u32,
+        to_database: u32,
+        asked: &Asked,
+    ) -> Result<Option<Intended>> {
+        let Some((open, seated)) = &self.record else {
+            return Ok(None);
+        };
+        let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
+        let item = Item {
+            store: "lake".into(),
+            item: partition.to_string(),
+        };
+        let mut client = open()
+            .map_err(|failed| StoreError::Unavailable(meridian_changes::seat::silent(&failed)))?;
+        let read = assignment::now(&mut client, &item)
+            .map_err(StoreError::Unavailable)?
+            .ok_or_else(|| StoreError::FailedPrecondition {
+                field: "partition",
+                words: format!(
+                    "the ownership record holds no row for {partition}: a move is made only of a \
+                     range the record places"
+                ),
+            })?;
+        drop(client);
+        let to = (target, to_database);
+        if (read.writer_group, read.database) == (target, Some(to_database)) {
+            return Ok(None);
+        }
+        let why = if asked.reason.trim().is_empty() {
+            "moved by the changed count of writer groups".to_string()
+        } else {
+            asked.reason.clone()
+        };
+        let intent = Change::Intent {
+            read: read.clone(),
+            to,
+            why,
+        };
+        assignment::set(&**open, &item, &intent, &mover).map_err(not_set)?;
+        Ok(Some(Intended {
+            item,
+            moving: Assigned {
+                moving_to: Some(to),
+                ..read
+            },
+        }))
+    }
+
+    /// The record's switch of an intended move (M2 4.2 step 4): the item's
+    /// new token.
+    fn switch_record(
+        &self,
+        intended: &Intended,
+    ) -> std::result::Result<meridian_changes::token::Token, String> {
+        let (open, seated) = self.record.as_ref().expect("intended through the record");
+        let switch = Change::Switch {
+            read: intended.moving.clone(),
+            kind: assignment::Moved::Partition,
+        };
+        assignment::set(&**open, &intended.item, &switch, &Self::seated(seated)?)
+            .map_err(|failed| failed.to_string())
+    }
+
+    /// The record's abort of an intended move that did not let go (M2 4.2,
+    /// Abort): open under its group again, its token unchanged. Not made,
+    /// the row stays `moving`, for the mover or the next holder of its seat
+    /// to undo from the record (Crashes); said.
+    fn abort_record(&self, intended: &Intended) {
+        let (open, seated) = self.record.as_ref().expect("intended through the record");
+        let abort = Change::Abort {
+            read: intended.moving.clone(),
+        };
+        let aborted = Self::seated(seated).and_then(|mover| {
+            assignment::set(&**open, &intended.item, &abort, &mover)
+                .map(|_| ())
+                .map_err(|failed| failed.to_string())
+        });
+        if let Err(failed) = aborted {
+            tracing::warn!(
+                partition = intended.item.item,
+                %failed,
+                "a range's move that did not switch is not aborted in the record yet: it stays \
+                 moving, undone from the record"
+            );
         }
     }
 
@@ -393,6 +545,52 @@ impl Mover {
             }
         };
         let to = self.database_of(target);
+        let to_database = meridian_changes::databases::of_group(target, self.stores.len() as u32);
+        let intended = self.intend(partition, target, to_database, asked)?;
+        let switch_asked = std::cell::Cell::new(false);
+        let switch = |intended: &Intended| {
+            switch_asked.set(true);
+            self.switch_record(intended)
+        };
+        let switching = intended.as_ref().map(|intended| move || switch(intended));
+        let ended = self.warm_and_switch(
+            partition,
+            target,
+            asked,
+            from,
+            source,
+            to,
+            switching
+                .as_ref()
+                .map(|switching| switching as &Switching<'_>),
+        );
+        if let Some(intended) = &intended {
+            // Not let go: aborted in the record too (M2 4.2, Abort). Let go
+            // and not switched: the row stays `moving`, finished or undone
+            // from the record (Crashes).
+            let open_here = || matches!(source.range_tip(partition), Ok(Some(tip)) if !tip.let_go);
+            match &ended {
+                Ok(Ended::Aborted(..)) => self.abort_record(intended),
+                Err(_) if !switch_asked.get() && open_here() => self.abort_record(intended),
+                _ => {}
+            }
+        }
+        ended
+    }
+
+    /// [`Self::run_alone`]'s warm, gate, hold and switch, `switching` the
+    /// record's switch where the move runs through it.
+    #[allow(clippy::too_many_arguments)]
+    fn warm_and_switch(
+        &self,
+        partition: &str,
+        target: u32,
+        asked: &Asked,
+        from: u32,
+        source: &Arc<PostgresStore>,
+        to: &Arc<PostgresStore>,
+        switching: Option<&Switching<'_>>,
+    ) -> Result<Ended> {
         let aborted = |cause: MoveAbortCause, finding: Option<IntegrityFinding>| {
             Ended::Aborted(
                 PartitionMoveAborted {
@@ -478,6 +676,7 @@ impl Mover {
             self.settings.switch,
             self.settings.digest_differs(),
             copied,
+            switching,
         )?;
         *self.switched.lock().expect("moves poisoned") = Some(times);
         match switched {
