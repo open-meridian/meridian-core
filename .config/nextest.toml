@@ -80,10 +80,17 @@ threads-required = 'num-test-threads'
 # target"): at their PR budgets each holds 5 to 15 million unique states and
 # takes every thread it is given, so four at once on four CPUs went past the
 # lib tier's two minutes above (gate at 2fc5a934). The target runs them under
-# this profile, each alone, with every test thread its own. The two minutes
-# still hold: no bound is changed. A search is deterministic in what it finds,
-# so no retry.
+# this profile, each alone, with every test thread its own. Alone in the 4-CPU
+# build VM six of them took over two minutes on a loaded machine, so this
+# profile alone has its own limit (decisions log 2026-12-19, "PO: Q81
+# approved"): twice the slowest one's time measured alone with no limit,
+# rounded up to a minute, at most ten minutes. Measured 2026-12-19 in the
+# quiet VM: the slowest 89 s (review2::record_lost_move_shared), the sixteen
+# 831 s, peak 3.6 GiB, no swapping; so three minutes. The lib tier's two
+# minutes are unchanged. A search is deterministic in what it finds, so no
+# retry.
 [profile.sim-ownership]
+slow-timeout = { period = "90s", terminate-after = 2 }
 junit = { path = "junit.xml", store-success-output = false, store-failure-output = true }
 failure-output = "immediate-final"
 fail-fast = false

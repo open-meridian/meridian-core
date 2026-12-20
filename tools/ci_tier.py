@@ -146,7 +146,7 @@ STORES_BINARIES = ["meridian-bor", "meridian-conductor", "meridian-dashboard", "
 # report = 19.8, half again 29.7, so 30; the tests leg the rest, 31.1 - 17.8
 # = 13.3, half again 19.95, so 20. Re-set by that rule, down as well as up,
 # once they have green runs of their own.
-SIM_TIMEOUT = 30
+SIM_TIMEOUT = 28
 STAGE_LEGS = [
     {"stage": "settings-page", "artifacts": "images settings-binary", "images": "runtime settings-binary",
      "binaries": ["meridian-dashboard"]},
@@ -155,9 +155,8 @@ STAGE_LEGS = [
     {"stage": "stores", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
     # The ownership model's heavy searches (make test-sim-ownership): linked
     # into no binary, so a pull request runs it by the rule for crates/sim
-    # below. A first figure: re-set to twice a green run's time once it has
-    # one (2026-12-19: 1388 s, seven searches stopped at the two-minute
-    # per-test limit).
+    # below. Twice its measured run: the sixteen searches alone, 831 s in the
+    # 4-CPU build VM (2026-12-19), so 28 minutes.
     {"stage": "sim", "artifacts": "test-images", "images": "tests", "timeout": SIM_TIMEOUT, "binaries": []},
     {"stage": "sdk first-run image", "artifacts": "images cluster-images",
      "images": "runtime interop version-check analytics", "binaries": EVERY_BINARY},

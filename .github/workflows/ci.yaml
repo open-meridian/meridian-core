@@ -689,7 +689,7 @@ jobs:
           - stage: sim
             artifacts: test-images
             images: tests
-            timeout: 30
+            timeout: 28
           - stage: sdk first-run image
             artifacts: images cluster-images
             images: runtime interop version-check analytics
