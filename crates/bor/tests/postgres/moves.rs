@@ -9,8 +9,9 @@ use meridian_changes::groups::Groups;
 use meridian_changes::seat::Seat;
 
 /// One book database, two writer groups, each started (its epoch its own
-/// there), and a record holding both groups' seats with group 0's taken:
-/// the book, each group's store, and the record.
+/// there), and a record holding both groups' seats, group 1's taken by its
+/// member (group 0's is taken by each test's mover): the book, each
+/// group's store, and the record.
 fn seated_book(tag: &str) -> (Scratch, [Arc<PostgresStore>; 2], Scratch) {
     let (url, _) = isolated();
     let member = |group: u32| {
@@ -33,6 +34,7 @@ fn seated_book(tag: &str) -> (Scratch, [Arc<PostgresStore>; 2], Scratch) {
             .execute("SELECT ownership_seed_seat('bor', 2, $1, 1)", &[&group])
             .unwrap();
     }
+    super::moved_in::group_ones_taken(&record);
     (url, stores, record)
 }
 
@@ -160,6 +162,12 @@ fn a_partitions_move_is_switched_in_the_record_and_opened_under_its_new_token() 
         after.token.epoch > before.token.epoch,
         "{after:?} {before:?}"
     );
+    assert_eq!(
+        head(&url, &partition).3,
+        "let-go",
+        "the mover opened nothing"
+    );
+    super::moved_in::opened_by_its_writer(&[&url], &record, &partition);
     let (group, epoch, generation, state) = head(&url, &partition);
     assert_eq!(
         (group, epoch as u64, generation as u32, state.as_str()),
@@ -309,6 +317,7 @@ async fn a_move_asked_of_the_running_book_is_intended_and_switched_in_the_record
         [reason, "PartitionMoved"],
         "intended with the asker's reason, then switched"
     );
+    blocking(|| super::moved_in::opened_by_its_writer(&[&url], &record, &partition));
     let (group, epoch, generation, state) = blocking(|| head(&url, &partition));
     assert_eq!(
         (group, epoch as u64, generation as u32, state.as_str()),
@@ -390,6 +399,12 @@ fn a_move_its_mover_stopped_in_before_the_switch_is_undone_or_finished_from_the_
         causes(&record, &finished)[finished_causes.len()..],
         ["PartitionMoved"]
     );
+    assert_eq!(
+        head(&url, &finished).3,
+        "let-go",
+        "the mover opened nothing"
+    );
+    super::moved_in::opened_by_its_writer(&[&url], &record, &finished);
     let (group, epoch, generation, state) = head(&url, &finished);
     assert_eq!(
         (group, epoch as u64, generation as u32, state.as_str()),
@@ -514,7 +529,8 @@ fn an_abort_found_after_the_source_let_go_reopens_it_from_its_own_chain() {
 
 /// Two book databases of eight partitions each: group 0's stores over both
 /// (by database) and group 1's over its own, database 1, each group
-/// started where it writes; and a record holding both groups' seats.
+/// started where it writes; and a record holding both groups' seats, group
+/// 1's taken by its member.
 fn seated_two_databases(tag: &str) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, Scratch) {
     seated_databases(tag, 2)
 }
@@ -549,6 +565,7 @@ fn seated_databases(tag: &str, count: usize) -> (Vec<Scratch>, Vec<Arc<PostgresS
             .execute("SELECT ownership_seed_seat('bor', 2, $1, 1)", &[&group])
             .unwrap();
     }
+    super::moved_in::group_ones_taken(&record);
     (urls, zeros, record)
 }
 
@@ -615,6 +632,9 @@ fn a_move_finished_at_a_later_generation_fences_the_sources_head_before_the_targ
         g + 1,
     );
     assert_eq!(raised, meridian_changes::generation::Raise::Won(g + 1));
+    // Every seat taken again on the new timeline (4.6), group 1's by its
+    // member, who opens the partition once the move is finished.
+    super::moved_in::group_ones_taken(&record);
     let third = mover_over(
         stores.clone(),
         stores[0].groups(),
@@ -631,6 +651,7 @@ fn a_move_finished_at_a_later_generation_fences_the_sources_head_before_the_targ
         (row.writer_group, row.database, row.moving_to),
         (1, Some(1), None)
     );
+    super::moved_in::opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition);
     // The straggler: the source's member reopens it under its old token.
     let reopened = stores[0].reopen_let_go(&partition, 0, straggler);
     let open: Vec<usize> = (0..2)
@@ -927,6 +948,7 @@ fn a_move_between_two_databases_finishes_while_a_third_is_silent() {
         (row.writer_group, row.database, row.moving_to),
         (1, Some(1), None)
     );
+    super::moved_in::opened_by_its_writer(&[&urls[0], &urls[1], &urls[2]], &record, &partition);
     assert_eq!(head(&urls[0], &partition).3, "let-go");
     assert_eq!(head(&urls[1], &partition).3, "open");
     assert_eq!(
@@ -957,6 +979,7 @@ fn a_partition_moved_away_and_back_between_databases_opens_at_home() {
     );
     let away = mover.run(&partition, 1, &Asked::default());
     assert!(matches!(away, Ok(Ended::Moved(_))), "moved away: {away:?}");
+    super::moved_in::opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition);
     let there = stores[1].tip(&partition).unwrap().expect("a head");
     let back = mover.run(&partition, 0, &Asked::default());
     assert!(matches!(back, Ok(Ended::Moved(_))), "moved back: {back:?}");
@@ -1142,6 +1165,7 @@ fn a_lost_moving_commit_leaves_the_item_unserved_and_named_never_reopened_beside
     );
     let moved = first.run(&partition, 1, &Asked::default());
     assert!(matches!(moved, Ok(Ended::Moved(_))), "moved: {moved:?}");
+    super::moved_in::opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition);
     assert_eq!(open_in(&urls, &partition), [1]);
     assert_eq!(head(&urls[0], &partition).3, "let-go");
     lost_to(&record, &partition, &before);
@@ -1247,6 +1271,12 @@ fn a_move_between_databases_stopped_before_its_switch_is_finished_by_the_next_ho
         (row.writer_group, row.database, row.moving_to),
         (1, Some(1), None)
     );
+    assert_eq!(
+        head(&urls[1], &partition).3,
+        "let-go",
+        "the mover opened nothing"
+    );
+    super::moved_in::opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition);
     let (group, epoch, generation, state) = head(&urls[1], &partition);
     assert_eq!(
         (group, epoch as u64, generation as u32, state.as_str()),
@@ -1328,10 +1358,13 @@ fn a_move_between_databases_undone_at_a_later_generation_fences_the_copy_before_
 /// Rows part 4c-v, item 4 (M2 4.2, Crashes, after step 4: "the target ...
 /// finishes step 5 from the record"): a move between databases switched in
 /// the record whose target's open then failed (`Switched::LetGo`) leaves
-/// the target's head let go at sequence 0 beside its copy; the sweep opens
-/// it at the source's close under the record's token, and it is served.
-/// Before, no sweep opened it: `reopen_let_go` refused it as a copy's, each
-/// sweep, the item served by no one.
+/// the target's head let go at sequence 0 beside its copy; the target
+/// group's writer opens it from the record at the source's close under the
+/// record's token, and it is served. The mover's sweep opens nothing at
+/// another group's partition (DL 2026-12-20, ruling A). Before 4c-v, no
+/// one opened it: `reopen_let_go` refused it as a copy's, each sweep, the
+/// item served by no one. (Its name is kept for the Failing-First trailer
+/// that names it; the open is now its writer's.)
 #[test]
 fn a_target_left_let_go_after_its_switch_is_opened_by_the_sweep_at_the_sources_close() {
     use meridian_changes::moves::points;
@@ -1373,6 +1406,12 @@ fn a_target_left_let_go_after_its_switch_is_opened_by_the_sweep_at_the_sources_c
         taken_by(&record, "bor-0-next"),
     );
     next.finish_or_undo();
+    assert_eq!(
+        head(&urls[1], &partition).3,
+        "let-go",
+        "the sweep opened nothing at another group's partition"
+    );
+    super::moved_in::opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition);
     let (group, epoch, generation, state) = head(&urls[1], &partition);
     assert_eq!(
         (group, epoch as u64, generation as u32, state.as_str()),

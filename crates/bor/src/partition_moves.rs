@@ -438,7 +438,14 @@ impl Mover {
         };
         let token = assignment::set(&**open, &item, &switch, &mover).map_err(not_set)?;
         self.groups.assign(partition, Some(target));
-        let epoch = to.open_under(partition, closing, target, &tip.head_digest, Some(token))?;
+        // Another group's: its writer opens it from the record (4.2 step 5;
+        // DL 2026-12-20, ruling A). The mover never opens at another group's
+        // partition.
+        let epoch = if target == self.groups.mine() {
+            to.open_under(partition, closing, target, &tip.head_digest, Some(token))?
+        } else {
+            token.epoch
+        };
         to.serve([partition]);
         source.serve([partition]);
         if across {
@@ -519,81 +526,19 @@ impl Mover {
     /// `partition`'s target, in database `here` its `open` row names, let
     /// go as a copy's after the record's switch -- its open failed
     /// ([`Switched::LetGo`]) -- opened from the record (M2 4.2, Crashes,
-    /// after step 4: the target finishes step 5): its source is the
-    /// database whose head of it is let go naming the row's group at the
-    /// last entry it holds; the copy is taken to that close and compared,
-    /// the source fenced where the mover's generation is above it, and the
-    /// target's head opened at the close under the row's token. A source not
-    /// found, or a digest that differs, holds the item unserved, named.
+    /// after step 4: the target finishes step 5) where the row names the
+    /// mover's own group ([`PostgresStore::open_moved_in`]). Another
+    /// group's is its writer's to open, on its next act (DL 2026-12-20,
+    /// ruling A): the mover never opens at another group's partition.
     fn open_switched(&self, partition: &str, row: &Assigned, here: usize) -> Result<()> {
-        let (_, seated) = self.record.as_ref().expect("moves through the record");
-        let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
-        let to = &self.stores[here];
-        let mut found = None;
-        for (d, store) in self.stores.iter().enumerate() {
-            if d == here {
-                continue;
-            }
-            if let Some(tip) = store.tip(partition)? {
-                if tip.let_go && tip.writer_group == Some(row.writer_group) && tip.held == tip.head
-                {
-                    found = Some((store, tip));
-                    break;
-                }
-            }
+        if row.writer_group != self.groups.mine() {
+            return Ok(());
         }
-        let unserved = |why: String| {
-            let words = meridian_changes::not_served(partition, &why);
-            to.hold_one(partition, words.clone());
-            StoreError::Unavailable(words)
-        };
-        let Some((source, closing)) = found else {
-            return Err(unserved(format!(
-                "its head in book database {here}, where the record names it, is let go as a \
-                 copy's, and no other database holds its source's close: unserved until it is \
-                 reconciled"
-            )));
-        };
-        to.hold_moving(partition);
-        let copied = to.tip(partition)?.map_or(0, |held| held.held);
-        to.copy_partition_from(source, partition, copied)?;
-        if to.chain_of(partition, 0, &[], closing.head)?.ok().as_ref() != Some(&closing.head_digest)
-        {
-            return Err(unserved(format!(
-                "its copy in book database {here} does not end at its source's digest at \
-                 sequence {}: unserved until it is reconciled",
-                closing.head
-            )));
-        }
-        self.fence_other(
-            partition,
-            source,
-            row.writer_group,
-            to,
-            mover.seat.generation,
-        )?;
-        self.groups.assign(partition, Some(row.writer_group));
-        let epoch = to.open_under(
-            partition,
-            closing.head,
-            row.writer_group,
-            &closing.head_digest,
-            Some(row.token),
-        )?;
-        to.serve([partition]);
-        source.serve([partition]);
-        if let Err(failed) = source.forget_partition(partition) {
-            tracing::warn!(
-                partition,
-                %failed,
-                "a partition moved out of a database: its projections are let go on the sweep"
-            );
-        }
+        let epoch = self.stores[here].open_moved_in(partition, row)?;
         tracing::info!(
             partition,
             group = row.writer_group,
             database = here,
-            closing = closing.head,
             epoch,
             "a move switched in the record whose target's open failed is opened from the record"
         );
@@ -628,15 +573,7 @@ impl Mover {
     }
 
     /// `partition`'s head in `other`, the move's other side, fenced before
-    /// `opener` opens it, where the move is finished or undone under a
-    /// generation above the one held there (DL 2026-12-19, M2 batch 1219b
-    /// item 1; normal moves change nothing): a let-go head raised to
-    /// `(generation, 0)`, its state unchanged, and the open goes on. An
-    /// open head naming `named` -- opened from a change the record lost --
-    /// is fenced the same way, and the item is named and opened nowhere;
-    /// `other` silent, the open waits for it. Either way the opener holds
-    /// the item unserved, naming why, and the move stays as the record
-    /// holds it.
+    /// `opener` opens it ([`PostgresStore::fence_other_side`]).
     fn fence_other(
         &self,
         partition: &str,
@@ -645,22 +582,7 @@ impl Mover {
         opener: &PostgresStore,
         generation: u32,
     ) -> Result<()> {
-        let d = other.database_number();
-        let why = match other.fence_head(partition, generation, named) {
-            Ok(None) | Ok(Some(false)) => return Ok(()),
-            Ok(Some(true)) => format!(
-                "its head in book database {d} is open beside its move's, opened from a change \
-                 the record lost: fenced there, and opened nowhere until it is reconciled"
-            ),
-            Err(failed) => format!(
-                "book database {d} did not answer the fence of its head there, which its open \
-                 waits for: {failed}"
-            ),
-        };
-        let words = meridian_changes::not_served(partition, &why);
-        opener.hold_one(partition, words.clone());
-        tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
-        Err(StoreError::Unavailable(words))
+        opener.fence_other_side(partition, other, named, generation)
     }
 
     /// Each move's record journalled through `bus` on `store`'s `~control`

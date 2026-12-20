@@ -6,11 +6,13 @@
 //! placement answers the first's partition. A member that has not seen an
 //! account reads the record's row on its cache miss only, never per act. A silent control database stops
 //! first placements, naming it (T12). Where no record is wired -- a sole
-//! writer, which takes no seat -- nothing is placed or read here.
+//! writer, which takes no seat -- nothing is placed or read here. A
+//! partition moved into a writer's group is learnt from the record's row
+//! and opened by that writer (M2 4.2 step 5; DL 2026-12-20, ruling A).
 
 use std::sync::Arc;
 
-use meridian_changes::assignment::Seated;
+use meridian_changes::assignment::{Assigned, Seated};
 use meridian_changes::seat::{silent, silent_where_cancelled};
 
 use super::*;
@@ -193,5 +195,162 @@ impl PostgresStore {
     /// Whether this store looks its accounts up in the record.
     pub(crate) fn looks_up_in_record(&self) -> bool {
         self.placing.get().is_some()
+    }
+
+    /// `partition`'s row in the record, read where this store's writer
+    /// finds its head let go or held above its token (M2 4.2 step 5; 7.1:
+    /// the refreshed map is the learn; DL 2026-12-20, ruling A). None where
+    /// no record is wired, it holds no row of it, or it does not answer:
+    /// nothing is learnt, and the head decides as before.
+    pub(crate) fn row_in_record(&self, partition: &str) -> Option<Assigned> {
+        let placing = self.placing.get()?;
+        let mut client = (placing.open)().ok()?;
+        let item = meridian_changes::assignment::Item {
+            store: "bor".into(),
+            item: partition.into(),
+        };
+        meridian_changes::assignment::now(&mut client, &item)
+            .ok()
+            .flatten()
+    }
+
+    /// Whether `row`, read just before, is this writer's to learn: open,
+    /// naming this member's group and this database, and this member
+    /// still holding its group's seat at the token it took it under, read
+    /// after the row. The row's token is `greatest(assignment.epoch,
+    /// seat.epoch)` (M2 2.3): read before a later take of the seat, it is
+    /// this seat's or a move's; read after one, the seat read after it
+    /// names the later take, and a writer deposed never learns its
+    /// successor's token.
+    pub(crate) fn mine_to_learn(&self, row: &Assigned) -> bool {
+        if row.moving_to.is_some()
+            || row.writer_group != self.groups.mine()
+            || row.database != Some(self.database_number())
+        {
+            return false;
+        }
+        let Some(placing) = self.placing.get() else {
+            return false;
+        };
+        let Some(held) = (placing.seated)() else {
+            return false;
+        };
+        let seat = meridian_changes::seat::Seat {
+            store: "bor".into(),
+            writer_group: self.groups.mine(),
+            writer_groups: self.groups.count(),
+        };
+        let Ok(mut client) = (placing.open)() else {
+            return false;
+        };
+        meridian_changes::seat::now(&mut client, &seat).is_ok_and(|now| {
+            now.holder.as_deref() == Some(held.holder.as_str())
+                && (now.generation, now.epoch) == (held.seat.generation, held.seat.epoch)
+        })
+    }
+
+    /// `partition` moved into this writer's group, opened here by this
+    /// writer under the record's token for it (M2 4.2 step 5, and Crashes
+    /// after step 4: the target, or the target group's next writer,
+    /// finishes step 5 from the record; DL 2026-12-20, ruling A). The mover
+    /// never opens at another group's partition. The record names the
+    /// target only after the mover's copy was compared with the source's
+    /// close (steps 3-4), so the head is opened at the last entry this
+    /// database holds, its own chain compared with that entry's digest, no
+    /// other database asked: a silent one holds no open. A head open here
+    /// already under the row's token is answered as it is. Anything else
+    /// holds the item unserved, named. Answers the epoch.
+    pub(crate) fn open_moved_in(&self, partition: &str, row: &Assigned) -> Result<u64> {
+        let here = self.database_number();
+        let mine = self.groups.mine();
+        let tip = self.tip(partition)?.ok_or_else(|| {
+            StoreError::Held(format!(
+                "partition {partition} is moving between databases: ask again in a moment"
+            ))
+        })?;
+        if !tip.let_go {
+            // Opened already: the open below finds it so, never opened
+            // twice.
+            return self.open_under(partition, tip.head, mine, &tip.head_digest, Some(row.token));
+        }
+        let chained = tip.held >= tip.head
+            && self.chain_of(partition, 0, &[], tip.held)?.ok().as_ref() == Some(&tip.held_digest);
+        if !chained {
+            let words = meridian_changes::not_served(
+                partition,
+                &format!(
+                    "its head in book database {here}, where the record names it, is let go, and \
+                     the entries held there do not chain to its last at sequence {}: unserved \
+                     until it is reconciled",
+                    tip.held
+                ),
+            );
+            self.hold_one(partition, words.clone());
+            return Err(StoreError::Unavailable(words));
+        }
+        self.groups.assign(partition, Some(mine));
+        let epoch =
+            self.open_under(partition, tip.held, mine, &tip.held_digest, Some(row.token))?;
+        tracing::info!(
+            partition,
+            group = mine,
+            database = here,
+            closing = tip.held,
+            epoch,
+            "a partition moved into this writer group is opened by its writer from the record"
+        );
+        Ok(epoch)
+    }
+
+    /// `partition` opened by this writer from the record's row for it --
+    /// the handed-on open (M2 4.2 step 5; DL 2026-12-20, ruling A) -- where
+    /// the row is open naming this writer's group and this database, and
+    /// this member still holds its group's seat: the item's token learnt,
+    /// and its head opened ([`Self::open_moved_in`]). Its epoch; none where
+    /// the record is not wired, or its row is not this writer's to open.
+    pub fn open_from_record(&self, partition: &str) -> Result<Option<u64>> {
+        let Some(row) = self.row_in_record(partition) else {
+            return Ok(None);
+        };
+        if !self.mine_to_learn(&row) {
+            return Ok(None);
+        }
+        self.fence.learn(partition, row.token, row.database);
+        self.open_moved_in(partition, &row).map(Some)
+    }
+
+    /// `partition`'s head in `other`, the move's other side, fenced before
+    /// this store opens it, where the move is finished or undone under a
+    /// generation above the one held there (DL 2026-12-19, M2 batch 1219b
+    /// item 1; normal moves change nothing): a let-go head raised to
+    /// `(generation, 0)`, its state unchanged, and the open goes on. An
+    /// open head naming `named` -- opened from a change the record lost --
+    /// is fenced the same way, and the item is named and opened nowhere;
+    /// `other` silent, the open waits for it. Either way this store holds
+    /// the item unserved, naming why, and the move stays as the record
+    /// holds it.
+    pub(crate) fn fence_other_side(
+        &self,
+        partition: &str,
+        other: &PostgresStore,
+        named: u32,
+        generation: u32,
+    ) -> Result<()> {
+        let d = other.database_number();
+        let why = match other.fence_head(partition, generation, named) {
+            Ok(None) | Ok(Some(false)) => return Ok(()),
+            Ok(Some(true)) => format!(
+                "its head in book database {d} is open beside its move's, opened from a change \
+                 the record lost: fenced there, and opened nowhere until it is reconciled"
+            ),
+            Err(failed) => format!(
+                "book database {d} did not answer the fence of its head there, which its open \
+                 waits for: {failed}"
+            ),
+        };
+        let words = meridian_changes::not_served(partition, &why);
+        self.hold_one(partition, words.clone());
+        tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
+        Err(StoreError::Unavailable(words))
     }
 }

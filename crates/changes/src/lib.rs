@@ -715,6 +715,24 @@ impl Fence {
         self.placed().remove(item).is_some()
     }
 
+    /// Learn `item` from the record's row for it (M2 2.3, 4.2 step 5; DL
+    /// 2026-12-20, ruling A): an item moved into this writer's group, its
+    /// token the record's answer and its database the row's, beside the
+    /// items the take answered. The refreshed map is the learn (7.1's
+    /// switch-learn window). A token at or below the seat's is held at the
+    /// seat's, as [`Fence::token_of`] holds every item; one below the
+    /// item's held already is never taken: the record's tokens only grow.
+    pub fn learn(&self, item: &str, token: token::Token, database: Option<u32>) {
+        self.items()
+            .entry(item.to_string())
+            .and_modify(|held| *held = (*held).max(token))
+            .or_insert(token);
+        match database {
+            Some(database) => self.placed().insert(item.to_string(), database),
+            None => self.placed().remove(item),
+        };
+    }
+
     /// The token this writer holds for `item`: the record's answer for it
     /// where one above the seat's was adopted, the seat's otherwise.
     pub fn token_of(&self, item: &str) -> token::Token {

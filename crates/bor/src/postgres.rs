@@ -2259,6 +2259,32 @@ enum Unbatched {
     /// An unexpected database error mid-batch: the batch is tried again one
     /// command at a time, so it is refused only for the command it was.
     Broken(StoreError),
+    /// Its head let go here, and the record's row names this writer's
+    /// group and this database, open (M2 4.2 step 5; DL 2026-12-20, ruling
+    /// A): opened by this writer from the record outside the batch's
+    /// transaction, then the batch tried again.
+    Opens(meridian_changes::assignment::Assigned),
+}
+
+impl Unbatched {
+    /// An open owed once more after this writer's own open from the
+    /// record: held, to be asked again, never opened twice in one batch.
+    fn settled(self) -> Self {
+        match self {
+            Unbatched::Opens(_) => Unbatched::Whole(StoreError::Held(
+                "a partition moved into this writer group is opening: ask again in a moment".into(),
+            )),
+            other => other,
+        }
+    }
+
+    /// What each command of the batch is answered.
+    fn refusal(self) -> StoreError {
+        match self.settled() {
+            Unbatched::Whole(failed) | Unbatched::Broken(failed) => failed,
+            Unbatched::Opens(_) => StoreError::Held(String::new()),
+        }
+    }
 }
 
 /// The same refusal again, for each command of a batch.
@@ -2576,7 +2602,16 @@ impl PostgresStore {
         batch: &[Pending],
         decider: &mut Decider<'_, '_>,
     ) -> Vec<Result<Acted>> {
-        let outcomes = match self.try_batch(partition, batch, decider) {
+        let tried = match self.try_batch(partition, batch, decider) {
+            // Moved into this writer's group and not opened yet: opened
+            // here from the record, then the batch again (M2 4.2 step 5).
+            Err(Unbatched::Opens(row)) => match self.open_moved_in(partition, &row) {
+                Ok(_) => self.try_batch(partition, batch, decider),
+                Err(failed) => Err(Unbatched::Whole(failed)),
+            },
+            tried => tried,
+        };
+        let outcomes = match tried.map_err(Unbatched::settled) {
             Ok(outcomes) => outcomes,
             Err(Unbatched::Broken(failed)) if batch.len() > 1 => {
                 tracing::warn!(
@@ -2588,16 +2623,18 @@ impl PostgresStore {
                 batch
                     .iter()
                     .map(|pending| {
-                        match self.try_batch(partition, std::slice::from_ref(pending), decider) {
+                        match self
+                            .try_batch(partition, std::slice::from_ref(pending), decider)
+                            .map_err(Unbatched::settled)
+                        {
                             Ok(mut alone) => alone.pop().unwrap_or_else(|| Err(again(&failed))),
-                            Err(Unbatched::Whole(failed) | Unbatched::Broken(failed)) => {
-                                Err(failed)
-                            }
+                            Err(unbatched) => Err(unbatched.refusal()),
                         }
                     })
                     .collect()
             }
-            Err(Unbatched::Whole(failed) | Unbatched::Broken(failed)) => {
+            Err(unbatched) => {
+                let failed = unbatched.refusal();
                 return batch.iter().map(|_| Err(again(&failed))).collect();
             }
         };
@@ -2677,6 +2714,42 @@ impl PostgresStore {
                         })?
                     }
                 };
+                // A head let go here, or held above this writer's token for
+                // it: the record's row decides, where the record is wired
+                // (M2 4.2 step 5; 7.1: the refreshed map is the learn; DL
+                // 2026-12-20, ruling A). Open naming this writer's group and
+                // this database, this member's seat still its own: its token
+                // learnt, and a head let go opened by this writer from the
+                // record before the batch. Open naming another group, the
+                // head let go: not the owner, naming the row's group. Any
+                // other row -- moving, none, not read -- leaves the head to
+                // decide as before.
+                let let_go = held.get::<_, &str>(5) == meridian_changes::moves::LET_GO;
+                let above = meridian_changes::token::Token {
+                    generation: u32::try_from(held.get::<_, i32>(4)).unwrap_or_default(),
+                    epoch: held.get::<_, i64>(1) as u64,
+                } > self.fence.token_of(partition);
+                if (let_go || above) && self.looks_up_in_record() {
+                    if let Some(row) = self.row_in_record(partition) {
+                        if self.mine_to_learn(&row) {
+                            self.fence.learn(partition, row.token, row.database);
+                            self.groups.assign(partition, Some(row.writer_group));
+                            if let_go {
+                                return Err(Unbatched::Opens(row));
+                            }
+                        } else if let_go
+                            && row.moving_to.is_none()
+                            && row.writer_group != self.groups.mine()
+                            && row.writer_group < self.groups.count()
+                        {
+                            self.groups.assign(partition, Some(row.writer_group));
+                            return Err(Unbatched::Whole(StoreError::NotOwned {
+                                partition: partition.to_string(),
+                                group: row.writer_group,
+                            }));
+                        }
+                    }
+                }
                 // Another writer group named the partition's owner (step 3d; ruled
                 // 2026-11-14): moved to it, so the batch is handed to it -- read
                 // before the epoch, as a move is never a fence.
@@ -5775,7 +5848,9 @@ impl PostgresStore {
     /// `switching`, where the move runs through the ownership record (M2
     /// 4.2): the record's switch, asked once the source has let go at N and
     /// before the target opens; the target's head is opened at N under the
-    /// token it answers, both parts. Refused or failed, nothing opens: the
+    /// token it answers, both parts, where the target is the mover's own
+    /// group -- another group's writer opens it from the record (4.2 step
+    /// 5; DL 2026-12-20, ruling A). Refused or failed, nothing opens: the
     /// source stays let go and the record `moving`, for the mover or the
     /// next holder of its seat to finish or undo from the record (4.2,
     /// Crashes).
@@ -6207,6 +6282,16 @@ impl PostgresStore {
                     let switch = switching.expect("let go here only through the record");
                     let token = switch().map_err(StoreError::Unavailable)?;
                     self.groups.assign(partition, Some(target));
+                    // Another group's: its writer opens it from the record
+                    // (M2 4.2 step 5; DL 2026-12-20, ruling A). The mover
+                    // never opens at another group's partition.
+                    if target != self.groups.mine() {
+                        self.serve([partition]);
+                        return Ok(Switched::Moved {
+                            closing,
+                            epoch: token.epoch,
+                        });
+                    }
                     let epoch =
                         self.open_under(partition, closing, target, &head_digest, Some(token))?;
                     self.serve([partition]);
@@ -6270,7 +6355,23 @@ impl PostgresStore {
                             failed,
                             "a partition let go: its target opens on the sweep"
                         );
+                        // Another group's: its writer opens it from the
+                        // record, and the mover's own stores hold nothing
+                        // for it (DL 2026-12-20, ruling A).
+                        if token.is_some() && target != self.groups.mine() {
+                            self.serve([partition]);
+                            to.serve([partition]);
+                        }
                         return Ok(Switched::LetGo { closing, epoch });
+                    }
+                    // Through the record to another group: its writer opens
+                    // it from the record (M2 4.2 step 5; DL 2026-12-20,
+                    // ruling A). The mover never opens at another group's
+                    // partition.
+                    if token.is_some() && target != self.groups.mine() {
+                        self.serve([partition]);
+                        to.serve([partition]);
+                        return Ok(Switched::Moved { closing, epoch });
                     }
                     match to.open_under(partition, closing, target, &head_digest, token) {
                         Ok(epoch) => {
@@ -6462,8 +6563,9 @@ impl PostgresStore {
                                 writer_group = EXCLUDED.writer_group,
                                 generation = EXCLUDED.generation, state = 'open'
                           WHERE NOT $8::boolean
-                             OR (book_partition_head.generation, book_partition_head.epoch)
-                                <= (EXCLUDED.generation, EXCLUDED.epoch)",
+                             OR (book_partition_head.state = 'let-go'
+                                 AND (book_partition_head.generation, book_partition_head.epoch)
+                                     <= (EXCLUDED.generation, EXCLUDED.epoch))",
                         meridian_changes::captured::greatest_generation_of(BOOK_HEADS)
                     ),
                     &[
@@ -6481,16 +6583,31 @@ impl PostgresStore {
             if opened == 0 && compared {
                 let held = tx
                     .query_opt(
-                        "SELECT generation, epoch FROM book_partition_head WHERE partition = $1",
+                        "SELECT generation, epoch, state, writer_group, sequence
+                           FROM book_partition_head WHERE partition = $1",
                         &[&partition],
                     )
-                    .map_err(unavailable)?
-                    .map(|row| meridian_changes::token::Token {
-                        generation: u32::try_from(row.get::<_, i32>(0)).unwrap_or_default(),
-                        epoch: row.get::<_, i64>(1) as u64,
-                    });
-                if let Some(head) = held.filter(|head| *head > token) {
-                    return Err(meridian_changes::Fenced { mine: token, head }.into());
+                    .map_err(unavailable)?;
+                if let Some(held) = held {
+                    let head = meridian_changes::token::Token {
+                        generation: u32::try_from(held.get::<_, i32>(0)).unwrap_or_default(),
+                        epoch: held.get::<_, i64>(1) as u64,
+                    };
+                    if head > token {
+                        return Err(meridian_changes::Fenced { mine: token, head }.into());
+                    }
+                    // Open already under this token, named this group, at
+                    // or past the close: opened once, by the mover of its
+                    // group or its writer from the record (M2 4.2 step 5;
+                    // DL 2026-12-20, ruling A), and never opened again
+                    // back to the close over what was written since.
+                    if head == token
+                        && held.get::<_, &str>(2) != meridian_changes::moves::LET_GO
+                        && held.get::<_, Option<i32>>(3) == Some(group as i32)
+                        && held.get::<_, i64>(4) >= closing as i64
+                    {
+                        return Ok(epoch);
+                    }
                 }
             }
             if opened == 0 {
@@ -6502,7 +6619,13 @@ impl PostgresStore {
             }
             Ok(epoch)
         })?;
-        // Opened here: served by this writer (M2 4.2 step 5).
+        // Opened here: served by this writer (M2 4.2 step 5), which holds
+        // the item's token where it is its own group's (2.3: a token per
+        // item; DL 2026-12-20, ruling A).
+        if let Some(token) = token.filter(|_| group == self.groups.mine()) {
+            self.fence
+                .learn(partition, token, Some(self.database_number()));
+        }
         self.serve([partition]);
         Ok(opened)
     }
