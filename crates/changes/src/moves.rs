@@ -208,3 +208,16 @@ pub mod points {
 /// presented, and it keeps the token it was let go under. The book and the
 /// lake keep it in each head row's `state`, beside `open`.
 pub const LET_GO: &str = "let-go";
+
+/// Why an item a move let go is not served yet (M2 4.2 step 5 and Abort;
+/// DL 2026-12-19, "an act needing a moved-in item its member has not
+/// opened"): from its source's let-go until its target opens it, or until
+/// its source is opened again after an abort. An act needing it is held as
+/// a request is through a move ([`hold`]), then refused naming it.
+pub const OPENED_NOT_YET: &str = "its move let it go and has not opened it yet";
+
+/// Whether a refusal's words say an item is held by a move not yet opened
+/// ([`OPENED_NOT_YET`]): the one not-served refusal an act waits on.
+pub fn is_opened_not_yet(detail: &str) -> bool {
+    detail.contains(OPENED_NOT_YET)
+}

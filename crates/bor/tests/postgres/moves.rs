@@ -638,3 +638,52 @@ fn a_move_finished_at_a_later_generation_fences_the_sources_head_before_the_targ
         "the source fenced at the later generation, its state unchanged"
     );
 }
+
+/// M2 4.2 step 5 and Abort (DL 2026-12-19, "an act needing a moved-in item
+/// its member has not opened"): from the source's let-go until the target
+/// opens, the item is held unserved; an act needing it is held for the
+/// move's hold, then refused retryably naming it, never decided without
+/// it; once the move is finished, it is served. Before, the act waited the
+/// hold on the let-go head and was refused as a partition moving between
+/// databases, the item not named as not served.
+#[test]
+fn an_act_needing_an_item_a_move_holds_is_held_then_refused_naming_it() {
+    let (_url, stores, record) = seated_book("bor_move_unserved");
+    let partition = group_zeros(&record, 0);
+    let spread =
+        meridian_bor::spread::Spread::new(vec![Arc::clone(&stores[0])], stores[0].groups());
+    let account = placed_in(&spread, &partition, 8);
+    super::seats::act_once(&spread, &account).expect("served before the move");
+    let first = mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    stopped_at(&first, "book.switch.let-go", &partition);
+    let asked = std::time::Instant::now();
+    let refused = super::seats::act_once(&spread, &account).expect_err("its item is held");
+    let waited = asked.elapsed();
+    let words = refused.to_string();
+    assert!(
+        matches!(refused, meridian_bor::store::StoreError::Unavailable(_))
+            && meridian_changes::is_not_served(&words)
+            && words.contains(&partition),
+        "refused naming the item as not served: {words}"
+    );
+    assert!(
+        waited >= meridian_changes::moves::hold() / 2,
+        "held for the move's hold first: {waited:?}"
+    );
+    let next = mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        taken_by(&record, "bor-0-next"),
+    );
+    assert!(matches!(
+        next.finish_or_undo().as_slice(),
+        [Ended::Moved(_)]
+    ));
+    assert_eq!(stores[0].serves(&partition), Ok(()), "served once opened");
+}

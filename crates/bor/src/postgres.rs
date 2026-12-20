@@ -6177,6 +6177,8 @@ impl PostgresStore {
                         Err(failed) if timed_out(&failed) => return Ok(Switched::TimedOut),
                         Err(failed) => return Err(unavailable(failed)),
                     }
+                    // Let go: unserved until it opens (M2 4.2 step 5).
+                    self.hold_moving(partition);
                     // A mover stopped here leaves the record `moving` and
                     // its source let go, finished from the record (M2 4.2,
                     // Crashes): a test stops it here.
@@ -6187,6 +6189,7 @@ impl PostgresStore {
                     self.groups.assign(partition, Some(target));
                     let epoch =
                         self.open_under(partition, closing, target, &head_digest, Some(token))?;
+                    self.serve([partition]);
                     Ok(Switched::Moved { closing, epoch })
                 }
                 Ending::Home { closing, epoch } => {
@@ -6225,6 +6228,12 @@ impl PostgresStore {
                             };
                         }
                     }
+                    // Let go through the record: unserved on either side
+                    // until the target opens it (M2 4.2 step 5).
+                    if switching.is_some() {
+                        self.hold_moving(partition);
+                        to.hold_moving(partition);
+                    }
                     // Through the record: its switch before the target opens,
                     // and the open under the token it answers (4.2 steps 4-5).
                     let token = match switching {
@@ -6244,7 +6253,11 @@ impl PostgresStore {
                         return Ok(Switched::LetGo { closing, epoch });
                     }
                     match to.open_under(partition, closing, target, &head_digest, token) {
-                        Ok(epoch) => Ok(Switched::Moved { closing, epoch }),
+                        Ok(epoch) => {
+                            self.serve([partition]);
+                            to.serve([partition]);
+                            Ok(Switched::Moved { closing, epoch })
+                        }
                         Err(failed) => {
                             tracing::warn!(partition, %failed, "a partition let go: its target opens on the sweep");
                             Ok(Switched::LetGo { closing, epoch })
@@ -6388,7 +6401,7 @@ impl PostgresStore {
         token: Option<meridian_changes::token::Token>,
     ) -> Result<u64> {
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        let opened = transaction::write(&mut conn, unavailable, |tx| {
             tx.batch_execute(&format!(
                 "SET LOCAL lock_timeout = {bound};
                  SET LOCAL idle_in_transaction_session_timeout = {bound}",
@@ -6443,7 +6456,10 @@ impl PostgresStore {
                 );
             }
             Ok(epoch)
-        })
+        })?;
+        // Opened here: served by this writer (M2 4.2 step 5).
+        self.serve([partition]);
+        Ok(opened)
     }
 
     /// `partition`'s head here, let go by a move that was then aborted,
@@ -6502,7 +6518,7 @@ impl PostgresStore {
             }
         }
         let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
+        let epoch = transaction::write(&mut conn, unavailable, |tx| {
             let reopened = tx
                 .execute(
                     "UPDATE book_partition_head
@@ -6540,7 +6556,10 @@ impl PostgresStore {
                     self.database_number()
                 ))),
             }
-        })
+        })?;
+        // Open again here: served by this writer (M2 4.2, Abort).
+        self.serve([partition]);
+        Ok(epoch)
     }
 
     /// `partition`'s head here fenced at generation `generation`, epoch 0,
@@ -6586,6 +6605,15 @@ impl PostgresStore {
     /// held already ([`meridian_changes::Fence::hold_one`]).
     pub fn hold_one(&self, item: &str, why: String) {
         self.fence.hold_one(item, why);
+    }
+
+    /// Hold `partition` unserved here as a move holds it, from its let-go
+    /// until it opens ([`meridian_changes::moves::OPENED_NOT_YET`]).
+    pub fn hold_moving(&self, partition: &str) {
+        self.hold_one(
+            partition,
+            meridian_changes::not_served(partition, meridian_changes::moves::OPENED_NOT_YET),
+        );
     }
 
     /// The partitions whose head this database holds let go by a move (M2

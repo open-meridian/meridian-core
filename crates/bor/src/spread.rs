@@ -764,17 +764,27 @@ impl Store for Spread {
                     self.route_again(&partition);
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                // It needs an item whose database did not answer the take's
-                // raise (E3): that database raised again, once, and the act
-                // goes on where it now answers; else refused, naming the
-                // item and the database.
-                Err(StoreError::Unavailable(words))
-                    if meridian_changes::is_not_served(&words) && !raised_again =>
-                {
-                    raised_again = true;
-                    if !self.raise_again()? {
+                // It needs an item its member does not serve. One whose
+                // database did not answer the take's raise (E3): that
+                // database raised again, once, and the act goes on where it
+                // now answers. One a move let go and has not opened yet:
+                // held as a request is through a move, within the hold (M2
+                // 4.2 step 5 and Abort; DL 2026-12-19). Else refused, naming
+                // the item and why.
+                Err(StoreError::Unavailable(words)) if meridian_changes::is_not_served(&words) => {
+                    if !raised_again {
+                        raised_again = true;
+                        if self.raise_again()? {
+                            continue;
+                        }
+                    }
+                    if !meridian_changes::moves::is_opened_not_yet(&words)
+                        || std::time::Instant::now() >= deadline
+                    {
                         return Err(StoreError::Unavailable(words));
                     }
+                    self.route_again(&partition);
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 other => return other,
             }
@@ -913,11 +923,27 @@ impl Store for Spread {
         let store = self.database(self.of(&partition));
         // Its item not served (E3): its database raised again, once, and
         // placed there if it answers; else refused by name, never waited on.
+        // One a move let go and has not opened yet is held within the hold
+        // first (M2 4.2 step 5 and Abort; DL 2026-12-19).
         if let Err(why) = store.serves(&partition) {
             if !self.raise_again()? {
-                return Err(StoreError::Unavailable(why));
+                let deadline = std::time::Instant::now() + crate::moves::hold_now();
+                let mut why = why;
+                while meridian_changes::moves::is_opened_not_yet(&why)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    match store.serves(&partition) {
+                        Ok(()) => break,
+                        Err(still) => why = still,
+                    }
+                }
+                store
+                    .serves(&partition)
+                    .map_err(|_| StoreError::Unavailable(why))?;
+            } else {
+                store.serves(&partition).map_err(StoreError::Unavailable)?;
             }
-            store.serves(&partition).map_err(StoreError::Unavailable)?;
         }
         let placed = store.place_first(account_id, key)?;
         self.own().learn_placement(account_id, &placed);

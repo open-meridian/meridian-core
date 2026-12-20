@@ -382,6 +382,10 @@ impl Mover {
             );
             return Ok(None);
         }
+        // Let go: unserved on either side until it opens again or there
+        // (M2 4.2 step 5 and Abort).
+        source.hold_moving(partition);
+        to.hold_moving(partition);
         let closing = tip.head;
         let at = if across {
             let copied = to.tip(partition)?.map_or(0, |held| held.held);
@@ -416,6 +420,7 @@ impl Mover {
                 ..read.clone()
             };
             self.reopen(partition, &undone)?;
+            to.serve([partition]);
             return Ok(None);
         }
         if across {
@@ -434,6 +439,8 @@ impl Mover {
         let token = assignment::set(&**open, &item, &switch, &mover).map_err(not_set)?;
         self.groups.assign(partition, Some(target));
         let epoch = to.open_under(partition, closing, target, &tip.head_digest, Some(token))?;
+        to.serve([partition]);
+        source.serve([partition]);
         if across {
             if let Err(failed) = source.forget_partition(partition) {
                 tracing::warn!(
@@ -476,7 +483,10 @@ impl Mover {
                 "the record names database {here} for {partition}, which this book does not reach"
             ))
         })?;
+        // Unserved until it opens again (M2 4.2, Abort).
+        source.hold_moving(partition);
         let epoch = source.reopen_let_go(partition, row.writer_group, row.token)?;
+        source.serve([partition]);
         self.groups.assign(partition, Some(row.writer_group));
         tracing::info!(
             partition,
