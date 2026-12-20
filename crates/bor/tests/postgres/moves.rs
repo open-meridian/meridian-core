@@ -1441,3 +1441,55 @@ fn a_target_left_let_go_after_its_switch_is_opened_by_the_sweep_at_the_sources_c
     assert_eq!(head(&urls[0], &partition).3, "let-go");
     assert_eq!(stores[1].serves(&partition), Ok(()), "served once opened");
 }
+
+/// Rows part 4c-v, item 5: a move between databases undone to `open` and
+/// its source opened again, its copy left in the target's database (the
+/// head let go, its entries kept): the copy is neither served nor written.
+/// The target group's writer in that database commits nothing to it, and
+/// a read of the account through the book's databases holds no entry
+/// twice.
+#[test]
+fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written() {
+    let (urls, stores, record) = seated_two_databases("bor_move_left_copy");
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
+    deposed_across(&stores, &record, &partition, "bor-0-next");
+    let next = mover_over(
+        stores.clone(),
+        Groups::one(),
+        &record,
+        taken_by(&record, "bor-0-after"),
+    );
+    assert!(next.finish_or_undo().is_empty(), "undone");
+    assert_eq!(now(&record, &partition).moving_to, None);
+    assert_eq!(open_in(&urls, &partition), [0]);
+    let copy = stores[1].tip(&partition).unwrap().expect("the copy's head");
+    assert!(copy.let_go && copy.held > copy.head, "{copy:?}");
+    // The target group's writer in its own database.
+    let one = Arc::new(
+        PostgresStore::connect(&urls[1], 4)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap())
+            .with_partitions(8),
+    );
+    one.pin_owners().unwrap();
+    Store::adopt(one.as_ref()).unwrap();
+    let written = super::seats::act_once(one.as_ref(), &account);
+    assert!(written.is_err(), "the copy is not written: {written:?}");
+    assert_eq!(
+        stores[1].tip(&partition).unwrap(),
+        Some(copy),
+        "nothing committed to the copy"
+    );
+    let journal = meridian_bor::spread::Spread::new(stores.clone(), stores[0].groups())
+        .journal(&account)
+        .unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    assert!(
+        journal
+            .iter()
+            .all(|entry| seen.insert(entry.entry_id.clone())),
+        "no entry twice: {journal:?}"
+    );
+}
