@@ -21,7 +21,9 @@
 //! announcements says some were lost -- its connection to the broker was
 //! lost and made again, or its queue was full -- and when a subscription
 //! that ended is made again: an announcement made meanwhile was never
-//! heard. A subscription the broker would not make, or that ended, is said
+//! heard. It is tried again on each tick until one is answered, so a loss
+//! while the conductor does not answer waits for it, not for the 30-second
+//! read. A subscription the broker would not make, or that ended, is said
 //! in the dashboard's health: until it is made, access changes reach this
 //! replica at the 30-second read.
 //!
@@ -212,6 +214,11 @@ async fn refresh_counting(
     // at the next tick, any after it at the 30-second read, so one the
     // broker keeps ending is not made, and read on, twice a second.
     let mut ended: u32 = 0;
+    // Announcements missed -- lost, or made while no subscription was
+    // held -- and not read since: owed a read on each tick until one is
+    // answered, so a loss while the conductor does not answer is not
+    // spent on a read that fails (the re-review of C1 part 3's fixes, N3).
+    let mut owed = false;
     loop {
         let came = tokio::select! {
             heard = heard(&mut changed) => Came::Heard(heard.is_some()),
@@ -272,8 +279,9 @@ async fn refresh_counting(
                         rose
                     }
                 };
+                owed |= missed;
                 (
-                    every_30_seconds || read_again || missed,
+                    every_30_seconds || read_again || owed,
                     every_30_seconds,
                     missed,
                 )
@@ -281,6 +289,11 @@ async fn refresh_counting(
         };
         if to_read {
             let read = read(&bus, &cache, clock.as_ref()).await;
+            if read.is_ok() && std::mem::take(&mut owed) && !on_a_change {
+                // What was missed, read at last: read again past the
+                // conductor's snapshot, as a change is.
+                again = Some(ticks + again_after);
+            }
             // What is checked again on each read tried: the 30-second
             // read, answered or not, and a read on a change only where the
             // records changed.
@@ -408,6 +421,8 @@ mod tests {
         /// shared snapshot answers when the change was not marked on it --
         /// made by another process, or heard before the writer marked it.
         snapshot: Arc<Mutex<Option<(AccessRecords, std::time::Instant)>>>,
+        /// Whether it has stopped answering.
+        silent: Arc<std::sync::atomic::AtomicBool>,
     }
 
     /// The conductor's `meridian_config::shared::FRESH_FOR`, which this
@@ -435,7 +450,12 @@ mod tests {
             let answering = Arc::clone(&records);
             let snapshot: Arc<Mutex<Option<(AccessRecords, std::time::Instant)>>> = Arc::default();
             let held = Arc::clone(&snapshot);
+            let silent: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+            let stopped = Arc::clone(&silent);
             bus.serve(ACCESS_RECORDS, move |_| {
+                if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("the conductor is not answering".into());
+                }
                 let mut held = held.lock().unwrap();
                 let mut records = match &*held {
                     Some((records, read_at)) if read_at.elapsed() < CONDUCTOR_FRESH_FOR => {
@@ -456,6 +476,7 @@ mod tests {
                 records,
                 committed: Mutex::new(0),
                 snapshot,
+                silent,
             }
         }
 
@@ -642,6 +663,36 @@ mod tests {
             || replicas.iter().all(|cache| !holds(cache)),
         )
         .await;
+    }
+
+    /// The re-review of C1 part 3's fixes, N3: announcements lost while the
+    /// conductor does not answer are owed a read until one is answered, not
+    /// spent on the first read tried. The connection to the broker is lost
+    /// and made again while the conductor is down; it answers again 3 s
+    /// later, and the withdrawal made meanwhile is held within a test's 2 s
+    /// of that, not left to the 30-second read. In the runtime's paused
+    /// time.
+    #[tokio::test(start_paused = true)]
+    async fn announcements_lost_while_the_conductor_is_down_are_read_when_it_answers() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let backend = Arc::new(meridian_bus::MemoryBackend::new());
+        let conductor = Conductor::serving(&backend);
+        let lost = Arc::new(AtomicU64::new(0));
+        let cache = Arc::new(RecordsCache::default());
+        let losses = Arc::clone(&lost);
+        tokio::spawn(refresh_counting(
+            Arc::clone(&conductor.bus),
+            Arc::clone(&cache),
+            Arc::new(meridian_clock::SystemClock),
+            move |_: &Subscription| losses.load(Ordering::SeqCst),
+        ));
+        within("the first read", Duration::from_secs(5), || holds(&cache)).await;
+        conductor.silent.store(true, Ordering::SeqCst);
+        conductor.withdraw(true);
+        lost.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        conductor.silent.store(false, Ordering::SeqCst);
+        within("the withdrawal", Duration::from_secs(2), || !holds(&cache)).await;
     }
 
     /// The review of C1 part 3, M1: a change announced that leaves the
