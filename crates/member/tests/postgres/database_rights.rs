@@ -830,11 +830,13 @@ fn a_seat_holders_login_seeds_its_own_stores_items_only() {
 }
 
 /// M2 2.1 (A12: "only the book's login writes account rows"), 4.5: the
-/// lake's login can neither place an account nor seed accounts' rows; the
-/// book's places it.
+/// lake's login can neither place an account, seed accounts' rows nor move
+/// one (DL 2026-12-20, 4e option B); the book's places it.
 #[test]
 fn only_the_books_login_writes_account_rows() {
-    use meridian_changes::account::{now, place, seed, PLACEMENT_REFUSED, SEED_REFUSED};
+    use meridian_changes::account::{
+        move_to, now, place, seed, MOVE_REFUSED, PLACEMENT_REFUSED, SEED_REFUSED,
+    };
     let deployed = deployed("accounts");
     let seat = meridian_changes::seat::Seat {
         store: "bor".into(),
@@ -861,6 +863,22 @@ fn only_the_books_login_writes_account_rows() {
     );
     assert_eq!(now(&mut book, "ACC-1").unwrap(), None, "nothing placed");
     assert_eq!(place(&mut book, "ACC-1", "P0").expect("the book's"), "P0");
+    let as_lake = || Ok(deployed.login("meridian_lake", SERVING_PASSWORD));
+    let anyone = meridian_changes::assignment::Mover {
+        holder: "lake-0".into(),
+        seat: meridian_changes::token::Token {
+            generation: 1,
+            epoch: 3,
+        },
+    };
+    match move_to(&as_lake, "ACC-1", "P0", "P1", &anyone) {
+        Err(meridian_changes::assignment::NotSet::Refused(words)) => assert!(
+            words.starts_with(MOVE_REFUSED) && words.contains("meridian_lake"),
+            "{words}"
+        ),
+        other => panic!("the lake's login moved an account: {other:?}"),
+    }
+    assert_eq!(now(&mut book, "ACC-1").unwrap().as_deref(), Some("P0"));
 }
 
 /// The rights every login and PUBLIC hold on the ownership record's

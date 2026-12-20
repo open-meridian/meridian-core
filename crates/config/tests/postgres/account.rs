@@ -1,9 +1,10 @@
 //! An account's partition in the record (M2 2.2, 2.5, 4.5; v32 item 1):
 //! the first placement, the accounts' seed from the book's journals and the
-//! read on a miss (configuration migration 0041).
+//! read on a miss (configuration migration 0041); an account's move, one
+//! compare-and-set on its row (0043; DL 2026-12-20, 4e option B).
 
 use super::assignment::{changed_after, item, last_change};
-use super::ownership::{client, seed};
+use super::ownership::{client, seed, take};
 use super::*;
 use meridian_changes::assignment;
 
@@ -341,5 +342,147 @@ fn a_placement_and_a_miss_on_a_silent_record_name_the_control_database() {
     assert_eq!(
         account::place(&mut bounded, "ACC-silent", "P0").unwrap(),
         "P0"
+    );
+}
+
+/// The book's partitions P0 and P2 in writer group 0 and P1 in group 1,
+/// each group's seat taken (`bor-0`, `bor-1`), and ACC-1 placed in P0:
+/// the record, and each seat's holder at its token.
+fn moving_accounts(tag: &str) -> (Scratch, PostgresStore, [assignment::Mover; 2]) {
+    use meridian_changes::account;
+    let (url, kept) = store_at(tag);
+    let mut record = client(&url);
+    seed(&mut record, "bor", 2, 0, 4).unwrap();
+    seed(&mut record, "bor", 2, 1, 9).unwrap();
+    let holder = |record: &mut postgres::Client, group: i32, epoch: i64| {
+        let name = format!("bor-{group}");
+        let (generation, epoch) = take(record, "bor", group, 2, (None, epoch), &name).unwrap();
+        assignment::Mover {
+            holder: name,
+            seat: meridian_changes::token::Token {
+                generation: generation as u32,
+                epoch: epoch as u64,
+            },
+        }
+    };
+    let holders = [holder(&mut record, 0, 4), holder(&mut record, 1, 9)];
+    for (name, group) in [("P0", 0), ("P1", 1), ("P2", 0)] {
+        assignment::seed(&mut record, &item("bor", name), group, group, 2).unwrap();
+    }
+    assert_eq!(account::place(&mut record, "ACC-1", "P0").unwrap(), "P0");
+    (url, kept, holders)
+}
+
+fn refused_move(answer: Result<String, assignment::NotSet>) -> String {
+    match answer {
+        Err(assignment::NotSet::Refused(words)) => words,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// DL 2026-12-20, 4e option B (M2 4.2's last paragraph, 4.5): an account's
+/// move is one compare-and-set on its row, partition from -> to, won by
+/// the holder of the seat of the source partition's writer group, and one
+/// change row, `AccountMoved`. Before, the record had no such call and an
+/// account's row never moved.
+#[test]
+fn an_accounts_move_is_one_compare_and_set_won_by_the_source_groups_seat_holder() {
+    use meridian_changes::account;
+    let (url, _store, [zero, one]) = moving_accounts("own_account_move");
+    let open = || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+    let mut record = client(&url);
+    let before = last_change(&mut record);
+    assert_eq!(
+        account::move_to(&open, "ACC-1", "P0", "P1", &zero).unwrap(),
+        "P1"
+    );
+    assert_eq!(
+        account::now(&mut record, "ACC-1").unwrap().as_deref(),
+        Some("P1")
+    );
+    assert_eq!(
+        changed_after(&mut record, before),
+        vec![(
+            "account:ACC-1".to_string(),
+            Some("P0".to_string()),
+            "P1".to_string(),
+            "AccountMoved".to_string()
+        )]
+    );
+    // From P1, group 1's: its seat's holder moves it on.
+    assert_eq!(
+        account::move_to(&open, "ACC-1", "P1", "P2", &one).unwrap(),
+        "P2"
+    );
+}
+
+/// DL 2026-12-20, 4e option B: an account's move is refused by name, and
+/// writes nothing, for an account the record holds no row of, a stale
+/// `from` (another moved it), a member not holding the source partition's
+/// group's seat, a partition the record does not hold, and one partition
+/// named twice. The switch no longer records `AccountMoved`: an account's
+/// move is never a switch of an item. Before, none of it was refused.
+#[test]
+fn an_accounts_move_is_refused_by_name_for_each_row_or_seat_not_as_read() {
+    use meridian_changes::account::{self, MOVE_REFUSED};
+    let (url, _store, [zero, one]) = moving_accounts("own_account_move_no");
+    let open = || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+    let mut record = client(&url);
+    let before = last_change(&mut record);
+    for (account, from, to, holder, says) in [
+        (
+            "ACC-9",
+            "P0",
+            "P1",
+            &zero,
+            "the record holds no row of account ACC-9",
+        ),
+        (
+            "ACC-1",
+            "P2",
+            "P1",
+            &zero,
+            "account ACC-1 is in partition P0 now, not P2",
+        ),
+        (
+            "ACC-1",
+            "P0",
+            "P1",
+            &one,
+            "partition P0's writer group 0 seat is bor-0@",
+        ),
+        (
+            "ACC-1",
+            "P0",
+            "P9",
+            &zero,
+            "no book partition P9 to move account ACC-1 to",
+        ),
+        ("ACC-1", "P0", "P0", &zero, "not P0 and P0"),
+    ] {
+        let words = refused_move(account::move_to(&open, account, from, to, holder));
+        assert!(
+            words.starts_with(MOVE_REFUSED) && words.contains(says),
+            "{says}: {words}"
+        );
+    }
+    let (generation, epoch) = zero.seat.stored().unwrap();
+    let switched = record.query_one(
+        "SELECT generation, epoch
+           FROM ownership_move_switch('bor', 'P0', 0, 0, 4, 1, 1, 'AccountMoved', 'bor-0', $1, $2)",
+        &[&generation, &epoch],
+    );
+    let words = switched
+        .err()
+        .and_then(|failed| failed.as_db_error().map(|db| db.message().to_string()))
+        .unwrap_or_default();
+    assert!(
+        words.contains("records PartitionMoved, not AccountMoved"),
+        "{words}"
+    );
+    assert_eq!(last_change(&mut record), before, "nothing written");
+    assert_eq!(
+        account::now(&mut record, "ACC-1").unwrap().as_deref(),
+        Some("P0")
     );
 }

@@ -322,12 +322,12 @@ pub struct Mover {
 /// the seat's token as held then. None before its first take.
 pub type Seated = dyn Fn() -> Option<Mover> + Send + Sync;
 
-/// What a move's switch records (M2 4.2 step 4): a partition's move, or an
-/// account's (`MoveAccount`, 4.2's last paragraph).
+/// What a move's switch records (M2 4.2 step 4): a partition's move. An
+/// account's (`MoveAccount`, 4.2's last paragraph) is a compare-and-set on
+/// its own row ([`crate::account::move_to`]), never a switch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Moved {
     Partition,
-    Account,
 }
 
 impl Moved {
@@ -335,7 +335,6 @@ impl Moved {
     pub fn kind(self) -> &'static str {
         match self {
             Self::Partition => "PartitionMoved",
-            Self::Account => "AccountMoved",
         }
     }
 }

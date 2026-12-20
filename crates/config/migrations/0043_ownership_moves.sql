@@ -15,8 +15,8 @@
 --   from_epoch, to_group, to_database, kind, mover, mover_generation,
 --   mover_epoch)`: 4.2 step 4, `moving` -> `open` under the target group and
 --   its database, with a new epoch: the one moment the owner changes. Its
---   change row's cause is the caller's kind, `PartitionMoved` or
---   `AccountMoved`. Answers the new token.
+--   change row's cause is the caller's kind, `PartitionMoved` (an
+--   account's move is `ownership_move_account`'s). Answers the new token.
 -- - `ownership_move_abort(store, item, from_group, from_database,
 --   from_epoch, to_group, to_database, mover, mover_generation,
 --   mover_epoch)`: 4.2, Abort, `moving` -> `open` under the group it moved
@@ -27,6 +27,14 @@
 --   token is its group's seat's. The name is the 1219b consensus's (item
 --   4); the caller's three arguments are item 1's (whether they keep the
 --   `mover_` names is for the names batch).
+-- - `ownership_move_account(account_id, from_partition, to_partition,
+--   holder, holder_generation, holder_epoch)`: an account's move in the
+--   record (4.2's last paragraph, 4.5; DL 2026-12-20, "CONSENSUS: rows 4d
+--   L9 ... and 4e", option B): one compare-and-set on the account's row,
+--   partition from -> to, made after the account's close and before its
+--   open; cause `AccountMoved`. No state or target column: the close entry
+--   in the source partition is the move's state, so an abort before the
+--   close writes nothing here. Answers the account's partition.
 --
 -- Each is one compare-and-set (2.3) against the row as its caller read it
 -- (`ownership_item_now`: its group, database, the move's target, and the
@@ -37,7 +45,10 @@
 -- deposed, or the same member at its seat's earlier epoch or under an
 -- older generation, wins nothing. For a move's three, that seat is the
 -- mover's, the store's group-0 seat (4.2: the mover is the store's group-0
--- writer). For the insert, it is the seat of the writer group the new row
+-- writer). For an account's move, it is the seat of the writer group the
+-- record holds the source partition in, under the book's login only (A12:
+-- only the book's login writes account rows): the group that wrote the
+-- close. For the insert, it is the seat of the writer group the new row
 -- names (10.7, amended: DL 2026-12-20, "CONSENSUS: rows 4d L9"): the
 -- writing group's writer places its own new item, and no caller names a
 -- group other than its own seat's. Each refuses by name and writes
@@ -199,8 +210,8 @@ BEGIN
     IF store IS NULL OR store = '' OR item IS NULL OR item = '' THEN
         RAISE EXCEPTION 'item move refused: a move names its store and its item';
     END IF;
-    IF kind IS NULL OR kind NOT IN ('PartitionMoved', 'AccountMoved') THEN
-        RAISE EXCEPTION 'item move refused: a switch of %''s item % records PartitionMoved or AccountMoved, not %',
+    IF kind IS NULL OR kind <> 'PartitionMoved' THEN
+        RAISE EXCEPTION 'item move refused: a switch of %''s item % records PartitionMoved, not % (an account''s move is ownership_move_account''s)',
             store, item, coalesce(kind, 'none');
     END IF;
     IF session_user::text IN ('meridian_lake', 'meridian_bor', 'meridian_instrument',
@@ -434,6 +445,91 @@ BEGIN
     epoch := seat_at;
 END
 $body$);
+
+    EXECUTE
+        'CREATE FUNCTION ownership_move_account(account_id text, from_partition text,
+                                                to_partition text, holder text,
+                                                holder_generation integer, holder_epoch bigint)
+         RETURNS text
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    held_generation integer;
+    held_group      integer;
+    held_in         text;
+    seat_by         text;
+    seat_at         bigint;
+    sequence        bigint;
+    moved           text;
+BEGIN
+    IF session_user::text IN ('meridian_lake', 'meridian_instrument', 'meridian_street',
+                              'meridian_conductor') THEN
+        RAISE EXCEPTION 'account move refused: only the book''s login moves account rows, not %',
+            session_user;
+    END IF;
+    IF account_id IS NULL OR account_id = '' THEN
+        RAISE EXCEPTION 'account move refused: a move names its account';
+    END IF;
+    IF from_partition IS NULL OR from_partition = '' OR to_partition IS NULL
+       OR to_partition = '' OR from_partition = to_partition THEN
+        RAISE EXCEPTION 'account move refused: account %''s move names the partition it leaves and another it goes to, not % and %',
+            account_id, coalesce(from_partition, 'none'), coalesce(to_partition, 'none');
+    END IF;
+
+    SELECT g.generation INTO STRICT held_generation FROM ownership_generation g FOR SHARE;
+    SELECT a.writer_group INTO held_group
+      FROM ownership_assignment a WHERE a.store = 'bor' AND a.item = from_partition FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'account move refused: the record holds no book partition % to move account % from. Nothing is written',
+            from_partition, account_id;
+    END IF;
+    PERFORM 1 FROM ownership_assignment a WHERE a.store = 'bor' AND a.item = to_partition FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'account move refused: the record holds no book partition % to move account % to. Nothing is written',
+            to_partition, account_id;
+    END IF;
+    SELECT o.partition INTO held_in FROM ownership_account o WHERE o.account_id = account_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'account move refused: the record holds no row of account %: an account is placed before it moves. Nothing is written',
+            account_id;
+    END IF;
+    SELECT s.holder, s.epoch INTO seat_by, seat_at
+      FROM ownership_seat s WHERE s.store = 'bor' AND s.writer_group = held_group FOR SHARE;
+
+    -- The feed's head held before the row, so the feed is in commit order
+    -- (0039); a refusal below rolls it back.
+    UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+     RETURNING h.last_sequence INTO STRICT sequence;
+    -- The compare-and-set: the row as the source's writer read it, and
+    -- that writer's seat as it holds it, in one statement.
+    UPDATE ownership_account o SET partition = to_partition
+      FROM ownership_seat s
+     WHERE o.account_id = account_id AND o.partition = from_partition
+       AND s.store = 'bor' AND s.writer_group = held_group
+       AND s.holder = holder AND s.epoch = holder_epoch AND held_generation = holder_generation
+    RETURNING o.partition INTO moved;
+    IF NOT FOUND THEN
+        IF seat_by IS DISTINCT FROM holder OR seat_at IS DISTINCT FROM holder_epoch
+           OR held_generation IS DISTINCT FROM holder_generation THEN
+            RAISE EXCEPTION 'account move refused: partition %''s writer group % seat is %@% under generation % now, not %@% under generation % as this move holds it: only its holder moves an account out of %. Nothing is written. Next: read the seat again (ownership_seat_now); a member that does not hold it moves nothing',
+                from_partition, held_group, coalesce(seat_by, 'none'),
+                coalesce(seat_at::text, 'none'), held_generation, coalesce(holder, 'none'),
+                coalesce(holder_epoch::text, 'none'), coalesce(holder_generation::text, 'none'),
+                from_partition;
+        END IF;
+        RAISE EXCEPTION 'account move refused: account % is in partition % now, not % as this move read it: another changed it. Nothing is written. Next: read the account again (ownership_account_now) and decide again',
+            account_id, held_in, from_partition;
+    END IF;
+
+    INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+    VALUES (sequence, clock_timestamp(), 'account:' || account_id, from_partition, moved,
+            session_user, 'AccountMoved');
+    RETURN moved;
+END
+$body$);
 END
 $do$;
 
@@ -444,4 +540,6 @@ REVOKE ALL ON FUNCTION ownership_move_switch(text, text, integer, integer, bigin
 REVOKE ALL ON FUNCTION ownership_move_abort(text, text, integer, integer, bigint, integer,
                                             integer, text, integer, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_assign_item(text, text, integer, integer, text, integer, bigint)
+    FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_move_account(text, text, text, text, integer, bigint)
     FROM PUBLIC;

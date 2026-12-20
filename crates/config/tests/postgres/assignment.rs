@@ -651,7 +651,7 @@ fn a_switch_from_open_and_an_intent_on_a_moving_row_are_refused_by_name() {
     for change in [
         Change::Switch {
             read: read.clone(),
-            kind: Moved::Account,
+            kind: Moved::Partition,
         },
         Change::Abort { read: read.clone() },
     ] {

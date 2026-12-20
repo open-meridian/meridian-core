@@ -1,6 +1,7 @@
 //! An account's partition in the record (M2 2.2, 2.5, 4.5): the calls of
 //! `ownership_seed_accounts`, `ownership_place_account` and
-//! `ownership_account_now` (configuration migration 0041).
+//! `ownership_account_now` (configuration migration 0041), and
+//! `ownership_move_account` (0043).
 //!
 //! The record's `account` row is the index of where an account lives: its
 //! partition, fixed at its first placement and changed only by its move.
@@ -8,13 +9,17 @@
 //! rebuilt from. It is read on a member's cache miss only, never per act;
 //! only the book's login writes it (M2 2.1, A12).
 
-use crate::generation::said;
+use crate::assignment::{Mover, NotSet};
+use crate::generation::{end, said, session};
 
 /// Every refusal of the accounts' seed begins with this.
 pub const SEED_REFUSED: &str = "account seed refused:";
 
 /// Every refusal of a first placement begins with this.
 pub const PLACEMENT_REFUSED: &str = "account placement refused:";
+
+/// Every refusal of an account's move begins with this.
+pub const MOVE_REFUSED: &str = "account move refused:";
 
 /// Seed the accounts' rows from the book's journals (M2 2.5): each
 /// `(account, partition)` the partition its open entry names. Set-based,
@@ -121,4 +126,78 @@ pub fn now(client: &mut postgres::Client, account: &str) -> Result<Option<String
                 said(&failed)
             ))
         })
+}
+
+/// `account`'s row moved from partition `from` to `to` (M2 4.2's last
+/// paragraph, 4.5; DL 2026-12-20, 4e option B): one compare-and-set, made
+/// after the account's close in `from` and before its open in `to`, won
+/// only by `holder`, the record's current holder of the seat of the writer
+/// group `from` is in, at the token it holds it under, under the book's
+/// login. On a session `open` makes; an answer not known is read back on
+/// another, the lost session ended first (M2 2.3): a row naming `to` then
+/// is this move's, as only the source's seat holder moves it out of `from`.
+/// Answers `to` where it was won or read back landed; why not otherwise,
+/// and nothing is written.
+pub fn move_to(
+    open: &dyn Fn() -> Result<postgres::Client, String>,
+    account: &str,
+    from: &str,
+    to: &str,
+    holder: &Mover,
+) -> Result<String, NotSet> {
+    let failed = |words: String| NotSet::Failed(crate::seat::silent_where_cancelled(words));
+    let called = format!("the move of account {account}'s row (SELECT ownership_move_account)");
+    let (generation, epoch) = holder
+        .seat
+        .stored()
+        .map_err(|odd| NotSet::Refused(format!("{MOVE_REFUSED} the holder's token {odd}")))?;
+    let mut client = open().map_err(|words| NotSet::Failed(crate::seat::silent(&words)))?;
+    let sent_on = session(&mut client).map_err(failed)?;
+    let words = match client.query_one(
+        "SELECT ownership_move_account($1, $2, $3, $4, $5, $6)",
+        &[&account, &from, &to, &holder.holder, &generation, &epoch],
+    ) {
+        Ok(row) => match row.try_get::<_, String>(0) {
+            Ok(moved) => return Ok(moved),
+            Err(odd) => format!("{called}: {}", said(&odd)),
+        },
+        Err(answer) => match answer.as_db_error() {
+            Some(db)
+                if db.code() == &postgres::error::SqlState::RAISE_EXCEPTION
+                    && db.message().starts_with(MOVE_REFUSED) =>
+            {
+                return Err(NotSet::Refused(db.message().to_string()))
+            }
+            Some(db)
+                if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE
+                    || db.code() == &postgres::error::SqlState::UNDEFINED_FUNCTION =>
+            {
+                return Err(NotSet::Failed(format!(
+                    "{called}: not made (configuration migration 0043, and the login's right to \
+                     call it): {}",
+                    db.message()
+                )))
+            }
+            _ => format!("{called}: {}", said(&answer)),
+        },
+    };
+    drop(client);
+    let mut again = open().map_err(|connect| {
+        failed(format!(
+            "{words}; the read-back could not connect: {connect}"
+        ))
+    })?;
+    end(&mut again, &sent_on)
+        .map_err(|ended| failed(format!("{words}; not known whether it landed: {ended}")))?;
+    match now(&mut again, account) {
+        Ok(Some(held)) if held == to => Ok(held),
+        Ok(held) => Err(NotSet::Refused(format!(
+            "{MOVE_REFUSED} not made: its answer was lost ({words}), and the read-back finds \
+             account {account} in {}",
+            held.as_deref().unwrap_or("no partition")
+        ))),
+        Err(read) => Err(failed(format!(
+            "{words}; not known whether it landed: the read-back failed: {read}"
+        ))),
+    }
 }
