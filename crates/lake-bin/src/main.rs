@@ -459,6 +459,17 @@ fn run() -> Result<(), String> {
                 Ok(())
             })?;
         }
+        // With several groups, each new dataset this writer is asked to
+        // write is placed first in the ownership record, under its own seat
+        // there, where it took one: only its own group's, over the record's
+        // count (M2 10.7; DL 2026-12-20, L9).
+        if groups.several() {
+            if let Some((open, seated)) = holding.mover() {
+                for store in &every_database {
+                    store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+                }
+            }
+        }
         // A sole writer waits here for its migrate's stamp, and told to
         // stop meanwhile adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {

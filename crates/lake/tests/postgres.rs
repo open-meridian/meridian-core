@@ -16776,6 +16776,9 @@ mod conformance;
 #[path = "postgres/moves.rs"]
 mod moves;
 
+#[path = "postgres/placing.rs"]
+mod placing;
+
 #[path = "postgres/seats.rs"]
 mod seats;
 

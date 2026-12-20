@@ -25,19 +25,32 @@
 --   mover_generation, mover_epoch)`: 10.7, the item's row inserted, refused
 --   where it exists; cause `ItemAssigned`. Its epoch starts at 0, so its
 --   token is its group's seat's. The name is the 1219b consensus's (item
---   4); the mover's three arguments are item 1's.
+--   4); the caller's three arguments are item 1's (whether they keep the
+--   `mover_` names is for the names batch).
 --
--- Each is one compare-and-set (2.3) against the row as the mover read it
+-- Each is one compare-and-set (2.3) against the row as its caller read it
 -- (`ownership_item_now`: its group, database, the move's target, and the
 -- token's epoch), and each is won only by the record's current holder of
--- the mover's seat -- the store's group-0 seat (4.2: the mover is the
--- store's group-0 writer) -- at the token it holds it under, compared in
--- the same statement as the row, under a lock on the seat's row (1219b
+-- the seat the act is made from, at the token it holds it under, compared
+-- in the same statement as the row, under a lock on the seat's row (1219b
 -- item 1): a take of the seat in flight is waited for, and a member it
 -- deposed, or the same member at its seat's earlier epoch or under an
--- older generation, wins nothing. Each refuses by name and writes
+-- older generation, wins nothing. For a move's three, that seat is the
+-- mover's, the store's group-0 seat (4.2: the mover is the store's group-0
+-- writer). For the insert, it is the seat of the writer group the new row
+-- names (10.7, amended: DL 2026-12-20, "CONSENSUS: rows 4d L9"): the
+-- writing group's writer places its own new item, and no caller names a
+-- group other than its own seat's. Each refuses by name and writes
 -- nothing; its caller reads again and decides again, and on an answer not
 -- known reads the row back first (`meridian_changes::assignment::set`).
+--
+-- The insert meets two of 10.7's conditions through the seat it compares:
+-- a seat has no holder before the store's seed has seeded it, so nothing
+-- is assigned before then (2.5 rule 2; a take refused until the seed has
+-- passed is the take's own check); and a group past the record's count is
+-- refused by name. A group an accepted lowering target drops (4.3 step 8)
+-- is not refused here yet: the record holds no target counts until 4.3's
+-- target half (rows part 6), which adds that refusal.
 --
 -- Locks, in the order every function of the record takes them
 -- (generation, shape, assignment, seat, the feed's head): the generation's
@@ -384,25 +397,27 @@ BEGIN
             store, item, coalesce(writer_group::text, 'none'), coalesce(database::text, 'none'),
             store, coalesce(counted, 0);
     END IF;
+    -- The seat of the group the new row names, held shared: a take of it
+    -- in flight is waited for, and what it committed is compared.
     SELECT s.holder, s.epoch INTO seat_by, seat_at
-      FROM ownership_seat s WHERE s.store = store AND s.writer_group = 0 FOR SHARE;
+      FROM ownership_seat s WHERE s.store = store AND s.writer_group = writer_group FOR SHARE;
 
-    -- The compare-and-set insert: absent, and the mover's seat as it holds
-    -- it, in one statement.
+    -- The compare-and-set insert: absent, and the seat of the group it
+    -- names as its caller holds it, in one statement.
     INSERT INTO ownership_assignment AS a (store, item, writer_group, database, epoch)
     SELECT store, item, writer_group, database, 0
       FROM ownership_seat s
-     WHERE s.store = store AND s.writer_group = 0
+     WHERE s.store = store AND s.writer_group = writer_group
        AND s.holder = mover AND s.epoch = mover_epoch AND generation = mover_generation
         ON CONFLICT ON CONSTRAINT ownership_assignment_pkey DO NOTHING
     RETURNING a.writer_group INTO assigned;
     IF assigned IS NULL THEN
         IF seat_by IS DISTINCT FROM mover OR seat_at IS DISTINCT FROM mover_epoch
            OR generation IS DISTINCT FROM mover_generation THEN
-            RAISE EXCEPTION 'item assignment refused: the mover''s seat %/0 is %@% under generation % now, not %@% under generation % as this assignment holds it: only its holder assigns %''s items. Nothing is written. Next: read the seat again (ownership_seat_now); a member that does not hold it assigns nothing',
-                store, coalesce(seat_by, 'none'), coalesce(seat_at::text, 'none'), generation,
-                coalesce(mover, 'none'), coalesce(mover_epoch::text, 'none'),
-                coalesce(mover_generation::text, 'none'), store;
+            RAISE EXCEPTION 'item assignment refused: the seat %/% is %@% under generation % now, not %@% under generation % as this assignment holds it: only its holder assigns %''s item % to writer group %. Nothing is written. Next: read the seat again (ownership_seat_now); a member that does not hold it assigns nothing',
+                store, writer_group, coalesce(seat_by, 'none'), coalesce(seat_at::text, 'none'),
+                generation, coalesce(mover, 'none'), coalesce(mover_epoch::text, 'none'),
+                coalesce(mover_generation::text, 'none'), store, item, writer_group;
         END IF;
         SELECT a.writer_group, a.database INTO held_group, held_in
           FROM ownership_assignment a WHERE a.store = store AND a.item = item;
@@ -415,10 +430,8 @@ BEGIN
     INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
     VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item, NULL,
             writer_group || '/' || database || '@0', session_user, 'ItemAssigned');
-    -- Its token: its epoch is 0, so its group's seat's.
-    SELECT s.epoch INTO epoch
-      FROM ownership_seat s WHERE s.store = store AND s.writer_group = writer_group FOR SHARE;
-    epoch := coalesce(epoch, 0);
+    -- Its token: its epoch is 0, so its group's seat's, as compared.
+    epoch := seat_at;
 END
 $body$);
 END

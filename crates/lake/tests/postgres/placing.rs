@@ -1,0 +1,325 @@
+//! B1 rows part 4d, L9 and L10: a new lake dataset placed in the ownership
+//! record by its own group's writer, under its own seat, before its first
+//! write (M2 10.7, amended: DL 2026-12-20, "CONSENSUS: rows 4d L9"); and a
+//! silent control database refusing a new dataset by name (T12).
+
+use super::*;
+use meridian_changes::assignment::{self, Assigned, Item};
+use meridian_changes::groups::Groups;
+use meridian_changes::moves::points;
+use meridian_changes::seat::Seat;
+use meridian_changes::token::Token;
+use meridian_lake::partition_moves::OpenRecord;
+use meridian_lake::store::StoreError;
+
+/// A two-group lake in one database, a record with both seats seeded, and
+/// group 1's writer taken over under its seat's token from the record
+/// (`holder`), placing its new datasets through it.
+struct Placing {
+    url: Scratch,
+    record: Scratch,
+    one: Arc<PostgresStore>,
+    seat: Token,
+}
+
+fn placing(tag: &str) -> Placing {
+    let (url, migrated) = isolated(tag);
+    drop(migrated);
+    let one = Arc::new(
+        PostgresStore::connect(&url, 4)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap()),
+    );
+    one.adopt().unwrap();
+    let record = Scratch::ownership_record(
+        &test_database(),
+        &unique(&format!("{tag}_record")).replace(['-', ':'], "_"),
+    );
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    for group in 0..2 {
+        client
+            .execute("SELECT ownership_seed_seat('lake', 2, $1, 1)", &[&group])
+            .unwrap();
+    }
+    let taken = meridian_changes::seat::take_items(
+        &*opener(&record),
+        &seat_of(1),
+        "lake-1",
+        "a test's writer",
+    )
+    .unwrap();
+    Store::take_over(
+        one.as_ref(),
+        &meridian_changes::TookOver {
+            member: "lake-1".into(),
+            previous: String::new(),
+            why: "a test's takeover".into(),
+            at_ns: 1,
+            token: Some(taken.token),
+            items: taken.items,
+        },
+    )
+    .unwrap();
+    let seat = taken.token;
+    one.places_through_record(
+        opener(&record),
+        Arc::new(move || {
+            Some(assignment::Mover {
+                holder: "lake-1".into(),
+                seat,
+            })
+        }),
+    );
+    Placing {
+        url,
+        record,
+        one,
+        seat,
+    }
+}
+
+fn seat_of(writer_group: u32) -> Seat {
+    Seat {
+        store: "lake".into(),
+        writer_group,
+        writer_groups: 2,
+    }
+}
+
+fn opener(record: &Scratch) -> Arc<OpenRecord> {
+    let record = record.clone();
+    Arc::new(move || {
+        postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
+    })
+}
+
+/// A new dataset whose rendezvous owner over two groups is `group`.
+fn owned_by(group: u32, tag: &str) -> String {
+    (0..)
+        .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == group)
+        .unwrap()
+}
+
+fn item(dataset: &str) -> Item {
+    Item {
+        store: "lake".into(),
+        item: dataset.into(),
+    }
+}
+
+fn held(record: &Scratch, dataset: &str) -> Option<Assigned> {
+    let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    assignment::now(&mut client, &item(dataset)).unwrap()
+}
+
+fn causes(record: &Scratch, dataset: &str) -> Vec<String> {
+    postgres::Client::connect(record, postgres::NoTls)
+        .unwrap()
+        .query(
+            "SELECT cause FROM ownership_change WHERE what = 'assignment:lake/' || $1
+              ORDER BY sequence",
+            &[&dataset],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// The lake's row of `dataset`, where it has one: writer group, epoch,
+/// generation, state.
+fn head_row(url: &str, dataset: &str) -> Option<(Option<i32>, i64, i32, String)> {
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query_opt(
+            "SELECT writer_group, epoch, generation, state FROM lake_partition
+              WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+}
+
+fn write(store: &PostgresStore, dataset: &str, key: &str) -> Result<(), StoreError> {
+    meridian_bus::read_after::within_deadline(
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(20)),
+        || store.record(dataset, vec![trade(dataset, key, "BTC-USD", 10)], 1_000),
+    )
+    .map(|_| ())
+}
+
+/// L9 (DL 2026-12-20, CTO condition 6, first case): a first write to group
+/// 1's new dataset in a two-group lake places it in the record -- the row
+/// (group 1, its database, `ItemAssigned`) under group 1's seat's token --
+/// then makes its head there at that token, and commits within the write's
+/// deadline. Before, no row was placed: the head was begun under the
+/// lake's own anchor alone.
+#[test]
+fn a_first_write_to_a_new_dataset_places_its_row_under_its_groups_seat_then_its_head() {
+    let lake = placing("place_first");
+    let dataset = owned_by(1, "new");
+    write(&lake.one, &dataset, "n0").expect("committed within its deadline");
+    let row = held(&lake.record, &dataset).expect("the record places the dataset");
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to, row.token),
+        (1, Some(0), None, lake.seat),
+        "group 1's, its database's, at its seat's token"
+    );
+    assert_eq!(causes(&lake.record, &dataset), ["ItemAssigned"]);
+    assert_eq!(
+        head_row(&lake.url, &dataset),
+        Some((
+            Some(1),
+            lake.seat.epoch as i64,
+            lake.seat.generation as i32,
+            "open".to_string()
+        )),
+        "its head, naming its group, raised to the item's token"
+    );
+    // Placed once: a second write places nothing again.
+    write(&lake.one, &dataset, "n1").expect("written again");
+    assert_eq!(causes(&lake.record, &dataset), ["ItemAssigned"]);
+}
+
+/// L9 (CTO conditions 2 and 4): another group's new dataset -- by the
+/// record's count -- is answered "not the owner" naming that group, and
+/// nothing is written in the record or the lake. A race lost to another
+/// group's insert leaves its one row, and the loser answers "not the
+/// owner" naming the winner. Before, group 1 began both datasets itself.
+#[test]
+fn a_new_dataset_another_group_owns_or_won_is_answered_not_the_owner_naming_it() {
+    let lake = placing("place_other");
+    let theirs = owned_by(0, "theirs");
+    match write(&lake.one, &theirs, "t0") {
+        Err(StoreError::NotOwned { partition, group }) => {
+            assert_eq!((partition.as_str(), group), (theirs.as_str(), 0));
+        }
+        other => panic!("not the owner, naming group 0: {other:?}"),
+    }
+    assert_eq!(held(&lake.record, &theirs), None, "nothing placed");
+    assert_eq!(head_row(&lake.url, &theirs), None, "nothing begun");
+
+    // The race: group 0's holder places group 1's dataset first, between
+    // group 1's read and its insert.
+    let zero =
+        meridian_changes::seat::take(&*opener(&lake.record), &seat_of(0), "lake-0", "a test")
+            .unwrap();
+    let raced = owned_by(1, "raced");
+    let record = lake.record.clone();
+    points::arm(
+        "lake.place.assign",
+        &raced,
+        Arc::new(move |dataset: &str| -> Result<(), String> {
+            let mut client =
+                postgres::Client::connect(&record, postgres::NoTls).map_err(|e| e.to_string())?;
+            client
+                .execute(
+                    "SELECT * FROM ownership_assign_item('lake', $1, 0, 0, 'lake-0', $2, $3)",
+                    &[&dataset, &(zero.generation as i32), &(zero.epoch as i64)],
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }),
+    );
+    let answered = write(&lake.one, &raced, "r0");
+    points::disarm("lake.place.assign", &raced);
+    match answered {
+        Err(StoreError::NotOwned { partition, group }) => {
+            assert_eq!(
+                (partition.as_str(), group),
+                (raced.as_str(), 0),
+                "the winner"
+            );
+        }
+        other => panic!("not the owner, naming the winner: {other:?}"),
+    }
+    let row = held(&lake.record, &raced).unwrap();
+    assert_eq!((row.writer_group, row.database), (0, Some(0)), "one row");
+    assert_eq!(causes(&lake.record, &raced), ["ItemAssigned"]);
+    assert_eq!(head_row(&lake.url, &raced), None, "nothing begun here");
+}
+
+/// L9 (CTO condition 3): a crash between the row and the head -- the row
+/// inserted, the write ended before its transaction -- is finished by the
+/// next write, which finds the row naming its group and makes the head.
+/// Before, nothing was placed, so nothing was left to finish.
+#[test]
+fn a_crash_between_the_row_and_the_head_is_finished_by_the_next_write() {
+    let lake = placing("place_crash");
+    let dataset = owned_by(1, "crash");
+    points::arm(
+        "lake.place.assigned",
+        &dataset,
+        Arc::new(|_: &str| -> Result<(), String> {
+            Err("a test's crash after the row".to_string())
+        }),
+    );
+    let crashed = write(&lake.one, &dataset, "c0");
+    points::disarm("lake.place.assigned", &dataset);
+    assert!(crashed.is_err(), "ended after the row: {crashed:?}");
+    assert_eq!(
+        held(&lake.record, &dataset).map(|row| row.writer_group),
+        Some(1)
+    );
+    assert_eq!(head_row(&lake.url, &dataset), None, "no head yet");
+    write(&lake.one, &dataset, "c1").expect("the next write finishes it");
+    assert_eq!(
+        head_row(&lake.url, &dataset).map(|row| (row.0, row.1)),
+        Some((Some(1), lake.seat.epoch as i64))
+    );
+    assert_eq!(causes(&lake.record, &dataset), ["ItemAssigned"], "one row");
+}
+
+/// L9 (CTO condition 6): a writer whose seat was taken by another since
+/// places nothing: the record refuses its insert naming the seat, and the
+/// write is refused with those words, nothing begun.
+#[test]
+fn a_deposed_holder_of_its_groups_seat_places_nothing() {
+    let lake = placing("place_deposed");
+    meridian_changes::seat::take(
+        &*opener(&lake.record),
+        &seat_of(1),
+        "lake-1-next",
+        "a test's next writer",
+    )
+    .unwrap();
+    let dataset = owned_by(1, "deposed");
+    match write(&lake.one, &dataset, "d0") {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains(&format!("dataset {dataset} cannot be begun"))
+                && words.contains("the seat lake/1 is lake-1-next@"),
+            "{words}"
+        ),
+        other => panic!("refused naming the seat: {other:?}"),
+    }
+    assert_eq!(held(&lake.record, &dataset), None, "nothing placed");
+    assert_eq!(head_row(&lake.url, &dataset), None, "nothing begun");
+}
+
+/// L9 (CTO condition 6, last case): a one-group lake places nothing in the
+/// record, wired or not: its new dataset is begun as before.
+#[test]
+fn a_one_group_lake_begins_a_new_dataset_as_before_placing_nothing() {
+    let (url, store) = isolated("place_one");
+    let record = Scratch::ownership_record(
+        &test_database(),
+        &unique("place_one_record").replace(['-', ':'], "_"),
+    );
+    store.places_through_record(
+        opener(&record),
+        Arc::new(|| {
+            Some(assignment::Mover {
+                holder: "lake-0".into(),
+                seat: Token {
+                    generation: 1,
+                    epoch: 1,
+                },
+            })
+        }),
+    );
+    let dataset = unique("coinbase-1:one");
+    write(&store, &dataset, "o0").expect("begun as before");
+    assert!(head_row(&url, &dataset).is_some());
+    assert_eq!(held(&record, &dataset), None, "nothing placed");
+}

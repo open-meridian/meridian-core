@@ -24,6 +24,7 @@ use meridian_domain::v1::{
 };
 
 mod moves;
+mod placing;
 mod seed;
 pub use moves::{RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
@@ -200,6 +201,12 @@ pub struct PostgresStore {
     /// Whether `lake_latest` holds every row key kept (step 3d): read once
     /// it does, and held, as it never stops.
     latest_all: std::sync::atomic::AtomicBool,
+    /// The ownership record its new datasets are placed through, where set
+    /// (M2 10.7; L9), and each dataset it has placed (its token) or found
+    /// begun here (none).
+    placing: std::sync::OnceLock<placing::Placing>,
+    placed:
+        std::sync::Mutex<std::collections::HashMap<String, Option<meridian_changes::token::Token>>>,
 }
 
 /// The dataset locks' space (several writer groups): a dataset's batch
@@ -468,6 +475,8 @@ impl PostgresStore {
             stream: std::sync::atomic::AtomicI64::new(0),
             datasets_made: std::sync::Mutex::new(std::collections::HashSet::new()),
             latest_all: std::sync::atomic::AtomicBool::new(false),
+            placing: std::sync::OnceLock::new(),
+            placed: std::sync::Mutex::default(),
             retakes_as: "lake",
         })
     }
@@ -1104,29 +1113,43 @@ impl PostgresStore {
         let row = match held(tx)? {
             Some(row) => row,
             None => {
-                // The group's own epoch first -- the control partition's
-                // for group 0, its own row past it (step 3d) -- held shared,
-                // then the dataset begun under it: never under an epoch the
-                // writer's own raise, still committing, may yet lose
-                // (review c5r3, L2).
-                let anchor: Option<(i32, i64)> = if self.groups.holds_control() {
-                    tx.query_opt(
-                        "SELECT generation, epoch FROM lake_change_head
-                          WHERE partition = 'control' FOR SHARE",
-                        &[],
-                    )
-                } else {
-                    tx.query_opt(
-                        "SELECT generation, epoch FROM lake_writer_group
-                          WHERE writer_group = $1 FOR SHARE",
-                        &[&(self.groups.mine() as i32)],
-                    )
-                }
-                .map_err(unavailable)?
-                .map(|row| (row.get(0), row.get(1)));
-                let anchor = anchor.unwrap_or((0, 0));
-                // Held shared: compared exactly, never raised here.
-                self.exactly(anchor)?;
+                // Placed through the ownership record (M2 10.7; L9): made at
+                // (g, 0), g the generation the record's insert answered,
+                // naming this group, and raised by the compare below to the
+                // item's token.
+                let (anchor, named) = match self.placed_at(dataset)? {
+                    Some(token) => (
+                        (i32::try_from(token.generation).unwrap_or(i32::MAX), 0),
+                        Some(self.groups.mine() as i32),
+                    ),
+                    None => {
+                        // The group's own epoch first -- the control
+                        // partition's for group 0, its own row past it
+                        // (step 3d) -- held shared, then the dataset begun
+                        // under it: never under an epoch the writer's own
+                        // raise, still committing, may yet lose (review
+                        // c5r3, L2).
+                        let anchor: Option<(i32, i64)> = if self.groups.holds_control() {
+                            tx.query_opt(
+                                "SELECT generation, epoch FROM lake_change_head
+                                  WHERE partition = 'control' FOR SHARE",
+                                &[],
+                            )
+                        } else {
+                            tx.query_opt(
+                                "SELECT generation, epoch FROM lake_writer_group
+                                  WHERE writer_group = $1 FOR SHARE",
+                                &[&(self.groups.mine() as i32)],
+                            )
+                        }
+                        .map_err(unavailable)?
+                        .map(|row| (row.get(0), row.get(1)));
+                        let anchor = anchor.unwrap_or((0, 0));
+                        // Held shared: compared exactly, never raised here.
+                        self.exactly(anchor)?;
+                        (anchor, None::<i32>)
+                    }
+                };
                 // Made only at or above the greatest generation of this
                 // database's heads, compared in the statement that makes it
                 // (M2 3.3; DL 2026-12-18 N1): a writer a restore's stop
@@ -1134,13 +1157,20 @@ impl PostgresStore {
                 let made = tx
                     .execute(
                         &format!(
-                            "INSERT INTO lake_partition (dataset, head, epoch, origin, generation)
-                             SELECT $1::text, 0, $2::bigint, $3::text, $4::integer
+                            "INSERT INTO lake_partition
+                                (dataset, head, epoch, origin, generation, writer_group)
+                             SELECT $1::text, 0, $2::bigint, $3::text, $4::integer, $5::integer
                               WHERE $4::integer >= {}
                              ON CONFLICT DO NOTHING",
                             meridian_changes::captured::greatest_generation_of(LAKE_HEADS)
                         ),
-                        &[&dataset, &anchor.1, &meridian_changes::origin(), &anchor.0],
+                        &[
+                            &dataset,
+                            &anchor.1,
+                            &meridian_changes::origin(),
+                            &anchor.0,
+                            &named,
+                        ],
                     )
                     .map_err(unavailable)?;
                 match held(tx)? {
@@ -2559,6 +2589,7 @@ impl PostgresStore {
         self.epoch_now()?;
         let mut conn = self.conn()?;
         self.prepare(&mut conn, &[dataset])?;
+        self.placed_first(&mut conn, &[dataset])?;
         // Kept to be recorded again where its transaction can be refused
         // for the months it would make (v31a.17).
         let kept = self.may_owe_months(dataset, &parts).then(|| parts.clone());
@@ -3546,7 +3577,9 @@ impl PostgresStore {
             .iter()
             .map(|(dataset, _)| dataset.as_str())
             .collect();
-        self.prepare(&mut conn, &datasets.into_iter().collect::<Vec<_>>())?;
+        let datasets: Vec<&str> = datasets.into_iter().collect();
+        self.prepare(&mut conn, &datasets)?;
+        self.placed_first(&mut conn, &datasets)?;
         // The whole batch's months, every dataset's, before its one
         // transaction, and as unbounded as it is (v31a.17).
         self.months_first(
@@ -4360,6 +4393,7 @@ impl Store for PostgresStore {
             self.owned(dataset)?;
         }
         let mut conn = self.conn()?;
+        self.placed_first(&mut conn, &[dataset])?;
         transaction::write(&mut conn, unavailable, |tx| {
             // The write's plugin shard's epoch, first (step 3d, checkpoint 5,
             // item 32).
