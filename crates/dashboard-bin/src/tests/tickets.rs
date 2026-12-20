@@ -1069,6 +1069,81 @@ async fn a_delegation_reads_no_notice_of_another_kind_it_is_not_shown() {
     assert!(ben.episodes.is_empty(), "Ben administers nothing");
 }
 
+/// The re-review of C1 part 3's fixes, N2: whoever is told of a prepared
+/// change stays shown its notices while they may make its act now, as
+/// access stands, settled or not. Ben's agent prepared a change on ops-1
+/// and Ben shared it; Dee made it. Ada, who writes on ops-1 and so was told
+/// of the sharing, reads that it was made.
+#[tokio::test]
+async fn one_told_of_a_shared_change_reads_that_it_was_made() {
+    use crate::prepared::store::{Kept, PreparedNotice, Step, StepKind};
+    use crate::tickets::store::InboxNotice;
+    let app = app();
+    app.health.hear(
+        OPS,
+        meridian_domain::v1::PluginReport {
+            plugin_instance_id: OPS.into(),
+            registered: true,
+            healthy: true,
+            declared_tools: vec![meridian_pb::v1::ToolDeclaration {
+                name: "confirm_break".into(),
+                levels: vec![meridian_access::AccessLevel::Write as i32],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let mut records = records();
+    // Read after the notice below was filed.
+    records.read_at_ns = 2;
+    let kept = Kept {
+        prepared_call_id: "PC-01JAD000000000000000000002".into(),
+        tool_name: "ops-1__confirm_break".into(),
+        instance: OPS.into(),
+        arguments_json: "{}".into(),
+        preparer_subject: BEN.into(),
+        preparer_name: "Ben Ito".into(),
+        through_delegation: "DLG-ben".into(),
+        client_name: "Claude".into(),
+        state: meridian_pb::v1::PreparedCallState::Made as i32,
+        prepared_at_ns: 1,
+        ..Kept::default()
+    };
+    let step = Step {
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind: StepKind::Prepared,
+        by_subject: BEN.into(),
+        through_delegation: "DLG-ben".into(),
+        client_name: "Claude".into(),
+        at_ns: 1,
+        note: String::new(),
+    };
+    app.prepared.store().insert(&kept, &step, &[]).unwrap();
+    let made = InboxNotice::Prepared(PreparedNotice {
+        notice_id: "01M".into(),
+        subject: ADA.into(),
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind: "made".into(),
+        by_subject: DEE.into(),
+        by_name: "Dee Admin".into(),
+        through_delegation: String::new(),
+        client_name: String::new(),
+        changed_ns: 1,
+        read: false,
+    });
+    let none = std::collections::BTreeMap::new();
+    let (ada, decided) = inbox::shown(&app, &records, &reader(ADA), "", vec![made], &none).await;
+    assert_eq!(
+        ada.prepared
+            .iter()
+            .map(|notice| notice.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["made"],
+        "one told of the sharing was not told it was made"
+    );
+    assert_eq!(decided, 1);
+}
+
 /// A notice minted before another but kept after it -- its transaction
 /// slower to commit -- is still read once by each reader (review-E F2;
 /// W6.24 "each client a person connects sees every new notice once").

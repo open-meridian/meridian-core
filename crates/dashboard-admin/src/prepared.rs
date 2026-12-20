@@ -477,13 +477,18 @@ impl Prepared {
         kept: &Kept,
         subject: &str,
     ) -> bool {
-        let access = access_of(records, subject);
+        Self::may_make_with(app, act, kept, &access_of(records, subject))
+    }
+
+    /// Whether `access` -- a person's, or a delegation's, narrowed -- may
+    /// make `kept`'s act now.
+    pub fn may_make_with(app: &Admin, act: &Act, kept: &Kept, access: &Access) -> bool {
         match act {
             Act::Core(spec) => {
-                spec.area().open_to(&access)
+                spec.area().open_to(access)
                     && match instance_named(kept) {
                         Some(instance) => {
-                            crate::tools::plugin_area::gate_holds(spec, &access, &instance)
+                            crate::tools::plugin_area::gate_holds(spec, access, &instance)
                         }
                         None => true,
                     }

@@ -4,9 +4,8 @@
 //! see; an episode's -- a latency or backlog episode, a component's or a
 //! plugin's health -- to those who administer the plugin now, or a linked
 //! `ems`, and a core component's or a dataset's gap to the deployment
-//! admins, as each was told; a prepared change's, to those it is shown to
-//! now, as `dashboard__read_prepared` reads it; a service account's, to its
-//! owner now. Through a delegation, what the delegation reaches: its access
+//! admins, as each was told; a prepared change's, to its own preparer and
+//! to whoever may make its act now; a service account's, to its owner now. Through a delegation, what the delegation reaches: its access
 //! is narrowed already. A notice cut is passed over: the reader's place is
 //! past it.
 
@@ -88,10 +87,15 @@ async fn owns(app: &Admin, service_account_id: &str, subject: &str) -> Option<bo
     }
 }
 
-/// Whether the reader is shown the prepared change now: one prepared
-/// through this delegation, or one shown to the person. None where it
-/// cannot be told now: the store not answering, or a plugin's act unknown
-/// while the plugin reports no health.
+/// Whether the reader is shown a notice of the prepared change now: one
+/// prepared through this delegation; at the person's pages, one they
+/// prepared; one a service account they own prepared; or one whose act
+/// the reader may make now, as access stands (the dashboard event stream
+/// spec, section 5.3). Not by the change's state: whoever was told of it
+/// is told of it as it settles, while they may still make its act (the
+/// re-review of C1 part 3's fixes, N2). None where it cannot be told now:
+/// the store not answering, or a plugin's act unknown while the plugin
+/// reports no health.
 async fn prepared_shown(
     app: &Admin,
     records: &AccessRecords,
@@ -104,21 +108,26 @@ async fn prepared_shown(
         Ok(None) => return Some(false),
         Err(_) => return None,
     };
-    if !place.is_empty() && kept.through_delegation == place {
+    let own = if place.is_empty() {
+        kept.preparer_subject == reader.subject
+    } else {
+        kept.through_delegation == place
+    };
+    let owner = app.service_accounts.owner_of(&kept.preparer_subject);
+    if own || owner.as_deref() == Some(reader.subject.as_str()) {
         return Some(true);
     }
     match crate::prepared::resolve_kept(app, &kept, records).await {
-        Some(act) => {
-            let eyes = app.prepared.eyes(app, &act, &kept).await;
-            Some(
-                crate::prepared::Prepared::shown_to(app, records, &act, &kept, eyes)
-                    .contains(&reader.subject),
-            )
-        }
+        Some(act) => Some(crate::prepared::Prepared::may_make_with(
+            app,
+            &act,
+            &kept,
+            &reader.access,
+        )),
         None if !kept.instance.is_empty() && !app.health.view().contains_key(&kept.instance) => {
             None
         }
-        None => Some(kept.preparer_subject == reader.subject),
+        None => Some(false),
     }
 }
 
