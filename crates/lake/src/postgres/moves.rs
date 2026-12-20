@@ -6,6 +6,8 @@
 
 use super::*;
 
+mod reopen;
+
 /// Where a range stands in one database, as a move reads it: its head, the
 /// last row of its own this database holds (its sequence, digest and
 /// recording time), the group its row names and its epoch.

@@ -502,3 +502,88 @@ fn a_target_left_let_go_after_its_switch_is_opened_by_the_sweep_under_the_record
     );
     assert_eq!(now(&record, &partition), row, "the record unchanged");
 }
+
+/// M2 4.2, Abort, after step 2: a range's move whose source let go and
+/// whose record row was then aborted -- the abort found after the
+/// let-go, as a mover answered aborted -- has its source opened again by
+/// the next holder's sweep, from its own rows, under the row's token,
+/// named group 0. Before, the range stayed let go: nothing committed
+/// under it, and nothing opened it.
+#[test]
+fn an_abort_found_after_a_ranges_source_let_go_reopens_it_from_its_own_rows() {
+    let (url, zero, dataset, record) = seated_lake("lake_move_reopen");
+    let settings = || Settings {
+        switch: std::time::Duration::from_secs(2),
+        ..Default::default()
+    };
+    let seat = mover_of(&record);
+    let first = mover(&zero, settings()).through_record(opener(&record), Arc::clone(&seat));
+    stopped_at(&first, "lake.switch.let-go", &dataset, 1);
+    assert_eq!(range_row(&url, &dataset).3, "let-go");
+    // The record's abort, found after the source let go.
+    let moving = now(&record, &dataset);
+    assignment::set(
+        &*opener(&record),
+        &item(&dataset),
+        &assignment::Change::Abort { read: moving },
+        &seat().unwrap(),
+    )
+    .unwrap();
+    let next =
+        mover(&zero, settings()).through_record(opener(&record), taken_by(&record, "lake-0-next"));
+    let row = now(&record, &dataset);
+    assert_eq!((row.writer_group, row.moving_to), (0, None), "{row:?}");
+    assert!(next.finish_or_undo().is_empty());
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (0, row.token.epoch, row.token.generation, "open"),
+        "opened again from its own rows under the row's token"
+    );
+    assert_eq!(now(&record, &dataset), row, "the record unchanged");
+}
+
+/// M2 4.2, Abort, after step 2: a range's move left `moving` after its
+/// source let go, its target's group past the count now (the count
+/// lowered to one), is undone by the sweep: the record's abort -- open
+/// under group 0, its token unchanged -- and the source opened again from
+/// its own rows under it. Before, the row stayed moving and the range let
+/// go.
+#[test]
+fn a_range_move_left_moving_after_its_source_let_go_to_a_group_past_the_count_is_undone_and_reopened(
+) {
+    let (url, zero, dataset, record) = seated_lake("lake_move_past_count");
+    let settings = || Settings {
+        switch: std::time::Duration::from_secs(2),
+        ..Default::default()
+    };
+    let first = mover(&zero, settings()).through_record(opener(&record), mover_of(&record));
+    stopped_at(&first, "lake.switch.let-go", &dataset, 1);
+    let was = causes(&record, &dataset);
+    let one = Mover::new(
+        vec![Arc::clone(&zero)],
+        Groups::new(0, 1).unwrap(),
+        settings(),
+        Arc::new(SystemClock),
+    )
+    .through_record(opener(&record), taken_by(&record, "lake-0-one"));
+    let before = now(&record, &dataset);
+    assert_eq!(before.moving_to, Some((1, 0)));
+    assert!(one.sweep().is_empty());
+    let row = now(&record, &dataset);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to, row.token),
+        (0, Some(0), None, before.token),
+        "undone: open under group 0, its token unchanged"
+    );
+    assert_eq!(
+        causes(&record, &dataset)[was.len()..],
+        ["PartitionMoveAborted"]
+    );
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (0, row.token.epoch, row.token.generation, "open"),
+        "the source opened again under the row's token"
+    );
+}
