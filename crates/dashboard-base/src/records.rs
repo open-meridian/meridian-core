@@ -21,7 +21,8 @@
 //! announcements says some were lost -- its connection to the broker was
 //! lost and made again, or its queue was full -- and when a subscription
 //! that ended is made again: an announcement made meanwhile was never
-//! heard. It is tried again on each tick until one is answered, so a loss
+//! heard. It is tried again until one is answered -- a second after the
+//! first fails, then at twice the wait, up to five seconds -- so a loss
 //! while the conductor does not answer waits for it, not for the 30-second
 //! read. A subscription the broker would not make, or that ended, is said
 //! in the dashboard's health: until it is made, access changes reach this
@@ -74,6 +75,12 @@ pub const READ_AGAIN_NS: i64 = 3 * SECOND_NS / 2;
 /// How often the loop looks at the time: the 30-second read and the read
 /// again each fall on a tick, so one timer serves both.
 const TICK_NS: i64 = SECOND_NS / 2;
+
+/// The wait after a read owed that failed, in ticks: a second.
+const OWED_WAITS_FIRST: u64 = (SECOND_NS / TICK_NS) as u64;
+
+/// The longest wait between reads owed while the conductor does not answer.
+const OWED_WAITS_AT_MOST: i64 = 5 * SECOND_NS;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Stale {
@@ -258,18 +265,28 @@ async fn refresh_counting(
     // read on, twice a second.
     let mut ended: u32 = 0;
     // Announcements missed -- lost, or made while no subscription was
-    // held -- and not read since: owed a read on each tick until one is
-    // answered, so a loss while the conductor does not answer is not
-    // spent on a read that fails (the re-review of C1 part 3's fixes, N3).
+    // held -- and not read since: owed a read until one is answered, so a
+    // loss while the conductor does not answer is not spent on a read that
+    // fails (the re-review of C1 part 3's fixes, N3). Read at once, then a
+    // second after a read that failed, and at twice the wait after each
+    // since, up to [`OWED_WAITS_AT_MOST`]: a conductor that is down is not
+    // asked twice a second by every replica (the third review of C1 part 3,
+    // F9). The tick the next is due at, and the wait after it, in ticks.
     let mut owed = false;
+    let mut owed_at: u64 = 0;
+    let mut owed_wait = OWED_WAITS_FIRST;
+    // Reads failed one after another: the first said, then one at each
+    // 30-second read.
+    let mut failing: u32 = 0;
     loop {
         let came = tokio::select! {
             heard = heard(&mut changed) => Came::Heard(heard.is_some()),
             _ = every.tick() => Came::Tick,
         };
-        // Whether to read, whether it is the 30-second read, and whether a
-        // change is why.
-        let (to_read, every_30_seconds, on_a_change) = match came {
+        // Whether to read, whether it is the 30-second read, whether a
+        // change is why, and whether it is the read owed: only that one's
+        // failure moves the next owed read on.
+        let (to_read, every_30_seconds, on_a_change, owed_read) = match came {
             Came::Heard(false) => {
                 // The subscription ended: made again, and the 30-second
                 // reads go on meanwhile.
@@ -284,7 +301,7 @@ async fn refresh_counting(
                      ended): access changes reach this replica at the 30-second read",
                 );
                 changed = None;
-                (false, false, false)
+                (false, false, false, false)
             }
             Came::Heard(true) => {
                 ended = 0;
@@ -292,7 +309,7 @@ async fn refresh_counting(
                 if let Some(changed) = changed.as_mut() {
                     while changed.try_recv().is_some() {}
                 }
-                (true, false, true)
+                (true, false, true, false)
             }
             Came::Tick => {
                 let tick = ticks;
@@ -335,10 +352,12 @@ async fn refresh_counting(
                     }
                 };
                 owed |= missed;
+                let owed_read = missed || (owed && tick >= owed_at);
                 (
-                    every_30_seconds || read_again || owed,
+                    every_30_seconds || read_again || owed_read,
                     every_30_seconds,
                     missed,
+                    owed_read,
                 )
             }
         };
@@ -349,14 +368,30 @@ async fn refresh_counting(
                 // conductor's snapshot, as a change is.
                 again = Some(ticks + again_after);
             }
+            if read.is_ok() {
+                owed_wait = OWED_WAITS_FIRST;
+            } else if owed_read {
+                // The tick this read was made on is the one before `ticks`.
+                owed_at = (ticks + owed_wait).saturating_sub(1);
+                owed_wait = (owed_wait * 2).min((OWED_WAITS_AT_MOST / TICK_NS) as u64);
+            }
             // What is checked again on each read tried: the 30-second
             // read, answered or not, and a read on a change only where the
             // records changed.
             if every_30_seconds || read.as_ref().is_ok_and(|differ| *differ) {
                 cache.tried();
             }
-            if let Err(failed) = read {
-                tracing::warn!("the access records could not be read: {failed}");
+            match read {
+                Ok(_) => failing = 0,
+                Err(failed) => {
+                    failing += 1;
+                    if failing == 1 || every_30_seconds {
+                        tracing::warn!(
+                            reads_failed = failing,
+                            "the access records could not be read: {failed}"
+                        );
+                    }
+                }
             }
         }
         if on_a_change {
@@ -1182,5 +1217,54 @@ mod tests {
         let _changed = subscribe(&bus, &cache);
         tokio::time::sleep(Duration::from_secs(40)).await;
         assert_eq!(cache.unheard(), None, "a judgment not made was said");
+    }
+
+    /// The third review of C1 part 3, F9: a read owed while the conductor
+    /// does not answer is tried again a second after the first, then at
+    /// twice the wait each time up to about five seconds, not on every
+    /// tick. In the runtime's paused time.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_owed_while_the_conductor_is_down_backs_off() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+        let bus = Arc::new(Bus::single(
+            "conductor-1",
+            Arc::new(meridian_bus::MemoryBackend::new()) as Arc<dyn meridian_bus::Backend>,
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        let asked = Arc::new(AtomicU32::new(0));
+        let down = Arc::new(AtomicBool::new(false));
+        let (counting, silent) = (Arc::clone(&asked), Arc::clone(&down));
+        bus.serve(ACCESS_RECORDS, move |_| {
+            counting.fetch_add(1, Ordering::SeqCst);
+            if silent.load(Ordering::SeqCst) {
+                return Err("the conductor is not answering".into());
+            }
+            Ok((
+                "meridian.v1.AccessRecords".into(),
+                AccessRecords::default().encode_to_vec(),
+            ))
+        });
+        let lost = Arc::new(AtomicU64::new(0));
+        let losses = Arc::clone(&lost);
+        let cache = Arc::new(RecordsCache::default());
+        tokio::spawn(refresh_counting(
+            Arc::clone(&bus),
+            Arc::clone(&cache),
+            Arc::new(meridian_clock::SystemClock),
+            move |_: &Subscription| losses.load(Ordering::SeqCst),
+        ));
+        within("the first read", Duration::from_secs(5), || {
+            cache.current(meridian_clock::SystemClock.now_ns()).is_ok()
+        })
+        .await;
+        down.store(true, Ordering::SeqCst);
+        lost.fetch_add(1, Ordering::SeqCst);
+        asked.store(0, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let tried = asked.load(Ordering::SeqCst);
+        assert!(
+            (2..=5).contains(&tried),
+            "{tried} reads tried in 10 s while the conductor was down"
+        );
     }
 }
