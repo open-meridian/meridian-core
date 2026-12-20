@@ -47,7 +47,15 @@ pub struct Spec {
     /// another source fills again, or working state the record never was.
     /// Named so a test can hold every table to one list or the other.
     pub not_captured: &'static [(&'static str, &'static str)],
+    /// What the store's tail publishes besides the log's page, once for each
+    /// committed transaction, whether or not the log is followed: a small
+    /// event a component that needs no rows hears (the configuration store's
+    /// access announcement, contract 32 row 28). None for a store with none.
+    pub announce: Option<Announce>,
 }
+
+/// Publishes one committed transaction's announcement on the bus.
+pub type Announce = fn(&meridian_bus::Bus, &Change);
 
 impl Spec {
     /// Every partition the log keeps: the store's own, and `control`.
@@ -1036,8 +1044,9 @@ fn json_string(text: &str) -> String {
 
 /// The tail of a captured log: each change published on its partition's
 /// tail after it commits, at most once, from a connection that listens for
-/// the store's commits (`{prefix}_changes`) and reads what is new. It starts
-/// at the head: a member that wants what came before reads it.
+/// the store's commits (`{prefix}_changes`) and reads what is new, and its
+/// store's announcement of each ([`Spec::announce`]). It starts at the head:
+/// a member that wants what came before reads it.
 pub struct Tail;
 
 impl Tail {
@@ -1098,6 +1107,9 @@ impl Tail {
                 // rows share its sequence), so each is its own page.
                 for change in &page.changes {
                     crate::publish(bus, domain, after, std::slice::from_ref(change));
+                    if let Some(announce) = spec.announce {
+                        announce(bus, change);
+                    }
                     after = change.sequence;
                 }
                 if page.changes.is_empty() || after >= page.head {
