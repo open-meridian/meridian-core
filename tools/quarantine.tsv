@@ -6,6 +6,9 @@ crates/bor/src/order_tests.rs::a_fill_pending_to_its_settlement_date_is_settled_
 crates/bor/tests/postgres.rs::a_head_whose_digest_is_not_its_last_entrys_is_named_by_the_scrub	2026-11-27	bor	not built yet: the scrub naming a book entry whose digest is wrong or missing	v32
 crates/bor/tests/postgres.rs::an_entry_put_in_the_chain_without_a_digest_is_named_by_the_scrub	2026-11-27	bor	not built yet: the scrub naming a book entry whose digest is wrong or missing	v32
 crates/bor/tests/postgres.rs::an_entry_put_past_the_head_without_a_digest_is_named_by_the_scrub_and_not_replayed	2026-11-27	bor	not built yet: the scrub naming a book entry whose digest is wrong or missing	v32
+crates/bor/tests/postgres/moves.rs::a_database_an_account_plays_no_part_in_refuses_none_of_its_writes	2026-12-19	bor	not built yet: an account's partition read from the record on a miss, no database probed (rows part 5)	v32
+crates/bor/tests/postgres/moves.rs::a_move_back_over_a_row_not_let_go_opens	2026-12-19	bor	not built yet: an account's move through the record, F1's move back (rows part 4e)	v32
+crates/bor/tests/postgres/moves.rs::an_account_in_a_database_that_answers_is_decided_while_the_others_are_silent	2026-12-19	bor	not built yet: an account's partition read from the record on a miss, no database probed (rows part 5)	v32
 crates/bus/tests/nats.rs::a_take_shard_sent_on_another_credentials_inbox_is_not_asked_as_it	2026-11-21	bus	a known gap: the asker is read from the reply inbox, not from its credential	v32
 crates/config/src/plugins/unanswered/tests.rs::a_create_made_late_lands_after_the_remove_that_follows_its_lost_answer	2026-12-06	config	a known gap: a create answered late can land after the remove that followed it	v32
 crates/lake/tests/postgres.rs::a_batch_from_the_stream_commits_on_the_synchronous_standby	2026-11-27	lake	not built yet: the lake committing a batch on the synchronous standby	v32

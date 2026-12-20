@@ -516,7 +516,13 @@ fn an_abort_found_after_the_source_let_go_reopens_it_from_its_own_chain() {
 /// (by database) and group 1's over its own, database 1, each group
 /// started where it writes; and a record holding both groups' seats.
 fn seated_two_databases(tag: &str) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, Scratch) {
-    let urls: Vec<Scratch> = (0..2)
+    seated_databases(tag, 2)
+}
+
+/// [`seated_two_databases`] over `count` book databases: past the two
+/// groups' own, databases neither group's home is in.
+fn seated_databases(tag: &str, count: usize) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, Scratch) {
+    let urls: Vec<Scratch> = (0..count)
         .map(|_| {
             let (url, migrated) = isolated();
             migrated.make_partitions(8).unwrap();
@@ -779,5 +785,351 @@ fn the_sweep_with_one_writer_group_undoes_a_move_left_moving() {
         (group, epoch as u64, generation as u32, state.as_str()),
         (0, row.token.epoch, row.token.generation, "open"),
         "the source opened again under the record's token"
+    );
+}
+
+// ---- T9 (M2 section 8): option C's acceptance tests, on the record -------
+
+/// Three book databases, each migrated with eight partitions.
+fn three_databases() -> Vec<Scratch> {
+    (0..3)
+        .map(|_| {
+            let (url, migrated) = isolated();
+            migrated.make_partitions(8).unwrap();
+            url
+        })
+        .collect()
+}
+
+/// Writer group `group`'s member of a book of three groups over `urls`:
+/// its stores over every database, the one it is at home in adopted.
+fn member_of_three(group: u32, urls: &[Scratch]) -> Arc<meridian_bor::spread::Spread> {
+    let groups = Groups::new(group, 3).unwrap();
+    let stores: Vec<Arc<PostgresStore>> = urls
+        .iter()
+        .map(|url| {
+            let store = PostgresStore::connect(url, 4)
+                .unwrap()
+                .with_groups(groups)
+                .with_partitions(8);
+            store.pin_owners().unwrap();
+            Arc::new(store)
+        })
+        .collect();
+    Store::adopt(stores[group as usize].as_ref()).unwrap();
+    Arc::new(meridian_bor::spread::Spread::new(stores, groups))
+}
+
+/// The book's tables at `url` locked by a session of its own until the
+/// sender is dropped: a database that answers nothing in time.
+fn silenced(url: &Scratch) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let url = url.to_string();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (locked, is_locked) = std::sync::mpsc::channel::<()>();
+    let locker = std::thread::spawn(move || {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        admin
+            .batch_execute(
+                "BEGIN; LOCK TABLE book_account, book_partition_head, book_entry
+                   IN ACCESS EXCLUSIVE MODE",
+            )
+            .unwrap();
+        let _ = locked.send(());
+        let _ = released.recv();
+        let _ = admin.batch_execute("ROLLBACK");
+    });
+    is_locked.recv().expect("its tables locked");
+    (release, locker)
+}
+
+/// The databases at `urls` whose head of `partition` is open, by number.
+fn open_in(urls: &[Scratch], partition: &str) -> Vec<usize> {
+    (0..urls.len())
+        .filter(|d| head(&urls[*d], partition).3 == "open")
+        .collect()
+}
+
+/// T9: R1, R5 and R7 (the review of 4b-moves, finding 1; option C rule 1:
+/// a silent database matters only if it is the one named): an account
+/// wholly in its member's own database is decided within its caller's
+/// deadline while every other database of the book is silent, by a member
+/// that has never seen it. Before the record, the act's placement was read
+/// from every database, the first first, with no bound: no answer while
+/// one was silent.
+#[test]
+#[ignore = "T9 R1/R5/R7: placed in v32 rows part 5 (an account's partition read from the record on a miss, no database probed)"]
+fn an_account_in_a_database_that_answers_is_decided_while_the_others_are_silent() {
+    let urls = three_databases();
+    let placing = member_of_three(2, &urls);
+    let partition = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .find(|p| meridian_changes::groups::owner(p, 3) == 2)
+        .expect("a partition of group 2's");
+    let account = placed_in(placing.as_ref(), &partition, 8);
+    super::seats::act_once(placing.as_ref(), &account).expect("decided");
+    let fresh = member_of_three(2, &urls);
+    let silent: Vec<_> = urls[..2].iter().map(silenced).collect();
+    let (said, heard) = std::sync::mpsc::channel();
+    {
+        let (fresh, account) = (fresh.clone(), account.clone());
+        std::thread::spawn(move || {
+            let acted = super::seats::act_once(fresh.as_ref(), &account);
+            let _ = said.send(acted.map_err(|refused| refused.to_string()));
+        });
+    }
+    let answered = heard.recv_timeout(std::time::Duration::from_secs(5));
+    for (release, locker) in silent {
+        drop(release);
+        locker.join().expect("the lock let go");
+    }
+    answered
+        .expect("answered within the caller's deadline")
+        .expect("decided where its database answers");
+}
+
+/// T9: R2 and R4 (the review of 4b-moves, finding 2; option C rule 1), for
+/// a partition: a move between two databases through the record finishes
+/// while a third database it plays no part in is silent, its target
+/// opened. Before the record, a move's open asked every database and was
+/// refused on the first that did not answer.
+#[test]
+fn a_move_between_two_databases_finishes_while_a_third_is_silent() {
+    let (urls, stores, record) = seated_databases("bor_move_third_silent", 3);
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
+    let third = stores[2].tip(&partition).unwrap();
+    let silent = silenced(&urls[2]);
+    let mover = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    let (said, heard) = std::sync::mpsc::channel();
+    {
+        let partition = partition.clone();
+        std::thread::spawn(move || {
+            let ran = mover.run(&partition, 1, &Asked::default());
+            let _ = said.send(ran.map_err(|failed| failed.to_string()));
+        });
+    }
+    let ran = heard.recv_timeout(std::time::Duration::from_secs(30));
+    drop(silent.0);
+    silent.1.join().expect("the lock let go");
+    let ran = ran.expect("answered while the third database was silent");
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (1, Some(1), None)
+    );
+    assert_eq!(head(&urls[0], &partition).3, "let-go");
+    assert_eq!(head(&urls[1], &partition).3, "open");
+    assert_eq!(
+        stores[2].tip(&partition).unwrap(),
+        third,
+        "the third database's head untouched"
+    );
+}
+
+/// T9: F1 on the record (DL 2026-11-24 item 6; M2 4.2, Abort: "the record
+/// says which side owns, so the stuck move back cannot occur"), for a
+/// partition: moved to another database and back through the record, it
+/// opens at home over what home kept from before -- its let-go head and its
+/// entries to the first close -- at the other side's close, under the
+/// record's token. Before the record, a move back over a row not let go
+/// never opened.
+#[test]
+fn a_partition_moved_away_and_back_between_databases_opens_at_home() {
+    let (urls, stores, record) = seated_two_databases("bor_move_back");
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
+    let mover = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    let away = mover.run(&partition, 1, &Asked::default());
+    assert!(matches!(away, Ok(Ended::Moved(_))), "moved away: {away:?}");
+    let there = stores[1].tip(&partition).unwrap().expect("a head");
+    let back = mover.run(&partition, 0, &Asked::default());
+    assert!(matches!(back, Ok(Ended::Moved(_))), "moved back: {back:?}");
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (0, Some(0), None)
+    );
+    let (group, epoch, generation, state) = head(&urls[0], &partition);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (0, row.token.epoch, row.token.generation, "open"),
+        "opened at home under the record's token"
+    );
+    let home = stores[0].tip(&partition).unwrap().expect("a head");
+    assert_eq!(
+        (home.head, &home.head_digest),
+        (there.head, &there.head_digest),
+        "at the other side's close"
+    );
+    assert_eq!(open_in(&urls, &partition), [0]);
+}
+
+/// T9: F1, as origin's d26eec09 asserts it for an account (the second
+/// review of #149): a move there whose source database never let the
+/// account go, then a move back, opens; what was written while away is
+/// read once it is back, never the stale copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "T9 F1 for an account: placed in v32 rows part 4e (MoveAccount through the record)"]
+async fn a_move_back_over_a_row_not_let_go_opens() {
+    let h = blocking(two_databases);
+    let (home, away) = (partition_of(0, 1), partition_of(1, 1));
+    let (zero_bus, zero_spread) = member_of(&h, 0);
+    let (one_bus, _one_spread) = member_of(&h, 1);
+    let account = accounts_in("ACC-MOVE-BACK", &home, 1, &zero_bus, zero_spread.as_ref())
+        .await
+        .remove(0);
+    let there = MoveAccountRequest {
+        account_id: account.clone(),
+        target_partition: away.clone(),
+        reason: "there".into(),
+        idempotency_key: String::new(),
+    };
+    send(
+        &zero_bus,
+        meridian_bor::moves::MOVE_ACCOUNT,
+        &there,
+        Some(PERSON),
+    )
+    .await
+    .expect("moved there and opened");
+    let (source, target) = (zero_spread.of(&home), zero_spread.of(&away));
+    assert_ne!(source, target, "a move between databases");
+    blocking(|| {
+        zero_spread
+            .database(source)
+            .copy_account_from(zero_spread.database(target), &account)
+    })
+    .expect("the copy not let go");
+    assert_eq!(
+        blocking(|| zero_spread.database(source).account_row(&account)).unwrap(),
+        Some(away.clone())
+    );
+    write_within(
+        &one_bus,
+        &account,
+        "while away",
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("written while away");
+    let back = MoveAccountRequest {
+        account_id: account.clone(),
+        target_partition: home.clone(),
+        reason: "back".into(),
+        idempotency_key: String::new(),
+    };
+    let moved = send(
+        &one_bus,
+        meridian_bor::moves::MOVE_ACCOUNT,
+        &back,
+        Some(PERSON),
+    )
+    .await;
+    let rows: Vec<Option<String>> = blocking(|| {
+        (0..zero_spread.count())
+            .map(|d| zero_spread.database(d).account_row(&account).unwrap())
+            .collect()
+    });
+    moved.unwrap_or_else(|refused| {
+        panic!(
+            "the move back opens (rows by database: {rows:?}, home {home}, away {away}): {refused}"
+        )
+    });
+    assert_eq!(
+        rows[source as usize].as_deref(),
+        Some(home.as_str()),
+        "{rows:?}"
+    );
+    let attributes = blocking(|| {
+        zero_spread.attributes(&meridian_bor::store::AttributesRead {
+            scope: meridian_bor::store::Scope::Everything,
+            account_id: account.clone(),
+            since: None,
+            limit: 1,
+            cursor: String::new(),
+        })
+    })
+    .unwrap()
+    .records;
+    assert_eq!(
+        attributes.first().map(|held| held.waits_for_compliance),
+        Some(false),
+        "what was written while it was away is read once it is back"
+    );
+    write_once(&zero_bus, &account, 2)
+        .await
+        .expect("written after the move back");
+    let journal = blocking(|| zero_spread.journal(&account)).unwrap();
+    assert_eq!(
+        journal.last().map(|entry| entry.partition.as_str()),
+        Some(home.as_str())
+    );
+    blocking(move || drop(h));
+}
+
+/// T9: as origin's 0e955363 asserts it (the second review of #149, F4's
+/// second part): with three databases, an act on an account asked of a
+/// database holding no row of it goes to the one its home row names,
+/// whatever a database it plays no part in answers: the first, asked before
+/// its home, answers nothing, and the act is still handed to its home's
+/// group within its bound, never decided and never refused for that
+/// database.
+#[test]
+#[ignore = "T9 R1/R7 (origin 0e955363): placed in v32 rows part 5 (an account's partition read from the record on a miss, no database probed)"]
+fn a_database_an_account_plays_no_part_in_refuses_none_of_its_writes() {
+    let urls = three_databases();
+    let member = member_of_three(2, &urls);
+    let home = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .find(|p| member.group_of_partition(p) == 1)
+        .expect("a partition of group 1's");
+    let account = unique("ACC-NO-PART");
+    postgres::Client::connect(&urls[1], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)",
+            &[&account, &home],
+        )
+        .unwrap();
+    let silent = silenced(&urls[0]);
+    let store = member.database(2).clone();
+    store.learn_placement(&account, &home);
+    let (said, heard) = std::sync::mpsc::channel();
+    {
+        let (store, account) = (store.clone(), account.clone());
+        std::thread::spawn(move || {
+            let mut reached = false;
+            let acted = store.act(&account, "", "apart", b"apart", &mut |_, _| {
+                reached = true;
+                Err(meridian_bor::store::StoreError::Invalid("decided".into()))
+            });
+            let handed = match &acted {
+                Err(meridian_bor::store::StoreError::NotOwned { group, .. }) => Some(*group),
+                _ => None,
+            };
+            let words = acted.err().map(|e| e.to_string()).unwrap_or_default();
+            let _ = said.send((reached, handed, words));
+        });
+    }
+    let answered = heard.recv_timeout(std::time::Duration::from_secs(8));
+    drop(silent.0);
+    silent.1.join().expect("the lock let go");
+    let (reached, handed, refused) = answered.expect("answered within its bound");
+    assert!(
+        !reached && handed == Some(1),
+        "handed to its home's group, never refused for another database: {refused}"
     );
 }
