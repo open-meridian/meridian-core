@@ -97,6 +97,16 @@ message SyncStatusEvent {
   string history_from = 11;
 }
 
+// A custody plugin's sidecar asks the street to keep a sync status (contract
+// 32, R2), and publishes the event only after the street answers recorded or
+// already recorded. The instance is the envelope's verified sender, never
+// the payload's.
+message RecordSyncStatusRequest {
+  SyncStatusEvent status = 1;
+}
+
+message RecordSyncStatusReply {}
+
 // Why a connection's data is, or is not, current.
 //
 // The venues surveyed fail in exactly these ways (reference/broker-apis.md),
@@ -1137,6 +1147,16 @@ message ListSyncStatusesReply {
 message ExternalAccountsEvent {
   repeated ExternalAccount accounts = 1;
 }
+
+// A custody plugin's sidecar asks the conductor to keep the accounts its
+// connection reaches, and publishes the event only after
+// the conductor answers recorded or already recorded. The instance is the
+// envelope's verified sender, never the payload's.
+message RecordExternalAccountsRequest {
+  ExternalAccountsEvent accounts = 1;
+}
+
+message RecordExternalAccountsReply {}
 
 // One account a connection reaches, as the custodian presents it.
 message ExternalAccount {

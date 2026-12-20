@@ -63,6 +63,7 @@ services:
       MERIDIAN_NATS_RUNTIME: runtime-dev-only
       MERIDIAN_NATS_INSTRUMENT: instrument-dev-only
       MERIDIAN_NATS_ANALYTICS: analytics-dev-only
+      MERIDIAN_NATS_BROKER: broker-dev-only
       MERIDIAN_NATS_REFERENCE_1: reference-1-dev-only
       MERIDIAN_NATS_CUSTODY_TEST_1: custody-test-1-dev-only
       MERIDIAN_NATS_CUSTODY_TEST_2: custody-test-2-dev-only

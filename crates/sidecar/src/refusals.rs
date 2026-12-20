@@ -73,6 +73,7 @@ pub fn status_of(reason: RefusalReason) -> Option<Code> {
         RefusalReason::TradingInstruction => Some(Code::FailedPrecondition),
         RefusalReason::Unspecified => None,
         RefusalReason::WithinHold => Some(Code::FailedPrecondition),
+        RefusalReason::WriterFenced => Some(Code::Unavailable),
     }
 }
 
@@ -139,6 +140,7 @@ pub fn retry_after_per_refusal(reason: RefusalReason) -> bool {
         RefusalReason::TradingInstruction => false,
         RefusalReason::Unspecified => false,
         RefusalReason::WithinHold => false,
+        RefusalReason::WriterFenced => false,
     }
 }
 
@@ -206,6 +208,7 @@ pub fn retry_after_seconds(reason: RefusalReason) -> Option<u32> {
         RefusalReason::TradingInstruction => None,
         RefusalReason::Unspecified => None,
         RefusalReason::WithinHold => None,
+        RefusalReason::WriterFenced => Some(1),
     }
 }
 
@@ -273,5 +276,6 @@ pub fn is_refusal(reason: RefusalReason) -> bool {
         RefusalReason::TradingInstruction => true,
         RefusalReason::Unspecified => true,
         RefusalReason::WithinHold => true,
+        RefusalReason::WriterFenced => true,
     }
 }

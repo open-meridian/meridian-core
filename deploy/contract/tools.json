@@ -340,6 +340,22 @@
       "tool": "list_dataset_gaps"
     },
     {
+      "area": "plugins:anyone",
+      "level": "any",
+      "opens_to": [
+        "plugin-access",
+        "deployment-admin"
+      ],
+      "page": "Plugins",
+      "preparable": false,
+      "read_only": true,
+      "records": null,
+      "sends": [
+        "ListDatasetSubjects"
+      ],
+      "tool": "list_dataset_subjects"
+    },
+    {
       "area": "data-sources",
       "level": null,
       "opens_to": [
@@ -534,6 +550,20 @@
         "ReadLocalRecordOrders"
       ],
       "tool": "list_trading_instructions"
+    },
+    {
+      "area": "plugins:anyone",
+      "level": "any",
+      "opens_to": [
+        "plugin-access",
+        "deployment-admin"
+      ],
+      "page": "Plugins",
+      "preparable": false,
+      "read_only": true,
+      "records": null,
+      "sends": [],
+      "tool": "list_widgets"
     },
     {
       "area": "prepared",

@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use meridian_changes::groups::Groups;
-use meridian_changes::shard_fence::{raise_topic, ShardStamp, WORDS};
+use meridian_changes::shard_fence::{raise_owner, raise_topic, ShardStamp, WORDS};
 use meridian_domain::v1::{ShardTookOver, TakeShardReply, TakeShardRequest, TakeoverReason};
 
 use super::*;
@@ -41,7 +41,7 @@ async fn take(bus: &Bus, shard: u32, transitions: u64) -> Result<u64, String> {
 fn book_group(bus: &Bus, group: u32) -> Arc<meridian_changes::shard_fence::Memory> {
     let fence = Arc::new(meridian_changes::shard_fence::Memory::default());
     let raising = Arc::clone(&fence);
-    bus.serve(&raise_topic("book", group), move |envelope| {
+    bus.serve_for(&raise_topic("book"), &raise_owner(group), move |envelope| {
         let took = ShardTookOver::decode(&envelope.payload[..]).unwrap();
         let epoch = raising.raise_to(&took.instance, took.shard, took.epoch);
         Ok((
@@ -138,7 +138,8 @@ async fn a_take_a_writer_group_does_not_confirm_is_refused_and_another_s_shard_i
     let started = std::time::Instant::now();
     let refused = take(&bus, 0, 0).await.unwrap_err();
     assert!(
-        refused.contains("was not confirmed") && refused.contains("raise-shard.1"),
+        refused.contains("was not confirmed")
+            && refused.contains("platform.book.internal.raise-shard.*.g1"),
         "{refused}"
     );
     assert!(
@@ -305,7 +306,7 @@ async fn a_take_is_answered_inside_the_sidecar_s_wait_however_slow_a_group_is() 
     let (bus, _zero, _one, lake) = two_groups();
     lake.with_book_groups(1);
     // A book group that answers each ask just inside it, never raised.
-    bus.serve(&raise_topic("book", 0), move |_| {
+    bus.serve_for(&raise_topic("book"), &raise_owner(0), move |_| {
         std::thread::sleep(meridian_changes::shard_fence::ASK_EACH - Duration::from_millis(10));
         Ok((
             "meridian.v1.TakeShardReply".into(),

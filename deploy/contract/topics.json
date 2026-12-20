@@ -1303,7 +1303,8 @@
         "ReadChangesReply"
       ],
       "publisher": [
-        "bor"
+        "bor",
+        "conductor"
       ],
       "publisher_scoped": false,
       "queue_group": "bor",
@@ -1959,6 +1960,21 @@
       "also_granted": null,
       "delivery": null,
       "interim": null,
+      "publisher": [
+        "custody"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.command.record-external-accounts"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
       "kind": "command",
       "message": [
         "RecordMoveRequest",
@@ -1994,6 +2010,41 @@
         "conductor"
       ],
       "topic": "platform.config.command.record-plugin-upload"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
+        "RecordSignInRequest",
+        "RecordSignInReply"
+      ],
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.command.record-sign-in"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "publisher": [
+        "connectivity"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "conductor",
+      "subject_form": "request",
+      "subscriber": [
+        "conductor"
+      ],
+      "topic": "platform.config.command.record-venue-catalogue"
     },
     {
       "also_granted": null,
@@ -2494,6 +2545,25 @@
         "conductor"
       ],
       "topic": "platform.config.command.withdraw-archive"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "event",
+      "message": [
+        "AccessChangedEvent"
+      ],
+      "publisher": [
+        "conductor"
+      ],
+      "publisher_scoped": false,
+      "queue_group": null,
+      "subject_form": "event",
+      "subscriber": [
+        "dashboard"
+      ],
+      "topic": "platform.config.event.access-changed"
     },
     {
       "also_granted": null,
@@ -3254,6 +3324,22 @@
       "topic": "platform.custody.{instance}.event.sync-status-reported"
     },
     {
+      "also_granted": [],
+      "delivery": null,
+      "interim": null,
+      "kind": "event",
+      "publisher": [
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": null,
+      "subject_form": "internal",
+      "subscriber": [
+        "dashboard"
+      ],
+      "topic": "platform.dashboard.internal.event.person.{token}"
+    },
+    {
       "also_granted": null,
       "delivery": null,
       "interim": null,
@@ -3329,7 +3415,8 @@
         "conductor",
         "launcher",
         "dashboard",
-        "analytics"
+        "analytics",
+        "broker"
       ],
       "publisher_scoped": false,
       "queue_group": null,
@@ -3358,6 +3445,26 @@
         "conductor"
       ],
       "topic": "platform.deployment.event.plugin-reported"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "query",
+      "message": [
+        "ListLaunchedWorkloadsRequest",
+        "ListLaunchedWorkloadsReply"
+      ],
+      "publisher": [
+        "conductor"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "launcher",
+      "subject_form": "request",
+      "subscriber": [
+        "launcher"
+      ],
+      "topic": "platform.deployment.query.list-launched-workloads"
     },
     {
       "also_granted": null,
@@ -4022,7 +4129,9 @@
         "ReadChangesReply"
       ],
       "publisher": [
-        "lake"
+        "lake",
+        "bor",
+        "conductor"
       ],
       "publisher_scoped": false,
       "queue_group": "lake",
@@ -4134,6 +4243,23 @@
         "lake"
       ],
       "topic": "platform.lake.query.list-dataset-gaps"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "publisher": [
+        "signal",
+        "data",
+        "dashboard"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "lake",
+      "subject_form": "request",
+      "subscriber": [
+        "lake"
+      ],
+      "topic": "platform.lake.query.list-dataset-subjects"
     },
     {
       "also_granted": null,
@@ -4882,6 +5008,43 @@
       "delivery": null,
       "interim": null,
       "publisher": [
+        "custody",
+        "data",
+        "connectivity"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "instrument",
+      "subject_form": "request",
+      "subscriber": [
+        "instrument"
+      ],
+      "topic": "platform.reference.command.record-missing-instrument"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "kind": "command",
+      "message": [
+        "RecordPulledInstrumentRequest",
+        "RecordPulledInstrumentReply"
+      ],
+      "publisher": [
+        "conductor"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "instrument",
+      "subject_form": "request",
+      "subscriber": [
+        "instrument"
+      ],
+      "topic": "platform.reference.command.record-pulled-instrument"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "publisher": [
         "data"
       ],
       "publisher_scoped": false,
@@ -5312,6 +5475,29 @@
       "also_granted": null,
       "delivery": null,
       "interim": null,
+      "publisher": [
+        "portfolio",
+        "reporting",
+        "compliance",
+        "oms",
+        "operations",
+        "data",
+        "ems",
+        "connectivity",
+        "reference"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "instrument",
+      "subject_form": "request",
+      "subscriber": [
+        "instrument"
+      ],
+      "topic": "platform.reference.query.find-instruments"
+    },
+    {
+      "also_granted": null,
+      "delivery": null,
+      "interim": null,
       "kind": "query",
       "message": [
         "ListCalendarsRequest",
@@ -5416,7 +5602,8 @@
         "reporting",
         "servicing",
         "settlement",
-        "signal"
+        "signal",
+        "lake"
       ],
       "publisher_scoped": false,
       "queue_group": "instrument",
@@ -5685,6 +5872,21 @@
     },
     {
       "also_granted": null,
+      "delivery": null,
+      "interim": null,
+      "publisher": [
+        "custody"
+      ],
+      "publisher_scoped": false,
+      "queue_group": "street",
+      "subject_form": "request",
+      "subscriber": [
+        "street"
+      ],
+      "topic": "platform.street.command.record-sync-status"
+    },
+    {
+      "also_granted": null,
       "delivery": "record",
       "interim": null,
       "publisher": [
@@ -5787,7 +5989,8 @@
         "ReadChangesReply"
       ],
       "publisher": [
-        "street"
+        "street",
+        "conductor"
       ],
       "publisher_scoped": false,
       "queue_group": "street",

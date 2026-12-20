@@ -1,0 +1,300 @@
+// What a deployment admin authors, and what the conductor's configuration
+// store serves from it: who has signed in, and the three dimensions of access
+// joined by a permission.
+//
+// Derived from workflow W6 (a person in a deployment). Every message here
+// traces to a matrix row; see matrix/matrix.tsv.
+//
+// The governing idea: access is three dimensions joined by a permission -- a
+// user group (who), an account group (which accounts), an access group (which
+// plugins and roles, each at read, write or admin) -- and a person's access is the
+// union of their user groups' permissions, combined permission by permission.
+// None of it is read from a token, and none of it ever reaches the platform.
+//
+// Everything here lives in the conductor's configuration store. The dashboard
+// writes it by command and reads it by query; a sidecar reads its own plugin's
+// part by query, answered for the instance the envelope names and no other.
+
+syntax = "proto3";
+
+package meridian.v1;
+
+// The levels of access (W6.7), which a plugin's pages and a person's claims
+// name too, and a connectivity plugin's link and an `ems`'s venue account map
+// (W11.21, W11.22), which the access records carry. Plugin-facing, and
+// imported from there at the revision this repository pins.
+import "meridian/v1/sidecar.proto";
+
+// The deployment's accounts and their links (W6.3, W6.4), which the access
+// records carry.
+import "meridian/v1/deployment_accounts.proto";
+
+// Each plugin's settings (W6.11) and the holds on raw records (W6.25), which
+// the access records carry.
+import "meridian/v1/plugin_configuration.proto";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// W6.1 — who has signed in
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Published by the dashboard at each sign-in and kept by the conductor, for
+// the access table (W4.10) and the per-plugin count. Only people who have
+// signed in are in it, and it never leaves the deployment.
+message SignInRecord {
+  // Deployment-local: the directory's issuer and subject.
+  string subject = 1;
+  string display_name = 2;
+
+  // As the directory presented them at this sign-in. Never synchronised.
+  repeated string directory_groups = 3;
+
+  int64 signed_in_at_ns = 4;
+}
+
+// The dashboard asks the conductor to keep a sign-in, in
+// place of publishing person-signed-in: answered after commit, so a lost
+// answer is asked again and the sign-in is kept once.
+message RecordSignInRequest {
+  SignInRecord record = 1;
+}
+
+message RecordSignInReply {}
+
+// The dashboard's refresh of everything it evaluates access from, at least
+// every 30 seconds (decisions/015).
+message ReadAccessRecordsRequest {}
+
+message AccessRecords {
+  repeated AccountRecord accounts = 1;
+  repeated UserGroup user_groups = 2;
+  repeated AccountGroup account_groups = 3;
+  repeated AccessGroup access_groups = 4;
+  repeated Permission permissions = 5;
+
+  // The latest sign-in of each person who has signed in.
+  repeated SignInRecord people = 6;
+
+  // When the store answered. The dashboard refuses once this is 10 minutes old.
+  int64 read_at_ns = 7;
+
+  // Every external account linked to an account (W6.4), so the dashboard can
+  // show the links and tell which of the accounts a connector reports have
+  // none. Only the conductor and each plugin's own sidecar knew them before.
+  repeated ExternalAccountLink links = 8;
+
+  // Each known plugin's settings form (W6.11): what it declared, its values
+  // that are not secret, and which secrets are set. Never a secret's value.
+  repeated PluginSettingsRecord plugin_settings = 9;
+
+  // Each known plugin's roles, as its sidecar last reported them (contract
+  // v15, W6.1): every plugin a sidecar has reported, launched through the
+  // dashboard or installed by the chart, running or stopped, so the dashboard
+  // folds each grant per plugin and role and mints each role's entry in the
+  // claims. Empty before any sidecar has reported.
+  repeated KnownPluginRoles known_plugins = 10;
+
+  // The holds on raw records a deployment admin set (W6.25, contract v16),
+  // one per edge role or one for every one, for the deployment's Settings
+  // and each edge plugin's Summary. Empty while none is set.
+  repeated Hold holds = 11;
+
+  // Each plugin instance's linkable accounts (W6.30, contract v20), for the
+  // dashboard's Accounts tab, the "Setting up" step and its read tool.
+  repeated LinkableAccounts linkable_accounts = 12;
+
+  // Each connectivity plugin's link as the conductor keeps it (W11.21,
+  // contract v22; approved 2026-10-12): available, its one `ems`, its users,
+  // for the dashboard's pages and dashboard__read_plugin_access. Filled for
+  // the dashboard only; an instance never recorded is withdrawn and
+  // unlinked, and absent.
+  repeated ConnectivityLink connectivity_links = 13;
+
+  // Each `ems`'s venue account map (W11.22, contract v22; approved
+  // 2026-10-12): the mappings that reach something, at connectivity plugins
+  // linked to that `ems` now, for its Access tab and
+  // dashboard__read_plugin_access. Filled for the dashboard only.
+  repeated VenueAccountMap venue_account_maps = 14;
+}
+
+// One known plugin and the roles it was launched with (contract v15).
+message KnownPluginRoles {
+  string plugin_instance_id = 1;
+
+  // Roles from the deployment's fixed list; empty for a plugin holding none.
+  repeated string roles = 2;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// W6.5 to W6.8 — the three dimensions, and the permission joining them
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Who. Permissions name user groups, never directory groups, so moving to a
+// new directory changes only these members.
+message UserGroup {
+  string user_group_id = 1;
+  string name = 2;
+
+  // A person is a member when, at sign-in, they are in one of these.
+  repeated string directory_groups = 3;
+
+  // Or when they are one of these: deployment-local subjects.
+  repeated string logins = 4;
+}
+
+// Creates when `user_group.user_group_id` is empty; replaces it otherwise.
+message DefineUserGroupRequest {
+  UserGroup user_group = 1;
+}
+
+// Which accounts. An explicit list: no nesting, and an empty group reaches
+// nothing. One group is built in, All accounts (W6.6).
+message AccountGroup {
+  string account_group_id = 1;
+  string name = 2;
+
+  // Empty for All accounts, whose accounts are read from the accounts as
+  // they are.
+  repeated string account_ids = 3;
+
+  // True only for All accounts, which holds every account the deployment
+  // has -- those no other group lists and those opened after a permission
+  // names it included -- lists none of its own, and cannot be edited or
+  // deleted. A permission may name it like any other (W6.6, W6.8).
+  bool built_in = 4;
+}
+
+message DefineAccountGroupRequest {
+  AccountGroup account_group = 1;
+}
+
+// Which plugin, which of its roles, at which level: `read`, `write` or
+// `admin`. One plugin per entry, so each plugin's users can be counted on
+// their own. The levels are the same for every plugin and role, and a plugin
+// names no parts of itself for access: its roles are the deployment's fixed
+// list (W6.7; decisions/026, 027, 033). A group may name a plugin and role at
+// `admin` and at one data level; naming it at both `read` and `write`, or
+// twice at one level, is refused.
+message AccessEntry {
+  string plugin_instance_id = 1;
+  AccessLevel level = 3;
+
+  // The role of the plugin the entry grants a level on (contract v15,
+  // decisions/033): one the plugin holds, as its sidecar last reported. Empty
+  // only for a plugin holding no role. An entry naming a role the plugin no
+  // longer holds holds nothing.
+  string role = 4;
+
+  // One of the plugin's tags, retired with them (decisions/026).
+  reserved 2;
+  reserved "tag";
+}
+
+message AccessGroup {
+  string access_group_id = 1;
+  string name = 2;
+  repeated AccessEntry entries = 3;
+
+  // True for the two built-in groups, neither of which can be edited or
+  // deleted, each known by its identifier. Deployment admin holds the
+  // dashboard's own capabilities, admin on no plugin and no account's data
+  // (W6.7). All plugins (admin) grants `admin` on every plugin, those launched
+  // later included, and no account's data; first run and a claim code link
+  // the deployment admins' user group to it (W6.2, W7.6).
+  bool built_in = 4;
+}
+
+message DefineAccessGroupRequest {
+  AccessGroup access_group = 1;
+}
+
+// One user group, one account group, one access group. A permission to
+// deployment admin, to All plugins (admin), or to an access group whose
+// entries are all `admin` names no account group, since configuring a plugin
+// is not an act on an account; one to an access group with a `read` or
+// `write` entry names one, and its `admin` entries use none (W6.8).
+message Permission {
+  string permission_id = 1;
+  string user_group_id = 2;
+  string account_group_id = 3;
+  string access_group_id = 4;
+}
+
+message GrantPermissionRequest {
+  string user_group_id = 1;
+  string account_group_id = 2;
+  string access_group_id = 3;
+}
+
+// Refused for the last permission to deployment admin, so a deployment is
+// never left without an administrator. Any permission to All plugins (admin)
+// may be withdrawn, so a firm that separates the duties has deployment admins
+// who configure no plugin (W6.7).
+message RevokePermissionRequest {
+  string permission_id = 1;
+  // Contract v28 (W6.7; sdk-contract/withdrawing-a-permission-request-carries-a-note):
+  // why, required, on the withdrawal's own record (decisions/031).
+  string note = 2;
+}
+
+message RevokePermissionReply {
+  bool withdrawn = 1;
+  string refusal_reason = 2;
+}
+
+// One change to an access group, or to a permission to one, as its own
+// record.
+message AccessChange {
+  uint64 change_id = 1;
+  string access_group_id = 2;
+  AccessChangeKind kind = 3;
+  // The group or the permission as it was, and as it became, in plain
+  // words; empty where there was none before, or is none after.
+  string was = 4;
+  string became = 5;
+  // The permission granted or revoked; empty otherwise.
+  string permission_id = 6;
+  // Who made it, and the delegation a person acted through, empty in a
+  // browser; when; and why.
+  string changed_by = 7;
+  int64 changed_at_ns = 8;
+  string acting_through_delegation = 9;
+  string note = 10;
+}
+
+enum AccessChangeKind {
+  ACCESS_CHANGE_KIND_UNSPECIFIED = 0;
+  ACCESS_CHANGE_KIND_DEFINED = 1;
+  ACCESS_CHANGE_KIND_CHANGED = 2;
+  // Its entries rewritten once, at an upgrade.
+  ACCESS_CHANGE_KIND_REWRITTEN = 3;
+  ACCESS_CHANGE_KIND_PERMISSION_GRANTED = 4;
+  ACCESS_CHANGE_KIND_PERMISSION_REVOKED = 5;
+  // Nothing is known of the group before this record.
+  ACCESS_CHANGE_KIND_NOT_KNOWN_BEFORE = 6;
+}
+
+// A deployment admin reads the access changes.
+message ListAccessChangesRequest {
+  // 0 for the read's default page.
+  uint32 page_size = 1;
+  // next_cursor from the page before; empty for the first page.
+  string cursor = 2;
+  // Only changes made after it; 0 for every change.
+  int64 changed_after_ns = 3;
+}
+
+message ListAccessChangesReply {
+  repeated AccessChange changes = 1;
+  // Where the next page starts; empty on the last page.
+  string next_cursor = 2;
+}
+
+// Published by the conductor after each committed transaction of the access
+// records: it carries no rows. A dashboard replica that hears
+// it reads the access records again; one that misses it reads them at its
+// next interval.
+message AccessChangedEvent {
+  // The configuration store's change sequence the transaction committed at.
+  uint64 sequence = 1;
+  int64 committed_at_ns = 2;
+}

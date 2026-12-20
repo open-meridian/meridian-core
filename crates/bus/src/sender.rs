@@ -32,9 +32,10 @@ use std::sync::Mutex;
 /// The deployment's own components (`meridian_grants::broker_tables::
 /// COMPONENTS`, held equal to it by a test there, since that crate depends
 /// on this one), and the runtime's credential.
-pub const COMPONENTS: [&str; 11] = [
+pub const COMPONENTS: [&str; 12] = [
     "analytics",
     "bor",
+    "broker",
     "conductor",
     "dashboard",
     "first-run",
@@ -128,7 +129,7 @@ pub fn check(
     bound: bool,
 ) -> Result<Verified, Dropped> {
     if !crate::routing::takes_tail(topic) {
-        // INTERIM(v32): a row that carries no sender segment (the stores' `platform.{lake,book}.internal.raise-shard.*` and analytics' standing relay, `platform.analytics.internal.standing.*`) is answered as nobody's with its reply subject unread, step 3 not applied to it, until B3 part 2 holds its reply subject to the inboxes of the credentials its row grants, from 32.0's generated tables (M5 3.6, row 4)
+        // INTERIM(v32): a row that carries no sender segment (analytics' standing relay, `platform.analytics.internal.standing.*`) is answered as nobody's with its reply subject unread, step 3 not applied to it, until B3 part 2 holds its reply subject to the inboxes of the credentials its row grants, from 32.0's generated tables (M5 3.6, row 4)
         return Ok(Verified::Unnamed);
     }
     let tokens: Vec<&str> = delivered.split('.').collect();
@@ -511,6 +512,30 @@ mod tests {
             Ok(Verified::Unnamed)
         );
         assert!(!within(Verified::Unnamed, || sent_by("analytics")));
+    }
+
+    /// A store's shard raise takes the sender (4.3): the lake's, on the
+    /// runtime's inbox, is verified as the lake; an inbox not its own, or
+    /// the five-token form, is dropped.
+    #[test]
+    fn a_shard_raise_is_checked_as_its_sender_on_its_six_tokens() {
+        let topic = "platform.book.internal.raise-shard";
+        let asked = format!("{topic}.lake.g1");
+        assert_eq!(
+            check(&asked, topic, "g1", "_INBOX.runtime.x", true),
+            Ok(Verified::Sender(Sender {
+                name: "lake".into(),
+                class: Class::Component,
+            }))
+        );
+        assert_eq!(
+            check(&asked, topic, "g1", "_INBOX.custody-test-1.x", true),
+            Err(Dropped::Reply)
+        );
+        assert_eq!(
+            check(&format!("{topic}.1"), topic, "g1", "_INBOX.runtime.x", true),
+            Err(Dropped::Unparsed)
+        );
     }
 
     /// Step 7: a handler reads its sender through the accessor, set only

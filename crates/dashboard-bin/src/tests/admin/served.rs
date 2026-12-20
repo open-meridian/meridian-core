@@ -3261,6 +3261,7 @@ fn documented_declaration() -> meridian_pb::v1::PluginDeclaration {
                     roles: vec!["custody".into()],
                 },
             ],
+            ..Default::default()
         }),
         tools: (0..9)
             .map(|n| meridian_pb::v1::ToolDeclaration {

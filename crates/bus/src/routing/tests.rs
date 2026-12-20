@@ -27,9 +27,11 @@ fn a_request_subject_is_its_topic_and_the_sender_and_owner_six_tokens_always() {
         request_subject("platform.lake.query.list-prices", "lake", ANY).unwrap(),
         "platform.lake.query.list-prices.lake.any"
     );
-    // A store's change-log read and the hand-on rows take both (4.3).
+    // A store's change-log read, its shard raise and the hand-on rows take
+    // both (4.3).
     for internal in [
         "platform.lake.internal.read-changes",
+        "platform.book.internal.raise-shard",
         "platform.book.internal.command",
         "platform.lake.internal.record",
         "platform.lake.internal.read-from-writer",
@@ -43,13 +45,45 @@ fn a_request_subject_is_its_topic_and_the_sender_and_owner_six_tokens_always() {
         "platform.analytics.internal.members",
         "platform.analytics.internal.compute-unit",
         "platform.analytics.internal.standing.m-1",
-        "platform.lake.internal.raise-shard.1",
     ] {
         assert_eq!(request_subject(kept, "x", "g0").unwrap(), kept);
     }
     assert_eq!(
         served_subject("platform.book.command.record-order", "g2"),
         "platform.book.command.record-order.*.g2"
+    );
+}
+
+#[test]
+fn a_shard_raise_row_is_asked_without_its_group_token_which_the_owner_segment_carries() {
+    // Its table's row keeps the token (`raise-shard.*`); the request goes
+    // on the row less it, the group addressed in the owner segment (4.3).
+    for (row, asked) in [
+        (
+            "platform.lake.internal.raise-shard.*",
+            Some("platform.lake.internal.raise-shard"),
+        ),
+        (
+            "platform.book.internal.raise-shard.*",
+            Some("platform.book.internal.raise-shard"),
+        ),
+        (
+            "platform.lake.internal.read-changes",
+            Some("platform.lake.internal.read-changes"),
+        ),
+        (
+            "platform.book.command.record-order",
+            Some("platform.book.command.record-order"),
+        ),
+        ("platform.analytics.internal.standing.*", None),
+        ("platform.lake.internal.changes.*", None),
+        ("platform.book.event.order-recorded", None),
+    ] {
+        assert_eq!(request_row(row), asked, "{row}");
+    }
+    assert_eq!(
+        served_subject("platform.lake.internal.raise-shard", &writer(1)),
+        "platform.lake.internal.raise-shard.*.g1"
     );
 }
 

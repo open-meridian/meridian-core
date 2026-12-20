@@ -14,9 +14,11 @@ literals of the form `platform.<domain>.internal.<...>`, `format!` patterns
 included, and fails naming each one that matches no internal row. A literal
 matches a row when it has as many segments and each pair agrees: equal, or
 either a placeholder (`{partition}`) or `*`. Its domain may be a placeholder
-too (`platform.{domain}.internal.raise-shard.{group}`), matching every row it
-could name. A literal ending `.>` matches a row whose leading segments it
-gives.
+too (`platform.{domain}.internal.raise-shard`), matching every row it could
+name. A literal ending `.>` matches a row whose leading segments it gives. A
+row ending `.{group}` is matched without that token too: its request goes on
+the row less it, the writer group addressed in the owner segment
+(`…raise-shard.<sender>.g<n>`, M5 4.3).
 
 Usage:  python3 tools/check_internal_topics.py [--root .] | --self-test
 Exit:   0 every internal literal is a row, 1 one is not, 2 usage
@@ -155,7 +157,14 @@ def _wild(segment: str) -> bool:
     return segment == "*" or (segment.startswith("{") and segment.endswith("}"))
 
 
+# A row's last token that addressed its writer group, which its six-token
+# request carries in the owner segment instead (M5 4.3).
+GROUP_TOKEN = "{group}"
+
+
 def matches(literal: str, row: str) -> bool:
+    if row.endswith("." + GROUP_TOKEN) and matches(literal, row[:-len(GROUP_TOKEN) - 1]):
+        return True
     said, wanted = literal.split("."), row.split(".")
     if said[-1] == ">":
         said = said[:-1]

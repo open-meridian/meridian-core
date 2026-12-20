@@ -1,0 +1,173 @@
+// What a deployment admin authors, and what the conductor's configuration
+// store serves from it: the deployment's accounts, and the external accounts
+// a plugin links to them.
+//
+// Derived from workflow W6 (a person in a deployment). Every message here
+// traces to a matrix row; see matrix/matrix.tsv.
+//
+// Everything here lives in the conductor's configuration store. The dashboard
+// writes it by command and reads it by query; a sidecar reads its own plugin's
+// part by query, answered for the instance the envelope names and no other.
+
+syntax = "proto3";
+
+package meridian.v1;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// W6.3 — accounts
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The only thing holdings are recorded against. A plugin creates one only by
+// linking an external account to a new one, acting for a deployment admin in
+// a session opened by Manage (W6.4).
+message AccountRecord {
+  string account_id = 1;
+  string name = 2;
+  AccountState state = 3;
+  int64 created_at_ns = 4;
+
+  // Free text, optional, and searchable as the name is (W6.3). Where the
+  // account is held, e.g. "Fidelity". At most 200 characters.
+  string custodian = 5;
+
+  // What the account is, e.g. "Roth IRA". At most 200 characters.
+  string account_type = 6;
+
+  // One ownership or grouping label, e.g. "Fund I". At most 200 characters.
+  string owner = 7;
+
+  // Anything else worth knowing about it. At most 2,000 characters.
+  string note = 8;
+}
+
+enum AccountState {
+  ACCOUNT_STATE_UNSPECIFIED = 0;
+  ACCOUNT_STATE_OPEN = 1;
+
+  // Closed, not deleted: an account is the subject of records that outlive it.
+  ACCOUNT_STATE_CLOSED = 2;
+}
+
+// Creates an account when `account_id` is empty; edits it otherwise, setting
+// its name, custodian, type, owner and note to those given, so an empty one
+// clears it.
+message DefineAccountRequest {
+  string account_id = 1;
+  string name = 2;
+  string custodian = 3;
+  string account_type = 4;
+  string owner = 5;
+  string note = 6;
+}
+
+message CloseAccountRequest {
+  string account_id = 1;
+
+  // Contract v24 (W6.3): "Unlink all and close". The conductor withdraws
+  // every grant of the account to a plugin instance (W6.30), each its own
+  // record, and closes it, in one step. A link (W6.4) or an ems's mapping
+  // (W11.22) still standing is undone at its plugin's page: the closure is
+  // refused naming each, and nothing is withdrawn or closed. Without it, an
+  // account anything is still attached to is refused the same way.
+  bool unlink_attached = 2;
+
+  // Why, at most 2,000 characters, on each grant's withdrawal; required
+  // through a delegation (approved 2026-10-15).
+  string note = 3;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// W6.4 — linking a plugin's external account
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Links an external account a plugin reported, or removes its link.
+// Names an existing account, or a new account's name for the conductor to
+// create and link in one step, or neither to remove the link; never both. Held
+// as one of that plugin's settings. Sent by the plugin from one of its pages at
+// admin, acting for the admin of the plugin viewing it in a session opened by
+// Manage (W6.4, W6.9): any of them names an existing account, and only a
+// deployment admin a new one. The plugin's sidecar stamps plugin_instance_id.
+message LinkExternalAccountRequest {
+  string plugin_instance_id = 1;
+  string external_account_id = 2;
+  string account_id = 3;
+
+  // A new account's name, for the conductor to create and link in one step.
+  string new_account_name = 4;
+
+  // The new account's custodian, type, owner and note (W6.3), which the
+  // plugin may pre-fill from what the venue reported. Ignored unless
+  // new_account_name is given: an existing account is edited only by W6.3.
+  string new_account_custodian = 5;
+  string new_account_type = 6;
+  string new_account_owner = 7;
+  string new_account_note = 8;
+}
+
+// W6.30, contract v20. A deployment admin grants a plugin instance that reads
+// external accounts the accounts its admins may link to, or withdraws some.
+// The dashboard stamps who, through which delegation and client, and when.
+// Each grant and withdrawal is its own record in the conductor
+// (LinkableAccountsChange, decisions/031). A withdrawal removes no link.
+message SetLinkableAccountsRequest {
+  string plugin_instance_id = 1;
+
+  // Accounts to grant, each an existing account; one already granted is
+  // unchanged. At most 1,000.
+  repeated string grant_account_ids = 2;
+
+  // Accounts to withdraw; one not granted is unchanged. At most 1,000.
+  repeated string withdraw_account_ids = 3;
+
+  // Why, at most 4,000 characters; required through a delegation.
+  string note = 4;
+}
+
+// The accounts one plugin instance's admins may link its external accounts
+// to (W6.4, W6.30, contract v20). Nothing by default.
+message LinkableAccounts {
+  string plugin_instance_id = 1;
+  repeated string account_ids = 2;
+
+  // Who last changed it and when, the delegation and client a person acted
+  // through, as the dashboard stamped them; empty before any grant. The
+  // upgrade's own grant names no person.
+  string updated_by = 3;
+  int64 updated_at_ns = 4;
+  string acting_through_delegation = 5;
+  string client_name = 6;
+}
+
+message ExternalAccountLink {
+  string plugin_instance_id = 1;
+  string external_account_id = 2;
+  string account_id = 3;
+}
+
+// The deployment's accounts, read by a plugin acting for its admin
+// in a session opened by Manage, to offer the accounts an external account
+// can be linked to (W4.9, W6.4): from contract v20 every account the
+// deployment admin granted the asking instance (W6.30), the instance the
+// envelope's; every account before v20. Its identity alone.
+message ListAccountsRequest {}
+
+message Accounts {
+  // Each account's identifier, name, state, custodian, type, owner and note;
+  // no holdings.
+  repeated AccountRecord accounts = 1;
+}
+
+// Published by a sidecar when its plugin brought data for external accounts
+// with no link, which it refused (W2, W4.8). In the config domain rather than
+// beside the plugin report, because the deployment domain carries no account.
+message UnlinkedExternalAccountsEvent {
+  string plugin_instance_id = 1;
+  repeated UnlinkedExternalAccount accounts = 2;
+}
+
+message UnlinkedExternalAccount {
+  string external_account_id = 1;
+  int64 refused_rows = 2;
+  int64 first_seen_at_ns = 3;
+  int64 last_seen_at_ns = 4;
+}

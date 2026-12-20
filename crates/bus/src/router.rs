@@ -1117,7 +1117,15 @@ impl Bus {
             }
         }
         let answered = self
-            .asked(topic, payload_type, payload, correlation_id, timeout, stamp)
+            .asked(
+                topic,
+                None,
+                payload_type,
+                payload,
+                correlation_id,
+                timeout,
+                stamp,
+            )
             .await;
         if let (Some(session), Ok((reply_type, reply))) = (&session, &answered) {
             session.answered(topic, reply_type, reply);
@@ -1163,9 +1171,13 @@ impl Bus {
         *self.observer.write().expect("observer poisoned") = Some(observer);
     }
 
+    /// Asked of `owner` where one is named ([`Bus::call_owner`]): answered
+    /// here only where this process serves that owner.
+    #[allow(clippy::too_many_arguments)]
     async fn asked(
         &self,
         topic: &str,
+        owner: Option<&str>,
         payload_type: &str,
         payload: Vec<u8>,
         correlation_id: Option<&str>,
@@ -1177,7 +1189,7 @@ impl Bus {
             .handlers
             .read()
             .expect("handler lock poisoned")
-            .get(topic)
+            .get(&asking::served_here(topic, owner))
             .cloned();
 
         let message_id = uuid::Uuid::new_v4().to_string();
@@ -1201,7 +1213,7 @@ impl Bus {
             // Nobody here serves it. Ask whoever does, wherever they are; a
             // backend with nowhere to ask answers NoHandler, which is what the
             // caller would have been told a moment ago anyway.
-            let answered = self.ask_owner(topic, envelope, timeout).await?;
+            let answered = self.ask_elsewhere(topic, owner, envelope, timeout).await?;
             return Ok((answered.payload_type, answered.payload));
         };
 

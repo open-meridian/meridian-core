@@ -1,0 +1,519 @@
+// What the deployment survives: the Resilience page and the resilience
+// profile, which a deployment admin reads from the conductor, and the records
+// of each takeover, restore and owner map they are read from.
+//
+// Derived from workflow W6.39 (contract v30). Every message here
+// traces to a matrix row; see matrix/matrix.tsv.
+
+syntax = "proto3";
+
+package meridian.v1;
+
+// An account moved (W9.8, contract v30), which the Resilience page's history
+// carries.
+import "meridian/v1/book.proto";
+
+// ComponentReport: each member as it reported itself, which the Resilience
+// page's read answers (W6.39, contract v30).
+import "meridian/v1/accounts.proto";
+
+// A partition moved, split or abandoned, and a source switched, which the
+// Resilience page's history carries.
+import "meridian/v1/lake.proto";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// W6.39 — what the deployment survives: the Resilience page and the
+// resilience profile (contract v30;
+// sdk-contract/standing-analytics-and-resilience-contract;
+// spec/a-deployment-scales-out-and-fails-over-by-configuration sections 3, 8,
+// 9, 11 and 12; the reads and records approved by 1057, every other name
+// approved 2026-11-09)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// A deployment admin reads the Resilience page (W6.39; step 3c's question
+// 4): each member of each component, each partition and its owner, and the
+// recent history, which names the accounts moved and who moved them, so it
+// is read in the config domain. Changes nothing.
+message ReadResilienceRequest {
+  // A page of the history: 0 for the read's default page.
+  uint32 page_size = 1;
+  // next_cursor from the page before; empty for the first page.
+  string cursor = 2;
+}
+
+message ReadResilienceReply {
+  // Each member of each component as it reported last (ruling 1060): its
+  // mode, zone, lag and partitions are working state, never a record.
+  repeated ComponentReport members = 1;
+  // Each partition of a partitioned store and the member writing it.
+  repeated PartitionOwner partitions = 2;
+  // The recent takeovers, moves, splits, moves that did not switch,
+  // switches and findings, the latest first; none where nothing has
+  // happened.
+  repeated ResilienceHistoryItem history = 3;
+  // Where the history's next page starts; empty on the last page.
+  string next_cursor = 4;
+}
+
+// One partition of a store and its owner (W6.39).
+message PartitionOwner {
+  // The store: lake or bor.
+  string component = 1;
+  // Its partition: a lake range, by its dataset's ID while it is the full
+  // range or `<dataset>/<lo>-<hi>` once split (lowercase hex, hi inclusive;
+  // approved 2026-11-12); a book partition, `P0`; `control`; or a store's one
+  // partition. Never an account.
+  string partition = 2;
+  // The writer group that owns it, numbered from 0; 0 where the store has
+  // one writer group.
+  uint32 group = 3;
+  // The member writing it, its pod's name; empty while no member holds the
+  // group's lease.
+  string writer = 4;
+  // The partition's epoch, under which its writer commits. Never zero.
+  uint64 epoch = 5;
+}
+
+// One item of the Resilience page's history: exactly one is set.
+message ResilienceHistoryItem {
+  oneof item {
+    WriterTookOver writer_took_over = 1;
+    PartitionMoved partition_moved = 2;
+    SourceSwitched source_switched = 3;
+    // An account's move, naming who moved it (approved 2026-11-09).
+    AccountMoved account_moved = 4;
+    IntegrityFinding integrity_finding = 5;
+    // A lake range's split, naming who split it (approved 2026-11-12).
+    PartitionSplit partition_split = 6;
+    // A move of a partition or an account that did not switch, with its
+    // cause (approved 2026-11-12).
+    PartitionMoveAborted partition_move_aborted = 7;
+    // A plugin instance's shard taken by a pod, its epoch raised (step 3d,
+    // checkpoint 5, item 32; approved 2026-11-16): shown with component the
+    // instance and partition the shard.
+    ShardTookOver shard_took_over = 8;
+    // A restore of the deployment's databases.
+    RestoreRecord restore = 9;
+  }
+}
+
+// A standby took a store's writer lease and raised its partitions' epoch, and
+// why (W6.39; the record approved by 1057): its own record in the store's
+// control partition. Never a restart of a pod with no standby.
+message WriterTookOver {
+  // The store: lake, bor, instrument, street, conductor or launcher.
+  string component = 1;
+  // The member that took over, its pod's name as its report names it.
+  string member = 2;
+  // The member that held the lease before; empty where none did.
+  string previous_member = 3;
+  // The partitions it now writes: a dataset's key, `P0`, `control`.
+  repeated string partitions = 4;
+  // The partitions' new epoch, under which the new writer commits.
+  uint64 epoch = 5;
+  TakeoverReason reason = 6;
+  // By the store's clock, at the fence.
+  int64 took_over_at_ns = 7;
+}
+
+// Why a writer took over (contract v30; approved 2026-11-09).
+enum TakeoverReason {
+  // Not known; never sent.
+  TAKEOVER_REASON_UNSPECIFIED = 0;
+  // The writer's lease lapsed.
+  TAKEOVER_REASON_LEASE_LAPSED = 1;
+  // The writer stepped down, its commit refused by the epoch.
+  TAKEOVER_REASON_STEPPED_DOWN = 2;
+  // A partition moved to this member's group.
+  TAKEOVER_REASON_MOVED = 3;
+  // The writer found its database on a new timeline or system identifier
+  // (a failover or a restore that can have lost a committed tail) and raised
+  // its partitions' epoch, so a follower that applied the lost tail drops it
+  // (approved 2026-11-11).
+  TAKEOVER_REASON_DATABASE_TIMELINE = 4;
+  // The lease was free: released by its holder's planned stop, or never
+  // held (approved 2026-11-16). A plugin shard's take (ShardTookOver).
+  TAKEOVER_REASON_RELEASED = 5;
+  // Taken again after a restore.
+  TAKEOVER_REASON_RESTORE = 6;
+}
+
+// A pod took a plugin instance's shard (W8.3; step 3d, checkpoint 5, item
+// 32; the record approved 2026-11-16): the lake raised the shard's epoch to
+// max(the epoch held + 1, the Lease's transitions), and records this as its
+// own record in its control partition (decisions/031). One per take.
+message ShardTookOver {
+  // The plugin instance.
+  string instance = 1;
+  // Its shard, numbered from 0: the Lease `<instance>-shard-<n>`.
+  uint32 shard = 2;
+  // The shard's new epoch, which its sidecar stamps on every write
+  // (MessageMeta.shard_epoch). Never zero.
+  uint64 epoch = 3;
+  // Who took it: the Lease's holderIdentity, its pod and process.
+  string holder = 4;
+  // Who held it before; empty where the Lease was free.
+  string previous_holder = 5;
+  // LEASE_LAPSED or RELEASED.
+  TakeoverReason reason = 6;
+  // By the lake's clock, at the raise's commit.
+  int64 took_over_at_ns = 7;
+}
+
+// A sidecar that took a shard's Lease asks the lake to raise the shard's
+// epoch before it serves (W8.3; step 3d, checkpoint 5, item 32; the act and
+// its topic platform.lake.command.take-shard approved 2026-11-16). The
+// lake's control writer raises it, records ShardTookOver, and answers once
+// every lake and book writer group has raised its fence row to it. Refused
+// PERMISSION_DENIED for an instance not the envelope's publisher; UNAVAILABLE
+// where a writer group did not confirm within the takeover's budget, and the
+// sidecar does not serve.
+message TakeShardRequest {
+  // The instance the sidecar serves.
+  string instance = 1;
+  // The shard whose Lease it now holds.
+  uint32 shard = 2;
+  // The Lease's leaseTransitions as the sidecar wrote it taking the Lease:
+  // the epoch's floor.
+  uint64 lease_transitions = 3;
+  // The Lease's holderIdentity the sidecar wrote.
+  string holder = 4;
+  // The holderIdentity it read before taking it; empty where it was free.
+  string previous_holder = 5;
+  // LEASE_LAPSED or RELEASED, as the sidecar found the Lease.
+  TakeoverReason reason = 6;
+  // The Lease's metadata.uid as the sidecar read it: a take naming another
+  // uid than the one the epoch's floor was seen on -- a Lease made again --
+  // starts the floor afresh.
+  string lease_uid = 7;
+}
+
+message TakeShardReply {
+  // The shard's new epoch, raised in every writer group. Never zero.
+  uint64 epoch = 1;
+}
+
+// A store's record found changed where it rests (W6.39, plan 5j; the record
+// approved by 1057): its own record in the store's control partition, a
+// notice in the deployment admin's inbox. Never a guess at the cause.
+message IntegrityFinding {
+  // The store: lake, bor, instrument, street or conductor.
+  string component = 1;
+  // The partition: a dataset's key, `P0`, `control`; empty for a database
+  // page outside any partition.
+  string partition = 2;
+  IntegrityCheck check = 3;
+  // The first bad change's sequence in the partition; 0 for a database page.
+  uint64 first_bad_sequence = 4;
+  // Its committed time; 0 for a database page.
+  int64 first_bad_at_ns = 5;
+  // The latest restore point before it, from the backups and the
+  // off-cluster archive; 0 where there is none. What a restore there would
+  // lose is the record after it; the admin chooses (`meridian restore
+  // --to-time`).
+  int64 restore_point_ns = 6;
+  // Plain words for a person, never a stack trace or a row's body; empty
+  // where the check says enough.
+  string detail = 7;
+  // By the store's clock.
+  int64 found_at_ns = 8;
+}
+
+// Which check found it (contract v30; approved 2026-11-09).
+enum IntegrityCheck {
+  // Not known; never sent.
+  INTEGRITY_CHECK_UNSPECIFIED = 0;
+  // A database page's checksum failed on read.
+  INTEGRITY_CHECK_PAGE_CHECKSUM = 1;
+  // A lake row's digest is not its body's.
+  INTEGRITY_CHECK_ROW_DIGEST = 2;
+  // A journal entry's digest or its previous_digest breaks the partition's
+  // chain.
+  INTEGRITY_CHECK_JOURNAL_CHAIN = 3;
+  // Two members' digests of a partition differ at one sequence.
+  INTEGRITY_CHECK_MEMBER_DIGEST = 4;
+  // A row's digest is missing.
+  INTEGRITY_CHECK_ROW_DIGEST_PRESENT = 5;
+  // A key's sender is not the sender recorded with it.
+  INTEGRITY_CHECK_KEY_SENDER = 6;
+  // A clearing line does not balance.
+  INTEGRITY_CHECK_CONSERVATION = 7;
+  // A record after its database's stop point.
+  INTEGRITY_CHECK_STOP_POINT = 8;
+  // A gap in a lake sequence.
+  INTEGRITY_CHECK_SEQUENCE = 9;
+}
+
+// Where a restore stands.
+enum RestoreState {
+  RESTORE_STATE_UNSPECIFIED = 0;
+  RESTORE_STATE_STOPPING = 1;
+  RESTORE_STATE_RESTORING = 2;
+  RESTORE_STATE_RECONCILING = 3;
+  RESTORE_STATE_CHECKING = 4;
+  // Checked; waiting for a deployment admin to resume.
+  RESTORE_STATE_AWAITING_RESUME = 5;
+  RESTORE_STATE_CHECKS_FAILED = 6;
+  RESTORE_STATE_RESUMED = 7;
+  RESTORE_STATE_FAILED = 8;
+}
+
+// How a restore's target was asked.
+enum RestoreForm {
+  RESTORE_FORM_UNSPECIFIED = 0;
+  // To a time.
+  RESTORE_FORM_TO_TIME = 1;
+  // To the end of the off-cluster archive.
+  RESTORE_FORM_TO_ARCHIVE_END = 2;
+  // From a backup file.
+  RESTORE_FORM_FROM_FILE = 3;
+}
+
+// A restore of the deployment's databases, as the conductor records it.
+// Each later step is appended as its own record.
+message RestoreRecord {
+  // `RST-` and a ULID.
+  string restore_id = 1;
+  // The target time as resolved, and how it was asked.
+  int64 target_ns = 2;
+  RestoreForm form = 3;
+  // The deployment admin who started it, and when.
+  string started_by = 4;
+  int64 started_at_ns = 5;
+  repeated RestoreDatabase databases = 6;
+  // Set for a restore from a file.
+  RestoreBackup backup = 7;
+  // The ownership generation before and after.
+  uint32 old_generation = 8;
+  uint32 new_generation = 9;
+
+  // 10 to 13 are not used.
+
+  RestoreState state = 14;
+  // The deployment admin who resumed it, when, and why; and every line they
+  // acknowledged, by its ID.
+  string resumed_by = 15;
+  int64 resumed_at_ns = 16;
+  string resume_reason = 17;
+  repeated string acknowledged_ids = 18;
+  // Each step.
+  repeated RestoreStep steps = 19;
+  // The delegation and client a person resumed it through, empty in a
+  // browser; and the prepared change it was made from, where there was one.
+  string acting_through_delegation = 20;
+  string client_name = 21;
+  string prepared_call_id = 22;
+}
+
+// One database a restore brought back.
+message RestoreDatabase {}
+
+// The backup file a restore was made from.
+message RestoreBackup {}
+
+// One step of a restore.
+message RestoreStep {}
+
+// A deployment admin resumes the deployment after a restore, once every
+// store has checked it. Answered by the RestoreRecord.
+message ResumeAfterRestoreRequest {
+  string restore_id = 1;
+  // Why, kept with the record.
+  string reason = 2;
+  // Every finding, unserved item and census line, by its ID.
+  repeated string acknowledged_ids = 3;
+  string idempotency_key = 4;
+}
+
+// Reads one restore's record.
+message ReadRestoreRequest {
+  string restore_id = 1;
+}
+
+message ReadRestoreReply {
+  RestoreRecord restore = 1;
+}
+
+// Reads the restores' records, a page at a time.
+message ListRestoresRequest {
+  // 0 for the read's default page.
+  uint32 page_size = 1;
+  // next_cursor from the page before; empty for the first page.
+  string cursor = 2;
+}
+
+message ListRestoresReply {
+  repeated RestoreRecord restores = 1;
+  // Where the next page starts; empty on the last page.
+  string next_cursor = 2;
+}
+
+// One entry of the owner map: an item of a store and the segment that owns
+// it, with its token.
+message OwnerMapEntry {
+  // The store, and its item: `P0`, `control`, or a lake range as
+  // PartitionOwner.partition names it.
+  string store = 1;
+  string item = 2;
+  string owner_segment = 3;
+  uint32 generation = 4;
+  uint64 epoch = 5;
+  OwnerMapEntryState state = 6;
+  // Set while it moves: the segment it moves to.
+  string target_owner_segment = 7;
+  // The ownership record's change sequence the map had reached.
+  uint64 map_position = 8;
+  // The owner segment a read without the writer's own acts is addressed to
+  // (`r<n>`): `[a-z0-9-]`, at most 32 characters. Empty where the entry
+  // names none, and the asker then addresses the owner segment. Never
+  // derived from the owner segment by an asker.
+  string read_segment = 9;
+}
+
+enum OwnerMapEntryState {
+  OWNER_MAP_ENTRY_STATE_UNSPECIFIED = 0;
+  OWNER_MAP_ENTRY_STATE_OPEN = 1;
+  OWNER_MAP_ENTRY_STATE_MOVING = 2;
+}
+
+// The owner map, read from the conductor by an asker with no login to the
+// control database: the entries changed after a position, one item's entry
+// looked up alone, or the entry of the partition holding an account. An
+// account's entry is only looked up, never listed.
+message ReadOwnerMapRequest {
+  // The map position the asker holds; the reply holds each entry changed
+  // after it. 0 asks from the first.
+  uint64 after_map_position = 1;
+  // One item looked up alone: its store and item. Empty reads the entries
+  // changed after `after_map_position`.
+  string store = 2;
+  string item = 3;
+  // One account looked up alone, with `store`: the reply holds the entry of
+  // the partition that holds it.
+  string account_id = 4;
+}
+
+message ReadOwnerMapReply {
+  repeated OwnerMapEntry entries = 1;
+  // The ownership record's change sequence the reply was read at.
+  uint64 map_position = 2;
+  // Each store's shape number the reply was read under.
+  repeated StoreShape shapes = 3;
+}
+
+// A store and the shape number its owner map was read under.
+message StoreShape {
+  string store = 1;
+  uint64 shape_number = 2;
+}
+
+// One entry of the owner map, published after its change commits. A missed
+// one is caught up by ReadOwnerMap, never inferred.
+message OwnerMapChangedEvent {
+  OwnerMapEntry entry = 1;
+}
+
+// The dashboard reads every member's health (W6.40; contract v30, stage M;
+// platform.deployment.query.read-component-health, approved 2026-11-09):
+// the latest report of each member the conductor holds, the conductor's own
+// among them, to judge and tell who looks after it. Counts and sizes only:
+// never an account, an instrument, a person or a payload.
+message ReadComponentHealthRequest {}
+
+message ReadComponentHealthReply {
+  // Each member's latest report: its memory against its budget and limit
+  // with its peak, what it reserved, its refusals for load by reason, its
+  // sheds, and its restarts with the last's reason and time.
+  repeated ComponentReport members = 1;
+  // When the conductor read them, by its clock.
+  int64 read_at_ns = 2;
+}
+
+// A deployment admin reads the resilience profile (W6.39; on
+// platform.deployment.query.read-resilience-profile, step 3c's question 4):
+// what the configuration meets and what would meet more, computed from the
+// chart's values as the release states them, the members' reports, the
+// nodes and zones, the Leases and the source priorities, never from a
+// preset's name. It carries no account and no person, and changes nothing.
+message ReadResilienceProfileRequest {}
+
+message ReadResilienceProfileReply {
+  // The highest service level the configuration meets (level approved by
+  // 1057). Never a promise.
+  ServiceLevel level = 1;
+  // What the next level lacks; none at Multi-zone.
+  repeated ResilienceChange next_level_changes = 2;
+  // Per failure class, whether the configuration recovers from it: met only
+  // where CI tests the configuration.
+  repeated ResilienceLine failures = 3;
+  // Per tier of the targets by failure, whether the configuration meets it.
+  // Never a public claim of availability.
+  repeated ResilienceLine tiers = 4;
+  // Never blind's properties per live data type in the priorities.
+  repeated NeverBlindLine never_blind = 5;
+  // When the profile was computed.
+  int64 computed_at_ns = 6;
+  // What the profile advises beyond the levels (step 3d; the resilience
+  // spec's sections 6.8 and 12; approved 2026-11-14): each a line in a
+  // failure line's shape, its subject a store's partitions or writer group,
+  // its reason the measured cause, its changes the chart value to set and
+  // what it costs. A partition count not above the writer-group count, a
+  // writer group busy past its bound or refusing work as overloaded. A
+  // change named, never a change made.
+  repeated ResilienceLine advice = 7;
+}
+
+// One line of the profile: a failure class or a tier.
+message ResilienceLine {
+  // What the line is about: "a pod", "a zone's node pool", a tier.
+  string subject = 1;
+  ResilienceState state = 2;
+  // Why the line is in its state.
+  string reason = 3;
+  // What would meet a line not met; none where it is met.
+  repeated ResilienceChange changes = 4;
+}
+
+// One change that would meet more, and what it costs. A change named, never
+// a change made.
+message ResilienceChange {
+  // The change: a chart value and its setting, or nodes to add.
+  string change = 1;
+  // What it costs: pods, volumes, nodes. Never a price.
+  string cost = 2;
+}
+
+// Never blind's properties for one live data type (W6.39).
+message NeverBlindLine {
+  // The data type, by its message's full name (meridian.v1.Quote).
+  string data_type = 1;
+  // Whether a second source stands in the type's priority.
+  bool second_source = 2;
+  // Whether the type's sources run standby pods.
+  bool standby_pods = 3;
+  // Whether the type's pages show each value's age and source.
+  bool age_and_source = 4;
+}
+
+// A deployment's service level (contract v30; the levels' names approved by
+// 1057, the enum's 2026-11-09).
+enum ServiceLevel {
+  // Not known; never sent.
+  SERVICE_LEVEL_UNSPECIFIED = 0;
+  SERVICE_LEVEL_DESKTOP = 1;
+  SERVICE_LEVEL_SINGLE_NODE = 2;
+  SERVICE_LEVEL_MULTI_NODE = 3;
+  SERVICE_LEVEL_MULTI_ZONE = 4;
+}
+
+// Whether a line of the profile is met (contract v30; approved 2026-11-09).
+enum ResilienceState {
+  // Not known; never sent.
+  RESILIENCE_STATE_UNSPECIFIED = 0;
+  // Met by the configuration as it runs, a configuration CI tests.
+  RESILIENCE_STATE_MET = 1;
+  // Met by Kubernetes' restart within the tolerant default's bound.
+  RESILIENCE_STATE_MET_BY_RESTART = 2;
+  // Not met; its changes name what would meet it.
+  RESILIENCE_STATE_NOT_MET = 3;
+}

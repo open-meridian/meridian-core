@@ -152,46 +152,32 @@ const DATASET: &str = "{dataset}";
 /// under `sender` alone -- the credential's own name, or for the runtime's
 /// shared credential each of its components' (Q2, condition 1) -- to any
 /// owner; heard from any sender, to any owner. Exact-length with `*`, never
-/// `>`. Every other row as it is.
+/// `>`. A row whose own last token addressed its writer group is granted
+/// without it, the owner segment carrying the group (4.3,
+/// [`meridian_bus::routing::request_row`]). Every other row as it is.
 fn sent_as(topic: String, sender: &str) -> String {
-    if meridian_bus::routing::takes_tail(&topic) {
-        format!("{topic}.{sender}.*")
-    } else {
-        topic
+    match meridian_bus::routing::request_row(&topic) {
+        Some(asked) => format!("{asked}.{sender}.*"),
+        None => topic,
     }
 }
 
 /// [`sent_as`]'s subscribe side: every sender, every owner.
 fn heard_from_any(topic: String) -> String {
-    if meridian_bus::routing::takes_tail(&topic) {
-        format!("{topic}.*.*")
-    } else {
-        topic
+    match meridian_bus::routing::request_row(&topic) {
+        Some(asked) => format!("{asked}.*.*"),
+        None => topic,
     }
 }
-
-/// The askers contract 32's row 32 adds to three stores' change-log rows
-/// (M5 4.3, "who may send"), each publishing under its own sender alone, no
-/// subscribe: the book reads the lake's (its plugin shard fences raised to
-/// the lake's records of the takes, review c5a H1); the conductor reads the
-/// lake's, the book's and the street's (the Resilience reads). Not the
-/// instrument store's: the conductor's read of it stays refused, a known
-/// gap.
-// INTERIM(v32): the four read-changes askers of contract 32 row 32 are granted from this list, by hand, until core's pin carries the row's publisher cells; deleted by that re-pin, inside v32
-pub(crate) const READ_CHANGES_ASKERS: [(&str, &str); 4] = [
-    ("platform.lake.internal.read-changes", "bor"),
-    ("platform.lake.internal.read-changes", "conductor"),
-    ("platform.book.internal.read-changes", "conductor"),
-    ("platform.street.internal.read-changes", "conductor"),
-];
 
 /// The internal rows a credential holding `components` takes
 /// ([`tables::INTERNAL`]): published where its rows name one of them as
 /// publisher or also granted, subscribed where as subscriber or also
-/// granted. A component's own subjects -- its change log, a write handed to
+/// granted; a request row sent under `sender`, else each component's own
+/// name. A component's own subjects -- its change log, a write handed to
 /// its writer group, the analytics component's units -- which no plugin
 /// holds, a plugin's credential and a sidecar's taking no internal row.
-fn internal_subjects(components: &[&str]) -> (Vec<String>, Vec<String>) {
+fn internal_subjects(components: &[&str], sender: Option<&str>) -> (Vec<String>, Vec<String>) {
     let holds = |names: &[&str]| names.iter().any(|name| components.contains(name));
     let (mut publish, mut subscribe) = (Vec::new(), Vec::new());
     for row in &tables::INTERNAL {
@@ -199,19 +185,13 @@ fn internal_subjects(components: &[&str]) -> (Vec<String>, Vec<String>) {
             .iter()
             .filter(|name| row.publisher.contains(name) || row.also_granted.contains(name))
         {
-            let granted = sent_as(row.topic.to_string(), name);
+            let granted = sent_as(row.topic.to_string(), sender.unwrap_or(name));
             if !publish.contains(&granted) {
                 publish.push(granted);
             }
         }
         if holds(row.subscriber) || holds(row.also_granted) {
             subscribe.push(heard_from_any(row.topic.to_string()));
-        }
-    }
-    for (topic, asker) in READ_CHANGES_ASKERS {
-        let granted = sent_as(topic.to_string(), asker);
-        if components.contains(&asker) && !publish.contains(&granted) {
-            publish.push(granted);
         }
     }
     (publish, subscribe)
@@ -487,7 +467,7 @@ pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, S
         if publish.is_empty() && subscribe.is_empty() {
             continue;
         }
-        let (internal_published, internal_subscribed) = internal_subjects(&[component]);
+        let (internal_published, internal_subscribed) = internal_subjects(&[component], None);
         publish.extend(internal_published);
         subscribe.extend(internal_subscribed);
         publish.extend(jetstream_subjects(&[component]));
@@ -506,7 +486,8 @@ pub fn users(contract: &Contract, instances: &[Instance]) -> Result<Vec<User>, S
     let runtime = tables::RUNTIME_CREDENTIAL;
     let (mut publish, mut subscribe) =
         component_subjects(contract, &tables::RUNTIME_COMPONENTS, None);
-    let (internal_published, internal_subscribed) = internal_subjects(&tables::RUNTIME_COMPONENTS);
+    let (internal_published, internal_subscribed) =
+        internal_subjects(&tables::RUNTIME_COMPONENTS, None);
     publish.extend(internal_published);
     subscribe.extend(internal_subscribed);
     publish.extend(jetstream_subjects(&tables::RUNTIME_COMPONENTS));
@@ -567,8 +548,16 @@ pub fn instance_user(
                      contract does not have"
                 ));
             }
-            let (publish, subscribe) =
+            let (mut publish, mut subscribe) =
                 component_subjects(contract, &[component], Some(instance_id));
+            // Its component's internal rows, as the `component-instance`
+            // class's internal-rows rule says (contract 32, row 28): a
+            // dashboard replica's own row; the launcher has none. A request
+            // row among them is sent under the instance's own name.
+            let (internal_published, internal_subscribed) =
+                internal_subjects(&[component.as_str()], Some(instance_id));
+            publish.extend(internal_published);
+            subscribe.extend(internal_subscribed);
             (
                 publish,
                 subscribe,
@@ -633,3 +622,11 @@ fn list(subjects: &[String]) -> String {
 #[cfg(test)]
 #[path = "broker/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "broker/rows_32.rs"]
+mod rows_32;
+
+#[cfg(test)]
+#[path = "broker/internal_rows.rs"]
+mod internal_rows;

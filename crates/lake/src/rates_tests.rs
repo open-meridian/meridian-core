@@ -938,3 +938,27 @@ async fn a_late_arriving_older_publication_is_kept_and_never_takes_force() {
     );
     assert_eq!(counted(&h), (1, 0, 0));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rates_publisher_is_kept_and_read_back_as_the_source_stated_it() {
+    // Contract 32, row 8: Rate.published_by, as the source states it; empty
+    // (every other test here) is the dataset's vendor, never refused.
+    let h = harness();
+    let published = Rate {
+        published_by: "Federal Reserve Bank of New York".into(),
+        ..sofr("4.31", NOW - 2 * HOUR, "sofr/1")
+    };
+    record(&h, "ny-fed-1", vec![published]).unwrap();
+    let read = list(
+        &h,
+        ListRatesRequest {
+            subjects: subjects(&[SOFR]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(read.rates.len(), 1);
+    assert_eq!(
+        read.rates[0].published_by,
+        "Federal Reserve Bank of New York"
+    );
+}
