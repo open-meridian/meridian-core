@@ -973,18 +973,35 @@ async fn a_notice_newer_than_the_readers_records_is_held_not_passed() {
 /// The review of C1 part 3, R6: a notice of another kind than a ticket's
 /// reaches a reader only as access stands at the read. Ada writes on ops-1
 /// and administers nothing; her agent's delegation covers custody-1 alone.
-/// A latency episode's notice on ops-1 and a prepared change's on ops-1,
-/// shown only to Ben, who prepared it through his agent, are cut from her
-/// agent's read; Dee, who administers ops-1, is told of the episode, and
-/// Ben's agent is shown its own prepared change.
+/// ops-1 is heard from, and declares its `confirm_break` an admin's act.
+/// A latency episode's notice on ops-1 and a prepared change's on ops-1
+/// are both decided and cut from her agent's read: neither reaches it.
+/// Dee, who administers ops-1, is told of the episode and shown the change,
+/// whose act she may make (the re-review of C1 part 3's fixes, N2); Ben's
+/// agent is shown its own prepared change (the third review of C1 part 3,
+/// F5).
 #[tokio::test]
 async fn a_delegation_reads_no_notice_of_another_kind_it_is_not_shown() {
     use crate::prepared::store::{Kept, PreparedNotice, Step, StepKind};
     use crate::tickets::store::InboxNotice;
     let app = app();
+    app.health.hear(
+        OPS,
+        meridian_domain::v1::PluginReport {
+            plugin_instance_id: OPS.into(),
+            registered: true,
+            healthy: true,
+            declared_tools: vec![meridian_pb::v1::ToolDeclaration {
+                name: "confirm_break".into(),
+                levels: vec![meridian_access::AccessLevel::Admin as i32],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
     let mut records = records();
-    // Read after every notice below was filed.
-    records.read_at_ns = 2;
+    // Read well after every notice below was filed.
+    records.read_at_ns = 100_000_000_000;
     records.known_plugins = [OPS, "custody-1"]
         .iter()
         .map(|instance| meridian_domain::v1::KnownPluginRoles {
@@ -1041,7 +1058,7 @@ async fn a_delegation_reads_no_notice_of_another_kind_it_is_not_shown() {
     };
     let none = std::collections::BTreeMap::new();
     let ada = through(ADA, &covering("custody-1", "read", &["AcG-A"]));
-    let (read, _) = inbox::shown(
+    let (read, decided) = inbox::shown(
         &app,
         &records,
         &ada.reader(),
@@ -1050,11 +1067,28 @@ async fn a_delegation_reads_no_notice_of_another_kind_it_is_not_shown() {
         &none,
     )
     .await;
-    assert!(read.episodes.is_empty(), "{:?}", read.episodes);
-    assert!(read.prepared.is_empty(), "{:?}", read.prepared);
+    assert_eq!(decided, 2, "both were decided, neither held");
+    assert!(
+        read.episodes.is_empty(),
+        "an episode her agent does not reach: {:?}",
+        read.episodes
+    );
+    assert!(
+        read.prepared.is_empty(),
+        "a change her agent may not make: {:?}",
+        read.prepared
+    );
     let (dee, _) = inbox::shown(&app, &records, &reader(DEE), "", notices(DEE), &none).await;
-    assert_eq!(dee.episodes.len(), 1, "an ops-1 admin is told of it");
-    assert!(dee.prepared.is_empty(), "shown to Ben alone");
+    assert_eq!(
+        dee.episodes.len(),
+        1,
+        "an ops-1 admin is told of the episode"
+    );
+    assert_eq!(
+        dee.prepared.len(),
+        1,
+        "one who may make the act is shown the change"
+    );
     let ben = through(BEN, &covering(OPS, "read", &["AcG-B"]));
     let (ben, _) = inbox::shown(
         &app,
