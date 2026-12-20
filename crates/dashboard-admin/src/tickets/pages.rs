@@ -1262,7 +1262,7 @@ fn notice_said(notice: &Notice) -> &'static str {
 }
 
 async fn inbox_page(State(app): State<Arc<Admin>>, headers: HeaderMap) -> Response {
-    let (session, _, access) = match person(&app, &headers, false) {
+    let (session, records, access) = match person(&app, &headers, false) {
         Ok(found) => found,
         Err(response) => return *response,
     };
@@ -1270,7 +1270,7 @@ async fn inbox_page(State(app): State<Arc<Admin>>, headers: HeaderMap) -> Respon
     // As dashboard__read_inbox answers it: every kind new since the
     // person's pages last read (the event stream spec's ruling 3).
     if wants_json(&headers) {
-        return match super::read_inbox(&app, &reader, "").await {
+        return match super::read_inbox(&app, &records, &reader, "").await {
             Ok(inbox) => Json(inbox.json()).into_response(),
             Err(why) => json_refused(&why),
         };

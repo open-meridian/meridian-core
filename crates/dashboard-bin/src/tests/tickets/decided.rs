@@ -4,8 +4,9 @@
 //! read compares against (the third review of C1 part 3).
 
 use crate::admin::App;
-use crate::tickets::tests::{app, at_page, records, ADA, BEN, OPS};
+use crate::tickets::tests::{app, at_page, permission, records, ADA, BEN, CY, OPS};
 use crate::tickets::*;
+use meridian_access::person_access;
 
 use super::{filed, filing, reader};
 
@@ -165,4 +166,178 @@ async fn a_notice_of_a_plugin_not_heard_holds_within_the_grace_and_not_once_it_i
         1,
         "one told of the change was not shown it"
     );
+}
+
+/// The third review of C1 part 3, F3: the records' stamp is the
+/// conductor's answer, from a snapshot up to a second older, and the
+/// notice's is the filing dashboard's clock. A notice cut by records
+/// stamped just after it, from a snapshot before Cy's grant, is held, not
+/// passed for good: his read once the grant is read returns it.
+#[tokio::test]
+async fn a_notice_cut_by_records_stamped_just_after_it_is_held_not_passed() {
+    let elsewhere = app();
+    let id = filed(&elsewhere, &at_page(BEN), filing("Slow page", "", OPS)).await;
+    let ticket = elsewhere
+        .tickets
+        .blocking(move |store| store.ticket(&id))
+        .await
+        .unwrap()
+        .expect("filed");
+    let here = app();
+    let now = here.clock.now_ns();
+    let told = Notice {
+        notice_id: "01F3CY0000000000000000000A".into(),
+        subject: CY.into(),
+        ticket_id: ticket.ticket_id.clone(),
+        kind: "filed".into(),
+        author: ticket.filed_by.clone(),
+        changed_ns: now,
+        read: false,
+    };
+    // Stamped half a second after the filing, from a snapshot before the
+    // grant.
+    let mut before = records();
+    before.read_at_ns = now + 500_000_000;
+    here.records.store(before.clone(), now);
+    let kept = ticket.clone();
+    here.tickets
+        .blocking(move |store| store.insert(&kept, &[told]).map(|_| ()))
+        .await
+        .unwrap();
+    let cy = |records: &meridian_domain::v1::AccessRecords| Reader {
+        subject: CY.into(),
+        access: person_access(records, CY, &[]),
+        through_delegation: false,
+    };
+    assert!(read_inbox(&here, &before, &cy(&before), "")
+        .await
+        .unwrap()
+        .tickets
+        .is_empty());
+    let mut granted = records();
+    granted
+        .permissions
+        .push(permission("P-6", "UG-cy", "AcG-A", "AG-ops-read"));
+    granted.read_at_ns = now + 2_000_000_000;
+    here.records.store(granted.clone(), now);
+    let read = read_inbox(&here, &granted, &cy(&granted), "")
+        .await
+        .unwrap()
+        .tickets;
+    assert_eq!(
+        read.iter()
+            .map(|(notice, _)| notice.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        [ticket.ticket_id.as_str()],
+        "a notice cut by records stamped just after it was passed for good"
+    );
+}
+
+/// The third review of C1 part 3, F4: the access a read judges by is the
+/// one built from the records it compares against. Cy's access was built
+/// from records read before his grant and before the notice; the replica
+/// has read later ones since. The notice his access cuts is held, not
+/// passed for good against the later records' stamp.
+#[tokio::test]
+async fn a_notice_cut_by_an_access_older_than_the_records_is_held_not_passed() {
+    let elsewhere = app();
+    let id = filed(&elsewhere, &at_page(BEN), filing("Slow page", "", OPS)).await;
+    let ticket = elsewhere
+        .tickets
+        .blocking(move |store| store.ticket(&id))
+        .await
+        .unwrap()
+        .expect("filed");
+    let here = app();
+    let now = here.clock.now_ns();
+    let told = Notice {
+        notice_id: "01F4CY0000000000000000000A".into(),
+        subject: CY.into(),
+        ticket_id: ticket.ticket_id.clone(),
+        kind: "filed".into(),
+        author: ticket.filed_by.clone(),
+        changed_ns: now,
+        read: false,
+    };
+    let mut before = records();
+    before.read_at_ns = now - 100_000_000_000;
+    let mut granted = records();
+    granted
+        .permissions
+        .push(permission("P-6", "UG-cy", "AcG-A", "AG-ops-read"));
+    granted.read_at_ns = now + 100_000_000_000;
+    // The replica holds the later records; the reader's access is the
+    // earlier.
+    here.records.store(granted.clone(), now);
+    let kept = ticket.clone();
+    here.tickets
+        .blocking(move |store| store.insert(&kept, &[told]).map(|_| ()))
+        .await
+        .unwrap();
+    let cy = |records: &meridian_domain::v1::AccessRecords| Reader {
+        subject: CY.into(),
+        access: person_access(records, CY, &[]),
+        through_delegation: false,
+    };
+    assert!(read_inbox(&here, &before, &cy(&before), "")
+        .await
+        .unwrap()
+        .tickets
+        .is_empty());
+    let read = read_inbox(&here, &granted, &cy(&granted), "")
+        .await
+        .unwrap()
+        .tickets;
+    assert_eq!(
+        read.iter()
+            .map(|(notice, _)| notice.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        [ticket.ticket_id.as_str()],
+        "a notice cut by an access older than the records compared was passed for good"
+    );
+}
+
+/// F3's other side: a notice stamped by a filer whose clock is ahead holds
+/// the reader's place only until records stamped past it by the margin are
+/// read; then it is decided and passed.
+#[tokio::test]
+async fn a_notice_stamped_ahead_holds_only_until_records_stamped_past_it_are_read() {
+    let app = app();
+    let id = filed(&app, &at_page(BEN), filing("Slow page", "", OPS)).await;
+    let ticket = app
+        .tickets
+        .blocking(move |store| store.ticket(&id))
+        .await
+        .unwrap()
+        .expect("filed");
+    let now = app.clock.now_ns();
+    // Cy may not see it; the filer's clock was a minute ahead.
+    let told = || {
+        crate::tickets::store::InboxNotice::Ticket(Notice {
+            notice_id: "01F3B00000000000000000000A".into(),
+            subject: CY.into(),
+            ticket_id: ticket.ticket_id.clone(),
+            kind: "filed".into(),
+            author: ticket.filed_by.clone(),
+            changed_ns: now + 60_000_000_000,
+            read: false,
+        })
+    };
+    let none = std::collections::BTreeMap::new();
+    let mut records = records();
+    records.read_at_ns = now + 30_000_000_000;
+    let cy = Reader {
+        subject: CY.into(),
+        access: person_access(&records, CY, &[]),
+        through_delegation: false,
+    };
+    let (_, decided) = inbox::shown(&app, &records, &cy, "", vec![told()], &none).await;
+    assert_eq!(decided, 0, "held while records stamped near it are read");
+    records.read_at_ns = now + 60_000_000_000 + inbox::STAMPS_APART_NS + 1;
+    let (read, decided) = inbox::shown(&app, &records, &cy, "", vec![told()], &none).await;
+    assert_eq!(
+        decided, 1,
+        "still held once records stamped past it are read"
+    );
+    assert!(read.tickets.is_empty());
 }

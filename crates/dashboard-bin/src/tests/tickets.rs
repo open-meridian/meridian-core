@@ -721,22 +721,30 @@ async fn two_delegations_of_one_person_each_read_a_notice_once_and_marking_read_
     let mut second = first.clone();
     second.author.delegation_id = "DLG-second".into();
     for client in [&first, &second] {
-        let read = read_inbox(&app, &client.reader(), &client.author.delegation_id)
-            .await
-            .unwrap()
-            .tickets;
+        let read = read_inbox(
+            &app,
+            &records(),
+            &client.reader(),
+            &client.author.delegation_id,
+        )
+        .await
+        .unwrap()
+        .tickets;
         assert_eq!(read.len(), 1);
         assert_eq!(
             (read[0].0.kind.as_str(), read[0].0.ticket_id.as_str()),
             ("filed", id.as_str())
         );
-        assert!(
-            read_inbox(&app, &client.reader(), &client.author.delegation_id)
-                .await
-                .unwrap()
-                .tickets
-                .is_empty()
-        );
+        assert!(read_inbox(
+            &app,
+            &records(),
+            &client.reader(),
+            &client.author.delegation_id
+        )
+        .await
+        .unwrap()
+        .tickets
+        .is_empty());
     }
     let before = read(&app, &reader(ADA), &id).await.unwrap();
     assert_eq!(
@@ -747,12 +755,12 @@ async fn two_delegations_of_one_person_each_read_a_notice_once_and_marking_read_
     );
     assert_eq!(read(&app, &reader(ADA), &id).await.unwrap(), before);
     // Ben filed it and is told nothing of his own filing; Cy reaches none.
-    assert!(read_inbox(&app, &reader(BEN), "")
+    assert!(read_inbox(&app, &records(), &reader(BEN), "")
         .await
         .unwrap()
         .tickets
         .is_empty());
-    assert!(read_inbox(&app, &reader(CY), "")
+    assert!(read_inbox(&app, &records(), &reader(CY), "")
         .await
         .unwrap()
         .tickets
@@ -899,7 +907,10 @@ async fn a_ticket_filed_while_the_inbox_is_read_is_not_passed_over() {
         pending: std::sync::Mutex::new(Some((ticket.clone(), notices))),
     };
     let here = app_as("dashboard-1", Arc::new(Tickets::keeping(Arc::new(store))));
-    let read = read_inbox(&here, &reader(ADA), "").await.unwrap().tickets;
+    let read = read_inbox(&here, &records(), &reader(ADA), "")
+        .await
+        .unwrap()
+        .tickets;
     assert_eq!(
         read.iter()
             .map(|(notice, _)| notice.ticket_id.as_str())
@@ -950,7 +961,7 @@ async fn a_notice_newer_than_the_readers_records_is_held_not_passed() {
         access: person_access(records, CY, &[]),
         through_delegation: false,
     };
-    assert!(read_inbox(&here, &cy(&before), "")
+    assert!(read_inbox(&here, &before, &cy(&before), "")
         .await
         .unwrap()
         .tickets
@@ -962,7 +973,10 @@ async fn a_notice_newer_than_the_readers_records_is_held_not_passed() {
         .push(permission("P-6", "UG-cy", "AcG-A", "AG-ops-read"));
     granted.read_at_ns = now + 1_000_000_000;
     here.records.store(granted.clone(), now);
-    let read = read_inbox(&here, &cy(&granted), "").await.unwrap().tickets;
+    let read = read_inbox(&here, &granted, &cy(&granted), "")
+        .await
+        .unwrap()
+        .tickets;
     assert_eq!(
         read.iter()
             .map(|(notice, _)| notice.ticket_id.as_str())
@@ -1189,7 +1203,7 @@ async fn a_notice_kept_after_a_later_minted_one_is_still_read() {
     let id = filed(&app, &at_page(BEN), filing("Slow page", "", OPS)).await;
     let ada = through(ADA, &covering(OPS, "write", &["AcG-A"]));
     let place = ada.author.delegation_id.clone();
-    let first = read_inbox(&app, &ada.reader(), &place)
+    let first = read_inbox(&app, &records(), &ada.reader(), &place)
         .await
         .unwrap()
         .tickets;
@@ -1216,7 +1230,7 @@ async fn a_notice_kept_after_a_later_minted_one_is_still_read() {
         .blocking(move |store| store.add_note(&on, &note, &[late]))
         .await
         .unwrap();
-    let then = read_inbox(&app, &ada.reader(), &place)
+    let then = read_inbox(&app, &records(), &ada.reader(), &place)
         .await
         .unwrap()
         .tickets;
@@ -1227,7 +1241,7 @@ async fn a_notice_kept_after_a_later_minted_one_is_still_read() {
         ["noted"],
         "the notice kept late is read"
     );
-    assert!(read_inbox(&app, &ada.reader(), &place)
+    assert!(read_inbox(&app, &records(), &ada.reader(), &place)
         .await
         .unwrap()
         .tickets

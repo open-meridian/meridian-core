@@ -2044,14 +2044,17 @@ impl Inbox {
 /// past what was decided, so each client sees every new notice once. The
 /// place moves only after the notices are decided, and only from where
 /// they were read: a read that fails passes nothing over, and of one
-/// reader's reads at once each notice goes to one.
-pub async fn read_inbox(app: &Admin, reader: &Reader, place: &str) -> Result<Inbox, Refused> {
-    // What the reader may do, read before the notices: a notice filed
-    // after it that it would cut holds the place ([`inbox::shown`]).
-    let records = app
-        .records
-        .current(app.clock.now_ns())
-        .map_err(|stale| Refused::unavailable(stale.to_string()))?;
+/// reader's reads at once each notice goes to one. `records` are those the
+/// reader's access was built from, read before the notices: a notice filed
+/// after them that they would cut holds the place ([`inbox::shown`]), so
+/// the stamp it is compared with is that of the access that cut it (the
+/// third review of C1 part 3, F4).
+pub async fn read_inbox(
+    app: &Admin,
+    records: &AccessRecords,
+    reader: &Reader,
+    place: &str,
+) -> Result<Inbox, Refused> {
     for _ in 0..store::READS_AT_ONCE {
         let (subject, place_of) = (reader.subject.clone(), place.to_string());
         let page = app
@@ -2064,7 +2067,7 @@ pub async fn read_inbox(app: &Admin, reader: &Reader, place: &str) -> Result<Inb
         let mut read = page.numbered();
         let whole = page.notices.len();
         let notices = page.notices.into_iter().map(|(_, notice)| notice).collect();
-        let (inbox, decided) = inbox::shown(app, &records, reader, place, notices, &visible).await;
+        let (inbox, decided) = inbox::shown(app, records, reader, place, notices, &visible).await;
         read.truncate(decided);
         let (subject, place_of, from) = (reader.subject.clone(), place.to_string(), page.place);
         let passed = app

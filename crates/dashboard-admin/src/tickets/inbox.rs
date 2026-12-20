@@ -26,7 +26,9 @@ use crate::admin::Admin;
 /// newer than the records it was cut by, which another copy of the
 /// dashboard may have filed by records this one has not read yet (the
 /// re-review of C1 part 3's fixes, N7): it is decided again at a read after
-/// the records are.
+/// the records are. Newer by [`STAMPS_APART_NS`]: the records' stamp is the
+/// conductor's clock and the notice's the filing replica's (the third
+/// review of C1 part 3, F3).
 pub async fn shown(
     app: &Admin,
     records: &AccessRecords,
@@ -51,7 +53,7 @@ pub async fn shown(
         };
         match shown {
             None => break,
-            Some(false) if changed_ns > records.read_at_ns => break,
+            Some(false) if changed_ns > records.read_at_ns.saturating_sub(STAMPS_APART_NS) => break,
             Some(false) => {}
             Some(true) => match notice {
                 InboxNotice::Ticket(n) => {
@@ -67,6 +69,17 @@ pub async fn shown(
     }
     (inbox, decided)
 }
+
+/// How far a notice's stamp may sit from the stamp of records read after
+/// it: the snapshot the conductor answers may be up to a second older than
+/// its answer (`meridian_config::shared::FRESH_FOR`), and one replica's
+/// clock may step by up to 40 s (the dashboard event stream spec, section
+/// 6). A cut notice is passed for good only when it is older than the
+/// records' stamp by more than this; a nearer one holds the place until
+/// records read later decide it. A clock further out than section 6's
+/// bound is outside the fault model: a notice it stamps may be passed
+/// before records that would show it are read.
+pub const STAMPS_APART_NS: i64 = 41_000_000_000;
 
 /// When the notice was filed, by the clock of the dashboard that filed it.
 fn changed_ns(notice: &InboxNotice) -> i64 {

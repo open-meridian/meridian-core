@@ -21,6 +21,7 @@
 //! What a tool files or notes is the person's, through the delegation and its
 //! client: the dashboard stamps all three, from the credential.
 
+use meridian_domain::v1::AccessRecords;
 use serde_json::{json, Value};
 
 use super::{Caller, Spec};
@@ -205,13 +206,14 @@ fn count_schema() -> Value {
 // ── Calls ───────────────────────────────────────────────────────────────
 
 /// The person through this delegation: the author a client's filing or note
-/// is stamped with, and what the delegation reaches now.
-fn actor(app: &Admin, caller: &Caller) -> Result<Actor, tickets::Refused> {
+/// is stamped with, and what the delegation reaches now; with the records
+/// that was read from.
+fn actor(app: &Admin, caller: &Caller) -> Result<(Actor, AccessRecords), tickets::Refused> {
     let records = app
         .records
         .current(app.clock.now_ns())
         .map_err(|stale| tickets::Refused::unavailable(stale.to_string()))?;
-    Ok(Actor {
+    let actor = Actor {
         author: Author {
             provenance: Provenance::Client,
             subject: caller.subject.clone(),
@@ -226,7 +228,8 @@ fn actor(app: &Admin, caller: &Caller) -> Result<Actor, tickets::Refused> {
         },
         access: caller.access(&records),
         through_delegation: true,
-    })
+    };
+    Ok((actor, records))
 }
 
 fn only(arguments: &Value, takes: &[&str]) -> Result<(), tickets::Refused> {
@@ -282,7 +285,7 @@ async fn answer(
     spec: &Spec,
     arguments: &Value,
 ) -> Result<Value, tickets::Refused> {
-    let actor = actor(app, caller)?;
+    let (actor, records) = actor(app, caller)?;
     let reader: Reader = actor.reader();
     match spec.name {
         "file_ticket" => {
@@ -340,7 +343,7 @@ async fn answer(
             // owner (W6.24, W6.34; contract v21); a prepared change's; a
             // latency or backlog episode's, a component's or a plugin's
             // health, a dataset's gap (contract v28; W4.16; 427).
-            let inbox = tickets::read_inbox(app, &reader, &caller.delegation_id).await?;
+            let inbox = tickets::read_inbox(app, &records, &reader, &caller.delegation_id).await?;
             Ok(json!({"outcome": "unchanged", "data": inbox.json()}))
         }
         "mark_notices_read" => {
