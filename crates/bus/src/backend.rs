@@ -24,6 +24,13 @@ pub enum BusError {
     #[error("the bus is shutting down")]
     ShuttingDown,
 
+    /// Whether the broker holds a subscription cannot be told now -- it is
+    /// still being made, or the connection was made again while it was
+    /// asked -- and asked again soon, it may be: not a refusal
+    /// ([`Backend::subscribed`]).
+    #[error("whether the broker holds its subscriptions is not known yet: {detail}")]
+    Unsettled { detail: String },
+
     /// Held back by the sender's own gate ([`crate::Bus::gate_sends`]): a
     /// plugin shard's sidecar whose Lease has gone its renew deadline
     /// unrenewed sends nothing but its lake record writes (review c5a M1).

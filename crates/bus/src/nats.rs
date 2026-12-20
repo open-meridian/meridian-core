@@ -39,6 +39,7 @@ use crate::topic;
 
 mod address;
 mod refused;
+mod subscribing;
 pub use address::INTERNAL_TLS_CA;
 use address::{credential_in, redacted};
 use refused::refused_a_subscription;
@@ -121,16 +122,10 @@ pub struct NatsBackend {
     /// connection is lost (the resilience spec's section 10a).
     listening: Arc<Listening>,
 
-    /// The subscriptions asked for and not yet made at the broker: each is
-    /// made on a task of its own, so `serve` and `subscribe` return before
-    /// the broker has them ([`Backend::subscribed`]).
-    pending: Arc<tokio::sync::watch::Sender<usize>>,
-
-    /// The subscriptions asked for whose task never ran, or whose client
-    /// was gone: the client library never had them, so it never sends
-    /// them, on this connection or the next, and a backend with any is
-    /// never [`Backend::subscribed`] (stage T's review, finding 5).
-    unmade: Arc<AtomicU64>,
+    /// The subscriptions asked for and not yet made at the broker, and
+    /// those never made, by subject ([`Backend::subscribed`];
+    /// `nats/subscribing.rs`).
+    subscriptions: Arc<subscribing::Subscriptions>,
 
     /// The subscriptions a server of the broker refused, counted on the
     /// connection each refusal was said on: sent again on the next, where
@@ -145,44 +140,6 @@ pub struct NatsBackend {
     /// The URL it connected by, for a connection of its own to each other
     /// server of the broker's cluster ([`Backend::subscribed`]).
     url: String,
-}
-
-/// One subscription being made at the broker, counted until the client
-/// library has it -- or counted unmade for good, where its task was dropped
-/// unrun or the client was gone. One a server refuses is not counted here:
-/// the library has it, and its refusal is counted on its connection.
-struct Subscribing {
-    pending: Arc<tokio::sync::watch::Sender<usize>>,
-    unmade: Arc<AtomicU64>,
-    made: bool,
-}
-
-impl Subscribing {
-    fn begun(pending: &Arc<tokio::sync::watch::Sender<usize>>, unmade: &Arc<AtomicU64>) -> Self {
-        pending.send_modify(|count| *count += 1);
-        Self {
-            pending: Arc::clone(pending),
-            unmade: Arc::clone(unmade),
-            made: false,
-        }
-    }
-
-    /// The broker took it.
-    fn made(mut self) {
-        self.made = true;
-    }
-}
-
-impl Drop for Subscribing {
-    fn drop(&mut self) {
-        // Counted unmade before it stops being pending: whoever waits for
-        // none pending then reads the count.
-        if !self.made {
-            self.unmade.fetch_add(1, Ordering::SeqCst);
-        }
-        self.pending
-            .send_modify(|count| *count = count.saturating_sub(1));
-    }
 }
 
 /// Every live subscription's drop count, so a connection lost counts a loss
@@ -256,7 +213,6 @@ impl NatsBackend {
         let (options, address) = credential_in(url);
         let listening = Arc::new(Listening::default());
         let dropped = Arc::new(AtomicU64::new(0));
-        let unmade = Arc::new(AtomicU64::new(0));
         let refused = Arc::new(refused::Refused::default());
         let options = options.event_callback({
             let (listening, dropped) = (Arc::clone(&listening), Arc::clone(&dropped));
@@ -319,8 +275,7 @@ impl NatsBackend {
             outbox,
             heartbeat,
             listening,
-            pending: Arc::new(tokio::sync::watch::channel(0).0),
-            unmade,
+            subscriptions: Arc::default(),
             refused,
             withdrawn: Arc::new(tokio::sync::watch::channel(None).0),
             url: url.to_string(),
@@ -732,14 +687,11 @@ impl Backend for NatsBackend {
 
 impl NatsBackend {
     /// What [`Backend::subscribed`] and [`Backend::subscribed_to`] answer:
-    /// refusals judged against every subscription, or `subject`'s alone.
+    /// every subscription judged, or `subject`'s alone; one not known yet
+    /// apart from one refused (`nats/subscribing.rs`).
     async fn settled(&self, subject: Option<&str>) -> Result<(), BusError> {
-        let unsettled = |detail: String| BusError::HandlerFailed {
-            topic: "the broker".into(),
-            detail,
-        };
-        let mut pending = self.pending.subscribe();
-        tokio::time::timeout(SUBSCRIBED_WITHIN, pending.wait_for(|count| *count == 0))
+        let unsettled = |detail: String| BusError::Unsettled { detail };
+        tokio::time::timeout(SUBSCRIBED_WITHIN, self.subscriptions.made(subject))
             .await
             .map_err(|_| unsettled("its subscriptions were not made in time".into()))?
             .map_err(|_| unsettled("the connection is gone".into()))?;
@@ -774,18 +726,28 @@ impl NatsBackend {
         // moment to be counted. The server said it before it sent the
         // message heard above.
         tokio::time::sleep(refused::REFUSALS_COUNTED_WITHIN).await;
-        let unmade = self.unmade.load(Ordering::SeqCst);
+        let unmade = self.subscriptions.never_made(subject);
         if unmade > 0 {
-            return Err(unsettled(format!(
-                "{unmade} of its subscriptions were never sent to the broker, and are \
-                 never sent later: this member does not serve"
-            )));
+            return Err(BusError::HandlerFailed {
+                topic: "the broker".into(),
+                detail: format!(
+                    "{unmade} of its subscriptions were never sent to the broker, and are \
+                     never sent later: this member does not serve"
+                ),
+            });
         }
         // Judged on one connection: what was heard back above went
         // through the server the refusals counted are of.
-        self.refused
-            .judged(connection, subject)
-            .map_err(unsettled)?;
+        match self.refused.judged(connection, subject) {
+            Ok(()) => {}
+            Err(refused::Judged::Again(detail)) => return Err(unsettled(detail)),
+            Err(refused::Judged::Refused(detail)) => {
+                return Err(BusError::HandlerFailed {
+                    topic: "the broker".into(),
+                    detail,
+                })
+            }
+        }
         self.held_by_every_server(&inbox, &mut back).await
     }
 }
@@ -847,8 +809,7 @@ impl NatsBackend {
                 }
             };
             if let Err(failed) = answered {
-                return Err(BusError::HandlerFailed {
-                    topic: "the broker".into(),
+                return Err(BusError::Unsettled {
                     detail: format!(
                         "its server {server} does not hold this member's subscriptions yet ({failed})"
                     ),
@@ -901,7 +862,8 @@ impl NatsBackend {
         self.listening.hold(&dropped);
         let counted = dropped.clone();
         let total = Arc::clone(&self.dropped);
-        let subscribing = Subscribing::begun(&self.pending, &self.unmade);
+        let subscribing = self.subscriptions.begun(&subject);
+        self.refused.subscribed_again(&subject);
         let shared = group.is_some();
         let mut withdrawing = self.withdrawn.subscribe();
 
@@ -1106,7 +1068,8 @@ impl NatsBackend {
         let client = self.client.clone();
         let subject = topic.to_string();
         let group = group.to_string();
-        let subscribing = Subscribing::begun(&self.pending, &self.unmade);
+        let subscribing = self.subscriptions.begun(&subject);
+        self.refused.subscribed_again(&subject);
         let mut withdrawing = self.withdrawn.subscribe();
 
         self.handle.spawn(async move {

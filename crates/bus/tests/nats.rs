@@ -3244,8 +3244,11 @@ async fn a_member_refused_again_on_its_next_connection_is_still_not_subscribed()
         for _ in 0..20 {
             let (before, _) = backend.connection();
             let said = member.subscribed().await;
-            let Err(BusError::HandlerFailed { detail, .. }) = said else {
-                panic!("subscribed with its subscriptions refused: {said:?}");
+            let detail = match said {
+                Err(BusError::HandlerFailed { detail, .. }) => detail,
+                // Not known yet: the connection made again while it was asked.
+                Err(BusError::Unsettled { .. }) => String::new(),
+                _ => panic!("subscribed with its subscriptions refused: {said:?}"),
             };
             if detail.contains("of its subscriptions") && backend.connection().0 == before {
                 return (detail, before);

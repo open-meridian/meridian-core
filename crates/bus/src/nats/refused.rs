@@ -34,7 +34,9 @@
 //! - a grant widened by a configuration reload on a connection that stays
 //!   is not a new connection: the library does not send the refused
 //!   subscription again, and the member is not ready until its connection
-//!   is next made (not verified at a broker).
+//!   is next made (not verified at a broker). A subscription the process
+//!   asks for again on that connection is judged by what is said of it,
+//!   not of the one before (the third review of C1 part 3, F11).
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -118,24 +120,38 @@ impl Refused {
             .count() as u64
     }
 
-    /// What was asked on `connection`, judged: refused where the connection
-    /// was made again while it was asked, or a server refused any on it --
-    /// or, with `subject` given, its subscription to that subject.
-    pub(super) fn judged(&self, connection: u64, subject: Option<&str>) -> Result<(), String> {
+    /// What was asked on `connection`, judged: to be asked again where the
+    /// connection was made again while it was asked; refused where a server
+    /// refused any on it -- or, with `subject` given, its subscription to
+    /// that subject.
+    pub(super) fn judged(&self, connection: u64, subject: Option<&str>) -> Result<(), Judged> {
         if self.connection() != connection {
-            return Err("its connection to the broker was made again while it was asked".into());
+            return Err(Judged::Again(
+                "its connection to the broker was made again while it was asked".into(),
+            ));
         }
         match (self.of_on(connection, subject), subject) {
             (0, _) => Ok(()),
-            (_, Some(subject)) => Err(format!(
+            (_, Some(subject)) => Err(Judged::Refused(format!(
                 "the broker refused its subscription to {subject} on this connection; it is \
                  heard once the broker holds it"
-            )),
-            (refused, None) => Err(format!(
+            ))),
+            (refused, None) => Err(Judged::Refused(format!(
                 "the broker refused {refused} of its subscriptions on this connection; it \
                  serves once the broker holds them"
-            )),
+            ))),
         }
+    }
+
+    /// A subscription to `subject` asked for again on this connection: what
+    /// a server said of the one before it is not held against it (the third
+    /// review of C1 part 3, F11). A refusal of the new one is counted as it
+    /// is said. One that names no subject is kept: it is held against every
+    /// subscription.
+    pub(super) fn subscribed_again(&self, subject: &str) {
+        self.counted()
+            .subjects
+            .retain(|said| said.as_deref() != Some(subject));
     }
 
     fn counted(&self) -> std::sync::MutexGuard<'_, Counted> {
@@ -143,6 +159,14 @@ impl Refused {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+}
+
+/// A judgment of what was asked that is not a yes.
+pub(super) enum Judged {
+    /// It cannot be told now: asked again, it may be.
+    Again(String),
+    /// A server refused it.
+    Refused(String),
 }
 
 /// How long a refused subscription is given to be counted, once the broker
@@ -234,6 +258,30 @@ mod tests {
         refused.said(subject_refused("Permissions Violation for Subscription"));
         assert!(refused
             .judged(now, Some("platform.config.event.c"))
+            .is_err());
+    }
+
+    /// The third review of C1 part 3, F11: a subscription made again on
+    /// the same connection is judged by what is said of it, not of the
+    /// one before.
+    #[test]
+    fn a_subscription_made_again_is_not_held_to_the_refusal_before_it() {
+        let (refused, _) = watched();
+        let now = refused.connection();
+        refused.said(Some("platform.config.event.changed".into()));
+        refused.said(Some("platform.a.event.b".into()));
+        refused.subscribed_again("platform.config.event.changed");
+        assert!(refused
+            .judged(now, Some("platform.config.event.changed"))
+            .is_ok());
+        assert!(
+            refused.judged(now, Some("platform.a.event.b")).is_err(),
+            "another's refusal is kept"
+        );
+        // Refused again, it is said again.
+        refused.said(Some("platform.config.event.changed".into()));
+        assert!(refused
+            .judged(now, Some("platform.config.event.changed"))
             .is_err());
     }
 
