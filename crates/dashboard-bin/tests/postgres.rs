@@ -1013,7 +1013,8 @@ fn episode(id: &str, subject: &str, at: i64) -> meridian_dashboard_bin::latency:
 /// saying, as this release does, that it numbers every kind.
 fn prepared_notice(raw: &mut postgres::Client, id: &str, subject: &str, at: i64) {
     let mut tx = raw.transaction().unwrap();
-    tx.batch_execute("SELECT set_config('meridian.inbox_every_kind', 'on', true)").unwrap();
+    tx.batch_execute("SELECT set_config('meridian.inbox_every_kind', 'on', true)")
+        .unwrap();
     tx.execute(
         "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, prepared_call_id, kind,
              author_provenance, author_subject, author_person, changed_ns, read)
