@@ -20,11 +20,14 @@
 //! insert (10.7): [`set`], through `ownership_move_intent`,
 //! `ownership_move_switch`, `ownership_move_abort` and
 //! `ownership_assign_item` (configuration migration 0043). Each is won only
-//! by the record's current holder of the mover's seat, its store's group 0,
-//! at the token it holds it under, compared in the same statement under a
-//! lock on that seat's row (DL 2026-12-19, "CONSENSUS: M2 batch 1219b",
-//! item 1); each refuses a stale expectation by name, and an answer not
-//! known is read back before anything else (2.3). Nothing calls them yet.
+//! by the record's current holder of the seat it is made from, at the token
+//! it holds it under, compared in the same statement under a lock on that
+//! seat's row (DL 2026-12-19, "CONSENSUS: M2 batch 1219b", item 1): a
+//! move's, the mover's seat, its store's group 0; the insert, the seat of
+//! the group the new row names, so a writer places its own group's new
+//! item and no other's (DL 2026-12-20, "CONSENSUS: rows 4d L9"). Each
+//! refuses a stale expectation by name, and an answer not known is read
+//! back before anything else (2.3). The lake's mover and writer call them.
 
 use crate::generation::{end, said, session, Session};
 use crate::token::Token;
@@ -303,8 +306,10 @@ pub const MOVE_REFUSED: &str = "item move refused:";
 /// Every refusal of an item's assignment begins with this.
 pub const ASSIGN_REFUSED: &str = "item assignment refused:";
 
-/// The mover (M2 4.2): the member holding its store's group-0 seat, and
-/// the token it holds the seat under, as its take answered it.
+/// A seat's holder and the token it holds the seat under, as its take
+/// answered it: the mover (M2 4.2), the member holding its store's group-0
+/// seat, for a move; the writer of the group a new item's row names, at
+/// its own seat, for the insert (10.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mover {
     pub holder: String,
@@ -350,7 +355,8 @@ pub enum Change {
     Switch { read: Assigned, kind: Moved },
     /// 4.2, Abort: `moving` -> `open` under its group, its token unchanged.
     Abort { read: Assigned },
-    /// 10.7: the item's row inserted, refused where it exists.
+    /// 10.7: the item's row inserted, refused where it exists; won only by
+    /// the holder of `writer_group`'s seat.
     Assign { writer_group: u32, database: u32 },
 }
 
@@ -392,9 +398,10 @@ pub enum Set {
 /// Why a compare-and-set changed nothing, with its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotSet {
-    /// The record answered, and refused it: the mover's seat is not the
-    /// mover's at its token, or the row is not as the mover read it; or
-    /// its answer was lost and the row is read back unchanged.
+    /// The record answered, and refused it: the seat it is made from is not
+    /// its caller's at its token, or the row is not as its caller read it
+    /// (an insert's: it exists); or its answer was lost and the row is read
+    /// back unchanged.
     Refused(String),
     /// Nothing the record said of the row.
     Failed(String),
@@ -558,8 +565,8 @@ pub fn call(
 /// it does not. `lost`, the session it was sent on, is ended first, so a
 /// call sent and not yet run never lands after this answers; the row is
 /// read FOR SHARE ([`now`]), so a change in flight settles first. Only the
-/// holder of the mover's seat changes the row (0043), so a row as this
-/// change leaves it is this change's.
+/// holder of the seat a change is made from changes the row (0043), so a
+/// row as this change leaves it is this change's.
 pub fn landed(
     client: &mut postgres::Client,
     item: &Item,

@@ -459,6 +459,17 @@ fn run() -> Result<(), String> {
                 Ok(())
             })?;
         }
+        // With several groups, each new dataset this writer is asked to
+        // write is placed first in the ownership record, under its own seat
+        // there, where it took one: only its own group's, over the record's
+        // count (M2 10.7; DL 2026-12-20, L9).
+        if groups.several() {
+            if let Some((open, seated)) = holding.mover() {
+                for store in &every_database {
+                    store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+                }
+            }
+        }
         // A sole writer waits here for its migrate's stamp, and told to
         // stop meanwhile adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {
@@ -635,37 +646,46 @@ fn run() -> Result<(), String> {
         // several groups, those a changed count calls for, at start and
         // each minute after.
         if groups.holds_control() {
-            let mover = Arc::new(
-                meridian_lake::partition_moves::Mover::new(
-                    every_database.clone(),
-                    groups,
-                    meridian_lake::partition_moves::Settings::from_env(),
-                    clock(),
-                )
-                .waiting_for_rollout(
-                    revision.clone(),
-                    meridian_member::member::seen_every_and_within().1,
-                )
-                .logging(),
-            );
+            let mover = meridian_lake::partition_moves::Mover::new(
+                every_database.clone(),
+                groups,
+                meridian_lake::partition_moves::Settings::from_env(),
+                clock(),
+            )
+            .waiting_for_rollout(
+                revision.clone(),
+                meridian_member::member::seen_every_and_within().1,
+            )
+            .logging();
+            // Through the ownership record where this writer took its seat
+            // there (M2 4.2): each move intended, switched or aborted by
+            // the holder of the lake's group-0 seat, at its token as held
+            // at each ask.
+            let mover = Arc::new(match holding.mover() {
+                Some((open, seated)) => mover.through_record(open, seated),
+                None => mover,
+            });
             meridian_lake::partition_moves::serve(&bus, &mover);
-            if groups.several() {
-                meridian_member::background(async move {
-                    loop {
-                        let mover = Arc::clone(&mover);
-                        let moved = tokio::task::spawn_blocking(move || mover.rebalance().len())
-                            .await
-                            .unwrap_or(0);
-                        if moved > 0 {
-                            tracing::info!(
-                                moved,
-                                "ranges moved by the changed count of writer groups"
-                            );
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            // At start and each minute after, whatever the count of groups:
+            // each move the record holds `moving` finished or undone from
+            // the record (M2 4.2, Crashes); with several groups, then the
+            // moves a changed count calls for.
+            meridian_member::background(async move {
+                loop {
+                    let mover = Arc::clone(&mover);
+                    let moved = tokio::task::spawn_blocking(move || mover.sweep().len())
+                        .await
+                        .unwrap_or(0);
+                    if moved > 0 {
+                        tracing::info!(
+                            moved,
+                            "ranges moved by the sweep: finished from the record, or by the \
+                             changed count of writer groups"
+                        );
                     }
-                });
-            }
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+            });
         }
         // Every plugin shard's epoch, in every database this member writes,
         // raised to the highest its takes' records name before it serves: a

@@ -1,0 +1,34 @@
+//! A range a move let go, held unserved from its let-go until a row of it
+//! opens (M2 4.2 step 5 and Abort; DL 2026-12-19, "an act needing a
+//! moved-in item its member has not opened"): a write needing it is held
+//! as through a move's switch, for the move's hold, then refused naming it.
+
+use super::*;
+
+impl PostgresStore {
+    /// Hold `partition` unserved here as a move holds it, from its let-go
+    /// until it opens ([`meridian_changes::moves::OPENED_NOT_YET`]).
+    pub fn hold_moving(&self, partition: &str) {
+        self.hold_one(
+            partition,
+            meridian_changes::not_served(partition, meridian_changes::moves::OPENED_NOT_YET),
+        );
+    }
+
+    /// Whether this store's writer serves `item`: refused, in words naming
+    /// it and why, where it holds it unserved
+    /// ([`meridian_changes::Fence::serves`]).
+    pub fn item_served(&self, item: &str) -> std::result::Result<(), String> {
+        self.fence.serves(item)
+    }
+
+    /// What refuses a write to `range`, its row here let go by a move (M2
+    /// 3.3; the review's C3): held, as through a move's switch -- in words
+    /// naming it as not served, and why, where its move holds it unserved
+    /// here; else as a range moving between databases.
+    pub(crate) fn let_go_held(&self, range: &str) -> StoreError {
+        StoreError::Held(self.fence.serves(range).err().unwrap_or_else(|| {
+            format!("range {range} is moving between databases: ask again in a moment")
+        }))
+    }
+}
