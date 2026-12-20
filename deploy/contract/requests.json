@@ -344,6 +344,16 @@
     },
     {
       "key_source": null,
+      "name": "FindInstruments",
+      "outcome_resolved_by": null,
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "instance"
+      ]
+    },
+    {
+      "key_source": null,
       "name": "GrantPermission",
       "outcome_resolved_by": "read-back",
       "owner_form": "any",
@@ -568,6 +578,17 @@
     },
     {
       "key_source": null,
+      "name": "ListDatasetSubjects",
+      "outcome_resolved_by": null,
+      "owner_form": "r<n>",
+      "routing_key": "partition:control",
+      "sender": [
+        "dashboard",
+        "instance"
+      ]
+    },
+    {
+      "key_source": null,
       "name": "ListDatasets",
       "outcome_resolved_by": null,
       "owner_form": "r<n>",
@@ -733,6 +754,17 @@
         "sidecar"
       ],
       "topic": "platform.lake.query.list-kept-state"
+    },
+    {
+      "key_source": null,
+      "name": "ListLaunchedWorkloads",
+      "outcome_resolved_by": null,
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "conductor"
+      ],
+      "topic": "platform.deployment.query.list-launched-workloads"
     },
     {
       "key_source": null,
@@ -916,7 +948,8 @@
       "owner_form": "any",
       "routing_key": "none",
       "sender": [
-        "instance"
+        "instance",
+        "lake"
       ]
     },
     {
@@ -1652,6 +1685,16 @@
     },
     {
       "key_source": null,
+      "name": "RecordExternalAccounts",
+      "outcome_resolved_by": "same-write-again",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "instance"
+      ]
+    },
+    {
+      "key_source": null,
       "name": "RecordFactors",
       "outcome_resolved_by": "publisher-chain",
       "owner_form": "g<n>",
@@ -1751,6 +1794,16 @@
       ]
     },
     {
+      "key_source": null,
+      "name": "RecordMissingInstrument",
+      "outcome_resolved_by": "same-write-again",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "instance"
+      ]
+    },
+    {
       "key_source": "caller",
       "name": "RecordOpeningBalance",
       "outcome_resolved_by": "key",
@@ -1800,6 +1853,17 @@
       "sender": [
         "instance"
       ]
+    },
+    {
+      "key_source": null,
+      "name": "RecordPulledInstrument",
+      "outcome_resolved_by": "same-write-again",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "conductor"
+      ],
+      "topic": "platform.reference.command.record-pulled-instrument"
     },
     {
       "key_source": null,
@@ -1883,6 +1947,17 @@
       ]
     },
     {
+      "key_source": null,
+      "name": "RecordSignIn",
+      "outcome_resolved_by": "same-write-again",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "dashboard"
+      ],
+      "topic": "platform.config.command.record-sign-in"
+    },
+    {
       "key_source": "caller",
       "name": "RecordSleeveCross",
       "outcome_resolved_by": "key",
@@ -1904,10 +1979,30 @@
     },
     {
       "key_source": null,
+      "name": "RecordSyncStatus",
+      "outcome_resolved_by": "key",
+      "owner_form": "any",
+      "routing_key": "none",
+      "sender": [
+        "instance"
+      ]
+    },
+    {
+      "key_source": null,
       "name": "RecordTrades",
       "outcome_resolved_by": "publisher-chain",
       "owner_form": "g<n>",
       "routing_key": "several-items",
+      "sender": [
+        "instance"
+      ]
+    },
+    {
+      "key_source": null,
+      "name": "RecordVenueCatalogue",
+      "outcome_resolved_by": "same-write-again",
+      "owner_form": "any",
+      "routing_key": "none",
       "sender": [
         "instance"
       ]

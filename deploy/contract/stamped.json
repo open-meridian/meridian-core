@@ -127,6 +127,11 @@
       "message": "meridian.v1.SyncStatusEvent"
     },
     {
+      "field": "instance",
+      "from": "instance",
+      "message": "meridian.v1.TakeShardRequest"
+    },
+    {
       "field": "publisher_instance_id",
       "from": "instance",
       "message": "meridian.v1.VenueCatalogueEvent"

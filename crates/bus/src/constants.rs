@@ -15,7 +15,7 @@ pub const ANSWER_BACK: i64 = 250_000_000;
 pub const CHECKOUT_WAIT_MOST_SECONDS: Duration = Duration::from_secs(30);
 
 /// `CONTRACT_CURRENT`, a contract number.
-pub const CONTRACT_CURRENT: u32 = 31;
+pub const CONTRACT_CURRENT: u32 = 32;
 
 /// `CONTRACT_FLOOR`, a contract number.
 pub const CONTRACT_FLOOR: u32 = 31;

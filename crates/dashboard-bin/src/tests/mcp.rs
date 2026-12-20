@@ -185,6 +185,7 @@ async fn harness(deployment_admin: bool) -> Harness {
                 loopback_port: plugin_port.into(),
                 title: "Operations".into(),
                 pages: vec![],
+                ..Default::default()
             }),
             tools: vec![
                 // Preparable (contract v20): its check is the plugin's read.
@@ -3617,15 +3618,38 @@ fn core_tools_are_the_contracts_tools_rows() {
         })
         .collect();
     assert_eq!(rows.len(), contract.len(), "a tool listed twice");
+    // The rows core serves no handler for yet (contract 32, Q1): held, never
+    // advertised, each a read, and never served beside.
+    let held: BTreeSet<Row> = contract
+        .iter()
+        .filter(|row| crate::tools::NOT_SERVED.contains(&row.0.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(
+        held.len(),
+        crate::tools::NOT_SERVED.len(),
+        "a tool held that tools.json does not list"
+    );
+    for row in &held {
+        assert!(row.3, "{} is held, and only a read may be", row.0);
+        assert!(
+            !served.iter().any(|served| served.0 == row.0),
+            "{} is both held and served",
+            row.0
+        );
+    }
     assert_eq!(
         served.difference(&contract).collect::<Vec<_>>(),
         Vec::<&Row>::new(),
         "served and not as tools.json lists it"
     );
     assert_eq!(
-        contract.difference(&served).collect::<Vec<_>>(),
+        contract
+            .difference(&served)
+            .filter(|row| !held.contains(row))
+            .collect::<Vec<_>>(),
         Vec::<&Row>::new(),
-        "listed in tools.json and not served so"
+        "listed in tools.json and neither served so nor held"
     );
 }
 

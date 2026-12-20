@@ -197,6 +197,10 @@ pub fn interface_from(value: &Value, at: &str) -> Result<InterfaceDeclaration, S
         loopback_port: held.loopback_port,
         title: held.title,
         pages,
+        // Not read from an upload yet: contract 32's row 1, built with L2.
+        widgets: Vec::new(),
+        sends_contexts: Vec::new(),
+        hears_contexts: Vec::new(),
     })
 }
 

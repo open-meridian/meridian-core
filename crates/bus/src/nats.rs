@@ -350,13 +350,6 @@ impl NatsBackend {
             })
     }
 
-    /// The connections it has made, by the client library's count, and the
-    /// name of the server the last was made at.
-    pub fn connection(&self) -> (u64, String) {
-        let made = self.client.statistics().connects.load(Ordering::Relaxed);
-        (made, self.client.server_info().server_name)
-    }
-
     /// A client of its own on the broker the URL names, with its credential,
     /// for a component that speaks to JetStream itself (step 3b: the
     /// analytics units' work queue). Everything else goes by the bus.
@@ -819,18 +812,7 @@ impl Backend for NatsBackend {
             }
             // Judged on one connection: what was heard back above went
             // through the server the refusals counted are of.
-            if self.refused.connection() != connection {
-                return Err(unsettled(
-                    "its connection to the broker was made again while it was asked".into(),
-                ));
-            }
-            let refused = self.refused.on(connection);
-            if refused > 0 {
-                return Err(unsettled(format!(
-                    "the broker refused {refused} of its subscriptions on this connection; it \
-                     serves once the broker holds them"
-                )));
-            }
+            self.refused.judged(connection).map_err(unsettled)?;
             self.held_by_every_server(&inbox, &mut back).await
         })
     }

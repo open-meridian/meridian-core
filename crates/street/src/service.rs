@@ -154,6 +154,7 @@ pub fn scope_of(envelope: &Envelope) -> Scope {
 
 /// Register every handler the street store serves.
 pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
+    crate::not_served::serve(&bus);
     let statements = store.clone();
     let statement_clock = clock.clone();
     let opening_bus = bus.clone();

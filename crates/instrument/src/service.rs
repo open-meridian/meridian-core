@@ -206,6 +206,7 @@ pub fn serve_all_within(
     writing: Writing,
     bound: std::time::Duration,
 ) {
+    crate::not_served::serve(bus);
     {
         let (store, clock, writing, announcing) = (
             store.clone(),

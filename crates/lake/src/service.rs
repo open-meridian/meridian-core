@@ -131,8 +131,9 @@ pub const DECLINE_WANT: &str = "platform.lake.command.decline-want";
 pub const RENEW_WANTS: &str = "platform.lake.command.renew-wants";
 /// Contract 31's lake operations whose build is v32's (F-P6): the wants rows
 /// (v32 item 6) and kept state (item 7), each answered `UNIMPLEMENTED` by a
-/// handler of its own until then.
-pub const NOT_SERVED: [&str; 8] = [
+/// handler of its own until then. Contract 32's subjects read (row 16)
+/// joins them until it is built after the lake lane.
+pub const NOT_SERVED: [&str; 9] = [
     "RegisterWants",
     "CancelWants",
     "ListWants",
@@ -141,6 +142,7 @@ pub const NOT_SERVED: [&str; 8] = [
     "WriteKeptState",
     "DeleteKeptState",
     "ListKeptState",
+    "ListDatasetSubjects",
 ];
 /// A sidecar's lease on the wants it renews (ruling 885): renewed every
 /// lease, a want no renewal named for two is withdrawn, or after its

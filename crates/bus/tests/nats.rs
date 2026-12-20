@@ -1121,6 +1121,31 @@ async fn a_four_token_request_is_delivered_to_nobody() {
     );
 }
 
+#[tokio::test]
+async fn the_lake_asks_the_list_of_replacements_on_the_runtimes_credential() {
+    // Contract 32, row 27: the lake joins list-replacements' publishers, and
+    // the right lands on the runtime's shared credential until the
+    // credential split. A broker running the generated permissions admits it,
+    // on the request's six tokens under the lake's sender (M5 4.1).
+    let asked = "platform.reference.query.list-replacements";
+    let listening = raw("MERIDIAN_TEST_BROKER_URL").await;
+    let mut heard_as = listening.subscribe(format!("{asked}.>")).await.unwrap();
+    listening.flush().await.unwrap();
+    settle().await;
+
+    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let mine = mark("lake-asks-replacements");
+    runtime
+        .publish(request_on(asked, "lake"), mine.clone().into())
+        .await
+        .unwrap();
+    runtime.flush().await.unwrap();
+    assert!(
+        heard(&mut heard_as, &mine).await,
+        "the runtime's credential was refused list-replacements"
+    );
+}
+
 // ── Each credential's own inboxes ───────────────────────────────────────────
 //
 // v31a, item 2 (the access audit's S1): with `_INBOX.>` on every credential,

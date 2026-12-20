@@ -106,8 +106,10 @@ pub const SET_FX_PIVOT_CURRENCIES: &str = "platform.config.command.set-fx-pivot-
 /// Contract 31's configuration operations whose build is v32's (F-P6): the
 /// owner map's read, the restore operations, the egress approvals and the
 /// access changes' list, each answered `UNIMPLEMENTED` by a handler of its
-/// own until then.
-pub const NOT_SERVED: [&str; 7] = [
+/// own until then. Contract 32's three records the conductor keeps -- a
+/// sign-in, a custody plugin's external accounts, a venue's catalogue --
+/// join them until their own builds.
+pub const NOT_SERVED: [&str; 10] = [
     "ReadOwnerMap",
     "ListRestores",
     "ReadRestore",
@@ -115,6 +117,9 @@ pub const NOT_SERVED: [&str; 7] = [
     "SetEgressApproval",
     "ListEgressApprovals",
     "ListAccessChanges",
+    "RecordSignIn",
+    "RecordExternalAccounts",
+    "RecordVenueCatalogue",
 ];
 pub const READ_FX_PIVOT_CURRENCIES: &str = "platform.config.query.read-fx-pivot-currencies";
 /// Contract v28 (W6.37; rulings 561 and 589): the series request rule.

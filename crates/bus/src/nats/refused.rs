@@ -82,10 +82,34 @@ impl Refused {
         }
     }
 
+    /// What was asked on `connection`, judged: refused where the connection
+    /// was made again while it was asked, or a server refused any on it.
+    pub(super) fn judged(&self, connection: u64) -> Result<(), String> {
+        if self.connection() != connection {
+            return Err("its connection to the broker was made again while it was asked".into());
+        }
+        match self.on(connection) {
+            0 => Ok(()),
+            refused => Err(format!(
+                "the broker refused {refused} of its subscriptions on this connection; it \
+                 serves once the broker holds them"
+            )),
+        }
+    }
+
     fn counted(&self) -> std::sync::MutexGuard<'_, (u64, u64)> {
         self.counted
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl super::NatsBackend {
+    /// The connections it has made, by the client library's count, and the
+    /// name of the server the last was made at.
+    pub fn connection(&self) -> (u64, String) {
+        let made = self.client.statistics().connects.load(Ordering::Relaxed);
+        (made, self.client.server_info().server_name)
     }
 }
 

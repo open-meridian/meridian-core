@@ -32,9 +32,10 @@ use std::sync::Mutex;
 /// The deployment's own components (`meridian_grants::broker_tables::
 /// COMPONENTS`, held equal to it by a test there, since that crate depends
 /// on this one), and the runtime's credential.
-pub const COMPONENTS: [&str; 11] = [
+pub const COMPONENTS: [&str; 12] = [
     "analytics",
     "bor",
+    "broker",
     "conductor",
     "dashboard",
     "first-run",

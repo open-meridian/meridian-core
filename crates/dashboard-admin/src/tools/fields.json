@@ -98,7 +98,12 @@
     {
       "name": "conductor",
       "proto_files": [
-        "meridian/v1/config.proto"
+        "meridian/v1/access.proto",
+        "meridian/v1/connectivity.proto",
+        "meridian/v1/deployment_accounts.proto",
+        "meridian/v1/deployment_settings.proto",
+        "meridian/v1/plugin_configuration.proto",
+        "meridian/v1/resilience.proto"
       ],
       "records": [
         {
@@ -434,6 +439,7 @@
     "DecideApproval": "meridian.v1.DecideApprovalRequest",
     "DeclineWant": "meridian.v1.DeclineWantRequest",
     "DontKnowExecution": "meridian.v1.DontKnowExecutionRequest",
+    "FindInstruments": "meridian.v1.FindInstrumentsRequest",
     "HandOffBooking": "meridian.v1.HandOffBookingRequest",
     "HandleBreak": "meridian.v1.HandleBreakRequest",
     "LinkExternalAccount": "meridian.v1.LinkExternalAccountRequest",
@@ -447,6 +453,7 @@
     "ListBreaks": "meridian.v1.ListBreaksRequest",
     "ListCorporateActions": "meridian.v1.ListCorporateActionsRequest",
     "ListCustodialPositions": "meridian.v1.ListCustodialPositionsRequest",
+    "ListDatasetSubjects": "meridian.v1.ListDatasetSubjectsRequest",
     "ListDatasets": "meridian.v1.ListDatasetsRequest",
     "ListDerivedSeries": "meridian.v1.ListDerivedSeriesRequest",
     "ListEventGroups": "meridian.v1.ListEventGroupsRequest",
@@ -502,6 +509,7 @@
     "RecordCorporateActions": "meridian.v1.RecordCorporateActionsRequest",
     "RecordDerivedSeries": "meridian.v1.RecordDerivedSeriesRequest",
     "RecordEncumbrances": "meridian.v1.RecordEncumbrancesRequest",
+    "RecordExternalAccounts": "meridian.v1.RecordExternalAccountsRequest",
     "RecordFactors": "meridian.v1.RecordFactorsRequest",
     "RecordFilings": "meridian.v1.RecordFilingsRequest",
     "RecordHolding": "meridian.v1.RecordHoldingRequest",
@@ -512,6 +520,7 @@
     "RecordLiveness": "meridian.v1.RecordLivenessRequest",
     "RecordLocate": "meridian.v1.RecordLocateRequest",
     "RecordLocateUse": "meridian.v1.RecordLocateUseRequest",
+    "RecordMissingInstrument": "meridian.v1.RecordMissingInstrumentRequest",
     "RecordOpeningBalance": "meridian.v1.RecordOpeningBalanceRequest",
     "RecordOrder": "meridian.v1.RecordOrderRequest",
     "RecordOutcomes": "meridian.v1.RecordOutcomesRequest",
@@ -525,7 +534,9 @@
     "RecordSeries": "meridian.v1.RecordSeriesRequest",
     "RecordSleeveCross": "meridian.v1.RecordSleeveCrossRequest",
     "RecordStatistics": "meridian.v1.RecordStatisticsRequest",
+    "RecordSyncStatus": "meridian.v1.RecordSyncStatusRequest",
     "RecordTrades": "meridian.v1.RecordTradesRequest",
+    "RecordVenueCatalogue": "meridian.v1.RecordVenueCatalogueRequest",
     "ReleaseLifecycleEvent": "meridian.v1.ReleaseLifecycleEventRequest",
     "ReleaseOrder": "meridian.v1.ReleaseOrderRequest",
     "ReportCharge": "meridian.v1.ReportChargeRequest",
@@ -17562,6 +17573,19 @@
       "store": "bor"
     },
     {
+      "name": "meridian.v1.SetTradingInstructionRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the sender's own key for the command; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which is minted per message; nothing the book reads for meaning",
+      "filled": "entered",
+      "filled_by": "dashboard",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
       "name": "meridian.v1.TradingInstructionReply.instruction",
       "type": "message TradingInstruction",
       "empty": "never unset",
@@ -17610,6 +17634,32 @@
       "filled": "entered",
       "filled_by": "dashboard",
       "since": "v24",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.SetLocalRecordOrdersRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the sender's own key for the command; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which is minted per message; nothing the book reads for meaning",
+      "filled": "entered",
+      "filled_by": "dashboard",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.SetAgentOrdersDemoOnlyRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the sender's own key for the command; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which is minted per message; nothing the book reads for meaning",
+      "filled": "entered",
+      "filled_by": "dashboard",
+      "since": "v31",
       "stability": "preview",
       "store": "bor"
     },
@@ -18866,6 +18916,19 @@
       "filled": "entered",
       "filled_by": "dashboard",
       "since": "v24",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.SetAccountAttributeRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the sender's own key for the command; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which is minted per message; nothing the book reads for meaning",
+      "filled": "entered",
+      "filled_by": "operations",
+      "since": "v31",
       "stability": "preview",
       "store": "bor"
     },
@@ -23319,6 +23382,32 @@
       "store": "bor"
     },
     {
+      "name": "meridian.v1.MoveAccountRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the sender's own key for the command; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which is minted per message; nothing the book reads for meaning",
+      "filled": "entered",
+      "filled_by": "dashboard",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.RecordRestoreResumedRequest.idempotency_key",
+      "type": "text",
+      "empty": "empty is none: the command is applied once by its message identifier alone",
+      "intent": "lets a command be retried after a lost reply and applied once",
+      "meaning": "the sender's own key for the command: the restore_id; a second command with the same key and other content is refused REFUSAL_REASON_IDEMPOTENCY_CONFLICT; INTERIM(v35): no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+      "not_meaning": "the envelope's message identifier, which is minted per message; nothing the book reads for meaning",
+      "filled": "entered",
+      "filled_by": "conductor",
+      "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
       "name": "meridian.v1.MoveAccountReply.moved",
       "type": "message AccountMoved",
       "empty": "never unset",
@@ -23762,6 +23851,19 @@
       "filled": "decided",
       "filled_by": "bor",
       "since": "v31",
+      "stability": "preview",
+      "store": "bor"
+    },
+    {
+      "name": "meridian.v1.RecordOrderRequest.quote_currency_instrument_id",
+      "type": "identifier instrument",
+      "empty": "empty: as before contract 32, the book reads no quote currency for the order",
+      "intent": "names the currency a recorded order is quoted in",
+      "meaning": "the cash instrument of the currency the order's price is in, held to the checks a proposed order's quote currency meets",
+      "not_meaning": "the settlement currency; the instrument traded",
+      "filled": "as-reported",
+      "filled_by": "oms",
+      "since": "v32",
       "stability": "preview",
       "store": "bor"
     },
@@ -26633,9 +26735,16 @@
       "intent": "names the plugin instance whose shard was taken (W8.3; approved 2026-11-16)",
       "meaning": "the instance the sidecar serves; refused where it is not the envelope's publisher_instance_id",
       "not_meaning": "a pod or a member",
-      "filled": "decided",
+      "filled": "stamped",
       "filled_by": "sidecar",
       "since": "v30",
+      "changes": [
+        {
+          "version": "v32",
+          "kind": "clarified",
+          "what": "stamped from the instance the sidecar serves, so the store's check of it against the sender is generated with every other stamped field's"
+        }
+      ],
       "stability": "preview",
       "store": "conductor"
     },
@@ -26922,6 +27031,19 @@
       "filled": "decided",
       "filled_by": "conductor",
       "since": "v30",
+      "stability": "preview",
+      "store": "conductor"
+    },
+    {
+      "name": "meridian.v1.RecordVenueCatalogueRequest.catalogue",
+      "type": "message VenueCatalogueEvent",
+      "empty": "never unset",
+      "intent": "carries the venue catalogue the plugin reported, for the configuration store to record",
+      "meaning": "the event the plugin reported, as it reported it, its stamped fields the sidecar's; the store records it and answers once it is committed",
+      "not_meaning": "the venue master's records",
+      "filled": "derived",
+      "filled_by": "sidecar",
+      "since": "v32",
       "stability": "preview",
       "store": "conductor"
     },
@@ -37261,6 +37383,85 @@
       "store": "instrument"
     },
     {
+      "name": "meridian.v1.RecordMissingInstrumentRequest.miss",
+      "type": "message MissingInstrumentDetectedEvent",
+      "empty": "never unset",
+      "intent": "carries the miss the plugin reported, for the instrument store to record",
+      "meaning": "the event the plugin reported, as it reported it, its stamped fields the sidecar's; the store records it and answers once it is committed",
+      "not_meaning": "a request to define the instrument",
+      "filled": "derived",
+      "filled_by": "sidecar",
+      "since": "v32",
+      "stability": "preview",
+      "store": "instrument"
+    },
+    {
+      "name": "meridian.v1.FindInstrumentsRequest.query",
+      "type": "text",
+      "bounds": {
+        "length": [
+          1,
+          64
+        ]
+      },
+      "empty": "never empty: empty after trimming, or over 64 characters, is refused naming query",
+      "intent": "says what was typed",
+      "meaning": "the text to find, trimmed: an identifier's value exactly or by prefix, or words of a description",
+      "not_meaning": "a pattern or a query language",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "instrument"
+    },
+    {
+      "name": "meridian.v1.FindInstrumentsRequest.limit",
+      "type": "integer",
+      "unit": "records",
+      "bounds": {
+        "range": {
+          "least": "0",
+          "most": "25"
+        },
+        "past": "refused"
+      },
+      "empty": "0 is 10",
+      "intent": "bounds the answer",
+      "meaning": "how many records are answered at most, 1 to 25; past 25 is refused naming limit",
+      "not_meaning": "a page size: the answer is never paged",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "instrument"
+    },
+    {
+      "name": "meridian.v1.FindInstrumentsReply.instruments",
+      "type": "repeated message InstrumentRecord",
+      "empty": "none found",
+      "intent": "carries the deployment's records that match",
+      "meaning": "the records found: exact identifier matches first, then prefix matches, then description matches; found whatever data the reader is entitled to",
+      "not_meaning": "records outside the deployment: nothing is asked of the platform",
+      "filled": "decided",
+      "filled_by": "instrument",
+      "since": "v32",
+      "stability": "preview",
+      "store": "instrument"
+    },
+    {
+      "name": "meridian.v1.FindInstrumentsReply.truncated",
+      "type": "boolean",
+      "empty": "false: every match is answered",
+      "intent": "says the answer was cut",
+      "meaning": "true when the answer was cut by the limit, its bytes or the description pass's time",
+      "not_meaning": "a continuation: the answer is never paged",
+      "filled": "decided",
+      "filled_by": "instrument",
+      "since": "v32",
+      "stability": "preview",
+      "store": "instrument"
+    },
+    {
       "name": "meridian.v1.ObservationMeta.row_key",
       "type": "text",
       "bounds": {
@@ -39199,6 +39400,16 @@
           "value": "UNANSWERED_REASON_QUARANTINED",
           "meaning": "the dataset's only rows for the subject at the as-of are invalid: left out, never fallen back to, named so a reader can tell it from silence (ruling 619 (1))",
           "since": "v29"
+        },
+        {
+          "value": "UNANSWERED_REASON_NOT_ASKED",
+          "meaning": "nothing recorded; asked when a plugin reads it",
+          "since": "v32"
+        },
+        {
+          "value": "UNANSWERED_REASON_ASKED_ANOTHER_DATASET",
+          "meaning": "not asked; another dataset was asked first",
+          "since": "v32"
         }
       ],
       "empty": "never unspecified",
@@ -40443,6 +40654,16 @@
           "value": "UNANSWERED_REASON_QUARANTINED",
           "meaning": "refused: the lake's to answer (619 (1))",
           "since": "v29"
+        },
+        {
+          "value": "UNANSWERED_REASON_NOT_ASKED",
+          "meaning": "refused: the lake's to answer",
+          "since": "v32"
+        },
+        {
+          "value": "UNANSWERED_REASON_ASKED_ANOTHER_DATASET",
+          "meaning": "refused: the lake's to answer",
+          "since": "v32"
         }
       ],
       "empty": "unspecified is refused",
@@ -43576,6 +43797,16 @@
         {
           "value": "STATISTIC_KIND_TOTAL_VOLUME",
           "meaning": "all shares reported to that facility on the date, the same file's total (ruling 593)"
+        },
+        {
+          "value": "STATISTIC_KIND_SHORT_INTEREST",
+          "meaning": "shares sold short and not yet covered, as of the settlement date the source states",
+          "since": "v32"
+        },
+        {
+          "value": "STATISTIC_KIND_FAILS_TO_DELIVER",
+          "meaning": "the net balance of shares that failed to be delivered as of the settlement date, as the source states it",
+          "since": "v32"
         }
       ],
       "empty": "unspecified is refused",
@@ -43704,6 +43935,16 @@
         {
           "value": "STATISTIC_KIND_TOTAL_VOLUME",
           "meaning": "all shares reported to that facility on the date, the same file's total (ruling 593)"
+        },
+        {
+          "value": "STATISTIC_KIND_SHORT_INTEREST",
+          "meaning": "shares sold short and not yet covered, as of the settlement date the source states",
+          "since": "v32"
+        },
+        {
+          "value": "STATISTIC_KIND_FAILS_TO_DELIVER",
+          "meaning": "the net balance of shares that failed to be delivered as of the settlement date, as the source states it",
+          "since": "v32"
         }
       ],
       "empty": "none: every kind",
@@ -48933,6 +49174,117 @@
       "store": "lake"
     },
     {
+      "name": "meridian.v1.Rate.published_by",
+      "type": "text",
+      "empty": "empty: the dataset's vendor published it; never refused empty",
+      "intent": "says who published a rate, where the source states it",
+      "meaning": "the publisher as the source states it",
+      "not_meaning": "the rate's administrator; a part of the row key",
+      "filled": "as-reported",
+      "filled_by": "data",
+      "since": "v32",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.ListDatasetSubjectsRequest.dataset",
+      "type": "identifier dataset",
+      "empty": "never empty",
+      "intent": "names the dataset whose subjects are read",
+      "meaning": "a dataset the reader is entitled to; a data plugin reads only its own datasets",
+      "not_meaning": "a vendor's product",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.ListDatasetSubjectsRequest.cursor",
+      "type": "text",
+      "empty": "empty for the first page",
+      "intent": "asks for the next page",
+      "meaning": "the previous reply's next_cursor, as given",
+      "not_meaning": "a position a plugin computes",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.ListDatasetSubjectsRequest.limit",
+      "type": "integer",
+      "unit": "subjects",
+      "bounds": {
+        "range": {
+          "least": "0",
+          "most": "500"
+        }
+      },
+      "empty": "0 is 500",
+      "intent": "bounds a page",
+      "meaning": "how many subjects a page holds at most, 1 to 500",
+      "not_meaning": "a promise that a page is full",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.ListDatasetSubjectsReply.subjects",
+      "type": "repeated message DatasetSubject",
+      "empty": "none held",
+      "intent": "carries a page of the subjects the dataset holds",
+      "meaning": "each subject the dataset holds rows for, with the data types held; a row about several subjects is held under its first",
+      "not_meaning": "every subject the dataset can serve: a pull dataset can serve a subject not listed; a total",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v32",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.ListDatasetSubjectsReply.next_cursor",
+      "type": "text",
+      "empty": "empty when the read is exhausted",
+      "intent": "lets a reader ask for the next page",
+      "meaning": "an opaque cursor",
+      "not_meaning": "a count",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v32",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.DatasetSubject.subject",
+      "type": "message SubjectRef",
+      "empty": "never unset",
+      "intent": "names a subject the dataset holds",
+      "meaning": "the deployment's entity the rows are about",
+      "not_meaning": "a vendor identifier",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v32",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
+      "name": "meridian.v1.DatasetSubject.data_types",
+      "type": "repeated text",
+      "empty": "never empty",
+      "intent": "says which data types the dataset holds for the subject",
+      "meaning": "the data types held",
+      "not_meaning": "the data types the dataset could serve",
+      "filled": "decided",
+      "filled_by": "lake",
+      "since": "v32",
+      "stability": "preview",
+      "store": "lake"
+    },
+    {
       "name": "meridian.v1.Decimal.high",
       "type": "integer",
       "unit": "none: the upper 64 bits of the value's integer",
@@ -53922,6 +54274,11 @@
           "value": "REFUSAL_REASON_DELEGATION_REQUIRED",
           "meaning": "beside FAILED_PRECONDITION, not retried: the person has no delegation to the plugin's agent; they connect it at the dashboard first, at the facts' connect_url",
           "since": "v31"
+        },
+        {
+          "value": "REFUSAL_REASON_WRITER_FENCED",
+          "meaning": "beside UNAVAILABLE, retry_after_seconds 1: a write reached a holder fenced since it took the item, so its token is no longer the owner's; nothing was recorded, the facts say the owner where known as for REFUSAL_REASON_NOT_THE_OWNER, the words begin \"fenced:\", and the asker's bus asks once more",
+          "since": "v32"
         }
       ],
       "empty": "unspecified where the status says all there is",
@@ -59297,6 +59654,58 @@
       "store": "sidecar"
     },
     {
+      "name": "meridian.plugin.v1.RecordSyncStatusParams.acting_for",
+      "type": "message CallerAssertion",
+      "empty": "unset, the plugin reports as itself",
+      "intent": "names the person RecordSyncStatus is sent for",
+      "meaning": "the assertion the plugin was handed for them, the same bytes, never altered; a sync status is the custody plugin's own report (W2.1), so it is sent unset",
+      "not_meaning": "the plugin's own identity, which the sidecar knows",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.plugin.v1.RecordExternalAccountsParams.acting_for",
+      "type": "message CallerAssertion",
+      "empty": "unset, the plugin reports as itself",
+      "intent": "names the person RecordExternalAccounts is sent for",
+      "meaning": "the assertion the plugin was handed for them, the same bytes, never altered; an external accounts report is the custody plugin's own (W2.8), so it is sent unset",
+      "not_meaning": "the plugin's own identity, which the sidecar knows",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.plugin.v1.RecordVenueCatalogueParams.acting_for",
+      "type": "message CallerAssertion",
+      "empty": "unset, the plugin reports as itself",
+      "intent": "names the person RecordVenueCatalogue is sent for",
+      "meaning": "the assertion the plugin was handed for them, the same bytes, never altered; a venue's catalogue is the connectivity plugin's own report (W11.20), so it is sent unset",
+      "not_meaning": "the plugin's own identity, which the sidecar knows",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.plugin.v1.RecordMissingInstrumentParams.acting_for",
+      "type": "message CallerAssertion",
+      "empty": "unset, the plugin reports as itself",
+      "intent": "names the person RecordMissingInstrument is sent for",
+      "meaning": "the assertion the plugin was handed for them, the same bytes, never altered; a miss is the plugin's own report of an instrument it could not resolve (W3.2), so it is sent unset",
+      "not_meaning": "the plugin's own identity, which the sidecar knows",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
       "name": "meridian.plugin.v1.Delivery.statistics_recorded",
       "type": "message StatisticsRecordedEvent",
       "empty": "unset unless the delivery is a statistic the lake recorded",
@@ -60860,6 +61269,218 @@
       "not_meaning": "how late the request was",
       "filled": "decided",
       "since": "v31",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.InterfaceDeclaration.widgets",
+      "type": "repeated message WidgetDeclaration",
+      "bounds": {
+        "count": [
+          0,
+          64
+        ]
+      },
+      "empty": "none: the plugin declares no widget, and is admitted unchanged",
+      "intent": "lists the plugin's widgets, in the order the widget catalogue shows them",
+      "meaning": "each widget: a page of the plugin's own, shown alone in a window, a board's panel or a tab; refused at registration past 64, naming the widget",
+      "not_meaning": "a tab of the plugin's area, unless the plugin also declares its path as a page",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.InterfaceDeclaration.sends_contexts",
+      "type": "repeated text",
+      "empty": "none: the plugin's pages send nothing on a link channel",
+      "intent": "says which context types the plugin's pages send on a link channel",
+      "meaning": "the context types the contract lists, fdc3.instrument alone in contract 32; one the contract does not list is refused at registration",
+      "not_meaning": "what a page shows",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.InterfaceDeclaration.hears_contexts",
+      "type": "repeated text",
+      "empty": "none: the plugin's pages hear nothing on a link channel",
+      "intent": "says which context types the plugin's pages hear on a link channel",
+      "meaning": "the context types the contract lists, fdc3.instrument alone in contract 32; one the contract does not list is refused at registration",
+      "not_meaning": "what a page shows",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WidgetDeclaration.name",
+      "type": "text",
+      "bounds": {
+        "length": [
+          1,
+          61
+        ]
+      },
+      "empty": "never empty",
+      "intent": "names the widget among the plugin's",
+      "meaning": "lower-case letters, digits, _ and -, beginning with a letter or digit, unique among the plugin's widgets; a favourite and a desktop layout find the widget by (instance, name), so a plugin keeps it across its versions",
+      "not_meaning": "the widget's path, or words a person reads",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WidgetDeclaration.title",
+      "type": "text",
+      "bounds": {
+        "length": [
+          1,
+          60
+        ]
+      },
+      "empty": "never empty",
+      "intent": "names the widget for a person",
+      "meaning": "the words a person reads in the widget catalogue and on the window's frame",
+      "not_meaning": "an identifier",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WidgetDeclaration.path",
+      "type": "text",
+      "empty": "never empty",
+      "intent": "says where the widget is served",
+      "meaning": "a path on the plugin's own host, beginning with /, not under /.meridian, with no query, under the rule a page's path meets and not another widget's path",
+      "not_meaning": "a URL on the dashboard's host; one of the plugin's pages, which it need not be",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WidgetDeclaration.preferred_width",
+      "type": "integer",
+      "unit": "CSS pixels",
+      "bounds": {
+        "range": {
+          "least": "320",
+          "most": "3840"
+        }
+      },
+      "empty": "never 0: a width outside 320 to 3840 is refused at registration, naming the widget",
+      "intent": "says how wide the widget would be shown",
+      "meaning": "the width a window or a panel opens at, in CSS pixels",
+      "not_meaning": "a bound the window keeps to",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WidgetDeclaration.preferred_height",
+      "type": "integer",
+      "unit": "CSS pixels",
+      "bounds": {
+        "range": {
+          "least": "200",
+          "most": "2160"
+        }
+      },
+      "empty": "never 0: a height outside 200 to 2160 is refused at registration, naming the widget",
+      "intent": "says how tall the widget would be shown",
+      "meaning": "the height a window or a panel opens at, in CSS pixels",
+      "not_meaning": "a bound the window keeps to",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WidgetDeclaration.levels",
+      "type": "repeated enum AccessLevel",
+      "allowed": [
+        {
+          "value": "ACCESS_LEVEL_UNSPECIFIED",
+          "meaning": "holds nothing; a widget naming it is refused at registration"
+        },
+        {
+          "value": "ACCESS_LEVEL_READ",
+          "meaning": "served at View: what the plugin reads and may show the person"
+        },
+        {
+          "value": "ACCESS_LEVEL_WRITE",
+          "meaning": "served at Open: what the plugin may do acting for the person"
+        },
+        {
+          "value": "ACCESS_LEVEL_ADMIN",
+          "meaning": "served at Manage: the plugin's own configuration"
+        }
+      ],
+      "empty": "never empty: a widget naming no level, or one outside the three, is refused at registration, naming the widget",
+      "intent": "says which levels the widget serves",
+      "meaning": "as a page's levels: the widget catalogue lists it for a person who holds one of these levels on one of its roles, and the plugin refuses it at a level it does not serve",
+      "not_meaning": "a role",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WidgetDeclaration.roles",
+      "type": "repeated text",
+      "bounds": {
+        "count": [
+          0,
+          13
+        ]
+      },
+      "empty": "as a page's roles: empty on a plugin holding one role, where it serves that role",
+      "intent": "says which of the plugin's roles the widget serves",
+      "meaning": "roles the plugin was launched with, read as a page's roles are",
+      "not_meaning": "what the sidecar admits; a role the plugin was not launched with is refused at registration",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WidgetDeclaration.sends_contexts",
+      "type": "repeated text",
+      "empty": "none: the widget sends nothing on a link channel",
+      "intent": "says which context types the widget sends on a link channel",
+      "meaning": "the context types the contract lists, fdc3.instrument alone in contract 32; a widget naming none here or in hears_contexts takes no link channel",
+      "not_meaning": "what the widget shows",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
+      "stability": "preview",
+      "store": "sidecar"
+    },
+    {
+      "name": "meridian.v1.WidgetDeclaration.hears_contexts",
+      "type": "repeated text",
+      "empty": "none: the widget hears nothing on a link channel",
+      "intent": "says which context types the widget hears on a link channel",
+      "meaning": "the context types the contract lists, fdc3.instrument alone in contract 32; a widget naming none here or in sends_contexts takes no link channel",
+      "not_meaning": "what the widget shows",
+      "filled": "as-reported",
+      "filled_by": "plugin",
+      "since": "v32",
       "stability": "preview",
       "store": "sidecar"
     },
@@ -64539,6 +65160,32 @@
       "filled_by": "custody",
       "since": "v11",
       "stability": "stable",
+      "store": "street"
+    },
+    {
+      "name": "meridian.v1.RecordSyncStatusRequest.status",
+      "type": "message SyncStatusEvent",
+      "empty": "never unset",
+      "intent": "carries the sync status the plugin reported, for the street store to record",
+      "meaning": "the event the plugin reported, as it reported it, its stamped fields the sidecar's; the store records it and answers once it is committed",
+      "not_meaning": "a status the store computes",
+      "filled": "derived",
+      "filled_by": "sidecar",
+      "since": "v32",
+      "stability": "preview",
+      "store": "street"
+    },
+    {
+      "name": "meridian.v1.RecordExternalAccountsRequest.accounts",
+      "type": "message ExternalAccountsEvent",
+      "empty": "never unset",
+      "intent": "carries the external accounts the plugin reported, for the configuration store to record",
+      "meaning": "the event the plugin reported, as it reported it, its stamped fields the sidecar's; the store records it and answers once it is committed",
+      "not_meaning": "a link to an account, which a person makes",
+      "filled": "derived",
+      "filled_by": "sidecar",
+      "since": "v32",
+      "stability": "preview",
       "store": "street"
     }
   ]

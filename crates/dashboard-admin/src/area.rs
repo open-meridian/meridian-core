@@ -478,6 +478,7 @@ mod tests {
                         roles: vec![],
                     })
                     .collect(),
+                ..Default::default()
             }),
             ..Default::default()
         }
@@ -523,6 +524,7 @@ mod tests {
                         &["custody"],
                     ),
                 ],
+                ..Default::default()
             }),
             ..Default::default()
         };
