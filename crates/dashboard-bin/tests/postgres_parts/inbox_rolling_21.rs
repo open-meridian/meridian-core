@@ -185,8 +185,14 @@ fn a_place_at_the_persons_last_before_21_reads_nothing_the_backfill_numbered() {
         &[&T0],
     )
     .unwrap();
-    // Ada's agent had read everything: its place at her last number.
-    store.advance("local|ada", "DLG-1", 1, "01B").unwrap();
+    // Ada's agent had read everything: its place at her last number, as
+    // the release before moves it (this release's reads the mark 21 adds).
+    raw.execute(
+        "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+         VALUES ('local|ada', 'DLG-1', '01B', 1)",
+        &[],
+    )
+    .unwrap();
     database.migrate(&meridian_clock::SystemClock).unwrap();
     assert!(
         read_ids(&store, "local|ada", "DLG-1").is_empty(),
@@ -271,4 +277,52 @@ fn the_release_befores_notices_and_this_releases_never_deadlock() {
     assert_eq!(ada_sorted, ["01LA", "01MA"], "Ada's, each once: {ada:?}");
     assert_eq!(ben_sorted, ["01LB", "01MB"], "Ben's, each once: {ben:?}");
     assert!(read_ids(&store, "local|ada", "DLG-1").is_empty());
+}
+
+/// A latency notice as the release before files it: saying nothing of
+/// every kind, so it takes no number.
+fn the_release_befores_episode(raw: &mut postgres::Client, id: &str, subject: &str) {
+    raw.execute(
+        "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, kind,
+             author_provenance, plugin_instance_id, about, changed_ns, read)
+         VALUES ($1, $2, NULL, 'latency_breached', 'rules', 'ops-1', 'ops-1 orders', $3, false)",
+        &[&id, &subject, &T0],
+    )
+    .unwrap();
+}
+
+/// The re-review of C1 part 3's fixes, N4: a read by number -- notices(),
+/// which the event stream's head read builds on -- numbers and returns a
+/// notice the release before filed; and advance() does not move a place
+/// across the notices of another kind a move by the release before passed,
+/// which no read by number returns: a read of the place still returns them.
+#[test]
+fn a_read_by_number_reads_the_release_befores_notices_and_advance_passes_none_unread() {
+    use tickets::TicketStore as _;
+    let (url, database) = migrated("inbox_n4");
+    let store = tickets::InPostgres::on(database);
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    the_release_befores_episode(&mut raw, "01L1", "local|ada");
+    let read: Vec<String> = store
+        .notices("local|ada", 0, 50)
+        .unwrap()
+        .iter()
+        .map(|(_, notice)| notice.notice_id().to_string())
+        .collect();
+    assert_eq!(
+        read,
+        ["01L1"],
+        "a notice the release before filed was not read by number"
+    );
+    store.insert(&ticket("TKT-01", "n4-1", T0), &[]).unwrap();
+    ticket_notice(&mut raw, "01N2", "local|ada");
+    assert_eq!(
+        the_release_before_reads(&mut raw, "local|ada", "DLG-OLD"),
+        ["01N2"]
+    );
+    assert!(
+        store.advance("local|ada", "DLG-OLD", 3, "01N3").is_err(),
+        "advance moved a place across a notice the release before passed, unread"
+    );
+    assert_eq!(read_ids(&store, "local|ada", "DLG-OLD"), ["01L1"]);
 }

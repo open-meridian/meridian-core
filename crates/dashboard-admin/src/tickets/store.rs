@@ -806,6 +806,34 @@ fn numbers_the_unnumbered(
     Ok(())
 }
 
+/// A person's notices after `after`, at most `limit`, in their numbers'
+/// order -- and first, where a reader's place has them, the notices of
+/// other kinds a move by the release before passed, from `kinds_from` --
+/// the release before's unnumbered notices numbered first: every read of
+/// the inbox by number, so none reads past a notice another returns (the
+/// re-review of C1 part 3's fixes, N4).
+fn page_after(
+    client: &mut impl postgres::GenericClient,
+    subject: &str,
+    after: i64,
+    kinds_from: Option<i64>,
+    limit: usize,
+) -> Result<Vec<postgres::Row>, String> {
+    numbers_the_unnumbered(client, subject)?;
+    client
+        .query(
+            &format!(
+                "SELECT {INBOX_COLUMNS} FROM dashboard_notice
+                  WHERE subject = $1
+                    AND (inbox_seq > $2
+                         OR (ticket_id IS NULL AND inbox_seq >= $4 AND inbox_seq <= $2))
+                  ORDER BY inbox_seq LIMIT $3"
+            ),
+            &[&subject, &after, &(limit as i64), &kinds_from],
+        )
+        .map_err(said)
+}
+
 /// The references of these tickets, in place, by one read.
 fn with_references(
     conn: &mut impl postgres::GenericClient,
@@ -1223,16 +1251,9 @@ impl TicketStore for InPostgres {
         limit: usize,
     ) -> Result<Vec<(i64, InboxNotice)>, String> {
         let mut conn = self.database.conn()?;
-        let rows = conn
-            .query(
-                &format!(
-                    "SELECT {INBOX_COLUMNS} FROM dashboard_notice
-                      WHERE subject = $1 AND inbox_seq > $2
-                      ORDER BY inbox_seq LIMIT $3"
-                ),
-                &[&subject, &after, &(limit as i64)],
-            )
-            .map_err(said)?;
+        let rows = meridian_changes::transaction::write(&mut conn, said, |tx| {
+            page_after(&mut **tx, subject, after, None, limit)
+        })?;
         Ok(rows.iter().map(inbox_notice_of).collect())
     }
 
@@ -1266,6 +1287,24 @@ impl TicketStore for InPostgres {
         let mut conn = self.database.conn()?;
         meridian_changes::transaction::write(&mut conn, said, |tx| {
             every_kind(&mut **tx)?;
+            // Never across the notices of other kinds a move by the
+            // release before passed, which a read by number does not
+            // return: only a read of the place does (the re-review of C1
+            // part 3's fixes, N4).
+            let marked = tx
+                .query_opt(
+                    "SELECT kinds_from FROM dashboard_inbox_cursor
+                      WHERE subject = $1 AND reader = $2 FOR UPDATE",
+                    &[&subject, &reader],
+                )
+                .map_err(said)?
+                .and_then(|row| row.get::<_, Option<i64>>(0));
+            if let Some(from) = marked {
+                return Err(format!(
+                    "the place has notices of other kinds from number {from} that the release \
+                     before passed and nothing has read: read the place first"
+                ));
+            }
             // The notice's ID kept beside its number, as the release before
             // this one reads a place: never a lower one than it holds, since
             // the numbers' order is not the IDs' (review 2 of v31a-core-1,
@@ -1288,7 +1327,6 @@ impl TicketStore for InPostgres {
         let mut conn = self.database.conn()?;
         let mut tx = conn.transaction().map_err(said)?;
         every_kind(&mut tx)?;
-        numbers_the_unnumbered(&mut tx, subject)?;
         // The place made where it is the reader's first.
         tx.execute(
             "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
@@ -1307,20 +1345,7 @@ impl TicketStore for InPostgres {
             after: place.get(0),
             kinds_from: place.get(1),
         };
-        // The notices of other kinds a move by the release before passed
-        // first, then those after the place.
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT {INBOX_COLUMNS} FROM dashboard_notice
-                      WHERE subject = $1
-                        AND (inbox_seq > $2
-                             OR (ticket_id IS NULL AND inbox_seq >= $4 AND inbox_seq <= $2))
-                      ORDER BY inbox_seq LIMIT $3"
-                ),
-                &[&subject, &place.after, &(limit as i64), &place.kinds_from],
-            )
-            .map_err(said)?;
+        let rows = page_after(&mut tx, subject, place.after, place.kinds_from, limit)?;
         tx.commit().map_err(said)?;
         Ok(InboxPage {
             place,
