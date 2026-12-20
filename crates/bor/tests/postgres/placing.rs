@@ -424,3 +424,52 @@ async fn an_accounts_move_switches_its_row_in_the_record_and_an_abort_leaves_it(
 async fn open_balance(bus: &Bus, account: &str) {
     super::open(bus, account, "INS-AAPL").await;
 }
+
+/// M2 4.5, 5a's crash window (DL 2026-12-20, 4e option B: "bor's first
+/// placements written into the record"): a first placement whose record
+/// row was made and whose book row was not -- its writer stopped between
+/// the two -- is finished by the next write: the account is placed again,
+/// the record answers its row, and the book's row is made in that
+/// partition's database, never in the one its key names. Before the
+/// record held first placements, the next write placed it by its key.
+#[test]
+fn a_first_placement_stopped_between_the_records_row_and_the_books_is_finished_by_the_next() {
+    let book = placing("bor_place_crash", false);
+    let partition = group_zeros();
+    let account = account_for(&partition);
+    // Its writer stopped after the record's row: no book row anywhere.
+    let mut client = postgres::Client::connect(&book.record, postgres::NoTls).unwrap();
+    assert_eq!(
+        meridian_changes::account::place(&mut client, &account, &partition).unwrap(),
+        partition
+    );
+    for url in &book.urls {
+        assert_eq!(book_row(url, &account), None);
+    }
+    // The next write finds it not placed, and places it where the record
+    // holds it, by a key that names another partition.
+    assert!(Store::placement_needed(book.spread.as_ref(), &account).unwrap());
+    let other = (0..)
+        .map(|n| format!("{account}-{n}"))
+        .find(|key| meridian_bor::store::placement_of(key, 8) != partition)
+        .unwrap();
+    assert_eq!(
+        Store::place_first(book.spread.as_ref(), &account, &other).unwrap(),
+        partition
+    );
+    let home = book.spread.of(&partition) as usize;
+    assert_eq!(
+        book_row(&book.urls[home], &account).as_deref(),
+        Some(partition.as_str()),
+        "the book's row made where the record holds it"
+    );
+    assert_eq!(
+        book_row(&book.urls[1 - home], &account),
+        None,
+        "nothing in the other database"
+    );
+    assert_eq!(
+        Store::partition_of(book.spread.as_ref(), &account).as_deref(),
+        Some(partition.as_str())
+    );
+}
