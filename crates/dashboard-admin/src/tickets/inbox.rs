@@ -102,7 +102,8 @@ async fn owns(app: &Admin, service_account_id: &str, subject: &str) -> Option<bo
 
 /// Whether the reader is shown a notice of the prepared change now: one
 /// prepared through this delegation; at the person's pages, one they
-/// prepared; one a service account they own prepared; or one whose act
+/// prepared; one a service account they own prepared, through a delegation
+/// where it reaches the plugin; or one whose act
 /// the reader may make now, as access stands (the dashboard event stream
 /// spec, section 5.3). Not by the change's state: whoever was told of it
 /// is told of it as it settles, while they may still make its act (the
@@ -131,8 +132,14 @@ async fn prepared_shown(
     } else {
         kept.through_delegation == place
     };
+    // A service account's change, to its owner: through a delegation, only
+    // where the delegation reaches the plugin (section 5.7; the third
+    // review of C1 part 3, F12). Otherwise as anyone's, below.
     let owner = app.service_accounts.owner_of(&kept.preparer_subject);
-    if own || owner.as_deref() == Some(reader.subject.as_str()) {
+    let owns = owner.as_deref() == Some(reader.subject.as_str())
+        && (!reader.through_delegation
+            || (!kept.instance.is_empty() && reader.access.held(&kept.instance).holds_any()));
+    if own || owns {
         return Some(true);
     }
     match crate::prepared::resolve_kept(app, &kept, records).await {

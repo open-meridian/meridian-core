@@ -1,14 +1,15 @@
 //! What a read of the inbox decides, and what it holds for a later read:
 //! a notice of a plugin not heard from, one cut by records stamped near
 //! it, and one cut by an access built from records older than those the
-//! read compares against (the third review of C1 part 3).
+//! read compares against; and a service account's change at its owner's
+//! delegation (the third review of C1 part 3).
 
 use crate::admin::App;
 use crate::tickets::tests::{app, at_page, permission, records, ADA, BEN, CY, OPS};
 use crate::tickets::*;
 use meridian_access::person_access;
 
-use super::{filed, filing, reader};
+use super::{covering, filed, filing, reader, through};
 
 /// A change Ben's agent prepared on ops-1's `confirm_break`, kept in
 /// `state`, and a notice of it to `subject` saying `kind`.
@@ -101,7 +102,15 @@ async fn a_notice_of_a_plugin_not_heard_holds_no_ticket_past_the_grace() {
         "lapsed",
     )];
     notices.extend(told.into_iter().map(|(_, notice)| notice));
-    let visible = app.tickets.visible_by_id(&reader(ADA)).await.unwrap();
+    // Ada may see the ticket: she was told of it.
+    let on = id.clone();
+    let ticket = app
+        .tickets
+        .blocking(move |store| store.ticket(&on))
+        .await
+        .unwrap()
+        .expect("filed");
+    let visible = std::collections::BTreeMap::from([(id.clone(), ticket)]);
     let (inbox, decided) = inbox::shown(&app, &records, &reader(ADA), "", notices, &visible).await;
     assert_eq!(
         inbox
@@ -340,4 +349,58 @@ async fn a_notice_stamped_ahead_holds_only_until_records_stamped_past_it_are_rea
         "still held once records stamped past it are read"
     );
     assert!(read.tickets.is_empty());
+}
+
+/// The third review of C1 part 3, F12: through a delegation, a service
+/// account's prepared change is shown to its owner only where the
+/// delegation's access reaches it (section 5.7). Ada owns a service account
+/// that prepared a change on ops-1; her agent's delegation covers
+/// custody-1 alone, and is not shown it.
+#[tokio::test]
+async fn a_delegation_is_not_shown_its_owners_service_accounts_change_it_does_not_reach() {
+    use crate::service_accounts::store::ServiceAccount;
+    let app = app();
+    let account = "SA-01JAD000000000000000000F";
+    app.service_accounts
+        .store()
+        .put(
+            &ServiceAccount {
+                service_account_id: account.into(),
+                name: "Breaks".into(),
+                owner_subject: ADA.into(),
+                ..ServiceAccount::default()
+            },
+            &[],
+            &[],
+        )
+        .unwrap();
+    app.service_accounts.accounts().await.unwrap();
+    assert_eq!(app.service_accounts.owner_of(account).as_deref(), Some(ADA));
+    let records = records_knowing(&app, &[OPS, "custody-1"], 120_000_000_000);
+    let notice = a_prepared_change_and_its_notice(
+        &app,
+        "PC-01JAD000000000000000000012",
+        account,
+        "",
+        meridian_pb::v1::PreparedCallState::Prepared,
+        ADA,
+        "prepared",
+    );
+    let none = std::collections::BTreeMap::new();
+    let ada = through(ADA, &covering("custody-1", "read", &["AcG-A"]));
+    let (read, decided) = inbox::shown(
+        &app,
+        &records,
+        &ada.reader(),
+        &ada.author.delegation_id,
+        vec![notice],
+        &none,
+    )
+    .await;
+    assert!(
+        read.prepared.is_empty(),
+        "a delegation was shown a change its access does not reach: {:?}",
+        read.prepared
+    );
+    assert_eq!(decided, 1);
 }
