@@ -1222,3 +1222,158 @@ fn a_lost_moving_commit_leaves_the_item_unserved_and_named_never_reopened_beside
         "named: {words}"
     );
 }
+
+/// `partition`'s move to group 1 between databases by the mover of
+/// `record`, the mover deposed under the switch, its seat taken by `by`:
+/// the source let go and the copy made, the record left `moving`. Answers
+/// the source's head as it let go.
+fn deposed_across(
+    stores: &[Arc<PostgresStore>],
+    record: &Scratch,
+    partition: &str,
+    by: &str,
+) -> meridian_bor::postgres::Tip {
+    use meridian_changes::moves::points;
+    let first = mover_over(
+        stores.to_vec(),
+        stores[0].groups(),
+        record,
+        mover_of(record),
+    );
+    let (deposing, by) = (record.to_string(), by.to_string());
+    points::arm(
+        "book.switch.copied",
+        partition,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            let url = deposing.clone();
+            let open = move || {
+                postgres::Client::connect(&url, postgres::NoTls)
+                    .map_err(|failed| failed.to_string())
+            };
+            let seat = Seat {
+                store: "bor".into(),
+                writer_group: 0,
+                writer_groups: 2,
+            };
+            meridian_changes::seat::take(&open, &seat, &by, "a later mover")
+                .map(|_| ())
+                .map_err(|refused| format!("{refused:?}"))
+        }),
+    );
+    let ran = first.run(partition, 1, &Asked::default());
+    points::disarm("book.switch.copied", partition);
+    assert!(ran.is_err(), "its switch refused: {ran:?}");
+    assert_eq!(now(record, partition).moving_to, Some((1, 1)));
+    let source = stores[0].tip(partition).unwrap().expect("a head");
+    assert!(source.let_go, "the source let go: {source:?}");
+    source
+}
+
+/// Rows part 4c-v, item 3 (M2 4.2, Crashes, before step 4; 4c-iii's finish,
+/// across databases): a move between databases whose mover stopped after
+/// its source let go and before the record's switch is finished by the next
+/// holder of the mover's seat: the copy taken to the source's close and
+/// compared, the record switched, and the target's head opened at the close
+/// under the switch's token; the source stays let go. Without the finish
+/// across databases, the target stayed let go, the item served by no one.
+#[test]
+fn a_move_between_databases_stopped_before_its_switch_is_finished_by_the_next_holder() {
+    let (urls, stores, record) = seated_two_databases("bor_move_across_finish");
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
+    let source = deposed_across(&stores, &record, &partition, "bor-0-next");
+    let next = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        taken_by(&record, "bor-0-after"),
+    );
+    let ended = next.finish_or_undo();
+    assert!(
+        matches!(ended.as_slice(), [Ended::Moved(moved)]
+            if moved.partition == partition && moved.to_group == 1),
+        "{ended:?}"
+    );
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (1, Some(1), None)
+    );
+    let (group, epoch, generation, state) = head(&urls[1], &partition);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "the target opened under the switch's token"
+    );
+    let target = stores[1].tip(&partition).unwrap().expect("a head");
+    assert_eq!(
+        (target.head, &target.head_digest),
+        (source.head, &source.head_digest),
+        "opened at the source's close, at its digest"
+    );
+    assert_eq!(
+        head(&urls[0], &partition).3,
+        "let-go",
+        "the source stays let go"
+    );
+    assert_eq!(stores[1].serves(&partition), Ok(()), "served once opened");
+}
+
+/// Rows part 4c-v, item 3 (DL 2026-12-19, M2 batch 1219b item 1, the undo's
+/// side; 4c-iv item 2): a move between databases left `moving` after its
+/// source let go, undone at a later generation -- its target past the
+/// count -- has its copy's head fenced in the target's database at the new
+/// generation before the source opens again: a straggler's open of the copy
+/// under a switch's token of the earlier generation is refused, one head
+/// open, the source's. Without the fence, the straggler's open landed
+/// beside the source's, two heads open.
+#[test]
+fn a_move_between_databases_undone_at_a_later_generation_fences_the_copy_before_the_source_reopens()
+{
+    let (urls, stores, record) = seated_two_databases("bor_move_across_undo");
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
+    let source = deposed_across(&stores, &record, &partition, "bor-0-next");
+    let moving = now(&record, &partition);
+    let g = raised(&record);
+    let next = mover_over(
+        stores.clone(),
+        Groups::one(),
+        &record,
+        taken_by(&record, "bor-0-after"),
+    );
+    assert!(next.finish_or_undo().is_empty(), "undone, nothing moved");
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (0, Some(0), None),
+        "undone"
+    );
+    let (_, epoch, generation, state) = head(&urls[1], &partition);
+    assert_eq!(
+        (generation as u32, epoch, state.as_str()),
+        (g, 0, "let-go"),
+        "the copy fenced at the later generation, still let go"
+    );
+    assert_eq!(open_in(&urls, &partition), [0], "the source open again");
+    // The straggler: the target's open under a switch's token of the
+    // earlier generation, the record's switch since lost.
+    let straggler = meridian_changes::token::Token {
+        generation: moving.token.generation,
+        epoch: moving.token.epoch + 1,
+    };
+    let opened = stores[1].open_under(
+        &partition,
+        source.head,
+        1,
+        &source.head_digest,
+        Some(straggler),
+    );
+    assert_eq!(
+        open_in(&urls, &partition),
+        [0],
+        "one head open, the source's: {opened:?}"
+    );
+}

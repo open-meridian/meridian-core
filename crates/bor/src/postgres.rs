@@ -6403,7 +6403,9 @@ impl PostgresStore {
 
     /// [`Self::open_at`], under `token` where the record's switch answered
     /// one (M2 4.2 step 5: the target opens under the new token), else
-    /// under the group's token held in this database.
+    /// under the group's token held in this database. Under the record's
+    /// token, a head held above it is refused as fenced, nothing changed
+    /// (3.3, lower).
     pub fn open_under(
         &self,
         partition: &str,
@@ -6421,10 +6423,14 @@ impl PostgresStore {
             ))
             .map_err(unavailable)?;
             // The group's token whole: the head is opened at both its
-            // parts, never at generation 0 or a pointer row's (R1).
-            let token = match token {
-                Some(token) => token,
-                None => group_token_held(tx, group)?,
+            // parts, never at generation 0 or a pointer row's (R1). The
+            // record's token is the item's own, which only grows: a head
+            // held above it -- the other side's fence at a later
+            // generation (DL 2026-12-19, M2 batch 1219b item 1) -- is never
+            // brought down by it (3.3, lower: refused, nothing written).
+            let (token, compared) = match token {
+                Some(token) => (token, true),
+                None => (group_token_held(tx, group)?, false),
             };
             let epoch = token.epoch;
             meridian_changes::moves::points::reached("book.open.epoch", partition)
@@ -6446,7 +6452,10 @@ impl PostgresStore {
                             SET sequence = EXCLUDED.sequence, epoch = EXCLUDED.epoch,
                                 last_digest = EXCLUDED.last_digest,
                                 writer_group = EXCLUDED.writer_group,
-                                generation = EXCLUDED.generation, state = 'open'",
+                                generation = EXCLUDED.generation, state = 'open'
+                          WHERE NOT $8::boolean
+                             OR (book_partition_head.generation, book_partition_head.epoch)
+                                <= (EXCLUDED.generation, EXCLUDED.epoch)",
                         meridian_changes::captured::greatest_generation_of(BOOK_HEADS)
                     ),
                     &[
@@ -6457,9 +6466,25 @@ impl PostgresStore {
                         &digest,
                         &(group as i32),
                         &i32::try_from(token.generation).unwrap_or(i32::MAX),
+                        &compared,
                     ],
                 )
                 .map_err(unavailable)?;
+            if opened == 0 && compared {
+                let held = tx
+                    .query_opt(
+                        "SELECT generation, epoch FROM book_partition_head WHERE partition = $1",
+                        &[&partition],
+                    )
+                    .map_err(unavailable)?
+                    .map(|row| meridian_changes::token::Token {
+                        generation: u32::try_from(row.get::<_, i32>(0)).unwrap_or_default(),
+                        epoch: row.get::<_, i64>(1) as u64,
+                    });
+                if let Some(head) = held.filter(|head| *head > token) {
+                    return Err(meridian_changes::Fenced { mine: token, head }.into());
+                }
+            }
             if opened == 0 {
                 return Err(
                     meridian_changes::captured::made_below(tx, BOOK_HEADS, token)
