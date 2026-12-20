@@ -412,3 +412,87 @@ fn a_read_does_not_wait_on_a_filing_that_moves_the_persons_head() {
     );
     assert_eq!(read.unwrap(), ["01N1"]);
 }
+
+/// The re-review of C1 part 3's fixes, N8: migration 21 holds the places
+/// while it moves them. A read by the release before moves a place to the
+/// person's last number and has not committed when the migration starts:
+/// the migration waits for it, so it finds the place at the last and moves
+/// it past the notices it numbers, and that reader is shown none of them
+/// again.
+#[test]
+fn migration_21_waits_for_a_place_the_release_before_is_moving() {
+    use std::time::{Duration, Instant};
+    use tickets::TicketStore as _;
+    let url = scratch("inbox_n8");
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    raw.batch_execute(
+        "CREATE TABLE dashboard_schema_migration (
+             version bigint PRIMARY KEY, name text NOT NULL, applied_at_ns bigint NOT NULL)",
+    )
+    .unwrap();
+    for (version, name, sql) in meridian_dashboard_bin::database::migrations() {
+        if version > 20 {
+            continue;
+        }
+        raw.batch_execute(sql).unwrap();
+        raw.execute(
+            "INSERT INTO dashboard_schema_migration VALUES ($1, $2, 0)",
+            &[&version, &name],
+        )
+        .unwrap();
+    }
+    let database = Database::connect(&url, 2).expect("connects");
+    let store = tickets::InPostgres::on(database.clone());
+    store.insert(&ticket("TKT-01", "n8-1", T0), &[]).unwrap();
+    // A ticket's notices, numbered 1 and 2 by migration 15, and a latency
+    // notice no number reached, which the release before showed as the
+    // latest.
+    ticket_notice(&mut raw, "01B", "local|ada");
+    ticket_notice(&mut raw, "01D", "local|ada");
+    raw.execute(
+        "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, kind, author_provenance,
+             plugin_instance_id, about, changed_ns, read)
+         VALUES ('01E', 'local|ada', NULL, 'latency_breached', 'rules', 'ops-1', 'p99', $1, false)",
+        &[&T0],
+    )
+    .unwrap();
+    raw.execute(
+        "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+         VALUES ('local|ada', 'DLG-1', '01B', 1)",
+        &[],
+    )
+    .unwrap();
+    // The release before reads 01D and moves DLG-1's place to the last,
+    // and has not committed.
+    let mut reading = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut moving = reading.transaction().unwrap();
+    moving
+        .execute(
+            "UPDATE dashboard_inbox_cursor SET seq = 2, notice_id = '01D'
+              WHERE subject = 'local|ada' AND reader = 'DLG-1'",
+            &[],
+        )
+        .unwrap();
+    let migrating = database.clone();
+    let migration = std::thread::spawn(move || migrating.migrate(&meridian_clock::SystemClock));
+    let started = Instant::now();
+    while !migration.is_finished() && started.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !migration.is_finished(),
+        "migration 21 moved the places while the release before was moving one"
+    );
+    moving.commit().unwrap();
+    migration.join().unwrap().unwrap();
+    database.verify().unwrap();
+    assert_eq!(
+        store.cursor("local|ada", "DLG-1").unwrap(),
+        3,
+        "the place at the last number was moved past the notice numbered after it"
+    );
+    assert!(
+        read_ids(&store, "local|ada", "DLG-1").is_empty(),
+        "a reader that had read everything was shown the latency notice again"
+    );
+}
