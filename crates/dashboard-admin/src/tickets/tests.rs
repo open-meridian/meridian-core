@@ -132,6 +132,20 @@ pub fn app() -> Arc<App> {
 /// sidecar of that instance asking on the bus looks like to the rows, in
 /// one process, where the in-memory bus answers only its own handlers.
 pub fn app_as(instance: &str, tickets: Arc<Tickets>) -> Arc<App> {
+    built(instance, tickets, Arc::default())
+}
+
+/// A dashboard that began hearing plugins' reports now: within the grace in
+/// which a plugin it has not heard from may yet report.
+pub fn app_started_now() -> Arc<App> {
+    built(
+        "dashboard-1",
+        Arc::default(),
+        Arc::new(crate::health::Health::since(SystemClock.now_ns())),
+    )
+}
+
+fn built(instance: &str, tickets: Arc<Tickets>, health: Arc<crate::health::Health>) -> Arc<App> {
     let cache = Arc::new(RecordsCache::default());
     cache.store(records(), SystemClock.now_ns());
     let app = Arc::new(App {
@@ -156,7 +170,7 @@ pub fn app_as(instance: &str, tickets: Arc<Tickets>) -> Arc<App> {
                 secure_cookies: true,
                 deployment_id: String::new(),
                 custody: Arc::default(),
-                health: Arc::default(),
+                health,
                 kit: None,
             }),
             plugins: None,

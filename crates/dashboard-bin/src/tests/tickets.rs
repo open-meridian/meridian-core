@@ -22,6 +22,8 @@ use crate::tickets::*;
 use meridian_access::person_access;
 use meridian_pb::v1::TicketNoteKind;
 
+/// What a read of the inbox decides, and what it holds.
+mod decided;
 /// The ticket rows over HTTP and their pages.
 mod pages;
 

@@ -22,7 +22,7 @@ use crate::admin::Admin;
 /// tickets the reader may see. With how many of them, from the first, were
 /// decided: the reader's place passes those alone. A notice that cannot be
 /// decided now -- a store not answering, a plugin's act unknown while it
-/// reports no health -- ends them before it; and so does one cut that is
+/// may yet be heard -- ends them before it; and so does one cut that is
 /// newer than the records it was cut by, which another copy of the
 /// dashboard may have filed by records this one has not read yet (the
 /// re-review of C1 part 3's fixes, N7): it is decided again at a read after
@@ -94,8 +94,13 @@ async fn owns(app: &Admin, service_account_id: &str, subject: &str) -> Option<bo
 /// spec, section 5.3). Not by the change's state: whoever was told of it
 /// is told of it as it settles, while they may still make its act (the
 /// re-review of C1 part 3's fixes, N2). None where it cannot be told now:
-/// the store not answering, or a plugin's act unknown while the plugin
-/// reports no health.
+/// the store not answering, or a plugin's act unknown while it may yet be
+/// heard -- a plugin the conductor knows, within the grace after this
+/// replica began hearing reports. Past it, or for a plugin the conductor
+/// no longer knows, it is decided with what is known: the reader was told
+/// of the change, so is shown it -- through a delegation, where the
+/// delegation's access reaches the plugin -- and nothing is held past the
+/// grace (the third review of C1 part 3, F1).
 async fn prepared_shown(
     app: &Admin,
     records: &AccessRecords,
@@ -124,11 +129,22 @@ async fn prepared_shown(
             &kept,
             &reader.access,
         )),
-        None if !kept.instance.is_empty() && !app.health.view().contains_key(&kept.instance) => {
+        None if kept.instance.is_empty() || app.health.view().contains_key(&kept.instance) => {
+            Some(false)
+        }
+        None if known(records, &kept.instance) && app.health.may_yet_hear(app.clock.now_ns()) => {
             None
         }
-        None => Some(false),
+        None => Some(!reader.through_delegation || reader.access.held(&kept.instance).holds_any()),
     }
+}
+
+/// Whether the conductor knows `instance` as a plugin, as `records` say.
+fn known(records: &AccessRecords, instance: &str) -> bool {
+    records
+        .known_plugins
+        .iter()
+        .any(|held| held.plugin_instance_id == instance)
 }
 
 /// Whether the reader is told of an episode on `instance` now: a plugin's
@@ -136,11 +152,7 @@ async fn prepared_shown(
 /// too; anything else -- a core component's, the lake's gaps -- to the
 /// deployment admins.
 fn episode_shown(records: &AccessRecords, reader: &Reader, instance: &str) -> bool {
-    let a_plugin = records
-        .known_plugins
-        .iter()
-        .any(|held| held.plugin_instance_id == instance);
-    if !a_plugin {
+    if !known(records, instance) {
         return reader.access.deployment_admin;
     }
     reader.access.administers(instance)
