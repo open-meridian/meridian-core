@@ -955,6 +955,24 @@ impl Store for Spread {
     }
 
     fn partition_of(&self, account_id: &str) -> Option<String> {
+        // Where the record is wired: as this member last found it, else the
+        // row of the database the record's row names, read on this miss
+        // (M2 4.5), no other database asked.
+        if self.own().looks_up_in_record() {
+            if let Some(cached) = self
+                .stores
+                .iter()
+                .find_map(|store| store.placement_cached(account_id))
+            {
+                return Some(cached);
+            }
+            if let Ok(Some(Some(named))) = self.own().recorded(account_id) {
+                if let Some(held) = self.database(self.of(&named)).placement_held(account_id) {
+                    return Some(held);
+                }
+            }
+        }
+        // INTERIM(v32): every database is asked, the first first, for an account the record holds no row of, names where that database holds none, or cannot be read for, until the record's row moves with the account (rows part 5b, `ownership_move_account`) and the record alone answers
         self.stores
             .iter()
             .find_map(|store| store.placement_held(account_id))

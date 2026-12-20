@@ -1,7 +1,8 @@
 //! B1 rows part 5: an account's partition through the ownership record
 //! (M2 4.5; DL 2026-12-20, 4e option B): a first placement is the record's
-//! row, made before the book's own, and a silent control database stops
-//! first placements, naming it (T12).
+//! row, made before the book's own; a silent control database stops first
+//! placements, naming it (T12); and an account's partition is the record's
+//! row, read on a miss, never another database's (T9).
 
 use super::*;
 use meridian_changes::assignment::{self, Item, Seated};
@@ -33,7 +34,7 @@ fn unseated() -> Arc<Seated> {
 
 /// A record of `groups` seeded seats holding each of the book's eight
 /// partitions at its owner, in its owner's database.
-fn record_of(tag: &str, groups: u32) -> Scratch {
+pub(super) fn record_of(tag: &str, groups: u32) -> Scratch {
     let record = Scratch::ownership_record(&super::url(), &unique(tag).replace('-', "_"));
     let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
     for group in 0..groups as i32 {
@@ -199,3 +200,108 @@ fn a_silent_control_database_stops_a_first_placement_naming_it() {
     }
     assert_eq!(recorded(&book.record, &account), None);
 }
+
+/// [`super::moves::member_of_three`], each of its stores placing and looking its
+/// accounts up in `record` (M2 4.5), the partitions `items` names taken at
+/// `epoch` with the record's databases for them (A11): what a member that
+/// took its seat through the record holds.
+pub(super) fn member_of_three_on(
+    group: u32,
+    urls: &[Scratch],
+    record: &Scratch,
+    (items, epoch): (&[String], u64),
+) -> Arc<meridian_bor::spread::Spread> {
+    let member = super::moves::member_of_three(group, urls);
+    let open = opener(record);
+    for d in 0..member.count() {
+        member
+            .database(d)
+            .places_through_record(Arc::clone(&open), unseated());
+    }
+    if !items.is_empty() {
+        let token = meridian_changes::token::Token {
+            generation: 1,
+            epoch,
+        };
+        let by = meridian_changes::TookOver {
+            token: Some(token),
+            items: items
+                .iter()
+                .map(|item| meridian_changes::assignment::ItemToken {
+                    item: item.clone(),
+                    assigned: meridian_changes::assignment::Assigned {
+                        writer_group: group,
+                        database: Some(group),
+                        moving_to: None,
+                        token,
+                    },
+                })
+                .collect(),
+            ..meridian_changes::TookOver::unnamed("a test's take through the record")
+        };
+        Store::take_over(member.as_ref(), &by).expect("taken");
+    }
+    member
+}
+
+/// T9: as origin's 0e955363 asserts it (the second review of #149, F4's
+/// second part), on the record (M2 4.5): with three databases, an act on an
+/// account asked of a database holding no row of it goes to the partition
+/// the record's row names, whatever a database it plays no part in
+/// answers: the first answers nothing, and the act is still handed to its
+/// home's group within its bound, never decided and never refused for that
+/// database. Before, every other database was asked for its row, the first
+/// first, and the silent one held the act past its bound.
+#[test]
+fn a_database_an_account_plays_no_part_in_refuses_none_of_its_writes() {
+    let urls = super::moves::three_databases();
+    let record = record_of("bor_t9_no_part", 3);
+    let member = member_of_three_on(2, &urls, &record, (&[], 0));
+    let home = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .find(|p| member.group_of_partition(p) == 1)
+        .expect("a partition of group 1's");
+    let account = unique("ACC-NO-PART");
+    postgres::Client::connect(&urls[1], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)",
+            &[&account, &home],
+        )
+        .unwrap();
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    assert_eq!(
+        meridian_changes::account::place(&mut client, &account, &home).unwrap(),
+        home
+    );
+    let silent = super::moves::silenced(&urls[0]);
+    let store = member.database(2).clone();
+    store.learn_placement(&account, &home);
+    let (said, heard) = std::sync::mpsc::channel();
+    {
+        let (store, account) = (store.clone(), account.clone());
+        std::thread::spawn(move || {
+            let mut reached = false;
+            let acted = store.act(&account, "", "apart", b"apart", &mut |_, _| {
+                reached = true;
+                Err(meridian_bor::store::StoreError::Invalid("decided".into()))
+            });
+            let handed = match &acted {
+                Err(meridian_bor::store::StoreError::NotOwned { group, .. }) => Some(*group),
+                _ => None,
+            };
+            let words = acted.err().map(|e| e.to_string()).unwrap_or_default();
+            let _ = said.send((reached, handed, words));
+        });
+    }
+    let answered = heard.recv_timeout(std::time::Duration::from_secs(8));
+    drop(silent.0);
+    silent.1.join().expect("the lock let go");
+    let (reached, handed, refused) = answered.expect("answered within its bound");
+    assert!(
+        !reached && handed == Some(1),
+        "handed to its home's group, never refused for another database: {refused}"
+    );
+}
+
+// ---- Rows part 4c-v -------------------------------------------------------

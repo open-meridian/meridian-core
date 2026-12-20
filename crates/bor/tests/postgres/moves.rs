@@ -441,7 +441,7 @@ fn stopped_at(mover: &Mover, point: &str, partition: &str) {
 }
 
 /// An account `store` places in `partition` (of `count`), placed.
-fn placed_in(store: &dyn Store, partition: &str, count: u32) -> String {
+pub(super) fn placed_in(store: &dyn Store, partition: &str, count: u32) -> String {
     loop {
         let account = unique("ACC-4c4");
         if meridian_bor::store::placement_of(&account, count) == partition {
@@ -791,7 +791,7 @@ fn the_sweep_with_one_writer_group_undoes_a_move_left_moving() {
 // ---- T9 (M2 section 8): option C's acceptance tests, on the record -------
 
 /// Three book databases, each migrated with eight partitions.
-fn three_databases() -> Vec<Scratch> {
+pub(super) fn three_databases() -> Vec<Scratch> {
     (0..3)
         .map(|_| {
             let (url, migrated) = isolated();
@@ -803,7 +803,7 @@ fn three_databases() -> Vec<Scratch> {
 
 /// Writer group `group`'s member of a book of three groups over `urls`:
 /// its stores over every database, the one it is at home in adopted.
-fn member_of_three(group: u32, urls: &[Scratch]) -> Arc<meridian_bor::spread::Spread> {
+pub(super) fn member_of_three(group: u32, urls: &[Scratch]) -> Arc<meridian_bor::spread::Spread> {
     let groups = Groups::new(group, 3).unwrap();
     let stores: Vec<Arc<PostgresStore>> = urls
         .iter()
@@ -822,7 +822,9 @@ fn member_of_three(group: u32, urls: &[Scratch]) -> Arc<meridian_bor::spread::Sp
 
 /// The book's tables at `url` locked by a session of its own until the
 /// sender is dropped: a database that answers nothing in time.
-fn silenced(url: &Scratch) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+pub(super) fn silenced(
+    url: &Scratch,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     let url = url.to_string();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (locked, is_locked) = std::sync::mpsc::channel::<()>();
@@ -850,24 +852,25 @@ fn open_in(urls: &[Scratch], partition: &str) -> Vec<usize> {
 }
 
 /// T9: R1, R5 and R7 (the review of 4b-moves, finding 1; option C rule 1:
-/// a silent database matters only if it is the one named): an account
-/// wholly in its member's own database is decided within its caller's
-/// deadline while every other database of the book is silent, by a member
-/// that has never seen it. Before the record, the act's placement was read
-/// from every database, the first first, with no bound: no answer while
-/// one was silent.
+/// a silent database matters only if it is the one named), on the record
+/// (M2 4.5: the record's row decides, read on a miss): an account wholly in
+/// its member's own database is decided within its caller's deadline while
+/// every other database of the book is silent, by a member that has never
+/// seen it. Before, the act's placement was read from every database, the
+/// first first, with no bound: no answer while one was silent.
 #[test]
-#[ignore = "T9 R1/R5/R7: placed in v32 rows part 5 (an account's partition read from the record on a miss, no database probed)"]
 fn an_account_in_a_database_that_answers_is_decided_while_the_others_are_silent() {
     let urls = three_databases();
-    let placing = member_of_three(2, &urls);
+    let record = super::placing::record_of("bor_t9_r1", 3);
     let partition = (0..8)
         .map(meridian_bor::store::partition_named)
         .find(|p| meridian_changes::groups::owner(p, 3) == 2)
         .expect("a partition of group 2's");
+    let items = [partition.clone()];
+    let placing = super::placing::member_of_three_on(2, &urls, &record, (&items, 40));
     let account = placed_in(placing.as_ref(), &partition, 8);
     super::seats::act_once(placing.as_ref(), &account).expect("decided");
-    let fresh = member_of_three(2, &urls);
+    let fresh = super::placing::member_of_three_on(2, &urls, &record, (&items, 41));
     let silent: Vec<_> = urls[..2].iter().map(silenced).collect();
     let (said, heard) = std::sync::mpsc::channel();
     {
@@ -1079,62 +1082,6 @@ async fn a_move_back_over_a_row_not_let_go_opens() {
     );
     blocking(move || drop(h));
 }
-
-/// T9: as origin's 0e955363 asserts it (the second review of #149, F4's
-/// second part): with three databases, an act on an account asked of a
-/// database holding no row of it goes to the one its home row names,
-/// whatever a database it plays no part in answers: the first, asked before
-/// its home, answers nothing, and the act is still handed to its home's
-/// group within its bound, never decided and never refused for that
-/// database.
-#[test]
-#[ignore = "T9 R1/R7 (origin 0e955363): placed in v32 rows part 5 (an account's partition read from the record on a miss, no database probed)"]
-fn a_database_an_account_plays_no_part_in_refuses_none_of_its_writes() {
-    let urls = three_databases();
-    let member = member_of_three(2, &urls);
-    let home = (0..8)
-        .map(meridian_bor::store::partition_named)
-        .find(|p| member.group_of_partition(p) == 1)
-        .expect("a partition of group 1's");
-    let account = unique("ACC-NO-PART");
-    postgres::Client::connect(&urls[1], postgres::NoTls)
-        .unwrap()
-        .execute(
-            "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)",
-            &[&account, &home],
-        )
-        .unwrap();
-    let silent = silenced(&urls[0]);
-    let store = member.database(2).clone();
-    store.learn_placement(&account, &home);
-    let (said, heard) = std::sync::mpsc::channel();
-    {
-        let (store, account) = (store.clone(), account.clone());
-        std::thread::spawn(move || {
-            let mut reached = false;
-            let acted = store.act(&account, "", "apart", b"apart", &mut |_, _| {
-                reached = true;
-                Err(meridian_bor::store::StoreError::Invalid("decided".into()))
-            });
-            let handed = match &acted {
-                Err(meridian_bor::store::StoreError::NotOwned { group, .. }) => Some(*group),
-                _ => None,
-            };
-            let words = acted.err().map(|e| e.to_string()).unwrap_or_default();
-            let _ = said.send((reached, handed, words));
-        });
-    }
-    let answered = heard.recv_timeout(std::time::Duration::from_secs(8));
-    drop(silent.0);
-    silent.1.join().expect("the lock let go");
-    let (reached, handed, refused) = answered.expect("answered within its bound");
-    assert!(
-        !reached && handed == Some(1),
-        "handed to its home's group, never refused for another database: {refused}"
-    );
-}
-
-// ---- Rows part 4c-v -------------------------------------------------------
 
 /// The record's generation raised, as a control database's new timeline
 /// raises it: the new one.

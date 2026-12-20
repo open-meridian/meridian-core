@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use meridian_changes::assignment::Seated;
-use meridian_changes::seat::silent;
+use meridian_changes::seat::{silent, silent_where_cancelled};
 
 use super::*;
 use crate::partition_moves::OpenRecord;
@@ -49,6 +49,27 @@ impl PostgresStore {
         meridian_changes::account::place(&mut client, account_id, partition).map_err(placed_not)
     }
 
+    /// The partition the record holds `account_id` in, read on this
+    /// member's cache miss (M2 4.5): `Some(None)` where the record holds no
+    /// row of it; none where no record is wired. An index, never cached
+    /// here: the book's own row is where it is written. A record that does
+    /// not answer refuses, to be asked again, naming the control database
+    /// -- never taken for no row (M2 §5 rule 8).
+    pub(crate) fn recorded(&self, account_id: &str) -> Result<Option<Option<String>>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let unread = |words: String| {
+            StoreError::Unavailable(format!(
+                "account {account_id}'s partition cannot be read: {words}: ask again"
+            ))
+        };
+        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
+        let held = meridian_changes::account::now(&mut client, account_id)
+            .map_err(|failed| unread(silent_where_cancelled(failed)))?;
+        Ok(Some(held))
+    }
+
     /// `account_id`'s row in this database's book, in `partition` (`key`
     /// its placement key): fixed at its creation, so an account placed
     /// already keeps its own. Answers its partition.
@@ -74,5 +95,35 @@ impl PostgresStore {
             .get(0);
         self.place(account_id, &placed);
         Ok(placed)
+    }
+
+    /// `partition`'s writer group as the record's row holds it (M2 2.3,
+    /// A11), where the record is wired and answers with a row of it; none
+    /// otherwise, for its heads to name it as before.
+    pub(crate) fn owner_in_record(&self, partition: &str) -> Option<u32> {
+        let placing = self.placing.get()?;
+        let mut client = (placing.open)().ok()?;
+        let item = meridian_changes::assignment::Item {
+            store: "bor".into(),
+            item: partition.into(),
+        };
+        meridian_changes::assignment::now(&mut client, &item)
+            .ok()
+            .flatten()
+            .map(|held| held.writer_group)
+    }
+
+    /// Where this store last found `account_id`, from its cache alone.
+    pub(crate) fn placement_cached(&self, account_id: &str) -> Option<String> {
+        self.placed
+            .lock()
+            .expect("placements poisoned")
+            .get(account_id)
+            .cloned()
+    }
+
+    /// Whether this store looks its accounts up in the record.
+    pub(crate) fn looks_up_in_record(&self) -> bool {
+        self.placing.get().is_some()
     }
 }

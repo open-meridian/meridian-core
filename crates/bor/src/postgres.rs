@@ -2343,7 +2343,17 @@ impl PostgresStore {
         }
         let others = self.other_databases();
         let Some(here) = here else {
-            // No row here: every other database is asked.
+            // No row here. Where the record is wired and names another
+            // group's partition, that group answers for it (M2 4.5), no
+            // other database asked: it reads its own rows, so a row the
+            // record has not moved yet costs one more hand-on, never a
+            // wrong answer.
+            if let Ok(Some(Some(named))) = self.recorded(account_id) {
+                if !self.groups.owns(&named) {
+                    return Ok(Found::Elsewhere(named));
+                }
+            }
+            // INTERIM(v32): every other database is asked for an account the record names in this group's partition, holds no row of, or cannot be read for, until the record's row moves with the account (rows part 5b, `ownership_move_account`) and the record alone answers
             let mut held = Vec::new();
             for other in &others {
                 if let Some(named) = other.account_row_asked(account_id)? {
@@ -6753,6 +6763,13 @@ impl PostgresStore {
     pub fn read_owner(&self, partition: &str) -> Result<bool> {
         if !self.groups.several() {
             return Ok(false);
+        }
+        // Where the record is wired and answers, its row names the owner
+        // (M2 2.3, A11): no database's head is read, so one that does not
+        // answer holds up no act it plays no part in (T9).
+        if let Some(group) = self.owner_in_record(partition) {
+            self.groups.assign(partition, Some(group));
+            return Ok(true);
         }
         // Where the book has several databases, the head furthest on names
         // it, as [`Self::read_owners_from`] reads every partition: a raised
