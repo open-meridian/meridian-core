@@ -119,6 +119,7 @@ impl NoticeStore for InPostgres {
         // transaction ends: in the people's order, so two copies of the
         // dashboard filing the same notices take the heads in one order and
         // never deadlock on them. A notice kept already takes no number.
+        crate::tickets::store::every_kind(&mut tx)?;
         let mut in_order: Vec<&Notice> = notices.iter().collect();
         in_order.sort_by(|a, b| (&a.subject, &a.notice_id).cmp(&(&b.subject, &b.notice_id)));
         for notice in in_order {

@@ -1009,15 +1009,19 @@ fn episode(id: &str, subject: &str, at: i64) -> meridian_dashboard_bin::latency:
     }
 }
 
-/// A prepared change's notice, as the prepared changes' store inserts one.
+/// A prepared change's notice, as the prepared changes' store inserts one:
+/// saying, as this release does, that it numbers every kind.
 fn prepared_notice(raw: &mut postgres::Client, id: &str, subject: &str, at: i64) {
-    raw.execute(
+    let mut tx = raw.transaction().unwrap();
+    tx.batch_execute("SELECT set_config('meridian.inbox_every_kind', 'on', true)").unwrap();
+    tx.execute(
         "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, prepared_call_id, kind,
              author_provenance, author_subject, author_person, changed_ns, read)
          VALUES ($1, $2, NULL, 'PC-01', 'prepared', 'client', 'local|ben', 'Ben', $3, false)",
         &[&id, &subject, &at],
     )
     .unwrap();
+    tx.commit().unwrap();
 }
 
 fn inbox_numbers(raw: &mut postgres::Client) -> Vec<(String, Option<i64>)> {

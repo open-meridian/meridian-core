@@ -6,8 +6,8 @@
 -- prepared change's, a service account's, a latency or backlog episode's,
 -- a component's or a plugin's health and a dataset's gap were shown but
 -- were never read by a place, so a reader's place never returned one as
--- new. Now every notice takes the next number of its person's sequence as
--- it is inserted, by migration 15's trigger, widened.
+-- new. Now every notice takes the next number of its person's sequence:
+-- as it is inserted by this release, by migration 15's trigger, widened.
 --
 -- A notice already kept takes no number: every copy of the dashboard files
 -- the same keyed notice (a latency episode's, a gap's, a component's
@@ -33,8 +33,16 @@
 -- where the release before moved it, so neither release reads a ticket's
 -- notice again, and this release reads the notices of other kinds the
 -- place passed, from there, before those after it. This release says it
--- reads every kind (`meridian.inbox_every_kind`, set in the reading
--- transaction), and its moves are kept as they are.
+-- reads every kind (`meridian.inbox_every_kind`, set in the transaction),
+-- and its moves are kept as they are.
+--
+-- The release before also files notices of other kinds, in no order of
+-- people: they take no number and no person's head as they are inserted,
+-- so its filings and this release's, which take heads in people's order,
+-- never wait on each other in a cycle. Each is numbered by this release's
+-- next read of that person's inbox, after the person's last number, in
+-- the read's own transaction; this release's own filings, which say so as
+-- its reads do, are numbered as they are inserted.
 --
 -- Written to be run again harmlessly, as every migration here is.
 
@@ -45,10 +53,19 @@ SELECT set_config('meridian.inbox_every_kind', 'on', true);
 
 ALTER TABLE dashboard_inbox_cursor ADD COLUMN IF NOT EXISTS kinds_from bigint;
 
+CREATE INDEX IF NOT EXISTS dashboard_notice_unnumbered
+    ON dashboard_notice (subject) WHERE inbox_seq IS NULL;
+
 CREATE OR REPLACE FUNCTION dashboard_notice_takes_its_number() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     IF NEW.inbox_seq IS NOT NULL THEN
+        RETURN NEW;
+    END IF;
+    -- One of another kind than a ticket's filed by the release before:
+    -- numbered by this release's next read of the person's inbox.
+    IF NEW.ticket_id IS NULL
+       AND current_setting('meridian.inbox_every_kind', true) IS DISTINCT FROM 'on' THEN
         RETURN NEW;
     END IF;
     -- The person's head, made where this is their first notice, then held

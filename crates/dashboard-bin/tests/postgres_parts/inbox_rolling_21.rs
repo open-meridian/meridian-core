@@ -1,8 +1,9 @@
-//! Migration 21 while an upgrade rolls (the review of C1 part 3, R1 and
+//! Migration 21 while an upgrade rolls (the review of C1 part 3, R1, R4 and
 //! R5): a place the release before moves by number is never held, and the
-//! notices of another kind it passed are read once by this release; and
-//! the notices numbered by the backfill are not new to a reader that had
-//! read everything.
+//! notices of another kind it passed are read once by this release; the
+//! release before's notices take no person's head, so numbering never
+//! deadlocks across the two releases; and the notices numbered by the
+//! backfill are not new to a reader that had read everything.
 
 use meridian_dashboard_bin::database::Database;
 use meridian_dashboard_bin::latency::notices::NoticeStore as _;
@@ -193,4 +194,81 @@ fn a_place_at_the_persons_last_before_21_reads_nothing_the_backfill_numbered() {
     );
     // A reader with no place yet reads everything.
     assert_eq!(read_ids(&store, "local|ada", "DLG-NEW"), ["01B", "01E"]);
+}
+
+/// R4: the release before files a notice of another kind than a ticket's
+/// for Ben, its transaction still open; this release files one each for
+/// Ada and Ben, in the people's order; the release before then files one
+/// for Ada. Neither is deadlocked, and each notice is read once.
+#[test]
+fn the_release_befores_notices_and_this_releases_never_deadlock() {
+    let (url, database) = migrated("inbox_r4_heads");
+    let store = tickets::InPostgres::on(database.clone());
+    let insert = |tx: &mut postgres::Transaction<'_>, id: &str, subject: &str| {
+        tx.execute(
+            "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, kind,
+                 author_provenance, plugin_instance_id, about, changed_ns, read)
+             VALUES ($1, $2, NULL, 'latency_breached', 'rules', 'ops-1', 'p99', $3, false)
+             ON CONFLICT (notice_id) DO NOTHING",
+            &[&id, &subject, &T0],
+        )
+    };
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut before = raw.transaction().unwrap();
+    before
+        .batch_execute("SET LOCAL lock_timeout = '20s'")
+        .unwrap();
+    insert(&mut before, "01LB", "local|ben").unwrap();
+    let mine: i32 = before
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let filing = {
+        let latency = meridian_dashboard_bin::latency::notices::InPostgres::on(database.clone());
+        std::thread::spawn(move || {
+            latency.notify(&[
+                episode("01MA", "local|ada", T0 + 1),
+                episode("01MB", "local|ben", T0 + 1),
+            ])
+        })
+    };
+    // Until this release's filing waits on the release before's, or is done.
+    let mut watch = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let waiting: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                &[&mine],
+            )
+            .unwrap()
+            .get(0);
+        if waiting > 0 || filing.is_finished() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "this release's filing neither waited nor finished"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let said = insert(&mut before, "01LA", "local|ada");
+    let committed = match said {
+        Ok(_) => before.commit().map_err(|failed| failed.to_string()),
+        Err(failed) => Err(failed.to_string()),
+    };
+    let filed = filing.join().unwrap();
+    assert!(
+        committed.is_ok() && filed.is_ok(),
+        "deadlocked: the release before said {committed:?}, this release {filed:?}"
+    );
+    let ada = read_ids(&store, "local|ada", "DLG-1");
+    let ben = read_ids(&store, "local|ben", "DLG-1");
+    let mut ada_sorted = ada.clone();
+    ada_sorted.sort();
+    let mut ben_sorted = ben.clone();
+    ben_sorted.sort();
+    assert_eq!(ada_sorted, ["01LA", "01MA"], "Ada's, each once: {ada:?}");
+    assert_eq!(ben_sorted, ["01LB", "01MB"], "Ben's, each once: {ben:?}");
+    assert!(read_ids(&store, "local|ada", "DLG-1").is_empty());
 }

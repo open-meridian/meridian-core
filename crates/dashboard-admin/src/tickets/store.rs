@@ -671,16 +671,71 @@ fn inbox_notice_of(row: &postgres::Row) -> (i64, InboxNotice) {
     (number, notice)
 }
 
-/// Said in a transaction that moves a reader's place: this release reads
-/// every kind, so migration 21's trigger keeps its move as it is. A move
-/// not said so is the release before's, which reads a ticket's notices
-/// alone: kept where it moved, with where it began passing notices of
-/// another kind.
-fn reads_every_kind(client: &mut impl postgres::GenericClient) -> Result<(), String> {
+/// Said in a transaction that moves a reader's place or files a notice:
+/// this release reads and numbers every kind, so migration 21's triggers
+/// keep its moves as they are and number its notices as they are inserted.
+/// A move not said so is the release before's, which reads a ticket's
+/// notices alone: kept where it moved, with where it began passing notices
+/// of another kind. A notice of another kind not said so is the release
+/// before's: inserted with no number, and numbered by this release's next
+/// read of the person's inbox ([`InPostgres::read_new`]).
+pub(crate) fn every_kind(client: &mut impl postgres::GenericClient) -> Result<(), String> {
     client
         .execute(
             "SELECT set_config('meridian.inbox_every_kind', 'on', true)",
             &[],
+        )
+        .map_err(said)?;
+    Ok(())
+}
+
+/// The person's notices of other kinds the release before filed, which
+/// took no number (migration 21), numbered after the person's last, in
+/// their IDs' order: in the reading transaction, holding the person's head
+/// as a filing does, so a notice is never read before one numbered below
+/// it is kept.
+fn numbers_the_unnumbered(
+    client: &mut impl postgres::GenericClient,
+    subject: &str,
+) -> Result<(), String> {
+    let unnumbered = client
+        .query_opt(
+            "SELECT 1 FROM dashboard_notice WHERE subject = $1 AND inbox_seq IS NULL LIMIT 1",
+            &[&subject],
+        )
+        .map_err(said)?;
+    if unnumbered.is_none() {
+        return Ok(());
+    }
+    client
+        .execute(
+            "INSERT INTO dashboard_inbox_head (subject, seq) VALUES ($1, 0)
+             ON CONFLICT (subject) DO NOTHING",
+            &[&subject],
+        )
+        .map_err(said)?;
+    let head: i64 = client
+        .query_one(
+            "SELECT seq FROM dashboard_inbox_head WHERE subject = $1 FOR UPDATE",
+            &[&subject],
+        )
+        .map_err(said)?
+        .get(0);
+    let numbered = client
+        .execute(
+            "WITH numbered AS (
+                 SELECT notice_id, $2 + row_number() OVER (ORDER BY notice_id) AS seq
+                   FROM dashboard_notice WHERE subject = $1 AND inbox_seq IS NULL
+             )
+             UPDATE dashboard_notice n SET inbox_seq = numbered.seq
+               FROM numbered WHERE n.notice_id = numbered.notice_id",
+            &[&subject, &head],
+        )
+        .map_err(said)?;
+    client
+        .execute(
+            "UPDATE dashboard_inbox_head SET seq = $2 WHERE subject = $1",
+            &[&subject, &(head + numbered as i64)],
         )
         .map_err(said)?;
     Ok(())
@@ -1145,7 +1200,7 @@ impl TicketStore for InPostgres {
     fn advance(&self, subject: &str, reader: &str, to: i64, notice_id: &str) -> Result<(), String> {
         let mut conn = self.database.conn()?;
         meridian_changes::transaction::write(&mut conn, said, |tx| {
-            reads_every_kind(&mut **tx)?;
+            every_kind(&mut **tx)?;
             // The notice's ID kept beside its number, as the release before
             // this one reads a place: never a lower one than it holds, since
             // the numbers' order is not the IDs' (review 2 of v31a-core-1,
@@ -1172,7 +1227,8 @@ impl TicketStore for InPostgres {
     ) -> Result<Vec<InboxNotice>, String> {
         let mut conn = self.database.conn()?;
         let mut tx = conn.transaction().map_err(said)?;
-        reads_every_kind(&mut tx)?;
+        every_kind(&mut tx)?;
+        numbers_the_unnumbered(&mut tx, subject)?;
         // The place made where it is the reader's first, then held to the
         // end: another read by the same reader waits, and reads on from
         // where this one moved it.

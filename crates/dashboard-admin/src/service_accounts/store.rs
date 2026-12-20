@@ -345,6 +345,9 @@ fn insert_notices(
     client: &mut impl postgres::GenericClient,
     notices: &[Notice],
 ) -> Result<(), String> {
+    if !notices.is_empty() {
+        crate::tickets::store::every_kind(client)?;
+    }
     let mut in_order: Vec<&Notice> = notices.iter().collect();
     in_order.sort_by(|a, b| a.subject.cmp(&b.subject));
     for notice in in_order {
