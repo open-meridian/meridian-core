@@ -2043,18 +2043,20 @@ impl Inbox {
 /// as access stands now ([`inbox::shown`]), and the reader's place advanced
 /// past it, so each client sees every new notice once.
 pub async fn read_inbox(app: &Admin, reader: &Reader, place: &str) -> Result<Inbox, Refused> {
-    // What the reader may see, read before the place moves: a read refused
+    // What the reader may do, read before the place moves: a read refused
     // here passes nothing over.
     let records = app
         .records
         .current(app.clock.now_ns())
         .map_err(|stale| Refused::unavailable(stale.to_string()))?;
-    let visible = app.tickets.visible_by_id(reader).await?;
     let (subject, place_of) = (reader.subject.clone(), place.to_string());
     let notices = app
         .tickets
         .blocking(move |store| store::read_new(store, &subject, &place_of, INBOX_PAGE))
         .await?;
+    // The tickets it may see, read after its notices: each notice read is
+    // of a ticket already filed, so none filed meanwhile is cut.
+    let visible = app.tickets.visible_by_id(reader).await?;
     Ok(inbox::shown(app, &records, reader, place, notices, &visible).await)
 }
 

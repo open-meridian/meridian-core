@@ -757,6 +757,146 @@ async fn two_delegations_of_one_person_each_read_a_notice_once_and_marking_read_
         .is_empty());
 }
 
+/// A ticket store that files `pending` -- a ticket and its notices -- just
+/// before it reads a reader's new notices: a ticket filed by another
+/// replica between the reader's look at the tickets and the read.
+struct FilesBeforeTheRead {
+    inner: crate::tickets::store::InMemory,
+    pending: std::sync::Mutex<Option<(Ticket, Vec<Notice>)>>,
+}
+
+impl crate::tickets::store::TicketStore for FilesBeforeTheRead {
+    fn insert(
+        &self,
+        ticket: &Ticket,
+        notices: &[Notice],
+    ) -> Result<crate::tickets::store::Inserted, String> {
+        self.inner.insert(ticket, notices)
+    }
+    fn fold(
+        &self,
+        ticket_id: &str,
+        seen: Option<(&str, bool, &[String])>,
+        now_ns: i64,
+    ) -> Result<i64, String> {
+        self.inner.fold(ticket_id, seen, now_ns)
+    }
+    fn by_key(&self, instance: &str, key: &str) -> Result<Vec<Ticket>, String> {
+        self.inner.by_key(instance, key)
+    }
+    fn ticket(&self, ticket_id: &str) -> Result<Option<Ticket>, String> {
+        self.inner.ticket(ticket_id)
+    }
+    fn tickets(&self) -> Result<Vec<Ticket>, String> {
+        self.inner.tickets()
+    }
+    fn tickets_before(&self, before: &str, limit: usize) -> Result<Vec<Ticket>, String> {
+        self.inner.tickets_before(before, limit)
+    }
+    fn tickets_named(&self, ticket_ids: &[String]) -> Result<Vec<Ticket>, String> {
+        self.inner.tickets_named(ticket_ids)
+    }
+    fn filed_since(&self, subject: &str, since_ns: i64) -> Result<usize, String> {
+        self.inner.filed_since(subject, since_ns)
+    }
+    fn add_note(&self, ticket_id: &str, note: &Note, notices: &[Notice]) -> Result<i32, String> {
+        self.inner.add_note(ticket_id, note, notices)
+    }
+    fn change(
+        &self,
+        ticket_id: &str,
+        against_notes: i32,
+        change: &Change,
+        note: &Note,
+        notices: &[Notice],
+    ) -> Result<bool, String> {
+        self.inner
+            .change(ticket_id, against_notes, change, note, notices)
+    }
+    fn notices(
+        &self,
+        subject: &str,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, crate::tickets::store::InboxNotice)>, String> {
+        self.inner.notices(subject, after, limit)
+    }
+    fn latest_notices(&self, subject: &str, limit: usize) -> Result<Vec<Notice>, String> {
+        self.inner.latest_notices(subject, limit)
+    }
+    fn cursor(&self, subject: &str, reader: &str) -> Result<i64, String> {
+        self.inner.cursor(subject, reader)
+    }
+    fn advance(&self, subject: &str, reader: &str, to: i64, notice_id: &str) -> Result<(), String> {
+        self.inner.advance(subject, reader, to, notice_id)
+    }
+    fn read_new(
+        &self,
+        subject: &str,
+        reader: &str,
+        limit: usize,
+    ) -> Result<Vec<crate::tickets::store::InboxNotice>, String> {
+        if let Some((ticket, notices)) = self.pending.lock().unwrap().take() {
+            self.inner.insert(&ticket, &notices)?;
+        }
+        self.inner.read_new(subject, reader, limit)
+    }
+    fn mark_read(&self, subject: &str, ticket_ids: &[String]) -> Result<usize, String> {
+        self.inner.mark_read(subject, ticket_ids)
+    }
+    fn unread(&self, subject: &str) -> Result<Vec<Notice>, String> {
+        self.inner.unread(subject)
+    }
+    fn filed_by(&self, instance: &str, after: &str, limit: usize) -> Result<Vec<Ticket>, String> {
+        self.inner.filed_by(instance, after, limit)
+    }
+    fn sweep(&self, before_ns: i64) -> Result<usize, String> {
+        self.inner.sweep(before_ns)
+    }
+}
+
+/// The re-review of C1 part 3's fixes, N1: a ticket filed between a
+/// reader's look at the tickets it may see and the read of its new notices
+/// has its notice read, not cut and passed for good. Ben files on ops-1
+/// through another replica just before Ada's read; Ada, who may work it,
+/// reads its notice.
+#[tokio::test]
+async fn a_ticket_filed_while_the_inbox_is_read_is_not_passed_over() {
+    use crate::tickets::store::InboxNotice;
+    let elsewhere = app();
+    let id = filed(&elsewhere, &at_page(BEN), filing("Slow page", "", OPS)).await;
+    let (ticket, notices) = elsewhere
+        .tickets
+        .blocking(move |store| {
+            let ticket = store.ticket(&id)?.expect("filed");
+            let notices = store
+                .notices(ADA, 0, 50)?
+                .into_iter()
+                .filter_map(|(_, notice)| match notice {
+                    InboxNotice::Ticket(notice) => Some(notice),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            Ok((ticket, notices))
+        })
+        .await
+        .unwrap();
+    assert_eq!(notices.len(), 1, "Ada was told of the filing");
+    let store = FilesBeforeTheRead {
+        inner: crate::tickets::store::InMemory::default(),
+        pending: std::sync::Mutex::new(Some((ticket.clone(), notices))),
+    };
+    let here = app_as("dashboard-1", Arc::new(Tickets::keeping(Arc::new(store))));
+    let read = read_inbox(&here, &reader(ADA), "").await.unwrap().tickets;
+    assert_eq!(
+        read.iter()
+            .map(|(notice, _)| notice.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        [ticket.ticket_id.as_str()],
+        "the notice of a ticket filed while the inbox was read was cut"
+    );
+}
+
 /// The review of C1 part 3, R6: a notice of another kind than a ticket's
 /// reaches a reader only as access stands at the read. Ada writes on ops-1
 /// and administers nothing; her agent's delegation covers custody-1 alone.
