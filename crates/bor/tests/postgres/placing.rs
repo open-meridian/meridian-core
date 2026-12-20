@@ -663,6 +663,71 @@ async fn stopped_after_its_close(
     );
 }
 
+/// DL 2026-12-20, CONSENSUS rows part 5 item 4, Q2 (M2 4.2's last
+/// paragraph; 4.5): an account moved from a partition of writer group 1's
+/// to one of group 0's, asked of group 0's member, with every member
+/// taking its seat through the record: the close is group 1's, the switch
+/// is made by group 1's seat holder, and the open is group 0's once the
+/// record names the target. Answered, the row names the target, switched
+/// once. Before, the target's member saw the source as another group's and
+/// handed the move back to it before reading the record, which named the
+/// target already: the move went back and forth and never opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_accounts_move_between_writer_groups_by_request_is_switched_by_the_source_and_opened() {
+    let h = blocking(two_databases_through_record);
+    let (from, to) = (partition_of(1, 0), partition_of(0, 0));
+    let account = accounts_in("ACC-Q2-REQ", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    let answered = moved_by_request(&h, 0, &account, &to).await;
+    assert!(answered.is_ok(), "answered: {answered:?}");
+    assert!(blocking(|| opened_in(&h, &account, &to)), "opened in {to}");
+    assert_eq!(
+        blocking(|| held_in(&h, &account)).as_deref(),
+        Some(to.as_str()),
+        "the record's row names the target"
+    );
+    assert_eq!(
+        blocking(|| account_causes(&h, &account)),
+        ["first-placement", "AccountMoved"],
+        "switched once"
+    );
+    blocking(move || drop(h));
+}
+
+/// The same by the sweep (M2 4.2, Crashes; DL 2026-12-20, Q2: "the switch
+/// is always the source group's seat holder's, never the sweeper's"): the
+/// move's member stopped after its close and before its switch; the
+/// control group's sweep (group 0's) finishes it from the close: it hands
+/// the switch to group 1, the source's, and the target opens once the
+/// record names it there. Before, the sweep's open went back and forth
+/// between the two groups and was never made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_accounts_move_between_writer_groups_stopped_after_its_close_is_switched_by_the_source_and_opened_by_the_sweep(
+) {
+    let h = blocking(two_databases_through_record);
+    let (from, to) = (partition_of(1, 1), partition_of(0, 1));
+    let account = accounts_in("ACC-Q2-SWEEP", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    stopped_after_its_close(&h, 1, &account, &from, &to).await;
+    assert!(
+        blocking(|| swept_until_opened(&h, &account, &to)),
+        "opened in {to} by the sweep"
+    );
+    assert_eq!(
+        blocking(|| held_in(&h, &account)).as_deref(),
+        Some(to.as_str()),
+        "the record's row names the target"
+    );
+    assert_eq!(
+        blocking(|| account_causes(&h, &account)),
+        ["first-placement", "AccountMoved"],
+        "switched once"
+    );
+    blocking(move || drop(h));
+}
+
 /// Rows part 5b's handover claimed the sweep of closes never opened
 /// (`finish_opens`) opens a close whose switch was not made without
 /// switching it. The ruling (DL 2026-12-20, item 4 Q2) has it reproduced

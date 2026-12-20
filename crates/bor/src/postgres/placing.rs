@@ -52,16 +52,46 @@ impl PostgresStore {
     /// its close in `from` and before its open in `to` (M2 4.2's last
     /// paragraph; DL 2026-12-20, 4e option B), at this member's seat as
     /// held now: won only by the holder of the seat of the writer group
-    /// `from` is in. Nothing where no record is wired. A partition another
-    /// group writes is handed to that group, as its close was. A row the
-    /// record holds in `to` already is a move switched before (its open's
-    /// answer lost): nothing more is written. A record that does not answer
+    /// `from` is in. Nothing where no record is wired. The record's row is
+    /// read first (DL 2026-12-20, item 4 Q2), and is the target-side check
+    /// before an open handed on: a row in `to` is the switch made (by the
+    /// source's writer, or before an answer was lost), and the open goes
+    /// ahead with nothing more written; a row in `from` is switched here
+    /// where this member writes `from`, and handed to the group that does
+    /// otherwise, as its close was -- never switched at another group's
+    /// seat; a row in neither, or none, is refused, named, and nothing
+    /// opened: it is left for a person. A record that does not answer
     /// refuses, naming the control database, and the move's open is not
     /// made by it.
     pub(crate) fn switched_in_record(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
         let Some(placing) = self.placing.get() else {
             return Ok(());
         };
+        let not_switched = |words: String| {
+            StoreError::Unavailable(format!(
+                "account {account_id}'s move from {from} to {to} is not switched in the record: \
+                 {words}: ask again"
+            ))
+        };
+        match self.recorded(account_id)? {
+            Some(Some(held)) if held == to => return Ok(()),
+            Some(Some(held)) if held == from => {}
+            held => {
+                let holds = match held.flatten() {
+                    Some(partition) => format!("the record holds it in {partition}"),
+                    None => "the record holds no row of it".to_string(),
+                };
+                tracing::warn!(
+                    account_id,
+                    from,
+                    to,
+                    holds,
+                    "an account's move is left for a person: the record names neither of its \
+                     partitions, and it is not opened"
+                );
+                return Err(not_switched(format!("{holds}, neither {from} nor {to}")));
+            }
+        }
         if !self.groups.owns(from) {
             let group = self.groups.owner(from);
             meridian_bus::owners::hand_to_named(group);
@@ -70,12 +100,6 @@ impl PostgresStore {
                 partition: from.to_string(),
             });
         }
-        let not_switched = |words: String| {
-            StoreError::Unavailable(format!(
-                "account {account_id}'s move from {from} to {to} is not switched in the record: \
-                 {words}: ask again"
-            ))
-        };
         let holder = (placing.seated)().ok_or_else(|| {
             not_switched(format!(
                 "this member holds no seat of {from}'s writer group in it"
