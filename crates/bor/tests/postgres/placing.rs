@@ -305,3 +305,122 @@ fn a_database_an_account_plays_no_part_in_refuses_none_of_its_writes() {
 }
 
 // ---- Rows part 4c-v -------------------------------------------------------
+
+/// DL 2026-12-20, 4e option B (M2 4.2's last paragraph, 4.5: "the
+/// record's row decides"): an account's move switches its row in the
+/// record after its close and before its open, by the source group's seat
+/// holder: the row names the target after the move. A move aborted before
+/// its close writes nothing to the record, and the row names the source.
+/// Before, a move changed the book's rows alone and the record's row named
+/// the account's first partition for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_accounts_move_switches_its_row_in_the_record_and_an_abort_leaves_it() {
+    use meridian_bor::decide::Context;
+    use meridian_bor::moves::move_account_with;
+    use meridian_changes::moves::Settings;
+    use meridian_domain::v1::MoveAccountRequest;
+    let (url, migrated) = blocking(isolated);
+    let (_broker, [(zero, zero_store), (_one, _one_store)], _mover) =
+        blocking(|| two_members(&url));
+    let record = blocking(|| record_of("bor_account_switch", 2));
+    let open = opener(&record);
+    let seat = meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 2,
+    };
+    let token =
+        blocking(|| meridian_changes::seat::take(&*open, &seat, "bor-0", "a test's writer"))
+            .unwrap();
+    let holder = meridian_changes::assignment::Mover {
+        holder: "bor-0".into(),
+        seat: token,
+    };
+    zero_store.places_through_record(Arc::clone(&open), Arc::new(move || Some(holder.clone())));
+    let zeros: Vec<String> = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .filter(|p| meridian_changes::groups::owner(p, 2) == 0)
+        .collect();
+    let (from, target) = (zeros[0].clone(), zeros[1].clone());
+    let account = account_for(&from);
+    blocking(|| zero_store.place_first(&account, &account)).unwrap();
+    open_balance(&zero, &account).await;
+    let request = MoveAccountRequest {
+        account_id: account.clone(),
+        target_partition: target.clone(),
+        reason: "the record's row decides".into(),
+        idempotency_key: String::new(),
+    };
+    let context = |n: i64| Context {
+        acting_for: PERSON.into(),
+        received_at_ns: 1_000 + n,
+        ..Default::default()
+    };
+    // Aborted for its digest, before its close: nothing in the record.
+    let dir = std::env::temp_dir().join(unique("aswitch"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let digest = dir.join("digest");
+    std::fs::write(&digest, "").unwrap();
+    let differs = Settings {
+        switch: std::time::Duration::from_secs(1),
+        digest_file: Some(digest),
+        ..Default::default()
+    };
+    let changes = |record: &Scratch| -> i64 {
+        postgres::Client::connect(record, postgres::NoTls)
+            .unwrap()
+            .query_one("SELECT last_sequence FROM ownership_change_head", &[])
+            .unwrap()
+            .get(0)
+    };
+    let before = blocking(|| changes(&record));
+    blocking(|| move_account_with(&zero, zero_store.as_ref(), &context(1), &request, &differs))
+        .expect_err("aborted for its digest");
+    assert_eq!(
+        blocking(|| recorded(&record, &account)).as_deref(),
+        Some(from.as_str()),
+        "the row names the source after an abort"
+    );
+    assert_eq!(blocking(|| changes(&record)), before, "nothing written");
+    // Moved: the row names the target, switched once.
+    let moved = blocking(|| {
+        move_account_with(
+            &zero,
+            zero_store.as_ref(),
+            &context(2),
+            &request,
+            &Settings {
+                switch: std::time::Duration::from_secs(2),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    assert_eq!(moved.to_partition, target);
+    assert_eq!(
+        blocking(|| recorded(&record, &account)).as_deref(),
+        Some(target.as_str()),
+        "the row names the target after the switch"
+    );
+    let causes: Vec<String> = blocking(|| {
+        postgres::Client::connect(&record, postgres::NoTls)
+            .unwrap()
+            .query(
+                "SELECT cause FROM ownership_change WHERE what = $1 ORDER BY sequence",
+                &[&format!("account:{account}")],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect()
+    });
+    assert_eq!(causes, vec!["first-placement", "AccountMoved"]);
+    std::fs::remove_file(dir.join("digest")).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    blocking(move || drop((zero, zero_store, _one, _one_store, migrated, record)));
+}
+
+/// An opening balance for `account`, recorded through `bus`.
+async fn open_balance(bus: &Bus, account: &str) {
+    super::open(bus, account, "INS-AAPL").await;
+}

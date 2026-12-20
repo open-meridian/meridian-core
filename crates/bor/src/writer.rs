@@ -369,6 +369,10 @@ impl Store for Writer {
         self.inner.settle_move(account_id)
     }
 
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+        self.inner.switch_account(account_id, from, to)
+    }
+
     fn group_of_partition(&self, partition: &str) -> u32 {
         self.inner.group_of_partition(partition)
     }

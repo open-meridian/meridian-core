@@ -535,6 +535,14 @@ pub fn move_account_with(
     // The open, in the new partition: handed to its writer where another
     // group writes it.
     let key = open_key(account, &closed.from_partition, closed.closing_sequence);
+    // Its row switched in the ownership record first, by the source's
+    // writer, after the close (DL 2026-12-20, 4e option B; M2 4.2's last
+    // paragraph): never for a close opened already -- a re-sent request
+    // after the account moved on and back would move the record's row
+    // again.
+    if !journal.iter().any(|entry| entry.idempotency_key == key) {
+        store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
+    }
     // The open is its own entry, not the request's: the close carries the
     // request's message ID, and the book holds a message once (its unique
     // book_entry_message). Within one database the open under the same ID

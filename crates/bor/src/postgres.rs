@@ -3531,6 +3531,10 @@ impl Store for PostgresStore {
         found
     }
 
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+        self.switched_in_record(account_id, from, to)
+    }
+
     fn place_first(&self, account_id: &str, key: &str) -> Result<String> {
         // In the record first, where it is wired (M2 4.5): its answer, the
         // first placement's, is the partition.

@@ -837,6 +837,12 @@ impl Store for Spread {
         to.warm_account_from(from, account_id).map(Some)
     }
 
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+        // Through the record, with this member's seat: each database's
+        // store holds the same handle.
+        self.own().switch_account(account_id, from, to)
+    }
+
     fn settle_move(&self, account_id: &str) -> Result<()> {
         // Its database: where its row names a partition placed in the
         // database holding that row, and holds its open.

@@ -20,7 +20,6 @@ use crate::partition_moves::OpenRecord;
 /// through, and its own seat in it as held at each ask.
 pub(super) struct Placing {
     open: Arc<OpenRecord>,
-    #[allow(dead_code)]
     seated: Arc<Seated>,
 }
 
@@ -47,6 +46,51 @@ impl PostgresStore {
         };
         let mut client = (placing.open)().map_err(|failed| placed_not(silent(&failed)))?;
         meridian_changes::account::place(&mut client, account_id, partition).map_err(placed_not)
+    }
+
+    /// `account_id`'s row moved in the record from `from` to `to`, after
+    /// its close in `from` and before its open in `to` (M2 4.2's last
+    /// paragraph; DL 2026-12-20, 4e option B), at this member's seat as
+    /// held now: won only by the holder of the seat of the writer group
+    /// `from` is in. Nothing where no record is wired. A partition another
+    /// group writes is handed to that group, as its close was. A row the
+    /// record holds in `to` already is a move switched before (its open's
+    /// answer lost): nothing more is written. A record that does not answer
+    /// refuses, naming the control database, and the move's open is not
+    /// made by it.
+    pub(crate) fn switched_in_record(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(());
+        };
+        if !self.groups.owns(from) {
+            let group = self.groups.owner(from);
+            meridian_bus::owners::hand_to_named(group);
+            return Err(StoreError::NotOwned {
+                group,
+                partition: from.to_string(),
+            });
+        }
+        let not_switched = |words: String| {
+            StoreError::Unavailable(format!(
+                "account {account_id}'s move from {from} to {to} is not switched in the record: \
+                 {words}: ask again"
+            ))
+        };
+        let holder = (placing.seated)().ok_or_else(|| {
+            not_switched(format!(
+                "this member holds no seat of {from}'s writer group in it"
+            ))
+        })?;
+        match meridian_changes::account::move_to(&*placing.open, account_id, from, to, &holder) {
+            Ok(_) => Ok(()),
+            Err(meridian_changes::assignment::NotSet::Refused(words)) => {
+                match self.recorded(account_id)? {
+                    Some(Some(held)) if held == to => Ok(()),
+                    _ => Err(not_switched(words)),
+                }
+            }
+            Err(failed) => Err(not_switched(failed.to_string())),
+        }
     }
 
     /// The partition the record holds `account_id` in, read on this
