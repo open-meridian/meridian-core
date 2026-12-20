@@ -119,6 +119,30 @@ impl Books {
         }
     }
 
+    /// A book a commit decided, under its head's lock (M2 3.3, the
+    /// held-state check, both directions; T8): it is held in place of the
+    /// copy held before, behind it or not. A copy held further on is kept
+    /// only where it holds this commit's entry -- a later commit of the
+    /// same history, put first. One that does not is a history the
+    /// database no longer holds (a store database that lost a tail), or one
+    /// it cannot tell from it: nothing is held, and the next read is the
+    /// record's, never folded forward over it.
+    pub(crate) fn put_decided(&mut self, book: Book, bound: usize) {
+        let ahead = self.held.get(&book.account_id).is_some_and(|(held, _, _)| {
+            reached(held) > reached(&book)
+                && !book.entries.last().is_some_and(|last| {
+                    held.entries
+                        .iter()
+                        .any(|entry| entry.entry_id == last.entry_id)
+                })
+        });
+        if ahead {
+            self.forget(&book.account_id);
+            return;
+        }
+        self.put(book, bound);
+    }
+
     pub(crate) fn get(&mut self, account: &str) -> Option<Book> {
         let (book, _, used) = self.held.get(account)?;
         let (book, used) = (book.clone(), *used);
@@ -315,7 +339,7 @@ impl Store for Writer {
             if crate::journal::closes(&decided.entry).is_some() {
                 self.books().forget(account_id);
             } else {
-                self.books().put(decided.book.clone(), self.bound);
+                self.books().put_decided(decided.book.clone(), self.bound);
             }
             if self.batched {
                 return Ok(acted);
