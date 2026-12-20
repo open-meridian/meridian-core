@@ -726,3 +726,189 @@ fn a_target_left_let_go_is_opened_from_its_source_never_from_a_stale_pointer_at_
     );
     assert_eq!(now(&record, &dataset), row, "the record unchanged");
 }
+
+/// The record's generation raised, as a control database's new timeline
+/// raises it: the generation after.
+fn raised(record: &Scratch) -> u32 {
+    let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    let g = meridian_changes::generation::generation(&mut client).unwrap();
+    let raised = meridian_changes::generation::call(
+        &mut client,
+        meridian_changes::generation::CONTROL_TIMELINE,
+        None,
+        g,
+        g + 1,
+    );
+    assert_eq!(raised, meridian_changes::generation::Raise::Won(g + 1));
+    g + 1
+}
+
+/// The databases among `urls` whose row of `partition` is open.
+fn open_in(urls: &[Scratch], partition: &str) -> Vec<usize> {
+    (0..urls.len())
+        .filter(|d| {
+            postgres::Client::connect(&urls[*d], postgres::NoTls)
+                .unwrap()
+                .query_opt(
+                    "SELECT 1 FROM lake_partition WHERE dataset = $1 AND state = 'open'",
+                    &[&partition],
+                )
+                .unwrap()
+                .is_some()
+        })
+        .collect()
+}
+
+/// `a`'s dataset moved to group 1, from database 0 to database 1, by the
+/// mover of `record`, deposed under its switch -- its seat taken by `by`
+/// once the source let go: the source let go and the copy made and let go,
+/// the record left `moving`. Answers the source's row as it let go.
+fn deposed_across(a: &Across, record: &Scratch, by: &str) -> meridian_lake::postgres::RangeTip {
+    use meridian_changes::moves::points;
+    let partition = a.dataset.clone();
+    let first = a.mover().through_record(opener(record), mover_of(record));
+    let (deposing, by) = (record.clone(), by.to_string());
+    points::arm(
+        "lake.switch.committed",
+        &partition,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            let seat = Seat {
+                store: "lake".into(),
+                writer_group: 0,
+                writer_groups: 2,
+            };
+            meridian_changes::seat::take(&*opener(&deposing), &seat, &by, "a later mover")
+                .map(|_| ())
+                .map_err(|refused| format!("{refused:?}"))
+        }),
+    );
+    let ran = first.run(&partition, 1, &Asked::default());
+    points::disarm("lake.switch.committed", &partition);
+    assert!(ran.is_err(), "its switch refused: {ran:?}");
+    assert_eq!(now(record, &partition).moving_to, Some((1, 1)));
+    let source = a.zeros[0]
+        .range_tip(&partition)
+        .unwrap()
+        .expect("the source's row");
+    assert!(source.let_go, "the source let go: {source:?}");
+    assert_eq!(
+        range_row(&a.urls[1], &partition).3,
+        "let-go",
+        "the copy let go"
+    );
+    source
+}
+
+/// The DL 2026-12-19 M2 batch 1219b item 1 interleaving (a lost abort
+/// beside a finished move), for a lake range: a move between databases let
+/// its source go and was not switched; a generation raise later, the next
+/// holder of the mover's seat finishes it, and the source's member then
+/// opens it again on an abort the record lost. The finishing side fences
+/// the source's row in its database first, at the new generation, so the
+/// straggler's reopen under its old token is refused: one row open, the
+/// target's. Before, nobody fenced the source: the straggler opened it
+/// beside the target's, two rows open.
+#[test]
+fn a_ranges_move_finished_at_a_later_generation_fences_its_source_before_the_target_opens() {
+    let a = across("lake-fence", false);
+    let partition = a.dataset.clone();
+    let record = record_of("lake_fence_record", &partition, 2, (0, 0));
+    deposed_across(&a, &record, "lake-0-next");
+    let (_, epoch, generation, _) = range_row(&a.urls[0], &partition);
+    let straggler = meridian_changes::token::Token {
+        generation: generation as u32,
+        epoch: epoch as u64,
+    };
+    let g = raised(&record);
+    let third = a
+        .mover()
+        .through_record(opener(&record), taken_by(&record, "lake-0-third"));
+    let ended = third.finish_or_undo();
+    assert!(
+        matches!(ended.as_slice(), [Ended::Moved(moved)] if moved.partition == partition),
+        "finished at the later generation: {ended:?}"
+    );
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (1, Some(1), None)
+    );
+    // The straggler: the source's member opens it again under its old token.
+    let reopened = a.zeros[0].reopen_let_go(&partition, 0, straggler);
+    assert_eq!(
+        open_in(&a.urls, &partition),
+        [1],
+        "one row open, the target's: {reopened:?}"
+    );
+    let (_, epoch, generation, state) = range_row(&a.urls[0], &partition);
+    assert_eq!(
+        (generation as u32, epoch, state.as_str()),
+        (g, 0, "let-go"),
+        "the source fenced at the later generation, still let go"
+    );
+}
+
+/// DL 2026-12-19, M2 batch 1219b item 1, the undo's side, and `open_under`'s
+/// compare (3.3, lower): a lake range's move between databases left
+/// `moving` after its source let go, undone at a later generation -- its
+/// target's group past the count -- has its copy's row fenced at the new
+/// generation before the source opens again, and a straggler's open of the
+/// copy under a switch's token of the earlier generation is refused as
+/// fenced: one row open, the source's. Before, `open_under` compared
+/// nothing: the straggler's open landed beside the source's, two rows open.
+#[test]
+fn a_ranges_move_undone_at_a_later_generation_refuses_a_straggler_open_under_an_older_token() {
+    let a = across("lake-fence-undo", false);
+    let partition = a.dataset.clone();
+    let record = record_of("lake_fence_undo_record", &partition, 2, (0, 0));
+    let source = deposed_across(&a, &record, "lake-0-next");
+    let moving = now(&record, &partition);
+    let g = raised(&record);
+    let one = Mover::new(
+        a.zeros.clone(),
+        Groups::new(0, 1).unwrap(),
+        Settings {
+            switch: std::time::Duration::from_secs(5),
+            ..Default::default()
+        },
+        Arc::new(SystemClock),
+    )
+    .through_record(opener(&record), taken_by(&record, "lake-0-after"));
+    assert!(one.finish_or_undo().is_empty(), "undone, nothing moved");
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (0, Some(0), None),
+        "undone"
+    );
+    let (_, _, generation, state) = range_row(&a.urls[1], &partition);
+    assert_eq!(
+        (generation as u32, state.as_str()),
+        (g, "let-go"),
+        "the copy at the later generation, still let go"
+    );
+    assert_eq!(open_in(&a.urls, &partition), [0], "the source open again");
+    // The straggler: the target's open under a switch's token of the
+    // earlier generation, the record's switch since lost.
+    let straggler = meridian_changes::token::Token {
+        generation: moving.token.generation,
+        epoch: moving.token.epoch + 1,
+    };
+    let opened = a.zeros[1].open_under(
+        &a.zeros[0],
+        &partition,
+        source.head,
+        1,
+        None,
+        Some(straggler),
+    );
+    assert!(
+        matches!(opened, Err(meridian_lake::store::StoreError::Fenced(_))),
+        "refused as fenced: {opened:?}"
+    );
+    assert_eq!(
+        open_in(&a.urls, &partition),
+        [0],
+        "one row open, the source's"
+    );
+}

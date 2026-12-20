@@ -422,7 +422,18 @@ impl Mover {
             );
             return Ok(None);
         }
+        // A move between databases finished or undone under a later
+        // generation: the other side's row fenced first (DL 2026-12-19, M2
+        // batch 1219b item 1).
+        let across = !Arc::ptr_eq(source, to);
+        let generation = Self::seated(seated)
+            .map_err(StoreError::Unavailable)?
+            .seat
+            .generation;
         if target >= self.groups.count() {
+            if across {
+                self.fence_other(partition, to, target, source, generation)?;
+            }
             self.undo_let_go(
                 partition,
                 read,
@@ -433,12 +444,20 @@ impl Mover {
         }
         // The switch run again from the record: the source's row read under
         // its lock, the target's database copied on to its close and the
-        // digests compared, the record's switch, the open under its token.
+        // digests compared, the source's row in its database fenced where
+        // that is another (never before: an abort after reopens it), the
+        // record's switch, the open under its token.
         let intended = Intended {
             item: item.clone(),
             moving: read.clone(),
         };
-        let switch = || self.switch_record(&intended);
+        let switch = || {
+            if across {
+                self.fence_other(partition, source, read.writer_group, to, generation)
+                    .map_err(|failed| failed.to_string())?;
+            }
+            self.switch_record(&intended)
+        };
         let ended = self.warm_and_switch(
             partition,
             target,
@@ -460,6 +479,9 @@ impl Mover {
                 Ok(Some(ended))
             }
             Ended::Aborted(..) => {
+                if across {
+                    self.fence_other(partition, to, target, source, generation)?;
+                }
                 self.undo_let_go(
                     partition,
                     read,
@@ -494,6 +516,42 @@ impl Mover {
                 ..read.clone()
             },
         )
+    }
+
+    /// `partition`'s row in `other`, the move's other database, fenced
+    /// before `opener` opens it, where the move is finished or undone under
+    /// a generation above the one held there (DL 2026-12-19, M2 batch 1219b
+    /// item 1; normal moves change nothing): a let-go row raised to
+    /// `(generation, 0)`, its state unchanged, and the open goes on. An open
+    /// row naming `named` -- opened from a change the record lost -- is
+    /// fenced the same way, and the range is named and opened nowhere;
+    /// `other` silent, the open waits for it. Either way the opener holds
+    /// the range unserved, naming why, and the move stays as the record
+    /// holds it.
+    fn fence_other(
+        &self,
+        partition: &str,
+        other: &PostgresStore,
+        named: u32,
+        opener: &PostgresStore,
+        generation: u32,
+    ) -> Result<()> {
+        let d = other.database_number();
+        let why = match other.fence_head(partition, generation, named) {
+            Ok(None) | Ok(Some(false)) => return Ok(()),
+            Ok(Some(true)) => format!(
+                "its row in lake database {d} is open beside its move's, opened from a change \
+                 the record lost: fenced there, and opened nowhere until it is reconciled"
+            ),
+            Err(failed) => format!(
+                "lake database {d} did not answer the fence of its row there, which its open \
+                 waits for: {failed}"
+            ),
+        };
+        let words = meridian_changes::not_served(partition, &why);
+        opener.hold_one(partition, words.clone());
+        tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
+        Err(StoreError::Unavailable(words))
     }
 
     /// `partition`'s row let go in the database its `row` names, opened
@@ -589,8 +647,22 @@ impl Mover {
         if group >= self.groups.count() {
             return Ok(());
         }
+        // Its source's row in another database fenced before the open, where
+        // this mover's generation is above it (DL 2026-12-19, M2 batch 1219b
+        // item 1).
+        let (_, seated) = self.record.as_ref().expect("moves through the record");
+        let generation = Self::seated(seated)
+            .map_err(StoreError::Unavailable)?
+            .seat
+            .generation;
         let token = row.token;
-        let switch = move || -> std::result::Result<_, String> { Ok(token) };
+        let switch = move || -> std::result::Result<_, String> {
+            if !Arc::ptr_eq(source, here) {
+                self.fence_other(partition, source, from, here, generation)
+                    .map_err(|failed| failed.to_string())?;
+            }
+            Ok(token)
+        };
         match self.warm_and_switch(
             partition,
             group,

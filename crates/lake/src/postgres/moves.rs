@@ -1390,6 +1390,25 @@ impl PostgresStore {
         } else {
             "open"
         };
+        // Never brought down (3.3, lower): opened under a token below the
+        // row held here -- fenced by a later generation's finish or undo --
+        // refused as fenced, nothing changed; a pointer keeps a fence's
+        // later generation, where the copied row's is earlier.
+        let held = tx
+            .query_opt(
+                "SELECT generation, epoch FROM lake_partition WHERE dataset = $1 FOR UPDATE",
+                &[&partition],
+            )
+            .map_err(unavailable)?
+            .map(|row| meridian_changes::token::Token {
+                generation: u32::try_from(row.get::<_, i32>(0)).unwrap_or_default(),
+                epoch: row.get::<_, i64>(1).max(0) as u64,
+            });
+        if let (Some(head), Some(mine), false) = (held, token, let_go) {
+            if head > mine {
+                return Err(meridian_changes::Fenced { mine, head }.into());
+            }
+        }
         tx.batch_execute(
             "DELETE FROM lake_partition WHERE dataset IN (SELECT dataset FROM moving_range);
              INSERT INTO lake_partition SELECT * FROM moving_range;",
@@ -1409,6 +1428,18 @@ impl PostgresStore {
             ],
         )
         .map_err(unavailable)?;
+        if let (Some(head), true) = (held, let_go) {
+            tx.execute(
+                "UPDATE lake_partition SET generation = $2, epoch = $3
+                  WHERE dataset = $1 AND generation < $2",
+                &[
+                    &partition,
+                    &i32::try_from(head.generation).unwrap_or(i32::MAX),
+                    &(head.epoch as i64),
+                ],
+            )
+            .map_err(unavailable)?;
+        }
         if let Some((key, at, identity)) = taken_back {
             take_back(&mut tx, key, at)?;
             // Where the source stood, kept with the range (`taken_from`), in
