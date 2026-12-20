@@ -1051,11 +1051,11 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
 
 /// Writer group `group`'s raise of a plugin shard's epoch (step 3d,
 /// checkpoint 5, item 32): asked by the lake's control writer of every
-/// group before it answers a take, on `platform.book.internal.raise-shard.
-/// {group}`; the epoch held after answered.
+/// group before it answers a take, addressed to the group (M5 4.3,
+/// `platform.book.internal.raise-shard.<sender>.g<n>`); its epoch answered.
 pub fn serve_shard_raises(bus: &Bus, store: Arc<dyn Store>, group: u32) {
-    let topic = meridian_changes::shard_fence::raise_topic("book", group);
-    bus.serve(&topic, move |envelope| {
+    use meridian_changes::shard_fence::{raise_owner, raise_topic};
+    bus.serve_for(&raise_topic("book"), &raise_owner(group), move |envelope| {
         let took: meridian_domain::v1::ShardTookOver =
             decode(&envelope, "meridian.v1.ShardTookOver")?;
         let epoch = store

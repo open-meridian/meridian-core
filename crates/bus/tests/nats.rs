@@ -1121,6 +1121,56 @@ async fn a_four_token_request_is_delivered_to_nobody() {
     );
 }
 
+/// M5 4.3: a store's shard raise takes the sender, its writer group
+/// addressed in the owner segment. The runtime's credential asks it as the
+/// lake on six tokens, and its five-token form, the group at the row's own
+/// tail, reaches nobody; a group's member hears its own group's raises.
+#[tokio::test]
+async fn a_shard_raise_is_asked_of_its_group_on_six_tokens_and_never_on_five() {
+    let runtime = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    for domain in ["lake", "book"] {
+        let row = format!("platform.{domain}.internal.raise-shard");
+        let (five, six) = (format!("{row}.1"), format!("{row}.lake.g1"));
+        assert_eq!(
+            carried(&[(&runtime, &five), (&runtime, &six)]).await,
+            [false, true],
+            "{domain}: the five-token raise carried, or the six-token one refused"
+        );
+        assert!(
+            hears_from(&runtime, &format!("{row}.*.g1"), &runtime, &six).await,
+            "{domain}: group 1's member was refused its own group's raises"
+        );
+    }
+}
+
+/// 4.2, 4.3: a row served to one owner alone is asked of that owner, never
+/// answered by the asker's own handler of another owner, and never served
+/// to `any`.
+#[tokio::test]
+async fn a_group_s_raise_is_answered_by_that_group_alone_never_the_askers_own() {
+    let row = topic("internal.raise-shard");
+    let answer =
+        |by: &'static str| move |_| -> meridian_bus::HandlerReply { Ok((by.to_string(), vec![])) };
+    let one = bus("raising-g1").await;
+    one.serve_for(&row, "g1", answer("g1"));
+    let asking = bus("raising-g0").await;
+    asking.serve_for(&row, "g0", answer("g0"));
+    settle().await;
+
+    let ask =
+        |owner: &'static str| asking.call_owner(&row, owner, "meridian.test.Took", vec![], None);
+    assert_eq!(ask("g1").await.expect("g1 is served").0, "g1");
+    assert_eq!(ask("g0").await.expect("g0 is served here").0, "g0");
+    let unserved = ask("g2").await.expect_err("nobody serves g2");
+    assert!(matches!(unserved, BusError::NoHandler(_)), "{unserved:?}");
+    let any = backend()
+        .await
+        .request_to(&row, "any", envelope("any"), Duration::from_secs(2))
+        .await
+        .expect_err("a group's raise is served to `any` by nobody");
+    assert!(matches!(any, BusError::NoHandler(_)), "{any:?}");
+}
+
 #[tokio::test]
 async fn the_lake_asks_the_list_of_replacements_on_the_runtimes_credential() {
     // Contract 32, row 27: the lake joins list-replacements' publishers, and

@@ -68,23 +68,26 @@ use std::sync::Mutex;
 /// The refusal's words (approved 2026-11-15).
 pub const WORDS: &str = "fenced: this shard's epoch is no longer the instance's";
 
-/// A store's writer group `group`'s ask to raise a shard's epoch (step 3d,
-/// checkpoint 5, item 32; core-internal): `domain` is `lake` or `book`. The
-/// lake's control writer asks each group's on its own, with the
-/// `ShardTookOver`, and answers a take only once every group has answered.
-pub fn raise_topic(domain: &str, group: u32) -> String {
-    format!("platform.{domain}.internal.raise-shard.{group}")
+/// A store's ask to raise a shard's epoch (step 3d, checkpoint 5, item 32;
+/// core-internal): `domain` is `lake` or `book`. The lake's control writer
+/// asks each writer group's on its own, addressed to [`raise_owner`] (M5
+/// 4.3: `…raise-shard.<sender>.g<n>`), with the `ShardTookOver`, and answers
+/// a take only once every group has answered.
+pub fn raise_topic(domain: &str) -> String {
+    format!("platform.{domain}.internal.raise-shard")
 }
 
-/// Whether `topic` is a writer group's ask to raise a shard's epoch.
+/// The owner a raise is addressed to and served for: writer group `group`
+/// (M5 4.2, `g<n>`), its member alone, never `any`.
+pub fn raise_owner(group: u32) -> String {
+    meridian_bus::routing::writer(group)
+}
+
+/// Whether `topic` is a store's ask to raise a shard's epoch.
 pub fn is_raise_topic(topic: &str) -> bool {
-    topic.rsplit_once('.').is_some_and(|(_, group)| {
-        group.parse::<u32>().is_ok_and(|group| {
-            ["lake", "book"]
-                .iter()
-                .any(|domain| raise_topic(domain, group) == topic)
-        })
-    })
+    ["lake", "book"]
+        .iter()
+        .any(|domain| raise_topic(domain) == topic)
 }
 
 /// How long the lake's control writer gives every writer group to confirm a
@@ -779,12 +782,14 @@ mod tests {
     }
 
     #[test]
-    fn a_raise_topic_is_a_store_s_and_a_group_s() {
-        assert!(is_raise_topic(&raise_topic("lake", 3)));
-        assert!(is_raise_topic(&raise_topic("book", 0)));
-        assert!(!is_raise_topic(&raise_topic("street", 0)));
+    fn a_raise_topic_is_a_store_s_and_its_owner_a_group_s() {
+        assert!(is_raise_topic(&raise_topic("lake")));
+        assert!(is_raise_topic(&raise_topic("book")));
+        assert!(!is_raise_topic(&raise_topic("street")));
         assert!(!is_raise_topic("platform.lake.internal.record"));
-        assert!(!is_raise_topic(&format!("{}x", raise_topic("lake", 1))));
+        assert!(!is_raise_topic("platform.lake.internal.raise-shard.1"));
+        assert!(meridian_bus::routing::takes_tail(&raise_topic("lake")));
+        assert_eq!(raise_owner(3), "g3");
     }
 
     #[test]

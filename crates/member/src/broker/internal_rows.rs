@@ -172,14 +172,13 @@ fn every_class_the_bundle_gives_internal_rows_is_granted_them() {
 }
 
 /// What a row grants in `direction`: a request row on its six tokens (M5
-/// 4.1, 4.3), published under `sender` to any owner and heard from any
-/// sender to any owner; every other row as it is.
+/// 4.1, 4.3), its own group token dropped where it had one, published under
+/// `sender` to any owner and heard from any sender to any owner; every other
+/// row as it is.
 fn granted_on(row: &tables::Internal, direction: &str, sender: &str) -> String {
-    match direction {
-        "publish" if meridian_bus::routing::takes_tail(row.topic) => {
-            format!("{}.{sender}.*", row.topic)
-        }
-        _ if meridian_bus::routing::takes_tail(row.topic) => format!("{}.*.*", row.topic),
+    match (direction, meridian_bus::routing::request_row(row.topic)) {
+        ("publish", Some(asked)) => format!("{asked}.{sender}.*"),
+        (_, Some(asked)) => format!("{asked}.*.*"),
         _ => row.topic.to_string(),
     }
 }

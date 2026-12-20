@@ -152,21 +152,21 @@ const DATASET: &str = "{dataset}";
 /// under `sender` alone -- the credential's own name, or for the runtime's
 /// shared credential each of its components' (Q2, condition 1) -- to any
 /// owner; heard from any sender, to any owner. Exact-length with `*`, never
-/// `>`. Every other row as it is.
+/// `>`. A row whose own last token addressed its writer group is granted
+/// without it, the owner segment carrying the group (4.3,
+/// [`meridian_bus::routing::request_row`]). Every other row as it is.
 fn sent_as(topic: String, sender: &str) -> String {
-    if meridian_bus::routing::takes_tail(&topic) {
-        format!("{topic}.{sender}.*")
-    } else {
-        topic
+    match meridian_bus::routing::request_row(&topic) {
+        Some(asked) => format!("{asked}.{sender}.*"),
+        None => topic,
     }
 }
 
 /// [`sent_as`]'s subscribe side: every sender, every owner.
 fn heard_from_any(topic: String) -> String {
-    if meridian_bus::routing::takes_tail(&topic) {
-        format!("{topic}.*.*")
-    } else {
-        topic
+    match meridian_bus::routing::request_row(&topic) {
+        Some(asked) => format!("{asked}.*.*"),
+        None => topic,
     }
 }
 

@@ -62,6 +62,74 @@ impl Bus {
         Ok(())
     }
 
+    /// Serve `topic` to requests addressed `owner` alone, never `any`
+    /// (4.2, 4.3): a row whose owner segment names one writer group, as a
+    /// store's shard raise does. Several owners' handlers of one topic may
+    /// stand in one process, each answering its own.
+    pub fn serve_for<F>(&self, topic: &str, owner: &str, handler: F)
+    where
+        F: Fn(Envelope) -> crate::HandlerReply + Send + Sync + 'static,
+    {
+        if self.declines(topic) {
+            return;
+        }
+        let handler = self.held_to_read_after(topic, Arc::new(handler));
+        let handler = self.routed(topic, handler);
+        let handler = self.refused_once_fenced(topic, handler);
+        self.handlers
+            .write()
+            .expect("handler lock poisoned")
+            .insert(served_here(topic, Some(owner)), Arc::clone(&handler));
+        self.backend_for(topic)
+            .serve_owner(topic, &self.instance_id, owner, handler);
+    }
+
+    /// Ask `topic` of `owner` itself, as [`Bus::call`] does otherwise:
+    /// answered here only where this process serves that owner
+    /// ([`Bus::serve_for`]), else on the request's six tokens to whoever
+    /// does (4.1, 4.2).
+    pub async fn call_owner(
+        &self,
+        topic: &str,
+        owner: &str,
+        payload_type: &str,
+        payload: Vec<u8>,
+        timeout: Option<Duration>,
+    ) -> crate::Result<(String, Vec<u8>)> {
+        if !routing::is_owner(owner) {
+            return Err(BusError::NotPublishable(format!("{topic} to {owner:?}")));
+        }
+        let stamp = super::Stamp::default();
+        self.asked(
+            topic,
+            Some(owner),
+            payload_type,
+            payload,
+            None,
+            timeout,
+            &stamp,
+        )
+        .await
+    }
+
+    /// A request nobody here serves, asked of whoever does: of `owner`
+    /// itself where one is named, else by the map ([`Bus::ask_owner`]).
+    pub(super) async fn ask_elsewhere(
+        &self,
+        topic: &str,
+        owner: Option<&str>,
+        envelope: Envelope,
+        timeout: Duration,
+    ) -> crate::Result<Envelope> {
+        match owner {
+            Some(owner) => {
+                let backend = Arc::clone(self.backend_for(topic));
+                backend.request_to(topic, owner, envelope, timeout).await
+            }
+            None => self.ask_owner(topic, envelope, timeout).await,
+        }
+    }
+
     /// Stop serving requests addressed `owner`, first, before what was
     /// delivered is answered (M5 5.5: letting a seat go is a drain).
     pub fn leave_owner(&self, owner: &str) {
@@ -231,6 +299,16 @@ fn stamped(envelope: &Envelope, to: &Address) -> Envelope {
         meta.routed_tokens.push(routed.clone());
     }
     envelope
+}
+
+/// The key a handler of `topic` is held under here: its topic, or where it
+/// is served to one owner alone ([`Bus::serve_for`]) the subject it is
+/// served on for that owner.
+pub(super) fn served_here(topic: &str, owner: Option<&str>) -> String {
+    owner.map_or_else(
+        || topic.to_string(),
+        |owner| routing::served_subject(topic, owner),
+    )
 }
 
 #[cfg(test)]

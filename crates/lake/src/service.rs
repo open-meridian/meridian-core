@@ -6231,11 +6231,18 @@ impl Lake {
     }
 
     /// Every lake and book writer group asked to raise `took`'s shard to its
-    /// epoch, each on its own topic, those not yet confirmed asked again,
-    /// within [`meridian_changes::shard_fence::CONFIRM_WITHIN`].
+    /// epoch, each addressed to its own group (M5 4.3), those not yet
+    /// confirmed asked again, within
+    /// [`meridian_changes::shard_fence::CONFIRM_WITHIN`].
     fn confirm_shard(&self, took: &meridian_domain::v1::ShardTookOver) -> Result<(), String> {
-        use meridian_changes::shard_fence::{raise_topic, ASK_EACH, CONFIRM_WITHIN};
-        let unconfirmed = |groups: &[String], why: &str| {
+        use meridian_bus::routing::served_subject;
+        use meridian_changes::shard_fence::{raise_owner, raise_topic, ASK_EACH, CONFIRM_WITHIN};
+        // Each group named as the subject it serves: every sender, its owner.
+        let unconfirmed = |groups: &[(String, String)], why: &str| {
+            let groups: Vec<String> = groups
+                .iter()
+                .map(|(topic, owner)| served_subject(topic, owner))
+                .collect();
             refusal_with_status(
                 RefusalStatus::Unavailable,
                 &[],
@@ -6248,12 +6255,10 @@ impl Lake {
                 ),
             )
         };
-        let mut asking: Vec<String> = (0..self.groups.count())
-            .map(|group| raise_topic("lake", group))
-            .chain(
-                (0..self.book_groups.load(std::sync::atomic::Ordering::SeqCst))
-                    .map(|group| raise_topic("book", group)),
-            )
+        let book_groups = self.book_groups.load(std::sync::atomic::Ordering::SeqCst);
+        let mut asking: Vec<(String, String)> = (0..self.groups.count())
+            .map(|group| (raise_topic("lake"), raise_owner(group)))
+            .chain((0..book_groups).map(|group| (raise_topic("book"), raise_owner(group))))
             .collect();
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|_| unconfirmed(&asking, "this member has no runtime to ask with"))?;
@@ -6263,15 +6268,16 @@ impl Lake {
         loop {
             let asked = handle.block_on(async {
                 let mut asks = tokio::task::JoinSet::new();
-                for (at, topic) in asking.iter().enumerate() {
-                    let (bus, topic, body) = (Arc::clone(&self.bus), topic.clone(), body.clone());
+                for (at, (topic, owner)) in asking.iter().enumerate() {
+                    let (bus, body) = (Arc::clone(&self.bus), body.clone());
+                    let (topic, owner) = (topic.clone(), owner.clone());
                     asks.spawn(async move {
                         let answer = bus
-                            .call(
+                            .call_owner(
                                 &topic,
+                                &owner,
                                 "meridian.v1.ShardTookOver",
                                 body,
-                                None,
                                 Some(ASK_EACH),
                             )
                             .await
@@ -6305,7 +6311,7 @@ impl Lake {
                 .into_iter()
                 .enumerate()
                 .filter(|(at, _)| !confirmed.contains(at))
-                .map(|(_, topic)| topic)
+                .map(|(_, asked)| asked)
                 .collect();
             if asking.is_empty() {
                 return Ok(());
@@ -8744,9 +8750,10 @@ pub fn serve_grouped(
     // This writer group's raise of a shard's epoch, which the control
     // writer asks of every group before it answers a take.
     {
+        use meridian_changes::shard_fence::{raise_owner, raise_topic};
         let raising = Arc::clone(&lake);
-        let topic = meridian_changes::shard_fence::raise_topic("lake", lake.groups.mine());
-        bus.serve(&topic, move |envelope| {
+        let owner = raise_owner(lake.groups.mine());
+        bus.serve_for(&raise_topic("lake"), &owner, move |envelope| {
             let took: meridian_domain::v1::ShardTookOver =
                 decode(&envelope, "meridian.v1.ShardTookOver")?;
             let raised = raising.raise_shard(took)?;

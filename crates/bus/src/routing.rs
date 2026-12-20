@@ -67,14 +67,20 @@ pub fn is_sender(segment: &str) -> bool {
 }
 
 /// The internal request rows that take both tail tokens (4.3): a store's
-/// change-log read, and until part 4 deletes them the hand-on rows.
-const INTERNAL_REQUESTS: [&str; 4] = ["read-changes", "command", "record", "read-from-writer"];
+/// change-log read, a store's shard raise, and until part 4 deletes them
+/// the hand-on rows.
+const INTERNAL_REQUESTS: [&str; 5] = [
+    "read-changes",
+    "raise-shard",
+    "command",
+    "record",
+    "read-from-writer",
+];
 
 /// Whether a request on `topic` takes the tail (4.1, 4.3): a command or a
 /// query, `platform.<domain>.<kind>.<action>`, and the internal request
 /// rows that take both segments. Every other row keeps its subject as it is
-/// (an event; `raise-shard.{group}` and `standing.{member}` until their
-/// part).
+/// (an event; `standing.{member}` until its part).
 pub fn takes_tail(topic: &str) -> bool {
     let segments: Vec<&str> = topic.split('.').collect();
     match segments.as_slice() {
@@ -82,6 +88,18 @@ pub fn takes_tail(topic: &str) -> bool {
         ["platform", _, "internal", action] => INTERNAL_REQUESTS.contains(action),
         _ => false,
     }
+}
+
+/// The topic a contract row's request is asked on, where it takes the tail
+/// (4.1, 4.3): the row itself, or the row less its own last token where
+/// that token addressed its writer group, now the owner segment
+/// (`raise-shard.{group}`, its table's `raise-shard.*`). None for a row
+/// that keeps its subject.
+pub fn request_row(row: &str) -> Option<&str> {
+    if takes_tail(row) {
+        return Some(row);
+    }
+    row.strip_suffix(".*").filter(|topic| takes_tail(topic))
 }
 
 /// The subject a request on `topic` is sent on: six tokens,
