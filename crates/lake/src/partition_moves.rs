@@ -614,6 +614,8 @@ impl Mover {
     /// naming the row's group whose own rows there reach that head (a move
     /// between databases, whose rows both name the target; never a stale
     /// pointer, which holds none of them). Any other row: left as it is.
+    /// Nothing opened where its row is open in another database (T22):
+    /// the range held unserved there and here, named.
     fn open_owed(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = self.database_named(partition, row.database)?;
         let Some(tip) = here.range_tip(partition)? else {
@@ -621,6 +623,31 @@ impl Mover {
         };
         if !tip.let_go || tip.closed {
             return Ok(());
+        }
+        // Its row open in another database: a mismatch the record does not
+        // settle (M2 4.7 step 5, T22: a lost `moving` commit, the record
+        // taken back to the source while the target opened). Held unserved
+        // on both sides, naming the two databases, never guessed; a
+        // database not read opens nothing this time.
+        let named = here.database_number();
+        for other in self.stores.iter().filter(|other| !Arc::ptr_eq(other, here)) {
+            if !other
+                .range_tip(partition)?
+                .is_some_and(|open| !open.let_go && !open.closed)
+            {
+                continue;
+            }
+            let words = meridian_changes::not_served(
+                partition,
+                &format!(
+                    "the record names lake database {named}, where its row is let go, and its \
+                     row is open in lake database {}: unserved until it is reconciled",
+                    other.database_number()
+                ),
+            );
+            other.hold_one(partition, words.clone());
+            here.hold_one(partition, words.clone());
+            return Err(StoreError::Unavailable(words));
         }
         // Unserved until it opens (M2 4.2 step 5).
         here.hold_moving(partition);
