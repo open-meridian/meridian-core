@@ -1260,6 +1260,24 @@ pub fn rebalance(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> V
     ended
 }
 
+/// The control group's sweep with one writer group, at start and each
+/// minute after: each move the record holds `moving` finished or undone
+/// from the record first, whatever the count of groups (M2 4.2, Crashes),
+/// each finished one journalled; then each account's move closed and never
+/// opened, opened (step 3d). With several groups, [`rebalance`] does both.
+/// Answers the moves it finished.
+pub fn sweep_one_group(bus: &meridian_bus::Bus, store: &dyn Store, mover: &Mover) -> Vec<Ended> {
+    let finished = mover.finish_or_undo();
+    if mover.journalling.is_none() {
+        for done in &finished {
+            journal(bus, store, done);
+        }
+    }
+    let before = mover.clock.now_ns() - 2 * mover.settings.switch.as_nanos() as i64;
+    crate::moves::finish_opens(bus, store, &mover.stores, &mover.settings, before);
+    finished
+}
+
 /// `partition` moved where the count now places it, or opened in its
 /// owner's home: its move's ending, or none where it stays.
 fn rebalance_one(mover: &Mover, partition: &str) -> Option<Result<Ended>> {

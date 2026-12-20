@@ -738,3 +738,46 @@ fn an_act_finding_no_head_makes_it_empty_at_its_own_database_under_its_generatio
     );
     assert_eq!(store.tip("P1").unwrap(), None, "no head made");
 }
+
+/// The control group's sweep with one writer group (rows part 4c-iv, item
+/// 5): a row the record holds `moving` -- its mover stopped after its
+/// source let go, then the count lowered to one -- is undone at the start,
+/// its target past the count: the record's abort, and the source opened
+/// again from its own chain. Before, with one group the sweep never read
+/// the record: the row stayed `moving` and the head let go.
+#[test]
+fn the_sweep_with_one_writer_group_undoes_a_move_left_moving() {
+    let (url, stores, record) = seated_book("bor_move_one_group");
+    let partition = group_zeros(&record, 0);
+    let first = mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    stopped_at(&first, "book.switch.let-go", &partition);
+    let bus = Bus::single(
+        "bor-move-one-group",
+        Arc::new(MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    );
+    let one = mover_over(
+        vec![Arc::clone(&stores[0])],
+        Groups::one(),
+        &record,
+        taken_by(&record, "bor-0-one"),
+    );
+    meridian_bor::partition_moves::sweep_one_group(&bus, stores[0].as_ref(), &one);
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (0, Some(0), None),
+        "undone: open under group 0"
+    );
+    let (group, epoch, generation, state) = head(&url, &partition);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (0, row.token.epoch, row.token.generation, "open"),
+        "the source opened again under the record's token"
+    );
+}

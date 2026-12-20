@@ -664,26 +664,21 @@ fn run() -> Result<(), String> {
             // partition its head names for another group than its owner at
             // the count now moved to it, one at a time, at start and each
             // minute after.
-            // One group: each account's move closed and never opened,
-            // opened, at start and each minute after (step 3d); with
-            // several, the rebalance below does it too.
+            // One group: each move the record holds `moving` finished or
+            // undone from the record, then each account's move closed and
+            // never opened, opened, at start and each minute after (M2 4.2,
+            // Crashes; step 3d); with several, the rebalance below does both.
             if !groups.several() {
-                let (bus, store, databases) =
-                    (bus.clone(), Arc::clone(&store), every_database.clone());
+                let (bus, store, mover) = (bus.clone(), Arc::clone(&store), Arc::clone(&mover));
                 meridian_member::background(async move {
                     loop {
-                        let (bus, store, databases) =
-                            (bus.clone(), Arc::clone(&store), databases.clone());
+                        let (bus, store, mover) =
+                            (bus.clone(), Arc::clone(&store), Arc::clone(&mover));
                         let _ = tokio::task::spawn_blocking(move || {
-                            let settings = meridian_bor::partition_moves::Settings::from_env();
-                            let before = meridian_clock::Clock::now_ns(clock().as_ref())
-                                - 2 * settings.switch.as_nanos() as i64;
-                            meridian_bor::moves::finish_opens(
+                            meridian_bor::partition_moves::sweep_one_group(
                                 &bus,
                                 store.as_ref(),
-                                &databases,
-                                &settings,
-                                before,
+                                &mover,
                             )
                         })
                         .await;
