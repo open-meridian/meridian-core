@@ -94,10 +94,16 @@ impl RecordsCache {
     }
 
     /// Hold `records`, read at `read_at_ns`: whether they differ from those
-    /// held before.
-    fn keep(&self, records: AccessRecords, read_at_ns: i64) -> bool {
+    /// held before, the conductor's stamp of when it read them aside (it
+    /// stamps every answer).
+    fn keep(&self, mut records: AccessRecords, read_at_ns: i64) -> bool {
         let mut held = self.held.lock().expect("records lock poisoned");
-        let differ = held.as_ref().is_none_or(|(before, _)| *before != records);
+        let differ = held.as_ref().is_none_or(|(before, _)| {
+            let stamped = std::mem::replace(&mut records.read_at_ns, before.read_at_ns);
+            let differ = *before != records;
+            records.read_at_ns = stamped;
+            differ
+        });
         *held = Some((records, read_at_ns));
         differ
     }
@@ -431,7 +437,7 @@ mod tests {
             let held = Arc::clone(&snapshot);
             bus.serve(ACCESS_RECORDS, move |_| {
                 let mut held = held.lock().unwrap();
-                let records = match &*held {
+                let mut records = match &*held {
                     Some((records, read_at)) if read_at.elapsed() < CONDUCTOR_FRESH_FOR => {
                         records.clone()
                     }
@@ -440,6 +446,9 @@ mod tests {
                         answering.lock().unwrap().clone()
                     }
                 };
+                // As the conductor does (meridian_config's service): each
+                // answer stamped with when it was read.
+                records.read_at_ns = meridian_clock::SystemClock.now_ns();
                 Ok(("meridian.v1.AccessRecords".into(), records.encode_to_vec()))
             });
             Conductor {
@@ -639,7 +648,9 @@ mod tests {
     /// access records as they were -- most of the store's commits change
     /// other configuration -- is not a read tried, so a response still open
     /// through a plugin's host is not checked again on each. A change that
-    /// alters them is. In the runtime's paused time.
+    /// alters them is. The conductor stamps each answer with when it was
+    /// read, so that stamp is not a difference (the re-review's N0). In the
+    /// runtime's paused time.
     #[tokio::test(start_paused = true)]
     async fn a_change_that_leaves_the_records_as_they_were_is_not_a_read_tried() {
         let backend = Arc::new(meridian_bus::MemoryBackend::new());
