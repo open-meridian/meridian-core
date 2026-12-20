@@ -243,9 +243,10 @@ async fn refresh_counting(
     // again at.
     let mut ticks: u64 = 0;
     let mut again: Option<u64> = None;
-    // Subscriptions ended with nothing heard between: the first made again
-    // at the next tick, any after it at the 30-second read, so one the
-    // broker keeps ending is not made, and read on, twice a second.
+    // Subscriptions ended with nothing heard between, nor a 30-second read
+    // held through: the first made again at the next tick, any after it at
+    // the 30-second read, so one the broker keeps ending is not made, and
+    // read on, twice a second.
     let mut ended: u32 = 0;
     // Announcements missed -- lost, or made while no subscription was
     // held -- and not read since: owed a read on each tick until one is
@@ -306,6 +307,12 @@ async fn refresh_counting(
                     }
                     None => false,
                     Some(subscription) => {
+                        if every_30_seconds {
+                            // Held since a tick before this read: the next
+                            // to end is the first again, in a quiet
+                            // deployment too.
+                            ended = 0;
+                        }
                         let now = lost(subscription);
                         let rose = now != losses;
                         losses = now;
@@ -937,6 +944,88 @@ mod tests {
             cache.unheard(),
             None,
             "a judgment of the subscription before was said over the one held now"
+        );
+    }
+
+    /// A backend over memory each of whose subscriptions the test can end,
+    /// as a broker's connection ends one: each on a memory of its own.
+    #[derive(Default)]
+    struct Endable {
+        made: Mutex<Vec<Option<meridian_bus::MemoryBackend>>>,
+    }
+
+    impl Endable {
+        fn made(&self) -> usize {
+            self.made.lock().unwrap().len()
+        }
+
+        fn end(&self, which: usize) {
+            self.made.lock().unwrap()[which] = None;
+        }
+    }
+
+    impl meridian_bus::Backend for Endable {
+        fn publish(
+            &self,
+            _topic: &str,
+            _envelope: meridian_bus::Envelope,
+        ) -> Result<u64, meridian_bus::BusError> {
+            Ok(0)
+        }
+        fn subscribe(&self, pattern: &str) -> Subscription {
+            let memory = meridian_bus::MemoryBackend::new();
+            let subscription = memory.subscribe(pattern);
+            self.made.lock().unwrap().push(Some(memory));
+            subscription
+        }
+        fn subscribe_shared(&self, pattern: &str, _group: &str) -> Subscription {
+            self.subscribe(pattern)
+        }
+        fn dropped(&self) -> u64 {
+            0
+        }
+    }
+
+    /// The re-review of C1 part 3's fixes: subscriptions that end one after
+    /// another are made again only at the 30-second read; once one has been
+    /// held through a 30-second read, the next to end is made again at
+    /// once, as the first was.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscription_held_through_a_read_and_ended_is_made_again_at_once() {
+        let backend = Arc::new(Endable::default());
+        let bus = Arc::new(Bus::single(
+            "dashboard-1",
+            Arc::clone(&backend) as Arc<dyn meridian_bus::Backend>,
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        let cache = Arc::new(RecordsCache::default());
+        tokio::spawn(refresh_counting(
+            bus,
+            Arc::clone(&cache),
+            Arc::new(meridian_clock::SystemClock),
+            |_: &Subscription| 0,
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(backend.made(), 1);
+        // Two ended one after another: the second made again at the
+        // 30-second read.
+        backend.end(0);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(backend.made(), 2, "the first to end was made again at once");
+        backend.end(1);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(backend.made(), 2, "the second waits for the 30-second read");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(backend.made(), 3);
+        // Held, quiet, through the next 30-second read; then it ends.
+        tokio::time::sleep(Duration::from_secs(35)).await;
+        backend.end(2);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            backend.made(),
+            4,
+            "a subscription held through a 30-second read that ended was made again only at \
+             the next one"
         );
     }
 }
