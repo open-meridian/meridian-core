@@ -32,8 +32,9 @@
 -- as the latest: its place moves past them, so it reads none again. Any
 -- other place stays where it was, and its next read returns them once,
 -- after the tickets' notices it had not read. The backfill changes no
--- notice but its number and files none. The table is held from the start,
--- so no notice is inserted unnumbered while they are numbered.
+-- notice but its number and files none. The table and the places are held
+-- from the start, so no notice is inserted unnumbered and no place is moved
+-- while they are numbered.
 --
 -- While an upgrade rolls, a dashboard of the release before reads only a
 -- ticket's notices, and moves a reader's place to the last it read, past
@@ -56,6 +57,11 @@
 -- Written to be run again harmlessly, as every migration here is.
 
 LOCK TABLE dashboard_notice IN SHARE ROW EXCLUSIVE MODE;
+-- And the places, so a read by the release before does not move one while
+-- the places at a person's last number are moved below (the re-review of
+-- C1 part 3's fixes, N8). A read that holds one waits, or the migration's
+-- transaction is ended and run again.
+LOCK TABLE dashboard_inbox_cursor IN SHARE ROW EXCLUSIVE MODE;
 
 -- This migration moves places as this release moves them.
 SELECT set_config('meridian.inbox_every_kind', 'on', true);
