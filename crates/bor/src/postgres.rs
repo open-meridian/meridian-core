@@ -45,6 +45,7 @@ use crate::store::{
 };
 
 mod conservation;
+mod placing;
 mod seed;
 pub use conservation::{conservation_is_on, conservation_once};
 pub use seed::SeedHeld;
@@ -220,6 +221,9 @@ pub struct PostgresStore {
     /// How many times a read asked this database a partition's head before
     /// its answer ([`Self::head_at`]): what a test counts.
     head_asks: std::sync::atomic::AtomicU64,
+    /// The ownership record its accounts are placed and looked up in (M2
+    /// 4.5), where its writer holds a seat there.
+    placing: std::sync::OnceLock<placing::Placing>,
 }
 
 /// How long a read waits for a connection to ask a database a partition's
@@ -291,6 +295,7 @@ impl PostgresStore {
             home_settled: Mutex::default(),
             head_asks: Default::default(),
             retakes_as: "bor",
+            placing: std::sync::OnceLock::new(),
         })
     }
 
@@ -3517,24 +3522,13 @@ impl Store for PostgresStore {
     }
 
     fn place_first(&self, account_id: &str, key: &str) -> Result<String> {
-        let partition = crate::store::placement_of(key, self.partitions);
-        let mut conn = self.conn()?;
-        // Fixed at its creation: an account placed already keeps its own.
-        conn.execute(
-            "INSERT INTO book_account (account_id, partition, placement_key) VALUES ($1, $2, $3)
-             ON CONFLICT (account_id) DO NOTHING",
-            &[&account_id, &partition, &key],
-        )
-        .map_err(unavailable)?;
-        let placed: String = conn
-            .query_one(
-                "SELECT partition FROM book_account WHERE account_id = $1",
-                &[&account_id],
-            )
-            .map_err(unavailable)?
-            .get(0);
-        self.place(account_id, &placed);
-        Ok(placed)
+        // In the record first, where it is wired (M2 4.5): its answer, the
+        // first placement's, is the partition.
+        let partition = self.placed_in_record(
+            account_id,
+            &crate::store::placement_of(key, self.partitions),
+        )?;
+        self.place_first_at(account_id, key, &partition)
     }
 
     fn writer_group_of(&self, account_id: &str) -> Option<u32> {

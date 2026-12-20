@@ -922,17 +922,30 @@ impl Store for Spread {
     fn place_first(&self, account_id: &str, key: &str) -> Result<String> {
         // In the database its partition is in, with its journal.
         let partition = crate::store::placement_of(key, self.partition_count());
-        let store = self.database(self.of(&partition));
         // Its item not served (E3): its database raised again, once, and
         // placed there if it answers; else refused by name, never waited on
         // -- an item a move holds too, its words naming it (M2 4.2 step 5).
-        if let Err(why) = store.serves(&partition) {
-            if !self.raise_again()? {
-                return Err(StoreError::Unavailable(why));
+        let served = |partition: &str| -> Result<()> {
+            let store = self.database(self.of(partition));
+            if let Err(why) = store.serves(partition) {
+                if !self.raise_again()? {
+                    return Err(StoreError::Unavailable(why));
+                }
+                store.serves(partition).map_err(StoreError::Unavailable)?;
             }
-            store.serves(&partition).map_err(StoreError::Unavailable)?;
+            Ok(())
+        };
+        served(&partition)?;
+        // In the record first, where it is wired (M2 4.5): its answer is
+        // the partition, the first placement's where it was placed already,
+        // and the book's row is made in that partition's database.
+        let recorded = self.own().placed_in_record(account_id, &partition)?;
+        if recorded != partition {
+            served(&recorded)?;
         }
-        let placed = store.place_first(account_id, key)?;
+        let placed = self
+            .database(self.of(&recorded))
+            .place_first_at(account_id, key, &recorded)?;
         self.own().learn_placement(account_id, &placed);
         Ok(placed)
     }

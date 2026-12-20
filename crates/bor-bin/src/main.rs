@@ -438,6 +438,14 @@ fn run() -> Result<(), String> {
                 .map_err(|failed| failed.to_string())?;
             Ok(())
         })?;
+        // Each first placement made in the ownership record, and each
+        // account a member has not seen looked up there, where this writer
+        // took its seat there (M2 4.5): the record is the index.
+        if let Some((open, seated)) = holding.mover() {
+            for store in &every_database {
+                store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+            }
+        }
         // A sole writer waits here for its migrate's stamp, and told to
         // stop meanwhile adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {

@@ -13553,3 +13553,6 @@ mod moves;
 
 #[path = "postgres/held.rs"]
 mod held;
+
+#[path = "postgres/placing.rs"]
+mod placing;
