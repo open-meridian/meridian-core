@@ -23,6 +23,11 @@
 //! that ended is made again: an announcement made meanwhile was never
 //! heard.
 //!
+//! A read made on a change that finds the records as they were is not a
+//! read tried for what is checked again on each ([`RecordsCache::reads`]):
+//! a change of configuration other than access -- most of the store's
+//! commits -- rechecks nothing.
+//!
 //! The conductor answers from a snapshot it reads again on its own writes,
 //! else at most every second (`meridian_config::shared::FRESH_FOR`), and
 //! none of its reads waits for a sequence: a read at once on a change can be
@@ -73,14 +78,23 @@ pub struct RecordsCache {
     held: Mutex<Option<(AccessRecords, i64)>>,
     /// How many reads have been tried, answered or not: what a response
     /// still open through a plugin's host is checked again on, as the reads
-    /// are -- at once on each change, and every 30 seconds -- with no timer
-    /// of its own.
+    /// are -- every 30 seconds, and at once on each change that alters the
+    /// records -- with no timer of its own.
     tried: tokio::sync::watch::Sender<u64>,
 }
 
 impl RecordsCache {
     pub fn store(&self, records: AccessRecords, read_at_ns: i64) {
-        *self.held.lock().expect("records lock poisoned") = Some((records, read_at_ns));
+        self.keep(records, read_at_ns);
+    }
+
+    /// Hold `records`, read at `read_at_ns`: whether they differ from those
+    /// held before.
+    fn keep(&self, records: AccessRecords, read_at_ns: i64) -> bool {
+        let mut held = self.held.lock().expect("records lock poisoned");
+        let differ = held.as_ref().is_none_or(|(before, _)| *before != records);
+        *held = Some((records, read_at_ns));
+        differ
     }
 
     /// What access is evaluated from now, or a refusal naming why not.
@@ -109,10 +123,12 @@ impl RecordsCache {
 pub async fn refresh(bus: &Bus, cache: &RecordsCache, clock: &dyn Clock) -> Result<(), String> {
     let read = read(bus, cache, clock).await;
     cache.tried();
-    read
+    read.map(|_| ())
 }
 
-async fn read(bus: &Bus, cache: &RecordsCache, clock: &dyn Clock) -> Result<(), String> {
+/// Ask the conductor once, and keep the answer when there is one: whether
+/// it differs from the records held before.
+async fn read(bus: &Bus, cache: &RecordsCache, clock: &dyn Clock) -> Result<bool, String> {
     let (_, bytes) = bus
         .call(
             ACCESS_RECORDS,
@@ -128,8 +144,7 @@ async fn read(bus: &Bus, cache: &RecordsCache, clock: &dyn Clock) -> Result<(), 
     // Timed by this process's clock at receipt, not the store's reply: the
     // ceiling is about how long this dashboard has gone without hearing, and
     // two clocks would make it about their difference.
-    cache.store(records, clock.now_ns());
-    Ok(())
+    Ok(cache.keep(records, clock.now_ns()))
 }
 
 /// For as long as the process runs: a read at once on each change the
@@ -175,8 +190,9 @@ async fn refresh_counting(
             heard = heard(&mut changed) => Came::Heard(heard.is_some()),
             _ = every.tick() => Came::Tick,
         };
-        // Whether to read, and whether a change is why.
-        let (read, on_a_change) = match came {
+        // Whether to read, whether it is the 30-second read, and whether a
+        // change is why.
+        let (to_read, every_30_seconds, on_a_change) = match came {
             Came::Heard(false) => {
                 // The subscription ended: made again, and the 30-second
                 // reads go on meanwhile.
@@ -187,7 +203,7 @@ async fn refresh_counting(
                     );
                 }
                 changed = None;
-                (false, false)
+                (false, false, false)
             }
             Came::Heard(true) => {
                 ended = 0;
@@ -195,7 +211,7 @@ async fn refresh_counting(
                 if let Some(changed) = changed.as_mut() {
                     while changed.try_recv().is_some() {}
                 }
-                (true, true)
+                (true, false, true)
             }
             Came::Tick => {
                 let tick = ticks;
@@ -225,11 +241,22 @@ async fn refresh_counting(
                         rose
                     }
                 };
-                (every_30_seconds || read_again || missed, missed)
+                (
+                    every_30_seconds || read_again || missed,
+                    every_30_seconds,
+                    missed,
+                )
             }
         };
-        if read {
-            if let Err(failed) = refresh(&bus, &cache, clock.as_ref()).await {
+        if to_read {
+            let read = read(&bus, &cache, clock.as_ref()).await;
+            // What is checked again on each read tried: the 30-second
+            // read, answered or not, and a read on a change only where the
+            // records changed.
+            if every_30_seconds || read.as_ref().is_ok_and(|differ| *differ) {
+                cache.tried();
+            }
+            if let Err(failed) = read {
                 tracing::warn!("the access records could not be read: {failed}");
             }
         }
@@ -561,6 +588,49 @@ mod tests {
             || replicas.iter().all(|cache| !holds(cache)),
         )
         .await;
+    }
+
+    /// The review of C1 part 3, M1: a change announced that leaves the
+    /// access records as they were -- most of the store's commits change
+    /// other configuration -- is not a read tried, so a response still open
+    /// through a plugin's host is not checked again on each. A change that
+    /// alters them is. In the runtime's paused time.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_that_leaves_the_records_as_they_were_is_not_a_read_tried() {
+        let backend = Arc::new(meridian_bus::MemoryBackend::new());
+        let conductor = Conductor::serving(&backend);
+        let cache = Arc::new(RecordsCache::default());
+        tokio::spawn(refresh_forever(
+            Arc::clone(&conductor.bus),
+            Arc::clone(&cache),
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        within("the first read", Duration::from_secs(5), || holds(&cache)).await;
+        let mut reads = cache.reads();
+        reads.mark_unchanged();
+        let event = meridian_domain::v1::AccessChangedEvent {
+            sequence: 1,
+            committed_at_ns: meridian_clock::SystemClock.now_ns(),
+        };
+        conductor
+            .bus
+            .publish(
+                ACCESS_CHANGED,
+                "meridian.v1.AccessChangedEvent",
+                event.encode_to_vec(),
+                None,
+                None,
+            )
+            .unwrap();
+        // Past the read at once and the read again, before the 30 s read.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !reads.has_changed().unwrap(),
+            "a read that found the records as they were was said as tried"
+        );
+        conductor.withdraw(false);
+        within("the withdrawal", Duration::from_secs(2), || !holds(&cache)).await;
+        assert!(reads.has_changed().unwrap(), "a read that changed them is");
     }
 
     #[test]
