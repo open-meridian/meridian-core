@@ -1526,19 +1526,24 @@ async fn only_the_dashboard_may_publish_an_access_change() {
 
 /// The configuration store's announcement that the access records may have
 /// changed (contract 32 row 28), on a real broker: the dashboard hears it,
-/// and every other credential this broker admits is refused it -- the
-/// conductor's, which announces it, too.
+/// and every component's and plugin's credential this broker admits is
+/// refused it -- the conductor's, which announces it, too. Not the tests'
+/// own harness credential, which may subscribe to anything
+/// (deploy/nats/dev-users.json).
 #[tokio::test]
 async fn only_the_dashboard_may_subscribe_to_the_access_changed_announcement() {
     let topic = "platform.config.event.access-changed";
     let mut refused = Vec::new();
     for credential in [
         "MERIDIAN_TEST_BROKER_URL_CUSTODY",
+        "MERIDIAN_TEST_BROKER_URL_CUSTODY_TWO",
         "MERIDIAN_TEST_BROKER_URL_REFERENCE",
         "MERIDIAN_TEST_BROKER_URL_RUNTIME",
         "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
         "MERIDIAN_TEST_BROKER_URL_ANALYTICS",
         "MERIDIAN_TEST_BROKER_URL_DATA",
+        "MERIDIAN_TEST_BROKER_URL_LAUNCHER",
+        "MERIDIAN_TEST_BROKER_URL_LAUNCHED_HASHED",
     ] {
         let client = raw(credential).await;
         let subscription = client.subscribe(topic).await.unwrap();
