@@ -3429,11 +3429,23 @@ struct GroupsBroker {
     handed: AtomicU64,
 }
 
-/// The hand-ons a [`GroupsBroker`] answered, by the topic handed: what a
-/// test says beside a count that is off (each test runs in its own
+/// Each hand-on a [`GroupsBroker`] answered, in order: the topic handed,
+/// its message, and the group it was handed to -- one write's way between
+/// the groups, read beside a count that is off (each test runs in its own
 /// process).
-static HANDED_BY_TOPIC: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static HANDED_IN_ORDER: std::sync::Mutex<Vec<(String, String, u32)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The groups each message of `topic` was handed to, in order, by message.
+fn handed_by_message(topic: &str) -> std::collections::BTreeMap<String, Vec<u32>> {
+    let mut by_message = std::collections::BTreeMap::<String, Vec<u32>>::new();
+    for (handed, message, group) in HANDED_IN_ORDER.lock().unwrap().iter() {
+        if handed == topic {
+            by_message.entry(message.clone()).or_default().push(*group);
+        }
+    }
+    by_message
+}
 
 impl meridian_bus::Backend for GroupsBroker {
     fn publish(&self, topic: &str, envelope: Envelope) -> Result<u64, meridian_bus::BusError> {
@@ -3467,12 +3479,15 @@ impl meridian_bus::Backend for GroupsBroker {
         group: u32,
     ) -> meridian_bus::Answer<'a> {
         self.handed.fetch_add(1, Ordering::SeqCst);
-        let handed = envelope
+        let (handed, message) = envelope
             .meta
             .as_ref()
-            .map(|meta| meta.topic.clone())
+            .map(|meta| (meta.topic.clone(), meta.message_id.clone()))
             .unwrap_or_default();
-        *HANDED_BY_TOPIC.lock().unwrap().entry(handed).or_default() += 1;
+        HANDED_IN_ORDER
+            .lock()
+            .unwrap()
+            .push((handed, message, group));
         let handler = self
             .groups
             .lock()
@@ -12904,8 +12919,94 @@ async fn a_write_between_a_cross_database_close_and_open_is_answered_and_never_h
     .await;
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its open");
-    let handed = h.broker.handed.load(Ordering::SeqCst);
-    HANDED_BY_TOPIC.lock().unwrap().clear();
+    HANDED_IN_ORDER.lock().unwrap().clear();
+    let write = |bus: &Arc<Bus>, reason: &'static str| {
+        let (bus, account) = (bus.clone(), account.clone());
+        tokio::spawn(async move {
+            write_within(&bus, &account, reason, std::time::Duration::from_secs(5)).await
+        })
+    };
+    let (by_zero, by_one) = (
+        write(&h.zero.0, "asked of its new group"),
+        write(&h.one.0, "asked of the group it left"),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Asked again of the group it leaves, whose seat holder's the switch
+    // in the record is (DL 2026-12-20, item 4, Q2): switched there, and
+    // its open handed to group 0.
+    send(
+        &h.one.0,
+        meridian_bor::moves::MOVE_ACCOUNT,
+        &request,
+        Some(PERSON),
+    )
+    .await
+    .expect("switched by group 1 and opened by group 0");
+    by_zero
+        .await
+        .unwrap()
+        .expect("asked of its new group's member: written once it opens");
+    by_one
+        .await
+        .unwrap()
+        .expect("asked of the member of the group it left: written once it opens");
+    // Counted over the writes: the move's own hand-on, its open's, is
+    // the record's and no write's.
+    let by_write = handed_by_message(SET_ACCOUNT_ATTRIBUTE);
+    assert_eq!(
+        by_write.values().map(Vec::len).sum::<usize>(),
+        1,
+        "the write asked of the group it left, handed on by the record once \
+         (the groups each write was handed to, in order: {by_write:?})"
+    );
+    blocking(move || drop(h));
+}
+
+/// The same once the account's row in the record is switched and its open
+/// not made (M2 4.2, between steps 4 and 5): the record names its new
+/// group, whose member holds a write asked of it for the open, handing
+/// nothing on; the group it left hands a write asked of it on once, by the
+/// record. One hand-on over both writes. A write asked of its new group
+/// before the switch goes to the record's group and back after it
+/// ([`a_write_between_a_cross_database_close_and_open_is_answered_and_never_handed_back_and_forth`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_write_between_an_accounts_switch_in_the_record_and_its_open_is_handed_on_once() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(1, 2), partition_of(0, 2));
+    let account = accounts_in("ACC-SWITCHED", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    // Group 0's member found it where it was, as one that pre-routed a
+    // write of it has.
+    assert_eq!(blocking(|| h.zero.1.writer_group_of(&account)), Some(1));
+    let request = MoveAccountRequest {
+        account_id: account.clone(),
+        target_partition: to.clone(),
+        reason: "group 1 is busy".into(),
+        idempotency_key: String::new(),
+    };
+    // Closed by group 1, and stopped before its open is handed to group 0.
+    meridian_changes::moves::points::arm(
+        "book.account.closed",
+        &account,
+        Arc::new(|_| Err("stopped after the close".to_string())),
+    );
+    let stopped = send(
+        &h.one.0,
+        meridian_bor::moves::MOVE_ACCOUNT,
+        &request,
+        Some(PERSON),
+    )
+    .await;
+    meridian_changes::moves::points::disarm("book.account.closed", &account);
+    assert!(stopped.is_err(), "stopped between its close and its open");
+    {
+        let (spread, account, from, to) =
+            (h.one.1.clone(), account.clone(), from.clone(), to.clone());
+        blocking(move || spread.switch_account(&account, &from, &to))
+            .expect("switched in the record by group 1, as its move does next");
+    }
+    HANDED_IN_ORDER.lock().unwrap().clear();
     let write = |bus: &Arc<Bus>, reason: &'static str| {
         let (bus, account) = (bus.clone(), account.clone());
         tokio::spawn(async move {
@@ -12918,7 +13019,7 @@ async fn a_write_between_a_cross_database_close_and_open_is_answered_and_never_h
     );
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     send(
-        &h.zero.0,
+        &h.one.0,
         meridian_bor::moves::MOVE_ACCOUNT,
         &request,
         Some(PERSON),
@@ -12933,12 +13034,12 @@ async fn a_write_between_a_cross_database_close_and_open_is_answered_and_never_h
         .await
         .unwrap()
         .expect("asked of the member of the group it left: written once it opens");
-    let handed = h.broker.handed.load(Ordering::SeqCst) - handed;
+    let by_write = handed_by_message(SET_ACCOUNT_ATTRIBUTE);
     assert_eq!(
-        handed,
+        by_write.values().map(Vec::len).sum::<usize>(),
         1,
-        "the write asked of the group it left, handed on by the record once (by topic: {:?})",
-        HANDED_BY_TOPIC.lock().unwrap()
+        "the write asked of the group it left, handed on by the record once \
+         (the groups each write was handed to, in order: {by_write:?})"
     );
     blocking(move || drop(h));
 }
