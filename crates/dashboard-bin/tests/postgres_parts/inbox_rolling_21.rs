@@ -326,3 +326,44 @@ fn a_read_by_number_reads_the_release_befores_notices_and_advance_passes_none_un
     );
     assert_eq!(read_ids(&store, "local|ada", "DLG-OLD"), ["01L1"]);
 }
+
+/// The re-review of C1 part 3's fixes, N6: a read that numbers the release
+/// before's notices waits for the person's head a moment at most: while a
+/// filing that does not end holds it, the read returns what is numbered,
+/// and numbers the rest at a later read.
+#[test]
+fn a_read_does_not_wait_on_a_filing_to_number_the_release_befores_notices() {
+    use std::time::{Duration, Instant};
+    use tickets::TicketStore as _;
+    let (url, database) = migrated("inbox_n6");
+    let store = tickets::InPostgres::on(database);
+    store
+        .insert(
+            &ticket("TKT-01", "n6-1", T0),
+            &[notice("01N1", "local|ada", "TKT-01", T0)],
+        )
+        .unwrap();
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    the_release_befores_episode(&mut raw, "01L2", "local|ada");
+    // A filing to Ada, holding her head and not ending.
+    let mut filing = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut held = filing.transaction().unwrap();
+    held.execute(
+        "SELECT seq FROM dashboard_inbox_head WHERE subject = 'local|ada' FOR UPDATE",
+        &[],
+    )
+    .unwrap();
+    let started = Instant::now();
+    let reading = std::thread::spawn(move || read_ids(&store, "local|ada", "DLG-1"));
+    while !reading.is_finished() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let waited = !reading.is_finished();
+    held.rollback().unwrap();
+    let read = reading.join().unwrap();
+    assert!(
+        !waited,
+        "the read waited on a filing holding the person's head"
+    );
+    assert_eq!(read, ["01N1"]);
+}

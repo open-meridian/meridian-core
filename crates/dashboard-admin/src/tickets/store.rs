@@ -14,6 +14,9 @@ use std::sync::Mutex;
 use super::{Author, Change, Note, Notice, Provenance, Reference, State, Subject, Ticket};
 use crate::database::{said, Database};
 
+mod numbering;
+use numbering::page_after;
+
 /// One notice in a person's inbox, of whichever kind: every kind is
 /// numbered in the person's one sequence and read after a place (the
 /// dashboard event stream spec, ruling 3; migration 21).
@@ -570,6 +573,45 @@ impl InPostgres {
     pub fn on(database: Database) -> Self {
         Self { database }
     }
+
+    /// A page of the reader's inbox from their place, the release before's
+    /// notices numbered first where `number` ([`numbering::page_after`]).
+    fn page_read(
+        &self,
+        subject: &str,
+        reader: &str,
+        limit: usize,
+        number: bool,
+    ) -> Result<InboxPage, String> {
+        let mut conn = self.database.conn()?;
+        let mut tx = conn.transaction().map_err(said)?;
+        every_kind(&mut tx)?;
+        // The place made where it is the reader's first.
+        tx.execute(
+            "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+             VALUES ($1, $2, '', 0) ON CONFLICT (subject, reader) DO NOTHING",
+            &[&subject, &reader],
+        )
+        .map_err(said)?;
+        let place = tx
+            .query_one(
+                "SELECT seq, kinds_from FROM dashboard_inbox_cursor
+                  WHERE subject = $1 AND reader = $2",
+                &[&subject, &reader],
+            )
+            .map_err(said)?;
+        let place = InboxPlace {
+            after: place.get(0),
+            kinds_from: place.get(1),
+        };
+        let (after, kinds_from) = (place.after, place.kinds_from);
+        let rows = page_after(&mut tx, subject, after, kinds_from, limit, number)?;
+        tx.commit().map_err(said)?;
+        Ok(InboxPage {
+            place,
+            notices: rows.iter().map(inbox_notice_of).collect(),
+        })
+    }
 }
 
 const TICKET_COLUMNS: &str = "ticket_id, title, seen, kind, concerns_kind, concerns_instance, \
@@ -752,86 +794,6 @@ macro_rules! place_as_read {
           WHERE subject = $1 AND reader = $2 AND seq = $3
             AND kinds_from IS NOT DISTINCT FROM $4"
     };
-}
-
-/// The person's notices of other kinds the release before filed, which
-/// took no number (migration 21), numbered after the person's last, in
-/// their IDs' order: in the reading transaction, holding the person's head
-/// as a filing does, so a notice is never read before one numbered below
-/// it is kept.
-fn numbers_the_unnumbered(
-    client: &mut impl postgres::GenericClient,
-    subject: &str,
-) -> Result<(), String> {
-    let unnumbered = client
-        .query_opt(
-            "SELECT 1 FROM dashboard_notice WHERE subject = $1 AND inbox_seq IS NULL LIMIT 1",
-            &[&subject],
-        )
-        .map_err(said)?;
-    if unnumbered.is_none() {
-        return Ok(());
-    }
-    client
-        .execute(
-            "INSERT INTO dashboard_inbox_head (subject, seq) VALUES ($1, 0)
-             ON CONFLICT (subject) DO NOTHING",
-            &[&subject],
-        )
-        .map_err(said)?;
-    let head: i64 = client
-        .query_one(
-            "SELECT seq FROM dashboard_inbox_head WHERE subject = $1 FOR UPDATE",
-            &[&subject],
-        )
-        .map_err(said)?
-        .get(0);
-    let numbered = client
-        .execute(
-            "WITH numbered AS (
-                 SELECT notice_id, $2 + row_number() OVER (ORDER BY notice_id) AS seq
-                   FROM dashboard_notice WHERE subject = $1 AND inbox_seq IS NULL
-             )
-             UPDATE dashboard_notice n SET inbox_seq = numbered.seq
-               FROM numbered WHERE n.notice_id = numbered.notice_id",
-            &[&subject, &head],
-        )
-        .map_err(said)?;
-    client
-        .execute(
-            "UPDATE dashboard_inbox_head SET seq = $2 WHERE subject = $1",
-            &[&subject, &(head + numbered as i64)],
-        )
-        .map_err(said)?;
-    Ok(())
-}
-
-/// A person's notices after `after`, at most `limit`, in their numbers'
-/// order -- and first, where a reader's place has them, the notices of
-/// other kinds a move by the release before passed, from `kinds_from` --
-/// the release before's unnumbered notices numbered first: every read of
-/// the inbox by number, so none reads past a notice another returns (the
-/// re-review of C1 part 3's fixes, N4).
-fn page_after(
-    client: &mut impl postgres::GenericClient,
-    subject: &str,
-    after: i64,
-    kinds_from: Option<i64>,
-    limit: usize,
-) -> Result<Vec<postgres::Row>, String> {
-    numbers_the_unnumbered(client, subject)?;
-    client
-        .query(
-            &format!(
-                "SELECT {INBOX_COLUMNS} FROM dashboard_notice
-                  WHERE subject = $1
-                    AND (inbox_seq > $2
-                         OR (ticket_id IS NULL AND inbox_seq >= $4 AND inbox_seq <= $2))
-                  ORDER BY inbox_seq LIMIT $3"
-            ),
-            &[&subject, &after, &(limit as i64), &kinds_from],
-        )
-        .map_err(said)
 }
 
 /// The references of these tickets, in place, by one read.
@@ -1251,9 +1213,15 @@ impl TicketStore for InPostgres {
         limit: usize,
     ) -> Result<Vec<(i64, InboxNotice)>, String> {
         let mut conn = self.database.conn()?;
-        let rows = meridian_changes::transaction::write(&mut conn, said, |tx| {
-            page_after(&mut **tx, subject, after, None, limit)
-        })?;
+        let mut read = |number| {
+            meridian_changes::transaction::write(&mut conn, said, |tx| {
+                page_after(&mut **tx, subject, after, None, limit, number)
+            })
+        };
+        let rows = match read(true) {
+            Err(held) if held == numbering::HELD => read(false)?,
+            rows => rows?,
+        };
         Ok(rows.iter().map(inbox_notice_of).collect())
     }
 
@@ -1324,33 +1292,10 @@ impl TicketStore for InPostgres {
     }
 
     fn read_page(&self, subject: &str, reader: &str, limit: usize) -> Result<InboxPage, String> {
-        let mut conn = self.database.conn()?;
-        let mut tx = conn.transaction().map_err(said)?;
-        every_kind(&mut tx)?;
-        // The place made where it is the reader's first.
-        tx.execute(
-            "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
-             VALUES ($1, $2, '', 0) ON CONFLICT (subject, reader) DO NOTHING",
-            &[&subject, &reader],
-        )
-        .map_err(said)?;
-        let place = tx
-            .query_one(
-                "SELECT seq, kinds_from FROM dashboard_inbox_cursor
-                  WHERE subject = $1 AND reader = $2",
-                &[&subject, &reader],
-            )
-            .map_err(said)?;
-        let place = InboxPlace {
-            after: place.get(0),
-            kinds_from: place.get(1),
-        };
-        let rows = page_after(&mut tx, subject, place.after, place.kinds_from, limit)?;
-        tx.commit().map_err(said)?;
-        Ok(InboxPage {
-            place,
-            notices: rows.iter().map(inbox_notice_of).collect(),
-        })
+        match self.page_read(subject, reader, limit, true) {
+            Err(held) if held == numbering::HELD => self.page_read(subject, reader, limit, false),
+            page => page,
+        }
     }
 
     fn pass(
