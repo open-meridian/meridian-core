@@ -422,6 +422,10 @@ impl Mover {
             );
             return Ok(None);
         }
+        // Let go: unserved on either side until it opens again or there
+        // (M2 4.2 step 5 and Abort).
+        source.hold_moving(partition);
+        to.hold_moving(partition);
         // A move between databases finished or undone under a later
         // generation: the other side's row fenced first (DL 2026-12-19, M2
         // batch 1219b item 1).
@@ -440,6 +444,7 @@ impl Mover {
                 &item,
                 "its target's group is past the count",
             )?;
+            to.serve([partition]);
             return Ok(None);
         }
         // The switch run again from the record: the source's row read under
@@ -488,6 +493,7 @@ impl Mover {
                     &item,
                     "its target does not hold the range at the source's close",
                 )?;
+                to.serve([partition]);
                 Ok(None)
             }
         }
@@ -564,6 +570,8 @@ impl Mover {
     fn reopen(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = self.database_named(partition, row.database)?;
         let closing = here.range_tip(partition)?.map_or(0, |tip| tip.head);
+        // Unserved until it opens again (M2 4.2, Abort).
+        here.hold_moving(partition);
         let epoch = here.reopen_let_go(partition, row.writer_group, row.token)?;
         self.groups.assign(partition, Some(row.writer_group));
         for there in self.stores.iter().filter(|there| !Arc::ptr_eq(there, here)) {
@@ -614,6 +622,8 @@ impl Mover {
         if !tip.let_go || tip.closed {
             return Ok(());
         }
+        // Unserved until it opens (M2 4.2 step 5).
+        here.hold_moving(partition);
         let group = row.writer_group;
         let source = match tip.writer_group {
             Some(named) if named != group && Arc::ptr_eq(self.database_of(named), here) => {

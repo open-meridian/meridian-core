@@ -1178,9 +1178,7 @@ impl PostgresStore {
         // Let go by a move (M2 3.3): admitting nothing under any token,
         // never a fence (C3).
         if row.get::<_, &str>(5) == meridian_changes::moves::LET_GO {
-            return Err(StoreError::Held(format!(
-                "range {dataset} is moving between databases: ask again in a moment"
-            )));
+            return Err(self.let_go_held(dataset));
         }
         self.compared(
             tx,
@@ -2839,9 +2837,7 @@ impl PostgresStore {
                         // A move's pointer to this group: let go here, its
                         // open owed where it goes -- never written under
                         // (the review's C3). The part waits.
-                        Some(StoreError::Held(format!(
-                            "range {partition} is moving between databases: ask again in a moment"
-                        )))
+                        Some(self.let_go_held(partition))
                     } else {
                         None
                     }
@@ -4238,9 +4234,7 @@ impl Store for PostgresStore {
         let epoch: i64 = held.get(1);
         // Let go by a move: moving between databases, split where it goes.
         if held.get::<_, &str>(8) == meridian_changes::moves::LET_GO {
-            return Err(StoreError::Held(format!(
-                "range {partition} is moving between databases: ask again in a moment"
-            )));
+            return Err(self.let_go_held(partition));
         }
         // The parent's token as compared, both parts: each child is made at
         // it, never at generation 0 with a live epoch, which a deposed

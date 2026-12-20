@@ -6,6 +6,7 @@
 
 use super::*;
 
+mod held;
 mod reopen;
 
 /// Where a range stands in one database, as a move reads it: its head, the
@@ -623,6 +624,8 @@ impl PostgresStore {
                     Err(failed) if timed_out(&failed) => return Ok(Switched::TimedOut),
                     Err(failed) => return Err(unavailable(failed)),
                 }
+                // Let go: unserved until it opens (M2 4.2 step 5).
+                self.hold_moving(partition);
                 // A mover stopped here leaves the record `moving` and the
                 // range let go, finished from the record (M2 4.2, Crashes):
                 // a test stops it here.
@@ -801,6 +804,12 @@ impl PostgresStore {
                 };
             }
         }
+        // Let go through the record: unserved on either side until it opens
+        // (M2 4.2 step 5).
+        if switching.is_some() {
+            self.hold_moving(partition);
+            to.hold_moving(partition);
+        }
         // Through the record: its switch before the target opens, and the
         // open under the token it answers (4.2 steps 4-5).
         let token = match switching {
@@ -835,6 +844,7 @@ impl PostgresStore {
         };
         match to.open_under(self, partition, closing, target, taken_back, token) {
             Ok(epoch) => {
+                self.serve([partition]);
                 // Taken back: the point kept beside the pointer let go --
                 // another group's only: home, the key is the group's own
                 // place in this database, which `let_go` kept or let go.
@@ -1456,6 +1466,10 @@ impl PostgresStore {
             .map_err(unavailable)?;
         }
         tx.commit().map_err(unavailable)?;
+        if !let_go {
+            // Opened here: served by this writer (M2 4.2 step 5).
+            self.serve([partition]);
+        }
         Ok(epoch.unwrap_or_default().max(0) as u64)
     }
 }

@@ -79,6 +79,8 @@ impl PostgresStore {
             }
         })?;
         self.groups.assign(partition, Some(group));
+        // Open again here: served by this writer (M2 4.2, Abort).
+        self.serve([partition]);
         Ok(epoch)
     }
 

@@ -86,7 +86,8 @@ pub enum StoreError {
 
 impl StoreError {
     /// As the bus carries it to the writer's caller: held past the hold,
-    /// OVERLOADED with its retry-after (section 6.8); a plugin shard's
+    /// OVERLOADED with its retry-after (section 6.8), UNAVAILABLE naming
+    /// it where it needs an item its move has not opened; a plugin shard's
     /// epoch passed, SHARD_FENCED, and its sidecar exits (step 3d,
     /// checkpoint 5, item 32); this writer fenced, UNAVAILABLE with
     /// retry-after 1, to be asked again (items 110 and 120; review-c5n5
@@ -94,6 +95,9 @@ impl StoreError {
     /// other failure as the store said it.
     pub fn on_the_bus(self) -> String {
         match self {
+            // An item its move let go and has not opened, past the hold:
+            // refused naming it and why (M2 4.2 step 5; DL 2026-12-19).
+            StoreError::Held(words) if meridian_changes::is_not_served(&words) => words,
             StoreError::Held(words) => meridian_bus::refusal_retrying(
                 meridian_pb::v1::RefusalReason::Overloaded as i32,
                 meridian_changes::moves::HELD_RETRY_SECONDS,

@@ -912,3 +912,89 @@ fn a_ranges_move_undone_at_a_later_generation_refuses_a_straggler_open_under_an_
         "one row open, the source's"
     );
 }
+
+/// M2 4.2 step 5 and Abort (DL 2026-12-19, "an act needing a moved-in item
+/// its member has not opened"), for a lake range: from its source's let-go
+/// until it opens, the range is held unserved; a write needing it is held
+/// as a write is through a move's switch, for the move's hold, then
+/// refused naming it as not served and why, never written without it; once
+/// the move is finished, it is served. Before, the write waited the hold
+/// on the let-go row and was refused as a range moving between databases,
+/// not named as not served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_to_a_range_its_move_let_go_is_held_for_the_hold_then_refused_naming_it() {
+    use meridian_lake::service;
+    use meridian_lake::write_ahead::{taken_past_a_switch, Taken, Writer};
+    use prost::Message;
+    const STREAM: &str = "LAKE_WRITE_AHEAD";
+    let (_url, zero, dataset, record) =
+        tokio::task::block_in_place(|| seated_lake("lake_move_unserved"));
+    let zero = OffRuntime::new(zero);
+    let settings = || Settings {
+        switch: std::time::Duration::from_secs(2),
+        ..Default::default()
+    };
+    tokio::task::block_in_place(|| {
+        let first = mover(&zero, settings()).through_record(opener(&record), mover_of(&record));
+        stopped_at(&first, "lake.switch.let-go", &dataset, 1);
+    });
+    let lake = OffRuntime::new(tokio::task::block_in_place(|| {
+        ha_lake(&zero, "lake-0", &dataset)
+    }));
+    let mut writer = OffRuntime::new(
+        tokio::task::block_in_place(|| Writer::start(lake.clone(), STREAM, 0)).unwrap(),
+    );
+    let write = Taken {
+        sequence: 1,
+        at_ns: 1_001,
+        topic: service::RECORD_TRADES.into(),
+        reply_to: Some("_INBOX.unserved.1".into()),
+        after: None,
+        envelope: meridian_bus::Envelope {
+            meta: Some(meridian_bus::MessageMeta {
+                publisher_instance_id: "coinbase-1".into(),
+                account_scope_applies: true,
+                published_at_ns: SystemClock.now_ns(),
+                message_id: "unserved-1".into(),
+                ..Default::default()
+            }),
+            payload_type: "meridian.v1.RecordTradesRequest".into(),
+            payload: meridian_domain::v1::RecordTradesRequest {
+                trades: vec![match trade(&dataset, "held", "BTC-USD", 20) {
+                    Observation::Trade(trade) => *trade,
+                    _ => unreachable!(),
+                }],
+                want_id: String::new(),
+            }
+            .encode_to_vec(),
+        },
+        dataset: dataset.clone(),
+        timeout_ms: None,
+    };
+    let asked = std::time::Instant::now();
+    let refused = taken_past_a_switch(&mut writer, vec![write])
+        .await
+        .expect_err("its range is held unserved");
+    let waited = asked.elapsed();
+    let words = refused.to_string();
+    assert!(
+        matches!(refused, meridian_lake::store::StoreError::Held(_))
+            && meridian_changes::is_not_served(&words)
+            && meridian_changes::moves::is_opened_not_yet(&words)
+            && words.contains(&dataset),
+        "held, then refused naming the range as not served and why: {words}"
+    );
+    assert!(
+        waited >= meridian_changes::moves::hold() / 2,
+        "held for the move's hold first: {waited:?}"
+    );
+    let held = zero.item_served(&dataset).expect_err("held unserved");
+    assert!(meridian_changes::moves::is_opened_not_yet(&held), "{held}");
+    tokio::task::block_in_place(|| {
+        let next = mover(&zero, settings())
+            .through_record(opener(&record), taken_by(&record, "lake-0-next"));
+        let ended = next.finish_or_undo();
+        assert!(matches!(ended.as_slice(), [Ended::Moved(_)]), "{ended:?}");
+    });
+    assert_eq!(zero.item_served(&dataset), Ok(()), "served once opened");
+}
