@@ -12,12 +12,13 @@ fn user<'a>(users: &'a [User], name: &str) -> &'a User {
 }
 
 /// Row 15: the broker reports on its own component row with a credential of
-/// its own name, publishing that alone; it hears nothing but its inbox.
+/// its own name, publishing that alone; it hears nothing but its inbox, into
+/// which the runtime may publish, both until bundle 32.1.
 #[test]
 fn the_broker_holds_a_credential_of_its_own_that_publishes_its_report_alone() {
     let users = users(Contract::embedded(), &[]).expect("generates");
     let broker = user(&users, "broker");
-    // INTERIM(v32): the generator grants the broker's own credential its inbox, though it serves with none (P-1 amendment 2), until the registry-only bundle 32.1 removes it
+    // INTERIM(v32): the generator grants the broker's own credential its inbox, though it serves with none (P-1 amendment 2), and the runtime's publish into it (its answer-inboxes rule, every other credential), until the registry-only bundle 32.1 removes both
     assert_eq!(
         broker.publish,
         vec![
@@ -29,6 +30,27 @@ fn the_broker_holds_a_credential_of_its_own_that_publishes_its_report_alone() {
     assert_eq!(
         broker.password,
         Password::Env("MERIDIAN_NATS_BROKER".into())
+    );
+    // The other side of the same interim: the runtime answers into every
+    // other credential's inbox, the broker's too. Held on bundle 32.0 alone,
+    // so 32.1 turns this red until it takes both sides away together.
+    let runtime = user(&users, tables::RUNTIME_CREDENTIAL);
+    assert!(
+        runtime
+            .publish
+            .iter()
+            .any(|subject| subject == "_INBOX.broker.>"),
+        "{:?}",
+        runtime.publish
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../deploy/contract/contract.json"))
+            .expect("parses");
+    assert_eq!(
+        (&manifest["contract"], &manifest["bundle"]),
+        (&serde_json::json!(32), &serde_json::json!(0)),
+        "bundle 32.1 removes the broker's inbox on both sides, its own credential's \
+         and the runtime's publish into it: take both away here, with the INTERIM line"
     );
 }
 

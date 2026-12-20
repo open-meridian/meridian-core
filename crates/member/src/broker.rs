@@ -573,3 +573,7 @@ mod tests;
 #[cfg(test)]
 #[path = "broker/rows_32.rs"]
 mod rows_32;
+
+#[cfg(test)]
+#[path = "broker/internal_rows.rs"]
+mod internal_rows;
