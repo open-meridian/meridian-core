@@ -1377,3 +1377,67 @@ fn a_move_between_databases_undone_at_a_later_generation_fences_the_copy_before_
         "one head open, the source's: {opened:?}"
     );
 }
+
+/// Rows part 4c-v, item 4 (M2 4.2, Crashes, after step 4: "the target ...
+/// finishes step 5 from the record"): a move between databases switched in
+/// the record whose target's open then failed (`Switched::LetGo`) leaves
+/// the target's head let go at sequence 0 beside its copy; the sweep opens
+/// it at the source's close under the record's token, and it is served.
+/// Before, no sweep opened it: `reopen_let_go` refused it as a copy's, each
+/// sweep, the item served by no one.
+#[test]
+fn a_target_left_let_go_after_its_switch_is_opened_by_the_sweep_at_the_sources_close() {
+    use meridian_changes::moves::points;
+    let (urls, stores, record) = seated_two_databases("bor_move_owed_open");
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
+    let first = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    points::arm(
+        "book.switch.between",
+        &partition,
+        Arc::new(|_: &str| -> Result<(), String> { Err("the target's open failed".into()) }),
+    );
+    let ran = first.run(&partition, 1, &Asked::default());
+    points::disarm("book.switch.between", &partition);
+    assert!(
+        matches!(ran, Ok(Ended::Moved(_))),
+        "switched, its open owed: {ran:?}"
+    );
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (1, Some(1), None),
+        "switched"
+    );
+    let source = stores[0].tip(&partition).unwrap().expect("a head");
+    assert!(source.let_go, "{source:?}");
+    let pointer = stores[1].tip(&partition).unwrap().expect("a head");
+    assert!(pointer.let_go && pointer.head == 0, "{pointer:?}");
+    let next = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        taken_by(&record, "bor-0-next"),
+    );
+    next.finish_or_undo();
+    let (group, epoch, generation, state) = head(&urls[1], &partition);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "opened under the record's token"
+    );
+    let target = stores[1].tip(&partition).unwrap().expect("a head");
+    assert_eq!(
+        (target.head, &target.head_digest),
+        (source.head, &source.head_digest),
+        "at the source's close"
+    );
+    assert_eq!(head(&urls[0], &partition).3, "let-go");
+    assert_eq!(stores[1].serves(&partition), Ok(()), "served once opened");
+}

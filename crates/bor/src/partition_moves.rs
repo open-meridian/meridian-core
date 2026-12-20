@@ -503,7 +503,101 @@ impl Mover {
             }
             return Err(StoreError::Unavailable(words));
         }
-        self.reopen(partition, row)
+        let named = self.stores.get(here).ok_or_else(|| {
+            StoreError::Unavailable(format!(
+                "the record names database {here} for {partition}, which this book does not reach"
+            ))
+        })?;
+        match named.tip(partition)? {
+            // A copy's head, its entries past it: the target of a move the
+            // record switched whose open failed (`Switched::LetGo`).
+            Some(tip) if tip.held != tip.head => self.open_switched(partition, row, here),
+            _ => self.reopen(partition, row),
+        }
+    }
+
+    /// `partition`'s target, in database `here` its `open` row names, let
+    /// go as a copy's after the record's switch -- its open failed
+    /// ([`Switched::LetGo`]) -- opened from the record (M2 4.2, Crashes,
+    /// after step 4: the target finishes step 5): its source is the
+    /// database whose head of it is let go naming the row's group at the
+    /// last entry it holds; the copy is taken to that close and compared,
+    /// the source fenced where the mover's generation is above it, and the
+    /// target's head opened at the close under the row's token. A source not
+    /// found, or a digest that differs, holds the item unserved, named.
+    fn open_switched(&self, partition: &str, row: &Assigned, here: usize) -> Result<()> {
+        let (_, seated) = self.record.as_ref().expect("moves through the record");
+        let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
+        let to = &self.stores[here];
+        let mut found = None;
+        for (d, store) in self.stores.iter().enumerate() {
+            if d == here {
+                continue;
+            }
+            if let Some(tip) = store.tip(partition)? {
+                if tip.let_go && tip.writer_group == Some(row.writer_group) && tip.held == tip.head
+                {
+                    found = Some((store, tip));
+                    break;
+                }
+            }
+        }
+        let unserved = |why: String| {
+            let words = meridian_changes::not_served(partition, &why);
+            to.hold_one(partition, words.clone());
+            StoreError::Unavailable(words)
+        };
+        let Some((source, closing)) = found else {
+            return Err(unserved(format!(
+                "its head in book database {here}, where the record names it, is let go as a \
+                 copy's, and no other database holds its source's close: unserved until it is \
+                 reconciled"
+            )));
+        };
+        to.hold_moving(partition);
+        let copied = to.tip(partition)?.map_or(0, |held| held.held);
+        to.copy_partition_from(source, partition, copied)?;
+        if to.chain_of(partition, 0, &[], closing.head)?.ok().as_ref() != Some(&closing.head_digest)
+        {
+            return Err(unserved(format!(
+                "its copy in book database {here} does not end at its source's digest at \
+                 sequence {}: unserved until it is reconciled",
+                closing.head
+            )));
+        }
+        self.fence_other(
+            partition,
+            source,
+            row.writer_group,
+            to,
+            mover.seat.generation,
+        )?;
+        self.groups.assign(partition, Some(row.writer_group));
+        let epoch = to.open_under(
+            partition,
+            closing.head,
+            row.writer_group,
+            &closing.head_digest,
+            Some(row.token),
+        )?;
+        to.serve([partition]);
+        source.serve([partition]);
+        if let Err(failed) = source.forget_partition(partition) {
+            tracing::warn!(
+                partition,
+                %failed,
+                "a partition moved out of a database: its projections are let go on the sweep"
+            );
+        }
+        tracing::info!(
+            partition,
+            group = row.writer_group,
+            database = here,
+            closing = closing.head,
+            epoch,
+            "a move switched in the record whose target's open failed is opened from the record"
+        );
+        Ok(())
     }
 
     /// `partition`'s head let go in the database its `row` names, opened
