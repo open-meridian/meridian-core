@@ -3051,8 +3051,9 @@ async fn a_call_made_once_subscribed_returns_is_never_told_nothing_serves() {
 /// Stage T's review, finding 5: a subscription the broker refused is never
 /// counted as made. Its refusal is said after the fact, and the round trip
 /// that follows the subscriptions still comes back; a member said it
-/// served a topic the broker did not hold for it. It is never made later,
-/// so the member never says it serves.
+/// served a topic the broker did not hold for it. On the connection it was
+/// refused on it is never made later, so there the member never says it
+/// serves (on its next: the two tests of the test cluster below).
 #[tokio::test]
 async fn a_member_whose_subscription_the_broker_refused_never_says_it_is_subscribed() {
     let custody = as_custody().await;
@@ -3069,11 +3070,156 @@ async fn a_member_whose_subscription_the_broker_refused_never_says_it_is_subscri
     let Err(BusError::HandlerFailed { detail, .. }) = &said else {
         panic!("a refused subscription counted as made: {said:?}");
     };
-    assert!(detail.contains("could not be made"), "{detail}");
+    assert!(
+        detail.contains("refused 1 of its subscriptions"),
+        "{detail}"
+    );
     assert!(
         custody.subscribed().await.is_err(),
-        "never made later: asked again, refused again"
+        "never made later on this connection: asked again, refused again"
     );
+}
+
+/// The cluster's first server, under one of its two test users
+/// (crates/bus/tests/cluster): a member's URL names where it starts, and
+/// the client library learns the other servers from that one.
+fn cluster_as(user: &str) -> String {
+    let (a, _) = cluster();
+    a.replacen("://", &format!("://{user}:{user}-dev-only@"), 1)
+}
+
+/// The server of the test cluster whose grants are behind the others'.
+const REFUSES: &str = "core-test-nats-a";
+
+/// `member`'s connection given up and made again, at whichever server the
+/// client library picks: returned once it is made, with that server's name.
+async fn made_again(member: &NatsBackend) -> String {
+    let (before, _) = member.connection();
+    member.reconnect().await.expect("the client is still there");
+    for _ in 0..100 {
+        let (made, server) = member.connection();
+        if made > before {
+            return server;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no connection was made again within 10 s");
+}
+
+/// PR 247's upgrade (run 50433152347; the decisions log, 2026-12-18): new
+/// members started against a broker's servers of the release before, whose
+/// grants refused every one of their request subscriptions; the servers
+/// were replaced seconds later and no member was ever ready. A refusal is
+/// a server's answer under the grants it holds, and the client sends every
+/// subscription again on each connection it makes: so a member refused at
+/// one server and moved to one that grants is subscribed, with no restart,
+/// and every topic it serves answers a call. Here the first server of the
+/// test cluster refuses `moved` what the other two grant it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_one_server_refused_is_subscribed_once_at_a_server_that_grants() {
+    let (_, b) = cluster();
+    let backend = Arc::new(
+        NatsBackend::connect(&cluster_as("moved"))
+            .await
+            .expect("could not reach the test cluster as `moved`"),
+    );
+    assert_eq!(
+        backend.connection().1,
+        REFUSES,
+        "it starts where it is refused"
+    );
+    let member = Bus::single(
+        "moved",
+        Arc::clone(&backend) as Arc<dyn Backend>,
+        Arc::new(meridian_clock::SystemClock),
+    );
+    let topics: Vec<String> = (0..3)
+        .map(|n| format!("platform.moved.query.held-{n}-{}", mark("moved")))
+        .collect();
+    for topic in &topics {
+        member.serve(topic, |_| Ok(("meridian.test.Answer".to_string(), vec![])));
+    }
+    let said = member.subscribed().await;
+    let Err(BusError::HandlerFailed { detail, .. }) = &said else {
+        panic!("subscribed at a server that refused every subscription: {said:?}");
+    };
+    assert!(detail.contains("3 of its subscriptions"), "{detail}");
+
+    // Moved: the library picks among the three, so asked until it is at one
+    // of the two that grant. Back at the first, it is refused there again.
+    let mut moves = 0;
+    while made_again(&backend).await == REFUSES {
+        moves += 1;
+        assert!(
+            moves < 30,
+            "never moved off {REFUSES} in {moves} connections"
+        );
+        assert!(member.subscribed().await.is_err(), "refused there again");
+    }
+    // The same member, asked again as it asks every second: no restart.
+    let mut asked = 0;
+    while let Err(failed) = member.subscribed().await {
+        asked += 1;
+        assert!(
+            asked < 20,
+            "at {}, which grants every subscription, and still not subscribed: {failed}",
+            backend.connection().1
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let caller = bus_at("asking-moved", &b).await;
+    for topic in &topics {
+        let answered = caller
+            .call(topic, "meridian.test.Question", vec![], None, None)
+            .await;
+        assert!(answered.is_ok(), "{topic}, once subscribed: {answered:?}");
+    }
+}
+
+/// The converse: a refusal counts on the connection it was said on, and a
+/// member whose next connection is refused the same is still not
+/// subscribed. `refused` is refused its subjects at all three servers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_refused_again_on_its_next_connection_is_still_not_subscribed() {
+    let backend = Arc::new(
+        NatsBackend::connect(&cluster_as("refused"))
+            .await
+            .expect("could not reach the test cluster as `refused`"),
+    );
+    let member = Bus::single(
+        "refused",
+        Arc::clone(&backend) as Arc<dyn Backend>,
+        Arc::new(meridian_clock::SystemClock),
+    );
+    for n in 0..2 {
+        let topic = format!("platform.refused.query.held-{n}-{}", mark("refused"));
+        member.serve(&topic, |_| Ok((String::new(), vec![])));
+    }
+    // Asked until the answer is of a connection that stayed while it was
+    // asked: what it says, and how many connections had been made by then.
+    async fn said(member: &Bus, backend: &NatsBackend) -> (String, u64) {
+        for _ in 0..20 {
+            let (before, _) = backend.connection();
+            let said = member.subscribed().await;
+            let Err(BusError::HandlerFailed { detail, .. }) = said else {
+                panic!("subscribed with its subscriptions refused: {said:?}");
+            };
+            if detail.contains("of its subscriptions") && backend.connection().0 == before {
+                return (detail, before);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("never said its subscriptions were refused");
+    }
+    let (first, made) = said(&member, &backend).await;
+    assert!(first.contains("2 of its subscriptions"), "{first}");
+    for _ in 0..3 {
+        made_again(&backend).await;
+        let (again, now) = said(&member, &backend).await;
+        assert!(now > made, "asked on a connection made since");
+        // Two, not four: counted on this connection, from none.
+        assert!(again.contains("2 of its subscriptions"), "{again}");
+    }
 }
 
 /// Two servers of the test broker's three-server cluster.
