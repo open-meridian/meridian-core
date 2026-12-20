@@ -6543,6 +6543,51 @@ impl PostgresStore {
         })
     }
 
+    /// `partition`'s head here fenced at generation `generation`, epoch 0,
+    /// in one transaction here, where it is held below that generation (DL
+    /// 2026-12-19, M2 batch 1219b item 1: a move finished or undone under a
+    /// generation above the copy's, the side that opens first fences the
+    /// item's head in the other database), its state and group unchanged:
+    /// a commit or reopen under an older token is refused after (3.3,
+    /// lower). Some(false) where it was let go; Some(true) where it was open
+    /// naming writer group `named` -- opened from a change the record lost:
+    /// the item is named, and the opener does not open. None where nothing
+    /// was fenced: no head here, one at that generation or above, or an
+    /// open head naming another group, which is not the move's.
+    pub fn fence_head(&self, partition: &str, generation: u32, named: u32) -> Result<Option<bool>> {
+        let mut conn = self.conn()?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            let Some(held) = tx
+                .query_opt(
+                    "SELECT generation, state, writer_group FROM book_partition_head
+                      WHERE partition = $1 FOR UPDATE",
+                    &[&partition],
+                )
+                .map_err(unavailable)?
+            else {
+                return Ok(None);
+            };
+            let open = held.get::<_, &str>(1) != meridian_changes::moves::LET_GO;
+            let below = u32::try_from(held.get::<_, i32>(0)).unwrap_or_default() < generation;
+            let the_moves = held.get::<_, Option<i32>>(2) == Some(named as i32);
+            if !below || (open && !the_moves) {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE book_partition_head SET generation = $2, epoch = 0 WHERE partition = $1",
+                &[&partition, &i32::try_from(generation).unwrap_or(i32::MAX)],
+            )
+            .map_err(unavailable)?;
+            Ok(Some(open))
+        })
+    }
+
+    /// Hold `item` unserved by this store's writer, with why, beside those
+    /// held already ([`meridian_changes::Fence::hold_one`]).
+    pub fn hold_one(&self, item: &str, why: String) {
+        self.fence.hold_one(item, why);
+    }
+
     /// The partitions whose head this database holds let go by a move (M2
     /// 3.3), read at once.
     pub fn let_go_heads(&self) -> Result<std::collections::BTreeSet<String>> {

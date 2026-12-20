@@ -394,6 +394,9 @@ impl Mover {
             // Not to be finished: undone after its source let go (4.2,
             // Abort): the record's abort, then the source opened again
             // from its own chain under the row's token, never from the copy.
+            if across {
+                self.fence_other(partition, to, target, source, mover.seat.generation)?;
+            }
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
             if across {
@@ -414,6 +417,15 @@ impl Mover {
             };
             self.reopen(partition, &undone)?;
             return Ok(None);
+        }
+        if across {
+            self.fence_other(
+                partition,
+                source,
+                read.writer_group,
+                to,
+                mover.seat.generation,
+            )?;
         }
         let switch = Change::Switch {
             read: read.clone(),
@@ -474,6 +486,42 @@ impl Mover {
             "a head let go by a move that did not switch is open again, from its own chain"
         );
         Ok(())
+    }
+
+    /// `partition`'s head in `other`, the move's other side, fenced before
+    /// `opener` opens it, where the move is finished or undone under a
+    /// generation above the one held there (DL 2026-12-19, M2 batch 1219b
+    /// item 1; normal moves change nothing): a let-go head raised to
+    /// `(generation, 0)`, its state unchanged, and the open goes on. An
+    /// open head naming `named` -- opened from a change the record lost --
+    /// is fenced the same way, and the item is named and opened nowhere;
+    /// `other` silent, the open waits for it. Either way the opener holds
+    /// the item unserved, naming why, and the move stays as the record
+    /// holds it.
+    fn fence_other(
+        &self,
+        partition: &str,
+        other: &PostgresStore,
+        named: u32,
+        opener: &PostgresStore,
+        generation: u32,
+    ) -> Result<()> {
+        let d = other.database_number();
+        let why = match other.fence_head(partition, generation, named) {
+            Ok(None) | Ok(Some(false)) => return Ok(()),
+            Ok(Some(true)) => format!(
+                "its head in book database {d} is open beside its move's, opened from a change \
+                 the record lost: fenced there, and opened nowhere until it is reconciled"
+            ),
+            Err(failed) => format!(
+                "book database {d} did not answer the fence of its head there, which its open \
+                 waits for: {failed}"
+            ),
+        };
+        let words = meridian_changes::not_served(partition, &why);
+        opener.hold_one(partition, words.clone());
+        tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
+        Err(StoreError::Unavailable(words))
     }
 
     /// Each move's record journalled through `bus` on `store`'s `~control`

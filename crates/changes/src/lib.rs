@@ -739,6 +739,16 @@ impl Fence {
         *self.unserved() = items;
     }
 
+    /// Hold `item` unserved, with why ([`not_served`]'s words), beside
+    /// those held already: one insert, never [`Fence::hold_unserved`]'s
+    /// replace. What a move leaves its item between its source's let-go
+    /// and its open, or its abort and its reopen (M2 4.2 step 5, Abort),
+    /// and an item whose open waits on another database (DL 2026-12-19, M2
+    /// batch 1219b item 1).
+    pub fn hold_one(&self, item: &str, why: String) {
+        self.unserved().insert(item.to_string(), why);
+    }
+
     /// Serve `items` from here: their database's raise has committed for
     /// this writer at last (4.1 step 2). The open after a move (4.2 step
     /// 5) serves its item the same way (rows part 4).

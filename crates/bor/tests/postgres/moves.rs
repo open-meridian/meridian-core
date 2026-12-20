@@ -511,3 +511,130 @@ fn an_abort_found_after_the_source_let_go_reopens_it_from_its_own_chain() {
         "named its group, under the record's token"
     );
 }
+
+/// Two book databases of eight partitions each: group 0's stores over both
+/// (by database) and group 1's over its own, database 1, each group
+/// started where it writes; and a record holding both groups' seats.
+fn seated_two_databases(tag: &str) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, Scratch) {
+    let urls: Vec<Scratch> = (0..2)
+        .map(|_| {
+            let (url, migrated) = isolated();
+            migrated.make_partitions(8).unwrap();
+            url
+        })
+        .collect();
+    let store = |url: &Scratch, group: u32| {
+        let store = Arc::new(
+            PostgresStore::connect(url, 4)
+                .unwrap()
+                .with_groups(Groups::new(group, 2).unwrap())
+                .with_partitions(8),
+        );
+        store.pin_owners().unwrap();
+        store
+    };
+    let zeros: Vec<Arc<PostgresStore>> = urls.iter().map(|url| store(url, 0)).collect();
+    Store::adopt(zeros[0].as_ref()).unwrap();
+    Store::adopt(store(&urls[1], 1).as_ref()).unwrap();
+    let record = Scratch::ownership_record(&super::url(), &unique(tag).replace('-', "_"));
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    for group in 0..2 {
+        client
+            .execute("SELECT ownership_seed_seat('bor', 2, $1, 1)", &[&group])
+            .unwrap();
+    }
+    (urls, zeros, record)
+}
+
+/// The DL 2026-12-19 M2 batch 1219b item 1 interleaving (a lost abort beside
+/// a finished move): a move between databases let its source go and was not
+/// switched; its source's member reopens it on an abort the record lost; a
+/// generation raise later, the next holder of the mover's seat finishes it.
+/// The finishing side fences the source's head in its database first, at
+/// the new generation, so the straggler's reopen under its old token is
+/// refused: one head open, the target's. Before, nobody fenced the source:
+/// the straggler reopened it beside the target's, two heads open.
+#[test]
+fn a_move_finished_at_a_later_generation_fences_the_sources_head_before_the_target_opens() {
+    use meridian_changes::moves::points;
+    let (urls, stores, record) = seated_two_databases("bor_move_fence");
+    let partition = group_zeros(&record, 0);
+    let first = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    // The first mover deposed under the switch: its switch is refused, the
+    // source let go in database 0 and the copy in database 1.
+    let deposing = record.to_string();
+    points::arm(
+        "book.switch.copied",
+        &partition,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            let url = deposing.clone();
+            let open = move || {
+                postgres::Client::connect(&url, postgres::NoTls)
+                    .map_err(|failed| failed.to_string())
+            };
+            let seat = Seat {
+                store: "bor".into(),
+                writer_group: 0,
+                writer_groups: 2,
+            };
+            meridian_changes::seat::take(&open, &seat, "bor-0-next", "a later mover")
+                .map(|_| ())
+                .map_err(|refused| format!("{refused:?}"))
+        }),
+    );
+    let ran = first.run(&partition, 1, &Asked::default());
+    points::disarm("book.switch.copied", &partition);
+    assert!(ran.is_err(), "its switch refused: {ran:?}");
+    assert_eq!(now(&record, &partition).moving_to, Some((1, 1)));
+    let (_, epoch, generation, state) = head(&urls[0], &partition);
+    assert_eq!(state, "let-go", "the source let go");
+    assert_eq!(head(&urls[1], &partition).3, "let-go", "the copy let go");
+    let straggler = meridian_changes::token::Token {
+        generation: generation as u32,
+        epoch: epoch as u64,
+    };
+    // A control database's new timeline: the generation raised.
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    let g = meridian_changes::generation::generation(&mut client).unwrap();
+    let raised = meridian_changes::generation::call(
+        &mut client,
+        meridian_changes::generation::CONTROL_TIMELINE,
+        None,
+        g,
+        g + 1,
+    );
+    assert_eq!(raised, meridian_changes::generation::Raise::Won(g + 1));
+    let third = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        taken_by(&record, "bor-0-third"),
+    );
+    let ended = third.finish_or_undo();
+    assert!(
+        matches!(ended.as_slice(), [Ended::Moved(moved)] if moved.partition == partition),
+        "finished at the later generation: {ended:?}"
+    );
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (1, Some(1), None)
+    );
+    // The straggler: the source's member reopens it under its old token.
+    let reopened = stores[0].reopen_let_go(&partition, 0, straggler);
+    let open: Vec<usize> = (0..2)
+        .filter(|d| head(&urls[*d], &partition).3 == "open")
+        .collect();
+    assert_eq!(open, [1], "one head open, the target's: {reopened:?}");
+    let (_, epoch, generation, state) = head(&urls[0], &partition);
+    assert_eq!(
+        (generation as u32, epoch, state.as_str()),
+        (g + 1, 0, "let-go"),
+        "the source fenced at the later generation, its state unchanged"
+    );
+}
