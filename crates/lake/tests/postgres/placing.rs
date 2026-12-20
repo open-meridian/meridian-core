@@ -7,7 +7,7 @@ use super::*;
 use meridian_changes::assignment::{self, Assigned, Item};
 use meridian_changes::groups::Groups;
 use meridian_changes::moves::points;
-use meridian_changes::seat::Seat;
+use meridian_changes::seat::{Seat, CONTROL_SILENT};
 use meridian_changes::token::Token;
 use meridian_lake::partition_moves::OpenRecord;
 use meridian_lake::store::StoreError;
@@ -295,6 +295,56 @@ fn a_deposed_holder_of_its_groups_seat_places_nothing() {
     }
     assert_eq!(held(&lake.record, &dataset), None, "nothing placed");
     assert_eq!(head_row(&lake.url, &dataset), None, "nothing begun");
+}
+
+/// L10 (T12): with the control database silent, a new dataset is refused
+/// naming it, in T12's words, and nothing is begun; a dataset begun before
+/// is written as ever. Before, the new dataset was begun without the
+/// record.
+#[test]
+fn a_silent_control_database_refuses_a_new_dataset_naming_it() {
+    let lake = placing("place_silent");
+    let begun = owned_by(1, "begun");
+    write(&lake.one, &begun, "b0").expect("placed while the record answers");
+    let silent = Arc::new(
+        PostgresStore::connect(&lake.url, 4)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap()),
+    );
+    silent.adopt().unwrap();
+    Store::take_over(
+        silent.as_ref(),
+        &meridian_changes::TookOver {
+            member: "lake-1".into(),
+            previous: String::new(),
+            why: "a test's takeover".into(),
+            at_ns: 2,
+            token: Some(lake.seat),
+            items: Vec::new(),
+        },
+    )
+    .unwrap();
+    let seat = lake.seat;
+    silent.places_through_record(
+        Arc::new(|| -> Result<postgres::Client, String> { Err("connection refused".to_string()) }),
+        Arc::new(move || {
+            Some(assignment::Mover {
+                holder: "lake-1".into(),
+                seat,
+            })
+        }),
+    );
+    let dataset = owned_by(1, "silent");
+    match write(&silent, &dataset, "s0") {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains(&format!("dataset {dataset} cannot be begun"))
+                && words.contains(CONTROL_SILENT),
+            "{words}"
+        ),
+        other => panic!("refused naming the dataset and the silence: {other:?}"),
+    }
+    assert_eq!(head_row(&lake.url, &dataset), None, "nothing begun");
+    write(&silent, &begun, "b1").expect("a begun dataset written as ever");
 }
 
 /// L9 (CTO condition 6, last case): a one-group lake places nothing in the
