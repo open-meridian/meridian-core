@@ -1206,10 +1206,10 @@ fn the_inbox_numbered_by_migration_21_reads_on_from_each_place() {
 
 /// While an upgrade to 21 rolls, a dashboard of the release before reads a
 /// ticket's notices alone and moves a place to the last it read, past a
-/// notice of another kind numbered between. The place stays where it was
-/// moved, and this release still reads that notice: none is lost.
+/// notice of another kind numbered between. For this release the place stops
+/// before that notice: its mark (kinds_from) holds it, and it is read: none lost.
 #[test]
-fn a_place_the_release_before_21_moves_past_a_notice_of_another_kind_still_reads_it() {
+fn a_place_the_release_before_21_moves_stops_before_a_notice_of_another_kind() {
     use meridian_dashboard_bin::latency::notices::NoticeStore as _;
     use tickets::TicketStore as _;
     let (url, database) = migrated("inbox_rolling_21");
