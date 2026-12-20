@@ -251,7 +251,15 @@ impl Mover {
     ///   partition through N at the source's digest (copied on to N first,
     ///   between databases): finished, switched in the record, the
     ///   target's head opened at N under the switch's token (4.2 steps 3-5);
+    /// - its source let go, and its target past the count or not holding
+    ///   the partition at the source's close: undone, the record's abort,
+    ///   and the source opened again from its own chain under the row's
+    ///   token (4.2, Abort);
     /// - any other way: left `moving`, said.
+    ///
+    /// And each `open` row whose head in the database it names is let go
+    /// -- an abort found after its source let go -- has that head opened
+    /// again from its own chain under the row's token.
     ///
     /// Each finished move's `PartitionMoved` journalled where this mover
     /// journals; answers them. Nothing where the moves are not run through
@@ -272,15 +280,43 @@ impl Mover {
             }
         };
         let count = self.stores[0].partition_count().max(1);
+        // The heads each database holds let go, read once: an `open` row
+        // whose head where it names is let go -- an abort found after its
+        // source let go, a stale mover's let-go under a row already undone
+        // -- is opened again there, from that database's own chain (4.2,
+        // Abort). A database not read opens nothing this time.
+        let let_go: Vec<BTreeSet<String>> = self
+            .stores
+            .iter()
+            .map(|store| {
+                store.let_go_heads().unwrap_or_else(|failed| {
+                    tracing::warn!(%failed, "a book database's let-go heads were not read");
+                    BTreeSet::new()
+                })
+            })
+            .collect();
         let mut finished = Vec::new();
         for held in listed.items {
-            let Some(to) = held.assigned.moving_to else {
-                continue;
-            };
             let partition = held.item;
             if !(0..count).any(|n| crate::store::partition_named(n) == partition) {
                 continue;
             }
+            let Some(to) = held.assigned.moving_to else {
+                let here = held.assigned.database.unwrap_or(0) as usize;
+                if let_go
+                    .get(here)
+                    .is_some_and(|heads| heads.contains(&partition))
+                {
+                    if let Err(failed) = self.reopen(&partition, &held.assigned) {
+                        tracing::warn!(
+                            partition,
+                            %failed,
+                            "a head let go under a row the record holds open is not opened again yet"
+                        );
+                    }
+                }
+                continue;
+            };
             match self.finish_or_undo_one(&partition, &held.assigned, to) {
                 Ok(Some(ended)) => {
                     if let Some((bus, store)) = &self.journalling {
@@ -355,14 +391,28 @@ impl Mover {
             (tip.held == closing).then(|| tip.held_digest.clone())
         };
         if target >= self.groups.count() || at.as_ref() != Some(&tip.head_digest) {
-            tracing::warn!(
+            // Not to be finished: undone after its source let go (4.2,
+            // Abort): the record's abort, then the source opened again
+            // from its own chain under the row's token, never from the copy.
+            let abort = Change::Abort { read: read.clone() };
+            assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
+            if across {
+                self.let_go_aborted(to, partition);
+            }
+            tracing::info!(
                 partition,
+                from = read.writer_group,
                 target,
                 closing,
-                "a move its mover stopped in after its source let go is not finished: its target \
-                 does not hold the partition at the source's close, or its group is past the \
-                 count; it stays moving"
+                "a move its mover stopped in after its source let go is undone from the record: its \
+                 target does not hold the partition at the source's close, or its group is past \
+                 the count"
             );
+            let undone = Assigned {
+                moving_to: None,
+                ..read.clone()
+            };
+            self.reopen(partition, &undone)?;
             return Ok(None);
         }
         let switch = Change::Switch {
@@ -400,6 +450,30 @@ impl Mover {
             reason: String::new(),
             moved_at_ns: self.clock.now_ns(),
         })))
+    }
+
+    /// `partition`'s head let go in the database its `row` names, opened
+    /// again there from that database's own chain under the row's token,
+    /// named its group (4.2, Abort: the source's head reopened under A's
+    /// unchanged token). Refused as fenced where the head is held at a
+    /// token above the row's.
+    fn reopen(&self, partition: &str, row: &Assigned) -> Result<()> {
+        let here = row.database.unwrap_or(0) as usize;
+        let source = self.stores.get(here).ok_or_else(|| {
+            StoreError::Unavailable(format!(
+                "the record names database {here} for {partition}, which this book does not reach"
+            ))
+        })?;
+        let epoch = source.reopen_let_go(partition, row.writer_group, row.token)?;
+        self.groups.assign(partition, Some(row.writer_group));
+        tracing::info!(
+            partition,
+            group = row.writer_group,
+            database = here,
+            epoch,
+            "a head let go by a move that did not switch is open again, from its own chain"
+        );
+        Ok(())
     }
 
     /// Each move's record journalled through `bus` on `store`'s `~control`

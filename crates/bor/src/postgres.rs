@@ -6446,6 +6446,118 @@ impl PostgresStore {
         })
     }
 
+    /// `partition`'s head here, let go by a move that was then aborted,
+    /// opened again from this database's own chain (M2 4.2, Abort): at the
+    /// sequence and digest it let go at, its own entries taken again to it
+    /// -- never from a copy -- named writer group `group`'s, under `token`,
+    /// the record's for the item. Never brought down: a head held at a
+    /// token above `token` (the other side's fence at a later generation,
+    /// DL 2026-12-19, M2 batch 1219b item 1) is refused as fenced, nothing
+    /// changed (3.3, lower). Answers the epoch.
+    pub fn reopen_let_go(
+        &self,
+        partition: &str,
+        group: u32,
+        token: meridian_changes::token::Token,
+    ) -> Result<u64> {
+        let tip = self.tip(partition)?.ok_or_else(|| {
+            StoreError::Unavailable(format!(
+                "{partition} has no head in book database {}: nothing to reopen",
+                self.database_number()
+            ))
+        })?;
+        if !tip.let_go {
+            return Err(StoreError::Unavailable(format!(
+                "{partition}'s head in book database {} is not let go: nothing to reopen",
+                self.database_number()
+            )));
+        }
+        // Where a source let go, at the last entry it holds: never a copy's
+        // head, behind what it was copied through (4.2 step 3).
+        if tip.held != tip.head {
+            return Err(StoreError::Unavailable(format!(
+                "{partition}'s head in book database {} is at sequence {} and its entries reach \
+                 {}: a copy's, not reopened",
+                self.database_number(),
+                tip.head,
+                tip.held
+            )));
+        }
+        match self.chain_of(partition, 0, &[], tip.head)? {
+            Ok(digest) if digest == tip.head_digest => {}
+            Ok(_) => {
+                return Err(StoreError::Unavailable(format!(
+                    "{partition}'s own chain in book database {} does not end at its head's \
+                     digest at sequence {}: not reopened",
+                    self.database_number(),
+                    tip.head
+                )))
+            }
+            Err(broken) => {
+                return Err(StoreError::Unavailable(format!(
+                    "{partition}'s own chain in book database {} is broken ({broken}): not \
+                     reopened",
+                    self.database_number()
+                )))
+            }
+        }
+        let mut conn = self.conn()?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            let reopened = tx
+                .execute(
+                    "UPDATE book_partition_head
+                        SET state = 'open', writer_group = $2, epoch = $3, generation = $4
+                      WHERE partition = $1 AND state = 'let-go' AND sequence = $5
+                        AND coalesce(last_digest, ''::bytea) = $6
+                        AND (generation, epoch) <= ($4, $3)",
+                    &[
+                        &partition,
+                        &(group as i32),
+                        &(token.epoch as i64),
+                        &i32::try_from(token.generation).unwrap_or(i32::MAX),
+                        &(tip.head as i64),
+                        &tip.head_digest,
+                    ],
+                )
+                .map_err(unavailable)?;
+            if reopened == 1 {
+                return Ok(token.epoch);
+            }
+            let held = tx
+                .query_opt(
+                    "SELECT generation, epoch FROM book_partition_head WHERE partition = $1",
+                    &[&partition],
+                )
+                .map_err(unavailable)?
+                .map(|row| meridian_changes::token::Token {
+                    generation: u32::try_from(row.get::<_, i32>(0)).unwrap_or_default(),
+                    epoch: row.get::<_, i64>(1) as u64,
+                });
+            match held {
+                Some(head) if head > token => Err(meridian_changes::Fenced { mine: token, head }.into()),
+                _ => Err(StoreError::Unavailable(format!(
+                    "{partition}'s head in book database {} changed since it was read: not reopened",
+                    self.database_number()
+                ))),
+            }
+        })
+    }
+
+    /// The partitions whose head this database holds let go by a move (M2
+    /// 3.3), read at once.
+    pub fn let_go_heads(&self) -> Result<std::collections::BTreeSet<String>> {
+        Ok(self
+            .conn()?
+            .query(
+                "SELECT partition FROM book_partition_head WHERE state = 'let-go'",
+                &[],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect())
+    }
+
     /// What this database projected of the accounts `partition` places let
     /// go, their entries kept: the partition moved to another database,
     /// which holds them whole (as [`Self::forget_moved_out`] for an

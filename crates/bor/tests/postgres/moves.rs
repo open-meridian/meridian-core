@@ -405,3 +405,109 @@ fn a_move_its_mover_stopped_in_before_the_switch_is_undone_or_finished_from_the_
     assert!(next.finish_or_undo().is_empty());
     assert_eq!(now(&record, &undone).moving_to, None);
 }
+
+// ---- Rows part 4c-iv ------------------------------------------------------
+
+/// A mover over `stores` through `record`, at `seat`, its groups `groups`.
+fn mover_over(
+    stores: Vec<Arc<PostgresStore>>,
+    groups: Groups,
+    record: &Scratch,
+    seat: assignment::Mover,
+) -> Mover {
+    Mover::new(
+        stores,
+        groups,
+        Settings {
+            switch: std::time::Duration::from_secs(2),
+            ..Default::default()
+        },
+        Arc::new(meridian_clock::SystemClock),
+    )
+    .through_record(opener(record), fixed(seat))
+}
+
+/// `mover` run on `partition` to group 1, stopped at `point`.
+fn stopped_at(mover: &Mover, point: &str, partition: &str) {
+    use meridian_changes::moves::points;
+    points::arm(
+        point,
+        partition,
+        Arc::new(|_: &str| -> Result<(), String> { Err("the mover stopped here".into()) }),
+    );
+    let ran = mover.run(partition, 1, &Asked::default());
+    points::disarm(point, partition);
+    assert!(ran.is_err(), "stopped at {point}: {ran:?}");
+}
+
+/// An account `store` places in `partition` (of `count`), placed.
+fn placed_in(store: &dyn Store, partition: &str, count: u32) -> String {
+    loop {
+        let account = unique("ACC-4c4");
+        if meridian_bor::store::placement_of(&account, count) == partition {
+            assert_eq!(store.place_first(&account, &account).unwrap(), partition);
+            break account;
+        }
+    }
+}
+
+/// M2 4.2, Abort, after step 2 (s2a (A)): a move whose source let go, its
+/// row then undone in the record -- a stale mover's let-go under a row
+/// already `open` -- has its source opened again by the next holder of the
+/// mover's seat, from its own chain: at the sequence and digest it let go
+/// at, under the record's token for the item, named its group. Before, an
+/// `open` row was never read: the head stayed let go for ever, the item
+/// served by nobody.
+#[test]
+fn an_abort_found_after_the_source_let_go_reopens_it_from_its_own_chain() {
+    use meridian_changes::assignment::Change;
+    let (url, stores, record) = seated_book("bor_move_reopen");
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
+    let before = stores[0].tip(&partition).unwrap().expect("a head");
+    assert!(
+        before.head > 0 && !before.head_digest.is_empty(),
+        "{before:?}"
+    );
+    let first = mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    stopped_at(&first, "book.switch.let-go", &partition);
+    assert_eq!(head(&url, &partition).3, "let-go");
+    // Undone in the record by the next holder of the mover's seat.
+    let seat = taken_by(&record, "bor-0-next");
+    let moving = now(&record, &partition);
+    assert_eq!(moving.moving_to, Some((1, 0)), "{moving:?}");
+    assignment::set(
+        &*opener(&record),
+        &item(&partition),
+        &Change::Abort { read: moving },
+        &seat,
+    )
+    .expect("the record's abort");
+    let undone = now(&record, &partition);
+    assert_eq!((undone.writer_group, undone.moving_to), (0, None));
+    let next = mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        seat,
+    );
+    assert!(next.finish_or_undo().is_empty(), "nothing moved");
+    let after = stores[0].tip(&partition).unwrap().expect("a head");
+    assert_eq!(
+        (after.head, &after.head_digest, after.let_go),
+        (before.head, &before.head_digest, false),
+        "opened again at its own last digest"
+    );
+    let (group, epoch, generation, state) = head(&url, &partition);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (0, undone.token.epoch, undone.token.generation, "open"),
+        "named its group, under the record's token"
+    );
+}

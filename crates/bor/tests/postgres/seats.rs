@@ -935,7 +935,10 @@ fn act_once_said(writer: &PostgresStore) -> Result<(), String> {
 }
 
 /// One act on `account` by `writer`: an attribute set.
-fn act_once(writer: &dyn Store, account: &str) -> Result<(), meridian_bor::store::StoreError> {
+pub(super) fn act_once(
+    writer: &dyn Store,
+    account: &str,
+) -> Result<(), meridian_bor::store::StoreError> {
     use meridian_bor::decide::{set_attribute, Context};
     use meridian_bor::store::Decided;
     let account = account.to_string();
