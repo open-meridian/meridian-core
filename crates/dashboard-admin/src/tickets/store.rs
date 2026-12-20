@@ -1143,23 +1143,24 @@ impl TicketStore for InPostgres {
 
     fn advance(&self, subject: &str, reader: &str, to: i64, notice_id: &str) -> Result<(), String> {
         let mut conn = self.database.conn()?;
-        let mut tx = conn.transaction().map_err(said)?;
-        reads_every_kind(&mut tx)?;
-        // The notice's ID kept beside its number, as the release before
-        // this one reads a place: never a lower one than it holds, since
-        // the numbers' order is not the IDs' (review 2 of v31a-core-1,
-        // finding 3).
-        tx.execute(
-            "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (subject, reader) DO UPDATE
-                SET seq = excluded.seq,
-                    notice_id = greatest(dashboard_inbox_cursor.notice_id, excluded.notice_id)
-              WHERE dashboard_inbox_cursor.seq < excluded.seq",
-            &[&subject, &reader, &notice_id, &to],
-        )
-        .map_err(said)?;
-        tx.commit().map_err(said)
+        meridian_changes::transaction::write(&mut conn, said, |tx| {
+            reads_every_kind(&mut **tx)?;
+            // The notice's ID kept beside its number, as the release before
+            // this one reads a place: never a lower one than it holds, since
+            // the numbers' order is not the IDs' (review 2 of v31a-core-1,
+            // finding 3).
+            tx.execute(
+                "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (subject, reader) DO UPDATE
+                    SET seq = excluded.seq,
+                        notice_id = greatest(dashboard_inbox_cursor.notice_id, excluded.notice_id)
+                  WHERE dashboard_inbox_cursor.seq < excluded.seq",
+                &[&subject, &reader, &notice_id, &to],
+            )
+            .map_err(said)?;
+            Ok(())
+        })
     }
 
     fn read_new(
