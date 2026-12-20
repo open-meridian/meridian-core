@@ -14,7 +14,16 @@
 -- health), which the table keeps once, and its second insert does nothing.
 -- The trigger takes the person's head first, then looks, so the copy that
 -- waited for the head sees the notice the other committed, and no number is
--- left unused.
+-- left unused by two copies of this release.
+--
+-- One case leaves a number unused, and is not closed here: the release
+-- before inserts a keyed notice of another kind, which takes no head, and
+-- has not committed when a copy of this release inserts the same one. This
+-- copy takes the head, does not see the other's row, takes the next
+-- number, then waits on that row and inserts nothing. Closing it would take
+-- a lock of a kind this table does not use. The number is never reused: a
+-- person's sequence can skip one there while an upgrade rolls, so a skipped
+-- number is not a notice lost (the re-review of C1 part 3's fixes, N5).
 --
 -- The notices kept before this one with no number are numbered after each
 -- person's last number, in their IDs' order. Nothing already numbered is
