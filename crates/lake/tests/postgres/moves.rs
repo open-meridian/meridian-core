@@ -221,3 +221,74 @@ fn an_aborted_range_move_leaves_the_record_open_under_its_group_and_its_token_un
         "the source's row is never let go"
     );
 }
+
+/// lake-bin's mover (M2 4.2, 4.6): a move by a mover through the record
+/// whose seat was taken again since it was made (a new database timeline)
+/// is intended there with the asker's reason and switched to the target,
+/// the range opened under the switch's token. Before, a mover holding its
+/// seat's token as it was when made was refused at its intent once the
+/// seat was taken again.
+#[test]
+fn a_move_by_a_mover_whose_seat_was_taken_again_is_intended_and_switched_at_its_seat_now() {
+    let (url, zero, dataset, record) = seated_lake("lake_move_retaken");
+    let open = opener(&record);
+    let seat = Seat {
+        store: "lake".into(),
+        writer_group: 0,
+        writer_groups: 2,
+    };
+    let taken = meridian_changes::seat::take(&*open, &seat, "lake-0", "a test's writer").unwrap();
+    let held = Arc::new(std::sync::Mutex::new(Some(taken)));
+    let seated: Arc<assignment::Seated> = {
+        let held = Arc::clone(&held);
+        Arc::new(move || {
+            held.lock().unwrap().map(|seat| assignment::Mover {
+                holder: "lake-0".into(),
+                seat,
+            })
+        })
+    };
+    let mover = mover(
+        &zero,
+        Settings {
+            switch: std::time::Duration::from_secs(2),
+            ..Default::default()
+        },
+    )
+    .through_record(Arc::clone(&open), seated);
+    // Its seat taken again, as on a new database timeline (4.6).
+    let again =
+        meridian_changes::seat::take_again(&*open, &seat, "lake-0", "a new timeline", taken.epoch)
+            .unwrap();
+    assert!(again > taken, "{again:?} {taken:?}");
+    *held.lock().unwrap() = Some(again);
+    let changed = causes(&record, &dataset);
+    let reason = "spread the lake over both writer groups";
+    let ended = mover.run(
+        &dataset,
+        1,
+        &Asked {
+            by_hand: true,
+            moved_by: "https://directory.example.org|8812".into(),
+            reason: reason.into(),
+        },
+    );
+    assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+    let after = now(&record, &dataset);
+    assert_eq!(
+        (after.writer_group, after.moving_to),
+        (1, None),
+        "the record names the target: {after:?}"
+    );
+    assert_eq!(
+        causes(&record, &dataset)[changed.len()..],
+        [reason, "PartitionMoved"],
+        "intended with the asker's reason, then switched, in the record"
+    );
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, after.token.epoch, after.token.generation, "open"),
+        "the range opened under the switch's token"
+    );
+}

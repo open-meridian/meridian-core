@@ -635,19 +635,25 @@ fn run() -> Result<(), String> {
         // several groups, those a changed count calls for, at start and
         // each minute after.
         if groups.holds_control() {
-            let mover = Arc::new(
-                meridian_lake::partition_moves::Mover::new(
-                    every_database.clone(),
-                    groups,
-                    meridian_lake::partition_moves::Settings::from_env(),
-                    clock(),
-                )
-                .waiting_for_rollout(
-                    revision.clone(),
-                    meridian_member::member::seen_every_and_within().1,
-                )
-                .logging(),
-            );
+            let mover = meridian_lake::partition_moves::Mover::new(
+                every_database.clone(),
+                groups,
+                meridian_lake::partition_moves::Settings::from_env(),
+                clock(),
+            )
+            .waiting_for_rollout(
+                revision.clone(),
+                meridian_member::member::seen_every_and_within().1,
+            )
+            .logging();
+            // Through the ownership record where this writer took its seat
+            // there (M2 4.2): each move intended, switched or aborted by
+            // the holder of the lake's group-0 seat, at its token as held
+            // at each ask.
+            let mover = Arc::new(match holding.mover() {
+                Some((open, seated)) => mover.through_record(open, seated),
+                None => mover,
+            });
             meridian_lake::partition_moves::serve(&bus, &mover);
             if groups.several() {
                 meridian_member::background(async move {
