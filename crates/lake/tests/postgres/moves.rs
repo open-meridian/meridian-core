@@ -57,16 +57,23 @@ fn opener(record: &Scratch) -> Arc<meridian_lake::partition_moves::OpenRecord> {
 /// The mover's seat as the record answers it: group 0's seat taken there,
 /// once, and answered at each ask.
 fn mover_of(record: &Scratch) -> Arc<assignment::Seated> {
+    taken_by(record, "lake-0")
+}
+
+/// Group 0's seat taken in the record by `holder`, once, and answered at
+/// each ask.
+fn taken_by(record: &Scratch, holder: &str) -> Arc<assignment::Seated> {
     let open = opener(record);
     let seat = Seat {
         store: "lake".into(),
         writer_group: 0,
         writer_groups: 2,
     };
-    let token = meridian_changes::seat::take(&*open, &seat, "lake-0", "a test's mover").unwrap();
+    let token = meridian_changes::seat::take(&*open, &seat, holder, "a test's mover").unwrap();
+    let holder = holder.to_string();
     Arc::new(move || {
         Some(assignment::Mover {
-            holder: "lake-0".into(),
+            holder: holder.clone(),
             seat: token,
         })
     })
@@ -291,4 +298,207 @@ fn a_move_by_a_mover_whose_seat_was_taken_again_is_intended_and_switched_at_its_
         (1, after.token.epoch, after.token.generation, "open"),
         "the range opened under the switch's token"
     );
+}
+
+/// Another dataset of group 0's in the lake `zero` writes, written once
+/// and seeded in the record at group 0, database 0.
+fn another_dataset(zero: &PostgresStore, record: &Scratch) -> String {
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:another{n}")))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == 0)
+        .unwrap();
+    zero.record(&dataset, vec![trade(&dataset, "a0", "ETH-USD", 10)], 1_000)
+        .unwrap();
+    zero.pin_owners().unwrap();
+    zero.read_owners().unwrap();
+    let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    assignment::seed(&mut client, &item(&dataset), 0, 0, 1).unwrap();
+    dataset
+}
+
+/// `mover` run to `target` with `point` armed to stop it there: refused.
+fn stopped_at(mover: &Mover, point: &str, dataset: &str, target: u32) {
+    use meridian_changes::moves::points;
+    points::arm(
+        point,
+        dataset,
+        Arc::new(|_: &str| -> Result<(), String> { Err("the mover stopped here".into()) }),
+    );
+    let ran = mover.run(dataset, target, &Asked::default());
+    points::disarm(point, dataset);
+    assert!(ran.is_err(), "stopped at {point}: {ran:?}");
+}
+
+/// M2 4.2, Crashes, before step 4: a mover stopped after its intent and
+/// before the switch -- once before its source let go, once after --
+/// leaves each row `moving` in the record; the next holder of its seat,
+/// reading them there, undoes the first (its source never let go: open
+/// under group 0 again, its token unchanged) and finishes the second
+/// (switched, the range's row opened under the switch's token): each row
+/// open at exactly one group, the one the record names. Before, nothing
+/// read a `moving` row: each stayed moving for ever, the second's range
+/// let go.
+#[test]
+fn a_range_move_its_mover_stopped_in_before_the_switch_is_undone_or_finished_from_the_record() {
+    let (url, zero, undone, record) = seated_lake("lake_move_crash");
+    let finished = another_dataset(&zero, &record);
+    let settings = || Settings {
+        switch: std::time::Duration::from_secs(2),
+        ..Default::default()
+    };
+    let first = mover(&zero, settings()).through_record(opener(&record), mover_of(&record));
+    stopped_at(&first, "lake.move.intended", &undone, 1);
+    stopped_at(&first, "lake.switch.let-go", &finished, 1);
+    for dataset in [&undone, &finished] {
+        let row = now(&record, dataset);
+        assert_eq!(row.moving_to, Some((1, 0)), "{dataset} moving: {row:?}");
+    }
+    assert_eq!(range_row(&url, &undone).3, "open");
+    assert_eq!(range_row(&url, &finished).3, "let-go");
+    let (undone_was, finished_was) = (causes(&record, &undone), causes(&record, &finished));
+    // The next holder of the mover's seat.
+    let next =
+        mover(&zero, settings()).through_record(opener(&record), taken_by(&record, "lake-0-next"));
+    let before = now(&record, &undone);
+    let ended = next.finish_or_undo();
+    let row = now(&record, &undone);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to, row.token),
+        (0, Some(0), None, before.token),
+        "undone: open under group 0, its token unchanged"
+    );
+    assert_eq!(
+        causes(&record, &undone)[undone_was.len()..],
+        ["PartitionMoveAborted"]
+    );
+    let (group, _, _, state) = range_row(&url, &undone);
+    assert_eq!((group, state.as_str()), (0, "open"), "never let go");
+    let row = now(&record, &finished);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (1, Some(0), None),
+        "finished: open under the target"
+    );
+    assert_eq!(
+        causes(&record, &finished)[finished_was.len()..],
+        ["PartitionMoved"]
+    );
+    let (group, epoch, generation, state) = range_row(&url, &finished);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "the range opened under the switch's token"
+    );
+    assert!(
+        matches!(ended.as_slice(), [Ended::Moved(moved)]
+            if moved.partition == finished && moved.to_group == 1 && moved.epoch == row.token.epoch),
+        "{ended:?}"
+    );
+    // Nothing more to finish or undo.
+    assert!(next.finish_or_undo().is_empty());
+    assert_eq!(now(&record, &undone).moving_to, None);
+}
+
+/// M2 4.2, Crashes, with one writer group: the control group's sweep at
+/// start and each minute after reads the record whatever the count of
+/// groups, and undoes a range's move left `moving` (the count lowered
+/// after its mover stopped). Before, with one group the sweep never ran:
+/// the row stayed moving.
+#[test]
+fn the_sweep_with_one_writer_group_undoes_a_range_move_left_moving() {
+    let (url, zero, dataset, record) = seated_lake("lake_move_one_group");
+    let settings = || Settings {
+        switch: std::time::Duration::from_secs(2),
+        ..Default::default()
+    };
+    let first = mover(&zero, settings()).through_record(opener(&record), mover_of(&record));
+    stopped_at(&first, "lake.move.intended", &dataset, 1);
+    assert_eq!(now(&record, &dataset).moving_to, Some((1, 0)));
+    // The count lowered to one group: its sweep.
+    let one = Mover::new(
+        vec![Arc::clone(&zero)],
+        Groups::new(0, 1).unwrap(),
+        settings(),
+        Arc::new(SystemClock),
+    )
+    .through_record(opener(&record), taken_by(&record, "lake-0-one"));
+    let before = now(&record, &dataset);
+    assert!(one.sweep().is_empty());
+    let row = now(&record, &dataset);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to, row.token),
+        (0, Some(0), None, before.token),
+        "undone by the one group's sweep"
+    );
+    assert_eq!(range_row(&url, &dataset).3, "open");
+}
+
+/// M2 4.2, Crashes, after step 4 ("the record says the target ... the
+/// target finishes step 5 from the record"): a range's move between
+/// databases switched in the record whose target was not opened
+/// (`lake.switch.between`: let go, its open owed) is opened by the sweep
+/// at the source's close under the record's token. Before, nothing
+/// through the record opened it: it stayed let go.
+#[test]
+fn a_target_left_let_go_after_its_switch_is_opened_by_the_sweep_under_the_records_token() {
+    use meridian_changes::moves::points;
+    let a = across("lake-owed", false);
+    let partition = a.dataset.clone();
+    let record = Scratch::ownership_record(
+        &test_database(),
+        &unique("lake_owed_record").replace(['-', ':'], "_"),
+    );
+    {
+        let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+        for group in 0..2 {
+            client
+                .execute("SELECT ownership_seed_seat('lake', 2, $1, 1)", &[&group])
+                .unwrap();
+        }
+        assignment::seed(&mut client, &item(&partition), 0, 0, 1).unwrap();
+    }
+    let mover = a.mover().through_record(opener(&record), mover_of(&record));
+    points::arm(
+        "lake.switch.between",
+        &partition,
+        Arc::new(|_: &str| -> Result<(), String> {
+            Err("stopped between the two databases".into())
+        }),
+    );
+    assert!(mover.begin(&partition));
+    let ran = mover.run(
+        &partition,
+        1,
+        &Asked {
+            by_hand: true,
+            moved_by: "https://directory.example.org|8812".into(),
+            reason: "to group 1's database".into(),
+        },
+    );
+    points::disarm("lake.switch.between", &partition);
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (1, Some(1), None),
+        "switched in the record: {row:?}"
+    );
+    assert_eq!(
+        range_row(&a.urls[1], &partition).3,
+        "let-go",
+        "its open owed"
+    );
+    assert!(mover.finish_or_undo().is_empty());
+    let (group, epoch, generation, state) = range_row(&a.urls[1], &partition);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "the target opened under the record's token"
+    );
+    assert_eq!(
+        range_row(&a.urls[0], &partition).3,
+        "let-go",
+        "the source stays let go"
+    );
+    assert_eq!(now(&record, &partition), row, "the record unchanged");
 }

@@ -655,23 +655,26 @@ fn run() -> Result<(), String> {
                 None => mover,
             });
             meridian_lake::partition_moves::serve(&bus, &mover);
-            if groups.several() {
-                meridian_member::background(async move {
-                    loop {
-                        let mover = Arc::clone(&mover);
-                        let moved = tokio::task::spawn_blocking(move || mover.rebalance().len())
-                            .await
-                            .unwrap_or(0);
-                        if moved > 0 {
-                            tracing::info!(
-                                moved,
-                                "ranges moved by the changed count of writer groups"
-                            );
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            // At start and each minute after, whatever the count of groups:
+            // each move the record holds `moving` finished or undone from
+            // the record (M2 4.2, Crashes); with several groups, then the
+            // moves a changed count calls for.
+            meridian_member::background(async move {
+                loop {
+                    let mover = Arc::clone(&mover);
+                    let moved = tokio::task::spawn_blocking(move || mover.sweep().len())
+                        .await
+                        .unwrap_or(0);
+                    if moved > 0 {
+                        tracing::info!(
+                            moved,
+                            "ranges moved by the sweep: finished from the record, or by the \
+                             changed count of writer groups"
+                        );
                     }
-                });
-            }
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+            });
         }
         // Every plugin shard's epoch, in every database this member writes,
         // raised to the highest its takes' records name before it serves: a
