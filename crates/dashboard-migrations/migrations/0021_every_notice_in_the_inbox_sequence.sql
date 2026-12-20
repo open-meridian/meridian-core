@@ -18,11 +18,13 @@
 --
 -- The notices kept before this one with no number are numbered after each
 -- person's last number, in their IDs' order. Nothing already numbered is
--- renumbered and no place moves, so a reader skips nothing it had not read
--- and reads nothing again: the notices numbered here were never returned
--- by a place, and each reader's next read returns them once. The backfill
--- changes no notice but its number and files none. The table is held from
--- the start, so no notice is inserted unnumbered while they are numbered.
+-- renumbered. A reader whose place was at the person's last number had
+-- read everything, and the notices numbered here were shown to it before
+-- as the latest: its place moves past them, so it reads none again. Any
+-- other place stays where it was, and its next read returns them once,
+-- after the tickets' notices it had not read. The backfill changes no
+-- notice but its number and files none. The table is held from the start,
+-- so no notice is inserted unnumbered while they are numbered.
 --
 -- While an upgrade rolls, a dashboard of the release before reads only a
 -- ticket's notices, and moves a reader's place to the last it read, past
@@ -37,6 +39,9 @@
 -- Written to be run again harmlessly, as every migration here is.
 
 LOCK TABLE dashboard_notice IN SHARE ROW EXCLUSIVE MODE;
+
+-- This migration moves places as this release moves them.
+SELECT set_config('meridian.inbox_every_kind', 'on', true);
 
 ALTER TABLE dashboard_inbox_cursor ADD COLUMN IF NOT EXISTS kinds_from bigint;
 
@@ -59,6 +64,15 @@ BEGIN
     RETURN NEW;
 END
 $$;
+
+-- A place at the person's last number moves past the notices numbered
+-- below, which it was shown before as the latest.
+UPDATE dashboard_inbox_cursor c
+   SET seq = c.seq + unnumbered.count
+  FROM (SELECT subject, count(*) AS count FROM dashboard_notice
+         WHERE inbox_seq IS NULL GROUP BY subject) unnumbered
+ WHERE unnumbered.subject = c.subject
+   AND c.seq = coalesce((SELECT h.seq FROM dashboard_inbox_head h WHERE h.subject = c.subject), 0);
 
 WITH numbered AS (
     SELECT n.notice_id,

@@ -1,11 +1,14 @@
-//! Migration 21 while an upgrade rolls (the review of C1 part 3, R1): a
-//! place the release before moves by number is never held, and the
-//! notices of another kind it passed are read once by this release.
+//! Migration 21 while an upgrade rolls (the review of C1 part 3, R1 and
+//! R5): a place the release before moves by number is never held, and the
+//! notices of another kind it passed are read once by this release; and
+//! the notices numbered by the backfill are not new to a reader that had
+//! read everything.
 
+use meridian_dashboard_bin::database::Database;
 use meridian_dashboard_bin::latency::notices::NoticeStore as _;
 use meridian_dashboard_bin::tickets;
 
-use super::{episode, migrated, notice, read_ids, ticket, T0};
+use super::{episode, migrated, notice, read_ids, scratch, ticket, T0};
 
 /// The release before's read, as it wrote it: a ticket's notices after the
 /// place's number, at most 200, and the place moved to the last.
@@ -144,4 +147,50 @@ fn the_release_before_reads_on_past_a_page_of_tickets_notices() {
         missed.is_empty(),
         "never returned by the release before: {missed:?}"
     );
+}
+
+/// R5: a reader that had read everything before 21 -- its place at the
+/// person's last number -- is not told again of the notices the backfill
+/// numbered after it, which were shown before as the latest.
+#[test]
+fn a_place_at_the_persons_last_before_21_reads_nothing_the_backfill_numbered() {
+    use tickets::TicketStore as _;
+    let url = scratch("inbox_r5_head");
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    raw.batch_execute(
+        "CREATE TABLE dashboard_schema_migration (
+             version bigint PRIMARY KEY, name text NOT NULL, applied_at_ns bigint NOT NULL)",
+    )
+    .unwrap();
+    for (version, name, sql) in meridian_dashboard_bin::database::migrations() {
+        if version > 20 {
+            continue;
+        }
+        raw.batch_execute(sql).unwrap();
+        raw.execute(
+            "INSERT INTO dashboard_schema_migration VALUES ($1, $2, 0)",
+            &[&version, &name],
+        )
+        .unwrap();
+    }
+    let database = Database::connect(&url, 2).expect("connects");
+    let store = tickets::InPostgres::on(database.clone());
+    store.insert(&ticket("TKT-01", "r5-1", T0), &[]).unwrap();
+    ticket_notice(&mut raw, "01B", "local|ada");
+    raw.execute(
+        "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, kind, author_provenance,
+             plugin_instance_id, about, changed_ns, read)
+         VALUES ('01E', 'local|ada', NULL, 'latency_breached', 'rules', 'ops-1', 'p99', $1, false)",
+        &[&T0],
+    )
+    .unwrap();
+    // Ada's agent had read everything: its place at her last number.
+    store.advance("local|ada", "DLG-1", 1, "01B").unwrap();
+    database.migrate(&meridian_clock::SystemClock).unwrap();
+    assert!(
+        read_ids(&store, "local|ada", "DLG-1").is_empty(),
+        "a notice shown before 21 was read as new"
+    );
+    // A reader with no place yet reads everything.
+    assert_eq!(read_ids(&store, "local|ada", "DLG-NEW"), ["01B", "01E"]);
 }

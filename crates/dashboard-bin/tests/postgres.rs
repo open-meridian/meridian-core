@@ -1120,10 +1120,11 @@ fn a_notice_every_copy_files_takes_one_number() {
 }
 
 /// Migration 21 over notices and places kept before it: a ticket's
-/// notices keep their numbers and every place stays where it was; the
-/// notices of every other kind are numbered after each person's last, in
-/// their IDs' order. Nothing unread is skipped -- each reader reads them
-/// once -- and nothing read is read again.
+/// notices keep their numbers; the notices of every other kind are
+/// numbered after each person's last, in their IDs' order. A place at the
+/// person's last had read everything and was shown them as the latest: it
+/// moves past them. Every other place stays where it was and reads them
+/// once. Nothing read is read again.
 #[test]
 fn the_inbox_numbered_by_migration_21_reads_on_from_each_place() {
     use tickets::TicketStore as _;
@@ -1189,8 +1190,8 @@ fn the_inbox_numbered_by_migration_21_reads_on_from_each_place() {
         "the others numbered after the last, in their IDs' order"
     );
     assert_eq!(store.cursor("local|ada", "").unwrap(), 1);
-    assert_eq!(store.cursor("local|ada", "DLG-1").unwrap(), 2);
-    assert_eq!(read_ids(&store, "local|ada", "DLG-1"), ["01C", "01E"]);
+    assert_eq!(store.cursor("local|ada", "DLG-1").unwrap(), 4);
+    assert!(read_ids(&store, "local|ada", "DLG-1").is_empty());
     assert_eq!(read_ids(&store, "local|ada", ""), ["01D", "01C", "01E"]);
     assert_eq!(
         read_ids(&store, "local|ada", "DLG-NEW"),
