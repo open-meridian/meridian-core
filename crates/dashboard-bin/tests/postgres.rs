@@ -984,6 +984,9 @@ fn the_inbox_numbered_by_the_upgrade_reads_on_from_each_place() {
 
 // ── Every notice in the inbox's sequence (migration 21) ─────────────────────
 
+#[path = "postgres_parts/inbox_rolling_21.rs"]
+mod inbox_rolling_21;
+
 /// What one read of a reader's place returned, by notice ID.
 fn read_ids(store: &tickets::InPostgres, subject: &str, reader: &str) -> Vec<String> {
     ids(tickets::store::read_new(store, subject, reader, 50).unwrap())
@@ -1198,11 +1201,10 @@ fn the_inbox_numbered_by_migration_21_reads_on_from_each_place() {
 
 /// While an upgrade to 21 rolls, a dashboard of the release before reads a
 /// ticket's notices alone and moves a place to the last it read, past a
-/// notice of another kind numbered between. The place stops before that
-/// notice, which this release still reads: a ticket's notice after it may
-/// be read twice while the upgrade rolls, and none is lost.
+/// notice of another kind numbered between. The place stays where it was
+/// moved, and this release still reads that notice: none is lost.
 #[test]
-fn a_place_the_release_before_21_moves_stops_before_a_notice_of_another_kind() {
+fn a_place_the_release_before_21_moves_past_a_notice_of_another_kind_still_reads_it() {
     use meridian_dashboard_bin::latency::notices::NoticeStore as _;
     use tickets::TicketStore as _;
     let (url, database) = migrated("inbox_rolling_21");

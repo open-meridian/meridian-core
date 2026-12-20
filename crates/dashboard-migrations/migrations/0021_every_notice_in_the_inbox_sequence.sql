@@ -27,17 +27,18 @@
 -- While an upgrade rolls, a dashboard of the release before reads only a
 -- ticket's notices, and moves a reader's place to the last it read, past
 -- any notice of another kind numbered between. The places' trigger keeps
--- such a notice unread: a place the release before moves, or makes, stops
--- before the first notice of another kind it passed, counted from the place
--- already kept (none: from the start). That release reads the tickets'
--- notices after it again: while the upgrade rolls a notice may be read
--- twice, and none is lost. This release says it reads every kind
--- (`meridian.inbox_every_kind`, set in the reading transaction), and its
--- moves are kept as they are.
+-- where such a move began passing them (`kinds_from`): the place stays
+-- where the release before moved it, so neither release reads a ticket's
+-- notice again, and this release reads the notices of other kinds the
+-- place passed, from there, before those after it. This release says it
+-- reads every kind (`meridian.inbox_every_kind`, set in the reading
+-- transaction), and its moves are kept as they are.
 --
 -- Written to be run again harmlessly, as every migration here is.
 
 LOCK TABLE dashboard_notice IN SHARE ROW EXCLUSIVE MODE;
+
+ALTER TABLE dashboard_inbox_cursor ADD COLUMN IF NOT EXISTS kinds_from bigint;
 
 CREATE OR REPLACE FUNCTION dashboard_notice_takes_its_number() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -78,11 +79,15 @@ ON CONFLICT (subject) DO UPDATE SET seq = greatest(dashboard_inbox_head.seq, exc
 CREATE OR REPLACE FUNCTION dashboard_inbox_cursor_keeps_its_number() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
-    had  bigint := 0;
-    was  text := '';
-    upto bigint;
-    held bigint;
+    had    bigint := 0;
+    was    text := '';
+    upto   bigint;
+    passed bigint;
 BEGIN
+    -- This release's moves, as they are.
+    IF current_setting('meridian.inbox_every_kind', true) IS NOT DISTINCT FROM 'on' THEN
+        RETURN NEW;
+    END IF;
     IF coalesce(NEW.notice_id, '') = '' THEN
         RETURN NEW;
     END IF;
@@ -91,23 +96,16 @@ BEGIN
         was := coalesce(OLD.notice_id, '');
     END IF;
     IF NEW.seq > had THEN
-        -- Moved by number: by this release, as it is; by the release
-        -- before, which reads a ticket's notices only, to just before the
-        -- first notice of another kind it passed. A place it makes, or
-        -- moves by upsert, is counted from the place already kept.
-        IF current_setting('meridian.inbox_every_kind', true) IS DISTINCT FROM 'on' THEN
-            held := had;
-            IF TG_OP = 'INSERT' THEN
-                SELECT c.seq INTO held FROM dashboard_inbox_cursor c
-                 WHERE c.subject = NEW.subject AND c.reader = NEW.reader;
-                held := coalesce(held, 0);
-            END IF;
-            SELECT min(n.inbox_seq) - 1 INTO upto FROM dashboard_notice n
-             WHERE n.subject = NEW.subject AND n.ticket_id IS NULL
-               AND n.inbox_seq > held AND n.inbox_seq <= NEW.seq;
-            IF upto IS NOT NULL THEN
-                NEW.seq := upto;
-            END IF;
+        -- Moved by number by the release before, which reads a ticket's
+        -- notices only: kept where it moved, with where it began passing
+        -- notices of another kind, for this release to read them from.
+        SELECT min(n.inbox_seq) INTO passed FROM dashboard_notice n
+         WHERE n.subject = NEW.subject AND n.ticket_id IS NULL
+           AND n.inbox_seq > had AND n.inbox_seq <= NEW.seq;
+        IF TG_OP = 'UPDATE' THEN
+            NEW.kinds_from := least(OLD.kinds_from, passed);
+        ELSE
+            NEW.kinds_from := passed;
         END IF;
         RETURN NEW;
     END IF;

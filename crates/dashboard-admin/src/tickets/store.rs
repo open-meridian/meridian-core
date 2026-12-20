@@ -674,7 +674,8 @@ fn inbox_notice_of(row: &postgres::Row) -> (i64, InboxNotice) {
 /// Said in a transaction that moves a reader's place: this release reads
 /// every kind, so migration 21's trigger keeps its move as it is. A move
 /// not said so is the release before's, which reads a ticket's notices
-/// alone, and stops before the first notice of another kind it passed.
+/// alone: kept where it moved, with where it began passing notices of
+/// another kind.
 fn reads_every_kind(client: &mut impl postgres::GenericClient) -> Result<(), String> {
     client
         .execute(
@@ -1181,44 +1182,69 @@ impl TicketStore for InPostgres {
             &[&subject, &reader],
         )
         .map_err(said)?;
-        let after: i64 = tx
+        let place = tx
             .query_one(
-                "SELECT seq FROM dashboard_inbox_cursor
+                "SELECT seq, kinds_from FROM dashboard_inbox_cursor
                   WHERE subject = $1 AND reader = $2 FOR UPDATE",
                 &[&subject, &reader],
             )
-            .map_err(said)?
-            .get(0);
+            .map_err(said)?;
+        let (after, kinds_from): (i64, Option<i64>) = (place.get(0), place.get(1));
+        // The notices of other kinds a move by the release before passed
+        // first, then those after the place.
         let rows = tx
             .query(
                 &format!(
                     "SELECT {INBOX_COLUMNS} FROM dashboard_notice
-                      WHERE subject = $1 AND inbox_seq > $2
+                      WHERE subject = $1
+                        AND (inbox_seq > $2
+                             OR (ticket_id IS NULL AND inbox_seq >= $4 AND inbox_seq <= $2))
                       ORDER BY inbox_seq LIMIT $3"
                 ),
-                &[&subject, &after, &(limit as i64)],
+                &[&subject, &after, &(limit as i64), &kinds_from],
             )
             .map_err(said)?;
-        if let Some(last) = rows.last() {
-            // The highest notice ID read kept beside the number, as the
-            // release before this one reads a place by ID alone: the last
-            // by number may have a lower ID than one read before it, and
-            // the place's ID never moves back, so the release before reads
-            // nothing this one read again (review 2 of v31a-core-1, finding
-            // 3).
-            let to: i64 = last.get(12);
-            let highest: String = rows
-                .iter()
-                .map(|row| row.get::<_, String>(0))
-                .max()
-                .unwrap_or_default();
-            tx.execute(
-                "UPDATE dashboard_inbox_cursor
-                    SET seq = $3, notice_id = greatest(notice_id, $4)
-                  WHERE subject = $1 AND reader = $2",
-                &[&subject, &reader, &to, &highest],
-            )
-            .map_err(said)?;
+        let last: Option<i64> = rows.last().map(|row| row.get(12));
+        match last {
+            Some(last) if last > after => {
+                // The highest notice ID read kept beside the number, as the
+                // release before this one reads a place by ID alone: the
+                // last by number may have a lower ID than one read before
+                // it, and the place's ID never moves back, so the release
+                // before reads nothing this one read again (review 2 of
+                // v31a-core-1, finding 3). Every notice passed was read
+                // first.
+                let highest: String = rows
+                    .iter()
+                    .map(|row| row.get::<_, String>(0))
+                    .max()
+                    .unwrap_or_default();
+                tx.execute(
+                    "UPDATE dashboard_inbox_cursor
+                        SET seq = $3, notice_id = greatest(notice_id, $4), kinds_from = NULL
+                      WHERE subject = $1 AND reader = $2",
+                    &[&subject, &reader, &last, &highest],
+                )
+                .map_err(said)?;
+            }
+            // A page of the notices passed alone: read on from the next.
+            Some(last) => {
+                tx.execute(
+                    "UPDATE dashboard_inbox_cursor SET kinds_from = $3
+                      WHERE subject = $1 AND reader = $2",
+                    &[&subject, &reader, &(last + 1)],
+                )
+                .map_err(said)?;
+            }
+            None if kinds_from.is_some() => {
+                tx.execute(
+                    "UPDATE dashboard_inbox_cursor SET kinds_from = NULL
+                      WHERE subject = $1 AND reader = $2",
+                    &[&subject, &reader],
+                )
+                .map_err(said)?;
+            }
+            None => {}
         }
         tx.commit().map_err(said)?;
         Ok(rows.iter().map(|row| inbox_notice_of(row).1).collect())

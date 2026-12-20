@@ -1,0 +1,147 @@
+//! Migration 21 while an upgrade rolls (the review of C1 part 3, R1): a
+//! place the release before moves by number is never held, and the
+//! notices of another kind it passed are read once by this release.
+
+use meridian_dashboard_bin::latency::notices::NoticeStore as _;
+use meridian_dashboard_bin::tickets;
+
+use super::{episode, migrated, notice, read_ids, ticket, T0};
+
+/// The release before's read, as it wrote it: a ticket's notices after the
+/// place's number, at most 200, and the place moved to the last.
+fn the_release_before_reads(
+    raw: &mut postgres::Client,
+    subject: &str,
+    reader: &str,
+) -> Vec<String> {
+    let mut tx = raw.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+         VALUES ($1, $2, '', 0) ON CONFLICT (subject, reader) DO NOTHING",
+        &[&subject, &reader],
+    )
+    .unwrap();
+    let after: i64 = tx
+        .query_one(
+            "SELECT seq FROM dashboard_inbox_cursor
+              WHERE subject = $1 AND reader = $2 FOR UPDATE",
+            &[&subject, &reader],
+        )
+        .unwrap()
+        .get(0);
+    let read: Vec<(String, i64)> = tx
+        .query(
+            "SELECT notice_id, inbox_seq FROM dashboard_notice
+              WHERE subject = $1 AND ticket_id IS NOT NULL AND inbox_seq > $2
+              ORDER BY inbox_seq LIMIT 200",
+            &[&subject, &after],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    if let Some((_, last)) = read.last() {
+        let highest = read.iter().map(|(id, _)| id.clone()).max().unwrap();
+        tx.execute(
+            "UPDATE dashboard_inbox_cursor SET seq = $3, notice_id = greatest(notice_id, $4)
+              WHERE subject = $1 AND reader = $2",
+            &[&subject, &reader, last, &highest],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    read.into_iter().map(|(id, _)| id).collect()
+}
+
+/// A ticket's notice as the release before keeps it: numbered by the
+/// trigger as it is inserted.
+fn ticket_notice(raw: &mut postgres::Client, id: &str, subject: &str) {
+    raw.execute(
+        "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, kind,
+             author_provenance, changed_ns, read)
+         VALUES ($1, $2, 'TKT-01', 'noted', 'rules', $3, false)",
+        &[&id, &subject, &T0],
+    )
+    .unwrap();
+}
+
+/// R1: the release before reads a ticket's notices alone and moves the
+/// place to the last it read, past a latency notice numbered between. Its
+/// next read returns nothing again, and this release's read returns the
+/// latency notice once and the ticket's notice after it never.
+#[test]
+fn a_place_the_release_before_moves_is_not_held_and_reads_nothing_twice() {
+    use tickets::TicketStore as _;
+    let (url, database) = migrated("inbox_r1_twice");
+    let store = tickets::InPostgres::on(database.clone());
+    let latency = meridian_dashboard_bin::latency::notices::InPostgres::on(database.clone());
+    store
+        .insert(
+            &ticket("TKT-01", "r1-1", T0),
+            &[notice("01N1", "local|ada", "TKT-01", T0)],
+        )
+        .unwrap();
+    latency
+        .notify(&[episode("01L2", "local|ada", T0 + 1)])
+        .unwrap();
+    store
+        .insert(
+            &ticket("TKT-03", "r1-3", T0 + 2),
+            &[notice("01N3", "local|ada", "TKT-03", T0 + 2)],
+        )
+        .unwrap();
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    assert_eq!(
+        the_release_before_reads(&mut raw, "local|ada", "DLG-OLD"),
+        ["01N1", "01N3"]
+    );
+    assert!(
+        the_release_before_reads(&mut raw, "local|ada", "DLG-OLD").is_empty(),
+        "the release before read the same notices again"
+    );
+    let read = read_ids(&store, "local|ada", "DLG-OLD");
+    assert_eq!(
+        read.iter().filter(|id| *id == "01L2").count(),
+        1,
+        "the latency notice read once: {read:?}"
+    );
+    assert!(
+        !read.contains(&"01N3".to_string()),
+        "a ticket's notice the release before read was read again: {read:?}"
+    );
+    assert!(read_ids(&store, "local|ada", "DLG-OLD").is_empty());
+}
+
+/// R1, past a page: with more than 200 tickets' notices after a latency
+/// notice, two reads by the release before return every one of them.
+#[test]
+fn the_release_before_reads_on_past_a_page_of_tickets_notices() {
+    let (url, database) = migrated("inbox_r1_page");
+    let latency = meridian_dashboard_bin::latency::notices::InPostgres::on(database.clone());
+    let store = tickets::InPostgres::on(database.clone());
+    {
+        use tickets::TicketStore as _;
+        store.insert(&ticket("TKT-01", "r1-page", T0), &[]).unwrap();
+    }
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    ticket_notice(&mut raw, "01N0001", "local|ada");
+    latency
+        .notify(&[episode("01N0002L", "local|ada", T0 + 1)])
+        .unwrap();
+    let tickets_notices: Vec<String> = std::iter::once("01N0001".to_string())
+        .chain((3..=203).map(|n| format!("01N{n:04}")))
+        .collect();
+    for id in &tickets_notices[1..] {
+        ticket_notice(&mut raw, id, "local|ada");
+    }
+    let mut read = the_release_before_reads(&mut raw, "local|ada", "DLG-OLD");
+    read.extend(the_release_before_reads(&mut raw, "local|ada", "DLG-OLD"));
+    let missed: Vec<&String> = tickets_notices
+        .iter()
+        .filter(|id| !read.contains(id))
+        .collect();
+    assert!(
+        missed.is_empty(),
+        "never returned by the release before: {missed:?}"
+    );
+}
