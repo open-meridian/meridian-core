@@ -8788,16 +8788,35 @@ async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partit
             })
             .collect(),
     });
-    // Group 0's sweep, under the load.
-    let mover = Mover::new(
-        vec![zero.database(0).clone(), zero.database(1).clone()],
-        zero.database(0).groups(),
-        Settings {
-            switch: std::time::Duration::from_secs(10),
-            ..Default::default()
-        },
-        Arc::new(meridian_clock::SystemClock),
+    // Group 0's sweep, under the load. Through the record, by the holder
+    // of group 0's seat (M2 4.2), each partition it switched handed to
+    // group 1's member to open, as bor-bin wires them (DL 2026-12-20,
+    // ruling A): the members place and look up by the record, so its rows
+    // follow the moves. Moved by their heads alone, the record went on
+    // naming the first database for each, and a write of an account there
+    // was sent to it again and again ("found in another partition").
+    let recorded = record
+        .get()
+        .expect("the book's record, made by its members");
+    meridian_bor::partition_moves::serve_opens(
+        &bus_one,
+        vec![one.database(0).clone(), one.database(1).clone()],
     );
+    let mover = blocking(|| {
+        Mover::new(
+            vec![zero.database(0).clone(), zero.database(1).clone()],
+            zero.database(0).groups(),
+            Settings {
+                switch: std::time::Duration::from_secs(10),
+                ..Default::default()
+            },
+            Arc::new(meridian_clock::SystemClock),
+        )
+        .through_record(placing::opener(recorded), placing::held_now(recorded, 0, 2))
+        .handing_opens(meridian_bor::partition_moves::opens_handed_on(
+            bus_zero.clone(),
+        ))
+    });
     let ended = blocking(|| rebalance(&bus_zero, zero.as_ref(), &mover));
     tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     stop.store(true, Ordering::SeqCst);
@@ -8887,6 +8906,26 @@ fn two_databases() -> TwoDatabases {
 /// built quickly, each act replaying a short tail.
 fn two_databases_snapshotting(interval: Option<u64>) -> TwoDatabases {
     databases(2, interval)
+}
+
+/// [`two_databases`], the mover handing each partition it switched to
+/// group 1 to group 1's member, which opens it from the record, as
+/// bor-bin wires its control group's mover and its other groups' members
+/// (M2 4.2 step 5; DL 2026-12-20, ruling A: the handed-on open).
+fn two_databases_handing_opens() -> TwoDatabases {
+    let mut h = two_databases();
+    meridian_bor::partition_moves::serve_opens(
+        &h.one.0,
+        (0..h.urls.len() as u32)
+            .map(|d| h.one.1.database(d).clone())
+            .collect(),
+    );
+    h.mover = h
+        .mover
+        .handing_opens(meridian_bor::partition_moves::opens_handed_on(
+            h.zero.0.clone(),
+        ));
+    h
 }
 
 /// [`two_databases_snapshotting`] over `count` databases: the two groups'

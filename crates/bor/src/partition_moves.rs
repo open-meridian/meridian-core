@@ -53,8 +53,16 @@ pub use meridian_changes::moves::{
 pub const MOVED: &str = "meridian.v1.PartitionMoved";
 pub const ABORTED: &str = "meridian.v1.PartitionMoveAborted";
 
+mod opens;
+pub use opens::{opens_handed_on, serve_opens};
+
 /// How the mover opens a session on the ownership record.
 pub type OpenRecord = dyn Fn() -> std::result::Result<postgres::Client, String> + Send + Sync;
+
+/// How the mover hands a partition's open to the writer group the record
+/// names for it after a move's switch: asked of that group's member, which
+/// opens it from the record ([`serve_opens`]).
+pub type HandOpen = dyn Fn(&str, u32) -> std::result::Result<(), String> + Send + Sync;
 
 /// How a move ended.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +98,10 @@ pub struct Mover {
     /// and abort are the record's compare-and-sets, won only by the holder
     /// of the store's group-0 seat at its token.
     record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+    /// How a partition switched in the record to another writer group is
+    /// handed to that group's member to open (M2 4.2 step 5; DL
+    /// 2026-12-20, ruling A), where set.
+    handing: Option<Arc<HandOpen>>,
 }
 
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
@@ -124,6 +136,47 @@ impl Mover {
             rollout: None,
             switched: Mutex::default(),
             record: None,
+            handing: None,
+        }
+    }
+
+    /// Each partition a move through the record switched to another
+    /// writer group handed to that group's member by `hand`, which opens
+    /// it from the record (M2 4.2 step 5; DL 2026-12-20, ruling A: the
+    /// handed-on open): once the move ends, and again by each sweep that
+    /// finds its head still let go where the record names it. Before it
+    /// opens, a read of it finds a let-go head; its writer's first write
+    /// opens it too, handed or not.
+    pub fn handing_opens(mut self, hand: Arc<HandOpen>) -> Self {
+        self.handing = Some(hand);
+        self
+    }
+
+    /// `partition`, which the record names `group` for, handed to that
+    /// group's member to open, where it is another group's and a hand-on
+    /// is set. One that is not answered is logged and handed again by the
+    /// sweep: the move is made either way.
+    fn hand_open(&self, partition: &str, group: u32) {
+        let Some(hand) = self
+            .handing
+            .as_ref()
+            .filter(|_| group != self.groups.mine())
+        else {
+            return;
+        };
+        match hand(partition, group) {
+            Ok(()) => tracing::info!(
+                partition,
+                group,
+                "a partition moved to another writer group is opened by its writer, handed on"
+            ),
+            Err(failed) => tracing::warn!(
+                partition,
+                group,
+                %failed,
+                "a partition moved to another writer group was not opened when handed on: its \
+                 writer opens it on its next write, or handed again by the sweep"
+            ),
         }
     }
 
@@ -319,6 +372,9 @@ impl Mover {
             };
             match self.finish_or_undo_one(&partition, &held.assigned, to) {
                 Ok(Some(ended)) => {
+                    if let Ended::Moved(moved) = &ended {
+                        self.hand_open(&partition, moved.to_group);
+                    }
                     if let Some((bus, store)) = &self.journalling {
                         journal(bus, store.as_ref(), &ended);
                     }
@@ -532,6 +588,7 @@ impl Mover {
     /// ruling A): the mover never opens at another group's partition.
     fn open_switched(&self, partition: &str, row: &Assigned, here: usize) -> Result<()> {
         if row.writer_group != self.groups.mine() {
+            self.hand_open(partition, row.writer_group);
             return Ok(());
         }
         let epoch = self.stores[here].open_moved_in(partition, row)?;
@@ -1017,6 +1074,13 @@ impl Mover {
                             "a partition moved out of a database: its projections are let go on the sweep"
                         ),
                     }
+                }
+                // Switched in the record to another group: handed to its
+                // member to open (M2 4.2 step 5; DL 2026-12-20, ruling A).
+                // One stopped before its open (`LetGo`) is handed on by
+                // the sweep.
+                if switching.is_some() && matches!(switched, Switched::Moved { .. }) {
+                    self.hand_open(partition, target);
                 }
                 tracing::info!(
                     partition,

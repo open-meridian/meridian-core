@@ -645,6 +645,14 @@ fn run() -> Result<(), String> {
         // checkpoint 5, item 32), which the lake's control writer asks of
         // every group before it answers a take.
         meridian_bor::service::serve_shard_raises(&bus, Arc::clone(&store), groups.mine());
+        // A partition moved into this writer group through the ownership
+        // record is opened by this group's writer from the record, handed
+        // on by the mover (M2 4.2 step 5; DL 2026-12-20, ruling A): served
+        // by each group that does not run the moves, where this writer
+        // took its seat in the record.
+        if !groups.holds_control() && holding.mover().is_some() {
+            meridian_bor::partition_moves::serve_opens(&bus, every_database.clone());
+        }
         // A partition's move (step 3d; section 6.8): the control partition's
         // group runs each, one at a time, over every database.
         if groups.holds_control() {
@@ -663,8 +671,13 @@ fn run() -> Result<(), String> {
             // there (M2 4.2): each move intended, switched or aborted by
             // the holder of the book's group-0 seat, at its token as held
             // at each ask.
+            // Each partition a move switched to another group handed to
+            // that group's member, which opens it from the record (4.2
+            // step 5).
             let mover = Arc::new(match holding.mover() {
-                Some((open, seated)) => mover.through_record(open, seated),
+                Some((open, seated)) => mover
+                    .through_record(open, seated)
+                    .handing_opens(meridian_bor::partition_moves::opens_handed_on(bus.clone())),
                 None => mover,
             });
             meridian_bor::partition_moves::serve(&bus, &store, &mover);

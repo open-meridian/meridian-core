@@ -227,3 +227,63 @@ async fn a_move_stopped_after_its_switch_is_finished_by_the_target_groups_next_w
     assert!(!meridian_changes::fenced_seen(), "no writer fenced");
     blocking(move || drop(h));
 }
+
+/// The handed-on open (M2 4.2 step 5; DL 2026-12-20, ruling A): the mover
+/// hands a partition it switched to another writer group to that group's
+/// member, which opens it from the record's row -- under the item's
+/// token, served on its own store -- before any write of it arrives. A
+/// read of it at that member, with no write since the move, is answered
+/// from an open head its writer serves. Before, nothing handed the open on: the head stayed let go, a copy's,
+/// until the target group's first write of the partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_of_a_partition_moved_into_a_group_is_served_before_any_write_of_it() {
+    let h = blocking(two_databases_handing_opens);
+    let partition = partition_of(0, 1);
+    let accounts = accounts_in("ACC-5F-READ", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let written = blocking(|| {
+        Store::journal(h.zero.1.as_ref(), &accounts[0])
+            .unwrap()
+            .len()
+    });
+    assert!(written > 0, "its account's entries, written at group 0");
+    let ended = blocking(|| {
+        h.mover.begin(&partition);
+        h.mover.run(&partition, 1, &Asked::default())
+    });
+    assert!(matches!(ended, Ok(Ended::Moved(..))), "{ended:?}");
+    // No write since the move: opened by group 1's writer, handed on.
+    blocking(|| {
+        let row = row_of(&h, &partition);
+        assert_eq!((row.writer_group, row.database), (1, Some(1)), "{row:?}");
+        let tips = heads_of(&h.urls, &partition);
+        assert!(!tips[1].let_go, "opened before any write: {tips:?}");
+        assert_eq!(tips[1].writer_group, Some(1), "{tips:?}");
+        assert_eq!(
+            tips[1].epoch, row.token.epoch,
+            "under the item's token: {tips:?}"
+        );
+        assert!(tips[0].let_go, "its source stays let go: {tips:?}");
+        assert_eq!(h.one.1.database(1).serves(&partition), Ok(()));
+        // And read at group 1's member: its account's entries, as written.
+        meridian_bus::read_after::begin_read();
+        let read = Store::journal(h.one.1.as_ref(), &accounts[0])
+            .unwrap()
+            .len();
+        assert_eq!(read, written, "read at its new group before any write");
+    });
+    // Its first write there commits on that open: never fenced, never
+    // opened a second time.
+    write_once(&h.one.0, &accounts[0], 2).await.unwrap();
+    blocking(|| {
+        let tips = heads_of(&h.urls, &partition);
+        assert_eq!(
+            tips[1].epoch,
+            row_of(&h, &partition).token.epoch,
+            "{tips:?}"
+        );
+        assert!(tips[1].head > tips[0].head, "written on there: {tips:?}");
+    });
+    assert!(!meridian_changes::fenced_seen(), "no writer fenced");
+    blocking(move || drop(h));
+}
