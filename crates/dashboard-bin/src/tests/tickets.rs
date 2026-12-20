@@ -757,6 +757,103 @@ async fn two_delegations_of_one_person_each_read_a_notice_once_and_marking_read_
         .is_empty());
 }
 
+/// The review of C1 part 3, R6: a notice of another kind than a ticket's
+/// reaches a reader only as access stands at the read. Ada writes on ops-1
+/// and administers nothing; her agent's delegation covers custody-1 alone.
+/// A latency episode's notice on ops-1 and a prepared change's on ops-1,
+/// shown only to Ben, who prepared it through his agent, are cut from her
+/// agent's read; Dee, who administers ops-1, is told of the episode, and
+/// Ben's agent is shown its own prepared change.
+#[tokio::test]
+async fn a_delegation_reads_no_notice_of_another_kind_it_is_not_shown() {
+    use crate::prepared::store::{Kept, PreparedNotice, Step, StepKind};
+    use crate::tickets::store::InboxNotice;
+    let app = app();
+    let mut records = records();
+    records.known_plugins = [OPS, "custody-1"]
+        .iter()
+        .map(|instance| meridian_domain::v1::KnownPluginRoles {
+            plugin_instance_id: instance.to_string(),
+            roles: vec![],
+        })
+        .collect();
+    let kept = Kept {
+        prepared_call_id: "PC-01JAD000000000000000000001".into(),
+        tool_name: "ops-1__confirm_break".into(),
+        instance: OPS.into(),
+        arguments_json: "{}".into(),
+        preparer_subject: BEN.into(),
+        preparer_name: "Ben Ito".into(),
+        through_delegation: "DLG-ben".into(),
+        client_name: "Claude".into(),
+        state: meridian_pb::v1::PreparedCallState::Prepared as i32,
+        prepared_at_ns: 1,
+        ..Kept::default()
+    };
+    let step = Step {
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind: StepKind::Prepared,
+        by_subject: BEN.into(),
+        through_delegation: "DLG-ben".into(),
+        client_name: "Claude".into(),
+        at_ns: 1,
+        note: String::new(),
+    };
+    app.prepared.store().insert(&kept, &step, &[]).unwrap();
+    let notices = |subject: &str| {
+        vec![
+            InboxNotice::Episode(crate::latency::notices::Notice {
+                notice_id: "01L".into(),
+                subject: subject.into(),
+                plugin_instance_id: OPS.into(),
+                kind: "latency_breached".into(),
+                about: "ops-1 orders: p99 120 ms (ceiling 100 ms)".into(),
+                changed_ns: 1,
+            }),
+            InboxNotice::Prepared(PreparedNotice {
+                notice_id: "01P".into(),
+                subject: subject.into(),
+                prepared_call_id: kept.prepared_call_id.clone(),
+                kind: "prepared".into(),
+                by_subject: BEN.into(),
+                by_name: "Ben Ito".into(),
+                through_delegation: "DLG-ben".into(),
+                client_name: "Claude".into(),
+                changed_ns: 1,
+                read: false,
+            }),
+        ]
+    };
+    let none = std::collections::BTreeMap::new();
+    let ada = through(ADA, &covering("custody-1", "read", &["AcG-A"]));
+    let read = inbox::shown(
+        &app,
+        &records,
+        &ada.reader(),
+        &ada.author.delegation_id,
+        notices(ADA),
+        &none,
+    )
+    .await;
+    assert!(read.episodes.is_empty(), "{:?}", read.episodes);
+    assert!(read.prepared.is_empty(), "{:?}", read.prepared);
+    let dee = inbox::shown(&app, &records, &reader(DEE), "", notices(DEE), &none).await;
+    assert_eq!(dee.episodes.len(), 1, "an ops-1 admin is told of it");
+    assert!(dee.prepared.is_empty(), "shown to Ben alone");
+    let ben = through(BEN, &covering(OPS, "read", &["AcG-B"]));
+    let ben = inbox::shown(
+        &app,
+        &records,
+        &ben.reader(),
+        "DLG-ben",
+        notices(BEN),
+        &none,
+    )
+    .await;
+    assert_eq!(ben.prepared.len(), 1, "his agent's own");
+    assert!(ben.episodes.is_empty(), "Ben administers nothing");
+}
+
 /// A notice minted before another but kept after it -- its transaction
 /// slower to commit -- is still read once by each reader (review-E F2;
 /// W6.24 "each client a person connects sees every new notice once").

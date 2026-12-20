@@ -52,6 +52,7 @@ use serde_json::{json, Value};
 
 use crate::admin::Admin;
 
+pub mod inbox;
 pub mod pages;
 pub mod plugin;
 pub mod quarantine;
@@ -2038,30 +2039,23 @@ impl Inbox {
 }
 
 /// What is new in a person's inbox for one reader -- a delegation, or the
-/// person's pages (`reader` empty) -- of every kind, a ticket's cut to the
-/// tickets the reader may see, and the reader's place advanced past it, so
-/// each client sees every new notice once.
+/// person's pages (`place` empty) -- of every kind, each cut by its own rule
+/// as access stands now ([`inbox::shown`]), and the reader's place advanced
+/// past it, so each client sees every new notice once.
 pub async fn read_inbox(app: &Admin, reader: &Reader, place: &str) -> Result<Inbox, Refused> {
+    // What the reader may see, read before the place moves: a read refused
+    // here passes nothing over.
+    let records = app
+        .records
+        .current(app.clock.now_ns())
+        .map_err(|stale| Refused::unavailable(stale.to_string()))?;
+    let visible = app.tickets.visible_by_id(reader).await?;
     let (subject, place_of) = (reader.subject.clone(), place.to_string());
     let notices = app
         .tickets
         .blocking(move |store| store::read_new(store, &subject, &place_of, INBOX_PAGE))
         .await?;
-    let visible = app.tickets.visible_by_id(reader).await?;
-    let mut inbox = Inbox::default();
-    for notice in notices {
-        match notice {
-            store::InboxNotice::Ticket(n) => {
-                if let Some(t) = visible.get(&n.ticket_id) {
-                    inbox.tickets.push((n, t.clone()));
-                }
-            }
-            store::InboxNotice::ServiceAccount(n) => inbox.service_accounts.push(n),
-            store::InboxNotice::Prepared(n) => inbox.prepared.push(n),
-            store::InboxNotice::Episode(n) => inbox.episodes.push(n),
-        }
-    }
-    Ok(inbox)
+    Ok(inbox::shown(app, &records, reader, place, notices, &visible).await)
 }
 
 /// A person's latest notices, newest first, for their Inbox page.
