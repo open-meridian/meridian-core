@@ -25,7 +25,14 @@
 //! while the conductor does not answer waits for it, not for the 30-second
 //! read. A subscription the broker would not make, or that ended, is said
 //! in the dashboard's health: until it is made, access changes reach this
-//! replica at the 30-second read.
+//! replica at the 30-second read. The broker's refusal is judged of this
+//! subscription alone, once, when it is made.
+//!
+//! A known gap: a subscription is not judged again when the connection to
+//! the broker is made again. The client sends it again on the new
+//! connection, so a server that refuses it there -- one whose grants are
+//! behind the others' while an upgrade rolls -- leaves health saying it is
+//! heard until the subscription next ends.
 //!
 //! A read made on a change that finds the records as they were is not a
 //! read tried for what is checked again on each ([`RecordsCache::reads`]):
@@ -81,8 +88,10 @@ pub enum Stale {
 pub struct RecordsCache {
     held: Mutex<Option<(AccessRecords, i64)>>,
     /// Why the store's announcements are not heard, where they are not:
-    /// said in the dashboard's health.
-    unheard: Mutex<Option<String>>,
+    /// said in the dashboard's health. Beside it, the subscription to them
+    /// last made, by number: a judgment of one made before it, answered
+    /// late, says nothing of the one held now.
+    unheard: Mutex<(u64, Option<String>)>,
     /// How many reads have been tried, answered or not: what a response
     /// still open through a plugin's host is checked again on, as the reads
     /// are -- every 30 seconds, and at once on each change that alters the
@@ -111,19 +120,43 @@ impl RecordsCache {
     }
 
     /// The store's announcements are not heard, for `why`: said in health
-    /// until they are again.
+    /// until they are again. Whatever subscription was held is no longer:
+    /// a judgment of it still to come is not said.
     pub fn not_heard(&self, why: impl Into<String>) {
-        *self.unheard.lock().expect("records lock poisoned") = Some(why.into());
+        let mut unheard = self.unheard.lock().expect("records lock poisoned");
+        unheard.0 += 1;
+        unheard.1 = Some(why.into());
     }
 
     /// The store's announcements are heard again.
     pub fn heard(&self) {
-        *self.unheard.lock().expect("records lock poisoned") = None;
+        self.unheard.lock().expect("records lock poisoned").1 = None;
+    }
+
+    /// A subscription to the announcements made: its number, which its
+    /// judgment is said by ([`RecordsCache::judged`]).
+    fn subscribing(&self) -> u64 {
+        let mut unheard = self.unheard.lock().expect("records lock poisoned");
+        unheard.0 += 1;
+        unheard.0
+    }
+
+    /// The judgment of the subscription numbered `made`: said where it is
+    /// still the one held, and not where it was made again since.
+    fn judged(&self, made: u64, why: Option<String>) {
+        let mut unheard = self.unheard.lock().expect("records lock poisoned");
+        if unheard.0 == made {
+            unheard.1 = why;
+        }
     }
 
     /// Why the store's announcements are not heard, or none where they are.
     pub fn unheard(&self) -> Option<String> {
-        self.unheard.lock().expect("records lock poisoned").clone()
+        self.unheard
+            .lock()
+            .expect("records lock poisoned")
+            .1
+            .clone()
     }
 
     /// What access is evaluated from now, or a refusal naming why not.
@@ -313,23 +346,30 @@ async fn refresh_counting(
 
 /// The store's announcements, subscribed to; and whether the bus holds the
 /// subscription, said in health where it does not (a broker that refused
-/// it), from a task of its own.
+/// it), from a task of its own. Judged alone: a refusal of another of the
+/// dashboard's subscriptions is not said as this one's; and a judgment
+/// answered after the subscription was made again is not said (the
+/// re-review of C1 part 3's fixes, N9).
 fn subscribe(bus: &Arc<Bus>, cache: &Arc<RecordsCache>) -> Subscription {
     let changed = bus.subscribe_every(ACCESS_CHANGED);
+    let made = cache.subscribing();
     let (bus, cache) = (Arc::clone(bus), Arc::clone(cache));
     tokio::spawn(async move {
-        match bus.subscribed().await {
-            Ok(()) => cache.heard(),
+        match bus.subscribed_to(ACCESS_CHANGED).await {
+            Ok(()) => cache.judged(made, None),
             Err(failed) => {
                 tracing::error!(
                     %failed,
                     "the configuration store's announcements are not heard: access changes \
                      reach this replica at the 30-second read"
                 );
-                cache.not_heard(format!(
-                    "the configuration store's announcements are not heard ({failed}): access \
-                     changes reach this replica at the 30-second read"
-                ));
+                cache.judged(
+                    made,
+                    Some(format!(
+                        "the configuration store's announcements are not heard ({failed}): \
+                         access changes reach this replica at the 30-second read"
+                    )),
+                );
             }
         }
     });
@@ -773,6 +813,130 @@ mod tests {
         assert!(Duration::from_nanos(READ_AGAIN_NS as u64) > CONDUCTOR_FRESH_FOR);
         assert!(
             Duration::from_nanos(READ_AGAIN_NS as u64) < Duration::from_nanos(REFRESH_NS as u64)
+        );
+    }
+
+    /// A backend over memory whose broker refused one subscription of this
+    /// member's: `REFUSED`, never the announcements.
+    #[derive(Default)]
+    struct RefusedElsewhere {
+        inner: meridian_bus::MemoryBackend,
+    }
+
+    const REFUSED: &str = "platform.config.event.not-this-members";
+
+    impl meridian_bus::Backend for RefusedElsewhere {
+        fn publish(
+            &self,
+            topic: &str,
+            envelope: meridian_bus::Envelope,
+        ) -> Result<u64, meridian_bus::BusError> {
+            self.inner.publish(topic, envelope)
+        }
+        fn subscribe(&self, pattern: &str) -> Subscription {
+            self.inner.subscribe(pattern)
+        }
+        fn subscribe_shared(&self, pattern: &str, group: &str) -> Subscription {
+            self.inner.subscribe_shared(pattern, group)
+        }
+        fn dropped(&self) -> u64 {
+            self.inner.dropped()
+        }
+        fn subscribed(&self) -> meridian_bus::Settled<'_> {
+            Box::pin(async {
+                Err(meridian_bus::BusError::HandlerFailed {
+                    topic: "the broker".into(),
+                    detail: format!("the broker refused 1 of its subscriptions ({REFUSED})"),
+                })
+            })
+        }
+        fn subscribed_to<'a>(&'a self, topic: &'a str) -> meridian_bus::Settled<'a> {
+            if topic != REFUSED {
+                return Box::pin(async { Ok(()) });
+            }
+            self.subscribed()
+        }
+    }
+
+    /// The re-review of C1 part 3's fixes, N9: health says the
+    /// announcements are not heard where the broker refused their
+    /// subscription, and not where it refused another of the member's.
+    #[tokio::test(start_paused = true)]
+    async fn another_subscriptions_refusal_is_not_said_as_the_announcements() {
+        let bus = Arc::new(Bus::single(
+            "dashboard-1",
+            Arc::new(RefusedElsewhere::default()) as Arc<dyn meridian_bus::Backend>,
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        let cache = Arc::new(RecordsCache::default());
+        cache.not_heard("its subscription ended");
+        let _changed = subscribe(&bus, &cache);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            cache.unheard(),
+            None,
+            "another subscription's refusal was said as the announcements'"
+        );
+    }
+
+    /// A backend over memory whose broker answers the first subscription's
+    /// judgment late, and refused, and every later one at once.
+    #[derive(Default)]
+    struct AnsweredOutOfOrder {
+        inner: meridian_bus::MemoryBackend,
+        asked: std::sync::atomic::AtomicU32,
+    }
+
+    impl meridian_bus::Backend for AnsweredOutOfOrder {
+        fn publish(
+            &self,
+            topic: &str,
+            envelope: meridian_bus::Envelope,
+        ) -> Result<u64, meridian_bus::BusError> {
+            self.inner.publish(topic, envelope)
+        }
+        fn subscribe(&self, pattern: &str) -> Subscription {
+            self.inner.subscribe(pattern)
+        }
+        fn subscribe_shared(&self, pattern: &str, group: &str) -> Subscription {
+            self.inner.subscribe_shared(pattern, group)
+        }
+        fn dropped(&self) -> u64 {
+            self.inner.dropped()
+        }
+        fn subscribed(&self) -> meridian_bus::Settled<'_> {
+            let first = self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                if !first {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Err(meridian_bus::BusError::HandlerFailed {
+                    topic: "the broker".into(),
+                    detail: "the broker refused 1 of its subscriptions".into(),
+                })
+            })
+        }
+    }
+
+    /// The re-review of C1 part 3's fixes, N9: a subscription's judgment
+    /// answered after the subscription was made again is of one no longer
+    /// held, and says nothing of the one that is.
+    #[tokio::test(start_paused = true)]
+    async fn a_judgment_of_a_subscription_since_made_again_is_not_said() {
+        let bus = Arc::new(Bus::single(
+            "dashboard-1",
+            Arc::new(AnsweredOutOfOrder::default()) as Arc<dyn meridian_bus::Backend>,
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        let cache = Arc::new(RecordsCache::default());
+        drop(subscribe(&bus, &cache));
+        let _made_again = subscribe(&bus, &cache);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(
+            cache.unheard(),
+            None,
+            "a judgment of the subscription before was said over the one held now"
         );
     }
 }

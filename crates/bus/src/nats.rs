@@ -41,6 +41,7 @@ mod address;
 mod refused;
 pub use address::INTERNAL_TLS_CA;
 use address::{credential_in, redacted};
+use refused::refused_a_subscription;
 
 /// Same bound as the in-memory backend, and for the same reason: a subscriber
 /// that has stopped consuming is noticed rather than hidden behind a backlog.
@@ -271,7 +272,7 @@ impl NatsBackend {
                     // not hold for it.
                     match &event {
                         async_nats::Event::ServerError(error) if refused_a_subscription(error) => {
-                            refused.said();
+                            refused.said(refused::subject_refused(&error.to_string()));
                             tracing::error!(%error, "the broker refused a subscription");
                         }
                         async_nats::Event::Connected | async_nats::Event::Disconnected => {
@@ -720,71 +721,73 @@ impl Backend for NatsBackend {
     /// over; one that is reached and does not hold the subscription yet
     /// refuses this, and the member asks again.
     fn subscribed(&self) -> crate::backend::Settled<'_> {
-        Box::pin(async move {
-            let unsettled = |detail: String| BusError::HandlerFailed {
-                topic: "the broker".into(),
-                detail,
-            };
-            let mut pending = self.pending.subscribe();
-            tokio::time::timeout(SUBSCRIBED_WITHIN, pending.wait_for(|count| *count == 0))
-                .await
-                .map_err(|_| unsettled("its subscriptions were not made in time".into()))?
-                .map_err(|_| unsettled("the connection is gone".into()))?;
-            let connection = self.refused.connection();
-            let inbox = self.client.new_inbox();
-            let mut back = self
-                .client
-                .subscribe(inbox.clone())
-                .await
-                .map_err(|failed| unsettled(failed.to_string()))?;
-            self.client
-                .publish(inbox.clone(), Vec::new().into())
-                .await
-                .map_err(|failed| unsettled(failed.to_string()))?;
-            self.client
-                .flush()
-                .await
-                .map_err(|failed| unsettled(failed.to_string()))?;
-            match tokio::time::timeout(SUBSCRIBED_WITHIN, futures_util::StreamExt::next(&mut back))
-                .await
-            {
-                Ok(Some(_)) => {}
-                Ok(None) => return Err(unsettled("the connection is gone".into())),
-                Err(_) => {
-                    return Err(unsettled(
-                        "the broker did not answer once the subscriptions were sent".into(),
-                    ))
-                }
-            }
-            // A subscription the server refused is said after the fact, on
-            // the client's events, which a task of its own reads: given a
-            // moment to be counted. The server said it before it sent the
-            // message heard above.
-            tokio::time::sleep(REFUSALS_COUNTED_WITHIN).await;
-            let unmade = self.unmade.load(Ordering::SeqCst);
-            if unmade > 0 {
-                return Err(unsettled(format!(
-                    "{unmade} of its subscriptions were never sent to the broker, and are \
-                     never sent later: this member does not serve"
-                )));
-            }
-            // Judged on one connection: what was heard back above went
-            // through the server the refusals counted are of.
-            self.refused.judged(connection).map_err(unsettled)?;
-            self.held_by_every_server(&inbox, &mut back).await
-        })
+        Box::pin(self.settled(None))
+    }
+
+    /// As [`Backend::subscribed`], refusals judged of `topic`'s alone.
+    fn subscribed_to<'a>(&'a self, topic: &'a str) -> crate::backend::Settled<'a> {
+        Box::pin(async move { self.settled(Some(&Self::subject(topic))).await })
     }
 }
 
-/// How long a refused subscription is given to be counted, once the broker
-/// has answered past it.
-const REFUSALS_COUNTED_WITHIN: Duration = Duration::from_millis(50);
-
-/// Whether the broker's server refused a subscription, by what it said: its
-/// `-ERR 'Permissions Violation for Subscription to ...'`.
-fn refused_a_subscription(error: &async_nats::ServerError) -> bool {
-    let said = error.to_string().to_lowercase();
-    said.contains("permissions violation") && said.contains("subscription")
+impl NatsBackend {
+    /// What [`Backend::subscribed`] and [`Backend::subscribed_to`] answer:
+    /// refusals judged against every subscription, or `subject`'s alone.
+    async fn settled(&self, subject: Option<&str>) -> Result<(), BusError> {
+        let unsettled = |detail: String| BusError::HandlerFailed {
+            topic: "the broker".into(),
+            detail,
+        };
+        let mut pending = self.pending.subscribe();
+        tokio::time::timeout(SUBSCRIBED_WITHIN, pending.wait_for(|count| *count == 0))
+            .await
+            .map_err(|_| unsettled("its subscriptions were not made in time".into()))?
+            .map_err(|_| unsettled("the connection is gone".into()))?;
+        let connection = self.refused.connection();
+        let inbox = self.client.new_inbox();
+        let mut back = self
+            .client
+            .subscribe(inbox.clone())
+            .await
+            .map_err(|failed| unsettled(failed.to_string()))?;
+        self.client
+            .publish(inbox.clone(), Vec::new().into())
+            .await
+            .map_err(|failed| unsettled(failed.to_string()))?;
+        self.client
+            .flush()
+            .await
+            .map_err(|failed| unsettled(failed.to_string()))?;
+        match tokio::time::timeout(SUBSCRIBED_WITHIN, futures_util::StreamExt::next(&mut back))
+            .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(unsettled("the connection is gone".into())),
+            Err(_) => {
+                return Err(unsettled(
+                    "the broker did not answer once the subscriptions were sent".into(),
+                ))
+            }
+        }
+        // A subscription the server refused is said after the fact, on
+        // the client's events, which a task of its own reads: given a
+        // moment to be counted. The server said it before it sent the
+        // message heard above.
+        tokio::time::sleep(refused::REFUSALS_COUNTED_WITHIN).await;
+        let unmade = self.unmade.load(Ordering::SeqCst);
+        if unmade > 0 {
+            return Err(unsettled(format!(
+                "{unmade} of its subscriptions were never sent to the broker, and are \
+                 never sent later: this member does not serve"
+            )));
+        }
+        // Judged on one connection: what was heard back above went
+        // through the server the refusals counted are of.
+        self.refused
+            .judged(connection, subject)
+            .map_err(unsettled)?;
+        self.held_by_every_server(&inbox, &mut back).await
+    }
 }
 
 impl NatsBackend {

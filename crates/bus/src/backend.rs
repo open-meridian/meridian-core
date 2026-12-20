@@ -1026,6 +1026,16 @@ pub trait Backend: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// As [`Backend::subscribed`], with what the broker refused judged
+    /// against `topic`'s subscription alone: whether a subscription the
+    /// caller watches is held, whatever became of the others. Defaulted to
+    /// [`Backend::subscribed`]: a backend that cannot tell its
+    /// subscriptions apart judges every one.
+    fn subscribed_to<'a>(&'a self, topic: &'a str) -> Settled<'a> {
+        let _ = topic;
+        self.subscribed()
+    }
+
     /// Leave what `what` names, from now on (step 3d, stage T's review,
     /// finding 3): each topic offered that it names is no longer offered
     /// here -- another member of its queue group is asked instead, and

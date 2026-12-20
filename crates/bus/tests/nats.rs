@@ -3265,6 +3265,50 @@ async fn a_member_refused_again_on_its_next_connection_is_still_not_subscribed()
     }
 }
 
+/// The re-review of C1 part 3's fixes, N9: a member the broker refused one
+/// subscription is told so of that one, and not of another it holds; the
+/// member as a whole is still not subscribed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_subscription_is_judged_apart_from_the_members_others() {
+    let backend = Arc::new(
+        NatsBackend::connect(&cluster_as("refused"))
+            .await
+            .expect("could not reach the test cluster as `refused`"),
+    );
+    let member = Bus::single(
+        "refused",
+        Arc::clone(&backend) as Arc<dyn Backend>,
+        Arc::new(meridian_clock::SystemClock),
+    );
+    let refused = format!("platform.refused.event.judged-{}", mark("refused"));
+    let held = format!("platform.config.event.judged-{}", mark("held"));
+    let _refused = member.subscribe_every(&refused);
+    let _held = member.subscribe_every(&held);
+    // Asked until the answers are of a connection that stayed while they
+    // were asked.
+    for _ in 0..20 {
+        let (before, _) = backend.connection();
+        let whole = member.subscribed().await;
+        let one = member.subscribed_to(&refused).await;
+        let other = member.subscribed_to(&held).await;
+        if backend.connection().0 != before {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        assert!(whole.is_err(), "subscribed with a subscription refused");
+        let Err(BusError::HandlerFailed { detail, .. }) = one else {
+            panic!("the refused subscription was judged held: {one:?}");
+        };
+        assert!(detail.contains(&refused), "{detail}");
+        assert!(
+            other.is_ok(),
+            "a subscription the broker holds was judged by another's refusal: {other:?}"
+        );
+        return;
+    }
+    panic!("never asked on a connection that stayed");
+}
+
 /// Two servers of the test broker's three-server cluster.
 fn cluster() -> (String, String) {
     let urls = std::env::var("MERIDIAN_TEST_BROKER_CLUSTER_URLS").expect(
