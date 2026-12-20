@@ -176,6 +176,8 @@ pub trait PreparedStore: Send + Sync {
     fn steps(&self, id: &str) -> Result<Vec<Step>, String>;
     /// A person's notices naming a prepared change, newest first.
     fn notices(&self, subject: &str, limit: usize) -> Result<Vec<PreparedNotice>, String>;
+    /// Whoever was told of the change `id`, each once.
+    fn told(&self, id: &str) -> Result<Vec<String>, String>;
     fn mark_notices_read(&self, subject: &str, ids: &[String]) -> Result<usize, String>;
     /// Settled ones, their steps and notices, past `before_ns`.
     fn sweep(&self, before_ns: i64) -> Result<usize, String>;
@@ -327,6 +329,19 @@ impl PreparedStore for InMemory {
         found.sort_by(|a, b| b.notice_id.cmp(&a.notice_id));
         found.truncate(limit);
         Ok(found)
+    }
+
+    fn told(&self, id: &str) -> Result<Vec<String>, String> {
+        let mut told: Vec<String> = self
+            .lock()
+            .notices
+            .iter()
+            .filter(|notice| notice.prepared_call_id == id)
+            .map(|notice| notice.subject.clone())
+            .collect();
+        told.sort();
+        told.dedup();
+        Ok(told)
     }
 
     fn mark_notices_read(&self, subject: &str, ids: &[String]) -> Result<usize, String> {
@@ -773,6 +788,23 @@ impl PreparedStore for InPostgres {
                 changed_ns: row.get(8),
                 read: row.get(9),
             })
+            .collect())
+    }
+
+    fn told(&self, id: &str) -> Result<Vec<String>, String> {
+        // Read only where a change settles on a replica that cannot tell
+        // who may make its act: the notices are not indexed by change.
+        Ok(self
+            .database
+            .conn()?
+            .query(
+                "SELECT DISTINCT subject FROM dashboard_notice
+                  WHERE prepared_call_id = $1 ORDER BY subject",
+                &[&id],
+            )
+            .map_err(said)?
+            .iter()
+            .map(|row| row.get(0))
             .collect())
     }
 

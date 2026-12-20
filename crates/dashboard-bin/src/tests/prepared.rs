@@ -278,3 +278,80 @@ async fn a_service_account_sent_with_no_kind_reads_no_prepared_change() {
         other => panic!("answered: {other:?}"),
     }
 }
+
+/// The third review of C1 part 3, F6: a change settled on a replica that
+/// cannot tell who may make its act -- its plugin not heard since that
+/// replica started -- is told as it settles to whoever was told of it
+/// before, not to its preparer alone. Ben's agent prepared a change on
+/// ops-1 and Ben shared it with Ada; it is withdrawn through a replica that
+/// has not heard from ops-1, and Ada reads that it was withdrawn.
+#[tokio::test]
+async fn whoever_was_told_of_a_change_is_told_it_settled_where_its_act_is_unknown() {
+    use crate::prepared::store::PreparedNotice;
+    use crate::tickets::tests::{ADA, BEN, OPS};
+    let app = crate::tickets::tests::app();
+    let kept = Kept {
+        prepared_call_id: "PC-01JAD000000000000000000006".into(),
+        tool_name: "ops-1__confirm_break".into(),
+        instance: OPS.into(),
+        arguments_json: "{}".into(),
+        preparer_subject: BEN.into(),
+        preparer_name: "Ben Ito".into(),
+        through_delegation: "DLG-ben".into(),
+        client_name: "Claude".into(),
+        state: PreparedCallState::Shared as i32,
+        prepared_at_ns: 1,
+        ..Kept::default()
+    };
+    let shared = Step {
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind: StepKind::Shared,
+        by_subject: BEN.into(),
+        through_delegation: String::new(),
+        client_name: String::new(),
+        at_ns: 1,
+        note: String::new(),
+    };
+    let told: Vec<PreparedNotice> = [BEN, ADA]
+        .iter()
+        .map(|subject| PreparedNotice {
+            notice_id: format!("01SHARED{}", subject.len()),
+            subject: subject.to_string(),
+            prepared_call_id: kept.prepared_call_id.clone(),
+            kind: "shared".into(),
+            by_subject: BEN.into(),
+            by_name: "Ben Ito".into(),
+            through_delegation: String::new(),
+            client_name: String::new(),
+            changed_ns: 1,
+            read: false,
+        })
+        .collect();
+    app.prepared.store().insert(&kept, &shared, &told).unwrap();
+    let ben = person_caller(BEN, "Ben Ito", &[]);
+    assert!(app
+        .prepared
+        .settle(
+            &app,
+            &kept,
+            PreparedCallState::Withdrawn,
+            StepKind::Withdrawn,
+            &ben,
+            "",
+            app.clock.now_ns()
+        )
+        .await
+        .unwrap());
+    let ada: Vec<String> = app
+        .prepared
+        .store()
+        .notices(ADA, 50)
+        .unwrap()
+        .into_iter()
+        .map(|notice| notice.kind)
+        .collect();
+    assert!(
+        ada.iter().any(|kind| kind == "withdrawn"),
+        "one told of the sharing was not told it was withdrawn: {ada:?}"
+    );
+}

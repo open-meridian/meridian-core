@@ -665,12 +665,18 @@ impl Prepared {
             .records
             .current(now_ns)
             .map_err(|stale| stale.to_string())?;
+        // Where this replica cannot tell who may make the act -- its plugin
+        // not heard here -- whoever was told of the change before is told
+        // it settled (the third review of C1 part 3, F6).
         let mut audience = match resolve_kept(app, kept, &records).await {
             Some(act) => {
                 let eyes = self.eyes(app, &act, kept).await;
                 Self::shown_to(app, &records, &act, kept, eyes)
             }
-            None => Vec::new(),
+            None => {
+                let id = kept.prepared_call_id.clone();
+                self.blocking(move |store| store.told(&id)).await?
+            }
         };
         if !audience.contains(&kept.preparer_subject) {
             audience.push(kept.preparer_subject.clone());
