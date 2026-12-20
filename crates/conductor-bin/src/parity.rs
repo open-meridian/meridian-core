@@ -308,7 +308,9 @@ fn each_requests_routing_key_is_its_stores_owner_closure() {
         Vec::new(),
         "routing keys the stores' closures do not give"
     );
-    assert_eq!(routed, 72, "the requests routed by their owner");
+    // Contract 32 adds ListDatasetSubjects, routed to the lake's control
+    // partition (row 16).
+    assert_eq!(routed, 73, "the requests routed by their owner");
 
     // Pass 1's lines (G8): the table routes these by their rows, and the
     // lake's closure does not.
@@ -370,7 +372,7 @@ const EVENT_GROUPS: &str = include_str!("../../instrument/src/event_groups.rs");
 
 /// Each `from = instance` row, how its store holds it, and the line that
 /// shows it: (message, field, held, file, its name, the line).
-const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
+const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 14] = [
     (
         "meridian.v1.CreatePlacementRequest",
         "ems_instance_id",
@@ -474,6 +476,15 @@ const STAMPED_HELD: [(&str, &str, Held, &str, &str, &str); 13] = [
         "if source.instance_id != instance {",
     ),
     (
+        // Contract 32 (M5 3.4 step 6; owed since 31, M5 section 13 item 11).
+        "meridian.v1.TakeShardRequest",
+        "instance",
+        Held::Compared,
+        LAKE_SERVICE,
+        "lake/src/service.rs",
+        "if request.instance.is_empty() || request.instance != meta.publisher_instance_id {",
+    ),
+    (
         "meridian.v1.VenueCatalogueEvent",
         "publisher_instance_id",
         Held::SenderTaken,
@@ -563,10 +574,9 @@ fn each_stamped_instance_field_is_held_by_its_store() {
         "pass 1: compared with nothing"
     );
 
-    // Every store compare of a payload field with the sending instance:
-    // the three cited above, and one outside the stamped table -- the
-    // lake's take of a shard, a sidecar's own request that no plugin
-    // writes, so no field of it is stamped over a plugin's value.
+    // Every store compare of a payload field with the sending instance: the
+    // three cited above, and the lake's take of a shard, in the stamped
+    // table from contract 32 so the generated check holds it as the rest.
     let compared = of(Held::Compared);
     assert_eq!(
         compared,
@@ -577,18 +587,9 @@ fn each_stamped_instance_field_is_held_by_its_store() {
             ),
             ("meridian.v1.QueryLakeRequest", "instance_id"),
             ("meridian.v1.Source", "instance_id"),
+            ("meridian.v1.TakeShardRequest", "instance"),
         ],
         "the stores' compares of a stamped field"
-    );
-    assert!(holds(
-        LAKE_SERVICE,
-        "if request.instance.is_empty() || request.instance != meta.publisher_instance_id {"
-    ));
-    assert!(
-        !STAMPED
-            .iter()
-            .any(|row| row.message == "meridian.v1.TakeShardRequest"),
-        "a take of a shard is the sidecar's own request"
     );
 }
 

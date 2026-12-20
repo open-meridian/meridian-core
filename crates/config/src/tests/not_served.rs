@@ -64,3 +64,20 @@ async fn list_egress_approvals_is_not_served_yet() {
 async fn list_access_changes_is_not_served_yet() {
     not_served("ListAccessChanges").await;
 }
+
+// Contract 32 (row 5, R1, R3 and R4): the reports recorded by asking.
+
+#[tokio::test(flavor = "multi_thread")]
+async fn record_sign_in_is_not_served_yet() {
+    not_served("RecordSignIn").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn record_external_accounts_is_not_served_yet() {
+    not_served("RecordExternalAccounts").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn record_venue_catalogue_is_not_served_yet() {
+    not_served("RecordVenueCatalogue").await;
+}

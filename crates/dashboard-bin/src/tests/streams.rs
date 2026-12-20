@@ -255,6 +255,7 @@ async fn harness_by(
                 loopback_port: plugin_port.into(),
                 title: "Holdings".into(),
                 pages: vec![],
+                ..Default::default()
             }),
             ..Default::default()
         }))

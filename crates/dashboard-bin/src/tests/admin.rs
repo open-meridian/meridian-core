@@ -1764,6 +1764,7 @@ fn declaring(pages: &[(&str, &str)]) -> meridian_domain::v1::PluginReport {
                     roles: vec![],
                 })
                 .collect(),
+            ..Default::default()
         }),
         ..Default::default()
     }

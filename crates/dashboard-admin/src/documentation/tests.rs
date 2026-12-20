@@ -26,6 +26,7 @@ fn reply(texts: &[(&str, &str)]) -> ReadPluginDocumentationReply {
                     levels: vec![AccessLevel::Admin as i32],
                     roles: vec![],
                 }],
+                ..Default::default()
             }),
             tools: vec![ToolDeclaration {
                 name: "read_connections".into(),

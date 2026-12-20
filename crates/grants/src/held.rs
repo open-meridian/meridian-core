@@ -192,6 +192,7 @@ mod tests {
                     title: "Connections".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             }),
             tools: vec![ToolDeclaration {
                 name: "read_connections".into(),
