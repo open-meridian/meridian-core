@@ -756,6 +756,7 @@ impl Store for Spread {
             // Waited for within the hold: a switch's lock, or an item a
             // move let go and has not opened yet (M2 4.2 step 5 and Abort;
             // DL 2026-12-19) -- then asked again where it is now.
+            let now = std::time::Instant::now();
             let waits = match acted {
                 // Its own group's partition headed elsewhere: moved home, or
                 // not yet -- routed again.
@@ -764,7 +765,7 @@ impl Store for Spread {
                     routed += 1;
                     false
                 }
-                Err(StoreError::Held(_)) if std::time::Instant::now() < deadline => true,
+                Err(StoreError::Held(_)) if now < deadline => true,
                 // It needs an item its member does not serve. One whose
                 // database did not answer the take's raise (E3): that
                 // database raised again, once, and the act goes on where it
@@ -778,9 +779,7 @@ impl Store for Spread {
                             continue;
                         }
                     }
-                    if !meridian_changes::moves::is_opened_not_yet(&words)
-                        || std::time::Instant::now() >= deadline
-                    {
+                    if !meridian_changes::moves::is_opened_not_yet(&words) || now >= deadline {
                         return Err(StoreError::Unavailable(words));
                     }
                     true
