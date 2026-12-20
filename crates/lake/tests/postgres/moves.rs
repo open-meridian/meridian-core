@@ -63,11 +63,16 @@ fn mover_of(record: &Scratch) -> Arc<assignment::Seated> {
 /// Group 0's seat taken in the record by `holder`, once, and answered at
 /// each ask.
 fn taken_by(record: &Scratch, holder: &str) -> Arc<assignment::Seated> {
+    taken_of(record, holder, 2)
+}
+
+/// [`taken_by`], the lake's writer groups `writer_groups` in all.
+fn taken_of(record: &Scratch, holder: &str, writer_groups: u32) -> Arc<assignment::Seated> {
     let open = opener(record);
     let seat = Seat {
         store: "lake".into(),
         writer_group: 0,
-        writer_groups: 2,
+        writer_groups,
     };
     let token = meridian_changes::seat::take(&*open, &seat, holder, "a test's mover").unwrap();
     let holder = holder.to_string();
@@ -586,4 +591,138 @@ fn a_range_move_left_moving_after_its_source_let_go_to_a_group_past_the_count_is
         (0, row.token.epoch, row.token.generation, "open"),
         "the source opened again under the row's token"
     );
+}
+
+/// A record holding `writer_groups` groups' seats in the lake, with
+/// `partition` seeded at group `group`, database `database`.
+fn record_of(
+    tag: &str,
+    partition: &str,
+    writer_groups: u32,
+    (group, database): (u32, u32),
+) -> Scratch {
+    let record = Scratch::ownership_record(&test_database(), &unique(tag).replace(['-', ':'], "_"));
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    for seat in 0..writer_groups as i32 {
+        client
+            .execute(
+                &format!("SELECT ownership_seed_seat('lake', {writer_groups}, $1, 1)"),
+                &[&seat],
+            )
+            .unwrap();
+    }
+    assignment::seed(&mut client, &item(partition), group, database, 1).unwrap();
+    record
+}
+
+/// Three lake databases and three writer groups, each group's home its own
+/// database: group 0's stores over all three, a dataset of group 2's
+/// written once in database 2, and a record holding the three groups'
+/// seats with the dataset seeded there. The databases, group 0's stores,
+/// the dataset and the record.
+fn three_databases(tag: &str) -> (Vec<Scratch>, Vec<Arc<PostgresStore>>, String, Scratch) {
+    let urls = databases(3);
+    let stores = |group: u32| -> Vec<Arc<PostgresStore>> {
+        let groups = Groups::new(group, 3).unwrap();
+        urls.iter()
+            .enumerate()
+            .map(|(d, url)| {
+                Arc::new(
+                    PostgresStore::connect(url, 4)
+                        .unwrap()
+                        .with_groups(groups)
+                        .with_databases(3)
+                        .in_database(d as u32),
+                )
+            })
+            .collect()
+    };
+    let (zeros, twos) = (stores(0), stores(2));
+    let zero = meridian_lake::spread::Spread::new(zeros.clone(), zeros[0].groups());
+    let two = meridian_lake::spread::Spread::new(twos.clone(), twos[0].groups());
+    zero.adopt().unwrap();
+    two.adopt().unwrap();
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 3) == 2)
+        .unwrap();
+    two.record(&dataset, vec![trade(&dataset, "t0", "BTC-USD", 10)], 1_000)
+        .unwrap();
+    for store in &zeros {
+        store.pin_owners().unwrap();
+    }
+    for store in zeros.iter().chain(&twos) {
+        store.read_owners().unwrap();
+    }
+    let record = record_of(&format!("{tag}_record"), &dataset, 3, (2, 2));
+    (urls, zeros, dataset, record)
+}
+
+/// 4d-ii's open point (M2 4.2, Crashes, after step 4): a range switched in
+/// the record from database 2 to group 0's database 0, its target left let
+/// go, beside a stale let-go pointer to group 0 at the same head in a third
+/// database (1) that holds none of its rows, is opened by the sweep from
+/// its source, database 2, under the record's token; the stale pointer is
+/// left as it is. Before, the sweep took the first other database holding
+/// a let-go row naming the group at that head for the source -- the stale
+/// pointer -- and the open owed failed there each sweep.
+#[test]
+fn a_target_left_let_go_is_opened_from_its_source_never_from_a_stale_pointer_at_the_same_head() {
+    use meridian_changes::moves::points;
+    let (urls, zeros, dataset, record) = three_databases("lake-stale");
+    let mover = Mover::new(
+        zeros.clone(),
+        zeros[0].groups(),
+        Settings {
+            switch: std::time::Duration::from_secs(5),
+            ..Default::default()
+        },
+        Arc::new(SystemClock),
+    )
+    .through_record(opener(&record), taken_of(&record, "lake-0", 3));
+    points::arm(
+        "lake.switch.between",
+        &dataset,
+        Arc::new(|_: &str| -> Result<(), String> {
+            Err("stopped between the two databases".into())
+        }),
+    );
+    let ran = mover.run(&dataset, 0, &Asked::default());
+    points::disarm("lake.switch.between", &dataset);
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let row = now(&record, &dataset);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (0, Some(0), None),
+        "switched in the record: {row:?}"
+    );
+    assert_eq!(range_row(&urls[0], &dataset).3, "let-go", "its open owed");
+    let source = zeros[2]
+        .range_tip(&dataset)
+        .unwrap()
+        .expect("the source's row");
+    assert!(source.let_go && source.held == source.head, "{source:?}");
+    // A stale pointer to group 0 at the same head in database 1, which
+    // holds none of the range's rows.
+    zeros[1]
+        .point_moved_in(&zeros[2], &dataset, source.head, 0)
+        .unwrap();
+    let stale = zeros[1].range_tip(&dataset).unwrap().expect("the pointer");
+    assert!(
+        stale.let_go && stale.head == source.head && stale.writer_group == Some(0),
+        "{stale:?}"
+    );
+    assert!(mover.finish_or_undo().is_empty());
+    let (group, epoch, generation, state) = range_row(&urls[0], &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (0, row.token.epoch, row.token.generation, "open"),
+        "the target opened under the record's token, from its source"
+    );
+    assert_eq!(
+        zeros[1].range_tip(&dataset).unwrap(),
+        Some(stale),
+        "the stale pointer left as it is"
+    );
+    assert_eq!(now(&record, &dataset), row, "the record unchanged");
 }

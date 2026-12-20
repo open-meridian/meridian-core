@@ -545,8 +545,9 @@ impl Mover {
     /// Its source is that row itself where the move stayed in its database
     /// (let go naming its own group, another group whose home is that
     /// database), else another database's row let go at the same head
-    /// naming the row's group (a move between databases, whose rows both
-    /// name the target). Any other row: left as it is.
+    /// naming the row's group whose own rows there reach that head (a move
+    /// between databases, whose rows both name the target; never a stale
+    /// pointer, which holds none of them). Any other row: left as it is.
     fn open_owed(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = self.database_named(partition, row.database)?;
         let Some(tip) = here.range_tip(partition)? else {
@@ -573,6 +574,7 @@ impl Mover {
                             other.let_go
                                 && other.writer_group == Some(group)
                                 && other.head == tip.head
+                                && other.held == other.head
                         })
                 })
                 .map(|store| (store, group)),
