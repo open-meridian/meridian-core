@@ -17,6 +17,12 @@
 //! store is held in memory, with no tail (a deployment before its first run),
 //! nothing is announced and the 30-second read is all.
 //!
+//! A replica also reads them again at once when its subscription to the
+//! announcements says some were lost -- its connection to the broker was
+//! lost and made again, or its queue was full -- and when a subscription
+//! that ended is made again: an announcement made meanwhile was never
+//! heard.
+//!
 //! The conductor answers from a snapshot it reads again on its own writes,
 //! else at most every second (`meridian_config::shared::FRESH_FOR`), and
 //! none of its reads waits for a sequence: a read at once on a change can be
@@ -27,7 +33,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use meridian_bus::Bus;
+use meridian_bus::{Bus, Subscription};
 use meridian_domain::v1::{AccessRecords, ReadAccessRecordsRequest};
 use prost::Message;
 
@@ -131,7 +137,24 @@ async fn read(bus: &Bus, cache: &RecordsCache, clock: &dyn Clock) -> Result<(), 
 /// every 30 seconds whatever. A failed read is logged and retried; the
 /// ceiling, not this loop, decides when that becomes a refusal.
 pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc<dyn Clock>) {
-    let mut changed = Some(bus.subscribe_every(ACCESS_CHANGED));
+    refresh_counting(bus, cache, clock, |changed: &Subscription| {
+        changed.dropped()
+    })
+    .await
+}
+
+/// [`refresh_forever`], what the announcements' subscription has lost read
+/// by `lost`: the subscription's own count ([`Subscription::dropped`]), or a
+/// test's.
+async fn refresh_counting(
+    bus: Arc<Bus>,
+    cache: Arc<RecordsCache>,
+    clock: Arc<dyn Clock>,
+    lost: impl Fn(&Subscription) -> u64,
+) {
+    let mut changed = Some(subscribe(&bus));
+    // What the subscription had lost when last looked at.
+    let mut losses = changed.as_ref().map(&lost).unwrap_or_default();
     let mut every = tokio::time::interval(Duration::from_nanos(TICK_NS as u64));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let reads_every = (REFRESH_NS / TICK_NS) as u64;
@@ -143,6 +166,10 @@ pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc
     // again at.
     let mut ticks: u64 = 0;
     let mut again: Option<u64> = None;
+    // Subscriptions ended with nothing heard between: the first made again
+    // at the next tick, any after it at the 30-second read, so one the
+    // broker keeps ending is not made, and read on, twice a second.
+    let mut ended: u32 = 0;
     loop {
         let came = tokio::select! {
             heard = heard(&mut changed) => Came::Heard(heard.is_some()),
@@ -151,15 +178,19 @@ pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc
         // Whether to read, and whether a change is why.
         let (read, on_a_change) = match came {
             Came::Heard(false) => {
-                // The bus is gone: the 30-second reads go on.
-                tracing::warn!(
-                    "the configuration store's changes are no longer heard; the access \
-                     records are read again every 30 seconds"
-                );
+                // The subscription ended: made again, and the 30-second
+                // reads go on meanwhile.
+                ended += 1;
+                if ended == 1 {
+                    tracing::warn!(
+                        "the configuration store's changes are no longer heard; subscribing again"
+                    );
+                }
                 changed = None;
                 (false, false)
             }
             Came::Heard(true) => {
+                ended = 0;
                 // One read for every change waiting, not one each.
                 if let Some(changed) = changed.as_mut() {
                     while changed.try_recv().is_some() {}
@@ -174,7 +205,27 @@ pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc
                     again = None;
                 }
                 // The first tick, at once, and each 30 seconds after.
-                (tick.is_multiple_of(reads_every) || read_again, false)
+                let every_30_seconds = tick.is_multiple_of(reads_every);
+                // A subscription that ended, made again; and announcements
+                // lost -- the connection to the broker lost and made again,
+                // or a queue full: either is read at once, as a change is,
+                // since what was announced meanwhile was never heard.
+                let missed = match changed.as_ref() {
+                    None if ended <= 1 || every_30_seconds => {
+                        let made = subscribe(&bus);
+                        losses = lost(&made);
+                        changed = Some(made);
+                        true
+                    }
+                    None => false,
+                    Some(subscription) => {
+                        let now = lost(subscription);
+                        let rose = now != losses;
+                        losses = now;
+                        rose
+                    }
+                };
+                (every_30_seconds || read_again || missed, missed)
             }
         };
         if read {
@@ -189,13 +240,18 @@ pub async fn refresh_forever(bus: Arc<Bus>, cache: Arc<RecordsCache>, clock: Arc
     }
 }
 
+/// The store's announcements, subscribed to.
+fn subscribe(bus: &Bus) -> Subscription {
+    bus.subscribe_every(ACCESS_CHANGED)
+}
+
 enum Came {
     Heard(bool),
     Tick,
 }
 
 /// The next announcement, or never once they have ended.
-async fn heard(changed: &mut Option<meridian_bus::Subscription>) -> Option<meridian_bus::Delivery> {
+async fn heard(changed: &mut Option<Subscription>) -> Option<meridian_bus::Delivery> {
     match changed {
         Some(changed) => changed.recv().await,
         None => std::future::pending().await,
@@ -463,6 +519,45 @@ mod tests {
         within(
             "the withdrawal at every replica",
             Duration::from_secs(3),
+            || replicas.iter().all(|cache| !holds(cache)),
+        )
+        .await;
+    }
+
+    /// The review of C1 part 3, R2: an announcement lost with the
+    /// connection to the broker -- the bus counts it on the subscription --
+    /// is not left to the 30-second read: each replica reads at once when
+    /// its subscription says some were lost. Within a test's 2 s here, in
+    /// the runtime's paused time.
+    #[tokio::test(start_paused = true)]
+    async fn a_withdrawal_whose_event_was_lost_with_the_connection_is_read_at_once() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let backend = Arc::new(meridian_bus::MemoryBackend::new());
+        let conductor = Conductor::serving(&backend);
+        let lost = Arc::new(AtomicU64::new(0));
+        let mut replicas = Vec::new();
+        for _ in 1..=3 {
+            let cache = Arc::new(RecordsCache::default());
+            let losses = Arc::clone(&lost);
+            tokio::spawn(refresh_counting(
+                Arc::clone(&conductor.bus),
+                Arc::clone(&cache),
+                Arc::new(meridian_clock::SystemClock),
+                move |_: &Subscription| losses.load(Ordering::SeqCst),
+            ));
+            replicas.push(cache);
+        }
+        within("every replica's first read", Duration::from_secs(5), || {
+            replicas.iter().all(|cache| holds(cache))
+        })
+        .await;
+        // The broker's connection lost and made again: the announcement
+        // made meanwhile never heard, and the loss counted.
+        conductor.withdraw(true);
+        lost.fetch_add(1, Ordering::SeqCst);
+        within(
+            "the withdrawal at every replica",
+            Duration::from_secs(2),
             || replicas.iter().all(|cache| !holds(cache)),
         )
         .await;
