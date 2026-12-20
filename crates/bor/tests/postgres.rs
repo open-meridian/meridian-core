@@ -8836,10 +8836,23 @@ struct TwoDatabases {
     broker: Arc<GroupsBroker>,
     // Last, so the schemas are dropped after the stores over them.
     urls: Vec<Scratch>,
+    /// The ownership record, where the members and the mover are wired
+    /// through it ([`two_databases_through_record`]).
+    record: Option<Scratch>,
 }
 
 fn two_databases() -> TwoDatabases {
     two_databases_snapshotting(None)
+}
+
+/// [`two_databases`] through the ownership record, as bor-bin wires a
+/// writer that took its seat there: each group's seat taken by its member
+/// with its items, and its stores taken over by the take (M2 4.1 steps
+/// 1-2); each store placing and looking its accounts up in the record at
+/// that seat (4.5); the mover moving through it as the holder of group
+/// 0's seat (4.2).
+fn two_databases_through_record() -> TwoDatabases {
+    databases_with(2, None, true)
 }
 
 /// [`two_databases`], each member's stores keeping a snapshot every
@@ -8852,6 +8865,12 @@ fn two_databases_snapshotting(interval: Option<u64>) -> TwoDatabases {
 /// [`two_databases_snapshotting`] over `count` databases: the two groups'
 /// own, and past them databases neither group's home is in.
 fn databases(count: usize, interval: Option<u64>) -> TwoDatabases {
+    databases_with(count, interval, false)
+}
+
+/// [`databases`], through the ownership record where `recorded` is true
+/// ([`two_databases_through_record`]).
+fn databases_with(count: usize, interval: Option<u64>, recorded: bool) -> TwoDatabases {
     use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = (0..count)
@@ -8867,6 +8886,11 @@ fn databases(count: usize, interval: Option<u64>) -> TwoDatabases {
         groups: Default::default(),
         handed: AtomicU64::new(0),
     });
+    let record = recorded.then(|| placing::book_record("bor_databases", 2, count as u32));
+    let seats: Vec<_> = record
+        .iter()
+        .flat_map(|record| (0..2).map(|group| placing::seat_taken(record, group, 2)))
+        .collect();
     let member = |group: u32| {
         let groups = Groups::new(group, 2).unwrap();
         let stores: Vec<Arc<PostgresStore>> = urls
@@ -8884,7 +8908,13 @@ fn databases(count: usize, interval: Option<u64>) -> TwoDatabases {
                 Arc::new(store)
             })
             .collect();
+        if let (Some(record), Some((seated, _))) = (&record, seats.get(group as usize)) {
+            placing::through_record(&stores, record, seated);
+        }
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores, groups));
+        if let Some((_, by)) = seats.get(group as usize) {
+            Store::take_over(spread.as_ref(), by).expect("its seat's items taken over");
+        }
         let bus = Arc::new(Bus::single(
             "bor-review-test",
             Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
@@ -8907,12 +8937,19 @@ fn databases(count: usize, interval: Option<u64>) -> TwoDatabases {
         },
         Arc::new(meridian_clock::SystemClock),
     );
+    let mover = match (&record, seats.first()) {
+        (Some(record), Some((seated, _))) => {
+            mover.through_record(placing::opener(record), Arc::clone(seated))
+        }
+        _ => mover,
+    };
     TwoDatabases {
         urls,
         zero,
         one,
         mover,
         broker,
+        record,
     }
 }
 
@@ -12061,6 +12098,7 @@ async fn m12_a_write_held_between_two_databases_is_answered_before_its_callers_d
         one,
         mover,
         broker: _broker,
+        record: _record,
     } = h;
     let moving = {
         let partition = partition.clone();
