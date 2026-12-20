@@ -2041,23 +2041,41 @@ impl Inbox {
 /// What is new in a person's inbox for one reader -- a delegation, or the
 /// person's pages (`place` empty) -- of every kind, each cut by its own rule
 /// as access stands now ([`inbox::shown`]), and the reader's place advanced
-/// past it, so each client sees every new notice once.
+/// past what was decided, so each client sees every new notice once. The
+/// place moves only after the notices are decided, and only from where
+/// they were read: a read that fails passes nothing over, and of one
+/// reader's reads at once each notice goes to one.
 pub async fn read_inbox(app: &Admin, reader: &Reader, place: &str) -> Result<Inbox, Refused> {
-    // What the reader may do, read before the place moves: a read refused
-    // here passes nothing over.
+    // What the reader may do, read before the notices: a notice filed
+    // after it that it would cut holds the place ([`inbox::shown`]).
     let records = app
         .records
         .current(app.clock.now_ns())
         .map_err(|stale| Refused::unavailable(stale.to_string()))?;
-    let (subject, place_of) = (reader.subject.clone(), place.to_string());
-    let notices = app
-        .tickets
-        .blocking(move |store| store::read_new(store, &subject, &place_of, INBOX_PAGE))
-        .await?;
-    // The tickets it may see, read after its notices: each notice read is
-    // of a ticket already filed, so none filed meanwhile is cut.
-    let visible = app.tickets.visible_by_id(reader).await?;
-    Ok(inbox::shown(app, &records, reader, place, notices, &visible).await)
+    for _ in 0..store::READS_AT_ONCE {
+        let (subject, place_of) = (reader.subject.clone(), place.to_string());
+        let page = app
+            .tickets
+            .blocking(move |store| store.read_page(&subject, &place_of, INBOX_PAGE))
+            .await?;
+        // The tickets it may see, read after its notices: each notice read
+        // is of a ticket already filed, so none filed meanwhile is cut.
+        let visible = app.tickets.visible_by_id(reader).await?;
+        let mut read = page.numbered();
+        let whole = page.notices.len();
+        let notices = page.notices.into_iter().map(|(_, notice)| notice).collect();
+        let (inbox, decided) = inbox::shown(app, &records, reader, place, notices, &visible).await;
+        read.truncate(decided);
+        let (subject, place_of, from) = (reader.subject.clone(), place.to_string(), page.place);
+        let passed = app
+            .tickets
+            .blocking(move |store| store.pass(&subject, &place_of, from, &read, decided == whole))
+            .await?;
+        if passed {
+            return Ok(inbox);
+        }
+    }
+    Err(Refused::unavailable(store::MOVED_MEANWHILE))
 }
 
 /// A person's latest notices, newest first, for their Inbox page.

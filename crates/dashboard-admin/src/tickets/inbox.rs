@@ -20,7 +20,14 @@ use crate::admin::Admin;
 
 /// `notices`, read for `reader` at `place` (a delegation's ID, or empty for
 /// the person's pages), cut to what the reader is shown; `visible`, the
-/// tickets the reader may see.
+/// tickets the reader may see. With how many of them, from the first, were
+/// decided: the reader's place passes those alone. A notice that cannot be
+/// decided now -- a store not answering, a plugin's act unknown while it
+/// reports no health -- ends them before it; and so does one cut that is
+/// newer than the records it was cut by, which another copy of the
+/// dashboard may have filed by records this one has not read yet (the
+/// re-review of C1 part 3's fixes, N7): it is decided again at a read after
+/// the records are.
 pub async fn shown(
     app: &Admin,
     records: &AccessRecords,
@@ -28,65 +35,90 @@ pub async fn shown(
     place: &str,
     notices: Vec<InboxNotice>,
     visible: &BTreeMap<String, Ticket>,
-) -> Inbox {
+) -> (Inbox, usize) {
     let mut inbox = Inbox::default();
+    let mut decided = 0;
     for notice in notices {
-        match notice {
-            InboxNotice::Ticket(n) => {
-                if let Some(t) = visible.get(&n.ticket_id) {
-                    inbox.tickets.push((n, t.clone()));
-                }
-            }
+        let changed_ns = changed_ns(&notice);
+        let shown = match &notice {
+            InboxNotice::Ticket(n) => Some(visible.contains_key(&n.ticket_id)),
             InboxNotice::ServiceAccount(n) => {
-                if owns(app, &n.service_account_id, &reader.subject).await {
-                    inbox.service_accounts.push(n);
-                }
+                owns(app, &n.service_account_id, &reader.subject).await
             }
             InboxNotice::Prepared(n) => {
-                if prepared_shown(app, records, reader, place, &n.prepared_call_id).await {
-                    inbox.prepared.push(n);
-                }
+                prepared_shown(app, records, reader, place, &n.prepared_call_id).await
             }
-            InboxNotice::Episode(n) => {
-                if episode_shown(records, reader, &n.plugin_instance_id) {
-                    inbox.episodes.push(n);
+            InboxNotice::Episode(n) => Some(episode_shown(records, reader, &n.plugin_instance_id)),
+        };
+        match shown {
+            None => break,
+            Some(false) if changed_ns > records.read_at_ns => break,
+            Some(false) => {}
+            Some(true) => match notice {
+                InboxNotice::Ticket(n) => {
+                    let ticket = visible[&n.ticket_id].clone();
+                    inbox.tickets.push((n, ticket));
                 }
-            }
+                InboxNotice::ServiceAccount(n) => inbox.service_accounts.push(n),
+                InboxNotice::Prepared(n) => inbox.prepared.push(n),
+                InboxNotice::Episode(n) => inbox.episodes.push(n),
+            },
         }
+        decided += 1;
     }
-    inbox
+    (inbox, decided)
 }
 
-/// Whether `subject` owns the service account now.
-async fn owns(app: &Admin, service_account_id: &str, subject: &str) -> bool {
-    matches!(
-        app.service_accounts.account(service_account_id).await,
-        Ok(Some(account)) if account.owner_subject == subject
-    )
+/// When the notice was filed, by the clock of the dashboard that filed it.
+fn changed_ns(notice: &InboxNotice) -> i64 {
+    match notice {
+        InboxNotice::Ticket(n) => n.changed_ns,
+        InboxNotice::ServiceAccount(n) => n.changed_ns,
+        InboxNotice::Prepared(n) => n.changed_ns,
+        InboxNotice::Episode(n) => n.changed_ns,
+    }
+}
+
+/// Whether `subject` owns the service account now; none where the store
+/// does not answer.
+async fn owns(app: &Admin, service_account_id: &str, subject: &str) -> Option<bool> {
+    match app.service_accounts.account(service_account_id).await {
+        Ok(account) => Some(account.is_some_and(|account| account.owner_subject == subject)),
+        Err(_) => None,
+    }
 }
 
 /// Whether the reader is shown the prepared change now: one prepared
-/// through this delegation, or one shown to the person.
+/// through this delegation, or one shown to the person. None where it
+/// cannot be told now: the store not answering, or a plugin's act unknown
+/// while the plugin reports no health.
 async fn prepared_shown(
     app: &Admin,
     records: &AccessRecords,
     reader: &Reader,
     place: &str,
     prepared_call_id: &str,
-) -> bool {
-    let Ok(Some(kept)) = app.prepared.get(prepared_call_id).await else {
-        return false;
+) -> Option<bool> {
+    let kept = match app.prepared.get(prepared_call_id).await {
+        Ok(Some(kept)) => kept,
+        Ok(None) => return Some(false),
+        Err(_) => return None,
     };
     if !place.is_empty() && kept.through_delegation == place {
-        return true;
+        return Some(true);
     }
     match crate::prepared::resolve_kept(app, &kept, records).await {
         Some(act) => {
             let eyes = app.prepared.eyes(app, &act, &kept).await;
-            crate::prepared::Prepared::shown_to(app, records, &act, &kept, eyes)
-                .contains(&reader.subject)
+            Some(
+                crate::prepared::Prepared::shown_to(app, records, &act, &kept, eyes)
+                    .contains(&reader.subject),
+            )
         }
-        None => kept.preparer_subject == reader.subject,
+        None if !kept.instance.is_empty() && !app.health.view().contains_key(&kept.instance) => {
+            None
+        }
+        None => Some(kept.preparer_subject == reader.subject),
     }
 }
 

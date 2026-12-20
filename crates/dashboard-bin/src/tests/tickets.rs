@@ -830,16 +830,26 @@ impl crate::tickets::store::TicketStore for FilesBeforeTheRead {
     fn advance(&self, subject: &str, reader: &str, to: i64, notice_id: &str) -> Result<(), String> {
         self.inner.advance(subject, reader, to, notice_id)
     }
-    fn read_new(
+    fn read_page(
         &self,
         subject: &str,
         reader: &str,
         limit: usize,
-    ) -> Result<Vec<crate::tickets::store::InboxNotice>, String> {
+    ) -> Result<crate::tickets::store::InboxPage, String> {
         if let Some((ticket, notices)) = self.pending.lock().unwrap().take() {
             self.inner.insert(&ticket, &notices)?;
         }
-        self.inner.read_new(subject, reader, limit)
+        self.inner.read_page(subject, reader, limit)
+    }
+    fn pass(
+        &self,
+        subject: &str,
+        reader: &str,
+        from: crate::tickets::store::InboxPlace,
+        read: &[(i64, String)],
+        whole: bool,
+    ) -> Result<bool, String> {
+        self.inner.pass(subject, reader, from, read, whole)
     }
     fn mark_read(&self, subject: &str, ticket_ids: &[String]) -> Result<usize, String> {
         self.inner.mark_read(subject, ticket_ids)
@@ -897,6 +907,69 @@ async fn a_ticket_filed_while_the_inbox_is_read_is_not_passed_over() {
     );
 }
 
+/// The re-review of C1 part 3's fixes, N7: a notice the reader's records
+/// would cut, filed after those records were read, holds the reader's place
+/// before it rather than passing it for good. Cy is granted ops-1 and told
+/// of Ben's filing through another copy of the dashboard; he reads through
+/// this one, whose records predate the grant: it does not pass the notice,
+/// and its read once it holds the grant returns it.
+#[tokio::test]
+async fn a_notice_newer_than_the_readers_records_is_held_not_passed() {
+    let elsewhere = app();
+    let id = filed(&elsewhere, &at_page(BEN), filing("Slow page", "", OPS)).await;
+    let ticket = elsewhere
+        .tickets
+        .blocking(move |store| store.ticket(&id))
+        .await
+        .unwrap()
+        .expect("filed");
+    let here = app();
+    let now = here.clock.now_ns();
+    let told = Notice {
+        notice_id: "01N7CY0000000000000000000A".into(),
+        subject: CY.into(),
+        ticket_id: ticket.ticket_id.clone(),
+        kind: "filed".into(),
+        author: ticket.filed_by.clone(),
+        changed_ns: now,
+        read: false,
+    };
+    // This copy's records, read before the grant.
+    let mut before = records();
+    before.read_at_ns = now - 1_000_000_000;
+    here.records.store(before.clone(), now);
+    let kept = ticket.clone();
+    here.tickets
+        .blocking(move |store| store.insert(&kept, &[told]).map(|_| ()))
+        .await
+        .unwrap();
+    let cy = |records: &meridian_domain::v1::AccessRecords| Reader {
+        subject: CY.into(),
+        access: person_access(records, CY, &[]),
+        through_delegation: false,
+    };
+    assert!(read_inbox(&here, &cy(&before), "")
+        .await
+        .unwrap()
+        .tickets
+        .is_empty());
+    // The grant, read.
+    let mut granted = records();
+    granted
+        .permissions
+        .push(permission("P-6", "UG-cy", "AcG-A", "AG-ops-read"));
+    granted.read_at_ns = now + 1_000_000_000;
+    here.records.store(granted.clone(), now);
+    let read = read_inbox(&here, &cy(&granted), "").await.unwrap().tickets;
+    assert_eq!(
+        read.iter()
+            .map(|(notice, _)| notice.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        [ticket.ticket_id.as_str()],
+        "a notice filed after the reader's records were read was passed for good"
+    );
+}
+
 /// The review of C1 part 3, R6: a notice of another kind than a ticket's
 /// reaches a reader only as access stands at the read. Ada writes on ops-1
 /// and administers nothing; her agent's delegation covers custody-1 alone.
@@ -910,6 +983,8 @@ async fn a_delegation_reads_no_notice_of_another_kind_it_is_not_shown() {
     use crate::tickets::store::InboxNotice;
     let app = app();
     let mut records = records();
+    // Read after every notice below was filed.
+    records.read_at_ns = 2;
     records.known_plugins = [OPS, "custody-1"]
         .iter()
         .map(|instance| meridian_domain::v1::KnownPluginRoles {
@@ -966,7 +1041,7 @@ async fn a_delegation_reads_no_notice_of_another_kind_it_is_not_shown() {
     };
     let none = std::collections::BTreeMap::new();
     let ada = through(ADA, &covering("custody-1", "read", &["AcG-A"]));
-    let read = inbox::shown(
+    let (read, _) = inbox::shown(
         &app,
         &records,
         &ada.reader(),
@@ -977,11 +1052,11 @@ async fn a_delegation_reads_no_notice_of_another_kind_it_is_not_shown() {
     .await;
     assert!(read.episodes.is_empty(), "{:?}", read.episodes);
     assert!(read.prepared.is_empty(), "{:?}", read.prepared);
-    let dee = inbox::shown(&app, &records, &reader(DEE), "", notices(DEE), &none).await;
+    let (dee, _) = inbox::shown(&app, &records, &reader(DEE), "", notices(DEE), &none).await;
     assert_eq!(dee.episodes.len(), 1, "an ops-1 admin is told of it");
     assert!(dee.prepared.is_empty(), "shown to Ben alone");
     let ben = through(BEN, &covering(OPS, "read", &["AcG-B"]));
-    let ben = inbox::shown(
+    let (ben, _) = inbox::shown(
         &app,
         &records,
         &ben.reader(),
