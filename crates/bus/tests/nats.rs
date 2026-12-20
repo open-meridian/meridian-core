@@ -1524,6 +1524,49 @@ async fn only_the_dashboard_may_publish_an_access_change() {
     }
 }
 
+/// The configuration store's announcement that the access records may have
+/// changed (contract 32 row 28), on a real broker: the dashboard hears it,
+/// and every other credential this broker admits is refused it -- the
+/// conductor's, which announces it, too.
+#[tokio::test]
+async fn only_the_dashboard_may_subscribe_to_the_access_changed_announcement() {
+    let topic = "platform.config.event.access-changed";
+    let mut refused = Vec::new();
+    for credential in [
+        "MERIDIAN_TEST_BROKER_URL_CUSTODY",
+        "MERIDIAN_TEST_BROKER_URL_REFERENCE",
+        "MERIDIAN_TEST_BROKER_URL_RUNTIME",
+        "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
+        "MERIDIAN_TEST_BROKER_URL_ANALYTICS",
+        "MERIDIAN_TEST_BROKER_URL_DATA",
+    ] {
+        let client = raw(credential).await;
+        let subscription = client.subscribe(topic).await.unwrap();
+        client.flush().await.unwrap();
+        refused.push((credential, client, subscription));
+    }
+    let dashboard = raw("MERIDIAN_TEST_BROKER_URL_DASHBOARD").await;
+    let mut heard_on = dashboard.subscribe(topic).await.unwrap();
+    dashboard.flush().await.unwrap();
+    settle().await;
+
+    let conductor = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let sent = mark("access-changed");
+    conductor.publish(topic, sent.clone().into()).await.unwrap();
+    conductor.flush().await.unwrap();
+
+    assert!(
+        heard(&mut heard_on, &sent).await,
+        "the dashboard did not hear the announcement"
+    );
+    for (credential, _client, mut subscription) in refused {
+        assert!(
+            !heard(&mut subscription, &sent).await,
+            "{credential} heard the announcement"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credential() {
     // Contract v20 (the product owner, 2026-10-11): the instrument store reads
