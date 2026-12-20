@@ -1177,9 +1177,17 @@ fn the_inbox_numbered_by_migration_21_reads_on_from_each_place() {
     )
     .unwrap();
     prepared_notice(&mut raw, "01C", "local|ada", T0);
-    // Ada's pages had read her first; her agent had read both.
-    store.advance("local|ada", "", 1, "01B").unwrap();
-    store.advance("local|ada", "DLG-1", 2, "01D").unwrap();
+    // Ada's pages had read her first; her agent had read both: the places
+    // as the release before moves them (this release's reads the mark 21
+    // adds).
+    for (reader, notice_id, seq) in [("", "01B", 1_i64), ("DLG-1", "01D", 2)] {
+        raw.execute(
+            "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+             VALUES ('local|ada', $1, $2, $3)",
+            &[&reader, &notice_id, &seq],
+        )
+        .unwrap();
+    }
     database.migrate(&meridian_clock::SystemClock).unwrap();
     database.migrate(&meridian_clock::SystemClock).unwrap();
     database.verify().unwrap();
