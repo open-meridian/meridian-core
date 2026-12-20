@@ -367,3 +367,48 @@ fn a_read_does_not_wait_on_a_filing_to_number_the_release_befores_notices() {
     );
     assert_eq!(read, ["01N1"]);
 }
+
+/// The third review of C1 part 3, F2: a filing does not only hold the
+/// person's head, it moves it -- its trigger updates the head's row -- and
+/// the read's insert of the head waits on that update as it would on the
+/// lock. So the read waits a moment at most there too: while a filing that
+/// does not end has moved the head, the read returns what is numbered.
+#[test]
+fn a_read_does_not_wait_on_a_filing_that_moves_the_persons_head() {
+    use std::time::{Duration, Instant};
+    use tickets::TicketStore as _;
+    let (url, database) = migrated("inbox_f2");
+    let store = tickets::InPostgres::on(database);
+    store
+        .insert(
+            &ticket("TKT-01", "f2-1", T0),
+            &[notice("01N1", "local|ada", "TKT-01", T0)],
+        )
+        .unwrap();
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    the_release_befores_episode(&mut raw, "01L2", "local|ada");
+    // A filing to Ada, having moved her head and not ending.
+    let mut filing = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut held = filing.transaction().unwrap();
+    held.execute(
+        "UPDATE dashboard_inbox_head SET seq = seq WHERE subject = 'local|ada'",
+        &[],
+    )
+    .unwrap();
+    let reading = std::thread::spawn(move || {
+        let started = Instant::now();
+        let read = tickets::store::read_new(&store, "local|ada", "DLG-1", 50).map(super::ids);
+        (started.elapsed(), read)
+    });
+    let started = Instant::now();
+    while !reading.is_finished() && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    held.rollback().unwrap();
+    let (took, read) = reading.join().unwrap();
+    assert!(
+        took < Duration::from_secs(3),
+        "the read waited {took:?} on a filing that moved the person's head: {read:?}"
+    );
+    assert_eq!(read.unwrap(), ["01N1"]);
+}

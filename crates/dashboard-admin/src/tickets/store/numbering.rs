@@ -104,7 +104,10 @@ pub(super) const HELD: &str =
 /// holds it longer, [`HELD`], and the read is made again without numbering
 /// them; they are numbered -- after every number taken meanwhile -- at a
 /// later read, so none is passed over (the re-review of C1 part 3's fixes,
-/// N6).
+/// N6). Both statements that wait on the head wait that long at most: the
+/// insert that makes it, which waits on a filing that has moved it -- its
+/// trigger updates the row -- and the lock that holds it (the third review
+/// of C1 part 3, F2).
 fn numbered_unless_held(
     client: &mut impl postgres::GenericClient,
     subject: &str,
@@ -118,27 +121,25 @@ fn numbered_unless_held(
     if unnumbered.is_none() {
         return Ok(());
     }
-    client
-        .execute(
-            "INSERT INTO dashboard_inbox_head (subject, seq) VALUES ($1, 0)
-             ON CONFLICT (subject) DO NOTHING",
-            &[&subject],
-        )
-        .map_err(said)?;
     let was: String = client
         .query_one("SELECT current_setting('lock_timeout')", &[])
         .map_err(said)?
         .get(0);
     waits(client, NUMBERING_WAITS)?;
-    match client.execute(
+    for statement in [
+        "INSERT INTO dashboard_inbox_head (subject, seq) VALUES ($1, 0)
+         ON CONFLICT (subject) DO NOTHING",
         "SELECT seq FROM dashboard_inbox_head WHERE subject = $1 FOR UPDATE",
-        &[&subject],
-    ) {
-        Ok(_) => {}
-        Err(failed) if failed.code() == Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE) => {
-            return Err(HELD.into());
+    ] {
+        match client.execute(statement, &[&subject]) {
+            Ok(_) => {}
+            Err(failed)
+                if failed.code() == Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE) =>
+            {
+                return Err(HELD.into());
+            }
+            Err(failed) => return Err(said(failed)),
         }
-        Err(failed) => return Err(said(failed)),
     }
     waits(client, &was)?;
     numbers_the_unnumbered(client, subject)
