@@ -715,7 +715,10 @@ impl Store for Spread {
         // for the target's open within the hold (step 3d; the review's C3),
         // and never past its caller's deadline (section 6.8): each
         // database's store holds it that long, and so does this.
-        let deadline = std::time::Instant::now() + crate::moves::hold_now();
+        let held_for = crate::moves::hold_now();
+        let deadline = std::time::Instant::now() + held_for;
+        // Its caller's deadline comes before the hold runs out.
+        let cut_short = held_for < meridian_changes::moves::hold();
         let mut routed = 0;
         let mut raised_again = false;
         while routed < ROUTED_AGAIN {
@@ -779,8 +782,20 @@ impl Store for Spread {
                             continue;
                         }
                     }
-                    if !meridian_changes::moves::is_opened_not_yet(&words) || now >= deadline {
+                    if !meridian_changes::moves::is_opened_not_yet(&words) {
                         return Err(StoreError::Unavailable(words));
+                    }
+                    if now >= deadline {
+                        // The hold run out: refused naming the item (DL
+                        // 2026-12-19). Its caller's deadline first: answered
+                        // as any write a move holds is, OVERLOADED with a
+                        // retry-after while its caller still waits (section
+                        // 6.8), naming the item.
+                        return Err(if cut_short {
+                            StoreError::Held(words)
+                        } else {
+                            StoreError::Unavailable(words)
+                        });
                     }
                     true
                 }
@@ -973,7 +988,22 @@ impl Store for Spread {
                 return Some(cached);
             }
             if let Ok(Some(Some(named))) = self.own().recorded(account_id) {
-                if let Some(held) = self.database(self.of(&named)).placement_held(account_id) {
+                // The database the record names for that partition where
+                // this member took it with its seat, else its group's home
+                // by the view: one database asked, never every head read
+                // to find it ([`Self::of`]), which waits a pool's 30 s on
+                // a database out of reach.
+                let d = self
+                    .own()
+                    .placed_in(&named)
+                    .filter(|d| *d < self.count())
+                    .unwrap_or_else(|| {
+                        meridian_changes::databases::of_group(
+                            self.groups.owner(&named),
+                            self.count(),
+                        )
+                    });
+                if let Some(held) = self.database(d).placement_held(account_id) {
                     return Some(held);
                 }
             }

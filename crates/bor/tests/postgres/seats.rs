@@ -693,7 +693,7 @@ fn a_head_is_never_made_under_a_generation_below_its_databases() {
 fn two_book_databases(
     count: u32,
     bound: Option<u32>,
-) -> (Vec<Scratch>, meridian_bor::spread::Spread) {
+) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
     let urls: Vec<Scratch> = (0..2)
         .map(|_| {
             let (url, migrated) = isolated();
@@ -701,7 +701,7 @@ fn two_book_databases(
             url
         })
         .collect();
-    let stores = urls
+    let stores: Vec<Arc<PostgresStore>> = urls
         .iter()
         .enumerate()
         .map(|(d, url)| {
@@ -719,8 +719,13 @@ fn two_book_databases(
             )
         })
         .collect();
+    // Placing and looking its accounts up in the book's record at its
+    // seat (M2 4.5).
+    let record = super::placing::taken_book_record("bor_seats_two", 1, 2);
+    let seated = super::placing::held_now(&record, 0, 1);
+    super::placing::through_record(&stores, &record, &seated);
     let spread = meridian_bor::spread::Spread::new(stores, meridian_changes::groups::Groups::one());
-    (urls, spread)
+    (urls, spread, record)
 }
 
 /// `with_items`, each item in the database the record names for it.
@@ -756,7 +761,7 @@ fn epoch_in(url: &str, partition: &str) -> i64 {
 /// item's data.
 #[test]
 fn each_item_is_raised_in_the_database_the_record_names_and_only_there() {
-    let (urls, spread) = two_book_databases(2, None);
+    let (urls, spread, _record) = two_book_databases(2, None);
     let by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 50)]);
     assert_eq!(Store::take_over(&spread, &by).unwrap(), 45);
     assert_eq!(epoch_in(&urls[0], "P0"), 45, "P0 raised where it lives");
@@ -781,7 +786,7 @@ fn each_item_is_raised_in_the_database_the_record_names_and_only_there() {
 #[test]
 fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_served() {
     use meridian_bor::store::placement_of;
-    let (urls, spread) = two_book_databases(2, Some(1000));
+    let (urls, spread, _record) = two_book_databases(2, Some(1000));
     let placed_in = |partition: &str| loop {
         let account = unique("ACC-silent");
         if placement_of(&account, 2) == partition {
@@ -851,7 +856,7 @@ fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_ser
 #[test]
 fn a_record_named_item_is_routed_to_its_database_and_a_silent_one_holds_up_no_other() {
     use meridian_bor::store::placement_of;
-    let (urls, spread) = two_book_databases(2, Some(1000));
+    let (urls, spread, _record) = two_book_databases(2, Some(1000));
     let placed_in = |partition: &str| loop {
         let account = unique("ACC-routed");
         if placement_of(&account, 2) == partition {
@@ -902,7 +907,7 @@ fn a_record_named_item_is_routed_to_its_database_and_a_silent_one_holds_up_no_ot
 /// the commit's own look at the other heads.
 #[test]
 fn a_silent_head_read_settles_nothing() {
-    let (urls, spread) = two_book_databases(2, None);
+    let (urls, spread, _record) = two_book_databases(2, None);
     let mut one = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     one.execute(
         "UPDATE book_partition_head SET sequence = 5, writer_group = 0 WHERE partition = 'P1'",
@@ -910,7 +915,7 @@ fn a_silent_head_read_settles_nothing() {
     )
     .unwrap();
     assert_eq!(spread.of("P1"), 1, "found where its head is furthest on");
-    let (urls, spread) = two_book_databases(2, Some(1000));
+    let (urls, spread, _record) = two_book_databases(2, Some(1000));
     let mut one = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     one.execute(
         "UPDATE book_partition_head SET sequence = 5, writer_group = 0 WHERE partition = 'P1'",

@@ -566,6 +566,9 @@ fn seated_databases(tag: &str, count: usize) -> (Vec<Scratch>, Vec<Arc<PostgresS
             .unwrap();
     }
     super::moved_in::group_ones_taken(&record);
+    // Group 0's member places and looks its accounts up in the record, at
+    // the seat as whoever holds it holds it (M2 4.5).
+    super::placing::through_record(&zeros, &record, &super::placing::held_now(&record, 0, 2));
     (urls, zeros, record)
 }
 

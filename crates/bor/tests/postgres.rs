@@ -3429,6 +3429,12 @@ struct GroupsBroker {
     handed: AtomicU64,
 }
 
+/// The hand-ons a [`GroupsBroker`] answered, by the topic handed: what a
+/// test says beside a count that is off (each test runs in its own
+/// process).
+static HANDED_BY_TOPIC: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 impl meridian_bus::Backend for GroupsBroker {
     fn publish(&self, topic: &str, envelope: Envelope) -> Result<u64, meridian_bus::BusError> {
         self.inner.publish(topic, envelope)
@@ -3461,6 +3467,12 @@ impl meridian_bus::Backend for GroupsBroker {
         group: u32,
     ) -> meridian_bus::Answer<'a> {
         self.handed.fetch_add(1, Ordering::SeqCst);
+        let handed = envelope
+            .meta
+            .as_ref()
+            .map(|meta| meta.topic.clone())
+            .unwrap_or_default();
+        *HANDED_BY_TOPIC.lock().unwrap().entry(handed).or_default() += 1;
         let handler = self
             .groups
             .lock()
@@ -3941,6 +3953,7 @@ async fn m11_an_accounts_orders_chain_in_order_across_its_move() {
 /// read is made again where the account went, never answered empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn m11_a_named_read_follows_its_account_to_the_database_it_moved_to_meanwhile() {
+    let record = std::sync::OnceLock::new();
     use meridian_changes::groups::Groups;
     use meridian_changes::moves::points;
     use meridian_domain::v1::MoveAccountRequest;
@@ -3966,7 +3979,7 @@ async fn m11_a_named_read_follows_its_account_to_the_database_it_moved_to_meanwh
                 )
             })
             .collect();
-        Arc::new(meridian_bor::spread::Spread::new(stores, groups))
+        Arc::new(placing::recorded_book(&record, stores, groups))
     };
     // Each group's writer, and a third member that only reads.
     let (zero, one, reading) = blocking(|| (spread(0), spread(1), spread(0)));
@@ -4071,8 +4084,8 @@ async fn m11_a_named_read_follows_its_account_to_the_database_it_moved_to_meanwh
 /// seen within the interval, the sweep moves the partition home.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn m11_a_partition_is_moved_home_only_once_every_member_seen_runs_the_sweeps_revision() {
+    let record = std::sync::OnceLock::new();
     use meridian_bor::partition_moves::{rebalance, Ended, Mover, Settings};
-    use meridian_bor::spread::Spread;
     use meridian_changes::groups::{owner, Groups};
     use meridian_changes::members::revision;
     let urls: Vec<Scratch> = blocking(|| {
@@ -4099,7 +4112,7 @@ async fn m11_a_partition_is_moved_home_only_once_every_member_seen_runs_the_swee
                 Arc::new(store)
             })
             .collect();
-        let spread = Arc::new(Spread::new(stores, groups));
+        let spread = Arc::new(placing::recorded_book(&record, stores, groups));
         let bus = Arc::new(Bus::single(
             "bor-m11-rollout-test",
             Arc::new(MemoryBackend::new()),
@@ -4208,6 +4221,7 @@ async fn m11_a_partition_is_moved_home_only_once_every_member_seen_runs_the_swee
 ///   once that member is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn m11_a_move_by_hand_to_another_database_waits_for_the_rollout() {
+    let record = std::sync::OnceLock::new();
     use meridian_bor::partition_moves::{Asked, Ended, Mover, Settings};
     use meridian_bor::spread::Spread;
     use meridian_changes::groups::Groups;
@@ -4241,11 +4255,13 @@ async fn m11_a_move_by_hand_to_another_database_waits_for_the_rollout() {
                 )
             })
             .collect();
-        Arc::new(Spread::new(stores, groups).waiting_for_rollout(
-            after.clone(),
-            within,
-            Arc::new(meridian_clock::SystemClock),
-        ))
+        Arc::new(
+            placing::recorded_book(&record, stores, groups).waiting_for_rollout(
+                after.clone(),
+                within,
+                Arc::new(meridian_clock::SystemClock),
+            ),
+        )
     };
     let (zero, one) = blocking(|| (spread(0), spread(1)));
     let groups = Groups::new(0, 2).unwrap();
@@ -4324,6 +4340,13 @@ async fn m11_a_move_by_hand_to_another_database_waits_for_the_rollout() {
     });
 
     // Its partition's move to group 0, in database 0: begun, and waiting.
+    // Through the record, by the holder of group 0's seat (M2 4.2), as
+    // bor-bin's control group moves: the record's row follows the move, so
+    // the account's move out of it below is its new group's to switch (DL
+    // 2026-12-20, item 4, Q2: the source group's seat holder's).
+    let recorded = record
+        .get()
+        .expect("the book's record, made by its members");
     let mover = Arc::new(
         Mover::new(
             vec![zero.database(0).clone(), zero.database(1).clone()],
@@ -4334,6 +4357,7 @@ async fn m11_a_move_by_hand_to_another_database_waits_for_the_rollout() {
             },
             Arc::new(meridian_clock::SystemClock),
         )
+        .through_record(placing::opener(recorded), placing::held_now(recorded, 0, 2))
         .waiting_for_rollout(after.clone(), within),
     );
     let moving = {
@@ -5594,6 +5618,7 @@ fn the_pre_check_routes_by_the_record_and_leaves_an_unplaced_account_unrouted() 
 /// takeover is owed to database 0's `~control`, keyed with its database.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_groups_keep_their_partitions_in_two_databases() {
+    let record = std::sync::OnceLock::new();
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = blocking(|| {
         (0..2)
@@ -5617,7 +5642,7 @@ async fn two_groups_keep_their_partitions_in_two_databases() {
                 )
             })
             .collect();
-        Arc::new(meridian_bor::spread::Spread::new(stores, groups))
+        Arc::new(placing::recorded_book(&record, stores, groups))
     };
     let (zero, one) = blocking(|| (spread(0), spread(1)));
     let groups = Groups::new(0, 2).unwrap();
@@ -5708,6 +5733,7 @@ async fn two_groups_keep_their_partitions_in_two_databases() {
 /// chain scrubs clean; and its next act is the new partition's.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_account_moved_between_databases_is_copied_and_replays_the_same() {
+    let record = std::sync::OnceLock::new();
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = blocking(|| {
         (0..2)
@@ -5731,7 +5757,7 @@ async fn an_account_moved_between_databases_is_copied_and_replays_the_same() {
                 )
             })
             .collect();
-        Arc::new(meridian_bor::spread::Spread::new(stores, groups))
+        Arc::new(placing::recorded_book(&record, stores, groups))
     };
     let (zero, one) = blocking(|| (spread(0), spread(1)));
     let groups = Groups::new(0, 2).unwrap();
@@ -5891,6 +5917,7 @@ async fn an_account_moved_between_databases_is_copied_and_replays_the_same() {
 /// journalled on `~control`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_account_whose_copy_differs_from_its_source_is_not_moved_and_its_finding_kept() {
+    let record = std::sync::OnceLock::new();
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = blocking(|| {
         (0..2)
@@ -5914,7 +5941,7 @@ async fn an_account_whose_copy_differs_from_its_source_is_not_moved_and_its_find
                 )
             })
             .collect();
-        Arc::new(meridian_bor::spread::Spread::new(stores, groups))
+        Arc::new(placing::recorded_book(&record, stores, groups))
     };
     let zero = blocking(|| spread(0));
     let groups = Groups::new(0, 2).unwrap();
@@ -7041,8 +7068,8 @@ async fn a_book_partition_move_aborts_for_lag_timeout_and_digest_and_the_source_
 /// after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_book_partition_moved_between_databases_under_load_is_copied_and_switched() {
+    let record = std::sync::OnceLock::new();
     use meridian_bor::partition_moves::{Asked, Ended, Mover, Settings};
-    use meridian_bor::spread::Spread;
     use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     use meridian_changes::groups::Groups;
     use meridian_pb::v1::{PartitionSequence, Watermark};
@@ -7074,7 +7101,7 @@ async fn a_book_partition_moved_between_databases_under_load_is_copied_and_switc
                 Arc::new(store)
             })
             .collect();
-        let spread = Arc::new(Spread::new(stores, groups));
+        let spread = Arc::new(placing::recorded_book(&record, stores, groups));
         let bus = Arc::new(Bus::single(
             "bor-cross-moves-test",
             Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
@@ -7110,6 +7137,15 @@ async fn a_book_partition_moved_between_databases_under_load_is_copied_and_switc
         writing(bus_zero.clone(), accounts.clone(), stop.clone()),
     ];
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Through the record, by the holder of group 0's seat (M2 4.2), as
+    // bor-bin's control group moves: the members place and look up by the
+    // record, so its row follows the move. Moved by its heads alone, the
+    // record went on naming group 1, whose member -- no row of the account
+    // at home any more, and one in the other database -- held each write
+    // as an account's move toward it.
+    let recorded = record
+        .get()
+        .expect("the book's record, made by its members");
     let mover = Mover::new(
         vec![zero.database(0).clone(), zero.database(1).clone()],
         zero.database(0).groups(),
@@ -7118,7 +7154,8 @@ async fn a_book_partition_moved_between_databases_under_load_is_copied_and_switc
             ..Default::default()
         },
         Arc::new(meridian_clock::SystemClock),
-    );
+    )
+    .through_record(placing::opener(recorded), placing::held_now(recorded, 0, 2));
     let ended = blocking(|| {
         mover.begin(&partition);
         mover.run(
@@ -8635,8 +8672,8 @@ async fn a_deployment_installed_at_two_writer_groups_moves_nothing() {
 /// before the moves is answered after them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partition_home_once() {
+    let record = std::sync::OnceLock::new();
     use meridian_bor::partition_moves::{rebalance, Ended, Mover, Settings};
-    use meridian_bor::spread::Spread;
     use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     use meridian_changes::groups::{owner, Groups};
     use meridian_pb::v1::{PartitionSequence, Watermark};
@@ -8669,7 +8706,7 @@ async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partit
                 Arc::new(store)
             })
             .collect();
-        let spread = Arc::new(Spread::new(stores, groups));
+        let spread = Arc::new(placing::recorded_book(&record, stores, groups));
         let bus = Arc::new(Bus::single(
             "bor-raised-databases-test",
             Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
@@ -8836,23 +8873,13 @@ struct TwoDatabases {
     broker: Arc<GroupsBroker>,
     // Last, so the schemas are dropped after the stores over them.
     urls: Vec<Scratch>,
-    /// The ownership record, where the members and the mover are wired
-    /// through it ([`two_databases_through_record`]).
-    record: Option<Scratch>,
+    /// The ownership record each member places and looks its accounts up
+    /// in, at its own seat, and the mover moves through (M2 4.2, 4.5).
+    record: Scratch,
 }
 
 fn two_databases() -> TwoDatabases {
     two_databases_snapshotting(None)
-}
-
-/// [`two_databases`] through the ownership record, as bor-bin wires a
-/// writer that took its seat there: each group's seat taken by its member
-/// with its items, and its stores taken over by the take (M2 4.1 steps
-/// 1-2); each store placing and looking its accounts up in the record at
-/// that seat (4.5); the mover moving through it as the holder of group
-/// 0's seat (4.2).
-fn two_databases_through_record() -> TwoDatabases {
-    databases_with(2, None, true)
 }
 
 /// [`two_databases`], each member's stores keeping a snapshot every
@@ -8865,12 +8892,6 @@ fn two_databases_snapshotting(interval: Option<u64>) -> TwoDatabases {
 /// [`two_databases_snapshotting`] over `count` databases: the two groups'
 /// own, and past them databases neither group's home is in.
 fn databases(count: usize, interval: Option<u64>) -> TwoDatabases {
-    databases_with(count, interval, false)
-}
-
-/// [`databases`], through the ownership record where `recorded` is true
-/// ([`two_databases_through_record`]).
-fn databases_with(count: usize, interval: Option<u64>, recorded: bool) -> TwoDatabases {
     use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = (0..count)
@@ -8886,11 +8907,14 @@ fn databases_with(count: usize, interval: Option<u64>, recorded: bool) -> TwoDat
         groups: Default::default(),
         handed: AtomicU64::new(0),
     });
-    let record = recorded.then(|| placing::book_record("bor_databases", 2, count as u32));
-    let seats: Vec<_> = record
-        .iter()
-        .flat_map(|record| (0..2).map(|group| placing::seat_taken(record, group, 2)))
-        .collect();
+    // Each group's seat taken through the record by its member, with its
+    // items, and its stores taken over by the take (M2 4.1 steps 1-2), as
+    // bor-bin's holding does.
+    let record = placing::book_record("bor_databases", 2, count as u32);
+    let seats = [
+        placing::seat_taken(&record, 0, 2),
+        placing::seat_taken(&record, 1, 2),
+    ];
     let member = |group: u32| {
         let groups = Groups::new(group, 2).unwrap();
         let stores: Vec<Arc<PostgresStore>> = urls
@@ -8908,13 +8932,10 @@ fn databases_with(count: usize, interval: Option<u64>, recorded: bool) -> TwoDat
                 Arc::new(store)
             })
             .collect();
-        if let (Some(record), Some((seated, _))) = (&record, seats.get(group as usize)) {
-            placing::through_record(&stores, record, seated);
-        }
+        let (seated, by) = &seats[group as usize];
+        placing::through_record(&stores, &record, seated);
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores, groups));
-        if let Some((_, by)) = seats.get(group as usize) {
-            Store::take_over(spread.as_ref(), by).expect("its seat's items taken over");
-        }
+        Store::take_over(spread.as_ref(), by).expect("its seat's items taken over");
         let bus = Arc::new(Bus::single(
             "bor-review-test",
             Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
@@ -8936,13 +8957,10 @@ fn databases_with(count: usize, interval: Option<u64>, recorded: bool) -> TwoDat
             ..Default::default()
         },
         Arc::new(meridian_clock::SystemClock),
-    );
-    let mover = match (&record, seats.first()) {
-        (Some(record), Some((seated, _))) => {
-            mover.through_record(placing::opener(record), Arc::clone(seated))
-        }
-        _ => mover,
-    };
+    )
+    // Through the record, by the holder of the book's group-0 seat (M2
+    // 4.2), as bor-bin's control group moves.
+    .through_record(placing::opener(&record), Arc::clone(&seats[0].0));
     TwoDatabases {
         urls,
         zero,
@@ -9020,7 +9038,7 @@ fn heads_of(urls: &[Scratch], partition: &str) -> Vec<meridian_bor::postgres::Ti
 /// opens the target, where it is written on, once, unbroken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn review_c3_a_switch_stopped_between_its_two_databases_leaves_one_owner() {
-    use meridian_bor::partition_moves::{rebalance, Asked, Ended};
+    use meridian_bor::partition_moves::{Asked, Ended};
     use meridian_changes::moves::points;
     let h = blocking(two_databases);
     let partition = partition_of(1, 0);
@@ -9050,7 +9068,14 @@ async fn review_c3_a_switch_stopped_between_its_two_databases_leaves_one_owner()
     assert!(written.len() <= 1, "two owners at {top}: {tips:?}");
     assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
     // The sweep opens the target; each member's write then commits once.
-    blocking(|| rebalance(&h.zero.0, h.zero.1.as_ref(), &h.mover));
+    // Its finish from the record alone (M2 4.2, Crashes: the first step of
+    // the sweep's `rebalance`): the record's row names group 0 already, so
+    // that step opens it, and the sweep's moves by the count, run in the
+    // same pass, would then take this partition -- group 1's by the
+    // count, and not moved by hand -- home again. Before the record, the
+    // open was itself one of those moves, and the move home the next
+    // sweep's.
+    blocking(|| h.mover.finish_or_undo());
     write_once(&h.zero.0, &accounts[0], 10).await.unwrap();
     write_once(&h.one.0, &accounts[1], 11).await.unwrap();
     blocking(|| {
@@ -9786,10 +9811,21 @@ async fn a_move_into_the_first_group_and_another_groups_takeover_where_it_opens_
     let (took, tip, control) = a_move_into_the_first_group_with_a_takeover_at_its_open(&h, 1).await;
     let took = took.expect("group 1's takeover in database 0");
     assert!(took > control, "another group's epoch, raised: {took}");
+    // Opened under the item's token, which the record's switch answered
+    // (M2 4.2 step 5; DL 2026-12-20, ruling A): the head is at that token,
+    // which no other group's takeover raises. Before the move ran through
+    // the record, it was opened at group 0's own epoch in this database,
+    // the control head's.
+    let partition = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .find(|p| meridian_changes::groups::owner(p, 2) == 1)
+        .unwrap();
+    let token = blocking(|| moved_in::row_of(&h, &partition)).token;
     assert_eq!(
-        tip.epoch, control,
-        "the head the move opened is at group 0's own epoch, which no other group's takeover raises"
+        tip.epoch, token.epoch,
+        "the head the move opened is at its item's token, which no other group's takeover raises"
     );
+    assert_ne!(tip.epoch, took, "never at the other group's epoch");
     blocking(move || drop(h));
 }
 
@@ -10474,6 +10510,7 @@ async fn review_c7_an_account_moved_back_to_a_partition_it_left_moves() {
 /// group's sweep opens it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
+    let record = std::sync::OnceLock::new();
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = blocking(|| {
         (0..2)
@@ -10497,7 +10534,7 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
                 )
             })
             .collect();
-        Arc::new(meridian_bor::spread::Spread::new(stores, groups))
+        Arc::new(placing::recorded_book(&record, stores, groups))
     };
     let (zero, one) = blocking(|| (spread(0), spread(1)));
     let groups = Groups::new(0, 2).unwrap();
@@ -10620,6 +10657,7 @@ async fn review_elle_an_account_between_its_close_and_its_open_reads_whole() {
 /// new timeline there is reported moved and raises its epoch there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn review_a2_a_group_writing_away_follows_that_databases_timeline() {
+    let record = std::sync::OnceLock::new();
     use meridian_changes::groups::Groups;
     use meridian_changes::timeline::Timeline;
     let urls: Vec<Scratch> = blocking(|| {
@@ -10657,7 +10695,7 @@ async fn review_a2_a_group_writing_away_follows_that_databases_timeline() {
                 Arc::new(store)
             })
             .collect();
-        meridian_bor::spread::Spread::new(stores, groups)
+        placing::recorded_book(&record, stores, groups)
     });
     blocking(|| {
         Store::adopt(&one).unwrap();
@@ -10690,6 +10728,7 @@ async fn review_a2_a_group_writing_away_follows_that_databases_timeline() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_writer_taken_over_at_home_that_follows_another_databases_new_timeline_holds_no_head_of_its_successors(
 ) {
+    let record = std::sync::OnceLock::new();
     use meridian_changes::groups::Groups;
     use meridian_changes::timeline::Timeline;
     let urls: Vec<Scratch> = blocking(|| {
@@ -10720,7 +10759,7 @@ async fn a_writer_taken_over_at_home_that_follows_another_databases_new_timeline
             store.pin_owners().unwrap();
             Arc::new(store)
         };
-        let one = meridian_bor::spread::Spread::new(urls.iter().map(over).collect(), groups);
+        let one = placing::recorded_book(&record, urls.iter().map(over).collect(), groups);
         assert_eq!(Store::adopt(&one).unwrap(), 20);
         Store::follow_timeline(&one).unwrap();
         assert_eq!(Store::follow_timeline(&one).unwrap(), Timeline::Same);
@@ -10787,6 +10826,7 @@ async fn a_writer_taken_over_at_home_that_follows_another_databases_new_timeline
 /// its own: it read the account's journal from database 1, where none is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn m9_a_groups_own_heads_never_name_an_owner_its_database_does_not_write() {
+    let record = std::sync::OnceLock::new();
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = blocking(|| {
         (0..2)
@@ -10824,7 +10864,7 @@ async fn m9_a_groups_own_heads_never_name_an_owner_its_database_does_not_write()
             })
             .collect();
         PostgresStore::read_owners_from(&stores).unwrap();
-        meridian_bor::spread::Spread::new(stores, groups)
+        placing::recorded_book(&record, stores, groups)
     });
     blocking(|| {
         assert_eq!(groups.owner(&partition), 0, "named by its furthest head");
@@ -10850,6 +10890,7 @@ async fn m9_a_groups_own_heads_never_name_an_owner_its_database_does_not_write()
 /// source's copy not yet let go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn m9_an_account_between_its_close_and_its_open_is_in_a_read_of_every_account_once() {
+    let record = std::sync::OnceLock::new();
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = blocking(|| {
         (0..2)
@@ -10873,7 +10914,7 @@ async fn m9_an_account_between_its_close_and_its_open_is_in_a_read_of_every_acco
                 )
             })
             .collect();
-        Arc::new(meridian_bor::spread::Spread::new(stores, groups))
+        Arc::new(placing::recorded_book(&record, stores, groups))
     };
     let (zero, one) = blocking(|| (spread(0), spread(1)));
     let groups = Groups::new(0, 2).unwrap();
@@ -11300,6 +11341,7 @@ async fn a_read_naming_an_account_follows_its_partition_past_a_stale_view_of_its
             })
             .collect();
         PostgresStore::read_owners_from(&stores).unwrap();
+        placing::through_record(&stores, &h.record, &placing::held_now(&h.record, 0, 2));
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores, groups));
         let reader = meridian_bor::reader::ReaderStore::new(
             spread.clone(),
@@ -11342,6 +11384,11 @@ async fn a_read_naming_an_account_follows_its_partition_past_a_stale_view_of_its
         matches!(switched, Ok(Switched::Moved { .. })),
         "{switched:?}"
     );
+    // The record's row follows the move made by hand: it names group 1 at
+    // database 1, as the mover's switch leaves it. Left naming group 0 at
+    // database 0, group 0's writer -- handed the order by group 1's
+    // member's view -- would open its let-go head again from that row.
+    blocking(|| followed_in_record(&h, &partition));
     send_order(&h.one.0, PROPOSE_ORDER, &propose(1), Some(PERSON), None)
         .await
         .unwrap();
@@ -11376,8 +11423,10 @@ async fn a_read_naming_an_account_follows_its_partition_past_a_stale_view_of_its
 
 /// A member's stores over `urls`, one per database, sharing `groups`'s
 /// view of the writer groups: a reader's, which acts on nothing.
-fn reading(urls: &[Scratch], groups: meridian_changes::groups::Groups) -> Vec<Arc<PostgresStore>> {
-    urls.iter()
+fn reading(h: &TwoDatabases, groups: meridian_changes::groups::Groups) -> Vec<Arc<PostgresStore>> {
+    let stores: Vec<Arc<PostgresStore>> = h
+        .urls
+        .iter()
         .map(|url| {
             Arc::new(
                 PostgresStore::connect(url, 2)
@@ -11386,7 +11435,12 @@ fn reading(urls: &[Scratch], groups: meridian_changes::groups::Groups) -> Vec<Ar
                     .with_partitions(8),
             )
         })
-        .collect()
+        .collect();
+    // Looking its accounts up in the book's record (M2 4.5), at its
+    // group's seat as held.
+    let seated = placing::held_now(&h.record, groups.mine(), 2);
+    placing::through_record(&stores, &h.record, &seated);
+    stores
 }
 
 /// `partition` moved from database 0 to group 1's, database 1, as the mover
@@ -11407,6 +11461,37 @@ fn switched_to_one(h: &TwoDatabases, partition: &str) {
         matches!(switched, Ok(Switched::Moved { .. })),
         "{switched:?}"
     );
+    followed_in_record(h, partition);
+}
+
+/// `partition`'s row in `h`'s record set to its head open in the book --
+/// its writer group, database and epoch -- as a move by hand left it: the
+/// record names where the book now writes it.
+fn followed_in_record(h: &TwoDatabases, partition: &str) {
+    let (database, group, epoch) = (0..h.urls.len())
+        .find_map(|d| {
+            let row = postgres::Client::connect(&h.urls[d], postgres::NoTls)
+                .unwrap()
+                .query_one(
+                    "SELECT writer_group, epoch, state FROM book_partition_head
+                      WHERE partition = $1",
+                    &[&partition],
+                )
+                .unwrap();
+            let state: String = row.get(2);
+            (state == "open").then(|| (d as u32, row.get::<_, i32>(0) as u32, row.get::<_, i64>(1)))
+        })
+        .expect("its head open in a database");
+    // By hand, as the move was: the record's row set to it.
+    postgres::Client::connect(&h.record, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE ownership_assignment
+                SET writer_group = $2, database = $3, epoch = greatest(epoch, $4)
+              WHERE store = 'bor' AND item = $1",
+            &[&partition, &(group as i32), &(database as i32), &epoch],
+        )
+        .unwrap();
 }
 
 /// A read answered from a reader's replicas never writes the member's view
@@ -11440,11 +11525,11 @@ async fn a_read_from_a_replica_behind_a_move_never_writes_the_members_view_of_th
     write_once(&h.one.0, &account, 1).await.unwrap();
     let (reader, groups, record) = blocking(|| {
         let groups = Groups::new(0, 2).unwrap();
-        let primary = reading(&h.urls, groups);
+        let primary = reading(&h, groups);
         PostgresStore::read_owners_from(&primary).unwrap();
         let record = Arc::new(meridian_bor::spread::Spread::new(primary, groups));
         let replica = Arc::new(meridian_bor::spread::Spread::new(
-            reading(&behind.urls, groups),
+            reading(&behind, groups),
             groups,
         ));
         let reader = meridian_bor::reader::ReaderStore::new(
@@ -11491,7 +11576,7 @@ async fn a_read_naming_an_account_asks_one_head_where_its_partition_is_written()
         .remove(0);
     blocking(|| {
         let groups = Groups::new(0, 2).unwrap();
-        let stores = reading(&h.urls, groups);
+        let stores = reading(&h, groups);
         PostgresStore::read_owners_from(&stores).unwrap();
         let view = meridian_bor::spread::Spread::new(stores.clone(), groups);
         let asked = || stores.iter().map(|store| store.heads_asked()).sum::<u64>();
@@ -11540,7 +11625,7 @@ async fn a_database_out_of_reach_slows_no_read_of_a_partition_written_in_another
         // A reader member: its view of the writer groups read once, before
         // the move.
         let groups = Groups::new(0, 2).unwrap();
-        let stores = reading(&h.urls, groups);
+        let stores = reading(&h, groups);
         PostgresStore::read_owners_from(&stores).unwrap();
         let view = meridian_bor::spread::Spread::new(stores.clone(), groups);
         for account in [&here, &gone] {
@@ -11730,7 +11815,7 @@ async fn a_head_left_written_behind_a_moves_pointers_is_never_read_as_the_partit
         assert!(!tips[2].let_go && tips[2].head == 1, "{tips:?}");
         // A member started now: its view read from these heads.
         let groups = Groups::new(0, 2).unwrap();
-        let stores = reading(&h.urls, groups);
+        let stores = reading(&h, groups);
         PostgresStore::read_owners_from(&stores).unwrap();
         let view = meridian_bor::spread::Spread::new(stores, groups);
         assert_eq!(
@@ -11761,7 +11846,7 @@ async fn a_read_waits_for_a_connection_to_the_database_it_is_sent_to_as_any_read
     blocking(|| {
         // A reader member, two connections to each database.
         let groups = Groups::new(0, 2).unwrap();
-        let stores = reading(&h.urls, groups);
+        let stores = reading(&h, groups);
         PostgresStore::read_owners_from(&stores).unwrap();
         let view = meridian_bor::spread::Spread::new(stores.clone(), groups);
         assert_eq!(Store::book(&view, &account).unwrap().entries.len(), 1);
@@ -11831,7 +11916,7 @@ async fn a_database_out_of_reach_slows_no_first_read_of_a_partition_written_in_a
         // A reader member, started before the move: its view of the writer
         // groups read once, and no account read yet.
         let groups = Groups::new(0, 2).unwrap();
-        let stores = reading(&h.urls, groups);
+        let stores = reading(&h, groups);
         PostgresStore::read_owners_from(&stores).unwrap();
         let view = meridian_bor::spread::Spread::new(stores.clone(), groups);
         switched_to_one(&h, &moves);
@@ -11919,7 +12004,7 @@ async fn a_writers_held_book_is_dropped_when_its_partition_is_first_named_an_own
         }
         // A member of group 0, its view read at its start.
         let groups = Groups::new(0, 2).unwrap();
-        let stores = reading(&h.urls, groups);
+        let stores = reading(&h, groups);
         PostgresStore::read_owners_from(&stores).unwrap();
         assert_eq!(groups.assigned(&partition), None);
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores.clone(), groups));
@@ -12006,7 +12091,7 @@ async fn a_read_follows_the_partition_its_account_went_to_past_a_stale_view_of_i
     // account found in its first partition.
     let (view, groups) = blocking(|| {
         let groups = Groups::new(0, 2).unwrap();
-        let stores = reading(&h.urls, groups);
+        let stores = reading(&h, groups);
         PostgresStore::read_owners_from(&stores).unwrap();
         let view = meridian_bor::spread::Spread::new(stores, groups);
         assert_eq!(Store::book(&view, &account).unwrap().entries.len(), 1);
@@ -12223,7 +12308,7 @@ async fn a_read_where_every_head_is_a_pointer_goes_to_the_pointer_furthest_on() 
         // A member whose view names group 0 its owner: database 0, which
         // holds the first move's pointer.
         let groups = Groups::new(0, 2).unwrap();
-        let stores = reading(&h.urls, groups);
+        let stores = reading(&h, groups);
         PostgresStore::read_owners_from(&stores).unwrap();
         assert_eq!(groups.owner(&partition), 0, "the member's view");
         let view = meridian_bor::spread::Spread::new(stores, groups);
@@ -12596,6 +12681,7 @@ async fn write_within(
 /// member find the account where it was before the close, as a member
 /// that pre-routed one of its writes has.
 async fn held_between_two_databases(tag: &str, looked: bool) {
+    let record = std::sync::OnceLock::new();
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = blocking(|| {
         (0..2)
@@ -12619,7 +12705,7 @@ async fn held_between_two_databases(tag: &str, looked: bool) {
                 )
             })
             .collect();
-        Arc::new(meridian_bor::spread::Spread::new(stores, groups))
+        Arc::new(placing::recorded_book(&record, stores, groups))
     };
     let (zero, one) = blocking(|| (spread(0), spread(1)));
     let groups = Groups::new(0, 2).unwrap();
@@ -12780,6 +12866,7 @@ async fn a_write_between_a_cross_database_close_and_open_is_answered_and_never_h
     meridian_changes::moves::points::disarm("book.account.closed", &account);
     assert!(stopped.is_err(), "stopped between its close and its open");
     let handed = h.broker.handed.load(Ordering::SeqCst);
+    HANDED_BY_TOPIC.lock().unwrap().clear();
     let write = |bus: &Arc<Bus>, reason: &'static str| {
         let (bus, account) = (bus.clone(), account.clone());
         tokio::spawn(async move {
@@ -12809,10 +12896,88 @@ async fn a_write_between_a_cross_database_close_and_open_is_answered_and_never_h
         .expect("asked of the member of the group it left: written once it opens");
     let handed = h.broker.handed.load(Ordering::SeqCst) - handed;
     assert_eq!(
-        handed, 1,
-        "the write asked of the group it left, handed on by the record once"
+        handed,
+        1,
+        "the write asked of the group it left, handed on by the record once (by topic: {:?})",
+        HANDED_BY_TOPIC.lock().unwrap()
     );
     blocking(move || drop(h));
+}
+
+/// Between an account's close toward another group's partition and its
+/// switch in the record, the account has no writer (M2 4.2, steps 2 to 4),
+/// and the switch is the group's that closed it (DL 2026-12-20, item 4,
+/// Q2): a write asked of that group is held there for the switch, as one
+/// between a close and its open is held. Before, that group took its
+/// close's row for the account's record and handed the write to the group
+/// it goes to, which handed it back by the record's row -- 11 hand-ons in
+/// a caller's five seconds, the last refused "the caller's deadline left
+/// no time to hand it on".
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_write_between_an_accounts_close_and_its_switch_in_the_record_is_held_by_the_group_it_leaves(
+) {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(1, 2), partition_of(0, 2));
+    let account = accounts_in("ACC-SWITCHING", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    let request = MoveAccountRequest {
+        account_id: account.clone(),
+        target_partition: to.clone(),
+        reason: "group 1 is busy".into(),
+        idempotency_key: String::new(),
+    };
+    // Closed by group 1, and stopped before its switch in the record.
+    meridian_changes::moves::points::arm(
+        "book.account.closed",
+        &account,
+        Arc::new(|_| Err("stopped after the close".to_string())),
+    );
+    let stopped = send(
+        &h.one.0,
+        meridian_bor::moves::MOVE_ACCOUNT,
+        &request,
+        Some(PERSON),
+    )
+    .await;
+    meridian_changes::moves::points::disarm("book.account.closed", &account);
+    assert!(stopped.is_err(), "stopped between its close and its switch");
+    assert_eq!(
+        blocking(|| placing::held_in(&h, &account)),
+        Some(from.clone()),
+        "the record's row names the partition it is closed in"
+    );
+    let handed = h.broker.handed.load(Ordering::SeqCst);
+    let acted = {
+        let (spread, account) = (h.one.1.clone(), account.clone());
+        blocking(move || {
+            spread
+                .act(&account, "", "switching-k", b"switching", &mut |_, _| {
+                    Err(meridian_bor::store::StoreError::Invalid("decided".into()))
+                })
+                .err()
+        })
+    };
+    assert!(
+        matches!(acted, Some(meridian_bor::store::StoreError::Held(_))),
+        "held by the group it leaves, for its switch: {:?}",
+        acted.map(|refused| refused.to_string())
+    );
+    assert_eq!(
+        h.broker.handed.load(Ordering::SeqCst),
+        handed,
+        "handed to no other group"
+    );
+    blocking(move || drop(h));
+}
+
+/// Whether `refused` says `partition` is writer group `group`'s to write:
+/// the record's answer for an account it names there, which the member
+/// asked hands on to that group.
+fn theirs_by_the_record(refused: &str, partition: &str, group: u32) -> bool {
+    refused.contains(&format!(
+        "partition {partition} is writer group {group}'s to write"
+    ))
 }
 
 /// The members of `h` as (group, bus, spread), by group.
@@ -12924,11 +13089,18 @@ async fn a_write_toward_the_first_partition_is_never_decided_before_its_open_whi
         "never decided between the close and the open: {:?}, {direct:?}",
         acted.as_ref().err()
     );
-    // Refused to be asked again, by both: nothing is known of it until its
-    // source database answers.
+    // Refused by both, by the record's word (M2 4.5; DL 2026-12-20, ruling
+    // A): its row there still names the partition it is closed in, the
+    // source group's -- its switch is that group's, and not made -- so the
+    // write is that group's to hold, and no other database is asked.
+    // Before the record answered, both refused it "ask again", nothing
+    // known of it until its source database answered.
     for refused in [acted.err(), direct] {
         let refused = refused.expect("refused").to_string();
-        assert!(refused.contains("ask again"), "{refused}");
+        assert!(
+            theirs_by_the_record(&refused, &from, from_group),
+            "{refused}"
+        );
     }
     blocking(move || drop(h));
 }
@@ -13112,10 +13284,16 @@ async fn a_database_that_does_not_answer_holds_no_other_accounts_write_of_the_pa
     );
     let (reached, refused, took) =
         moving.expect("refused within the read's bound, never waited out");
+    // Never decided, and answered at once by the record's word (M2 4.5; DL
+    // 2026-12-20, ruling A): its row there still names the partition it
+    // is closed in, group 0's -- its switch is that group's, and not made
+    // -- so the write is that group's to hold, and the database that does
+    // not answer is never asked. Before the record answered, it was
+    // refused "ask again" at the bound of the read of that database.
     let refused = refused.unwrap_or_default();
     assert!(
-        !reached && refused.contains("ask again"),
-        "never decided, and asked again ({took:?}): {refused}"
+        !reached && theirs_by_the_record(&refused, &from, 0) && took < within,
+        "never decided, and its record's group's ({took:?}): {refused}"
     );
     blocking(move || drop(h));
 }

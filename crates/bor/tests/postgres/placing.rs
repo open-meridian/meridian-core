@@ -86,11 +86,15 @@ pub(super) fn book_record(tag: &str, groups: u32, databases: u32) -> Scratch {
 }
 
 /// Writer group `group`'s seat of `groups` taken in `record` by its
-/// member, `bor-<group>` (M2 4.1 step 1): the seat as held at every ask,
-/// and the takeover the take answered -- its token and the group's items,
-/// each with its token and database -- for the member's stores to take
-/// over, as bor-bin's holding hands them. Taken once per group: a second
-/// take is a new token, and the first holder's stale.
+/// member, `bor-<group>`: the seat as held at every ask. Taken once per
+/// group: a second take is a new token, and the first holder's stale.
+pub(super) fn seat_of(record: &Scratch, group: u32, groups: u32) -> Arc<Seated> {
+    seat_taken(record, group, groups).0
+}
+
+/// [`seat_of`], with the takeover the take answered -- its token and the
+/// group's items, each with its token and database (M2 4.1 step 1) --
+/// for the member's stores to take over, as bor-bin's holding hands them.
 pub(super) fn seat_taken(
     record: &Scratch,
     group: u32,
@@ -116,6 +120,55 @@ pub(super) fn seat_taken(
         seat: taken.token,
     };
     (Arc::new(move || Some(held.clone())), by)
+}
+
+/// Writer group `group`'s seat of `groups` in `record` as its holder holds
+/// it at each ask, whoever took it last: none while it is free.
+pub(super) fn held_now(record: &Scratch, group: u32, groups: u32) -> Arc<Seated> {
+    let open = opener(record);
+    let seat = meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group: group,
+        writer_groups: groups,
+    };
+    Arc::new(move || {
+        let now = meridian_changes::seat::now(&mut open().ok()?, &seat).ok()?;
+        Some(assignment::Mover {
+            holder: now.holder?,
+            seat: meridian_changes::token::Token {
+                generation: now.generation,
+                epoch: now.epoch,
+            },
+        })
+    })
+}
+
+/// [`book_record`], every group's seat then taken by its member.
+pub(super) fn taken_book_record(tag: &str, groups: u32, databases: u32) -> Scratch {
+    let record = book_record(tag, groups, databases);
+    for group in 0..groups {
+        seat_of(&record, group, groups);
+    }
+    record
+}
+
+/// A member's book over `stores` at `groups`, each store placing and
+/// looking its accounts up in its book's record -- made on the first ask
+/// of `record`, every group's seat taken -- at its group's seat as held
+/// (M2 4.5): every member of one book shares one record.
+pub(super) fn recorded_book(
+    record: &std::sync::OnceLock<Scratch>,
+    stores: Vec<Arc<PostgresStore>>,
+    groups: Groups,
+) -> meridian_bor::spread::Spread {
+    let record =
+        record.get_or_init(|| taken_book_record("bor_inline", groups.count(), stores.len() as u32));
+    through_record(
+        &stores,
+        record,
+        &held_now(record, groups.mine(), groups.count()),
+    );
+    meridian_bor::spread::Spread::new(stores, groups)
 }
 
 /// Each of a member's `stores` placing and looking its accounts up in
@@ -288,10 +341,11 @@ pub(super) fn member_of_three_on(
 ) -> Arc<meridian_bor::spread::Spread> {
     let member = super::moves::member_of_three(group, urls);
     let open = opener(record);
+    let seated = held_now(record, group, 3);
     for d in 0..member.count() {
         member
             .database(d)
-            .places_through_record(Arc::clone(&open), unseated());
+            .places_through_record(Arc::clone(&open), Arc::clone(&seated));
     }
     if !items.is_empty() {
         let token = meridian_changes::token::Token {
@@ -552,25 +606,22 @@ fn a_first_placement_stopped_between_the_records_row_and_the_books_is_finished_b
 // ---- Rows part 5d: an account's move between writer groups, by the record
 
 /// The partition `h`'s record holds `account` in.
-fn held_in(h: &TwoDatabases, account: &str) -> Option<String> {
-    recorded(h.record.as_ref().expect("through the record"), account)
+pub(super) fn held_in(h: &TwoDatabases, account: &str) -> Option<String> {
+    recorded(&h.record, account)
 }
 
 /// The causes of `h`'s record's change rows for `account`, oldest first.
 fn account_causes(h: &TwoDatabases, account: &str) -> Vec<String> {
-    postgres::Client::connect(
-        h.record.as_ref().expect("through the record"),
-        postgres::NoTls,
-    )
-    .unwrap()
-    .query(
-        "SELECT cause FROM ownership_change WHERE what = $1 ORDER BY sequence",
-        &[&format!("account:{account}")],
-    )
-    .unwrap()
-    .into_iter()
-    .map(|row| row.get(0))
-    .collect()
+    postgres::Client::connect(&h.record, postgres::NoTls)
+        .unwrap()
+        .query(
+            "SELECT cause FROM ownership_change WHERE what = $1 ORDER BY sequence",
+            &[&format!("account:{account}")],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|row| row.get(0))
+        .collect()
 }
 
 /// Whether `account`'s journal in `h` holds its open in `partition`.
@@ -674,7 +725,7 @@ async fn stopped_after_its_close(
 /// target already: the move went back and forth and never opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_accounts_move_between_writer_groups_by_request_is_switched_by_the_source_and_opened() {
-    let h = blocking(two_databases_through_record);
+    let h = blocking(two_databases);
     let (from, to) = (partition_of(1, 0), partition_of(0, 0));
     let account = accounts_in("ACC-Q2-REQ", &from, 1, &h.one.0, h.one.1.as_ref())
         .await
@@ -705,7 +756,7 @@ async fn an_accounts_move_between_writer_groups_by_request_is_switched_by_the_so
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_accounts_move_between_writer_groups_stopped_after_its_close_is_switched_by_the_source_and_opened_by_the_sweep(
 ) {
-    let h = blocking(two_databases_through_record);
+    let h = blocking(two_databases);
     let (from, to) = (partition_of(1, 1), partition_of(0, 1));
     let account = accounts_in("ACC-Q2-SWEEP", &from, 1, &h.one.0, h.one.1.as_ref())
         .await
@@ -739,7 +790,7 @@ async fn an_accounts_move_between_writer_groups_stopped_after_its_close_is_switc
 /// before it opens).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_sweep_never_opens_a_close_its_switch_was_not_made_for() {
-    let h = blocking(two_databases_through_record);
+    let h = blocking(two_databases);
     let (from, to) = (partition_of(1, 0), partition_of(1, 1));
     assert_ne!(from, to);
     let account = accounts_in("ACC-Q2-SAME", &from, 1, &h.one.0, h.one.1.as_ref())

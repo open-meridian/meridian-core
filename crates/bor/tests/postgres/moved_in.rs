@@ -85,9 +85,8 @@ fn item(partition: &str) -> Item {
 }
 
 /// `partition`'s row in `h`'s record.
-fn row_of(h: &TwoDatabases, partition: &str) -> Assigned {
-    let record = h.record.as_ref().expect("through the record");
-    let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
+pub(super) fn row_of(h: &TwoDatabases, partition: &str) -> Assigned {
+    let mut client = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
     assignment::now(&mut client, &item(partition))
         .unwrap()
         .expect("the record holds a row of it")
@@ -131,7 +130,7 @@ fn moved_counting_opens(h: &TwoDatabases, partition: &str, to: u32) -> (Ended, u
 /// partition's"), and its member stepped down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_targets_next_write_after_a_move_between_writer_groups_is_accepted_not_fenced() {
-    let h = blocking(two_databases_through_record);
+    let h = blocking(two_databases);
     let (into_zero, into_one) = (partition_of(1, 2), partition_of(0, 2));
     let zeros = accounts_in("ACC-5E-IN0", &into_zero, 1, &h.one.0, h.one.1.as_ref()).await;
     let ones = accounts_in("ACC-5E-IN1", &into_one, 1, &h.zero.0, h.zero.1.as_ref()).await;
@@ -157,7 +156,7 @@ async fn the_targets_next_write_after_a_move_between_writer_groups_is_accepted_n
 /// neither the token nor the open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_target_group_serves_a_partition_moved_into_it_and_the_mover_never_opens_it() {
-    let h = blocking(two_databases_through_record);
+    let h = blocking(two_databases);
     let partition = partition_of(0, 3);
     let accounts = accounts_in("ACC-5E-SERVE", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
     write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
@@ -190,7 +189,7 @@ async fn the_target_group_serves_a_partition_moved_into_it_and_the_mover_never_o
 /// owed to the mover's sweep.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_move_stopped_after_its_switch_is_finished_by_the_target_groups_next_writer() {
-    let h = blocking(two_databases_through_record);
+    let h = blocking(two_databases);
     let partition = partition_of(0, 4);
     let accounts = accounts_in("ACC-5E-CRASH", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
     write_once(&h.zero.0, &accounts[0], 1).await.unwrap();

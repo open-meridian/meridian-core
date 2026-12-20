@@ -2314,6 +2314,10 @@ enum Found {
     /// Closed in another database toward this partition, and not opened
     /// in it yet.
     Opening(String),
+    /// Closed here toward this partition, another database's, and its row
+    /// in the ownership record not switched yet: the record still names
+    /// the partition it was closed in, this group's.
+    Switching(String),
 }
 
 /// An account's placement not read from every database of the book: its
@@ -2412,6 +2416,19 @@ impl PostgresStore {
         else {
             return Ok(Found::Here(here));
         };
+        // Closed here toward another database's partition, and the record
+        // still names a partition of this group's: its switch in the
+        // record, this group's to make, is not made yet (M2 4.2, between
+        // steps 2 and 4: the account has no writer). Held here for it --
+        // the record's group answers for it, and the other group hands a
+        // write of it here by the record's row -- never handed to the
+        // group it goes to, which would hand it back by that row until
+        // its caller's deadline.
+        if let Ok(Some(Some(named))) = self.recorded(account_id) {
+            if named != here && self.groups.owns(&named) {
+                return Ok(Found::Switching(here));
+            }
+        }
         match home.account_row_asked(account_id)? {
             // Closed toward it, not opened there yet.
             None => Ok(Found::Here(here)),
@@ -3290,11 +3307,25 @@ impl PostgresStore {
                     command.account_id
                 )))
             }
+            Found::Switching(to)
+                if !crate::moves::is_book_open(
+                    &command.idempotency_key,
+                    &command.caller.sender,
+                ) =>
+            {
+                Err(StoreError::Held(format!(
+                    "account {} is moving to {to}: ask again in a moment",
+                    command.account_id
+                )))
+            }
             Found::Nowhere(first) => {
                 command.nowhere_else = true;
                 Ok(first)
             }
-            Found::Here(now) | Found::Elsewhere(now) | Found::Opening(now) => Ok(now),
+            Found::Here(now)
+            | Found::Elsewhere(now)
+            | Found::Opening(now)
+            | Found::Switching(now) => Ok(now),
         }
     }
 
