@@ -753,24 +753,24 @@ impl Store for Spread {
                     decide,
                 ),
             };
-            match acted {
+            // Waited for within the hold: a switch's lock, or an item a
+            // move let go and has not opened yet (M2 4.2 step 5 and Abort;
+            // DL 2026-12-19) -- then asked again where it is now.
+            let waits = match acted {
                 // Its own group's partition headed elsewhere: moved home, or
                 // not yet -- routed again.
                 Err(StoreError::NotOwned { partition, group }) if group == self.groups.mine() => {
                     self.route_again(&partition);
                     routed += 1;
+                    false
                 }
-                Err(StoreError::Held(_)) if std::time::Instant::now() < deadline => {
-                    self.route_again(&partition);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
+                Err(StoreError::Held(_)) if std::time::Instant::now() < deadline => true,
                 // It needs an item its member does not serve. One whose
                 // database did not answer the take's raise (E3): that
                 // database raised again, once, and the act goes on where it
                 // now answers. One a move let go and has not opened yet:
-                // held as a request is through a move, within the hold (M2
-                // 4.2 step 5 and Abort; DL 2026-12-19). Else refused, naming
-                // the item and why.
+                // held as a request is through a move, within the hold.
+                // Else refused, naming the item and why.
                 Err(StoreError::Unavailable(words)) if meridian_changes::is_not_served(&words) => {
                     if !raised_again {
                         raised_again = true;
@@ -783,10 +783,13 @@ impl Store for Spread {
                     {
                         return Err(StoreError::Unavailable(words));
                     }
-                    self.route_again(&partition);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    true
                 }
                 other => return other,
+            };
+            if waits {
+                self.route_again(&partition);
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
         Err(StoreError::Held(format!(
@@ -922,28 +925,13 @@ impl Store for Spread {
         let partition = crate::store::placement_of(key, self.partition_count());
         let store = self.database(self.of(&partition));
         // Its item not served (E3): its database raised again, once, and
-        // placed there if it answers; else refused by name, never waited on.
-        // One a move let go and has not opened yet is held within the hold
-        // first (M2 4.2 step 5 and Abort; DL 2026-12-19).
+        // placed there if it answers; else refused by name, never waited on
+        // -- an item a move holds too, its words naming it (M2 4.2 step 5).
         if let Err(why) = store.serves(&partition) {
             if !self.raise_again()? {
-                let deadline = std::time::Instant::now() + crate::moves::hold_now();
-                let mut why = why;
-                while meridian_changes::moves::is_opened_not_yet(&why)
-                    && std::time::Instant::now() < deadline
-                {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    match store.serves(&partition) {
-                        Ok(()) => break,
-                        Err(still) => why = still,
-                    }
-                }
-                store
-                    .serves(&partition)
-                    .map_err(|_| StoreError::Unavailable(why))?;
-            } else {
-                store.serves(&partition).map_err(StoreError::Unavailable)?;
+                return Err(StoreError::Unavailable(why));
             }
+            store.serves(&partition).map_err(StoreError::Unavailable)?;
         }
         let placed = store.place_first(account_id, key)?;
         self.own().learn_placement(account_id, &placed);
