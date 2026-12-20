@@ -1,10 +1,12 @@
 //! B1 rows part 5: an account's partition through the ownership record
 //! (M2 4.5; DL 2026-12-20, 4e option B): a first placement is the record's
-//! row, made before the book's own.
+//! row, made before the book's own, and a silent control database stops
+//! first placements, naming it (T12).
 
 use super::*;
 use meridian_changes::assignment::{self, Item, Seated};
 use meridian_changes::groups::Groups;
+use meridian_changes::seat::CONTROL_SILENT;
 
 /// A book of two databases of eight partitions, group 0's member over
 /// both, and a record holding every partition at its owner of two groups
@@ -173,4 +175,27 @@ fn a_first_placement_is_made_in_the_record_before_the_books_row() {
         None,
         "nothing in the other database"
     );
+}
+
+/// T12 (M2 4.5: "A silent control database stops first placements"; 6.1):
+/// with the record silent, a first placement is refused within its
+/// deadline, naming the account and the control database, and nothing is
+/// placed in the book. Before, the book placed it without the record.
+#[test]
+fn a_silent_control_database_stops_a_first_placement_naming_it() {
+    let book = placing("bor_place_silent", true);
+    let partition = group_zeros();
+    let account = account_for(&partition);
+    match Store::place_first(book.spread.as_ref(), &account, &account) {
+        Err(meridian_bor::store::StoreError::Unavailable(words)) => assert!(
+            words.contains(&format!("account {account} cannot be placed"))
+                && words.contains(CONTROL_SILENT),
+            "{words}"
+        ),
+        other => panic!("refused naming the account and the silence: {other:?}"),
+    }
+    for url in &book.urls {
+        assert_eq!(book_row(url, &account), None, "nothing placed in the book");
+    }
+    assert_eq!(recorded(&book.record, &account), None);
 }
