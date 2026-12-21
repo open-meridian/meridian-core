@@ -3,10 +3,12 @@
 //! leaves it (M2 2.3, 3.3, 4.2 step 5; DL 2026-12-20, ruling A).
 
 use super::moves::{mover_of, now, opener, range_row, record_of};
+use super::seats::token;
 use super::*;
 use meridian_changes::assignment;
 use meridian_changes::groups::Groups;
 use meridian_changes::seat::Seat;
+use meridian_changes::token::Token;
 use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
 
 /// One lake database and two writer groups, each its own store, adopted
@@ -169,5 +171,66 @@ fn a_range_moved_home_to_group_0_is_written_by_its_writer_under_the_records_toke
         (group, epoch as u64, generation as u32, state.as_str()),
         (0, row.token.epoch, row.token.generation, "open"),
         "written under the record's token"
+    );
+}
+
+/// R3 F2 (M2 3.3, no head brought down; I1, I3): an open under the
+/// record's token done already -- by a mover deposed meanwhile, or by the
+/// sweep of the next -- answers done and writes nothing: the head stays
+/// past its close, at what was written under the token since. Before, the
+/// second open took the head back to the close over the rows written
+/// after it.
+#[test]
+fn an_open_under_a_token_done_already_answers_done_and_never_takes_the_head_back_to_its_close() {
+    let (url, writer) = isolated("lake-open-twice");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "a", &subject, "2026-10-01", 1)],
+            10,
+        )
+        .unwrap();
+    let closing = writer.range_tip(&dataset).unwrap().expect("its row").head;
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap();
+    let at = Token {
+        generation: 1,
+        epoch: 41,
+    };
+    assert_eq!(
+        writer
+            .open_under(&writer, &dataset, closing, 0, None, Some(at))
+            .expect("opened"),
+        41
+    );
+    writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "b", &subject, "2026-10-02", 2)],
+            20,
+        )
+        .expect("written under the token it opened at");
+    let written = writer.range_tip(&dataset).unwrap().expect("its row").head;
+    assert!(written > closing, "{written} {closing}");
+    assert_eq!(
+        writer
+            .open_under(&writer, &dataset, closing, 0, None, Some(at))
+            .expect("the same open again answers done"),
+        41
+    );
+    let tip = writer.range_tip(&dataset).unwrap().expect("its row");
+    assert_eq!(
+        (tip.head, tip.let_go, tip.epoch),
+        (written, false, 41),
+        "the head is never taken back to its close"
     );
 }

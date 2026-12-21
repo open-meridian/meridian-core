@@ -7,6 +7,7 @@
 use super::*;
 
 mod held;
+mod opened;
 mod reopen;
 
 /// Where a range stands in one database, as a move reads it: its head, the
@@ -1403,20 +1404,26 @@ impl PostgresStore {
         // Never brought down (3.3, lower): opened under a token below the
         // row held here -- fenced by a later generation's finish or undo --
         // refused as fenced, nothing changed; a pointer keeps a fence's
-        // later generation, where the copied row's is earlier.
-        let held = tx
+        // later generation, where the copied row's is earlier. Under the
+        // record's token only a row let go is opened; one opened already
+        // under it is answered as it is, nothing written.
+        let row = tx
             .query_opt(
-                "SELECT generation, epoch FROM lake_partition WHERE dataset = $1 FOR UPDATE",
+                "SELECT generation, epoch, state, writer_group, head FROM lake_partition
+                  WHERE dataset = $1 FOR UPDATE",
                 &[&partition],
             )
-            .map_err(unavailable)?
-            .map(|row| meridian_changes::token::Token {
-                generation: u32::try_from(row.get::<_, i32>(0)).unwrap_or_default(),
-                epoch: row.get::<_, i64>(1).max(0) as u64,
-            });
-        if let (Some(head), Some(mine), false) = (held, token, let_go) {
-            if head > mine {
-                return Err(meridian_changes::Fenced { mine, head }.into());
+            .map_err(unavailable)?;
+        let held = row
+            .as_ref()
+            .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1)));
+        if let (Some(mine), false) = (token, let_go) {
+            if let opened::Stands::Opened =
+                opened::stands(row.as_ref(), partition, closing, group, mine)?
+            {
+                drop(tx);
+                self.opened_here(partition, group, token);
+                return Ok(mine.epoch);
             }
         }
         tx.batch_execute(
@@ -1467,13 +1474,7 @@ impl PostgresStore {
         }
         tx.commit().map_err(unavailable)?;
         if !let_go {
-            // Opened here: served by this writer (M2 4.2 step 5), which
-            // holds the range's token where it is its own group's (2.3: a
-            // token per item; DL 2026-12-20, ruling A), as the book's does.
-            if let Some(token) = token.filter(|_| group == self.groups.mine()) {
-                self.fence.learn(partition, token, Some(self.database));
-            }
-            self.serve([partition]);
+            self.opened_here(partition, group, token);
         }
         Ok(epoch.unwrap_or_default().max(0) as u64)
     }
