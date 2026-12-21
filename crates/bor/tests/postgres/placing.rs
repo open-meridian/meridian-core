@@ -1117,3 +1117,64 @@ fn a_handed_on_act_with_a_warm_view_reads_no_owner_from_the_record_and_asks_no_h
     );
     assert_eq!(heads() - asked, 0, "head_asks stays 0");
 }
+
+/// The review of rows PR 1, R1 F3 (DL 2026-12-20, rows part 5 item 4, Q3;
+/// M2 4.5, "which wins, in normal running: the record's row"; section 5
+/// rule 8; T9, T11): an account whose row in this member's database names
+/// a partition another database is home to -- it left, and was not let go
+/// here -- is the group's whose partition the record names, and no other
+/// database's row is asked; with the record silent it is refused, to be
+/// asked again, naming the control database. Before, the other database's
+/// row was read and decided it -- here, naming a partition of this
+/// database's, it refused the act "its databases' rows name no one
+/// partition" -- and a silent record was passed over for that row.
+#[test]
+fn an_account_whose_row_names_another_databases_partition_is_the_records_and_no_other_database_is_asked(
+) {
+    let one = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .find(|p| meridian_changes::groups::owner(p, 2) == 1)
+        .expect("group 1 owns a partition");
+    let left = |book: &Placing| {
+        let account = account_for(&one);
+        postgres::Client::connect(&book.urls[0], postgres::NoTls)
+            .unwrap()
+            .execute(
+                "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)",
+                &[&account, &one],
+            )
+            .unwrap();
+        book.spread.database(0).groups().assign(&one, Some(1));
+        book.spread.database(0).learn_placement(&account, &one);
+        account
+    };
+    let book = placing("bor_f3_row", false);
+    let account = left(&book);
+    let mut client = postgres::Client::connect(&book.record, postgres::NoTls).unwrap();
+    meridian_changes::account::place(&mut client, &account, &one).unwrap();
+    // The other database's row names a partition of this one's: read, the
+    // two rows name no one partition.
+    postgres::Client::connect(&book.urls[1], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)",
+            &[&account, &group_zeros()],
+        )
+        .unwrap();
+    match decided_in(&book, &account, "f3-row") {
+        Err(refused) => assert!(
+            refused.starts_with("NotOwned") && refused.contains("group: 1"),
+            "handed on to the group the record names, no other database's row read: {refused}"
+        ),
+        Ok(partition) => panic!("decided in {partition}, another group's partition"),
+    }
+    let silent = placing("bor_f3_silent", true);
+    let account = left(&silent);
+    match decided_in(&silent, &account, "f3-silent") {
+        Err(refused) => assert!(
+            refused.starts_with("Unavailable(") && refused.contains(CONTROL_SILENT),
+            "refused, naming the control database: {refused}"
+        ),
+        Ok(partition) => panic!("decided in {partition} with the record silent"),
+    }
+}

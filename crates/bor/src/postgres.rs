@@ -2453,10 +2453,25 @@ impl PostgresStore {
         // write of it here by the record's row -- never handed to the
         // group it goes to, which would hand it back by that row until
         // its caller's deadline.
-        if let Ok(Some(Some(named))) = self.recorded(account_id) {
-            if named != here && self.groups.owns(&named) {
-                return Ok(Found::Switching(here));
+        //
+        // Where the record is wired, its row decides and no other
+        // database is asked (M2 4.5, "which wins: the record's row"; DL
+        // 2026-12-20, rows part 5 item 4, Q3; T11): switched, the account
+        // is the group's whose partition the record names, opened there or
+        // not -- that group holds a write of it for its open. A record
+        // that does not answer refuses, to be asked again, naming the
+        // control database: never taken for no row, nor the other
+        // databases asked in its place (M2 section 5 rule 8). The record
+        // holding no row of it, this database's own row is all that is
+        // known: its partition's writer decides under its lock.
+        match self.recorded(account_id)? {
+            Some(Some(named)) if named != here && self.groups.owns(&named) => {
+                return Ok(Found::Switching(here))
             }
+            Some(Some(named)) => return Ok(Found::Elsewhere(named)),
+            Some(None) => return Ok(Found::Here(here)),
+            // No record wired: the other databases' rows, as before it.
+            None => {}
         }
         match home.account_row_asked(account_id)? {
             // Closed toward it, not opened there yet.
