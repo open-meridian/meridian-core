@@ -112,9 +112,10 @@ async fn owns(app: &Admin, service_account_id: &str, subject: &str) -> Option<bo
 /// heard -- a plugin the conductor knows, within the grace after this
 /// replica began hearing reports. Past it, or for a plugin the conductor
 /// no longer knows, it is decided with what is known: the reader was told
-/// of the change, so is shown it -- through a delegation, where the
-/// delegation's access reaches the plugin -- and nothing is held past the
-/// grace (the third review of C1 part 3, F1).
+/// of the change, so is shown it where their access as it stands holds
+/// anything on the plugin -- through a delegation, where the delegation's
+/// access does -- and nothing is held past the grace (the third review of
+/// C1 part 3, F1; the fourth, G5).
 async fn prepared_shown(
     app: &Admin,
     records: &AccessRecords,
@@ -155,7 +156,7 @@ async fn prepared_shown(
         None if known(records, &kept.instance) && app.health.may_yet_hear(app.clock.now_ns()) => {
             None
         }
-        None => Some(!reader.through_delegation || reader.access.held(&kept.instance).holds_any()),
+        None => Some(reader.access.held(&kept.instance).holds_any()),
     }
 }
 

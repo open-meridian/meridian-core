@@ -404,3 +404,39 @@ async fn a_delegation_is_not_shown_its_owners_service_accounts_change_it_does_no
     );
     assert_eq!(decided, 1);
 }
+
+/// The fourth review of C1 part 3, G5: past the grace, a notice of a
+/// plugin not heard is shown to one told of it only where their access as
+/// it stands holds anything on the plugin, at the person's pages as through
+/// a delegation (section 5.3, access as it stands; N2). Ada was told of
+/// Ben's change on ops-1, and her permission on it was removed since.
+#[tokio::test]
+async fn a_notice_of_a_plugin_not_heard_is_not_shown_past_the_grace_to_one_holding_nothing_on_it() {
+    let app = app();
+    let mut records = records_knowing(&app, &[OPS, "custody-1"], 120_000_000_000);
+    records
+        .permissions
+        .retain(|held| held.permission_id != "P-1");
+    let ada = Reader {
+        subject: ADA.into(),
+        access: person_access(&records, ADA, &[]),
+        through_delegation: false,
+    };
+    let notice = a_prepared_change_and_its_notice(
+        &app,
+        "PC-01JAD000000000000000000013",
+        BEN,
+        "DLG-ben",
+        meridian_pb::v1::PreparedCallState::Lapsed,
+        ADA,
+        "lapsed",
+    );
+    let none = std::collections::BTreeMap::new();
+    let (read, decided) = inbox::shown(&app, &records, &ada, "", vec![notice], &none).await;
+    assert!(
+        read.prepared.is_empty(),
+        "one holding nothing on the plugin was shown its change past the grace: {:?}",
+        read.prepared
+    );
+    assert_eq!(decided, 1);
+}
