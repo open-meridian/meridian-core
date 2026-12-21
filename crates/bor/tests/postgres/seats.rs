@@ -1193,6 +1193,71 @@ fn a_takeover_stamps_each_let_go_head_the_record_gives_it_here_to_its_items_toke
         ],
         "P0 the record gives it here; P1 it names elsewhere; P2 the take answered nothing of"
     );
+    // A let-go head not among the take's items is left as it is, though
+    // its row names this group and the open heads are listed by the row
+    // (DL 2026-12-20, rows 5h's questions, 2): the stamp goes by the
+    // take's own answer alone, never the head's `writer_group`.
+    let named: Option<i32> = admin
+        .query_one(
+            "SELECT writer_group FROM book_partition_head WHERE partition = 'P2'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        named.is_none_or(|group| group == 0),
+        "P2's row names this writer's group, or none: {named:?}"
+    );
+    assert_eq!(
+        heads[2],
+        said("P2", 41, "let-go"),
+        "a let-go head not among the take's items is left as it is"
+    );
+}
+
+/// M2 3.3, lower; 4.2, Abort (DL 2026-12-20, rows 5h's questions, 2): a
+/// head let go, its group's seat then taken, is not reopened under the
+/// token it held before the take -- an abort's reopen by a mover that
+/// read the record before the take: refused as fenced, let go still at
+/// the take's token. (Red before the take stamped let-go heads, at
+/// 77dd8676, by reading: the head stayed at 41 and the reopen's compare
+/// passed.)
+#[test]
+fn a_reopen_of_a_let_go_head_under_a_token_before_its_groups_take_is_refused_as_fenced() {
+    let (url, writer) = isolated();
+    writer.make_partitions(2).unwrap();
+    writer.adopt().unwrap();
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET state = 'let-go' WHERE partition = 'P0'",
+            &[],
+        )
+        .unwrap();
+    let by = with_items(50, &[("P0", 50), ("P1", 50)]);
+    assert_eq!(writer.take_over(&by).unwrap(), 50);
+    let reopened = writer.reopen_let_go(
+        "P0",
+        0,
+        Token {
+            generation: 1,
+            epoch: 44,
+        },
+    );
+    assert!(
+        matches!(reopened, Err(meridian_bor::store::StoreError::Fenced(_))),
+        "the reopen under a token before the take's was not refused as fenced: {reopened:?}"
+    );
+    let heads: Vec<(i64, String)> = heads_held(&mut admin)
+        .into_iter()
+        .map(|(_, _, epoch, state)| (epoch, state))
+        .collect();
+    assert_eq!(
+        heads,
+        [(50, "let-go".to_string()), (50, "open".to_string())],
+        "P0 let go still, at the take's token"
+    );
 }
 
 /// The re-review of b496c411, finding 2 (and the review of 6ff9564e,
