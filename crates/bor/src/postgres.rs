@@ -1166,6 +1166,32 @@ fn stored_verifies(row: &Row) -> bool {
     digest.is_empty() || meridian_changes::integrity::chained(&previous, &canonical) == digest
 }
 
+/// The partition `account_id`'s newest move entry in `partition` closes it
+/// toward, read in the act's own transaction under the partition's lock:
+/// the account has left `partition` (M2 4.5; "the source partition keeps
+/// the close entry for good"). None where its newest is an open, or it has
+/// none here.
+fn left_toward(
+    tx: &mut Transaction<'_>,
+    account_id: &str,
+    partition: &str,
+) -> Result<Option<String>> {
+    let Some(row) = tx
+        .query_opt(
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM book_entry
+                  WHERE account_id = $1 AND partition = $2 AND kind = $3
+                  ORDER BY first_sequence DESC LIMIT 1"
+            ),
+            &[&account_id, &partition, &crate::journal::ACCOUNT_MOVED],
+        )
+        .map_err(unavailable)?
+    else {
+        return Ok(None);
+    };
+    Ok(crate::journal::closes(&entry_of(&row)?).filter(|to| to != partition))
+}
+
 fn entry_of(row: &Row) -> Result<Entry> {
     let meta: Vec<u8> = row.get(7);
     let cause: Vec<u8> = row.get(8);
@@ -3025,6 +3051,13 @@ impl PostgresStore {
             && self.partitions > 1
             && self.databases.get().is_some_and(|linked| linked.len() > 1)
         {
+            // Left this partition, its close here and its row not -- the
+            // partition moved into this database after the account left it
+            // (M2 4.5): answered from the close, naming the partition the
+            // close names. No other database or the record is asked.
+            if let Some(to) = left_toward(tx, account_id, partition)? {
+                return Ok(Err(StoreError::Left(to)));
+            }
             return Ok(Err(StoreError::Moved(String::new())));
         }
         // In no database's row: where it was found to start (`found`) --
@@ -3437,6 +3470,28 @@ impl PostgresStore {
                     self.place(account_id, &now);
                     command.nowhere_else = false;
                     partition = now;
+                }
+                // Left this partition by its close (M2 4.5): another
+                // group's partition is answered "not the owner" by the
+                // view, naming it -- the caller re-routes once; neither the
+                // record nor another database is read for an act the view
+                // placed. This group's is acted on where it went.
+                Err(StoreError::Left(to)) => {
+                    self.place(account_id, &to);
+                    command.nowhere_else = false;
+                    if !self.groups.owns(&to) {
+                        let group = self.groups.owner(&to);
+                        if self.groups.assigned(&to).is_some() {
+                            meridian_bus::owners::hand_to_named(group);
+                        } else {
+                            meridian_bus::owners::hand_to(group);
+                        }
+                        return Err(StoreError::NotOwned {
+                            group,
+                            partition: to,
+                        });
+                    }
+                    partition = to;
                 }
                 other => {
                     // Where it is now: its new partition once a move's

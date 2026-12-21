@@ -644,7 +644,7 @@ fn opened_in(h: &TwoDatabases, account: &str, partition: &str) -> bool {
 
 /// A move of `account` to `to`, asked of writer group `group`'s member
 /// through its bus: answered within twenty seconds, or not.
-async fn moved_by_request(
+pub(super) async fn moved_by_request(
     h: &TwoDatabases,
     group: u32,
     account: &str,

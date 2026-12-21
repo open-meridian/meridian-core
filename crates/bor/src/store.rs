@@ -132,6 +132,14 @@ pub enum StoreError {
     #[error("the account is in partition {0}")]
     Moved(String),
 
+    /// An account that has left the partition its act was queued in,
+    /// answered from that partition's close entry where its database holds
+    /// no row of it (M2 4.5): "not the owner", naming the partition the
+    /// close names. Its act goes on there, or is handed to that
+    /// partition's group by the member's view. Never leaves the store.
+    #[error("the account has left for partition {0}")]
+    Left(String),
+
     /// An act on a partition another writer group owns (step 3d; the
     /// resilience spec's section 6.7): handed to that group's writer.
     #[error("partition {partition} is writer group {group}'s to write; this member's group does not own it")]

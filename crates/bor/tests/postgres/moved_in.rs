@@ -795,3 +795,97 @@ async fn a_partitions_move_asked_of_a_member_that_does_not_run_the_moves_is_run_
     );
     blocking(move || drop((mover, store, zero, one, broker, urls, record)));
 }
+
+/// M2 4.5 ("An account that has left is answered 'not the owner', naming
+/// the partition its close entry names. The caller re-routes once"; "the
+/// record is read on a member's cache miss only, never per act"), and the
+/// routing spec's 5.3 ("the account has left its partition"): an account
+/// moved out of a partition of writer group 0's, whose partition then
+/// moved into group 1's database -- which holds the partition's journal,
+/// the account's close in it, and no row of the account -- is answered by
+/// group 1's writer from that close: not the owner, naming group 0 and the
+/// partition the close names, while the record's account rows are held.
+/// Before, the partition's batch answered moved to no partition, and the
+/// writer read the record for an act its view had placed: not answered
+/// while the record was held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_that_left_its_partition_is_answered_from_its_close_naming_where_it_went() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 5), partition_of(0, 6));
+    assert_ne!(from, to);
+    let accounts = accounts_in("ACC-LEFT", &from, 2, &h.zero.0, h.zero.1.as_ref()).await;
+    let (stays, left) = (accounts[0].clone(), accounts[1].clone());
+    super::placing::moved_by_request(&h, 0, &left, &to)
+        .await
+        .expect("moved within group 0");
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &from, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Opened at group 1's database by its writer's next write there.
+    write_once(&h.one.0, &stays, 1).await.unwrap();
+    let url = h.urls[1].to_string();
+    let (row, closes) = blocking(|| {
+        let mut db = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        let row: Option<String> = db
+            .query_opt(
+                "SELECT partition FROM book_account WHERE account_id = $1",
+                &[&left],
+            )
+            .unwrap()
+            .map(|row| row.get(0));
+        let closes: i64 = db
+            .query_one(
+                "SELECT count(*) FROM book_entry
+                  WHERE account_id = $1 AND partition = $2 AND kind = $3",
+                &[&left, &from, &meridian_bor::journal::ACCOUNT_MOVED],
+            )
+            .unwrap()
+            .get(0);
+        (row, closes)
+    });
+    assert_eq!(
+        (row, closes),
+        (None, 1),
+        "group 1's database holds the account's close in {from} and no row of it"
+    );
+    // Group 1's member last found it in the partition it left.
+    h.one.1.database(1).learn_placement(&left, &from);
+    let record = h.record.to_string();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (locked, is_locked) = std::sync::mpsc::channel::<()>();
+    let locker = std::thread::spawn(move || {
+        let mut admin = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+        admin
+            .batch_execute("BEGIN; LOCK TABLE ownership_account IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        let _ = locked.send(());
+        let _ = released.recv();
+        let _ = admin.batch_execute("ROLLBACK");
+    });
+    is_locked.recv().expect("the record's account rows held");
+    let (said, heard) = std::sync::mpsc::channel();
+    {
+        let (one, left) = (h.one.1.clone(), left.clone());
+        std::thread::spawn(move || {
+            let mut decided = false;
+            let acted = Store::act(one.as_ref(), &left, "", "left-1", b"left-1", &mut |_, _| {
+                decided = true;
+                Err(StoreError::Invalid("decided".into()))
+            });
+            let _ = said.send((decided, acted.map(|_| ())));
+        });
+    }
+    let answered = heard.recv_timeout(std::time::Duration::from_secs(5));
+    drop(release);
+    locker.join().expect("the lock let go");
+    let (decided, acted) = answered.expect("answered while the record's account rows were held");
+    assert!(!decided, "never decided at group 1");
+    match acted {
+        Err(StoreError::NotOwned { group, partition }) => assert_eq!(
+            (group, partition.as_str()),
+            (0, to.as_str()),
+            "not the owner, naming the partition its close names"
+        ),
+        other => panic!("answered not the owner: {other:?}"),
+    }
+    blocking(move || drop(h));
+}
