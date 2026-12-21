@@ -13242,6 +13242,78 @@ async fn a_write_between_an_accounts_close_and_its_switch_in_the_record_is_held_
         handed,
         "handed to no other group"
     );
+    // The hold ends first (M5 5.5, the move's last row; DL 2026-12-20,
+    // rows 5h's questions, 1): a write asked of the member of the group
+    // the account goes to is handed once to the group it leaves, way [1],
+    // held there for the move's hold -- shorter than its caller's wait
+    // here -- and then refused, to be asked again after a second, nothing
+    // recorded. The refusal is said as every write held past a move's
+    // hold is today, REFUSAL_REASON_OVERLOADED (the scale-out spec's 6.8);
+    // M5 5.5 names it UNAVAILABLE.
+    let before = blocking(|| (heads_of(&h.urls, &from), heads_of(&h.urls, &to)));
+    HANDED_IN_ORDER.lock().unwrap().clear();
+    let began = std::time::Instant::now();
+    let said = h
+        .zero
+        .0
+        .call_stamped(
+            SET_ACCOUNT_ATTRIBUTE,
+            "meridian.v1.SetAccountAttributeRequest",
+            SetAccountAttributeRequest {
+                account_id: account.clone(),
+                attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(true)),
+                reason: "asked while it has no writer".into(),
+                idempotency_key: String::new(),
+            }
+            .encode_to_vec(),
+            None,
+            Some(meridian_changes::moves::hold() + std::time::Duration::from_secs(3)),
+            &Stamp {
+                acting_for_subject: PERSON.to_string(),
+                account_scope: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|failed| failed.to_string());
+    let took = began.elapsed();
+    let refused = said.expect_err("held for the hold, then refused");
+    assert!(
+        took >= meridian_changes::moves::hold().saturating_sub(std::time::Duration::from_secs(1))
+            && took < meridian_changes::moves::hold() + std::time::Duration::from_secs(3),
+        "the hold ended first, and the write was answered: {took:?} ({refused})"
+    );
+    let detail = &refused[refused.find("[refusal-").unwrap_or(0)..];
+    let overloaded = format!(
+        "refusal-reason {}",
+        meridian_pb::v1::RefusalReason::Overloaded as i32
+    );
+    assert!(detail.contains(&overloaded), "{refused}");
+    assert_eq!(
+        meridian_bus::refusal_retry_after(detail),
+        Some(1),
+        "to be asked again after a second: {refused}"
+    );
+    let ways: Vec<Vec<u32>> = handed_by_message(SET_ACCOUNT_ATTRIBUTE)
+        .into_values()
+        .collect();
+    assert_eq!(
+        ways,
+        [vec![1]],
+        "handed once, to the group the account leaves, and nowhere after"
+    );
+    let after = blocking(|| (heads_of(&h.urls, &from), heads_of(&h.urls, &to)));
+    let heads = |tips: &(
+        Vec<meridian_bor::postgres::Tip>,
+        Vec<meridian_bor::postgres::Tip>,
+    )| {
+        let of = |tips: &[meridian_bor::postgres::Tip]| -> Vec<(u64, u64)> {
+            tips.iter().map(|tip| (tip.head, tip.held)).collect()
+        };
+        (of(&tips.0), of(&tips.1))
+    };
+    assert_eq!(heads(&after), heads(&before), "nothing recorded");
     blocking(move || drop(h));
 }
 
