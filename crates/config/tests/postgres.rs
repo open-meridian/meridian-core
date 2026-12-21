@@ -4100,6 +4100,8 @@ fn a_migrations_backfilled_records_are_in_the_change_log() {
 
 #[path = "postgres/account.rs"]
 mod account;
+#[path = "postgres/answered.rs"]
+mod answered;
 #[path = "postgres/assignment.rs"]
 mod assignment;
 #[path = "postgres/conformance.rs"]

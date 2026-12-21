@@ -291,6 +291,14 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0043_ownership_moves.sql"),
         then: None,
     },
+    // The control database's identity a 6.4 raise answered, written by the
+    // server (M2 6.4, 10.3; DL 2026-12-21, P1's floor read).
+    Migration {
+        version: 44,
+        name: "ownership_answered_identity",
+        sql: include_str!("../migrations/0044_ownership_answered_identity.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account
