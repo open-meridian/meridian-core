@@ -105,6 +105,13 @@ impl PostgresStore {
         }
     }
 
+    /// `dataset` placed again at its next write: its head was not made
+    /// under the token it was placed under (M2 3.3 N1), which the record
+    /// answers no more.
+    pub(super) fn unplace(&self, dataset: &str) {
+        self.placed.lock().expect("placed poisoned").remove(dataset);
+    }
+
     /// `item`'s token learnt from the record's row for it, where this
     /// writer finds its head held above the token it holds for it (M2 2.3:
     /// a token per item, from the record; 4.2 step 5; 7.1: the refreshed

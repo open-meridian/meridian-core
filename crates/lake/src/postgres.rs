@@ -1177,6 +1177,11 @@ impl PostgresStore {
                 match held(tx)? {
                     Some(row) => row,
                     None if made == 0 => {
+                        // Placed under a generation this database's heads
+                        // have passed (a restore's or a timeline's raise
+                        // between the placing and the head): placed again
+                        // at the next write, under the record's token then.
+                        self.unplace(dataset);
                         let mine = meridian_changes::captured::stored(anchor.0, anchor.1);
                         return Err(meridian_changes::captured::made_below(tx, LAKE_HEADS, mine)
                             .map_err(unavailable)?
