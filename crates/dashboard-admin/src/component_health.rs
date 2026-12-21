@@ -137,6 +137,9 @@ pub struct Judge {
     /// it began. One is here once its rate-limited notice is kept, and
     /// until its within-rate notice is ([`Judge::kept`]).
     rate_limited: BTreeMap<String, i64>,
+    /// The sender refusals standing, one notice per (credential, reason)
+    /// (M5 3.4; [`crate::sender_refused`]).
+    sender_refused: crate::sender_refused::Standing,
 }
 
 fn mib(bytes: u64) -> u64 {
@@ -288,6 +291,7 @@ impl Judge {
         opened.extend(self.stuck_full(members, now_ns));
         opened.extend(self.refused(members, now_ns));
         opened.extend(self.rate_limited(members, now_ns));
+        opened.extend(self.sender_refused.judge(members));
         opened
     }
 
@@ -467,6 +471,7 @@ impl Judge {
                 "component-write-ahead-rate-limited" => {
                     self.rate_limited.insert(one.of.clone(), one.window_ns);
                 }
+                crate::sender_refused::KIND => self.sender_refused.kept(one),
                 "component-write-ahead-within-rate" => {
                     self.rate_limited.remove(&one.of);
                 }

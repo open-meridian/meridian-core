@@ -107,7 +107,13 @@ pub fn rate_limited_for(limited_for_s: u64, since_ns: i64) -> String {
 
 /// `said`, for how long and since when ([`stuck_full_since`]).
 fn said_since(said: &str, for_s: u64, since_ns: i64) -> String {
-    let seconds = since_ns.div_euclid(1_000_000_000);
+    format!("{said} for {for_s}s{STUCK_SINCE}{}", utc(since_ns))
+}
+
+/// A time to the second, UTC, as the members' words say one:
+/// `2026-11-24T10:00:00Z`, twenty characters.
+pub(crate) fn utc(at_ns: i64) -> String {
+    let seconds = at_ns.div_euclid(1_000_000_000);
     let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
     // Days since 1970 to a civil date (Howard Hinnant's civil-from-days).
     let shifted = days + 719_468;
@@ -124,7 +130,7 @@ fn said_since(said: &str, for_s: u64, since_ns: i64) -> String {
     };
     let year = year_of_era + era * 400 + i64::from(month <= 2);
     format!(
-        "{said} for {for_s}s{STUCK_SINCE}{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
         of_day / 3_600,
         of_day % 3_600 / 60,
         of_day % 60
@@ -168,7 +174,13 @@ pub fn refused_since(detail: &str) -> Option<i64> {
 
 /// The time said after `for <n>s` in `said`, the words after what was said.
 fn since_of(said: &str) -> Option<i64> {
-    let at = said.split_once(STUCK_SINCE)?.1.get(..20)?;
+    ns_of(said.split_once(STUCK_SINCE)?.1)
+}
+
+/// The time [`utc`] says at the start of `at`, ns since the epoch: none
+/// where its first twenty characters say no time that reads.
+pub(crate) fn ns_of(at: &str) -> Option<i64> {
+    let at = at.get(..20)?;
     let digits = |from: usize, to: usize| at.get(from..to)?.parse::<i64>().ok();
     let marks = at.as_bytes();
     if [

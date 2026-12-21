@@ -172,6 +172,9 @@ fn the_terminal_sessions_from_before_delegations_leave_no_table() {
 #[path = "postgres_parts/session_records.rs"]
 mod session_records;
 
+#[path = "postgres_parts/sender_refused.rs"]
+mod sender_refused;
+
 #[test]
 fn a_browser_session_survives_a_restart_and_ends_on_every_replica() {
     use meridian_dashboard_bin::session::{self, Sessions, IDLE_NS, RECHECK_NS};

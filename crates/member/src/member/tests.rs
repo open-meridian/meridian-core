@@ -2361,7 +2361,46 @@ fn a_member_waiting_reports_itself_degraded_and_why() {
     said().done_waiting();
     let report = member_report("lake", 0, 0);
     assert_eq!(report.health, ComponentHealth::Serving as i32);
-    assert!(report.detail.is_empty());
+    // Nothing but the sender check's refusals, where another test made any.
+    assert!(
+        report.detail.is_empty()
+            || report
+                .detail
+                .starts_with(meridian_bus::sender::REFUSED_IN_THE_LAST_DAY),
+        "{}",
+        report.detail
+    );
+}
+
+/// M5 3.4's event list: a member's report says the requests its sender
+/// check refused in the last day, by credential and reason, after its other
+/// words -- what `status` and `doctor` list and the dashboard raises its
+/// notice from. Its health is its waiting's alone, as before.
+#[test]
+fn a_members_report_says_its_sender_refusals_by_credential() {
+    use meridian_bus::sender::{count, refusals_said, Dropped};
+    let topic = "platform.lake.command.take-shard";
+    for _ in 0..3 {
+        count(
+            Dropped::Reply,
+            &format!("{topic}.member-day-1.any"),
+            topic,
+            Some(crate::now_ns()),
+            true,
+        );
+    }
+    let report = member_report("lake", 0, 0);
+    let said: Vec<_> = refusals_said(&report.detail)
+        .into_iter()
+        .filter(|r| r.credential == "member-day-1")
+        .map(|r| (r.reason, r.count))
+        .collect();
+    assert_eq!(
+        said,
+        [("reply-subject".to_string(), 3)],
+        "{}",
+        report.detail
+    );
 }
 
 // ── A writer told to stop serves on until another group serves (stage T) ──

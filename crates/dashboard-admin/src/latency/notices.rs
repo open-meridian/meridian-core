@@ -52,6 +52,11 @@ pub trait NoticeStore: Send + Sync {
     /// at its start so a notice filed once is never filed again after a
     /// restart (`gap_found`, once per gap; contract v30, stage D).
     fn abouts(&self, kind: &str) -> Result<Vec<String>, String>;
+    /// Keep each notice as [`NoticeStore::notify`] does, or where its ID is
+    /// kept already with the same kind, give it these words and this time:
+    /// a standing notice updated with a count (M5 3.4,
+    /// [`crate::sender_refused`]), never a second notice.
+    fn renew(&self, notices: &[Notice]) -> Result<(), String>;
 }
 
 #[derive(Default)]
@@ -69,6 +74,24 @@ impl NoticeStore for InMemory {
         for notice in notices {
             if !held.iter().any(|n| n.notice_id == notice.notice_id) {
                 held.push(notice.clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn renew(&self, notices: &[Notice]) -> Result<(), String> {
+        let mut held = self
+            .held
+            .lock()
+            .map_err(|_| "the notices' lock".to_string())?;
+        for notice in notices {
+            match held.iter_mut().find(|n| n.notice_id == notice.notice_id) {
+                Some(kept) if kept.kind == notice.kind => {
+                    kept.about = notice.about.clone();
+                    kept.changed_ns = notice.changed_ns;
+                }
+                Some(_) => {}
+                None => held.push(notice.clone()),
             }
         }
         Ok(())
@@ -134,6 +157,32 @@ impl NoticeStore for InPostgres {
         tx.commit().map_err(said)
     }
 
+    fn renew(&self, notices: &[Notice]) -> Result<(), String> {
+        // One statement each, none depending on another: a renewal half
+        // done is the rest renewed at the next judging.
+        let mut conn = self.database.conn()?;
+        for notice in notices {
+            conn.execute(
+                "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, kind,
+                     author_provenance, plugin_instance_id, about, changed_ns, read)
+                 VALUES ($1, $2, NULL, $3, 'rules', $4, $5, $6, false)
+                 ON CONFLICT (notice_id) DO UPDATE
+                    SET about = EXCLUDED.about, changed_ns = EXCLUDED.changed_ns
+                  WHERE dashboard_notice.kind = EXCLUDED.kind",
+                &[
+                    &notice.notice_id,
+                    &notice.subject,
+                    &notice.kind,
+                    &notice.plugin_instance_id,
+                    &notice.about,
+                    &notice.changed_ns,
+                ],
+            )
+            .map_err(said)?;
+        }
+        Ok(())
+    }
+
     fn notices(&self, subject: &str, limit: usize) -> Result<Vec<Notice>, String> {
         let mut conn = self.database.conn()?;
         let rows = conn
@@ -184,9 +233,16 @@ fn store() -> Arc<dyn NoticeStore> {
 }
 
 /// Keep notices made elsewhere on this path: a component's or a plugin's
-/// health (W6.40; stage M), read beside the latency judge's.
+/// health (W6.40; stage M), read beside the latency judge's. A sender
+/// refusal's standing notice is renewed with its count
+/// ([`NoticeStore::renew`]); every other is kept once.
 pub fn keep(notices: &[Notice]) -> Result<(), String> {
-    store().notify(notices)
+    let (renewed, once): (Vec<Notice>, Vec<Notice>) = notices
+        .iter()
+        .cloned()
+        .partition(|notice| notice.kind == crate::sender_refused::KIND);
+    store().notify(&once)?;
+    store().renew(&renewed)
 }
 
 /// What every notice of `kind` was about: see [`NoticeStore::abouts`].
@@ -397,6 +453,8 @@ pub fn rows(notices: &[Notice]) -> String {
                 kind if kind.ends_with("-memory-climbing") => ("Climbing", " warn"),
                 // The conductor silent (approved 2026-11-20).
                 kind if kind.ends_with("-unheard") => ("Unheard", " warn"),
+                // A sender's requests refused before any was answered (M5 3.4).
+                crate::sender_refused::KIND => ("Refused", " warn"),
                 // A gap in a dataset (W10.14; contract v30, stage D).
                 "gap_found" => ("Gap found", " warn"),
                 _ => ("Recovered", ""),
@@ -651,5 +709,41 @@ mod tests {
         for person in ["local|ola", "local|eve"] {
             assert_eq!(store.notices(person, SHOWN).unwrap().len(), 1, "{person}");
         }
+    }
+
+    /// A sender refusal's standing notice is renewed with its count, one
+    /// notice; a notice of another kind under the ID is left as it is.
+    #[test]
+    fn a_sender_refusals_notice_is_renewed_and_kept_once() {
+        let one = |id: &str, kind: &str, about: &str| Notice {
+            notice_id: id.into(),
+            subject: "local|ada".into(),
+            plugin_instance_id: "custody-test-1".into(),
+            kind: kind.into(),
+            about: about.into(),
+            changed_ns: 1,
+        };
+        let store = InMemory::default();
+        let kind = crate::sender_refused::KIND;
+        store.renew(&[one("N1", kind, "3 refused")]).unwrap();
+        store.renew(&[one("N1", kind, "10000 refused")]).unwrap();
+        store
+            .notify(&[one("N2", "component-restarted", "lake")])
+            .unwrap();
+        store.renew(&[one("N2", kind, "2 refused")]).unwrap();
+        let mut kept: Vec<(String, String)> = store
+            .notices("local|ada", SHOWN)
+            .unwrap()
+            .into_iter()
+            .map(|n| (n.notice_id, n.about))
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                ("N1".to_string(), "10000 refused".to_string()),
+                ("N2".to_string(), "lake".to_string())
+            ]
+        );
     }
 }
