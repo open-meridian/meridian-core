@@ -21,6 +21,11 @@ pub const PLACEMENT_REFUSED: &str = "account placement refused:";
 /// Every refusal of an account's move begins with this.
 pub const MOVE_REFUSED: &str = "account move refused:";
 
+/// The cause of a first placement's change row (M2 4.5): the one cause
+/// that places an account again where its partition's database holds no
+/// row of it ([`Recorded::placed_first`]).
+pub const FIRST_PLACEMENT: &str = "first-placement";
+
 /// Seed the accounts' rows from the book's journals (M2 2.5): each
 /// `(account, partition)` the partition its open entry names. Set-based,
 /// one call a batch. An account the record places already keeps its row,
@@ -117,9 +122,54 @@ pub fn place(
 /// `account`'s partition, as the record holds it; none where it was never
 /// placed: the read on a member's cache miss (M2 4.5).
 pub fn now(client: &mut postgres::Client, account: &str) -> Result<Option<String>, String> {
+    Ok(recorded(client, account)?.map(|held| held.partition))
+}
+
+/// An account's row in the record as a miss reads it ([`recorded`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    /// The partition the record holds it in.
+    pub partition: String,
+    /// The cause of its newest change row; none where the record keeps
+    /// none.
+    pub cause: Option<String>,
+    /// The database the record's item row names for that partition (M2
+    /// 2.3); none where it holds no book item of it, or names none.
+    pub database: Option<u32>,
+}
+
+impl Recorded {
+    /// Whether its newest change is its first placement: where its
+    /// partition's database holds no row of it, it is placed there again
+    /// (DL 2026-12-20, rows part 5 item 4, Q1). Any other cause, or none,
+    /// is a move's or a seed's, and only the book's own open makes that
+    /// row.
+    pub fn placed_first(&self) -> bool {
+        self.cause.as_deref() == Some(FIRST_PLACEMENT)
+    }
+}
+
+/// `account`'s row in the record, with the cause of its newest change row
+/// and its partition's database, in one statement (M2 4.5; DL 2026-12-20,
+/// rows part 5 item 4, Q1); none where it was never placed: the read on a
+/// member's cache miss, never per act.
+pub fn recorded(client: &mut postgres::Client, account: &str) -> Result<Option<Recorded>, String> {
     client
-        .query_one("SELECT ownership_account_now($1)", &[&account])
-        .and_then(|row| row.try_get::<_, Option<String>>(0))
+        .query_one(
+            "SELECT partition, cause, database FROM ownership_account_now($1)",
+            &[&account],
+        )
+        .and_then(|row| {
+            Ok(row
+                .try_get::<_, Option<String>>(0)?
+                .map(|partition| Recorded {
+                    partition,
+                    cause: row.get(1),
+                    database: row
+                        .get::<_, Option<i32>>(2)
+                        .and_then(|d| u32::try_from(d).ok()),
+                }))
+        })
         .map_err(|failed| {
             crate::seat::silent_where_cancelled(format!(
                 "the read of account {account}'s partition (SELECT ownership_account_now): {}",

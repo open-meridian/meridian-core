@@ -51,8 +51,14 @@
 --   first's partition and writes nothing; its change row, cause
 --   `first-placement`, is the record of the placement (`AccountPlaced`, a
 --   name only in contract 31). Only in a partition the record holds for the book.
--- - `ownership_account_now(account_id)`: the account's partition, or none:
---   the read on a member's cache miss, never per act (4.5).
+-- - `ownership_account_now(account_id)`: the account's partition, or none,
+--   with the cause of its newest change row and the database the record's
+--   item row names for that partition, in one statement: the read on a
+--   member's cache miss, never per act (4.5). Where the partition's database holds
+--   no row of the account, the cause alone decides (DL 2026-12-20, rows
+--   part 5 item 4, Q1): a first placement is placed again there; any other
+--   cause, or none, is held and then refused, and only the book's own open
+--   passes -- no other database's journal is read.
 --
 -- - `ownership_change` gains `backfilled` and `valid_from_ns` (M2 2.4's
 --   backfill, T14): every row a seed writes is marked backfilled, its record
@@ -79,6 +85,9 @@ ALTER TABLE ownership_change
     ADD COLUMN valid_from_ns bigint;
 CREATE INDEX ownership_change_not_backfilled ON ownership_change (sequence)
     WHERE NOT backfilled;
+-- An account's newest change row, read with its row on a miss
+-- (`ownership_account_now`), by its own index: never a scan of the feed.
+CREATE INDEX ownership_change_by_what ON ownership_change (what, sequence);
 
 CREATE TABLE ownership_assignment (
     store           text    NOT NULL CHECK (store <> ''),
@@ -533,14 +542,20 @@ END
 $body$);
 
     EXECUTE
-        'CREATE FUNCTION ownership_account_now(account_id text)
-         RETURNS text
+        'CREATE FUNCTION ownership_account_now(account_id text, OUT partition text,
+                                               OUT cause text, OUT database integer)
          LANGUAGE sql
          STABLE
          SECURITY DEFINER
          SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
          AS ' || quote_literal($body$
-    SELECT o.partition FROM ownership_account o WHERE o.account_id = $1
+    SELECT o.partition,
+           (SELECT c.cause FROM ownership_change c
+             WHERE c.what = 'account:' || o.account_id
+             ORDER BY c.sequence DESC LIMIT 1),
+           (SELECT a.database FROM ownership_assignment a
+             WHERE a.store = 'bor' AND a.item = o.partition)
+      FROM ownership_account o WHERE o.account_id = $1
 $body$);
 END
 $do$;

@@ -2306,7 +2306,10 @@ fn again(failed: &StoreError) -> StoreError {
 enum Found {
     /// In the partition this database's row names.
     Here(String),
-    /// In no database's row: the partition an account starts in.
+    /// In no database's row: the partition an account starts in -- or,
+    /// where the record placed it first and the book's row was not made,
+    /// the record's (DL 2026-12-20, rows part 5 item 4, Q1). Its act makes
+    /// its row there.
     Nowhere(String),
     /// In the partition another database's row names, that database its
     /// home: placed or opened there.
@@ -2373,17 +2376,17 @@ impl PostgresStore {
         }
         let others = self.other_databases();
         let Some(here) = here else {
-            // No row here. Where the record is wired and names another
-            // group's partition, that group answers for it (M2 4.5), no
-            // other database asked: it reads its own rows, so a row the
-            // record has not moved yet costs one more hand-on, never a
-            // wrong answer.
-            if let Ok(Some(Some(named))) = self.recorded(account_id) {
-                if !self.groups.owns(&named) {
-                    return Ok(Found::Elsewhere(named));
-                }
+            // No row here. Where the record is wired and holds a row of
+            // it, the record decides, no other database asked (M2 4.5; DL
+            // 2026-12-20, rows part 5 item 4, Q1): another group's
+            // partition is that group's to answer for -- it reads its own
+            // rows, so a row the record has not moved yet costs one more
+            // hand-on, never a wrong answer -- and one of this group's by
+            // the cause of its newest change.
+            if let Some(found) = self.found_in_record(account_id)? {
+                return Ok(found);
             }
-            // INTERIM(v32): every other database is asked for an account the record names in this group's partition, holds no row of, or cannot be read for, until the record's row moves with the account (rows part 5b, `ownership_move_account`) and the record alone answers
+            // INTERIM(v32): every other database is asked for an account the record holds no row of, or cannot be read for, until the record's row moves with the account (rows part 5b, `ownership_move_account`) and the record alone answers
             let mut held = Vec::new();
             for other in &others {
                 if let Some(named) = other.account_row_asked(account_id)? {
@@ -3024,7 +3027,15 @@ impl PostgresStore {
         {
             return Ok(Err(StoreError::Moved(String::new())));
         }
-        let now = here.unwrap_or_else(|| first_partition_of(account_id).to_string());
+        // In no database's row: where it was found to start (`found`) --
+        // its first partition, or the record's first placement of it.
+        let now = here.unwrap_or_else(|| {
+            if pending.command.nowhere_else {
+                partition.to_string()
+            } else {
+                first_partition_of(account_id).to_string()
+            }
+        });
         if now != partition {
             return Ok(Err(StoreError::Moved(now)));
         }
@@ -3292,8 +3303,11 @@ impl PostgresStore {
     /// partition this group writes and not opened in it: held but for the
     /// open, as an account between its close and its open within one
     /// database is (section 6.8). In no database's row: noted on the
-    /// command, so its batch takes it for one in its first partition.
+    /// command, so its batch takes it for one in the partition found -- its
+    /// first, or the one the record placed it first in (DL 2026-12-20,
+    /// rows part 5 item 4, Q1).
     fn found_for(&self, command: &mut Command) -> Result<String> {
+        command.nowhere_else = false;
         match self.found(&command.account_id)? {
             Found::Opening(to)
                 if self.groups.owns(&to)
@@ -3410,6 +3424,7 @@ impl PostgresStore {
                 }
                 Err(StoreError::Moved(now)) => {
                     self.place(account_id, &now);
+                    command.nowhere_else = false;
                     partition = now;
                 }
                 other => {

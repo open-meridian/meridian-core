@@ -39,6 +39,14 @@ impl PostgresStore {
     /// was placed already. `partition` itself where no record is wired. A
     /// record that does not answer refuses the placement, naming the
     /// control database (T12); nothing is placed in the book then.
+    ///
+    /// Asked only where the book holds no row of it. Placed in the record
+    /// already, its newest change decides (DL 2026-12-20, rows part 5 item
+    /// 4, Q1): a first placement is placed again where the record holds it
+    /// -- its writer stopped between the record's row and the book's; a
+    /// move's switch, a seed, or none is held for the book's own open and
+    /// refused, to be asked again, naming the account and its partition.
+    /// No other database's journal is read.
     pub(crate) fn placed_in_record(&self, account_id: &str, partition: &str) -> Result<String> {
         let Some(placing) = self.placing.get() else {
             return Ok(partition.to_string());
@@ -47,7 +55,61 @@ impl PostgresStore {
             StoreError::Unavailable(format!("account {account_id} cannot be placed: {words}"))
         };
         let mut client = (placing.open)().map_err(|failed| placed_not(silent(&failed)))?;
+        if let Some(held) =
+            meridian_changes::account::recorded(&mut client, account_id).map_err(placed_not)?
+        {
+            if !held.placed_first() {
+                return Err(unopened(account_id, &held));
+            }
+            return Ok(held.partition);
+        }
         meridian_changes::account::place(&mut client, account_id, partition).map_err(placed_not)
+    }
+
+    /// Where the record holds `account_id`, this store's database holding
+    /// no row of it (M2 4.5; DL 2026-12-20, rows part 5 item 4, Q1): the
+    /// record's row and its newest change, read on this miss in one
+    /// statement, decide -- no other database asked. None where no record
+    /// is wired, it holds no row of the account, or it does not answer:
+    /// its heads decide as before.
+    ///
+    /// - Another group's partition: that group answers for it.
+    /// - This group's, in another of its databases (the one the record's
+    ///   item row names): acted on there.
+    /// - This group's, in this database: a first placement is placed again
+    ///   in it -- its act makes its row there; any other cause, or none,
+    ///   is held for the book's own open, which alone passes, then refused
+    ///   to be asked again, naming the account and the partition.
+    pub(super) fn found_in_record(&self, account_id: &str) -> Result<Option<Found>> {
+        let Ok(Some(Some(held))) = self.recorded_now(account_id) else {
+            return Ok(None);
+        };
+        let named = held.partition.clone();
+        if !self.groups.owns(&named) {
+            return Ok(Some(Found::Elsewhere(named)));
+        }
+        if self.database_of_partition(&named, held.database) != self.database_number() {
+            return Ok(Some(Found::Elsewhere(named)));
+        }
+        Ok(Some(if held.placed_first() {
+            Found::Nowhere(named)
+        } else {
+            Found::Opening(named)
+        }))
+    }
+
+    /// The database `partition` is written in: the one the record's item
+    /// row names (`named`, M2 2.3), else the one this member took it in
+    /// with its seat, else its group's home by the view. No database is
+    /// asked.
+    fn database_of_partition(&self, partition: &str, named: Option<u32>) -> u32 {
+        let count = self.databases.get().map_or(1, |linked| linked.len() as u32);
+        named
+            .filter(|d| *d < count)
+            .or_else(|| self.fence.placed_in(partition).filter(|d| *d < count))
+            .unwrap_or_else(|| {
+                meridian_changes::databases::of_group(self.groups.owner(partition), count)
+            })
     }
 
     /// `account_id`'s row moved in the record from `from` to `to`, after
@@ -126,6 +188,18 @@ impl PostgresStore {
     /// not answer refuses, to be asked again, naming the control database
     /// -- never taken for no row (M2 §5 rule 8).
     pub(crate) fn recorded(&self, account_id: &str) -> Result<Option<Option<String>>> {
+        Ok(self
+            .recorded_now(account_id)?
+            .map(|held| held.map(|held| held.partition)))
+    }
+
+    /// [`Self::recorded`], with its row's newest change and its
+    /// partition's database, read in one statement (DL 2026-12-20, rows
+    /// part 5 item 4, Q1).
+    pub(crate) fn recorded_now(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<Option<meridian_changes::account::Recorded>>> {
         let Some(placing) = self.placing.get() else {
             return Ok(None);
         };
@@ -135,7 +209,7 @@ impl PostgresStore {
             ))
         };
         let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
-        let held = meridian_changes::account::now(&mut client, account_id)
+        let held = meridian_changes::account::recorded(&mut client, account_id)
             .map_err(|failed| unread(silent_where_cancelled(failed)))?;
         Ok(Some(held))
     }
@@ -364,4 +438,19 @@ impl PostgresStore {
         tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
         Err(StoreError::Unavailable(words))
     }
+}
+
+/// `account_id` held for the book's own open of it, where the record
+/// holds it (`held`) and that partition's database holds no row of it: a
+/// move switched and not opened, a seed of a close not opened, or a row
+/// whose change the record keeps none of (DL 2026-12-20, rows part 5 item
+/// 4, Q1). Waited for within the hold, then refused to be asked again,
+/// naming the account and the partition.
+pub(super) fn unopened(account_id: &str, held: &meridian_changes::account::Recorded) -> StoreError {
+    let cause = held.cause.as_deref().unwrap_or("no change row");
+    StoreError::Held(format!(
+        "account {account_id} is in partition {} by the record ({cause}) and not opened there \
+         yet: ask again in a moment",
+        held.partition
+    ))
 }
