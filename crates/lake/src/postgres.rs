@@ -940,11 +940,16 @@ impl PostgresStore {
         // raise not committed for it (M2 4.1, the new owner's side, per
         // item; E3) -- is refused by name, never written without it.
         self.fence.serves(key).map_err(StoreError::Unavailable)?;
+        // Held above this writer's token for it: a range moved into its
+        // group, opened under the switch's token. Learnt from the record's
+        // row where it names this writer (M2 2.3, 4.2 step 5; DL
+        // 2026-12-20, ruling A), then compared.
+        let head = meridian_changes::captured::stored(generation, held);
+        if key != meridian_changes::CONTROL && head > self.fence.token_of(key) {
+            self.learn_from_record(key);
+        }
         // This writer's token for this item (M2 2.3: a token per item).
-        match self
-            .fence
-            .compare_item(key, meridian_changes::captured::stored(generation, held))?
-        {
+        match self.fence.compare_item(key, head)? {
             meridian_changes::Admitted::Held => Ok((generation, held)),
             meridian_changes::Admitted::Raises(mine) => {
                 let to = mine.epoch as i64;
@@ -953,11 +958,7 @@ impl PostgresStore {
                     .execute(raise, &[&key, &to, &to_generation])
                     .map_err(unavailable)?
                 {
-                    0 => Err(meridian_changes::Fenced {
-                        mine,
-                        head: meridian_changes::captured::stored(generation, held),
-                    }
-                    .into()),
+                    0 => Err(meridian_changes::Fenced { mine, head }.into()),
                     _ => Ok((to_generation, to)),
                 }
             }

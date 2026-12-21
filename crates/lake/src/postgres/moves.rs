@@ -1467,7 +1467,12 @@ impl PostgresStore {
         }
         tx.commit().map_err(unavailable)?;
         if !let_go {
-            // Opened here: served by this writer (M2 4.2 step 5).
+            // Opened here: served by this writer (M2 4.2 step 5), which
+            // holds the range's token where it is its own group's (2.3: a
+            // token per item; DL 2026-12-20, ruling A), as the book's does.
+            if let Some(token) = token.filter(|_| group == self.groups.mine()) {
+                self.fence.learn(partition, token, Some(self.database));
+            }
             self.serve([partition]);
         }
         Ok(epoch.unwrap_or_default().max(0) as u64)
