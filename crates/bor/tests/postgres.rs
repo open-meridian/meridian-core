@@ -9901,17 +9901,22 @@ async fn a_takeover_of_the_first_group_while_a_move_opens_for_it_leaves_the_head
 }
 
 /// The review of 6ff9564e, finding 2, one group: a takeover at one writer
-/// group, which sets every group's row, while a move by a member at the
-/// count before opens a partition for a later group, is in order with the
-/// open on that group's row. The takeover waits there for the open, then
-/// reads the head it wrote and raises it with every other. Without every
-/// group's row taken before the heads, the two wait for each other.
+/// group, which sets every group's row and takes every head, while a
+/// partition moved to a later group is opened for it, never waits for the
+/// open and is never waited for by it. The open is that group's writer's,
+/// handed on by the mover, under the item's token from the record (M2 4.2
+/// step 5; DL 2026-12-20, rows 5f's stopped questions, A): it holds no
+/// group's row, so the takeover ends where the open has chosen its token,
+/// and the head is opened at the item's token, which a takeover holding
+/// no seat does not move. Before the open ran through the record, the
+/// mover made it at its target group's own epoch with that group's row
+/// held: the takeover waited there, and raised the head with every other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_takeover_at_one_group_while_a_move_opens_for_a_later_group_leaves_the_head_at_the_epoch_raised(
+async fn a_takeover_at_one_group_while_a_later_groups_writer_opens_from_the_record_leaves_the_head_at_its_items_token(
 ) {
     use meridian_bor::partition_moves::{Asked, Ended};
     use meridian_bor::store::partition_named;
-    let h = blocking(two_databases);
+    let h = blocking(two_databases_handing_opens);
     let partition = (0..8)
         .map(partition_named)
         .find(|p| meridian_changes::groups::owner(p, 2) == 0)
@@ -9945,38 +9950,46 @@ async fn a_takeover_at_one_group_while_a_move_opens_for_a_later_group_leaves_the
             )
             .unwrap()
             .get(0);
+        let token = moved_in::row_of(&h, &partition).token;
         let tip = heads_of(&h.urls, &partition).swap_remove(1);
         assert_eq!(tip.writer_group, Some(1), "opened in database 1: {tip:?}");
+        assert!(!tip.let_go, "opened by its writer, handed on: {tip:?}");
         assert_eq!(
             (tip.epoch, own as u64),
-            (took, took),
-            "the head the move opened, and its group's row, at the epoch the takeover raised"
+            (token.epoch, took),
+            "the head its writer opened at its item's token, and its group's row at the epoch \
+             the takeover raised"
         );
     });
     blocking(move || drop((alone, h)));
 }
 
 /// The re-review of b496c411, finding 2 (and the review of 6ff9564e,
-/// finding 3): a mover frozen in its open, holding the row that keeps its
-/// target group's epoch, holds no takeover in that database past the
-/// open's bound. That group's takeover waits for the row with the control
-/// head held, and every other group's takeover there waits behind it for
-/// the control head; the database ends the open's session once it has
-/// been idle in its transaction for the bound, and both go on. The open
-/// then fails as a move's open does: the partition is let go, and the
-/// sweep opens it at the epoch the takeover raised. Before, nothing bound
-/// the open: both takeovers waited for as long as the mover stayed frozen
-/// -- past a serving session's statement timeout, where each ends
-/// cancelled and its writer stops. The mover is frozen here where the
-/// open has read the epoch (`book.open.epoch`), for eight seconds or
-/// until group 0's takeover has ended.
+/// finding 3): a writer frozen in its open of a partition moved into its
+/// group holds no takeover in that database past the open's bound. The
+/// open is the target group's writer's, handed on by the mover, under the
+/// item's token from the record (M2 4.2 step 5; DL 2026-12-20, rows 5f's
+/// stopped questions, A): frozen where it has chosen its token
+/// (`book.open.epoch`), for eight seconds or until group 0's takeover has
+/// ended, it holds no group's row and no head, so its own group's
+/// takeover and another's behind it both end within the bound. The open
+/// then goes on and opens the head at its item's token, which a takeover
+/// holding no seat does not move, with nothing left to the sweep. Before the
+/// open ran through the record, the mover made it with its target group's
+/// row held: the takeovers waited for the row until the database ended
+/// the open's session at its bound, the head stayed let go, and the sweep
+/// opened it at the epoch the takeover raised. The bound stays on every
+/// open ([`meridian_bor::postgres`]'s `OPEN_BOUND`): a takeover's raise
+/// takes every head of the database, and an open holds its head from its
+/// write to its commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_mover_frozen_at_its_open_holds_no_other_groups_takeover_past_the_opens_bound() {
-    use meridian_bor::partition_moves::{rebalance, Asked, Ended};
+async fn a_writer_frozen_at_its_open_from_the_record_holds_no_groups_takeover_past_the_opens_bound()
+{
+    use meridian_bor::partition_moves::{Asked, Ended};
     use meridian_bor::store::partition_named;
     use meridian_changes::moves::points;
     const FROZEN: std::time::Duration = std::time::Duration::from_secs(8);
-    let h = blocking(two_databases);
+    let h = blocking(two_databases_handing_opens);
     let partition = (0..8)
         .map(partition_named)
         .find(|p| meridian_changes::groups::owner(p, 2) == 0)
@@ -9992,16 +10005,14 @@ async fn a_mover_frozen_at_its_open_holds_no_other_groups_takeover_past_the_open
         let (frozen, url) = (Arc::clone(&frozen), h.urls[1].to_string());
         let (ones, zeros) = (Arc::clone(&ones), Arc::clone(&zeros));
         Arc::new(move |_| {
-            // Group 1's takeover waits for its row, which the open holds.
-            let ones = std::thread::spawn(takes_over(&ones));
-            let waits = lock_waits(&url, |waits| waits >= 1 || ones.is_finished());
-            if waits < 1 || ones.is_finished() {
-                return Err("group 1's takeover did not wait for the open".into());
-            }
-            // Group 0's, behind it.
+            // Group 1's takeover, which the open holds nothing against:
+            // ended, or waiting for a lock.
             let began = std::time::Instant::now();
+            let ones = std::thread::spawn(takes_over(&ones));
+            lock_waits(&url, |waits| waits >= 1 || ones.is_finished());
+            // Group 0's, behind it.
             let zeros = std::thread::spawn(takes_over(&zeros));
-            while !zeros.is_finished() && began.elapsed() < FROZEN {
+            while !(ones.is_finished() && zeros.is_finished()) && began.elapsed() < FROZEN {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             *frozen.lock().unwrap() = Some((ones, zeros, began.elapsed()));
@@ -10021,27 +10032,20 @@ async fn a_mover_frozen_at_its_open_holds_no_other_groups_takeover_past_the_open
     // for the two takeovers after it.
     assert!(
         waited < std::time::Duration::from_millis(1_750),
-        "group 0's takeover, behind group 1's, ended within the open's bound of a mover frozen \
-         at its open: {waited:?} ({zeros_took:?}, {ones_took:?})"
+        "group 1's takeover, and group 0's behind it, ended within the open's bound of a writer \
+         frozen at its open: {waited:?} ({zeros_took:?}, {ones_took:?})"
     );
     let raised = ones_took.expect("group 1's takeover in database 1");
     zeros_took.expect("group 0's takeover in database 1");
     assert!(raised > held, "{raised}");
-    // The open failed as a move's open does: let go, and let go still.
     assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+    // Opened by its writer once the takeovers ended, at its item's token.
+    let token = blocking(|| moved_in::row_of(&h, &partition)).token;
     let tips = blocking(|| heads_of(&h.urls, &partition));
     assert_eq!(
-        (tips[1].writer_group, tips[1].let_go),
-        (Some(1), true),
-        "let go, its target not opened: {tips:?}"
-    );
-    // The sweep opens it, at the epoch the takeover raised.
-    blocking(|| rebalance(&h.zero.0, h.zero.1.as_ref(), &h.mover));
-    let tips = blocking(|| heads_of(&h.urls, &partition));
-    assert_eq!(
-        (tips[1].writer_group, tips[1].epoch),
-        (Some(1), raised),
-        "opened by the sweep at its group's own epoch: {tips:?}"
+        (tips[1].writer_group, tips[1].let_go, tips[1].epoch),
+        (Some(1), false, token.epoch),
+        "opened by its writer at its item's token: {tips:?}"
     );
     assert!(tips[1].head > 0, "written before it moved: {tips:?}");
     blocking(move || drop((ones, zeros, h)));
