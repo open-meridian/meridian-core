@@ -468,6 +468,57 @@ impl Spread {
             .unwrap_or_else(|| crate::store::first_partition_of(account_id).to_string())
     }
 
+    /// [`Self::partition_or_first`], refused where the record is wired and
+    /// does not answer on a miss ([`Self::placed_now`]).
+    fn placed_or_first(&self, account_id: &str) -> Result<String> {
+        Ok(self
+            .placed_now(account_id)?
+            .unwrap_or_else(|| crate::store::first_partition_of(account_id).to_string()))
+    }
+
+    /// Where `account_id` is placed (M2 4.5): as this member last found
+    /// it; else, where the record is wired, the row of the database the
+    /// record names for the partition its row holds it in, read on this
+    /// miss, no other database asked. A record that does not answer
+    /// refuses, to be asked again, naming the control database: never
+    /// taken for no row, nor answered from another database's row (M2
+    /// section 5 rule 8; T12).
+    fn placed_now(&self, account_id: &str) -> Result<Option<String>> {
+        if self.own().looks_up_in_record() {
+            if let Some(cached) = self
+                .stores
+                .iter()
+                .find_map(|store| store.placement_cached(account_id))
+            {
+                return Ok(Some(cached));
+            }
+            if let Some(Some(held)) = self.own().recorded_now(account_id)? {
+                // The database this member took that partition in with its
+                // seat, else its group's home by the view: one database
+                // asked, never every head read to find it ([`Self::of`]),
+                // which waits a pool's 30 s on a database out of reach.
+                let d = self
+                    .own()
+                    .placed_in(&held.partition)
+                    .filter(|d| *d < self.count())
+                    .unwrap_or_else(|| {
+                        meridian_changes::databases::of_group(
+                            self.groups.owner(&held.partition),
+                            self.count(),
+                        )
+                    });
+                if let Some(placed) = self.database(d).placement_held(account_id) {
+                    return Ok(Some(placed));
+                }
+            }
+        }
+        // INTERIM(v32): every database is asked, the first first, for an account the record holds no row of, or names where that database holds none, until the record's row moves with the account (rows part 5b, `ownership_move_account`) and the record alone answers
+        Ok(self
+            .stores
+            .iter()
+            .find_map(|store| store.placement_held(account_id)))
+    }
+
     /// Each database's partitions, those it writes: each partition at the
     /// database [`Self::of`] names, `control` at database 0.
     fn written(&self) -> Vec<Vec<String>> {
@@ -588,7 +639,7 @@ impl Spread {
         }
         // Its partition moved since this member last read the writer
         // groups: by its heads, not the view, for this read alone.
-        let partition = self.partition_or_first(account_id);
+        let partition = self.placed_or_first(account_id)?;
         let routed = self.follow_owner(&partition)?;
         // And the partition its row names, where that is another: placed
         // there since this member last found it (the review of 2026-11-23
@@ -710,7 +761,7 @@ impl Store for Spread {
     ) -> Result<Acted> {
         // Where it is placed, wherever that is: the store then hands an
         // account of another group's on, never placing it again here.
-        let placed = self.partition_of(account_id);
+        let placed = self.placed_now(account_id)?;
         // A write that finds its partition moving between databases waits
         // for the target's open within the hold (step 3d; the review's C3),
         // and never past its caller's deadline (section 6.8): each
@@ -934,7 +985,7 @@ impl Store for Spread {
     }
 
     fn placement_needed(&self, account_id: &str) -> Result<bool> {
-        if self.partition_of(account_id).is_some() {
+        if self.placed_now(account_id)?.is_some() {
             return Ok(false);
         }
         self.own().placement_needed(account_id)
@@ -976,42 +1027,7 @@ impl Store for Spread {
     }
 
     fn partition_of(&self, account_id: &str) -> Option<String> {
-        // Where the record is wired: as this member last found it, else the
-        // row of the database the record's row names, read on this miss
-        // (M2 4.5), no other database asked.
-        if self.own().looks_up_in_record() {
-            if let Some(cached) = self
-                .stores
-                .iter()
-                .find_map(|store| store.placement_cached(account_id))
-            {
-                return Some(cached);
-            }
-            if let Ok(Some(Some(named))) = self.own().recorded(account_id) {
-                // The database the record names for that partition where
-                // this member took it with its seat, else its group's home
-                // by the view: one database asked, never every head read
-                // to find it ([`Self::of`]), which waits a pool's 30 s on
-                // a database out of reach.
-                let d = self
-                    .own()
-                    .placed_in(&named)
-                    .filter(|d| *d < self.count())
-                    .unwrap_or_else(|| {
-                        meridian_changes::databases::of_group(
-                            self.groups.owner(&named),
-                            self.count(),
-                        )
-                    });
-                if let Some(held) = self.database(d).placement_held(account_id) {
-                    return Some(held);
-                }
-            }
-        }
-        // INTERIM(v32): every database is asked, the first first, for an account the record holds no row of, names where that database holds none, or cannot be read for, until the record's row moves with the account (rows part 5b, `ownership_move_account`) and the record alone answers
-        self.stores
-            .iter()
-            .find_map(|store| store.placement_held(account_id))
+        self.placed_now(account_id).ok().flatten()
     }
 
     fn journal(&self, account_id: &str) -> Result<Vec<crate::journal::Entry>> {
@@ -1025,7 +1041,7 @@ impl Store for Spread {
         }
         // Its partition moved since this member last read the writer
         // groups: by its heads, not the view, for this read alone.
-        let partition = self.partition_or_first(account_id);
+        let partition = self.placed_or_first(account_id)?;
         let routed = self.follow_owner(&partition)? as usize;
         let mut written = self.written();
         for (d, partitions) in written.iter_mut().enumerate() {

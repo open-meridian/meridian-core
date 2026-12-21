@@ -962,3 +962,45 @@ fn an_account_placed_first_in_the_record_alone_is_acted_on_where_the_record_hold
         "decided where the record placed it"
     );
 }
+
+/// DL 2026-12-20, rows part 5 item 4 ("a silent record on a miss refuses
+/// retryably, naming the control database, and never falls to Nowhere";
+/// M2 section 5 rule 8, T12): with the record silent, an act on an
+/// account its database holds no row of is refused, to be asked again,
+/// naming the control database -- never decided, and never placed in the
+/// partition an account starts in; and an account this member never found
+/// is neither taken as placed nor read from another database's row. Before,
+/// the record's silence was taken for no row: every other database was
+/// asked, and holding none, the act was taken for one in the first
+/// partition.
+#[test]
+fn a_miss_with_the_record_silent_is_refused_naming_the_control_database() {
+    let book = placing("bor_silent_miss", true);
+    let (to, account) = a_later_group_zero();
+    book.spread.database(0).learn_placement(&account, &to);
+    match decided_in(&book, &account, "silent-miss") {
+        Err(refused) => assert!(
+            refused.starts_with("Unavailable(") && refused.contains(CONTROL_SILENT),
+            "refused, naming the control database: {refused}"
+        ),
+        Ok(partition) => panic!("decided in {partition} with the record silent"),
+    }
+    for url in &book.urls {
+        assert_eq!(book_row(url, &account), None, "nothing placed in the book");
+    }
+    let (_, unseen) = a_later_group_zero();
+    postgres::Client::connect(&book.urls[1], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)",
+            &[&unseen, &to],
+        )
+        .unwrap();
+    match Store::placement_needed(book.spread.as_ref(), &unseen) {
+        Err(meridian_bor::store::StoreError::Unavailable(words)) => assert!(
+            words.contains(CONTROL_SILENT),
+            "refused, naming the control database: {words}"
+        ),
+        other => panic!("refused while the record is silent: {other:?}"),
+    }
+}

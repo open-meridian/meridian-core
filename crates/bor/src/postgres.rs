@@ -2386,7 +2386,7 @@ impl PostgresStore {
             if let Some(found) = self.found_in_record(account_id)? {
                 return Ok(found);
             }
-            // INTERIM(v32): every other database is asked for an account the record holds no row of, or cannot be read for, until the record's row moves with the account (rows part 5b, `ownership_move_account`) and the record alone answers
+            // INTERIM(v32): every other database is asked for an account the record holds no row of, until the record's row moves with the account (rows part 5b, `ownership_move_account`) and the record alone answers
             let mut held = Vec::new();
             for other in &others {
                 if let Some(named) = other.account_row_asked(account_id)? {

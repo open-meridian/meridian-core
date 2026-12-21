@@ -70,8 +70,11 @@ impl PostgresStore {
     /// no row of it (M2 4.5; DL 2026-12-20, rows part 5 item 4, Q1): the
     /// record's row and its newest change, read on this miss in one
     /// statement, decide -- no other database asked. None where no record
-    /// is wired, it holds no row of the account, or it does not answer:
-    /// its heads decide as before.
+    /// is wired, or it holds no row of the account: its heads decide as
+    /// before. One that does not answer refuses the act, to be asked again,
+    /// naming the control database: never taken for no row, so never
+    /// placed in the partition an account starts in (M2 section 5 rule 8;
+    /// T12).
     ///
     /// - Another group's partition: that group answers for it.
     /// - This group's, in another of its databases (the one the record's
@@ -81,7 +84,7 @@ impl PostgresStore {
     ///   is held for the book's own open, which alone passes, then refused
     ///   to be asked again, naming the account and the partition.
     pub(super) fn found_in_record(&self, account_id: &str) -> Result<Option<Found>> {
-        let Ok(Some(Some(held))) = self.recorded_now(account_id) else {
+        let Some(Some(held)) = self.recorded_now(account_id)? else {
             return Ok(None);
         };
         let named = held.partition.clone();
