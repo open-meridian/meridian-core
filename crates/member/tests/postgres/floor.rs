@@ -1087,7 +1087,11 @@ fn a_writer_with_no_lease_takes_its_seat_again_at_each_start() {
     let url = record_at("own_start");
     seeded(&url, "street", 1);
     let start = |holder: &str| {
-        let at = url.clone();
+        // The URL's text, not a clone of the schema: a take leaves its
+        // `Seats` as the process's re-take (`seat::retake_through`), kept
+        // for the life of the process, and a clone kept there would never
+        // drop the schema.
+        let at = url.to_string();
         let seats = Seats::through(
             Seat {
                 store: "street".into(),

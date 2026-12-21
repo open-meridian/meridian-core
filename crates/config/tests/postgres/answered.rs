@@ -51,6 +51,31 @@ fn raise(
     floor: i64,
 ) -> Result<i32, String> {
     let read = i64::from(generation_now(client));
+    call(client, cause, restore_id, read, floor)
+}
+
+/// [`raise`] called by `caller`, a login holding EXECUTE only, which
+/// cannot read the record's table: the generation it expects is read by
+/// `admin`, as a component reads it through the record's own functions.
+fn raise_as(
+    admin: &mut postgres::Client,
+    caller: &mut postgres::Client,
+    cause: &str,
+    floor: i64,
+) -> Result<i32, String> {
+    let read = i64::from(generation_now(admin));
+    call(caller, cause, None, read, floor)
+}
+
+/// `ownership_raise_generation(cause, restore_id, expected, floor)`: its
+/// words where refused.
+fn call(
+    client: &mut postgres::Client,
+    cause: &str,
+    restore_id: Option<&str>,
+    read: i64,
+    floor: i64,
+) -> Result<i32, String> {
     client
         .query_one(
             "SELECT ownership_raise_generation($1, $2, $3, $4)",
@@ -78,7 +103,10 @@ fn a_timelines_raise_names_the_servers_identity_and_a_restores_leaves_it() {
     unanswered(&mut admin);
     let login = ExecuteOnly::on(&url, url.name());
     let mut caller = login.client();
-    assert_eq!(raise(&mut caller, "control-first-identity", None, 2), Ok(2));
+    assert_eq!(
+        raise_as(&mut admin, &mut caller, "control-first-identity", 2),
+        Ok(2)
+    );
     assert_eq!(
         named(&mut admin).as_deref(),
         Some(server.as_str()),
@@ -98,7 +126,10 @@ fn a_timelines_raise_names_the_servers_identity_and_a_restores_leaves_it() {
         "a restore's raise leaves the identity as it was"
     );
 
-    assert_eq!(raise(&mut caller, "control-timeline", None, 4), Ok(4));
+    assert_eq!(
+        raise_as(&mut admin, &mut caller, "control-timeline", 4),
+        Ok(4)
+    );
     assert_eq!(
         named(&mut admin).as_deref(),
         Some(server.as_str()),

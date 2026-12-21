@@ -762,6 +762,9 @@ fn a_seat_holders_login_cannot_raise_for_a_restore() {
 fn a_seat_holders_login_takes_its_own_stores_seats_only() {
     use meridian_changes::seat::{now, seed, take, Seat, REFUSED, SEED_REFUSED};
     let deployed = deployed("seats");
+    // As the deployment's first raise leaves the record: every seat take
+    // compares the server's identity with the one it names (DL 2026-12-21).
+    meridian_changes::scratch::answered_here(&mut deployed.admin());
     let seat = Seat {
         store: "bor".into(),
         writer_group: 0,
