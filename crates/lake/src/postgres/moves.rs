@@ -81,6 +81,9 @@ pub enum Switched {
 ///   database is asked.
 /// - In the read's own rows ([`super::standing_during`]), it is what the
 ///   read answered.
+/// - Its `token`, the head's (generation, epoch) in the same snapshot: what
+///   a read routed by the ownership record holds it to (M2 section 5 rules
+///   3 and 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Standing {
     pub database: u32,
@@ -90,6 +93,7 @@ pub struct Standing {
     pub group: Option<u32>,
     pub closed: bool,
     pub served: bool,
+    pub token: meridian_changes::token::Token,
 }
 
 /// How long a read waits for a connection to ask a database a move's
@@ -308,7 +312,8 @@ impl PostgresStore {
         };
         Ok(conn
             .query(
-                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL
+                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL,
+                        generation, epoch
                    FROM lake_partition
                   WHERE dataset = $1 OR starts_with(dataset, $1 || '/')",
                 &[&dataset],
@@ -321,8 +326,8 @@ impl PostgresStore {
     }
 
     /// A row of `lake_partition` read as `dataset, head, state = 'open',
-    /// writer_group, closed_at IS NOT NULL`, with whether it is answered
-    /// here by the row alone ([`Standing`]).
+    /// writer_group, closed_at IS NOT NULL, generation, epoch`, with whether
+    /// it is answered here by the row alone ([`Standing`]).
     pub(super) fn standing_from(&self, row: &postgres::Row) -> Standing {
         let partition: String = row.get(0);
         let written: bool = row.get(2);
@@ -339,6 +344,10 @@ impl PostgresStore {
             closed: row.get(4),
             served: written || home == self.database,
             partition,
+            token: meridian_changes::token::Token {
+                generation: u32::try_from(row.get::<_, i32>(5)).unwrap_or_default(),
+                epoch: u64::try_from(row.get::<_, i64>(6)).unwrap_or_default(),
+            },
         }
     }
 

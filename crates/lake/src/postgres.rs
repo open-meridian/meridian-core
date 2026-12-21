@@ -6961,7 +6961,8 @@ impl PostgresStore {
         // over several databases is held to ([`standing_during`]).
         let mut rows: Vec<Standing> = client
             .query(
-                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL
+                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL,
+                        generation, epoch
                    FROM lake_partition WHERE dataset = ANY($1)",
                 &[&every],
             )

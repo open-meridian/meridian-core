@@ -223,3 +223,115 @@ fn with_the_record_wired_a_read_asks_no_database_the_record_does_not_name() {
         "read in database 1 alone"
     );
 }
+
+/// Group 1's seat taken in the record by `holder` -- a failover -- and the
+/// lake's heads in database 1 raised to its items' tokens by group 1's
+/// store there, as its writer's take does (M2 4.1 steps 1 and 2).
+fn failed_over(record: &Scratch, store: &PostgresStore, holder: &str) {
+    let seat = meridian_changes::seat::Seat {
+        store: "lake".into(),
+        writer_group: 1,
+        writer_groups: 2,
+    };
+    let taken =
+        meridian_changes::seat::take_items(&*opener(record), &seat, holder, "a test's failover")
+            .unwrap();
+    Store::take_over(
+        store,
+        &meridian_changes::TookOver {
+            member: holder.into(),
+            previous: String::new(),
+            why: "a test's failover".into(),
+            at_ns: 1,
+            token: Some(taken.token),
+            items: taken.items,
+        },
+    )
+    .unwrap();
+}
+
+/// Group 1 failed over at `lake.read.routed`, the first `times` times a
+/// read of `dataset` is routed (a new holder each time): answers how many.
+fn failed_over_under_reads(
+    a: &Across,
+    record: &Scratch,
+    times: usize,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (record, store, counted) = (record.clone(), Arc::clone(&a.ones[1]), Arc::clone(&made));
+    points::arm(
+        "lake.read.routed",
+        &a.dataset,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            let n = counted.load(Ordering::SeqCst);
+            if n < times {
+                failed_over(&record, &store, &format!("lake-1-{n}"));
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }),
+    );
+    made
+}
+
+/// The head of `dataset` in database 1: its (generation, epoch).
+fn head_token(a: &Across) -> (i32, i64) {
+    let (_, epoch, generation, state) = super::moves::range_row(&a.urls[1], &a.dataset);
+    assert_eq!(state, "open");
+    (generation, epoch)
+}
+
+/// M2 section 5 rules 3 and 4, store side: a range's owner failed over
+/// between a read's routing and its rows -- its head raised to the new
+/// holder's token in the database the read goes to. The head read in the
+/// answer's own snapshot is at a token the read was not routed by: the
+/// answer is discarded and the read made again once with the map
+/// followed, and answered under the token it was routed by. Green before
+/// and after: no row was lost, and the answer was given either way.
+#[test]
+fn a_read_whose_ranges_owner_failed_over_under_it_is_answered_under_the_token_it_was_routed_by() {
+    let (a, record, _mover, seated) = moved_away("lake-rule4-once");
+    let reader = reader(&a, opener(&record), &seated);
+    reader.read_owners_again().unwrap();
+    assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
+    let before = head_token(&a);
+    let made = failed_over_under_reads(&a, &record, 1);
+    let read = latest_keys(&reader, &a.dataset, &a.low);
+    points::disarm("lake.read.routed", &a.dataset);
+    assert_eq!(made.load(Ordering::SeqCst), 1, "failed over under the read");
+    assert!(head_token(&a) > before, "the head raised: {before:?}");
+    assert_eq!(
+        read.map_err(|failed| format!("{failed:?}")),
+        Ok(vec!["l0".to_string()])
+    );
+}
+
+/// M2 section 5 rule 4 ("read again once with a fresh map, then refused
+/// retryably"): a range's owner failed over under both tries of a read, its
+/// head each time at a token the read was not routed by. The read is
+/// refused UNAVAILABLE, never answered under a token it was not routed by,
+/// and asked again answers. Before, the head's token was not read with the
+/// rows and the read was answered.
+#[test]
+fn a_read_under_both_of_whose_tries_its_ranges_owner_failed_over_is_refused_retryably() {
+    let (a, record, _mover, seated) = moved_away("lake-rule4-twice");
+    let reader = reader(&a, opener(&record), &seated);
+    reader.read_owners_again().unwrap();
+    assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
+    let made = failed_over_under_reads(&a, &record, 2);
+    let read = latest_keys(&reader, &a.dataset, &a.low);
+    points::disarm("lake.read.routed", &a.dataset);
+    assert_eq!(
+        made.load(Ordering::SeqCst),
+        2,
+        "failed over under both tries"
+    );
+    match read {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains("not the") && words.contains("ask again"),
+            "refused retryably, naming the token: {words}"
+        ),
+        other => panic!("a read under both of whose tries its owner changed: {other:?}"),
+    }
+    assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
+}

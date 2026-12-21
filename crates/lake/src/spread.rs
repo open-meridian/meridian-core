@@ -195,12 +195,15 @@ impl Answered {
 impl Answered {
     /// Whether each item a read went to by the ownership record's map was
     /// open, in its read's own snapshot, in the database the record names
-    /// for it (M2 section 5 rules 3 and 4): a row let go there is a move
-    /// under way or gone by since the read was routed, and its rows were
-    /// not answered there. An item with no row there was never written.
+    /// for it, under the token the map routed it by (M2 section 5 rules 3
+    /// and 4): a row let go there is a move under way or gone by since the
+    /// read was routed, and its rows were not answered there; a head under
+    /// another token is an owner change the map had not seen, and the
+    /// answer is not given under a token it was not routed by. An item
+    /// with no row there was never written.
     fn under(&self, items: &BTreeMap<String, (u32, meridian_changes::token::Token)>) -> Result<()> {
         let rows = self.0.borrow();
-        for (item, (database, _)) in items {
+        for (item, (database, routed)) in items {
             let Some(row) = rows
                 .iter()
                 .find(|row| row.database == *database && row.partition == *item)
@@ -212,6 +215,14 @@ impl Answered {
                     "range {item} is let go in database {database}, where the ownership record \
                      named it when the read was routed: a move of it under way or gone by under \
                      the read: ask again"
+                )));
+            }
+            if !row.closed && row.token != *routed {
+                return Err(StoreError::Unavailable(format!(
+                    "range {item}'s head in database {database} is at token ({}, {}), not the \
+                     ({}, {}) the ownership record routed the read by: its owner changed under \
+                     the read: ask again",
+                    row.token.generation, row.token.epoch, routed.generation, routed.epoch
                 )));
             }
         }
