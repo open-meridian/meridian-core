@@ -733,6 +733,18 @@ impl Fence {
         };
     }
 
+    /// Drop what [`Fence::learn`] took of `item`, its token and its
+    /// database, and say to the process that a newer writer holds it
+    /// ([`fenced_seen`]), whose member steps down: the open the learn was
+    /// for was refused at the head as fenced (M2 3.3, lower; 4.1 step 4;
+    /// DL 2026-12-20, rows 5f's stopped questions, B). The item is held at
+    /// the seat's token after, as every item never learnt is.
+    pub fn unlearn_fenced(&self, item: &str) {
+        self.items().remove(item);
+        self.placed().remove(item);
+        FENCED_SEEN.store(true, Ordering::SeqCst);
+    }
+
     /// The token this writer holds for `item`: the record's answer for it
     /// where one above the seat's was adopted, the seat's otherwise.
     pub fn token_of(&self, item: &str) -> token::Token {

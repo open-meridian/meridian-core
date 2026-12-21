@@ -623,6 +623,30 @@ pub(super) async fn a_move_into_the_first_group_with_its_seat_taken_at_the_open(
 // ---- The carrier of the handed-on open ------------------------------------
 // (DL 2026-12-20, rows 5f's stopped questions, B)
 
+/// B, condition 4 (M2 4.1 step 4): a writer refused as fenced at its open
+/// from the record drops the token it learnt for the item there, and its
+/// database, and its member is told to step down. Before, it kept the
+/// token it had learnt from a row read before its seat was taken, and
+/// nothing told its member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_writer_fenced_at_its_open_from_the_record_drops_the_token_it_learnt_and_steps_down() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let d = deposed_at_its_open(&h, &partition, "ACC-5H-B4").await;
+    assert!(
+        matches!(d.opened, Err(StoreError::Fenced(_))),
+        "refused as fenced: {:?}",
+        d.opened
+    );
+    assert_eq!(
+        h.one.1.database(1).placed_in(&partition),
+        None,
+        "the token it learnt, and its database, dropped"
+    );
+    assert!(meridian_changes::fenced_seen(), "its member steps down");
+    blocking(move || drop((d, h)));
+}
+
 /// `partition`'s open handed by group 0's member of `h` to group 1's, as
 /// the mover hands it on, naming writer group `named`: what it answered.
 fn open_handed_to_group_one(

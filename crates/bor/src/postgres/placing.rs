@@ -316,7 +316,18 @@ impl PostgresStore {
             return Ok(None);
         }
         self.fence.learn(partition, row.token, row.database);
-        self.open_moved_in(partition, &row).map(Some)
+        match self.open_moved_in(partition, &row) {
+            // Refused at the head as fenced (M2 3.3, lower): a later take
+            // of this writer's seat raised the head past the token just
+            // learnt, between the seat's read and the open. The token
+            // learnt is dropped, and this member steps down (4.1 step 4;
+            // DL 2026-12-20, rows 5f's stopped questions, B).
+            Err(StoreError::Fenced(fenced)) => {
+                self.fence.unlearn_fenced(partition);
+                Err(StoreError::Fenced(fenced))
+            }
+            opened => opened.map(Some),
+        }
     }
 
     /// `partition`'s head in `other`, the move's other side, fenced before
