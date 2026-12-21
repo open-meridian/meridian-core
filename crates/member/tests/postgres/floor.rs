@@ -1285,3 +1285,159 @@ fn a_writer_starting_before_its_stores_seed_has_passed_waits_and_nothing_is_plac
         0
     );
 }
+
+/// How another member took a writer's seat while the writer's own take was
+/// in flight.
+#[derive(Clone, Copy)]
+enum TookMeanwhile {
+    /// Between the writer's read of the seat and its compare-and-set: the
+    /// record refuses the take, another took it.
+    BeforeTheCompare,
+    /// After the writer's take, whose answer was lost, and before its
+    /// read-back, which finds the seat another's.
+    BeforeTheReadBack,
+}
+
+/// Review rows PR 1 R2 F2 (M2 I5 as ruled 2026-12-20: a writer with no
+/// lease deposed "does not take that seat again ... in the same process";
+/// the newer start deposes the older one): a writer with no lease starting
+/// while another member takes the same seat is answered that another took
+/// it. That refusal is final for its process: it stops, takes the seat
+/// nothing more, and the other keeps it; the writer's next start takes it.
+/// The other's take is planted on the writer's sessions -- a function of
+/// the same name earlier on its search path, as the read-back's failover is
+/// above. Before, the refusal was waited on as one not settled, and the
+/// writer's next look took the seat back, deposing the other.
+fn deposed_at_its_start_stops_and_never_takes_the_seat_again(tag: &str, how: TookMeanwhile) {
+    let url = record_at(tag);
+    seeded(&url, "street", 1);
+    let seat = Seat {
+        store: "street".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let mut setup = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let schema: String = setup
+        .query_one("SELECT current_schema()", &[])
+        .unwrap()
+        .get(0);
+    let lost = format!("{schema}_lost");
+    let _dropped = DroppedAfter((*url).to_string(), lost.clone());
+    let planted = match how {
+        TookMeanwhile::BeforeTheCompare => format!(
+            "CREATE FUNCTION {lost}.ownership_seat_now(s text, g integer,
+                 OUT holder text, OUT epoch bigint, OUT generation integer,
+                 OUT writer_groups integer)
+             LANGUAGE plpgsql AS $$
+             BEGIN
+                 SELECT n.holder, n.epoch, n.generation, n.writer_groups
+                   INTO holder, epoch, generation, writer_groups
+                   FROM {schema}.ownership_seat_now(s, g) n;
+                 PERFORM {schema}.ownership_take_seat(s, g, writer_groups, holder, epoch,
+                                                       'street-0_2', 'another start');
+             END $$;"
+        ),
+        TookMeanwhile::BeforeTheReadBack => format!(
+            "CREATE FUNCTION {lost}.ownership_take_seat(store text, writer_group integer,
+                 writer_groups integer, expected_holder text, expected_epoch bigint,
+                 holder text, why text)
+             RETURNS TABLE (generation integer, epoch bigint) LANGUAGE sql AS $$
+                 SELECT NULL::integer, t.epoch
+                   FROM {schema}.ownership_take_seat(store, writer_group, writer_groups,
+                        expected_holder, expected_epoch, holder, why) t
+             $$;"
+        ),
+    };
+    setup
+        .batch_execute(&format!("CREATE SCHEMA {lost}; {planted}"))
+        .unwrap();
+    let sessions = std::sync::Arc::new(AtomicU64::new(0));
+    let (opened, at, other) = (
+        std::sync::Arc::clone(&sessions),
+        url.to_string(),
+        seat.clone(),
+    );
+    let seats = Seats::through(
+        seat,
+        move || {
+            let connect =
+                || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string());
+            let mut client = connect()?;
+            match opened.fetch_add(1, Ordering::SeqCst) {
+                0 => client
+                    .batch_execute(&format!("SET search_path = {lost}, {schema}"))
+                    .map_err(|e| e.to_string())?,
+                1 if matches!(how, TookMeanwhile::BeforeTheReadBack) => {
+                    meridian_changes::seat::take_items(
+                        &connect,
+                        &other,
+                        "street-0_2",
+                        "another start",
+                    )
+                    .map_err(|not| not.to_string())?;
+                }
+                _ => {}
+            }
+            Ok(client)
+        },
+        Look::waiting(),
+    );
+    let (stop, told) = tokio::sync::watch::channel(false);
+    let (said, heard) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let taken = meridian_member::member::Holding::started("street", seats, "street-0_1").epoch(
+            &told,
+            || panic!("a record is named: nothing adopted"),
+            || panic!("a record is named: nothing adopted"),
+            || Ok(()),
+            |by| Ok(by.token.map_or(0, |token| token.epoch)),
+        );
+        let _ = said.send(taken);
+    });
+    let ended = heard.recv_timeout(meridian_member::WAIT_AGAIN_AFTER * 3);
+    let _ = stop.send(true);
+    writer.join().unwrap();
+    let ended = ended.unwrap_or_else(|_| heard.recv().unwrap());
+    let holder: Option<String> = setup
+        .query_one(
+            "SELECT holder FROM ownership_seat WHERE store = 'street' AND writer_group = 0",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        holder.as_deref(),
+        Some("street-0_2"),
+        "the other keeps the seat; the writer ended {ended:?}"
+    );
+    let taken: i64 = setup
+        .query_one(
+            "SELECT count(*) FROM ownership_change WHERE what = 'seat:street/0' \
+             AND became LIKE 'street-0\\_1@%'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        taken, 0,
+        "the writer took the seat back in the same process"
+    );
+    let said = ended.expect_err("its start ends refused, final for its process");
+    assert!(said.contains("another took it"), "{said}");
+}
+
+#[test]
+fn a_writer_with_no_lease_refused_another_took_its_seat_at_its_start_stops() {
+    deposed_at_its_start_stops_and_never_takes_the_seat_again(
+        "deposed_compare",
+        TookMeanwhile::BeforeTheCompare,
+    );
+}
+
+#[test]
+fn a_writer_with_no_lease_whose_lost_takes_read_back_finds_another_holder_stops() {
+    deposed_at_its_start_stops_and_never_takes_the_seat_again(
+        "deposed_read_back",
+        TookMeanwhile::BeforeTheReadBack,
+    );
+}

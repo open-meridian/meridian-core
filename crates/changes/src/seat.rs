@@ -87,10 +87,16 @@ pub struct Taken {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotTaken {
     /// The record answered, and the seat is not this member's to take
-    /// ([`REFUSED`] before its words): its count is not the record's,
-    /// another took it, or the take's answer was lost and the seat is read
-    /// back another's.
+    /// ([`REFUSED`] before its words): its count is not the record's, its
+    /// shape or seed is not there yet, no raise is named for its identity,
+    /// or the take's answer was lost and the seat read back is unchanged.
     Refused(String),
+    /// The record answered, and another member holds the seat at an epoch
+    /// past the one this take read: it took it ([`REFUSED`] before its
+    /// words). Read from the seat, never from the words (L1): a writer
+    /// with no lease that meets it does not take that seat again in the
+    /// same process (M2 I5, as ruled 2026-12-20).
+    AnotherTook(String),
     /// Nothing the record said of the seat: the record not reached, a
     /// session not to be used, a read that failed, a right the login
     /// lacks, a read-back that failed.
@@ -100,14 +106,21 @@ pub enum NotTaken {
 impl NotTaken {
     /// Whether the record refused the seat.
     pub fn refused(&self) -> bool {
-        matches!(self, Self::Refused(_))
+        matches!(self, Self::Refused(_) | Self::AnotherTook(_))
+    }
+
+    /// Whether another member took the seat since this take read it.
+    pub fn another_took(&self) -> bool {
+        matches!(self, Self::AnotherTook(_))
     }
 }
 
 impl std::fmt::Display for NotTaken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused(words) | Self::Failed(words) => f.write_str(words),
+            Self::Refused(words) | Self::AnotherTook(words) | Self::Failed(words) => {
+                f.write_str(words)
+            }
         }
     }
 }
@@ -209,16 +222,35 @@ pub fn landed(
     holder: &str,
     lost: Option<&Session>,
 ) -> Result<Option<Token>, String> {
+    read_back(client, seat, lost).map(|after| taken_at(&after, read, holder))
+}
+
+/// The seat read back, `lost` ended first ([`landed`]).
+fn read_back(
+    client: &mut postgres::Client,
+    seat: &Seat,
+    lost: Option<&Session>,
+) -> Result<Now, String> {
     if let Some(lost) = lost {
         end(client, lost)?;
     }
-    let after = now(client, seat)?;
-    Ok(
-        (after.holder.as_deref() == Some(holder) && after.epoch > read.epoch).then_some(Token {
-            generation: after.generation,
-            epoch: after.epoch,
-        }),
-    )
+    now(client, seat)
+}
+
+/// The token `holder` took the seat at, where `after` holds it so at an
+/// epoch past the one `read`.
+fn taken_at(after: &Now, read: &Now, holder: &str) -> Option<Token> {
+    (after.holder.as_deref() == Some(holder) && after.epoch > read.epoch).then_some(Token {
+        generation: after.generation,
+        epoch: after.epoch,
+    })
+}
+
+/// Whether another member than `holder` holds the seat `after`, at an
+/// epoch past the one `read`: it took it since. A seat a raise cleared
+/// keeps its epoch and names no holder, and is no other's.
+fn moved_to_another(after: &Now, read: &Now, holder: &str) -> bool {
+    after.epoch > read.epoch && after.holder.as_deref().is_some_and(|held| held != holder)
 }
 
 /// Take `seat` for `holder`, saying `why` (4.1 step 1): read it, take it
@@ -305,7 +337,7 @@ fn taking_on(
     let read = now(&mut client, seat).map_err(NotTaken::Failed)?;
     match (again, read.holder.as_deref()) {
         (Some(_), Some(another)) if another != holder => {
-            return Err(NotTaken::Refused(format!(
+            return Err(NotTaken::AnotherTook(format!(
                 "{REFUSED} the seat {}/{} is {another}@{} now, not this member's; another took it",
                 seat.store, seat.writer_group, read.epoch
             )));
@@ -347,7 +379,16 @@ fn taking_on(
         },
     ) {
         Ok(taken) => return Ok(taken),
-        Err(Take::Refused(words)) => return Err(NotTaken::Refused(words)),
+        // Whether another took it since the read: the seat read again on
+        // the take's session, its transaction over, never the words (L1).
+        Err(Take::Refused(words)) => {
+            return Err(match now(&mut client, seat) {
+                Ok(after) if moved_to_another(&after, &read, holder) => {
+                    NotTaken::AnotherTook(words)
+                }
+                _ => NotTaken::Refused(words),
+            })
+        }
         Err(Take::NoRight(words)) => return Err(NotTaken::Failed(words)),
         Err(Take::NotKnown(words)) => words,
         Err(Take::Won(token)) => {
@@ -362,8 +403,11 @@ fn taking_on(
             "{words}; the read-back could not connect: {failed}"
         ))
     })?;
-    match landed(&mut again, seat, &read, holder, Some(&sent_on)) {
-        Ok(Some(token)) => {
+    match read_back(&mut again, seat, Some(&sent_on)).map(|after| {
+        let moved = moved_to_another(&after, &read, holder);
+        (taken_at(&after, &read, holder), moved)
+    }) {
+        Ok((Some(token), _)) => {
             // Its items read back in one snapshot with the seat's epoch:
             // where the seat has moved on since, another took it, and its
             // tokens are not this member's (M2 2.3).
@@ -372,7 +416,7 @@ fn taking_on(
                     token,
                     items: listed.items,
                 }),
-                Ok(listed) => Err(NotTaken::Refused(format!(
+                Ok(listed) => Err(NotTaken::AnotherTook(format!(
                     "{REFUSED} not taken: the take's answer was lost ({words}), and the seat read \
                      back at epoch {token} is at epoch {} now: another took it",
                     listed
@@ -385,7 +429,11 @@ fn taking_on(
                 ))),
             }
         }
-        Ok(None) => Err(NotTaken::Refused(format!(
+        Ok((None, true)) => Err(NotTaken::AnotherTook(format!(
+            "{REFUSED} not taken: the take's answer was lost ({words}), and the read-back \
+             finds the seat another's since: another took it"
+        ))),
+        Ok((None, false)) => Err(NotTaken::Refused(format!(
             "{REFUSED} not taken: the take's answer was lost ({words}), and the read-back \
              finds the seat not this member's"
         ))),
