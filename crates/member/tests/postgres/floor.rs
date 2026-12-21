@@ -189,6 +189,7 @@ fn seeded(url: &str, store: &str, writer_groups: u32) {
         writer_groups,
     };
     meridian_changes::seat::seed(&mut client, &seat, 0).unwrap();
+    meridian_changes::seat::pass_seed(&mut client, store).unwrap();
 }
 
 /// The coordinator's ruling (2026-12-13), in place of the member-row
@@ -1146,4 +1147,141 @@ fn a_writer_with_no_lease_takes_its_seat_again_at_each_start() {
         .unwrap()
         .get(0);
     assert_eq!(taken, 2, "one change row a start");
+}
+
+/// M2 2.5 rule 2 ("No member takes a seat, serves or places an account or
+/// item in a store until that store's seed has passed. The pass is one
+/// state, read from the record"; F2), review-rows-pr1-R2 F1: the book over
+/// two databases, its first migrate container's seed written and the
+/// second's not. A writer with no lease starting then waits in place,
+/// taking nothing, and an account whose journals are in the second
+/// database is placed nowhere. Once the second container seeds and checks,
+/// the writer takes its seat, after the pass, and the account is where its
+/// journals put it. Before, the take succeeded on the first container's
+/// shape, and the placement made the account a row of its own choosing.
+#[test]
+fn a_writer_starting_before_its_stores_seed_has_passed_waits_and_nothing_is_placed() {
+    use meridian_changes::account::{self, Placed};
+    use meridian_changes::assignment::{self, Head};
+    let url = record_at("seed_pass");
+    let seat = Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let head = |item: &str| Head {
+        item: item.into(),
+        writer_group: 0,
+        epoch: 5,
+        valid_from_ns: None,
+        written: true,
+        named: true,
+    };
+    let mut record = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    // Database 0's container: its seat, its partition.
+    meridian_changes::seat::seed(&mut record, &seat, 5).unwrap();
+    assignment::seed_head(&mut record, "bor", 0, &head("P-zero")).unwrap();
+
+    let refused = account::place(&mut record, "ACC-ONE", "P-zero")
+        .expect_err("the book's seed has not passed");
+    assert!(refused.contains("seed has not passed"), "{refused}");
+    let at = url.to_string();
+    let seats = move || {
+        let at = at.clone();
+        Seats::through(
+            Seat {
+                store: "bor".into(),
+                writer_group: 0,
+                writer_groups: 1,
+            },
+            move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+            Look::waiting(),
+        )
+    };
+    let refused = as_a_member(|| seats().take("bor-0_0", "a start"))
+        .expect_err("the book's seed has not passed");
+    assert!(
+        refused.to_string().contains("seed has not passed"),
+        "{refused}"
+    );
+
+    let (stop, told) = tokio::sync::watch::channel(false);
+    let (said, heard) = std::sync::mpsc::channel();
+    let starting = seats();
+    let writer = std::thread::spawn(move || {
+        let taken = meridian_member::member::Holding::started("bor", starting, "bor-0_1").epoch(
+            &told,
+            || panic!("a record is named: nothing adopted"),
+            || panic!("a record is named: nothing adopted"),
+            || Ok(()),
+            |by| Ok(by.token.map_or(0, |token| token.epoch)),
+        );
+        let _ = said.send(taken);
+    });
+    let early = heard.recv_timeout(std::time::Duration::from_secs(4));
+    let rows = |record: &mut postgres::Client, sql: &str| -> i64 {
+        record.query_one(sql, &[]).unwrap().get(0)
+    };
+    if early.is_ok() {
+        let _ = stop.send(true);
+        writer.join().unwrap();
+        panic!("it took its seat before the seed passed: {early:?}");
+    }
+    assert_eq!(
+        rows(
+            &mut record,
+            "SELECT count(*) FROM ownership_account WHERE account_id = 'ACC-ONE'"
+        ),
+        0,
+        "placed before the book's seed passed"
+    );
+    assert_eq!(
+        rows(
+            &mut record,
+            "SELECT count(*) FROM ownership_seat WHERE store = 'bor' AND holder IS NOT NULL"
+        ),
+        0,
+        "a seat taken before the book's seed passed"
+    );
+
+    // Database 1's container, the last: its seat, partition and account,
+    // then the check, which passes the seed.
+    meridian_changes::seat::seed(&mut record, &seat, 5).unwrap();
+    assignment::seed_head(&mut record, "bor", 1, &head("P-one")).unwrap();
+    account::seed_valid_from(
+        &mut record,
+        &[Placed {
+            account: "ACC-ONE".into(),
+            partition: "P-one".into(),
+            valid_from_ns: None,
+        }],
+    )
+    .unwrap();
+    meridian_changes::seat::check_seed(&mut record, "bor").expect("every database seeded");
+
+    let taken = heard
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("it took its seat once the seed passed");
+    let _ = stop.send(true);
+    writer.join().unwrap();
+    assert!(taken.unwrap().is_some_and(|epoch| epoch > 5));
+    assert_eq!(
+        account::place(&mut record, "ACC-ONE", "P-zero").unwrap(),
+        "P-one"
+    );
+    // No seat's change row precedes the pass but the seed's own (T23).
+    let passed = rows(
+        &mut record,
+        "SELECT sequence FROM ownership_change WHERE what = 'seed:bor' AND became = 'passed'",
+    );
+    assert_eq!(
+        rows(
+            &mut record,
+            &format!(
+                "SELECT count(*) FROM ownership_change WHERE what LIKE 'seat:bor/%' \
+                 AND cause <> 'seed' AND sequence < {passed}"
+            ),
+        ),
+        0
+    );
 }

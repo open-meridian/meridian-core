@@ -34,10 +34,12 @@ fn rows_after(
     client: &mut postgres::Client,
     after: i64,
 ) -> Vec<(String, Option<String>, String, String, bool)> {
+    // A store's seed passing, which `seed` records once beside the seat's
+    // own rows, is left out (M2 2.5 rule 2).
     client
         .query(
             "SELECT what, was, became, cause, backfilled FROM ownership_change
-              WHERE sequence > $1 ORDER BY sequence",
+              WHERE sequence > $1 AND what NOT LIKE 'seed:%' ORDER BY sequence",
             &[&after],
         )
         .unwrap()

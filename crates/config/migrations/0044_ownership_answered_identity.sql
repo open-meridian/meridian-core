@@ -19,7 +19,9 @@
 --   write position. One expression for every function that reads it.
 -- - `ownership_take_seat`, as 0039's, comparing the server's identity with
 --   the one the record names, in the take's own transaction, and refused
---   by name where they differ or the server is in recovery (condition 1).
+--   by name where they differ or the server is in recovery (condition 1),
+--   and before the store's seed has passed (0041's `seed_passed`; M2 2.5
+--   rule 2, F2).
 --   The same compare for shard takes and first placements is a recorded
 --   follow-on, not made here.
 -- - `ownership_identity_answered()` (candidate): whether the record names
@@ -146,6 +148,7 @@ $body$);
 DECLARE
     counted  integer;
     numbered bigint;
+    passed   bigint;
     held_by  text;
     held_at  bigint;
     sequence bigint;
@@ -187,10 +190,16 @@ BEGIN
             here, coalesce(answered, 'none');
     END IF;
 
-    SELECT s.writer_groups, s.shape_number INTO counted, numbered
+    SELECT s.writer_groups, s.shape_number, s.seed_passed INTO counted, numbered, passed
       FROM ownership_shape s WHERE s.store = store FOR SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'seat take refused: the record has no shape for %; its migrate seeds it',
+            store;
+    END IF;
+    -- No seat before the store's seed has passed (M2 2.5 rule 2, F2): the
+    -- one state, read under the shape's lock the pass takes to write it.
+    IF passed IS NULL THEN
+        RAISE EXCEPTION 'seat take refused: the store''s seed has not passed: % takes no seat until its last migrate container has checked its seed (M2 2.5)',
             store;
     END IF;
     IF writer_groups IS DISTINCT FROM counted THEN

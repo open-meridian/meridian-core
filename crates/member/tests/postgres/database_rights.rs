@@ -782,6 +782,7 @@ fn a_seat_holders_login_takes_its_own_stores_seats_only() {
         "{refused}"
     );
     seed(&mut book().unwrap(), &seat, 3).expect("the book seeds its own seat");
+    meridian_changes::seat::pass_seed(&mut book().unwrap(), "bor").expect("its own store's");
     let refused = take(
         &instrument,
         &seat,
@@ -818,6 +819,7 @@ fn a_seat_holders_login_seeds_its_own_stores_items_only() {
     };
     let mut book = deployed.login("meridian_bor", SERVING_PASSWORD);
     meridian_changes::seat::seed(&mut book, &seat, 3).expect("the book seeds its own seat");
+    meridian_changes::seat::pass_seed(&mut book, "bor").expect("its own store's");
     let p0 = Item {
         store: "bor".into(),
         item: "P0".into(),
@@ -848,6 +850,7 @@ fn only_the_books_login_writes_account_rows() {
     };
     let mut book = deployed.login("meridian_bor", SERVING_PASSWORD);
     meridian_changes::seat::seed(&mut book, &seat, 3).expect("the book seeds its own seat");
+    meridian_changes::seat::pass_seed(&mut book, "bor").expect("its own store's");
     let p0 = meridian_changes::assignment::Item {
         store: "bor".into(),
         item: "P0".into(),

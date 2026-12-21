@@ -34,6 +34,7 @@ fn seated_book(tag: &str) -> (Scratch, [Arc<PostgresStore>; 2], Scratch) {
             .execute("SELECT ownership_seed_seat('bor', 2, $1, 1)", &[&group])
             .unwrap();
     }
+    meridian_changes::seat::pass_seed(&mut client, "bor").unwrap();
     super::moved_in::group_ones_taken(&record);
     (url, stores, record)
 }
@@ -565,6 +566,7 @@ fn seated_databases(tag: &str, count: usize) -> (Vec<Scratch>, Vec<Arc<PostgresS
             .execute("SELECT ownership_seed_seat('bor', 2, $1, 1)", &[&group])
             .unwrap();
     }
+    meridian_changes::seat::pass_seed(&mut client, "bor").unwrap();
     super::moved_in::group_ones_taken(&record);
     // Group 0's member places and looks its accounts up in the record, at
     // the seat as whoever holds it holds it (M2 4.5).

@@ -13949,6 +13949,7 @@ fn lake_record(writer_groups: u32) -> Scratch {
         writer_groups,
     };
     meridian_changes::seat::seed(&mut client, &seat, 0).unwrap();
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
     record
 }
 

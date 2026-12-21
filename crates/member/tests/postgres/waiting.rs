@@ -499,6 +499,7 @@ fn a_store_with_no_lease_waits_in_place_for_the_raise_takes_its_seat_and_serves(
     };
     meridian_changes::seat::seed(&mut record, &seat, changes.seed_epoch(&mut heads).unwrap())
         .unwrap();
+    meridian_changes::seat::pass_seed(&mut record, "street").unwrap();
     let generation = meridian_changes::seat::now(&mut record, &seat)
         .unwrap()
         .generation;

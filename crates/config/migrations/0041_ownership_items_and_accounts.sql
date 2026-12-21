@@ -60,6 +60,17 @@
 --   cause, or none, is held and then refused, and only the book's own open
 --   passes -- no other database's journal is read.
 --
+-- - `ownership_shape` gains `seed_passed` (M2 2.5 rule 2: "The pass is one
+--   state, read from the record"): the sequence of the change row that
+--   recorded the store's seed passing, none before. Written once, by
+--   `ownership_pass_seed(store)`, in its caller's transaction: the store's
+--   last migrate container's check (`ownership_check_seed`) where the store
+--   has several databases or groups to check, and a single-container
+--   store's seed. Never cleared: a roll within the record's releases is not
+--   a stop. Its change row is `seed:<store>`, `passed`, cause `seed-passed`
+--   (not backfilled: it happens now, not in a store's past). Before it, a seat
+--   take is refused, and so is an account's first placement.
+--
 -- - `ownership_change` gains `backfilled` and `valid_from_ns` (M2 2.4's
 --   backfill, T14): every row a seed writes is marked backfilled, its record
 --   time its own (`at`) and its valid time the store's where one is kept --
@@ -83,11 +94,55 @@
 ALTER TABLE ownership_change
     ADD COLUMN backfilled    boolean NOT NULL DEFAULT false,
     ADD COLUMN valid_from_ns bigint;
+ALTER TABLE ownership_shape ADD COLUMN seed_passed bigint;
 CREATE INDEX ownership_change_not_backfilled ON ownership_change (sequence)
     WHERE NOT backfilled;
 -- An account's newest change row, read with its row on a miss
 -- (`ownership_account_now`), by its own index: never a scan of the feed.
 CREATE INDEX ownership_change_by_what ON ownership_change (what, sequence);
+
+-- The pass, recorded once (M2 2.5 rule 2).
+DO $do$
+BEGIN
+    EXECUTE
+        'CREATE FUNCTION ownership_pass_seed(store text)
+         RETURNS bigint
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    passed   bigint;
+    sequence bigint;
+BEGIN
+    IF session_user::text IN ('meridian_lake', 'meridian_bor', 'meridian_instrument',
+                              'meridian_street', 'meridian_conductor')
+       AND session_user::text <> 'meridian_' || store THEN
+        RAISE EXCEPTION 'seat seed refused: % passes % seeds only, not %''s',
+            session_user, substr(session_user::text, 10), store;
+    END IF;
+    SELECT s.seed_passed INTO passed FROM ownership_shape s WHERE s.store = store FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'seat seed refused: the record has no shape for %: its seats are seeded before its seed passes',
+            store;
+    END IF;
+    IF passed IS NOT NULL THEN
+        RETURN passed;
+    END IF;
+    UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+     RETURNING h.last_sequence INTO STRICT sequence;
+    INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+    VALUES (sequence, clock_timestamp(), 'seed:' || store, NULL, 'passed', session_user,
+            'seed-passed');
+    UPDATE ownership_shape s SET seed_passed = sequence WHERE s.store = store;
+    RETURN sequence;
+END
+$body$);
+END
+$do$;
+
+REVOKE ALL ON FUNCTION ownership_pass_seed(text) FROM PUBLIC;
 
 CREATE TABLE ownership_assignment (
     store           text    NOT NULL CHECK (store <> ''),
@@ -354,6 +409,9 @@ BEGIN
                 placed, no_open, no_open, no_open, no_open;
         END IF;
     END IF;
+    -- Checked: the store's seed has passed (M2 2.5 rule 2), in the
+    -- check's own transaction.
+    PERFORM ownership_pass_seed(store);
 END
 $body$);
 
@@ -511,6 +569,15 @@ BEGIN
     END IF;
     IF partition IS NULL OR partition = '' THEN
         RAISE EXCEPTION 'account placement refused: account % is placed in no partition', account_id;
+    END IF;
+    -- No first placement before the book's seed has passed (M2 2.5 rule
+    -- 2; the fold's "first placements are refused until the fold has
+    -- passed"): the journals' accounts are not all in the record yet.
+    PERFORM 1 FROM ownership_shape s
+     WHERE s.store = 'bor' AND s.seed_passed IS NOT NULL FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'account placement refused: the book''s seed has not passed: account % is placed once its last migrate container has checked the seed (M2 2.5)',
+            account_id;
     END IF;
     PERFORM 1 FROM ownership_assignment a WHERE a.store = 'bor' AND a.item = partition;
     IF NOT FOUND THEN

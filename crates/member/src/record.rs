@@ -254,15 +254,36 @@ pub fn raises(component: &str, floor: bool) -> Result<bool, String> {
 /// seat because the component's own login is not made ([`named`]) --
 /// stops the migration, by name; and so does a pointer head with no open
 /// head anywhere, decided by
-/// the store's last container once every database has seeded. Answers the
-/// record's generation after, which the store then stamps on its heads
+/// the store's last container once every database has seeded. Its seats
+/// seeded, the store's seed has passed: this is its one container, with no
+/// database to check across ([`meridian_changes::seat::pass_seed`]; M2 2.5
+/// rule 2). Answers the record's generation after, which the store then stamps on its heads
 /// still at 0 (M2 2.5, 3.1); none where the URL is unset.
 pub fn seed_from_env(
     component: &str,
     writer_groups: u32,
     epochs: &[(u32, i64)],
 ) -> Result<Option<u32>, String> {
-    seed_store_from_env(component, writer_groups, epochs, &Found::default())
+    seed_store_from_env(
+        component,
+        writer_groups,
+        epochs,
+        &Found::default(),
+        Last::Passes,
+    )
+}
+
+/// What a store's migrate container does once its seed is written (M2 2.5
+/// rule 2: no seat is taken, and no account placed, until the store's seed
+/// has passed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// The store's one container, with nothing across databases to check:
+    /// its seed has passed ([`meridian_changes::seat::pass_seed`]).
+    Passes,
+    /// One of a store's containers: the last of them, as the chart tells
+    /// it ([`SEED_CHECK_VAR`]), checks the seed, which passes it.
+    ChecksWhereTold,
 }
 
 /// What a store's migrate found in the database it applied, for the
@@ -298,6 +319,7 @@ fn seed_store_from_env(
     writer_groups: u32,
     epochs: &[(u32, i64)],
     found: &Found,
+    last: Last,
 ) -> Result<Option<u32>, String> {
     let Some(url) = crate::var(URL_VAR) else {
         tracing::info!(
@@ -409,8 +431,13 @@ fn seed_store_from_env(
         meridian_changes::seat::check_seed(&mut client, component)?;
         tracing::info!(
             component,
-            "the seats' seed is checked: every pointer head has an open head"
+            "the seats' seed is checked: every pointer head has an open head; the store's seed \
+             has passed"
         );
+    } else if last == Last::Passes {
+        meridian_changes::seat::pass_seed(&mut client, component)
+            .map_err(|failed| named(&mut client, component, failed))?;
+        tracing::info!(component, "the store's seed has passed");
     }
     let generation = meridian_changes::seat::now(
         &mut client,
@@ -479,7 +506,7 @@ where
     })?;
     found.database = database;
     let epochs = std::mem::take(&mut found.epochs);
-    seed_store_from_env(component, count, &epochs, &found)
+    seed_store_from_env(component, count, &epochs, &found, Last::ChecksWhereTold)
 }
 
 /// Seed a captured store's one seat (writer group 0 of 1) from the greatest

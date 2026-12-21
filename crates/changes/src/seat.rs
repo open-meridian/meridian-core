@@ -499,7 +499,8 @@ pub fn seed_shard(
 /// 0, or an item has no database -- a pointer head reported in some
 /// database ([`seed`] or [`crate::assignment::seed`] at -1) and no open
 /// head seeded anywhere -- or, for the book, an account is placed in a
-/// partition no database seeded.
+/// partition no database seeded. Checked, the store's seed has passed, in
+/// the check's own transaction ([`pass_seed`]).
 pub fn check_seed(client: &mut postgres::Client, store: &str) -> Result<(), String> {
     client
         .query_one("SELECT ownership_check_seed($1)", &[&store])
@@ -514,6 +515,30 @@ pub fn check_seed(client: &mut postgres::Client, store: &str) -> Result<(), Stri
             }
             _ => format!(
                 "the check of {store}'s seed (SELECT ownership_check_seed): {}",
+                said(&failed)
+            ),
+        })
+}
+
+/// Record that `store`'s seed has passed (M2 2.5 rule 2: "The pass is one
+/// state, read from the record"; `ownership_pass_seed`): once, a
+/// `seed:<store>` change row and the shape's `seed_passed`, its sequence,
+/// which it answers; on a store passed already, nothing written. Before
+/// it, a take of the store's seats is refused ("seat take refused: the
+/// store's seed has not passed"), and so is an account's first placement.
+/// [`check_seed`] records it for a store with databases to check; a store
+/// with one migrate container and nothing to check records it after its
+/// seats' seed. Refused, by name, where the record has no shape for
+/// `store`.
+pub fn pass_seed(client: &mut postgres::Client, store: &str) -> Result<u64, String> {
+    client
+        .query_one("SELECT ownership_pass_seed($1)", &[&store])
+        .and_then(|row| row.try_get::<_, i64>(0))
+        .map(|passed| u64::try_from(passed).unwrap_or_default())
+        .map_err(|failed| match failed.as_db_error() {
+            Some(db) if db.message().starts_with(SEED_REFUSED) => db.message().to_string(),
+            _ => format!(
+                "the pass of {store}'s seed (SELECT ownership_pass_seed): {}",
                 said(&failed)
             ),
         })

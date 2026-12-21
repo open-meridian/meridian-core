@@ -23,8 +23,8 @@ pub const MOST: u32 = 1000;
 pub struct Change {
     pub sequence: u64,
     /// What changed: `seat:<store>/<group>`, `assignment:<store>/<item>`,
-    /// `shape:<store>`, `shard:<instance>/<shard>`, `account:<id>` or
-    /// `generation`.
+    /// `shape:<store>`, `shard:<instance>/<shard>`, `account:<id>`,
+    /// `seed:<store>` (its seed passed) or `generation`.
     pub what: String,
     pub was: Option<String>,
     pub became: String,

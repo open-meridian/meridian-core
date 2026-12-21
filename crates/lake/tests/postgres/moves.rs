@@ -43,6 +43,7 @@ fn seated_lake(tag: &str) -> (Scratch, Arc<PostgresStore>, String, Scratch) {
             .execute("SELECT ownership_seed_seat('lake', 2, $1, 1)", &[&group])
             .unwrap();
     }
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
     assignment::seed(&mut client, &item(&dataset), 0, 0, 1).unwrap();
     (url, zero, dataset, record)
 }
@@ -460,6 +461,7 @@ fn a_target_left_let_go_after_its_switch_is_opened_by_the_sweep_under_the_record
                 .execute("SELECT ownership_seed_seat('lake', 2, $1, 1)", &[&group])
                 .unwrap();
         }
+        meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
         assignment::seed(&mut client, &item(&partition), 0, 0, 1).unwrap();
     }
     let mover = a.mover().through_record(opener(&record), mover_of(&record));
@@ -611,6 +613,7 @@ pub(super) fn record_of(
             )
             .unwrap();
     }
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
     assignment::seed(&mut client, &item(partition), group, database, 1).unwrap();
     record
 }

@@ -45,6 +45,7 @@ pub(super) fn record_of(tag: &str, groups: u32) -> Scratch {
             )
             .unwrap();
     }
+    meridian_changes::seat::pass_seed(&mut client, "bor").unwrap();
     for n in 0..8 {
         let partition = meridian_bor::store::partition_named(n);
         let owner = meridian_changes::groups::owner(&partition, groups);
@@ -72,6 +73,7 @@ pub(super) fn book_record(tag: &str, groups: u32, databases: u32) -> Scratch {
             )
             .unwrap();
     }
+    meridian_changes::seat::pass_seed(&mut client, "bor").unwrap();
     for n in 0..8 {
         let partition = meridian_bor::store::partition_named(n);
         let owner = meridian_changes::groups::owner(&partition, groups);

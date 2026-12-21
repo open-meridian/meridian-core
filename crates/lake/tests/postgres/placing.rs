@@ -41,6 +41,7 @@ fn placing(tag: &str) -> Placing {
             .execute("SELECT ownership_seed_seat('lake', 2, $1, 1)", &[&group])
             .unwrap();
     }
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
     let taken = meridian_changes::seat::take_items(
         &*opener(&record),
         &seat_of(1),
