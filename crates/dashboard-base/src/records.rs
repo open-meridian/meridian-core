@@ -99,8 +99,9 @@ pub struct RecordsCache {
     /// Why the store's announcements are not heard, where they are not:
     /// said in the dashboard's health. Beside it, the subscription to them
     /// last made, by number: a judgment of one made before it, answered
-    /// late, says nothing of the one held now.
-    unheard: Mutex<(u64, Option<String>)>,
+    /// late, says nothing of the one held now; and how many judgments of it
+    /// running could not be made.
+    unheard: Mutex<(u64, Option<String>, u32)>,
     /// How many reads have been tried, answered or not: what a response
     /// still open through a plugin's host is checked again on, as the reads
     /// are -- every 30 seconds, and at once on each change that alters the
@@ -135,6 +136,7 @@ impl RecordsCache {
         let mut unheard = self.unheard.lock().expect("records lock poisoned");
         unheard.0 += 1;
         unheard.1 = Some(why.into());
+        unheard.2 = 0;
     }
 
     /// The store's announcements are heard again.
@@ -147,6 +149,7 @@ impl RecordsCache {
     fn subscribing(&self) -> u64 {
         let mut unheard = self.unheard.lock().expect("records lock poisoned");
         unheard.0 += 1;
+        unheard.2 = 0;
         unheard.0
     }
 
@@ -155,10 +158,31 @@ impl RecordsCache {
     /// it changed what is said.
     fn judged(&self, made: u64, why: Option<String>) -> bool {
         let mut unheard = self.unheard.lock().expect("records lock poisoned");
-        if unheard.0 != made || unheard.1 == why {
+        if unheard.0 != made {
+            return false;
+        }
+        unheard.2 = 0;
+        if unheard.1 == why {
             return false;
         }
         unheard.1 = why;
+        true
+    }
+
+    /// A judgment of the subscription numbered `made` that could not be
+    /// made: at the [`UNSETTLED_SAID`]th running, `why` is said (the fourth
+    /// review of C1 part 3, G4); before it, and after it until a judgment is
+    /// made, nothing changes. Whether it was said.
+    fn unsettled(&self, made: u64, why: String) -> bool {
+        let mut unheard = self.unheard.lock().expect("records lock poisoned");
+        if unheard.0 != made {
+            return false;
+        }
+        unheard.2 += 1;
+        if unheard.2 != UNSETTLED_SAID {
+            return false;
+        }
+        unheard.1 = Some(why);
         true
     }
 
@@ -414,13 +438,22 @@ fn subscribe(
     (changed, made, judging)
 }
 
+/// How many 30-second reads running may find the announcements'
+/// subscription not judged before it is said as not known to be heard: 90
+/// seconds. One or two are a connection being made again, or a server not
+/// holding it yet.
+const UNSETTLED_SAID: u32 = 3;
+
 /// Whether the bus holds the subscription numbered `made`, said in health
 /// where it does not (a broker that refused it), from a task of its own.
 /// Judged alone: a refusal of another of the dashboard's subscriptions is
 /// not said as this one's; and a judgment answered after the subscription
 /// was made again is not said (the re-review of C1 part 3's fixes, N9). One
 /// that cannot be made now is no judgment: what is said stays as it was,
-/// and the next 30-second read judges it again.
+/// and the next 30-second read judges it again -- but at
+/// [`UNSETTLED_SAID`] such reads running it is said as not known to be
+/// heard, as a server that never holds it would otherwise be heard for
+/// good, unsaid (the fourth review of C1 part 3, G4).
 fn judge(bus: &Arc<Bus>, cache: &Arc<RecordsCache>, made: u64) -> tokio::task::JoinHandle<()> {
     let (bus, cache) = (Arc::clone(bus), Arc::clone(cache));
     tokio::spawn(async move {
@@ -433,6 +466,19 @@ fn judge(bus: &Arc<Bus>, cache: &Arc<RecordsCache>, made: u64) -> tokio::task::J
             }
             Err(meridian_bus::BusError::Unsettled { detail }) => {
                 tracing::debug!(%detail, "the announcements' subscription not judged yet");
+                let why = format!(
+                    "the configuration store's announcements are not known to be heard: \
+                     whether the broker holds their subscription could not be told at \
+                     {UNSETTLED_SAID} reads running ({detail}); access changes reach this \
+                     replica at the 30-second read"
+                );
+                if cache.unsettled(made, why) {
+                    tracing::warn!(
+                        %detail,
+                        "the configuration store's announcements are not known to be heard: \
+                         access changes reach this replica at the 30-second read"
+                    );
+                }
                 return;
             }
             Err(failed) => failed,
@@ -1217,6 +1263,33 @@ mod tests {
         let _changed = subscribe(&bus, &cache);
         tokio::time::sleep(Duration::from_secs(40)).await;
         assert_eq!(cache.unheard(), None, "a judgment not made was said");
+    }
+
+    /// The fourth review of C1 part 3, G4: a subscription whose judgment
+    /// cannot be made at three 30-second reads running -- a server that
+    /// never holds it, say -- is said as not known to be heard; one or two
+    /// such reads say nothing. In the runtime's paused time.
+    #[tokio::test(start_paused = true)]
+    async fn a_subscription_never_judged_at_three_reads_is_said_as_not_known_to_be_heard() {
+        let bus = Arc::new(Bus::single(
+            "dashboard-1",
+            Arc::new(NeverSettled::default()) as Arc<dyn meridian_bus::Backend>,
+            Arc::new(meridian_clock::SystemClock),
+        ));
+        let cache = Arc::new(RecordsCache::default());
+        tokio::spawn(refresh_counting(
+            bus,
+            Arc::clone(&cache),
+            Arc::new(meridian_clock::SystemClock),
+            |_: &Subscription| 0,
+        ));
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        assert_eq!(cache.unheard(), None, "two judgments not made were said");
+        tokio::time::sleep(Duration::from_secs(45)).await;
+        assert!(
+            cache.unheard().is_some(),
+            "a subscription not judged at three reads running was never said"
+        );
     }
 
     /// The third review of C1 part 3, F9: a read owed while the conductor
