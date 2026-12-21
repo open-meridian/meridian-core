@@ -71,6 +71,11 @@ fn store_at(tag: &str) -> (Scratch, PostgresStore) {
         .migrate(&meridian_clock::SystemClock)
         .expect("migrating twice is a no-op");
     store.verify().expect("recognised after migrating");
+    // As a deployment's first raise leaves the record: every seat take
+    // compares with the identity it names (DL 2026-12-21).
+    meridian_changes::scratch::answered_here(
+        &mut postgres::Client::connect(&url, postgres::NoTls).unwrap(),
+    );
     (url, store)
 }
 

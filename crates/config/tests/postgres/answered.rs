@@ -156,3 +156,86 @@ fn a_timelines_raise_on_a_server_in_recovery_is_refused_by_name() {
     assert_eq!(generation_now(&mut admin), 1, "nothing raised");
     assert_eq!(named(&mut admin), None);
 }
+
+/// The record naming `identity` as the one its newest 6.4 raise answered,
+/// planted as a raise on another identity would leave it.
+fn plant_named(client: &mut postgres::Client, identity: &str) {
+    client
+        .execute(
+            "UPDATE ownership_generation SET last_answered_identity = $1",
+            &[&identity],
+        )
+        .unwrap();
+}
+
+/// Red 3 (condition 1): the take compares the server's identity with the
+/// one the record names, in its own transaction. Planted between a
+/// member's look and its take: the record names another identity (a
+/// timeline the look passed, since moved), then none (a raise made before
+/// the identity was kept). Each take is refused by name and writes
+/// nothing; once the record names the server's identity, it is taken.
+#[test]
+fn a_take_on_an_identity_the_record_does_not_name_is_refused_in_its_transaction() {
+    use super::ownership::{seat_now, seed, take};
+    let (url, _store) = store_at("ans_take");
+    let mut admin = client(&url);
+    let server = identity(&mut admin);
+    assert_eq!(seed(&mut admin, "bor", 1, 0, 0), Ok(0));
+    let changes = |client: &mut postgres::Client| -> i64 {
+        client
+            .query_one("SELECT count(*) FROM ownership_change", &[])
+            .unwrap()
+            .get(0)
+    };
+    let before = changes(&mut admin);
+
+    plant_named(&mut admin, "another/00000001");
+    let said = take(&mut admin, "bor", 0, 1, (None, 0), "bor-0_1").unwrap_err();
+    assert!(
+        said.starts_with("seat take refused:")
+            && said.contains(&server)
+            && said.contains("names another/00000001"),
+        "refused naming both identities: {said}"
+    );
+    unanswered(&mut admin);
+    let said = take(&mut admin, "bor", 0, 1, (None, 0), "bor-0_1").unwrap_err();
+    assert!(
+        said.starts_with("seat take refused:") && said.contains("names none"),
+        "{said}"
+    );
+    assert_eq!(seat_now(&mut admin, "bor", 0).0, None, "nothing taken");
+    assert_eq!(changes(&mut admin), before, "no change row");
+
+    plant_named(&mut admin, &server);
+    let (generation, epoch) = take(&mut admin, "bor", 0, 1, (None, 0), "bor-0_1")
+        .expect("the record names the server's identity: taken");
+    assert_eq!(generation, 1);
+    assert_eq!(
+        seat_now(&mut admin, "bor", 0).0.as_deref(),
+        Some("bor-0_1"),
+        "taken at epoch {epoch}"
+    );
+}
+
+/// Red 3 (condition 1): a server in recovery has no identity, and the take
+/// is refused by name there, nothing written. Planted by the record's own
+/// identity read answering as a server in recovery does.
+#[test]
+fn a_take_on_a_server_in_recovery_is_refused_by_name() {
+    use super::ownership::{seat_now, seed, take};
+    let (url, _store) = store_at("ans_take_recovery");
+    let mut admin = client(&url);
+    assert_eq!(seed(&mut admin, "bor", 1, 0, 0), Ok(0));
+    admin
+        .batch_execute(
+            "CREATE OR REPLACE FUNCTION ownership_database_identity() RETURNS text
+             LANGUAGE sql STABLE AS $$ SELECT ''::text $$",
+        )
+        .unwrap();
+    let said = take(&mut admin, "bor", 0, 1, (None, 0), "bor-0_1").unwrap_err();
+    assert!(
+        said.starts_with("seat take refused:") && said.contains("in recovery"),
+        "{said}"
+    );
+    assert_eq!(seat_now(&mut admin, "bor", 0).0, None, "nothing taken");
+}
