@@ -23,9 +23,20 @@
 //!
 //! Steps 2, 5 and 6 (the envelope agreeing, core-only fields, stamped
 //! fields) are the stores', after this.
+//!
+//! **Never silent** (3.4's event list): every drop is counted by its reason
+//! and its sender, logged at most once a minute per (sender, reason), and
+//! exported to the process's telemetry. Where the sender's name is its
+//! broker credential's -- this member's connection names a user, so the
+//! broker pinned the segment -- its drops of the last day are kept too, by
+//! the hour, and said in the member's report ([`with_refusals`]): what
+//! `status` and `doctor` list by credential, and what the dashboard raises
+//! one standing notice per (credential, reason) from. Those words carry
+//! the credential's name, the reason's fixed word, a count and a time:
+//! nothing else the request said.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -164,7 +175,15 @@ pub fn admit(
     clock: Option<&std::sync::Arc<dyn meridian_clock::Clock>>,
 ) -> Option<Verified> {
     check(delivered, topic, owner, reply, bound)
-        .map_err(|why| count(why, delivered, topic, clock.map(|clock| clock.now_ns())))
+        .map_err(|why| {
+            count(
+                why,
+                delivered,
+                topic,
+                clock.map(|clock| clock.now_ns()),
+                bound,
+            )
+        })
         .ok()
 }
 
@@ -217,6 +236,52 @@ struct Drops {
     /// When its last line was logged, by the bus's clock; none before the
     /// first.
     logged: Option<i64>,
+    /// Its drops of the last day by the hour they fell in, by the bus's
+    /// clock, the earliest first: each hour's start and how many. Kept only
+    /// where the sender is a broker credential's name ([`count`]).
+    hours: VecDeque<(i64, u64)>,
+    /// When its spell began: its first drop after a whole day with none.
+    spell_ns: i64,
+}
+
+/// An hour, and the hours that are "the last day": the hour now and the 23
+/// before it, by the bus's clock (3.4: `status` and `doctor` list sender
+/// refusals by credential in the last day).
+const HOUR_NS: i64 = 3_600_000_000_000;
+const DAY_HOURS: i64 = 24;
+
+/// The first hour still in the last day at `now_ns`.
+fn day_from(now_ns: i64) -> i64 {
+    (now_ns.div_euclid(HOUR_NS) - (DAY_HOURS - 1)) * HOUR_NS
+}
+
+impl Drops {
+    /// One drop at `now_ns`, in the last day's hours: a spell begins where
+    /// the day before held none.
+    fn in_the_day(&mut self, now_ns: i64) {
+        let from = day_from(now_ns);
+        while self.hours.front().is_some_and(|(hour, _)| *hour < from) {
+            self.hours.pop_front();
+        }
+        if self.hours.is_empty() {
+            self.spell_ns = now_ns;
+        }
+        let hour = now_ns.div_euclid(HOUR_NS) * HOUR_NS;
+        match self.hours.back_mut() {
+            Some((last, n)) if *last == hour => *n += 1,
+            _ => self.hours.push_back((hour, 1)),
+        }
+    }
+
+    /// Its drops in the last day at `now_ns`.
+    fn of_the_day(&self, now_ns: i64) -> u64 {
+        let from = day_from(now_ns);
+        self.hours
+            .iter()
+            .filter(|(hour, _)| *hour >= from && *hour <= now_ns)
+            .map(|(_, n)| n)
+            .sum()
+    }
 }
 
 /// Each (sender, reason) pair's drops.
@@ -250,8 +315,12 @@ fn logged_now(last: Option<i64>, now: Option<i64>) -> bool {
 /// where the bus gave its backend none): by its reason and its sender, in
 /// the process's telemetry too, and logged per sender and reason at most
 /// once a minute. A security event, never silent, and never a flood (3.4).
-/// Whether it was logged.
-pub fn count(why: Dropped, delivered: &str, topic: &str, now_ns: Option<i64>) -> bool {
+/// Where `bound` -- this member's connection names a user, so the broker
+/// pinned the sender segment to the publishing credential -- and the
+/// segment is a credential's name ([`is_credential`]), the drop is kept in
+/// the pair's last day too ([`refused_in_the_last_day`]). Whether it was
+/// logged.
+pub fn count(why: Dropped, delivered: &str, topic: &str, now_ns: Option<i64>, bound: bool) -> bool {
     match why {
         Dropped::Unparsed => DROPPED_SUBJECT.fetch_add(1, Ordering::Relaxed),
         Dropped::Reply => DROPPED_REPLY.fetch_add(1, Ordering::Relaxed),
@@ -272,11 +341,17 @@ pub fn count(why: Dropped, delivered: &str, topic: &str, now_ns: Option<i64>) ->
         if !counts.contains_key(&key) && counts.len() >= SENDERS_KEPT {
             key.0.clear();
         }
+        let credential = bound && is_credential(&key.0);
         let drops = counts.entry(key).or_insert(Drops {
             count: 0,
             logged: None,
+            hours: VecDeque::new(),
+            spell_ns: 0,
         });
         drops.count += 1;
+        if let (true, Some(now)) = (credential, now_ns) {
+            drops.in_the_day(now);
+        }
         let logged = logged_now(drops.logged, now_ns);
         if logged {
             drops.logged = Some(now_ns.unwrap_or_default());
@@ -312,6 +387,140 @@ fn export(telemetry: &meridian_telemetry::Telemetry, why: Dropped, named: &str) 
     } else {
         telemetry.record(meridian_telemetry::Measure::RequestRefused, &[reason])
     };
+}
+
+/// Whether `name` can be a broker credential's: a host label for a plugin
+/// instance, a component's name (M5 3.2), lower-case letters, digits and
+/// hyphens, at most 63. Only such a name is kept by the day and said.
+pub fn is_credential(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// One credential's requests refused for one reason in the last day.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    /// The broker credential's name, as the subject's sender segment.
+    pub credential: String,
+    /// The reason's word ([`Dropped::reason`]).
+    pub reason: String,
+    /// How many, in the last day.
+    pub count: u64,
+    /// When its spell began, to the second: its first refusal after a whole
+    /// day with none.
+    pub since_ns: i64,
+}
+
+/// The reasons' words a member's report may say ([`refusals_said`]).
+const REASONS: [Dropped; 2] = [Dropped::Unparsed, Dropped::Reply];
+
+/// The credentials whose requests this process refused in the last day at
+/// `now_ns`, by reason, the most refused first.
+pub fn refused_in_the_last_day(now_ns: i64) -> Vec<Refusal> {
+    let held = BY_SENDER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut found: Vec<Refusal> = held
+        .iter()
+        .flatten()
+        .filter(|((name, _), _)| is_credential(name))
+        .filter_map(|((name, why), drops)| {
+            let count = drops.of_the_day(now_ns);
+            (count > 0).then(|| Refusal {
+                credential: name.clone(),
+                reason: why.reason().to_string(),
+                count,
+                since_ns: drops.spell_ns.div_euclid(1_000_000_000) * 1_000_000_000,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.credential.cmp(&b.credential))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+    found
+}
+
+/// The words a member's report says its sender refusals of the last day
+/// with (`ComponentReport.detail`, after whatever else it says): what
+/// `status` and `doctor` list by credential, and the dashboard's judge
+/// raises its standing notices from.
+pub const REFUSED_IN_THE_LAST_DAY: &str = "the sender check refused requests in the last day:";
+
+/// The most (credential, reason) pairs a report says; past them, how many
+/// more. A forger holds only its own credential, so past this many pairs
+/// are as many plugins forging at once.
+pub const SAID_AT_MOST: usize = 32;
+
+/// `refusals` in a report's words: [`REFUSED_IN_THE_LAST_DAY`], then each
+/// pair as `<credential> <reason> <count> since <time>`, `; ` between;
+/// none where there are none.
+pub fn said(refusals: &[Refusal]) -> Option<String> {
+    if refusals.is_empty() {
+        return None;
+    }
+    let mut pairs: Vec<String> = refusals
+        .iter()
+        .take(SAID_AT_MOST)
+        .map(|r| {
+            format!(
+                "{} {} {} since {}",
+                r.credential,
+                r.reason,
+                r.count,
+                crate::write_ahead::utc(r.since_ns)
+            )
+        })
+        .collect();
+    if refusals.len() > SAID_AT_MOST {
+        pairs.push(format!("and {} more", refusals.len() - SAID_AT_MOST));
+    }
+    Some(format!("{REFUSED_IN_THE_LAST_DAY} {}", pairs.join("; ")))
+}
+
+/// A member's words, `detail`, with this process's sender refusals of the
+/// last day at `now_ns` after them ([`said`]): what its report says.
+pub fn with_refusals(detail: String, now_ns: i64) -> String {
+    match said(&refused_in_the_last_day(now_ns)) {
+        None => detail,
+        Some(words) if detail.is_empty() => words,
+        Some(words) => format!("{detail}; {words}"),
+    }
+}
+
+/// The sender refusals a member's words say ([`said`]): each pair whose
+/// credential is a credential's name, whose reason is one of the check's,
+/// whose count reads and whose time reads; nothing else.
+pub fn refusals_said(detail: &str) -> Vec<Refusal> {
+    let Some(at) = detail.find(REFUSED_IN_THE_LAST_DAY) else {
+        return Vec::new();
+    };
+    detail[at + REFUSED_IN_THE_LAST_DAY.len()..]
+        .split(';')
+        .filter_map(|pair| {
+            let [credential, reason, count, "since", time] =
+                pair.split_whitespace().collect::<Vec<_>>()[..]
+            else {
+                return None;
+            };
+            let reason = REASONS.iter().find(|why| why.reason() == reason)?;
+            let count = count.parse::<u64>().ok().filter(|n| *n > 0)?;
+            let since_ns = (time.len() == 20)
+                .then(|| crate::write_ahead::ns_of(time))
+                .flatten()?;
+            is_credential(credential).then(|| Refusal {
+                credential: credential.to_string(),
+                reason: reason.reason().to_string(),
+                count,
+                since_ns,
+            })
+        })
+        .collect()
 }
 
 thread_local! {
@@ -570,8 +779,20 @@ mod tests {
     fn a_dropped_request_is_counted() {
         let before = dropped(Dropped::Reply);
         let from = dropped_from("count-test-1", Dropped::Reply);
-        count(Dropped::Reply, &sent("count-test-1", "any"), TAKE, None);
-        count(Dropped::Reply, &sent("count-test-1", "any"), TAKE, None);
+        count(
+            Dropped::Reply,
+            &sent("count-test-1", "any"),
+            TAKE,
+            None,
+            true,
+        );
+        count(
+            Dropped::Reply,
+            &sent("count-test-1", "any"),
+            TAKE,
+            None,
+            true,
+        );
         assert!(dropped(Dropped::Reply) >= before + 2);
         assert_eq!(dropped_from("count-test-1", Dropped::Reply), from + 2);
         assert_eq!(dropped_from("count-test-1", Dropped::Unparsed), 0);
@@ -585,17 +806,135 @@ mod tests {
         let forged = sent("clock-test-1", "any");
         let logged: Vec<bool> = [0, 10 * S, 61 * S]
             .into_iter()
-            .map(|at| count(Dropped::Reply, &forged, TAKE, Some(at)))
+            .map(|at| count(Dropped::Reply, &forged, TAKE, Some(at), true))
             .collect();
         assert_eq!(logged, [true, false, true]);
         // Its other reason, and another sender, are lines of their own.
-        assert!(count(Dropped::Unparsed, &forged, TAKE, Some(62 * S)));
+        assert!(count(Dropped::Unparsed, &forged, TAKE, Some(62 * S), true));
         assert!(count(
             Dropped::Reply,
             &sent("clock-test-2", "any"),
             TAKE,
-            Some(62 * S)
+            Some(62 * S),
+            true
         ));
+    }
+
+    /// 3.4's event list: the requests refused in the last day, by credential
+    /// and reason, each with its count and the start of its spell; a day
+    /// later, none. A drop on a member whose connection names no user (the
+    /// sender segment not the broker's to pin), or whose segment is not a
+    /// credential's name, is counted and logged but kept by no day.
+    #[test]
+    fn a_credentials_refusals_in_the_last_day_are_kept_by_reason() {
+        const S: i64 = 1_000_000_000;
+        const H: i64 = 3_600 * S;
+        let t0 = 1_793_000_000 * S;
+        let forged = sent("day-test-1", "any");
+        count(Dropped::Reply, &forged, TAKE, Some(t0), true);
+        for _ in 0..3 {
+            count(Dropped::Reply, &forged, TAKE, Some(t0 + 30 * H), true);
+        }
+        count(
+            Dropped::Unparsed,
+            &forged,
+            TAKE,
+            Some(t0 + 30 * H + 7),
+            true,
+        );
+        count(
+            Dropped::Reply,
+            &sent("day-test-2", "any"),
+            TAKE,
+            Some(t0 + 30 * H),
+            false,
+        );
+        count(
+            Dropped::Reply,
+            &sent("Day_Test_3", "any"),
+            TAKE,
+            Some(t0 + 30 * H),
+            true,
+        );
+        let ours = |now: i64| -> Vec<Refusal> {
+            refused_in_the_last_day(now)
+                .into_iter()
+                .filter(|r| r.credential.starts_with("day-test") || r.credential.contains("Day"))
+                .collect()
+        };
+        let spell = t0 + 30 * H;
+        assert_eq!(
+            ours(t0 + 30 * H + 60 * S),
+            [
+                Refusal {
+                    credential: "day-test-1".into(),
+                    reason: "reply-subject".into(),
+                    count: 3,
+                    since_ns: spell,
+                },
+                Refusal {
+                    credential: "day-test-1".into(),
+                    reason: "subject".into(),
+                    count: 1,
+                    since_ns: spell,
+                },
+            ],
+            "the drop 30 hours before is out of the day, and began no spell that stands"
+        );
+        assert_eq!(dropped_from("day-test-2", Dropped::Reply), 1);
+        assert_eq!(dropped_from("Day_Test_3", Dropped::Reply), 1);
+        assert!(ours(t0 + 54 * H + 60 * S).is_empty(), "a day later, none");
+    }
+
+    /// The words a member's report says them with, and read back from them
+    /// after its other words: names, reasons' words, counts and times, and
+    /// nothing that is not one of those.
+    #[test]
+    fn a_reports_words_say_the_refusals_and_nothing_else() {
+        const S: i64 = 1_000_000_000;
+        let one = |credential: &str, reason: &str, count: u64| Refusal {
+            credential: credential.into(),
+            reason: reason.into(),
+            count,
+            since_ns: 1_793_000_000 * S,
+        };
+        let refusals = [
+            one("custody-test-1", "reply-subject", 10_000),
+            one("lake", "subject", 2),
+        ];
+        let words = said(&refusals).unwrap();
+        assert_eq!(
+            words,
+            format!(
+                "{REFUSED_IN_THE_LAST_DAY} custody-test-1 reply-subject 10000 since \
+                 2026-10-26T07:33:20Z; lake subject 2 since 2026-10-26T07:33:20Z"
+            )
+        );
+        let detail = format!("taking no write: waiting; {words}");
+        assert_eq!(refusals_said(&detail), refusals);
+        assert_eq!(said(&[]), None);
+        // Past the most it says, how many more, which reads as no pair.
+        let many: Vec<Refusal> = (0..SAID_AT_MOST + 3)
+            .map(|n| one(&format!("p-{n}"), "subject", 1))
+            .collect();
+        let words = said(&many).unwrap();
+        assert!(words.ends_with("; and 3 more"), "{words}");
+        assert_eq!(refusals_said(&words), many[..SAID_AT_MOST]);
+        // Words that are not a credential's name, a reason of the check's,
+        // a count or a time read as nothing.
+        for forged in [
+            "Evil{text} reply-subject 3 since 2026-10-26T07:33:20Z",
+            "custody-test-1 anything 3 since 2026-10-26T07:33:20Z",
+            "custody-test-1 subject many since 2026-10-26T07:33:20Z",
+            "custody-test-1 subject 0 since 2026-10-26T07:33:20Z",
+            "custody-test-1 subject 3 since yesterday",
+            "custody-test-1 subject 3 since 2026-10-26T07:33:20Z extra",
+        ] {
+            assert!(
+                refusals_said(&format!("{REFUSED_IN_THE_LAST_DAY} {forged}")).is_empty(),
+                "{forged}"
+            );
+        }
     }
 
     /// 3.4: a drop is counted in the process's telemetry by its reason and

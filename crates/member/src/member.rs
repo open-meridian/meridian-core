@@ -1892,7 +1892,9 @@ pub fn member_report(
         version: crate::VERSION.to_string(),
         schema_version: schema,
         health: state as i32,
-        detail: waiting,
+        // With the sender check's refusals of the last day after it, by
+        // credential (M5 3.4): said, never a health of its own.
+        detail: meridian_bus::sender::with_refusals(waiting, crate::now_ns()),
         started_at_ns,
         mode: said().mode(),
         zone: zone(),
