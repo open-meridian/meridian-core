@@ -47,7 +47,7 @@ fn seated_lake(tag: &str) -> (Scratch, Arc<PostgresStore>, String, Scratch) {
     (url, zero, dataset, record)
 }
 
-fn opener(record: &Scratch) -> Arc<meridian_lake::partition_moves::OpenRecord> {
+pub(super) fn opener(record: &Scratch) -> Arc<meridian_lake::partition_moves::OpenRecord> {
     let record = record.clone();
     Arc::new(move || {
         postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
@@ -56,7 +56,7 @@ fn opener(record: &Scratch) -> Arc<meridian_lake::partition_moves::OpenRecord> {
 
 /// The mover's seat as the record answers it: group 0's seat taken there,
 /// once, and answered at each ask.
-fn mover_of(record: &Scratch) -> Arc<assignment::Seated> {
+pub(super) fn mover_of(record: &Scratch) -> Arc<assignment::Seated> {
     taken_by(record, "lake-0")
 }
 
@@ -91,7 +91,7 @@ fn item(dataset: &str) -> Item {
     }
 }
 
-fn now(record: &Scratch, dataset: &str) -> Assigned {
+pub(super) fn now(record: &Scratch, dataset: &str) -> Assigned {
     let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
     assignment::now(&mut client, &item(dataset))
         .unwrap()
@@ -115,7 +115,7 @@ fn causes(record: &Scratch, dataset: &str) -> Vec<String> {
 }
 
 /// The lake's row of `dataset`: writer group, epoch, generation, state.
-fn range_row(url: &str, dataset: &str) -> (i32, i64, i32, String) {
+pub(super) fn range_row(url: &str, dataset: &str) -> (i32, i64, i32, String) {
     let row = postgres::Client::connect(url, postgres::NoTls)
         .unwrap()
         .query_one(
@@ -595,7 +595,7 @@ fn a_range_move_left_moving_after_its_source_let_go_to_a_group_past_the_count_is
 
 /// A record holding `writer_groups` groups' seats in the lake, with
 /// `partition` seeded at group `group`, database `database`.
-fn record_of(
+pub(super) fn record_of(
     tag: &str,
     partition: &str,
     writer_groups: u32,

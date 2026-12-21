@@ -6159,8 +6159,8 @@ fn raise(
         .iter()
         .filter(|row| groups.is_none_or(|groups| owned_in_row(groups, row)))
         .map(|row| {
-            // A range let go by a move holds no writer's epoch: compared at
-            // its generation's lowest, as its pointer epoch was.
+            // A range let go by a move is under no writer's epoch, whatever
+            // a take stamped it to: compared at its generation's lowest.
             let let_go = row.get::<_, &str>(4) == meridian_changes::moves::LET_GO;
             let epoch: i64 = if let_go { 0 } else { row.get(2) };
             (
@@ -6215,6 +6215,15 @@ fn raise(
                 "lake_writer_took_over",
                 &by.member,
             )?;
+            // Each let-go range the record gives this group in this
+            // database, stamped to its item's token, let go still
+            // (`stamp_let_go`: M2 4.1 step 2; DL 2026-12-20, rows 5h's
+            // questions, 3). Under the rows' locks taken above: an open
+            // or a reopen under a token before this take's (`open_under`,
+            // `reopen_let_go`) that comes after is refused at the row as
+            // fenced, and one that came first is open, and raised with
+            // the open ranges below.
+            meridian_changes::captured::stamp_let_go(tx, "lake_partition", "dataset", by, here)?;
             let held = owned
                 .iter()
                 .filter(|(dataset, _)| !above.iter().any(|(item, _)| item == dataset))
@@ -6267,7 +6276,7 @@ fn raise(
             &[&epoch, &generation],
         )?;
     }
-    // A range let go by a move is under no writer's epoch.
+    // A range let go by a move is not raised with the open ones.
     tx.execute(
         "UPDATE lake_partition SET epoch = $1, generation = $3
           WHERE dataset = ANY($2) AND state = 'open'",

@@ -4951,34 +4951,18 @@ fn raise(
                 &by.member,
             )?;
             // Each let-go head the record gives this group in this
-            // database, stamped to its item's token, its state unchanged,
-            // only where below (M2 4.1 step 2: every head, let-go included;
-            // 3.3: a take still raises its token, and it admits nothing; DL
-            // 2026-12-20, rows 5f's stopped questions, A). The items are
-            // the take's own answer (4.1 step 1), never the head's
-            // `writer_group`, which a copy names its target's before the
-            // record does. Under the heads' locks taken above: an open
-            // under a token before this take's (`open_under`) that comes
-            // after is refused at the head as fenced, and one that came
-            // first is open, and raised with the open heads here.
-            let (mut let_go, mut generations, mut epochs) = (Vec::new(), Vec::new(), Vec::new());
-            for held in &by.items {
-                if by.lives_elsewhere(&held.item, here) {
-                    continue;
-                }
-                let to = held.assigned.token.max(token);
-                let_go.push(held.item.clone());
-                generations.push(i32::try_from(to.generation).unwrap_or(i32::MAX));
-                epochs.push(i64::try_from(to.epoch).unwrap_or(i64::MAX));
-            }
-            tx.execute(
-                "UPDATE book_partition_head AS head
-                    SET generation = given.generation, epoch = given.epoch
-                   FROM unnest($1::text[], $2::integer[], $3::bigint[])
-                        AS given(partition, generation, epoch)
-                  WHERE head.partition = given.partition AND head.state = 'let-go'
-                    AND (head.generation, head.epoch) < (given.generation, given.epoch)",
-                &[&let_go, &generations, &epochs],
+            // database, stamped to its item's token, let go still
+            // (`stamp_let_go`: M2 4.1 step 2; DL 2026-12-20, rows 5f's
+            // stopped questions, A). Under the heads' locks taken above:
+            // an open under a token before this take's (`open_under`) that
+            // comes after is refused at the head as fenced, and one that
+            // came first is open, and raised with the open heads here.
+            meridian_changes::captured::stamp_let_go(
+                tx,
+                "book_partition_head",
+                "partition",
+                by,
+                here,
             )?;
             let Some(to) = meridian_changes::captured::raise_to_token(
                 tx,

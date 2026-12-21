@@ -61,7 +61,7 @@ fn b12_a_takeover_never_ends_a_session_of_another_database_holding_the_same_key(
     );
 }
 
-fn token(epoch: u64) -> meridian_changes::TookOver {
+pub(super) fn token(epoch: u64) -> meridian_changes::TookOver {
     meridian_changes::TookOver {
         token: Some(meridian_changes::token::Token {
             generation: 1,
@@ -733,7 +733,7 @@ fn two_lake_databases(
 
 /// `token(epoch)` with the group's datasets as a take answers them, each
 /// at its own token in the database the record names for it.
-fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
+pub(super) fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
     meridian_changes::TookOver {
         items: items
             .iter()
@@ -957,7 +957,10 @@ fn a_datasets_own_token_compares_equal_higher_and_by_generation() {
 }
 
 /// Each of `dataset`'s rows: (dataset, head, epoch, state).
-fn rows_held(admin: &mut postgres::Client, dataset: &str) -> Vec<(String, i64, i64, String)> {
+pub(super) fn rows_held(
+    admin: &mut postgres::Client,
+    dataset: &str,
+) -> Vec<(String, i64, i64, String)> {
     admin
         .query(
             "SELECT dataset, head, epoch, state FROM lake_partition
