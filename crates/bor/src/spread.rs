@@ -462,14 +462,8 @@ impl Spread {
         })
     }
 
-    /// The partition `account_id` is placed in, else its first.
-    fn partition_or_first(&self, account_id: &str) -> String {
-        self.partition_of(account_id)
-            .unwrap_or_else(|| crate::store::first_partition_of(account_id).to_string())
-    }
-
-    /// [`Self::partition_or_first`], refused where the record is wired and
-    /// does not answer on a miss ([`Self::placed_now`]).
+    /// The partition `account_id` is placed in, else its first; refused
+    /// where the record is wired and does not answer on a miss ([`Self::placed_now`]).
     fn placed_or_first(&self, account_id: &str) -> Result<String> {
         Ok(self
             .placed_now(account_id)?
@@ -592,10 +586,11 @@ impl Spread {
     }
 
     /// The store holding `account_id`'s partition: where it is placed, else
-    /// the database its first partition is in.
-    fn holding(&self, account_id: &str) -> &Arc<PostgresStore> {
-        let partition = self.partition_or_first(account_id);
-        self.held_from(account_id, self.database(self.of(&partition)))
+    /// the database its first partition is in. A record that does not answer
+    /// refuses, never taken for "not placed" (M2 section 5 rule 8).
+    fn holding(&self, account_id: &str) -> Result<&Arc<PostgresStore>> {
+        let partition = self.placed_or_first(account_id)?;
+        Ok(self.held_from(account_id, self.database(self.of(&partition))))
     }
 
     /// `placed`, the database `account_id`'s partition is read in, or the
@@ -635,7 +630,7 @@ impl Spread {
         read: impl Fn(&PostgresStore) -> Result<T>,
     ) -> Result<T> {
         if self.stores.len() == 1 {
-            return read(self.holding(account_id));
+            return read(self.home());
         }
         // Its partition moved since this member last read the writer
         // groups: by its heads, not the view, for this read alone.
@@ -871,7 +866,7 @@ impl Store for Spread {
         let Some((revision, within, clock)) = &self.rollout else {
             return Ok(None);
         };
-        let from = self.holding(account_id);
+        let from = self.holding(account_id)?;
         let to = self.database(self.of(target_partition));
         if Arc::ptr_eq(from, to) {
             return Ok(None);
@@ -895,7 +890,7 @@ impl Store for Spread {
         // close, and the copy compared there (step 3d; section 6.8). Its row
         // and projections wait for the open, so the account is in one
         // database until then.
-        let from = self.holding(account_id);
+        let from = self.holding(account_id)?;
         let to = self.database(self.of(target_partition));
         if Arc::ptr_eq(from, to) {
             return Ok(None);
@@ -947,9 +942,11 @@ impl Store for Spread {
     }
 
     fn writes(&self, account_id: &str) -> bool {
-        match self.partition_of(account_id) {
-            Some(partition) => self.groups.owns(&partition),
-            None => self.own().writes(account_id),
+        match self.placed_now(account_id) {
+            Ok(Some(partition)) => self.groups.owns(&partition),
+            Ok(None) => self.own().writes(account_id),
+            // The record silent: read through, refused naming it (rule 8).
+            Err(_) => false,
         }
     }
 
@@ -1067,6 +1064,10 @@ impl Store for Spread {
 
     fn partition_of(&self, account_id: &str) -> Option<String> {
         self.placed_now(account_id).ok().flatten()
+    }
+
+    fn partition_now(&self, account_id: &str) -> Result<Option<String>> {
+        self.placed_now(account_id)
     }
 
     fn journal(&self, account_id: &str) -> Result<Vec<crate::journal::Entry>> {

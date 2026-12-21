@@ -1222,3 +1222,24 @@ fn a_group_one_members_read_of_the_control_partition_is_made_with_the_record_sil
         other => panic!("the control partition read with the record silent: {other:?}"),
     }
 }
+
+/// Review rows PR 1 R1 F2 (M2 section 5 rule 8: a record that does not
+/// answer is "never taken for no row"; DL 2026-12-20, rows part 5 item 4):
+/// a booking's allocation to an account this member has not found yet,
+/// with the record silent, is refused before the booking is decided,
+/// naming the control database. Before, the silence was taken for "not
+/// placed", and the booking's pending marker recorded the allocation in
+/// partition "".
+#[test]
+fn a_bookings_allocation_with_the_record_silent_is_refused_never_placed_in_no_partition() {
+    let book = placing("bor_clearing_silent", true);
+    let account = account_for(&group_zeros());
+    let answered = format!(
+        "{:?}",
+        meridian_bor::booking_service::clearing_partitions(book.spread.as_ref(), [account.clone()])
+    );
+    assert!(
+        answered.starts_with("Err(") && answered.contains(CONTROL_SILENT),
+        "refused, naming the control database: {answered}"
+    );
+}

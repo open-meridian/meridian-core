@@ -974,6 +974,12 @@ pub trait Store: Send + Sync {
         None
     }
 
+    /// [`Self::partition_of`], refused where what it asks does not answer:
+    /// never taken for "not placed" (M2 section 5 rule 8; T12).
+    fn partition_now(&self, account_id: &str) -> Result<Option<String>> {
+        Ok(self.partition_of(account_id))
+    }
+
     /// An account's journal, in order.
     fn journal(&self, account_id: &str) -> Result<Vec<Entry>>;
 
