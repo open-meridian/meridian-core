@@ -9911,6 +9911,18 @@ async fn a_takeover_of_the_first_group_while_a_move_opens_for_it_leaves_the_head
 /// no seat does not move. Before the open ran through the record, the
 /// mover made it at its target group's own epoch with that group's row
 /// held: the takeover waited there, and raised the head with every other.
+///
+/// The world here is mixed (DL 2026-12-20, rows 5h's questions, 4): the
+/// open is under the record's token and the takeover holds no seat there,
+/// so the head ends below its group's row -- what a deployment whose
+/// writers all take their seats through the record never holds. This
+/// test is the lock order's, not the fence's: that a writer deposed by a
+/// take through the record is refused at such a head, and its successor
+/// opens it (M2 4.1 step 4, E1), is asserted by
+/// `moved_in::a_writer_deposed_between_its_seats_read_and_its_open_from_the_record_is_fenced_at_the_head`,
+/// `moved_in::a_writer_deposed_at_its_open_from_the_record_writes_nothing_after`,
+/// `moved_in::the_next_writer_opens_from_the_record_what_the_writer_it_deposed_could_not`
+/// and `a_takeover_of_the_first_group_while_a_move_opens_for_it_leaves_the_head_at_the_groups_epoch`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_takeover_at_one_group_while_a_later_groups_writer_opens_from_the_record_leaves_the_head_at_its_items_token(
 ) {
