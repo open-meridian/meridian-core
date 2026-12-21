@@ -196,6 +196,14 @@ fn placing(tag: &str, silent: bool) -> Placing {
     } else {
         opener(&record)
     };
+    placing_through(record, open)
+}
+
+/// [`Placing`] over `record`, its sessions on it made by `open`.
+fn placing_through(
+    record: Scratch,
+    open: Arc<meridian_bor::partition_moves::OpenRecord>,
+) -> Placing {
     let urls: Vec<Scratch> = (0..2)
         .map(|_| {
             let (url, migrated) = isolated();
@@ -1048,4 +1056,62 @@ fn with_the_record_wired_no_other_database_is_asked_where_an_account_is() {
         None,
         "the record holds no row of it: placed nowhere"
     );
+}
+
+/// DL 2026-12-20, rows part 5 item 4, Q4, and the CTO's red-first list's
+/// fourth (M2 2.3: the owner map "is a cache: a stale one costs a refusal
+/// and one more read, never a wrong write"; 4.5: "the record is read on a
+/// member's cache miss only, never per act"): an act on another group's
+/// partition, by a member whose view names the partition's owner, is
+/// handed on by that view -- the partition's row is not read from the
+/// record, and no head is asked. One session on the record is left: the
+/// account's row, which Q1 reads where this database holds none of it.
+/// Before, every such act also read its partition's owner from the record
+/// (falling back to every database's head): two sessions.
+#[test]
+fn a_handed_on_act_with_a_warm_view_reads_no_owner_from_the_record_and_asks_no_head() {
+    let record = record_of("bor_q4_warm", 2);
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted: Arc<meridian_bor::partition_moves::OpenRecord> = {
+        let open = opener(&record);
+        let opens = Arc::clone(&opens);
+        Arc::new(move || {
+            opens.fetch_add(1, Ordering::SeqCst);
+            open()
+        })
+    };
+    let book = placing_through(record, counted);
+    let one = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .find(|p| meridian_changes::groups::owner(p, 2) == 1)
+        .expect("group 1 owns a partition");
+    let account = account_for(&one);
+    let mut client = postgres::Client::connect(&book.record, postgres::NoTls).unwrap();
+    meridian_changes::account::place(&mut client, &account, &one).unwrap();
+    // The view warm: the owners read at the member's start, and the
+    // account found once, on its miss.
+    assert_eq!(
+        Store::partition_of(book.spread.as_ref(), &account).as_deref(),
+        Some(one.as_str()),
+        "found on its miss"
+    );
+    let heads = || {
+        (0..2)
+            .map(|d| book.spread.database(d).heads_asked())
+            .sum::<u64>()
+    };
+    let (opened, asked) = (opens.load(Ordering::SeqCst), heads());
+    match decided_in(&book, &account, "q4-warm") {
+        Err(refused) => assert!(
+            refused.starts_with("NotOwned") && refused.contains("group: 1"),
+            "handed on to group 1: {refused}"
+        ),
+        Ok(partition) => panic!("decided in {partition}, another group's partition"),
+    }
+    assert_eq!(
+        opens.load(Ordering::SeqCst) - opened,
+        1,
+        "one session on the record, the account's row's (Q1): the partition's owner is the view's"
+    );
+    assert_eq!(heads() - asked, 0, "head_asks stays 0");
 }

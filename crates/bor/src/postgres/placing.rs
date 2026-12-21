@@ -256,19 +256,28 @@ impl PostgresStore {
     }
 
     /// `partition`'s writer group as the record's row holds it (M2 2.3,
-    /// A11), where the record is wired and answers with a row of it; none
-    /// otherwise, for its heads to name it as before.
-    pub(crate) fn owner_in_record(&self, partition: &str) -> Option<u32> {
-        let placing = self.placing.get()?;
-        let mut client = (placing.open)().ok()?;
+    /// A11): `Some(None)` where the record holds no row of it; none where
+    /// no record is wired, for its heads to name it as before. A record
+    /// that does not answer refuses, to be asked again, naming the control
+    /// database: never answered from a database's head instead (DL
+    /// 2026-12-20, rows part 5 item 4, Q4; M2 section 5 rule 8; T12).
+    pub(crate) fn owner_in_record(&self, partition: &str) -> Result<Option<Option<u32>>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let unread = |words: String| {
+            StoreError::Unavailable(format!(
+                "partition {partition}'s writer group cannot be read: {words}: ask again"
+            ))
+        };
+        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
         let item = meridian_changes::assignment::Item {
             store: "bor".into(),
             item: partition.into(),
         };
-        meridian_changes::assignment::now(&mut client, &item)
-            .ok()
-            .flatten()
-            .map(|held| held.writer_group)
+        let held = meridian_changes::assignment::now(&mut client, &item)
+            .map_err(|failed| unread(silent_where_cancelled(failed.to_string())))?;
+        Ok(Some(held.map(|held| held.writer_group)))
     }
 
     /// Where this store last found `account_id`, from its cache alone.

@@ -3384,10 +3384,21 @@ impl PostgresStore {
         for _ in 0..MOVES_FOLLOWED {
             // Another writer group's partition: handed to its owner (step
             // 3d; section 6.7), never committed here.
-            if !self.groups.owns(&partition) {
-                // Its owner read again where this database holds its head
-                // (step 3d; ruled 2026-11-14): a move may have brought it
-                // to this group since this member last looked.
+            //
+            // With the record wired, the member's view is its cache of the
+            // partitions' owners (M2 2.3; DL 2026-12-20, rows part 5 item
+            // 4, Q4): the record's row of the partition is read only where
+            // the view holds no entry of it, or the act was handed here and
+            // the view names another group. A stale view costs a refusal
+            // and one more read, never a wrong write (3.3): the group it is
+            // handed to decides under the partition's lock.
+            let asks = !self.looks_up_in_record()
+                || self.groups.assigned(&partition).is_none()
+                || meridian_bus::owners::handed();
+            if asks && !self.groups.owns(&partition) {
+                // Its owner read again (step 3d; ruled 2026-11-14): a move
+                // may have brought it to this group since this member last
+                // looked.
                 self.read_owner(&partition)?;
             }
             if !self.groups.owns(&partition) {
@@ -6956,12 +6967,17 @@ impl PostgresStore {
         if !self.groups.several() {
             return Ok(false);
         }
-        // Where the record is wired and answers, its row names the owner
-        // (M2 2.3, A11): no database's head is read, so one that does not
-        // answer holds up no act it plays no part in (T9).
-        if let Some(group) = self.owner_in_record(partition) {
-            self.groups.assign(partition, Some(group));
-            return Ok(true);
+        // Where the record is wired, its row names the owner (M2 2.3, A11):
+        // no database's head is read, so one that does not answer holds up
+        // no act it plays no part in (T9). A record that does not answer
+        // refuses, naming the control database, and one holding no row of
+        // it leaves the view as it is: never a head read instead (DL
+        // 2026-12-20, rows part 5 item 4, Q4).
+        if let Some(named) = self.owner_in_record(partition)? {
+            if let Some(group) = named {
+                self.groups.assign(partition, Some(group));
+            }
+            return Ok(named.is_some());
         }
         // Where the book has several databases, the head furthest on names
         // it, as [`Self::read_owners_from`] reads every partition: a raised
