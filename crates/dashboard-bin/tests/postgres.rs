@@ -986,6 +986,8 @@ fn the_inbox_numbered_by_the_upgrade_reads_on_from_each_place() {
 
 #[path = "postgres_parts/inbox_rolling_21.rs"]
 mod inbox_rolling_21;
+#[path = "postgres_parts/prepared_told.rs"]
+mod prepared_told;
 
 /// What one read of a reader's place returned, by notice ID.
 fn read_ids(store: &tickets::InPostgres, subject: &str, reader: &str) -> Vec<String> {

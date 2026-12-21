@@ -83,7 +83,8 @@ fn a_store_settles_once_and_keeps_each_step() {
             &store::PENDING,
             PreparedCallState::Made as i32,
             &step(StepKind::Made),
-            &[]
+            &[],
+            None
         )
         .unwrap());
     // The first who settles it settles it for all.
@@ -93,7 +94,8 @@ fn a_store_settles_once_and_keeps_each_step() {
             &store::PENDING,
             PreparedCallState::Discarded as i32,
             &step(StepKind::Discarded),
-            &[]
+            &[],
+            None
         )
         .unwrap());
     let steps = store.steps(&kept.prepared_call_id).unwrap();
@@ -354,4 +356,196 @@ async fn whoever_was_told_of_a_change_is_told_it_settled_where_its_act_is_unknow
         ada.iter().any(|kind| kind == "withdrawn"),
         "one told of the sharing was not told it was withdrawn: {ada:?}"
     );
+}
+
+/// The prepared changes' store in memory where, as a change is settled,
+/// another settling of it commits first: Ben's sharing of it, telling Ada
+/// and Cy -- as a second replica's would, between this replica reading
+/// whom to tell and its own transaction.
+struct SharedMeanwhile {
+    inner: store::InMemory,
+    sharing: std::sync::Mutex<Option<(Step, Vec<store::PreparedNotice>)>>,
+}
+
+impl PreparedStore for SharedMeanwhile {
+    fn insert(
+        &self,
+        kept: &Kept,
+        step: &Step,
+        notices: &[store::PreparedNotice],
+    ) -> Result<(), String> {
+        self.inner.insert(kept, step, notices)
+    }
+    fn get(&self, id: &str) -> Result<Option<Kept>, String> {
+        self.inner.get(id)
+    }
+    fn pending(&self) -> Result<Vec<Kept>, String> {
+        self.inner.pending()
+    }
+    fn by_delegation(&self, delegation: &str, limit: usize) -> Result<Vec<Kept>, String> {
+        self.inner.by_delegation(delegation, limit)
+    }
+    fn by_preparer(&self, subject: &str, limit: usize) -> Result<Vec<Kept>, String> {
+        self.inner.by_preparer(subject, limit)
+    }
+    fn transition(
+        &self,
+        id: &str,
+        from: &[i32],
+        to: i32,
+        step: &Step,
+        notices: &[store::PreparedNotice],
+        told: Option<&store::Told>,
+    ) -> Result<bool, String> {
+        if let Some((shared, sharing)) = self.sharing.lock().unwrap().take() {
+            let to_shared = PreparedCallState::Shared as i32;
+            assert!(self.inner.transition(
+                id,
+                &store::PENDING,
+                to_shared,
+                &shared,
+                &sharing,
+                None
+            )?);
+        }
+        self.inner.transition(id, from, to, step, notices, told)
+    }
+    fn note_step(&self, step: &Step) -> Result<(), String> {
+        self.inner.note_step(step)
+    }
+    fn steps(&self, id: &str) -> Result<Vec<Step>, String> {
+        self.inner.steps(id)
+    }
+    fn notices(&self, subject: &str, limit: usize) -> Result<Vec<store::PreparedNotice>, String> {
+        self.inner.notices(subject, limit)
+    }
+    fn mark_notices_read(&self, subject: &str, ids: &[String]) -> Result<usize, String> {
+        self.inner.mark_notices_read(subject, ids)
+    }
+    fn sweep(&self, before_ns: i64) -> Result<usize, String> {
+        self.inner.sweep(before_ns)
+    }
+    fn levels(&self) -> Result<Vec<store::LevelRow>, String> {
+        self.inner.levels()
+    }
+    fn set_level(
+        &self,
+        act: &str,
+        scope: &str,
+        row: Option<&store::LevelRow>,
+        change: &store::LevelChange,
+    ) -> Result<(), String> {
+        self.inner.set_level(act, scope, row, change)
+    }
+    fn level_changes(&self, act: &str) -> Result<Vec<store::LevelChange>, String> {
+        self.inner.level_changes(act)
+    }
+    fn setting(&self, name: &str) -> Result<Option<String>, String> {
+        self.inner.setting(name)
+    }
+    fn set_setting(
+        &self,
+        name: &str,
+        value: &str,
+        change: &store::LevelChange,
+    ) -> Result<(), String> {
+        self.inner.set_setting(name, value, change)
+    }
+    fn own(
+        &self,
+        instance: &str,
+        subject: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        self.inner.own(instance, subject)
+    }
+    fn set_own(&self, changes: &[store::OwnChange]) -> Result<(), String> {
+        self.inner.set_own(changes)
+    }
+    fn own_changes(&self, subject: &str, instance: &str) -> Result<Vec<store::OwnChange>, String> {
+        self.inner.own_changes(subject, instance)
+    }
+}
+
+/// The fourth review of C1 part 3, G3: whom a change settled where its act
+/// is unknown is told is read in the settling's own transaction, once it
+/// wins, so a sharing committed after the settling began is not missed.
+/// Ben prepared a change on ops-1 through his agent and was told of it; it
+/// lapses on a replica that has not heard from ops-1 while Ben's sharing of
+/// it with Ada and Cy commits first. Ada and Cy are told it lapsed.
+#[tokio::test]
+async fn one_told_of_a_change_as_it_settles_is_told_it_settled_where_its_act_is_unknown() {
+    use crate::prepared::store::PreparedNotice;
+    use crate::tickets::tests::{ADA, BEN, CY, OPS};
+    let app = crate::tickets::tests::app();
+    let kept = Kept {
+        prepared_call_id: "PC-01JAD000000000000000000015".into(),
+        tool_name: "ops-1__confirm_break".into(),
+        instance: OPS.into(),
+        arguments_json: "{}".into(),
+        preparer_subject: BEN.into(),
+        preparer_name: "Ben Ito".into(),
+        through_delegation: "DLG-ben".into(),
+        client_name: "Claude".into(),
+        state: PreparedCallState::Prepared as i32,
+        prepared_at_ns: 1,
+        ..Kept::default()
+    };
+    let step = |kind| Step {
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind,
+        by_subject: BEN.into(),
+        through_delegation: String::new(),
+        client_name: String::new(),
+        at_ns: 1,
+        note: String::new(),
+    };
+    let notice = |subject: &str, kind: &str| PreparedNotice {
+        notice_id: format!("01G3{kind}{}", subject.len()),
+        subject: subject.to_string(),
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind: kind.into(),
+        by_subject: BEN.into(),
+        by_name: "Ben Ito".into(),
+        through_delegation: String::new(),
+        client_name: String::new(),
+        changed_ns: 1,
+        read: false,
+    };
+    let store = SharedMeanwhile {
+        inner: store::InMemory::default(),
+        sharing: std::sync::Mutex::new(Some((
+            step(StepKind::Shared),
+            vec![notice(ADA, "shared"), notice(CY, "shared")],
+        ))),
+    };
+    store
+        .insert(&kept, &step(StepKind::Prepared), &[notice(BEN, "prepared")])
+        .unwrap();
+    let prepared = Prepared::keeping(std::sync::Arc::new(store));
+    let lapser = person_caller("", "the dashboard", &[]);
+    assert!(prepared
+        .settle(
+            &app,
+            &kept,
+            PreparedCallState::Lapsed,
+            StepKind::Lapsed,
+            &lapser,
+            "past the lapse period of 7 days",
+            app.clock.now_ns()
+        )
+        .await
+        .unwrap());
+    for subject in [ADA, CY] {
+        let kinds: Vec<String> = prepared
+            .store()
+            .notices(subject, 50)
+            .unwrap()
+            .into_iter()
+            .map(|notice| notice.kind)
+            .collect();
+        assert!(
+            kinds.iter().any(|kind| kind == "lapsed"),
+            "{subject}, told of the change as it settled, was not told it lapsed: {kinds:?}"
+        );
+    }
 }

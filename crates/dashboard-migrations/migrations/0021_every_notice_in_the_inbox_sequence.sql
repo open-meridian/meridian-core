@@ -71,6 +71,11 @@ ALTER TABLE dashboard_inbox_cursor ADD COLUMN IF NOT EXISTS kinds_from bigint;
 CREATE INDEX IF NOT EXISTS dashboard_notice_unnumbered
     ON dashboard_notice (subject) WHERE inbox_seq IS NULL;
 
+-- Whoever was told of a prepared change, read as it settles on a copy that
+-- cannot tell who may make its act (the fourth review of C1 part 3, G3).
+CREATE INDEX IF NOT EXISTS dashboard_notice_by_prepared_call
+    ON dashboard_notice (prepared_call_id) WHERE prepared_call_id <> '';
+
 CREATE OR REPLACE FUNCTION dashboard_notice_takes_its_number() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN

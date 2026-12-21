@@ -147,7 +147,7 @@ impl Act {
 /// The prepared changes, the levels and a person's own settings.
 pub struct Prepared {
     store: Arc<dyn PreparedStore>,
-    minted: Mutex<(u64, u128)>,
+    minted: Arc<Mutex<(u64, u128)>>,
     /// The levels as last read, for code that cannot wait on the store.
     levels: std::sync::RwLock<Levels>,
 }
@@ -298,11 +298,58 @@ pub fn same_record(prepared: &Value, made: &Value) -> bool {
     }
 }
 
+/// [`Prepared::ulid`], from the last minted.
+fn mint(minted: &Mutex<(u64, u128)>, now_ns: i64) -> String {
+    use rand::RngCore;
+    let ms = (now_ns.max(0) / 1_000_000) as u64;
+    let mut minted = minted.lock().expect("ulid lock poisoned");
+    let random = if ms <= minted.0 {
+        minted.1 + 1
+    } else {
+        let mut bytes = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        u128::from_be_bytes(bytes) >> 49
+    };
+    let ms = ms.max(minted.0);
+    *minted = (ms, random);
+    let value: u128 = ((ms as u128) << 80) | (random & ((1u128 << 80) - 1));
+    (0..26)
+        .rev()
+        .map(|i| CROCKFORD[((value >> (i * 5)) & 31) as usize] as char)
+        .collect()
+}
+
+/// [`Prepared::notices`], each minted from `minted`.
+fn notices_to(
+    minted: &Mutex<(u64, u128)>,
+    to: &[String],
+    kept: &Kept,
+    kind: StepKind,
+    by: &Caller,
+    now_ns: i64,
+) -> Vec<PreparedNotice> {
+    to.iter()
+        .filter(|subject| **subject != by.subject || kind == StepKind::Prepared)
+        .map(|subject| PreparedNotice {
+            notice_id: mint(minted, now_ns),
+            subject: subject.clone(),
+            prepared_call_id: kept.prepared_call_id.clone(),
+            kind: kind.said().to_string(),
+            by_subject: by.subject.clone(),
+            by_name: by.display_name.clone(),
+            through_delegation: by.delegation_id.clone(),
+            client_name: by.client_name.clone(),
+            changed_ns: now_ns,
+            read: false,
+        })
+        .collect()
+}
+
 impl Prepared {
     pub fn keeping(store: Arc<dyn PreparedStore>) -> Self {
         Prepared {
             store,
-            minted: Mutex::new((0, 0)),
+            minted: Arc::default(),
             levels: std::sync::RwLock::new(Levels::default()),
         }
     }
@@ -310,23 +357,7 @@ impl Prepared {
     /// A ULID at the deployment's time, one more than the last within the
     /// same millisecond, so they sort as minted.
     pub fn ulid(&self, now_ns: i64) -> String {
-        use rand::RngCore;
-        let ms = (now_ns.max(0) / 1_000_000) as u64;
-        let mut minted = self.minted.lock().expect("ulid lock poisoned");
-        let random = if ms <= minted.0 {
-            minted.1 + 1
-        } else {
-            let mut bytes = [0u8; 16];
-            rand::rngs::OsRng.fill_bytes(&mut bytes);
-            u128::from_be_bytes(bytes) >> 49
-        };
-        let ms = ms.max(minted.0);
-        *minted = (ms, random);
-        let value: u128 = ((ms as u128) << 80) | (random & ((1u128 << 80) - 1));
-        (0..26)
-            .rev()
-            .map(|i| CROCKFORD[((value >> (i * 5)) & 31) as usize] as char)
-            .collect()
+        mint(&self.minted, now_ns)
     }
 
     /// Run store work off the async runtime.
@@ -626,21 +657,7 @@ impl Prepared {
         by: &Caller,
         now_ns: i64,
     ) -> Vec<PreparedNotice> {
-        to.iter()
-            .filter(|subject| **subject != by.subject || kind == StepKind::Prepared)
-            .map(|subject| PreparedNotice {
-                notice_id: self.ulid(now_ns),
-                subject: subject.clone(),
-                prepared_call_id: kept.prepared_call_id.clone(),
-                kind: kind.said().to_string(),
-                by_subject: by.subject.clone(),
-                by_name: by.display_name.clone(),
-                through_delegation: by.delegation_id.clone(),
-                client_name: by.client_name.clone(),
-                changed_ns: now_ns,
-                read: false,
-            })
-            .collect()
+        notices_to(&self.minted, to, kept, kind, by, now_ns)
     }
 
     /// Move it from pending to `to`, its step and notices with it: false
@@ -665,23 +682,34 @@ impl Prepared {
             .records
             .current(now_ns)
             .map_err(|stale| stale.to_string())?;
-        // Where this replica cannot tell who may make the act -- its plugin
-        // not heard here -- whoever was told of the change before is told
-        // it settled (the third review of C1 part 3, F6).
-        let mut audience = match resolve_kept(app, kept, &records).await {
+        let act = resolve_kept(app, kept, &records).await;
+        let mut audience = match &act {
             Some(act) => {
-                let eyes = self.eyes(app, &act, kept).await;
-                Self::shown_to(app, &records, &act, kept, eyes)
+                let eyes = self.eyes(app, act, kept).await;
+                Self::shown_to(app, &records, act, kept, eyes)
             }
-            None => {
-                let id = kept.prepared_call_id.clone();
-                self.blocking(move |store| store.told(&id)).await?
-            }
+            None => Vec::new(),
         };
         if !audience.contains(&kept.preparer_subject) {
             audience.push(kept.preparer_subject.clone());
         }
         let notices = self.notices(&audience, kept, kind, by, now_ns);
+        // Where this replica cannot tell who may make the act -- its plugin
+        // not heard here -- whoever was told of the change before is told
+        // it settled (the third review of C1 part 3, F6): read in the
+        // settling's own step once it wins, so one told meanwhile is told
+        // too (the fourth review, G3).
+        let told = act.is_none().then(|| {
+            let (minted, kept, by) = (Arc::clone(&self.minted), kept.clone(), by.clone());
+            move |told: &[String]| {
+                let to: Vec<String> = told
+                    .iter()
+                    .filter(|subject| !audience.contains(subject))
+                    .cloned()
+                    .collect();
+                notices_to(&minted, &to, &kept, kind, &by, now_ns)
+            }
+        });
         let step = Step {
             prepared_call_id: kept.prepared_call_id.clone(),
             kind,
@@ -693,7 +721,8 @@ impl Prepared {
         };
         let id = kept.prepared_call_id.clone();
         self.blocking(move |store| {
-            store.transition(&id, &store::PENDING, to as i32, &step, &notices)
+            let told = told.as_ref().map(|told| told as &store::Told);
+            store.transition(&id, &store::PENDING, to as i32, &step, &notices, told)
         })
         .await
     }
