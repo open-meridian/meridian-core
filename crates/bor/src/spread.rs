@@ -506,7 +506,7 @@ impl Spread {
             }
             return Ok(placed);
         }
-        // INTERIM(v32): every database is asked, the first first, for an account where no record is wired -- a writer with no Lease takes no seat, as in the tolerant profile with several writer groups and databases -- until such a writer takes its seat through the record (DL 2026-12-20, CTO batch 2026-12-20b, P1) and the record alone answers
+        // INTERIM(v32): every database is asked, the first first, for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
         Ok(self
             .stores
             .iter()
