@@ -62,13 +62,12 @@ thread_local! {
 /// on this thread found them, and whether each answered the range: from
 /// the look each read chose what it answers by, in its own transaction, so
 /// the snapshot its rows came from (step 3d; the review of 2026-11-23 of
-/// the lake's routing, findings 3, 5 and 6). For a lake over several
-/// databases ([`crate::spread::Spread`]), which holds what its databases
-/// answered together; with one, nothing is noted. A read made inside
-/// another's notes its own.
-///
-/// INTERIM(v32): gone when v32's ownership record says where a range is
-/// read.
+/// the lake's routing, findings 3, 5 and 6). The heads read in the
+/// answer's own snapshot (M2 section 5 rule 3): what a read routed by the
+/// ownership record is held to. For a lake over several databases
+/// ([`crate::spread::Spread`]), which holds what its databases answered
+/// together; with one, nothing is noted. A read made inside another's
+/// notes its own.
 pub(crate) fn standing_during<T>(read: impl FnOnce() -> T) -> (T, Vec<Standing>) {
     let outer = STANDING.with(|noted| noted.borrow_mut().replace(Vec::new()));
     let answer = read();

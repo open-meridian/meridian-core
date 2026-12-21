@@ -297,10 +297,7 @@ impl PostgresStore {
     /// a database only a move's pointer sent the read to holds it no
     /// longer. It commits nothing, so follows no timeline first.
     ///
-    /// INTERIM(v32): read before every read of a dataset over several
-    /// databases only because a member's view of the writer groups is read
-    /// on a timer; gone when v32's ownership record says where a range is
-    /// read.
+    /// INTERIM(v32): read before every read of a dataset over several databases where no ownership record is wired, a member's view of the writer groups read on a timer; gone when every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1)
     pub fn standing_of(&self, dataset: &str, bounded: bool) -> Result<Vec<Standing>> {
         let mut conn = if bounded {
             self.pool

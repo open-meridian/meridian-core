@@ -52,6 +52,52 @@ pub struct Spread {
     /// The take's databases that did not answer its raise (M2 E3): their
     /// datasets unserved, each raised again when a write is refused for one.
     unraised: meridian_changes::databases::Unraised,
+    /// The ownership record's map of the lake's items, where the record is
+    /// wired: listed at the first read, followed on a miss and on a read a
+    /// move went by (M2 2.3, the feed; section 5 rules 2 to 4).
+    owners: std::sync::Mutex<Owners>,
+}
+
+/// The lake's items as the ownership record's feed gives them (M2 2.3): a
+/// cache, kept by list-then-watch. A stale one costs a read made again,
+/// never an answer without a range's rows.
+#[derive(Default)]
+struct Owners {
+    follower: Option<meridian_changes::feed::Follower>,
+    /// The follower's items by name, made again whenever it lists them.
+    by_item: BTreeMap<String, meridian_changes::assignment::Assigned>,
+}
+
+impl Owners {
+    fn index(&mut self) {
+        self.by_item = self
+            .follower
+            .iter()
+            .flat_map(|follower| follower.items())
+            .map(|each| (each.item.clone(), each.assigned.clone()))
+            .collect();
+    }
+
+    /// `dataset`'s items: the dataset's own and each of its ranges'.
+    fn of(&self, dataset: &str) -> Vec<(String, meridian_changes::assignment::Assigned)> {
+        self.by_item
+            .range(dataset.to_string()..)
+            .take_while(|(item, _)| item.starts_with(dataset))
+            .filter(|(item, _)| crate::range::is_of(item, dataset))
+            .map(|(item, assigned)| (item.clone(), assigned.clone()))
+            .collect()
+    }
+}
+
+/// The record's store name for the lake's items.
+const LAKE: &str = "lake";
+
+/// Where one read goes by the ownership record's map ([`Spread::by_record`]):
+/// each dataset's databases, and each item routed, at the database the
+/// record names for it and the token it holds it under.
+struct Routed {
+    followed: BTreeMap<String, std::collections::BTreeSet<u32>>,
+    items: BTreeMap<String, (u32, meridian_changes::token::Token)>,
 }
 
 /// What the databases one read asked answered of its datasets' ranges,
@@ -146,6 +192,33 @@ impl Answered {
     }
 }
 
+impl Answered {
+    /// Whether each item a read went to by the ownership record's map was
+    /// open, in its read's own snapshot, in the database the record names
+    /// for it (M2 section 5 rules 3 and 4): a row let go there is a move
+    /// under way or gone by since the read was routed, and its rows were
+    /// not answered there. An item with no row there was never written.
+    fn under(&self, items: &BTreeMap<String, (u32, meridian_changes::token::Token)>) -> Result<()> {
+        let rows = self.0.borrow();
+        for (item, (database, _)) in items {
+            let Some(row) = rows
+                .iter()
+                .find(|row| row.database == *database && row.partition == *item)
+            else {
+                continue;
+            };
+            if !row.written && !row.closed {
+                return Err(StoreError::Unavailable(format!(
+                    "range {item} is let go in database {database}, where the ownership record \
+                     named it when the read was routed: a move of it under way or gone by under \
+                     the read: ask again"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A page of database 0's annotations read at once by a reconcile.
 const RECONCILE_PAGE: usize = 2_000;
 
@@ -162,6 +235,7 @@ impl Spread {
             groups,
             settled: Default::default(),
             unraised: Default::default(),
+            owners: Default::default(),
         }
     }
 
@@ -526,10 +600,11 @@ impl Spread {
     ///   review, finding 3). A reader's replicas share it with its own
     ///   stores, and one behind a move would write the owner before it.
     ///
-    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer;
-    /// gone when v32's ownership record says where a range is read, and a
-    /// read with `read_after` is never answered without a range a move
-    /// took elsewhere.
+    /// Where no ownership record is wired only: with one, the record's map
+    /// routes the read ([`Self::by_record`]) and no database is asked
+    /// where a range is.
+    ///
+    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, where no ownership record is wired; gone when every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1)
     fn follow_owners(&self, dataset: &str) -> Result<std::collections::BTreeSet<u32>> {
         let mut databases = self.homes(dataset);
         if self.stores.len() == 1 || dataset == meridian_changes::CONTROL {
@@ -592,29 +667,41 @@ impl Spread {
         Ok(databases)
     }
 
-    /// `read` of `datasets`, each in the databases it is followed to
-    /// ([`Self::follow_owners`]), refused UNAVAILABLE where what those
-    /// databases answered is not each range once (the review of
-    /// 2026-11-23, finding 1; of this routing, findings 3, 5 and 6). Each
-    /// database answers from its own snapshot the ranges its rows say are
-    /// read there, so a range let go between this read's routing and a
+    /// `read` of `datasets`, each in the databases its items are in, held
+    /// to what those databases answered: each range once, from the
+    /// snapshot its rows came from ([`Self::asked`], [`Answered::whole`]).
+    /// Each database answers from its own snapshot the ranges its rows say
+    /// are read there, so a range let go between this read's routing and a
     /// database's snapshot was answered by neither -- its rows from long
     /// before lost -- and one taken between two databases' snapshots, or
-    /// standing between a switch's two commits, by both. Each database
-    /// says, from that same snapshot, each range's row and whether it
-    /// answered it ([`Self::asked`]), and the read is held to them
-    /// together ([`Answered::whole`]): no second look, which another
-    /// snapshot again could not hold the rows to. Nothing is held back to
-    /// say so: a caller handed rows before the refusal drops them with it,
-    /// as on any failed read.
+    /// standing between a switch's two commits, by both.
     ///
-    /// INTERIM(v32): gone with [`Self::follow_owners`], when v32's
-    /// ownership record refuses a read a move went by or reads it again.
+    /// - **Where the ownership record is wired** ([`Self::by_record`]):
+    ///   routed by the record's map, and the items' heads read in each
+    ///   read's own snapshot (M2 section 5 rules 3 and 4). A read a move
+    ///   went by is discarded and, where `again`, made again once with a
+    ///   fresh map, then refused retryably. Never again where `again` is
+    ///   not said: a read handing its rows on as it goes has handed them.
+    /// - **Where it is not**: followed to its databases by every database's
+    ///   rows ([`Self::follow_owners`]) and refused UNAVAILABLE where what
+    ///   they answered is not each range once (the review of 2026-11-23,
+    ///   finding 1; of this routing, findings 3, 5 and 6): no second look,
+    ///   which another snapshot again could not hold the rows to.
+    ///
+    /// Nothing is held back to say so: a caller handed rows before a
+    /// refusal drops them with it, as on any failed read.
     fn standing<T>(
         &self,
         datasets: &[String],
-        read: impl FnOnce(&BTreeMap<String, std::collections::BTreeSet<u32>>, &Answered) -> Result<T>,
+        again: bool,
+        mut read: impl FnMut(&BTreeMap<String, std::collections::BTreeSet<u32>>, &Answered) -> Result<T>,
     ) -> Result<T> {
+        if self.stores.len() > 1 && datasets.iter().all(|d| d != meridian_changes::CONTROL) {
+            if let Some(open) = self.own().record_open() {
+                return self.by_record(&*open, datasets, again, read);
+            }
+        }
+        // INTERIM(v32): a read where no ownership record is wired -- a writer with no Lease takes no seat, and a reader is wired none -- is routed by every database's rows and refused, never read again, until every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1) and the record alone routes it
         let mut followed = BTreeMap::new();
         for dataset in datasets {
             if !followed.contains_key(dataset) {
@@ -635,13 +722,161 @@ impl Spread {
         Ok(answer)
     }
 
+    /// [`Self::standing`] where the ownership record is wired (M2 2.3, the
+    /// feed; section 5 rules 2 to 4): routed by the record's map, read on a
+    /// miss and kept, never by asking a database where a range is; each
+    /// item's head read in the read's own snapshot, in the database the
+    /// record named, and the answer given only where each is open there
+    /// and each range was answered once. Else discarded, and made again
+    /// once with the map followed to the record's last change where
+    /// `again`; refused retryably after that, or at once where not
+    /// `again`, the map followed for the next ask. A record that does not
+    /// answer refuses where the map must be read, naming the control
+    /// database (section 5 rule 8; 6.1; T12): reads go on under the map
+    /// held.
+    fn by_record<T>(
+        &self,
+        open: &crate::partition_moves::OpenRecord,
+        datasets: &[String],
+        again: bool,
+        mut read: impl FnMut(&BTreeMap<String, std::collections::BTreeSet<u32>>, &Answered) -> Result<T>,
+    ) -> Result<T> {
+        let mut fresh = false;
+        loop {
+            let routed = self.routed_by_record(open, datasets, fresh)?;
+            for dataset in routed.followed.keys() {
+                // What a test arms to move a range between the two (T7).
+                meridian_changes::moves::points::reached("lake.read.routed", dataset)
+                    .map_err(StoreError::Unavailable)?;
+            }
+            let answered = Answered::default();
+            let answer = read(&routed.followed, &answered)?;
+            match answered
+                .whole()
+                .and_then(|()| answered.under(&routed.items))
+            {
+                Ok(()) => return Ok(answer),
+                Err(_) if again && !fresh => fresh = true,
+                Err(crossed) => {
+                    if !fresh {
+                        // For the next ask: refused, it is not read again.
+                        let _ = self.owner_map(open, datasets, true);
+                    }
+                    return Err(crossed);
+                }
+            }
+        }
+    }
+
+    /// Where a read of `datasets` goes by the record's map, followed first
+    /// where `fresh`: each dataset to the databases the record names for
+    /// its items, and each item at its database and token. A dataset the
+    /// record holds no item of, the map followed, was never begun: its
+    /// owner's home answers it, empty. An item the record places in no
+    /// database is unserved, refused by name (M2 T22).
+    fn routed_by_record(
+        &self,
+        open: &crate::partition_moves::OpenRecord,
+        datasets: &[String],
+        fresh: bool,
+    ) -> Result<Routed> {
+        let mut routed = Routed {
+            followed: BTreeMap::new(),
+            items: BTreeMap::new(),
+        };
+        for (dataset, items) in self.owner_map(open, datasets, fresh)? {
+            let mut databases = std::collections::BTreeSet::new();
+            for (item, assigned) in items {
+                let Some(database) = assigned.database.filter(|d| *d < self.count()) else {
+                    return Err(StoreError::Unavailable(format!(
+                        "range {item} is in no database the ownership record names: ask again"
+                    )));
+                };
+                databases.insert(database);
+                routed.items.insert(item, (database, assigned.token));
+            }
+            if databases.is_empty() {
+                let home = meridian_changes::databases::of_group(
+                    self.groups.owner_by(&dataset, &dataset),
+                    self.count(),
+                );
+                databases.insert(home);
+            }
+            routed.followed.insert(dataset, databases);
+        }
+        Ok(routed)
+    }
+
+    /// `owners` followed to the record's last change, listed where it was
+    /// never read (M2 2.3, the feed: list-then-watch). A record that does
+    /// not answer refuses, naming the control database (T12); the map
+    /// held is kept as it was.
+    fn followed(owners: &mut Owners, open: &crate::partition_moves::OpenRecord) -> Result<()> {
+        let unread = |failed: String| {
+            StoreError::Unavailable(format!(
+                "where the lake's ranges are could not be read: {}: ask again",
+                meridian_changes::seat::silent_where_cancelled(failed)
+            ))
+        };
+        let mut client =
+            open().map_err(|failed| unread(meridian_changes::seat::silent(&failed)))?;
+        match owners.follower.as_mut() {
+            Some(follower) => {
+                follower.follow(&mut client).map_err(unread)?;
+            }
+            None => {
+                owners.follower = Some(
+                    meridian_changes::feed::Follower::list(&mut client, LAKE, None)
+                        .map_err(unread)?,
+                );
+            }
+        }
+        owners.index();
+        Ok(())
+    }
+
+    /// Each of `datasets`' items as the record's map holds them: listed at
+    /// the first ask, followed to the record's last change where `fresh`,
+    /// or where one of `datasets` has no item in it (a miss: placed since
+    /// the map was read, or never). A record that does not answer refuses,
+    /// naming the control database (T12); the map held is kept.
+    #[allow(clippy::type_complexity)]
+    fn owner_map(
+        &self,
+        open: &crate::partition_moves::OpenRecord,
+        datasets: &[String],
+        fresh: bool,
+    ) -> Result<
+        Vec<(
+            String,
+            Vec<(String, meridian_changes::assignment::Assigned)>,
+        )>,
+    > {
+        let mut owners = self.owners.lock().expect("owners poisoned");
+        let missed = |owners: &Owners| datasets.iter().any(|dataset| owners.of(dataset).is_empty());
+        if fresh || owners.follower.is_none() || missed(&owners) {
+            Self::followed(&mut owners, open)?;
+        }
+        let mut out: Vec<(
+            String,
+            Vec<(String, meridian_changes::assignment::Assigned)>,
+        )> = Vec::new();
+        for dataset in datasets {
+            if !out.iter().any(|(held, _)| held == dataset) {
+                out.push((dataset.clone(), owners.of(dataset)));
+            }
+        }
+        Ok(out)
+    }
+
     /// [`Self::standing`] for a read of one dataset, by its databases.
     fn standing_one<T>(
         &self,
         dataset: &str,
-        read: impl FnOnce(&std::collections::BTreeSet<u32>, &Answered) -> Result<T>,
+        again: bool,
+        mut read: impl FnMut(&std::collections::BTreeSet<u32>, &Answered) -> Result<T>,
     ) -> Result<T> {
-        self.standing(&[dataset.to_string()], |followed, answered| {
+        self.standing(&[dataset.to_string()], again, |followed, answered| {
             read(&followed[dataset], answered)
         })
     }
@@ -804,7 +1039,7 @@ impl Spread {
         query: &Query,
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
-        self.standing(&query.datasets, |followed, answered| {
+        self.standing(&query.datasets, false, |followed, answered| {
             self.read_routed(query, Self::runs(followed), answered, each)
         })
     }
@@ -1265,12 +1500,16 @@ impl Store for Spread {
     }
 
     fn read(&self, query: &Query) -> Result<Vec<Observation>> {
-        let mut out = Vec::new();
-        self.read_runs(query, &mut |row| {
-            out.push(row);
-            Ok(())
-        })?;
-        Ok(out)
+        // Collected before it is answered, so a read a move went by is made
+        // again whole ([`Self::standing`]).
+        self.standing(&query.datasets, true, |followed, answered| {
+            let mut out = Vec::new();
+            self.read_routed(query, Self::runs(followed), answered, &mut |row| {
+                out.push(row);
+                Ok(())
+            })?;
+            Ok(out)
+        })
     }
 
     fn read_each(
@@ -1471,7 +1710,7 @@ impl Store for Spread {
         after: u64,
         most: usize,
     ) -> Result<Vec<Observation>> {
-        self.standing_one(dataset, |databases, answered| {
+        self.standing_one(dataset, true, |databases, answered| {
             let mut out = Vec::new();
             for d in databases {
                 out.extend(self.asked(*d, answered, |store| {
@@ -1538,7 +1777,7 @@ impl Store for Spread {
         as_of_ns: i64,
         published_as_of_ns: i64,
     ) -> Result<Vec<Observation>> {
-        self.standing_one(dataset, |databases, answered| {
+        self.standing_one(dataset, true, |databases, answered| {
             let mut out = Vec::new();
             for d in databases {
                 out.extend(self.asked(*d, answered, |store| {
@@ -1556,7 +1795,7 @@ impl Store for Spread {
         as_of_ns: i64,
         each: &mut dyn FnMut(Observation) -> Result<()>,
     ) -> Result<()> {
-        self.standing_one(dataset, |databases, answered| {
+        self.standing_one(dataset, false, |databases, answered| {
             for d in databases {
                 self.asked(*d, answered, |store| {
                     store.read_dataset_each(dataset, data_type, as_of_ns, each)
@@ -1571,7 +1810,7 @@ impl Store for Spread {
         dataset: &str,
         data_type: DataType,
     ) -> Result<Vec<Observation>> {
-        self.standing_one(dataset, |databases, answered| {
+        self.standing_one(dataset, true, |databases, answered| {
             let mut out = Vec::new();
             for d in databases {
                 out.extend(self.asked(*d, answered, |store| {
@@ -1585,7 +1824,7 @@ impl Store for Spread {
     fn row_version(&self, dataset: &str, row_key: &str, version: u64) -> Result<Vec<Observation>> {
         // The key's range is in one of them; each is asked, so the answer
         // is held to what they all say of the dataset's ranges.
-        self.standing_one(dataset, |databases, answered| {
+        self.standing_one(dataset, true, |databases, answered| {
             let mut out = Vec::new();
             for d in databases {
                 let found = self.asked(*d, answered, |store| {
