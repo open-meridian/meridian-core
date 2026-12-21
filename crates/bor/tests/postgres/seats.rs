@@ -1195,6 +1195,87 @@ fn a_takeover_stamps_each_let_go_head_the_record_gives_it_here_to_its_items_toke
     );
 }
 
+/// The re-review of b496c411, finding 2 (and the review of 6ff9564e,
+/// finding 3), kept at the store for the open no record gives a token (DL
+/// 2026-12-20, rows 5h's questions, 4): a mover whose writer took no seat
+/// through the record opens a partition at its target group's own epoch
+/// here (`open_at`), read with that group's row held. Frozen there
+/// (`book.open.epoch`), it holds no takeover in the database past the
+/// open's bound: that group's takeover waits for the row with the control
+/// head held, another group's waits behind it for the control head, the
+/// database ends the open's session once it has been idle in its
+/// transaction for the bound, and both go on. The open then fails, and
+/// the head is as it was. The opener is frozen for eight seconds or until
+/// both takeovers have ended.
+#[test]
+fn an_open_at_its_groups_own_epoch_frozen_with_that_groups_row_held_holds_no_takeover_past_the_opens_bound(
+) {
+    use meridian_changes::moves::points;
+    const FROZEN: std::time::Duration = std::time::Duration::from_secs(8);
+    const PARTITION: &str = "P3";
+    let (url, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    let (ones, zeros, mover) = (
+        store_of(&url, 1, 2),
+        store_of(&url, 0, 2),
+        store_of(&url, 0, 2),
+    );
+    // Each group's epoch here: group 1's in its own row.
+    takes_over(&zeros)().expect("group 0's first takeover");
+    takes_over(&ones)().expect("group 1's first takeover");
+    let before = mover.tip(PARTITION).unwrap().expect("a head");
+    type Took = std::thread::JoinHandle<Result<u64, String>>;
+    type Frozen = Arc<std::sync::Mutex<Option<(Took, Took, std::time::Duration)>>>;
+    let frozen: Frozen = Default::default();
+    points::arm("book.open.epoch", PARTITION, {
+        let (frozen, url) = (Arc::clone(&frozen), url.to_string());
+        let (ones, zeros) = (Arc::clone(&ones), Arc::clone(&zeros));
+        Arc::new(move |_| {
+            // Group 1's takeover waits for its row, which the open holds.
+            let ones = std::thread::spawn(takes_over(&ones));
+            let waits = lock_waits(&url, |waits| waits >= 1 || ones.is_finished());
+            if waits < 1 || ones.is_finished() {
+                return Err("group 1's takeover did not wait for the open".into());
+            }
+            // Group 0's, behind it.
+            let began = std::time::Instant::now();
+            let zeros = std::thread::spawn(takes_over(&zeros));
+            while !(ones.is_finished() && zeros.is_finished()) && began.elapsed() < FROZEN {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            *frozen.lock().unwrap() = Some((ones, zeros, began.elapsed()));
+            Ok(())
+        })
+    });
+    let opened = mover.open_at(PARTITION, before.head, 1, &before.head_digest);
+    points::disarm("book.open.epoch", PARTITION);
+    let (ones_took, zeros_took, waited) = frozen
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the open was frozen with group 1's row held, and group 1's takeover waited");
+    let (ones_took, zeros_took) = (ones_took.join().unwrap(), zeros_took.join().unwrap());
+    // The open's bound, one second idle, and three quarters of a second
+    // for the two takeovers after it.
+    assert!(
+        waited < std::time::Duration::from_millis(1_750),
+        "group 0's takeover, behind group 1's, ended within the open's bound of a mover frozen \
+         at its open: {waited:?} ({zeros_took:?}, {ones_took:?})"
+    );
+    ones_took.expect("group 1's takeover");
+    zeros_took.expect("group 0's takeover");
+    assert!(
+        opened.is_err(),
+        "the open failed, its session ended: {opened:?}"
+    );
+    let after = mover.tip(PARTITION).unwrap().expect("a head");
+    assert_eq!(
+        (after.writer_group, after.let_go, after.head),
+        (before.writer_group, before.let_go, before.head),
+        "the head as it was: {after:?}"
+    );
+}
+
 /// Guard (M2 3.3: a token only grows): a let-go head held above the token
 /// the take answered for it -- the other side's fence at a later token --
 /// is never brought down by the takeover.

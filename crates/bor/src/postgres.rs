@@ -6625,6 +6625,11 @@ impl PostgresStore {
                     ],
                 )
                 .map_err(unavailable)?;
+            // The head written and held to the commit: what a takeover's
+            // raise, which takes every head, waits for, no longer than the
+            // bound above. A test freezes the open here.
+            meridian_changes::moves::points::reached("book.open.written", partition)
+                .map_err(StoreError::Unavailable)?;
             if opened == 0 && compared {
                 let held = tx
                     .query_opt(
