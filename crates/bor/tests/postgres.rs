@@ -9884,23 +9884,39 @@ async fn a_move_into_the_first_group_and_another_groups_takeover_where_it_opens_
 }
 
 /// The review of 6ff9564e, finding 2, group 0: a takeover of group 0
-/// while a move opens a partition for it is in order with the open on the
-/// control partition's head, which keeps group 0's epoch. The takeover
-/// waits there for the open, then reads the head it wrote and raises it.
-/// Without the control head taken first by the takeover, the two wait for
-/// each other, or the head is left at the epoch before the takeover.
+/// while a move opens a partition for it leaves the partition's head, and
+/// the control partition's, at the epoch the takeover raised. The takeover
+/// is a take of group 0's seat through the record by another member (M2
+/// 4.1), begun where the move's open has chosen its token: its raise
+/// stamps the head the move let go to the token the take answered, let go
+/// still, and the open that goes on after it is refused there as fenced
+/// (3.3; DL 2026-12-20, rows 5f's stopped questions, A). The member that
+/// took the seat then opens it from the record. Before, the raise passed
+/// over the let-go head, and the open after it left the head at the token
+/// before the takeover.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_takeover_of_the_first_group_while_a_move_opens_for_it_leaves_the_head_at_the_groups_epoch(
 ) {
     let h = blocking(two_databases);
-    let (took, tip, control) = a_move_into_the_first_group_with_a_takeover_at_its_open(&h, 0).await;
-    let took = took.expect("group 0's takeover in database 0");
+    let (took, tip, control, next, partition) =
+        moved_in::a_move_into_the_first_group_with_its_seat_taken_at_the_open(&h).await;
     assert_eq!(
         (tip.epoch, control),
         (took, took),
         "the head the move opened, and the control partition's, at the epoch the takeover raised"
     );
-    blocking(move || drop(h));
+    blocking(|| {
+        let opened = next.spread.database(0).open_from_record(&partition);
+        assert_eq!(moved_in::epoch_opened(&opened), Some(took), "{opened:?}");
+        let tip = heads_of(&h.urls, &partition).swap_remove(0);
+        assert_eq!(
+            (tip.let_go, tip.writer_group, tip.epoch),
+            (false, Some(0), took),
+            "opened in database 0 by the member that took the seat: {tip:?}"
+        );
+        assert!(tip.head > 0, "written before it moved: {tip:?}");
+    });
+    blocking(move || drop((next, h)));
 }
 
 /// The review of 6ff9564e, finding 2, one group: a takeover at one writer

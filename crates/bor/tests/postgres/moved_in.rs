@@ -8,10 +8,12 @@
 
 use super::*;
 use meridian_bor::partition_moves::{Asked, Ended};
+use meridian_bor::store::StoreError;
 use meridian_changes::assignment::{self, Assigned, Item};
 use meridian_changes::groups::Groups;
 use meridian_changes::moves::points;
 use meridian_changes::seat::Seat;
+use meridian_changes::token::Token;
 
 /// Sessions on `record`, by its text.
 fn opener(record: &str) -> Arc<meridian_bor::partition_moves::OpenRecord> {
@@ -286,4 +288,334 @@ async fn a_read_of_a_partition_moved_into_a_group_is_served_before_any_write_of_
     });
     assert!(!meridian_changes::fenced_seen(), "no writer fenced");
     blocking(move || drop(h));
+}
+
+// ---- A seat taken while its last holder opens from the record -------------
+// (M2 3.3, 4.1 steps 2 and 4; DL 2026-12-20, rows 5f's stopped questions, A)
+
+/// Another member of a writer group of `h`'s book, over its databases,
+/// each store wired to its record at the seat this member holds once it
+/// has taken it ([`Next::takes`]).
+pub(super) struct Next {
+    pub(super) spread: Arc<meridian_bor::spread::Spread>,
+    group: u32,
+    record: String,
+    held: Arc<std::sync::Mutex<Option<assignment::Mover>>>,
+}
+
+pub(super) fn next_member(h: &TwoDatabases, group: u32) -> Next {
+    let groups = Groups::new(group, 2).unwrap();
+    let held: Arc<std::sync::Mutex<Option<assignment::Mover>>> = Default::default();
+    let open = opener(&h.record);
+    let stores: Vec<Arc<PostgresStore>> = h
+        .urls
+        .iter()
+        .map(|url| {
+            let store = Arc::new(
+                PostgresStore::connect(url, 2)
+                    .unwrap()
+                    .with_groups(groups)
+                    .with_partitions(8),
+            );
+            let held = Arc::clone(&held);
+            store.places_through_record(
+                Arc::clone(&open),
+                Arc::new(move || held.lock().unwrap().clone()),
+            );
+            store
+        })
+        .collect();
+    Next {
+        spread: Arc::new(meridian_bor::spread::Spread::new(stores, groups)),
+        group,
+        record: h.record.to_string(),
+        held,
+    }
+}
+
+impl Next {
+    /// Its group's seat taken in the record from whoever holds it, and
+    /// its stores taken over by the take's answer, one raise in each
+    /// database the record names (M2 4.1 steps 1-2): the takeover.
+    pub(super) fn takes(&self) -> Result<meridian_changes::TookOver, String> {
+        let holder = format!("bor-{}-next", self.group);
+        let taken = meridian_changes::seat::take_items(
+            &*opener(&self.record),
+            &seat(self.group),
+            &holder,
+            "a test's next member",
+        )
+        .map_err(|not| format!("{not:?}"))?;
+        let by = meridian_changes::TookOver {
+            member: holder.clone(),
+            token: Some(taken.token),
+            items: taken.items,
+            ..meridian_changes::TookOver::unnamed("a test's next member took its group's seat")
+        };
+        *self.held.lock().unwrap() = Some(assignment::Mover {
+            holder,
+            seat: taken.token,
+        });
+        Store::take_over(self.spread.as_ref(), &by).map_err(|failed| format!("{failed:?}"))?;
+        Ok(by)
+    }
+}
+
+/// The token `by`'s take answered for `partition`.
+pub(super) fn token_in(by: &meridian_changes::TookOver, partition: &str) -> Token {
+    by.items
+        .iter()
+        .find(|held| held.item == partition)
+        .unwrap_or_else(|| panic!("the take answered no {partition}: {:?}", by.items))
+        .assigned
+        .token
+}
+
+/// `opened` as an epoch, where it opened.
+pub(super) fn epoch_opened(opened: &Result<Option<u64>, StoreError>) -> Option<u64> {
+    opened.as_ref().ok().copied().flatten()
+}
+
+/// A writer deposed between its seat's read and its open from the record.
+struct Deposed {
+    account: String,
+    /// The partition's row in the record before the seat was taken.
+    before: Assigned,
+    /// The next member's takeover, and the member.
+    by: meridian_changes::TookOver,
+    next: Arc<Next>,
+    /// What the deposed writer's open from the record answered.
+    opened: Result<Option<u64>, StoreError>,
+}
+
+/// `partition` of group 0's, written, moved to group 1 through the record
+/// and not opened; then group 1's member opens it from the record, and
+/// where its open has read its seat and chosen its token
+/// (`book.open.epoch`), another member of group 1 takes the group's seat
+/// and its stores over. The open goes on after the takeover.
+async fn deposed_at_its_open(h: &TwoDatabases, partition: &str, tag: &str) -> Deposed {
+    let accounts = accounts_in(tag, partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    blocking(|| {
+        let (ended, opens) = moved_counting_opens(h, partition, 1);
+        assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+        assert_eq!(opens, 0, "the mover opened group 1's partition");
+        let before = row_of(h, partition);
+        let next = Arc::new(next_member(h, 1));
+        type Took = Arc<std::sync::Mutex<Option<Result<meridian_changes::TookOver, String>>>>;
+        let took: Took = Default::default();
+        points::arm("book.open.epoch", partition, {
+            let (next, took) = (Arc::clone(&next), Arc::clone(&took));
+            Arc::new(move |_| {
+                *took.lock().unwrap() = Some(next.takes());
+                Ok(())
+            })
+        });
+        let opened = h.one.1.database(1).open_from_record(partition);
+        points::disarm("book.open.epoch", partition);
+        let by = took
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the open was reached")
+            .expect("group 1's seat taken by its next member");
+        Deposed {
+            account: accounts[0].clone(),
+            before,
+            by,
+            next,
+            opened,
+        }
+    })
+}
+
+/// R1 (M2 3.3, lower; 4.1 steps 2 and 4): a writer whose group's seat is
+/// taken between its read of the seat and its open of a partition moved
+/// into its group is refused at the head as fenced -- its token and the
+/// head's both said -- and the head stays let go, at the token the take
+/// answered for it. Before, the take's raise passed over a head let go:
+/// it stayed at the token before the take, and the deposed writer opened
+/// it there after its successor's raise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_writer_deposed_between_its_seats_read_and_its_open_from_the_record_is_fenced_at_the_head(
+) {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let d = deposed_at_its_open(&h, &partition, "ACC-5H-R1").await;
+    let taken = token_in(&d.by, &partition);
+    assert!(taken > d.before.token, "{taken:?} {:?}", d.before);
+    match &d.opened {
+        Err(StoreError::Fenced(fenced)) => assert_eq!(
+            (fenced.mine, fenced.head),
+            (d.before.token, taken),
+            "its own token, and the head's, which the take raised"
+        ),
+        other => panic!("the deposed writer's open was not refused as fenced: {other:?}"),
+    }
+    blocking(|| {
+        let tips = heads_of(&h.urls, &partition);
+        assert_eq!(
+            (tips[1].let_go, tips[1].epoch),
+            (true, taken.epoch),
+            "let go still, at the token the take answered: {tips:?}"
+        );
+    });
+    blocking(move || drop((d, h)));
+}
+
+/// R2: after R1, the deposed writer's next write of the partition is
+/// refused, and nothing is written. Before, it had opened the head at its
+/// own token after its successor's raise, and its write committed there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_writer_deposed_at_its_open_from_the_record_writes_nothing_after() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let d = deposed_at_its_open(&h, &partition, "ACC-5H-R2").await;
+    let taken = token_in(&d.by, &partition);
+    blocking(|| {
+        let held = heads_of(&h.urls, &partition)[1].held;
+        let written = seats::act_once(h.one.1.as_ref(), &d.account);
+        assert!(
+            written.is_err(),
+            "the deposed writer committed after its group's seat was taken"
+        );
+        let tips = heads_of(&h.urls, &partition);
+        assert_eq!(
+            (tips[1].held, tips[1].let_go, tips[1].epoch),
+            (held, true, taken.epoch),
+            "nothing written, and the head as the take left it: {tips:?}"
+        );
+    });
+    blocking(move || drop((d, h)));
+}
+
+/// R3: after R1, the next writer opens the partition from the record at
+/// the token its take answered, serves it and writes it. Before, the
+/// deposed writer had opened the head below that token, and the next
+/// writer's open found a head it could neither open nor take for its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_next_writer_opens_from_the_record_what_the_writer_it_deposed_could_not() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let d = deposed_at_its_open(&h, &partition, "ACC-5H-R3").await;
+    let taken = token_in(&d.by, &partition);
+    blocking(|| {
+        let next = d.next.spread.database(1);
+        let opened = next.open_from_record(&partition);
+        assert_eq!(
+            epoch_opened(&opened),
+            Some(taken.epoch),
+            "opened by the next writer under its take's token: {opened:?}"
+        );
+        let tips = heads_of(&h.urls, &partition);
+        assert_eq!(
+            (tips[1].let_go, tips[1].writer_group, tips[1].epoch),
+            (false, Some(1), taken.epoch),
+            "{tips:?}"
+        );
+        assert_eq!(next.serves(&partition), Ok(()));
+        seats::act_once(d.next.spread.as_ref(), &d.account).expect("written by the next writer");
+    });
+    blocking(move || drop((d, h)));
+}
+
+/// Guard, the other order: the writer opens from the record and commits,
+/// and then its group's seat is taken. The take's raise lifts the open
+/// head to the token it answered; the next writer reads the last commit of
+/// the writer it deposed; that writer's next commit is refused as fenced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_seat_taken_after_its_holder_opened_from_the_record_raises_the_open_head_and_reads_its_last_commit(
+) {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-5H-G1", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    blocking(|| {
+        let (ended, _) = moved_counting_opens(&h, &partition, 1);
+        assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+        let before = row_of(&h, &partition);
+        let opened = h.one.1.database(1).open_from_record(&partition);
+        assert_eq!(
+            epoch_opened(&opened),
+            Some(before.token.epoch),
+            "{opened:?}"
+        );
+        seats::act_once(h.one.1.as_ref(), &accounts[0]).expect("its last commit");
+        meridian_bus::read_after::begin_read();
+        let written = Store::journal(h.one.1.as_ref(), &accounts[0])
+            .unwrap()
+            .len();
+        let next = next_member(&h, 1);
+        let by = next
+            .takes()
+            .expect("group 1's seat taken by its next member");
+        let taken = token_in(&by, &partition);
+        assert!(taken > before.token, "{taken:?} {before:?}");
+        let tips = heads_of(&h.urls, &partition);
+        assert_eq!(
+            (tips[1].let_go, tips[1].epoch),
+            (false, taken.epoch),
+            "open, raised to the token the take answered: {tips:?}"
+        );
+        meridian_bus::read_after::begin_read();
+        let read = Store::journal(next.spread.as_ref(), &accounts[0])
+            .unwrap()
+            .len();
+        assert_eq!(read, written, "the deposed writer's last commit, read");
+        let refused = seats::act_once(h.one.1.as_ref(), &accounts[0])
+            .expect_err("the deposed writer's next commit");
+        assert!(matches!(refused, StoreError::Fenced(_)), "{refused}");
+        drop(next);
+    });
+    blocking(move || drop(h));
+}
+
+/// A partition of group 1's, written in database 1, moved to group 0 --
+/// the mover's own, which opens it -- with group 0's seat taken through
+/// the record by another member where the move's open in database 0 has
+/// chosen its token (`book.open.epoch`): the epoch the take answered, the
+/// partition's head and the control partition's epoch in database 0 after
+/// both, the member that took the seat, and the partition.
+pub(super) async fn a_move_into_the_first_group_with_its_seat_taken_at_the_open(
+    h: &TwoDatabases,
+) -> (u64, meridian_bor::postgres::Tip, u64, Arc<Next>, String) {
+    let partition = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .find(|p| meridian_changes::groups::owner(p, 2) == 1)
+        .unwrap();
+    let accounts = accounts_in("ACC-ORDER", &partition, 1, &h.one.0, h.one.1.as_ref()).await;
+    write_once(&h.one.0, &accounts[0], 1).await.unwrap();
+    blocking(|| {
+        let next = Arc::new(next_member(h, 0));
+        type Took = Arc<std::sync::Mutex<Option<Result<meridian_changes::TookOver, String>>>>;
+        let took: Took = Default::default();
+        points::arm("book.open.epoch", &partition, {
+            let (next, took) = (Arc::clone(&next), Arc::clone(&took));
+            Arc::new(move |_| {
+                *took.lock().unwrap() = Some(next.takes());
+                Ok(())
+            })
+        });
+        assert!(h.mover.begin(&partition));
+        let ended = h.mover.run(&partition, 0, &Asked::default());
+        points::disarm("book.open.epoch", &partition);
+        assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+        let by = took
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the open was reached")
+            .expect("group 0's seat taken by its next member");
+        let control: i64 = postgres::Client::connect(&h.urls[0], postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT epoch FROM book_partition_head WHERE partition = 'control'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        let tip = heads_of(&h.urls, &partition).swap_remove(0);
+        let took = by.token.expect("a take through the record").epoch;
+        (took, tip, control as u64, next, partition.clone())
+    })
 }

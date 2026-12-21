@@ -1153,3 +1153,102 @@ fn a_let_go_head_admits_nothing_at_an_equal_or_a_higher_token() {
         .iter()
         .all(|(_, _, epoch, state)| *epoch == 40 && state == "let-go"));
 }
+
+/// M2 4.1 step 2; 3.3 (DL 2026-12-20, rows 5f's stopped questions, A): a
+/// takeover through the record stamps each let-go head the record gives
+/// its group in this database to its item's token, let go still. One the
+/// record names in another database, and one the take answered nothing
+/// of, are left as they are. Before, the raise passed over every let-go
+/// head: it stayed below the take's token, and an open under a token
+/// before the take's was admitted after it.
+#[test]
+fn a_takeover_stamps_each_let_go_head_the_record_gives_it_here_to_its_items_token_and_opens_none() {
+    let (url, writer) = isolated();
+    writer.make_partitions(4).unwrap();
+    writer.adopt().unwrap();
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET state = 'let-go' WHERE partition IN ('P0', 'P1', 'P2')",
+            &[],
+        )
+        .unwrap();
+    let by = with_items_in(45, &[("P0", 0, 50), ("P1", 1, 50), ("P3", 0, 45)]);
+    assert_eq!(writer.take_over(&by).unwrap(), 45);
+    let heads: Vec<(String, i64, String)> = heads_held(&mut admin)
+        .into_iter()
+        .map(|(partition, _, epoch, state)| (partition, epoch, state))
+        .collect();
+    let said = |partition: &str, epoch: i64, state: &str| {
+        (partition.to_string(), epoch, state.to_string())
+    };
+    assert_eq!(
+        heads,
+        [
+            said("P0", 50, "let-go"),
+            said("P1", 41, "let-go"),
+            said("P2", 41, "let-go"),
+            said("P3", 45, "open"),
+        ],
+        "P0 the record gives it here; P1 it names elsewhere; P2 the take answered nothing of"
+    );
+}
+
+/// Guard (M2 3.3: a token only grows): a let-go head held above the token
+/// the take answered for it -- the other side's fence at a later token --
+/// is never brought down by the takeover.
+#[test]
+fn a_takeover_never_brings_down_a_let_go_head_held_above_its_items_token() {
+    let (url, writer) = isolated();
+    writer.make_partitions(2).unwrap();
+    writer.adopt().unwrap();
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET state = 'let-go', epoch = 60 WHERE partition = 'P0'",
+            &[],
+        )
+        .unwrap();
+    let by = with_items(50, &[("P0", 50), ("P1", 50)]);
+    assert_eq!(writer.take_over(&by).unwrap(), 50);
+    let heads: Vec<(i64, String)> = heads_held(&mut admin)
+        .into_iter()
+        .map(|(_, _, epoch, state)| (epoch, state))
+        .collect();
+    assert_eq!(
+        heads,
+        [(60, "let-go".to_string()), (50, "open".to_string())],
+        "P0 kept above the take's token, let go; P1 raised"
+    );
+}
+
+/// Guard: a takeover with no token (a sole member's, no seat through the
+/// record) mints its epoch and raises its open heads as
+/// before, and leaves a let-go head as it is.
+#[test]
+fn a_takeover_with_no_token_leaves_a_let_go_head_as_it_is() {
+    let (url, writer) = isolated();
+    writer.make_partitions(2).unwrap();
+    writer.adopt().unwrap();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET state = 'let-go' WHERE partition = 'P0'",
+            &[],
+        )
+        .unwrap();
+    let before = heads_held(&mut admin);
+    let raised = writer
+        .take_over(&meridian_changes::TookOver::unnamed("a test"))
+        .unwrap() as i64;
+    let after = heads_held(&mut admin);
+    assert_eq!(after[0], before[0], "the let-go head, as it was");
+    assert!(raised > before[0].2, "{raised} {before:?}");
+    assert_eq!(
+        (after[1].2, after[1].3.as_str()),
+        (raised, "open"),
+        "{after:?}"
+    );
+}
