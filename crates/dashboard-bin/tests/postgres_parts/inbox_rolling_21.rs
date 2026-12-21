@@ -413,12 +413,14 @@ fn a_read_does_not_wait_on_a_filing_that_moves_the_persons_head() {
     assert_eq!(read.unwrap(), ["01N1"]);
 }
 
-/// The re-review of C1 part 3's fixes, N8: migration 21 holds the places
-/// while it moves them. A read by the release before moves a place to the
-/// person's last number and has not committed when the migration starts:
-/// the migration waits for it, so it finds the place at the last and moves
-/// it past the notices it numbers, and that reader is shown none of them
-/// again.
+/// The re-review of C1 part 3's fixes, N8: migration 21 waits for a place
+/// the release before is moving. A read by the release before moves a place
+/// to the person's last number and has not committed when the migration
+/// starts: the migration waits for it -- its lock on the places, and the
+/// ALTER of the places after it, each wait -- and migrations run read
+/// committed, so it finds the place at the last and moves it past the
+/// notices it numbers, and that reader is shown none of them again. This
+/// guards that wait; it had no red (the fourth review of C1 part 3, G2).
 #[test]
 fn migration_21_waits_for_a_place_the_release_before_is_moving() {
     use std::time::{Duration, Instant};
