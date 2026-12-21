@@ -440,3 +440,110 @@ async fn a_notice_of_a_plugin_not_heard_is_not_shown_past_the_grace_to_one_holdi
     );
     assert_eq!(decided, 1);
 }
+
+/// The fourth review of C1 part 3, G1: a notice cut by the delegation's own
+/// scope is passed at once, as no later records can show it there, and
+/// does not hold the notices behind it for the margin. Cy's agent's
+/// delegation covers custody-1 alone; ops-1's latency episode is told to
+/// him at t and a change on custody-1 prepared through the delegation at
+/// t + 1 s, and the records are stamped t + 5 s: the change comes back now.
+#[tokio::test]
+async fn a_notice_beyond_a_delegations_own_scope_holds_nothing_behind_it() {
+    use crate::delegation::{Grant, Registration};
+    use crate::prepared::store::{Kept, PreparedNotice, Step, StepKind};
+    let app = app();
+    let now = app.clock.now_ns();
+    let covers = covering("custody-1", "write", &["AcG-A"]);
+    let client = app
+        .delegations
+        .register(
+            Registration {
+                name: "Claude".into(),
+                redirect_uris: vec!["http://127.0.0.1:53682/callback".into()],
+                software_id: String::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let delegation = app
+        .delegations
+        .grant(
+            Grant {
+                subject: CY.into(),
+                display_name: "Cy Ross".into(),
+                client_id: client.client_id,
+                covers: covers.clone(),
+                directory_groups: vec![],
+                expires_at_ns: now + 3_600_000_000_000,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let episode = crate::tickets::store::InboxNotice::Episode(crate::latency::notices::Notice {
+        notice_id: "01G1EPISODE000000000000000".into(),
+        subject: CY.into(),
+        plugin_instance_id: OPS.into(),
+        kind: "latency_breached".into(),
+        about: "ops-1's fills".into(),
+        changed_ns: now,
+    });
+    let kept = Kept {
+        prepared_call_id: "PC-01JAD000000000000000000014".into(),
+        tool_name: "custody-1__set_instruction".into(),
+        instance: "custody-1".into(),
+        arguments_json: "{}".into(),
+        preparer_subject: CY.into(),
+        preparer_name: "Cy Ross".into(),
+        through_delegation: delegation.id.clone(),
+        client_name: "Claude".into(),
+        state: meridian_pb::v1::PreparedCallState::Prepared as i32,
+        prepared_at_ns: now + 1_000_000_000,
+        ..Kept::default()
+    };
+    let step = Step {
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind: StepKind::Prepared,
+        by_subject: CY.into(),
+        through_delegation: delegation.id.clone(),
+        client_name: "Claude".into(),
+        at_ns: now + 1_000_000_000,
+        note: String::new(),
+    };
+    app.prepared.store().insert(&kept, &step, &[]).unwrap();
+    let prepared = crate::tickets::store::InboxNotice::Prepared(PreparedNotice {
+        notice_id: "01G1PREPARED00000000000000".into(),
+        subject: CY.into(),
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind: "prepared".into(),
+        by_subject: CY.into(),
+        by_name: "Cy Ross".into(),
+        through_delegation: delegation.id.clone(),
+        client_name: "Claude".into(),
+        changed_ns: now + 1_000_000_000,
+        read: false,
+    });
+    let records = records_knowing(&app, &[OPS, "custody-1"], 5_000_000_000);
+    let cy = through(CY, &covers);
+    let none = std::collections::BTreeMap::new();
+    let (read, decided) = inbox::shown(
+        &app,
+        &records,
+        &cy.reader(),
+        &delegation.id,
+        vec![episode, prepared],
+        &none,
+    )
+    .await;
+    assert_eq!(
+        read.prepared
+            .iter()
+            .map(|notice| notice.prepared_call_id.as_str())
+            .collect::<Vec<_>>(),
+        [kept.prepared_call_id.as_str()],
+        "a notice beyond the delegation's own scope held the one behind it for the margin"
+    );
+    assert_eq!(decided, 2);
+}
