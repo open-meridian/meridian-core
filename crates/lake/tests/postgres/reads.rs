@@ -335,3 +335,39 @@ fn a_read_under_both_of_whose_tries_its_ranges_owner_failed_over_is_refused_retr
     }
     assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
 }
+
+/// The lake's timer view a cache of the record's feed (M2 2.3; section 9,
+/// the view "read on a timer"): where the record is wired, a member's look
+/// at the writer groups follows the record's map and names each item's
+/// group as the record does, asking no lake database -- database 0, which
+/// held the range before its move, does not answer, and the look is made
+/// at once. Before, every database's rows were read, and the look waited
+/// on database 0.
+#[test]
+fn with_the_record_wired_the_timers_look_at_the_owners_follows_the_record_asking_no_lake_database()
+{
+    let (a, record, _mover, seated) = moved_away("lake-timer-feed");
+    let reader = Arc::new(reader(&a, opener(&record), &seated));
+    let groups = reader.own().groups();
+    assert_eq!(groups.assigned(&a.dataset), None, "a view never read");
+    let (release, locker) = super::moves::silenced(&a.urls[0]);
+    let (said, answered) = std::sync::mpsc::channel();
+    let looking = Arc::clone(&reader);
+    let look = std::thread::spawn(move || {
+        let _ = said.send(looking.read_owners_again().map_err(|f| format!("{f:?}")));
+    });
+    let got = answered.recv_timeout(std::time::Duration::from_secs(10));
+    drop(release);
+    locker.join().unwrap();
+    look.join().unwrap();
+    assert_eq!(
+        got.map_err(|_| "not made within 10 s: a lake database was asked".to_string()),
+        Ok(Ok(())),
+        "the look made from the record alone"
+    );
+    assert_eq!(
+        groups.assigned(&a.dataset),
+        Some(1),
+        "the record's group for it"
+    );
+}

@@ -1246,6 +1246,24 @@ impl Store for Spread {
             self.own().read_owners()?;
             return Ok(());
         }
+        // Where the ownership record is wired, the view is a cache of its
+        // feed (M2 2.3): the map followed to the record's last change, each
+        // item's group as the record names it, and no lake database asked.
+        if let Some(open) = self.own().record_open() {
+            let named: Vec<(String, u32)> = {
+                let mut owners = self.owners.lock().expect("owners poisoned");
+                Self::followed(&mut owners, &*open)?;
+                owners
+                    .by_item
+                    .iter()
+                    .map(|(item, assigned)| (item.clone(), assigned.writer_group))
+                    .collect()
+            };
+            for (item, group) in named {
+                self.groups.assign(&item, Some(group));
+            }
+            return Ok(());
+        }
         // Each range's group as its furthest row names it, a written row
         // before a move's pointer at the same head -- never the last
         // database read (the review's C4).
