@@ -485,8 +485,14 @@ impl Spread {
     /// partition's heads. The record holding no row of it, it is placed
     /// nowhere. A record that does not answer refuses, to be asked again,
     /// naming the control database: never taken for no row, nor answered
-    /// from another database's row (M2 section 5 rule 8; T12).
+    /// from another database's row (M2 section 5 rule 8; T12). The book's
+    /// own keys (`~control`, `~unplaced`) are where they start, never looked up.
     fn placed_now(&self, account_id: &str) -> Result<Option<String>> {
+        if !crate::store::is_account(account_id) {
+            return Ok(Some(
+                crate::store::first_partition_of(account_id).to_string(),
+            ));
+        }
         if self.own().looks_up_in_record() {
             if let Some(cached) = self
                 .stores
@@ -991,6 +997,9 @@ impl Store for Spread {
         //   reach;
         // - any other cause: not placed again, its act held for its open;
         // - no row: placed first.
+        if !crate::store::is_account(account_id) {
+            return Ok(false);
+        }
         if self.own().looks_up_in_record()
             && !self
                 .stores

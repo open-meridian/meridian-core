@@ -206,6 +206,15 @@ fn placing_through(
     record: Scratch,
     open: Arc<meridian_bor::partition_moves::OpenRecord>,
 ) -> Placing {
+    placing_as(record, open, Groups::new(0, 2).unwrap())
+}
+
+/// [`placing_through`], the member one of `groups`.
+fn placing_as(
+    record: Scratch,
+    open: Arc<meridian_bor::partition_moves::OpenRecord>,
+    groups: Groups,
+) -> Placing {
     let urls: Vec<Scratch> = (0..2)
         .map(|_| {
             let (url, migrated) = isolated();
@@ -213,7 +222,6 @@ fn placing_through(
             url
         })
         .collect();
-    let groups = Groups::new(0, 2).unwrap();
     let stores: Vec<Arc<PostgresStore>> = urls
         .iter()
         .map(|url| {
@@ -1116,4 +1124,101 @@ fn a_handed_on_act_with_a_warm_view_reads_no_owner_from_the_record_and_asks_no_h
         "one session on the record, the account's row's (Q1): the partition's owner is the view's"
     );
     assert_eq!(heads() - asked, 0, "head_asks stays 0");
+}
+
+// ---- Rows PR 1, review R1 F1 and F2: the book's own keys, and silence
+
+/// Sessions on `record`, each counted in `opens` as it is made.
+fn counted_opener(
+    record: &Scratch,
+    opens: &Arc<std::sync::atomic::AtomicUsize>,
+) -> Arc<meridian_bor::partition_moves::OpenRecord> {
+    let open = opener(record);
+    let opens = Arc::clone(opens);
+    Arc::new(move || {
+        opens.fetch_add(1, Ordering::SeqCst);
+        open()
+    })
+}
+
+/// Every session on the record refused, as a control database that does
+/// not answer.
+fn silent_opener() -> Arc<meridian_bor::partition_moves::OpenRecord> {
+    Arc::new(|| -> Result<postgres::Client, String> { Err("connection refused".to_string()) })
+}
+
+/// Review rows PR 1 R1 F1 (M2 4.5: the record is read "on a member's cache
+/// miss only, never per act ... off the act path"; 6.1 and T12: with the
+/// control database silent, commits and reads go on): the book's own keys
+/// -- the control partition's `~control` and the unplaced facts' `~unplaced`
+/// -- are no account's and the record holds no row of them, so they are
+/// read where they start and never looked up there. With the record silent
+/// the control partition's book is read, and neither needs placing. Before,
+/// every read of them looked the record up, found no row, kept nothing, and
+/// was refused naming the control database while it was silent.
+#[test]
+fn the_books_own_keys_are_read_with_the_record_silent() {
+    let book = placing_through(record_of("bor_keys_silent", 2), silent_opener());
+    for key in [
+        meridian_bor::store::CONTROL_ACCOUNT,
+        meridian_bor::store::NO_ACCOUNT,
+    ] {
+        assert!(
+            Store::book(book.spread.as_ref(), key).is_ok(),
+            "{key}'s book read with the record silent: {:?}",
+            Store::book(book.spread.as_ref(), key).err()
+        );
+        assert!(
+            !Store::placement_needed(book.spread.as_ref(), key).unwrap(),
+            "{key} is placed where it starts"
+        );
+        assert_eq!(
+            Store::partition_of(book.spread.as_ref(), key).as_deref(),
+            Some(meridian_bor::store::first_partition_of(key))
+        );
+    }
+}
+
+/// R1 F1, the counted half (M2 4.5, 2.1's pool budget, decision 41): reads,
+/// routes and placements of the book's own keys open no session on the
+/// record, however often they are made. Before, each opened one, found no
+/// row, and kept nothing: two control-database sessions an order act.
+#[test]
+fn the_books_own_keys_open_no_session_on_the_record() {
+    let record = record_of("bor_keys_counted", 2);
+    let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let open = counted_opener(&record, &opens);
+    let book = placing_through(record, open);
+    let key = meridian_bor::store::CONTROL_ACCOUNT;
+    for _ in 0..2 {
+        Store::book(book.spread.as_ref(), key).unwrap();
+        Store::writes(book.spread.as_ref(), key);
+        Store::writer_group_of(book.spread.as_ref(), key);
+        Store::placement_needed(book.spread.as_ref(), key).unwrap();
+    }
+    assert_eq!(
+        opens.load(Ordering::SeqCst),
+        0,
+        "no session on the record for the control partition's book"
+    );
+}
+
+/// R1 F1's interleaving (M2 6.1, T12: "commits continue" while the control
+/// database is silent): a member of writer group 1 of two reads the control
+/// partition before an order's create, release or amend-up
+/// (`kill_gate::read_control`). With the record silent it is read. Before,
+/// the read looked the record up, was refused, and the kill gate failed
+/// closed: every such act on groups 1 and up refused while the control
+/// database was silent.
+#[test]
+fn a_group_one_members_read_of_the_control_partition_is_made_with_the_record_silent() {
+    let book = placing_as(
+        record_of("bor_keys_gate", 2),
+        silent_opener(),
+        Groups::new(1, 2).unwrap(),
+    );
+    match meridian_bor::kill_gate::read_control(book.spread.as_ref()) {
+        meridian_bor::kill_gate::ControlRead::Read { .. } => {}
+        other => panic!("the control partition read with the record silent: {other:?}"),
+    }
 }
