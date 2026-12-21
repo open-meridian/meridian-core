@@ -1004,3 +1004,48 @@ fn a_miss_with_the_record_silent_is_refused_naming_the_control_database() {
         other => panic!("refused while the record is silent: {other:?}"),
     }
 }
+
+/// DL 2026-12-20, rows part 5 item 4, Q3 (M2 4.5: without an index, "a
+/// member that has never seen the account must probe databases, which
+/// rule 1 forbids"; section 9, T16): with the record wired, an account's
+/// partition is the record's row, read on a miss, and no other database
+/// is asked for one -- a stray row in another database names nothing,
+/// and an account the record holds no row of is placed nowhere. The
+/// no-record path keeps its probe, an interim of v32. Before, every database
+/// was asked, the first first, wherever the database of the record's
+/// partition held no row of the account.
+#[test]
+fn with_the_record_wired_no_other_database_is_asked_where_an_account_is() {
+    let book = placing("bor_q3_no_probe", false);
+    let (to, account) = a_later_group_zero();
+    let from = group_zero_but(&to);
+    let mut client = postgres::Client::connect(&book.record, postgres::NoTls).unwrap();
+    meridian_changes::account::place(&mut client, &account, &from).unwrap();
+    let holder = seat_of(&book.record, 0, 2)().expect("group 0's seat taken");
+    meridian_changes::account::move_to(&*opener(&book.record), &account, &from, &to, &holder)
+        .expect("switched in the record");
+    let one = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .find(|p| meridian_changes::groups::owner(p, 2) == 1)
+        .expect("group 1 owns a partition");
+    let stray = account_for(&one);
+    let mut other = postgres::Client::connect(&book.urls[1], postgres::NoTls).unwrap();
+    for held in [&account, &stray] {
+        other
+            .execute(
+                "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)",
+                &[held, &one],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        Store::partition_of(book.spread.as_ref(), &account).as_deref(),
+        Some(to.as_str()),
+        "the record's partition, not another database's row"
+    );
+    assert_eq!(
+        Store::partition_of(book.spread.as_ref(), &stray),
+        None,
+        "the record holds no row of it: placed nowhere"
+    );
+}

@@ -477,12 +477,15 @@ impl Spread {
     }
 
     /// Where `account_id` is placed (M2 4.5): as this member last found
-    /// it; else, where the record is wired, the row of the database the
-    /// record names for the partition its row holds it in, read on this
-    /// miss, no other database asked. A record that does not answer
-    /// refuses, to be asked again, naming the control database: never
-    /// taken for no row, nor answered from another database's row (M2
-    /// section 5 rule 8; T12).
+    /// it; else, where the record is wired, the partition the record's row
+    /// holds it in, read on this miss and kept: no database asked (DL
+    /// 2026-12-20, rows part 5 item 4, Q3). Its act there is decided by the record's
+    /// change cause where that partition's database holds no row of it
+    /// (Q1, [`PostgresStore`]'s `found`); a read there follows its
+    /// partition's heads. The record holding no row of it, it is placed
+    /// nowhere. A record that does not answer refuses, to be asked again,
+    /// naming the control database: never taken for no row, nor answered
+    /// from another database's row (M2 section 5 rule 8; T12).
     fn placed_now(&self, account_id: &str) -> Result<Option<String>> {
         if self.own().looks_up_in_record() {
             if let Some(cached) = self
@@ -492,27 +495,18 @@ impl Spread {
             {
                 return Ok(Some(cached));
             }
-            if let Some(Some(held)) = self.own().recorded_now(account_id)? {
-                // The database this member took that partition in with its
-                // seat, else its group's home by the view: one database
-                // asked, never every head read to find it ([`Self::of`]),
-                // which waits a pool's 30 s on a database out of reach.
-                let d = self
-                    .own()
-                    .placed_in(&held.partition)
-                    .filter(|d| *d < self.count())
-                    .unwrap_or_else(|| {
-                        meridian_changes::databases::of_group(
-                            self.groups.owner(&held.partition),
-                            self.count(),
-                        )
-                    });
-                if let Some(placed) = self.database(d).placement_held(account_id) {
-                    return Ok(Some(placed));
-                }
+            let placed = self
+                .own()
+                .recorded_now(account_id)?
+                .flatten()
+                .map(|held| held.partition);
+            // Kept, so the record is read on a miss only, never per act.
+            if let Some(partition) = &placed {
+                self.own().learn_placement(account_id, partition);
             }
+            return Ok(placed);
         }
-        // INTERIM(v32): every database is asked, the first first, for an account the record holds no row of, or names where that database holds none, until the record's row moves with the account (rows part 5b, `ownership_move_account`) and the record alone answers
+        // INTERIM(v32): every database is asked, the first first, for an account where no record is wired -- a writer with no Lease takes no seat, as in the tolerant profile with several writer groups and databases -- until such a writer takes its seat through the record (DL 2026-12-20, CTO batch 2026-12-20b, P1) and the record alone answers
         Ok(self
             .stores
             .iter()
@@ -985,6 +979,42 @@ impl Store for Spread {
     }
 
     fn placement_needed(&self, account_id: &str) -> Result<bool> {
+        // Where the record is wired and this member has not found it yet,
+        // the record's row decides (M2 4.5; DL 2026-12-20, rows part 5 item
+        // 4, Q1 and Q3):
+        // - a first placement: placed where the database the record names
+        //   for its partition holds its row; where that database holds
+        //   none, its writer stopped between the record's row and the
+        //   book's, and it is placed again, in the record's partition. One
+        //   database asked, never every head read to find it
+        //   ([`Self::of`]), which waits a pool's 30 s on a database out of
+        //   reach;
+        // - any other cause: not placed again, its act held for its open;
+        // - no row: placed first.
+        if self.own().looks_up_in_record()
+            && !self
+                .stores
+                .iter()
+                .any(|store| store.placement_cached(account_id).is_some())
+        {
+            return match self.own().recorded_now(account_id)?.flatten() {
+                Some(held) if held.placed_first() => {
+                    let d = held
+                        .database
+                        .or_else(|| self.own().placed_in(&held.partition))
+                        .filter(|d| *d < self.count())
+                        .unwrap_or_else(|| {
+                            meridian_changes::databases::of_group(
+                                self.groups.owner(&held.partition),
+                                self.count(),
+                            )
+                        });
+                    Ok(self.database(d).placement_held(account_id).is_none())
+                }
+                Some(_) => Ok(false),
+                None => self.own().placement_needed(account_id),
+            };
+        }
         if self.placed_now(account_id)?.is_some() {
             return Ok(false);
         }

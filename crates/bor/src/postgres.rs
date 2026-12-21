@@ -2376,9 +2376,9 @@ impl PostgresStore {
         }
         let others = self.other_databases();
         let Some(here) = here else {
-            // No row here. Where the record is wired and holds a row of
-            // it, the record decides, no other database asked (M2 4.5; DL
-            // 2026-12-20, rows part 5 item 4, Q1): another group's
+            // No row here. Where the record is wired, it decides, no other
+            // database asked (M2 4.5; DL 2026-12-20, rows part 5 item 4, Q1
+            // and Q3): another group's
             // partition is that group's to answer for -- it reads its own
             // rows, so a row the record has not moved yet costs one more
             // hand-on, never a wrong answer -- and one of this group's by
@@ -2386,7 +2386,7 @@ impl PostgresStore {
             if let Some(found) = self.found_in_record(account_id)? {
                 return Ok(found);
             }
-            // INTERIM(v32): every other database is asked for an account the record holds no row of, until the record's row moves with the account (rows part 5b, `ownership_move_account`) and the record alone answers
+            // INTERIM(v32): every other database is asked for an account where no record is wired -- a writer with no Lease takes no seat, as in the tolerant profile with several writer groups and databases -- until such a writer takes its seat through the record (DL 2026-12-20, CTO batch 2026-12-20b, P1) and the record alone answers
             let mut held = Vec::new();
             for other in &others {
                 if let Some(named) = other.account_row_asked(account_id)? {
