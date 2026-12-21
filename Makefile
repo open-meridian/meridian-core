@@ -4905,6 +4905,9 @@ SDK ?= ../meridian-python
 interop: network interop-image runtime-image
 	@test -d "$(SDK)" \
 		|| { echo "no SDK at $(SDK); set SDK=<path to meridian-python>" >&2; exit 1; }
+	@# A fresh test database: never one an earlier run left up, made by
+	@# another version, whose heads its conductor would refuse to adopt.
+	@$(COMPOSE_TEST) --profile interop down --remove-orphans >/dev/null 2>&1 || true
 	@$(COMPOSE_TEST) up -d postgres >/dev/null 2>&1
 	@$(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate
 	@# Every service runs the one runtime image, built (or, in CI, pulled) for
