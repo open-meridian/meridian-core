@@ -22,6 +22,11 @@
 --   by name where they differ or the server is in recovery (condition 1).
 --   The same compare for shard takes and first placements is a recorded
 --   follow-on, not made here.
+-- - `ownership_identity_answered()` (candidate): whether the record names
+--   the server's identity as answered, read as the record's owner: what a
+--   raiser reads beside the floor (it raises unless the floor lists the
+--   identity and the record names it, condition 2), and what a member told
+--   no floor waits on.
 -- - `ownership_raise_generation`, as 0038's, writing the identity from the
 --   server for the two 6.4 causes, and refused by name on a server in
 --   recovery for them. A restore's raise leaves it as it is: a restore to
@@ -224,4 +229,26 @@ $body$);
 END
 $do$;
 
+-- Whether the record names the identity of the server it runs on as the
+-- one its newest 6.4 raise answered (condition 2): what a raiser reads
+-- beside the floor, and what a member that does not raise waits on. False
+-- on a server in recovery, which has none.
+DO $do$
+BEGIN
+    EXECUTE
+        'CREATE FUNCTION ownership_identity_answered()
+         RETURNS boolean
+         LANGUAGE sql
+         STABLE
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+    SELECT coalesce(g.last_answered_identity <> '' AND g.last_answered_identity = ownership_database_identity(),
+                    false)
+      FROM ownership_generation g
+$body$);
+END
+$do$;
+
 REVOKE ALL ON FUNCTION ownership_database_identity() FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_identity_answered() FROM PUBLIC;

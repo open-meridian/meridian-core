@@ -87,6 +87,10 @@ pub trait ControlRecord: Send {
         &mut self,
         generation: u32,
     ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
+    /// Whether the record names the identity this raise answers as the one
+    /// its newest 6.4 raise answered, compared by the server (DL
+    /// 2026-12-21, condition 2).
+    fn names(&mut self) -> impl std::future::Future<Output = Result<bool, String>> + Send;
 }
 
 /// The record through a blocking client, each call on a session of its own
@@ -235,6 +239,11 @@ impl ControlRecord for Reconnecting {
         })
         .await
     }
+
+    async fn names(&mut self) -> Result<bool, String> {
+        self.off_runtime(meridian_changes::generation::identity_answered)
+            .await
+    }
 }
 
 /// How a member's raise ended.
@@ -261,6 +270,11 @@ pub enum Raised {
 /// identifier numbers its timelines from 1 again (review-b1-pr2-4a F2).
 /// An `Err` holds nothing and says why it waits: the API server
 /// ([`WAITING`]), the record, or a raise not settled.
+///
+/// The record names the identity it answered too, written by the server in
+/// the raise's transaction (DL 2026-12-21): the floor's entry alone answers
+/// nothing, and a raise the floor lists for an identity the record does not
+/// name -- one made before the record kept it -- is raised again, once.
 ///
 /// An identity never answered raises, the first one a deployment's members
 /// look at too (the coordinator and the CTO, 2026-12-13: fails safe; a lost
@@ -290,8 +304,14 @@ pub async fn raise_for_new_timeline(
             ));
         };
         let row = record.generation().await?;
+        // Answered only where the floor lists the identity and the record
+        // names it (DL 2026-12-21, condition 2): a record whose raise came
+        // before it kept the identity names none, and its members that
+        // raise nothing wait on it, so it is raised once more.
         if let Some(answered) = answered(&floor, identity, row) {
-            return Ok(Raised::Answered(answered));
+            if record.names().await? {
+                return Ok(Raised::Answered(answered));
+            }
         }
         // A raise the floor lists for this identity that the record does
         // not hold yet -- another member's in flight, or one that ended

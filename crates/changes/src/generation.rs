@@ -132,6 +132,20 @@ pub fn generation(client: &mut postgres::Client) -> Result<u32, String> {
     Ok(u32::try_from(held).unwrap_or_default())
 }
 
+/// Whether the record names the identity of the control database `client`
+/// is on as the one its newest 6.4 raise answered, compared by the server
+/// (`ownership_identity_answered()`; DL 2026-12-21, conditions 1 and 2):
+/// false where it names none or another, and on a server in recovery.
+pub fn identity_answered(client: &mut postgres::Client) -> Result<bool, String> {
+    const READ: &str =
+        "the read of the record's answered identity (SELECT ownership_identity_answered())";
+    let answered: Option<bool> = client
+        .query_one("SELECT ownership_identity_answered()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
+    answered.ok_or_else(|| format!("{READ}: the record holds no generation row"))
+}
+
 /// Whether a raise to `generation` landed: the row holds it or more, and a
 /// change row says the generation became it.
 ///

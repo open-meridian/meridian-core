@@ -958,3 +958,122 @@ fn a_take_whose_statement_on_the_record_times_out_is_refused_naming_the_control_
         .expect("re-taken from what it held, once the record answers");
     assert!(again > first, "{again:?} after {first:?}");
 }
+
+/// The record's answered identity set to `identity`, none where `None`: as
+/// a raise on another identity, or one made before the record kept it,
+/// leaves it.
+fn plant_named(url: &str, identity: Option<&str>) {
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE ownership_generation SET last_answered_identity = $1",
+            &[&identity],
+        )
+        .unwrap();
+}
+
+/// The floor's raises, newest last: each one's generation and cause.
+fn listed(floor: &Shared) -> Vec<(u64, String)> {
+    floor
+        .0
+         .0
+        .lock()
+        .unwrap()
+        .raises
+        .iter()
+        .map(|raise| {
+            (
+                raise["generation"].as_u64().unwrap(),
+                raise["cause"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// DL 2026-12-21, condition 2 (the CTO's red 6): the floor lists the
+/// identity and the record names none -- its raise came before the record
+/// kept the identity, the dev deployment's case at its upgrade. A raiser
+/// raises once more, and takes; the next raiser finds it answered. Before,
+/// the floor's entry alone answered it, the record named nothing, and a
+/// member that does not raise would wait for ever.
+#[test]
+fn a_floor_listing_the_identity_the_record_does_not_name_is_raised_once_more() {
+    let url = record_at("own_unnamed");
+    seeded(&url, "conductor", 1);
+    let floor = empty_floor();
+    let identity = Planted::at("7350000000000000001/00000002");
+    let a = conductor_seat(&url, &floor, &identity, "conductor-a");
+    let first = as_a_member(|| a.take("writer-a", "a start").map(|taken| taken.token)).unwrap();
+    assert_eq!(first.generation, 2);
+    plant_named(&url, None);
+
+    let b = conductor_seat(&url, &floor, &identity, "conductor-b");
+    let second = as_a_member(|| b.take("writer-b", "a start").map(|taken| taken.token)).unwrap();
+    assert_eq!(second.generation, 3, "raised once more");
+    assert_eq!(
+        listed(&floor),
+        vec![
+            (2, "control-first-identity".to_string()),
+            (3, "control-timeline".to_string())
+        ]
+    );
+
+    let c = conductor_seat(&url, &floor, &identity, "conductor-c");
+    let third = as_a_member(|| c.take("writer-c", "a start").map(|taken| taken.token)).unwrap();
+    assert_eq!(third.generation, 3, "answered: nothing raised again");
+    assert_eq!(listed(&floor).len(), 2);
+}
+
+/// The CTO's red 5: a 6.4 raise lost with its tail. The floor holds its
+/// generation; the record, on the next timeline, holds the generation
+/// before it and names the identity before it. A member that raises
+/// nothing is refused by the take's own compare and takes nothing; the
+/// raiser raises above the floor, and the member then takes.
+#[test]
+fn a_raise_lost_with_its_tail_holds_takes_until_the_raiser_raises_above_the_floor() {
+    let url = record_at("own_lost_tail");
+    seeded(&url, "conductor", 1);
+    let old = "7350000000000000009/00000001";
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .execute("UPDATE ownership_generation SET generation = 2", &[])
+        .unwrap();
+    plant_named(&url, Some(old));
+    let floor = empty_floor();
+    {
+        let mut held = floor.0 .0.lock().unwrap();
+        held.floor = 3;
+        held.raises = vec![
+            serde_json::json!({"generation": 2, "cause": "control-first-identity",
+                               "database_identity": old, "at": "t", "by": "x"}),
+            serde_json::json!({"generation": 3, "cause": "control-timeline",
+                               "database_identity": "7350000000000000009/00000002",
+                               "at": "t", "by": "x"}),
+        ];
+    }
+    let at = url.clone();
+    let waiter = Seats::through(
+        Seat {
+            store: "conductor".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+        Look::planted(|_| Ok(Raised::Answered(2)), |_| Ok("passed".into())),
+    );
+    let refused = as_a_member(|| waiter.take("waiter-a", "a start"))
+        .expect_err("the record names the identity before the tail's");
+    assert!(
+        refused.to_string().contains(&format!("names {old}")),
+        "{refused}"
+    );
+
+    let identity = Planted::at("7350000000000000001/00000003");
+    let raiser = conductor_seat(&url, &floor, &identity, "conductor-a");
+    let raised =
+        as_a_member(|| raiser.take("writer-a", "a start").map(|taken| taken.token)).unwrap();
+    assert_eq!(raised.generation, 4, "above the floor's 3");
+    let taken = as_a_member(|| waiter.take("waiter-a", "a start").map(|taken| taken.token))
+        .expect("the record names the server's identity now");
+    assert_eq!(taken.generation, 4);
+}
