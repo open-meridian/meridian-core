@@ -7,7 +7,7 @@ use meridian_dashboard_bin::prepared::store::{
 };
 use meridian_pb::v1::PreparedCallState;
 
-use super::{migrated, prepared_notice};
+use super::{database_now_ns, migrated, prepared_notice};
 
 /// A notice of the change, as `told` gives one.
 fn lapsed(told: &[String]) -> Vec<PreparedNotice> {
@@ -34,6 +34,9 @@ fn lapsed(told: &[String]) -> Vec<PreparedNotice> {
 fn one_told_while_a_settle_waits_for_the_row_is_told_it_settled() {
     let (url, database) = migrated("told_as_it_settles");
     let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    // Settled at the database's own time: it refuses one said to be long
+    // before (migration 17).
+    let now = database_now_ns(&mut raw);
     raw.execute(
         "INSERT INTO dashboard_prepared_call
              (prepared_call_id, tool_name, arguments_json, preparer_subject, state, prepared_at_ns)
@@ -70,7 +73,7 @@ fn one_told_while_a_settle_waits_for_the_row_is_told_it_settled() {
             by_subject: String::new(),
             through_delegation: String::new(),
             client_name: String::new(),
-            at_ns: 9,
+            at_ns: now,
             note: String::new(),
         };
         let told = lapsed;
