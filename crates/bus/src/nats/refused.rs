@@ -147,7 +147,10 @@ impl Refused {
     /// a server said of the one before it is not held against it (the third
     /// review of C1 part 3, F11). A refusal of the new one is counted as it
     /// is said. One that names no subject is kept: it is held against every
-    /// subscription.
+    /// subscription. Refusals are kept by subject, not by subscription: a
+    /// second subscription to the same subject, still refused, would read as
+    /// held once the subject is asked for again. No path holds two
+    /// subscriptions to one subject on a connection (the fourth review, G6).
     pub(super) fn subscribed_again(&self, subject: &str) {
         self.counted()
             .subjects
