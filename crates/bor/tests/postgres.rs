@@ -12884,10 +12884,19 @@ async fn a_write_between_a_cross_database_close_and_open_is_held_by_a_member_tha
 
 /// The same through two members that hand writes on (PR CI 45339243058):
 /// asked of either group's member between the close and the open, a write
-/// is answered once the account opens, handed on at most once each -- never
-/// passed back and forth between the groups, each by "the record", until
-/// the hand-ons' margins spent its caller's wait ("the caller's deadline
-/// left no time to hand it on").
+/// is answered once the account opens -- never passed back and forth
+/// between the groups, each by "the record", until the hand-ons' margins
+/// spent its caller's wait ("the caller's deadline left no time to hand it
+/// on"). Each write's way is the spec's (M5 5.5's move table: "let-go to
+/// switch: no writer, held by A", and "the switch commits: A answers each
+/// request it held 'not the owner', naming B; the asker re-sends once to
+/// B"; M2 4.2 step 5): the write asked of the group the account leaves is
+/// held there for the switch and handed to its new group once, [0]; the
+/// write asked of its new group goes to the record's group, is held there,
+/// and is handed back once after the switch, [1, 0] -- routing by the
+/// record, and the one re-send (DL 2026-12-20, the hand-on count in an
+/// account move's close-to-switch window). This test goes with the
+/// members' hand-on (M5 section 9, T5), replaced by T8 and T30.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_write_between_a_cross_database_close_and_open_is_answered_and_never_handed_back_and_forth(
 ) {
@@ -12951,13 +12960,19 @@ async fn a_write_between_a_cross_database_close_and_open_is_answered_and_never_h
         .await
         .unwrap()
         .expect("asked of the member of the group it left: written once it opens");
-    // Counted over the writes: the move's own hand-on, its open's, is
-    // the record's and no write's.
+    // Each write's way, over the writes alone: the move's own hand-on,
+    // its open's, is the record's and no write's. A member hands nothing
+    // to its own group, so a way's first group says which member was
+    // asked: [0] is the write asked of group 1's, [1, 0] the one asked of
+    // group 0's.
     let by_write = handed_by_message(SET_ACCOUNT_ATTRIBUTE);
+    let mut ways: Vec<&[u32]> = by_write.values().map(Vec::as_slice).collect();
+    ways.sort();
     assert_eq!(
-        by_write.values().map(Vec::len).sum::<usize>(),
-        1,
-        "the write asked of the group it left, handed on by the record once \
+        ways,
+        [&[0][..], &[1, 0][..]],
+        "the write asked of the group it left, handed to its new group once after the switch; \
+         the write asked of its new group, handed to the record's group and back once \
          (the groups each write was handed to, in order: {by_write:?})"
     );
     blocking(move || drop(h));
