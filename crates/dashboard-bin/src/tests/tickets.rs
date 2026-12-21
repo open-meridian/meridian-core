@@ -22,6 +22,8 @@ use crate::tickets::*;
 use meridian_access::person_access;
 use meridian_pb::v1::TicketNoteKind;
 
+/// What a read of the inbox decides, and what it holds.
+mod decided;
 /// The ticket rows over HTTP and their pages.
 mod pages;
 
@@ -719,20 +721,30 @@ async fn two_delegations_of_one_person_each_read_a_notice_once_and_marking_read_
     let mut second = first.clone();
     second.author.delegation_id = "DLG-second".into();
     for client in [&first, &second] {
-        let read = read_inbox(&app, &client.reader(), &client.author.delegation_id)
-            .await
-            .unwrap();
+        let read = read_inbox(
+            &app,
+            &records(),
+            &client.reader(),
+            &client.author.delegation_id,
+        )
+        .await
+        .unwrap()
+        .tickets;
         assert_eq!(read.len(), 1);
         assert_eq!(
             (read[0].0.kind.as_str(), read[0].0.ticket_id.as_str()),
             ("filed", id.as_str())
         );
-        assert!(
-            read_inbox(&app, &client.reader(), &client.author.delegation_id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(read_inbox(
+            &app,
+            &records(),
+            &client.reader(),
+            &client.author.delegation_id
+        )
+        .await
+        .unwrap()
+        .tickets
+        .is_empty());
     }
     let before = read(&app, &reader(ADA), &id).await.unwrap();
     assert_eq!(
@@ -743,8 +755,443 @@ async fn two_delegations_of_one_person_each_read_a_notice_once_and_marking_read_
     );
     assert_eq!(read(&app, &reader(ADA), &id).await.unwrap(), before);
     // Ben filed it and is told nothing of his own filing; Cy reaches none.
-    assert!(read_inbox(&app, &reader(BEN), "").await.unwrap().is_empty());
-    assert!(read_inbox(&app, &reader(CY), "").await.unwrap().is_empty());
+    assert!(read_inbox(&app, &records(), &reader(BEN), "")
+        .await
+        .unwrap()
+        .tickets
+        .is_empty());
+    assert!(read_inbox(&app, &records(), &reader(CY), "")
+        .await
+        .unwrap()
+        .tickets
+        .is_empty());
+}
+
+/// A ticket store that files `pending` -- a ticket and its notices -- just
+/// before it reads a reader's new notices: a ticket filed by another
+/// replica between the reader's look at the tickets and the read.
+struct FilesBeforeTheRead {
+    inner: crate::tickets::store::InMemory,
+    pending: std::sync::Mutex<Option<(Ticket, Vec<Notice>)>>,
+}
+
+impl crate::tickets::store::TicketStore for FilesBeforeTheRead {
+    fn insert(
+        &self,
+        ticket: &Ticket,
+        notices: &[Notice],
+    ) -> Result<crate::tickets::store::Inserted, String> {
+        self.inner.insert(ticket, notices)
+    }
+    fn fold(
+        &self,
+        ticket_id: &str,
+        seen: Option<(&str, bool, &[String])>,
+        now_ns: i64,
+    ) -> Result<i64, String> {
+        self.inner.fold(ticket_id, seen, now_ns)
+    }
+    fn by_key(&self, instance: &str, key: &str) -> Result<Vec<Ticket>, String> {
+        self.inner.by_key(instance, key)
+    }
+    fn ticket(&self, ticket_id: &str) -> Result<Option<Ticket>, String> {
+        self.inner.ticket(ticket_id)
+    }
+    fn tickets(&self) -> Result<Vec<Ticket>, String> {
+        self.inner.tickets()
+    }
+    fn tickets_before(&self, before: &str, limit: usize) -> Result<Vec<Ticket>, String> {
+        self.inner.tickets_before(before, limit)
+    }
+    fn tickets_named(&self, ticket_ids: &[String]) -> Result<Vec<Ticket>, String> {
+        self.inner.tickets_named(ticket_ids)
+    }
+    fn filed_since(&self, subject: &str, since_ns: i64) -> Result<usize, String> {
+        self.inner.filed_since(subject, since_ns)
+    }
+    fn add_note(&self, ticket_id: &str, note: &Note, notices: &[Notice]) -> Result<i32, String> {
+        self.inner.add_note(ticket_id, note, notices)
+    }
+    fn change(
+        &self,
+        ticket_id: &str,
+        against_notes: i32,
+        change: &Change,
+        note: &Note,
+        notices: &[Notice],
+    ) -> Result<bool, String> {
+        self.inner
+            .change(ticket_id, against_notes, change, note, notices)
+    }
+    fn notices(
+        &self,
+        subject: &str,
+        after: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, crate::tickets::store::InboxNotice)>, String> {
+        self.inner.notices(subject, after, limit)
+    }
+    fn latest_notices(&self, subject: &str, limit: usize) -> Result<Vec<Notice>, String> {
+        self.inner.latest_notices(subject, limit)
+    }
+    fn cursor(&self, subject: &str, reader: &str) -> Result<i64, String> {
+        self.inner.cursor(subject, reader)
+    }
+    fn advance(&self, subject: &str, reader: &str, to: i64, notice_id: &str) -> Result<(), String> {
+        self.inner.advance(subject, reader, to, notice_id)
+    }
+    fn read_page(
+        &self,
+        subject: &str,
+        reader: &str,
+        limit: usize,
+    ) -> Result<crate::tickets::store::InboxPage, String> {
+        if let Some((ticket, notices)) = self.pending.lock().unwrap().take() {
+            self.inner.insert(&ticket, &notices)?;
+        }
+        self.inner.read_page(subject, reader, limit)
+    }
+    fn pass(
+        &self,
+        subject: &str,
+        reader: &str,
+        from: crate::tickets::store::InboxPlace,
+        read: &[(i64, String)],
+        whole: bool,
+    ) -> Result<bool, String> {
+        self.inner.pass(subject, reader, from, read, whole)
+    }
+    fn mark_read(&self, subject: &str, ticket_ids: &[String]) -> Result<usize, String> {
+        self.inner.mark_read(subject, ticket_ids)
+    }
+    fn unread(&self, subject: &str) -> Result<Vec<Notice>, String> {
+        self.inner.unread(subject)
+    }
+    fn filed_by(&self, instance: &str, after: &str, limit: usize) -> Result<Vec<Ticket>, String> {
+        self.inner.filed_by(instance, after, limit)
+    }
+    fn sweep(&self, before_ns: i64) -> Result<usize, String> {
+        self.inner.sweep(before_ns)
+    }
+}
+
+/// The re-review of C1 part 3's fixes, N1: a ticket filed between a
+/// reader's look at the tickets it may see and the read of its new notices
+/// has its notice read, not cut and passed for good. Ben files on ops-1
+/// through another replica just before Ada's read; Ada, who may work it,
+/// reads its notice.
+#[tokio::test]
+async fn a_ticket_filed_while_the_inbox_is_read_is_not_passed_over() {
+    use crate::tickets::store::InboxNotice;
+    let elsewhere = app();
+    let id = filed(&elsewhere, &at_page(BEN), filing("Slow page", "", OPS)).await;
+    let (ticket, notices) = elsewhere
+        .tickets
+        .blocking(move |store| {
+            let ticket = store.ticket(&id)?.expect("filed");
+            let notices = store
+                .notices(ADA, 0, 50)?
+                .into_iter()
+                .filter_map(|(_, notice)| match notice {
+                    InboxNotice::Ticket(notice) => Some(notice),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            Ok((ticket, notices))
+        })
+        .await
+        .unwrap();
+    assert_eq!(notices.len(), 1, "Ada was told of the filing");
+    let store = FilesBeforeTheRead {
+        inner: crate::tickets::store::InMemory::default(),
+        pending: std::sync::Mutex::new(Some((ticket.clone(), notices))),
+    };
+    let here = app_as("dashboard-1", Arc::new(Tickets::keeping(Arc::new(store))));
+    let read = read_inbox(&here, &records(), &reader(ADA), "")
+        .await
+        .unwrap()
+        .tickets;
+    assert_eq!(
+        read.iter()
+            .map(|(notice, _)| notice.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        [ticket.ticket_id.as_str()],
+        "the notice of a ticket filed while the inbox was read was cut"
+    );
+}
+
+/// The re-review of C1 part 3's fixes, N7: a notice the reader's records
+/// would cut, filed after those records were read, holds the reader's place
+/// before it rather than passing it for good. Cy is granted ops-1 and told
+/// of Ben's filing through another copy of the dashboard; he reads through
+/// this one, whose records predate the grant: it does not pass the notice,
+/// and its read once it holds the grant returns it.
+#[tokio::test]
+async fn a_notice_newer_than_the_readers_records_is_held_not_passed() {
+    let elsewhere = app();
+    let id = filed(&elsewhere, &at_page(BEN), filing("Slow page", "", OPS)).await;
+    let ticket = elsewhere
+        .tickets
+        .blocking(move |store| store.ticket(&id))
+        .await
+        .unwrap()
+        .expect("filed");
+    let here = app();
+    let now = here.clock.now_ns();
+    let told = Notice {
+        notice_id: "01N7CY0000000000000000000A".into(),
+        subject: CY.into(),
+        ticket_id: ticket.ticket_id.clone(),
+        kind: "filed".into(),
+        author: ticket.filed_by.clone(),
+        changed_ns: now,
+        read: false,
+    };
+    // This copy's records, read before the grant.
+    let mut before = records();
+    before.read_at_ns = now - 1_000_000_000;
+    here.records.store(before.clone(), now);
+    let kept = ticket.clone();
+    here.tickets
+        .blocking(move |store| store.insert(&kept, &[told]).map(|_| ()))
+        .await
+        .unwrap();
+    let cy = |records: &meridian_domain::v1::AccessRecords| Reader {
+        subject: CY.into(),
+        access: person_access(records, CY, &[]),
+        through_delegation: false,
+    };
+    assert!(read_inbox(&here, &before, &cy(&before), "")
+        .await
+        .unwrap()
+        .tickets
+        .is_empty());
+    // The grant, read.
+    let mut granted = records();
+    granted
+        .permissions
+        .push(permission("P-6", "UG-cy", "AcG-A", "AG-ops-read"));
+    granted.read_at_ns = now + 1_000_000_000;
+    here.records.store(granted.clone(), now);
+    let read = read_inbox(&here, &granted, &cy(&granted), "")
+        .await
+        .unwrap()
+        .tickets;
+    assert_eq!(
+        read.iter()
+            .map(|(notice, _)| notice.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        [ticket.ticket_id.as_str()],
+        "a notice filed after the reader's records were read was passed for good"
+    );
+}
+
+/// The review of C1 part 3, R6: a notice of another kind than a ticket's
+/// reaches a reader only as access stands at the read. Ada writes on ops-1
+/// and administers nothing; her agent's delegation covers custody-1 alone.
+/// ops-1 is heard from, and declares its `confirm_break` an admin's act.
+/// A latency episode's notice on ops-1 and a prepared change's on ops-1
+/// are both decided and cut from her agent's read: neither reaches it.
+/// Dee, who administers ops-1, is told of the episode and shown the change,
+/// whose act she may make (the re-review of C1 part 3's fixes, N2); Ben's
+/// agent is shown its own prepared change (the third review of C1 part 3,
+/// F5).
+#[tokio::test]
+async fn a_delegation_reads_no_notice_of_another_kind_it_is_not_shown() {
+    use crate::prepared::store::{Kept, PreparedNotice, Step, StepKind};
+    use crate::tickets::store::InboxNotice;
+    let app = app();
+    app.health.hear(
+        OPS,
+        meridian_domain::v1::PluginReport {
+            plugin_instance_id: OPS.into(),
+            registered: true,
+            healthy: true,
+            declared_tools: vec![meridian_pb::v1::ToolDeclaration {
+                name: "confirm_break".into(),
+                levels: vec![meridian_access::AccessLevel::Admin as i32],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let mut records = records();
+    // Read well after every notice below was filed.
+    records.read_at_ns = 100_000_000_000;
+    records.known_plugins = [OPS, "custody-1"]
+        .iter()
+        .map(|instance| meridian_domain::v1::KnownPluginRoles {
+            plugin_instance_id: instance.to_string(),
+            roles: vec![],
+        })
+        .collect();
+    let kept = Kept {
+        prepared_call_id: "PC-01JAD000000000000000000001".into(),
+        tool_name: "ops-1__confirm_break".into(),
+        instance: OPS.into(),
+        arguments_json: "{}".into(),
+        preparer_subject: BEN.into(),
+        preparer_name: "Ben Ito".into(),
+        through_delegation: "DLG-ben".into(),
+        client_name: "Claude".into(),
+        state: meridian_pb::v1::PreparedCallState::Prepared as i32,
+        prepared_at_ns: 1,
+        ..Kept::default()
+    };
+    let step = Step {
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind: StepKind::Prepared,
+        by_subject: BEN.into(),
+        through_delegation: "DLG-ben".into(),
+        client_name: "Claude".into(),
+        at_ns: 1,
+        note: String::new(),
+    };
+    app.prepared.store().insert(&kept, &step, &[]).unwrap();
+    let notices = |subject: &str| {
+        vec![
+            InboxNotice::Episode(crate::latency::notices::Notice {
+                notice_id: "01L".into(),
+                subject: subject.into(),
+                plugin_instance_id: OPS.into(),
+                kind: "latency_breached".into(),
+                about: "ops-1 orders: p99 120 ms (ceiling 100 ms)".into(),
+                changed_ns: 1,
+            }),
+            InboxNotice::Prepared(PreparedNotice {
+                notice_id: "01P".into(),
+                subject: subject.into(),
+                prepared_call_id: kept.prepared_call_id.clone(),
+                kind: "prepared".into(),
+                by_subject: BEN.into(),
+                by_name: "Ben Ito".into(),
+                through_delegation: "DLG-ben".into(),
+                client_name: "Claude".into(),
+                changed_ns: 1,
+                read: false,
+            }),
+        ]
+    };
+    let none = std::collections::BTreeMap::new();
+    let ada = through(ADA, &covering("custody-1", "read", &["AcG-A"]));
+    let (read, decided) = inbox::shown(
+        &app,
+        &records,
+        &ada.reader(),
+        &ada.author.delegation_id,
+        notices(ADA),
+        &none,
+    )
+    .await;
+    assert_eq!(decided, 2, "both were decided, neither held");
+    assert!(
+        read.episodes.is_empty(),
+        "an episode her agent does not reach: {:?}",
+        read.episodes
+    );
+    assert!(
+        read.prepared.is_empty(),
+        "a change her agent may not make: {:?}",
+        read.prepared
+    );
+    let (dee, _) = inbox::shown(&app, &records, &reader(DEE), "", notices(DEE), &none).await;
+    assert_eq!(
+        dee.episodes.len(),
+        1,
+        "an ops-1 admin is told of the episode"
+    );
+    assert_eq!(
+        dee.prepared.len(),
+        1,
+        "one who may make the act is shown the change"
+    );
+    let ben = through(BEN, &covering(OPS, "read", &["AcG-B"]));
+    let (ben, _) = inbox::shown(
+        &app,
+        &records,
+        &ben.reader(),
+        "DLG-ben",
+        notices(BEN),
+        &none,
+    )
+    .await;
+    assert_eq!(ben.prepared.len(), 1, "his agent's own");
+    assert!(ben.episodes.is_empty(), "Ben administers nothing");
+}
+
+/// The re-review of C1 part 3's fixes, N2: whoever is told of a prepared
+/// change stays shown its notices while they may make its act now, as
+/// access stands, settled or not. Ben's agent prepared a change on ops-1
+/// and Ben shared it; Dee made it. Ada, who writes on ops-1 and so was told
+/// of the sharing, reads that it was made.
+#[tokio::test]
+async fn one_told_of_a_shared_change_reads_that_it_was_made() {
+    use crate::prepared::store::{Kept, PreparedNotice, Step, StepKind};
+    use crate::tickets::store::InboxNotice;
+    let app = app();
+    app.health.hear(
+        OPS,
+        meridian_domain::v1::PluginReport {
+            plugin_instance_id: OPS.into(),
+            registered: true,
+            healthy: true,
+            declared_tools: vec![meridian_pb::v1::ToolDeclaration {
+                name: "confirm_break".into(),
+                levels: vec![meridian_access::AccessLevel::Write as i32],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    let mut records = records();
+    // Read after the notice below was filed.
+    records.read_at_ns = 2;
+    let kept = Kept {
+        prepared_call_id: "PC-01JAD000000000000000000002".into(),
+        tool_name: "ops-1__confirm_break".into(),
+        instance: OPS.into(),
+        arguments_json: "{}".into(),
+        preparer_subject: BEN.into(),
+        preparer_name: "Ben Ito".into(),
+        through_delegation: "DLG-ben".into(),
+        client_name: "Claude".into(),
+        state: meridian_pb::v1::PreparedCallState::Made as i32,
+        prepared_at_ns: 1,
+        ..Kept::default()
+    };
+    let step = Step {
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind: StepKind::Prepared,
+        by_subject: BEN.into(),
+        through_delegation: "DLG-ben".into(),
+        client_name: "Claude".into(),
+        at_ns: 1,
+        note: String::new(),
+    };
+    app.prepared.store().insert(&kept, &step, &[]).unwrap();
+    let made = InboxNotice::Prepared(PreparedNotice {
+        notice_id: "01M".into(),
+        subject: ADA.into(),
+        prepared_call_id: kept.prepared_call_id.clone(),
+        kind: "made".into(),
+        by_subject: DEE.into(),
+        by_name: "Dee Admin".into(),
+        through_delegation: String::new(),
+        client_name: String::new(),
+        changed_ns: 1,
+        read: false,
+    });
+    let none = std::collections::BTreeMap::new();
+    let (ada, decided) = inbox::shown(&app, &records, &reader(ADA), "", vec![made], &none).await;
+    assert_eq!(
+        ada.prepared
+            .iter()
+            .map(|notice| notice.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["made"],
+        "one told of the sharing was not told it was made"
+    );
+    assert_eq!(decided, 1);
 }
 
 /// A notice minted before another but kept after it -- its transaction
@@ -756,7 +1203,10 @@ async fn a_notice_kept_after_a_later_minted_one_is_still_read() {
     let id = filed(&app, &at_page(BEN), filing("Slow page", "", OPS)).await;
     let ada = through(ADA, &covering(OPS, "write", &["AcG-A"]));
     let place = ada.author.delegation_id.clone();
-    let first = read_inbox(&app, &ada.reader(), &place).await.unwrap();
+    let first = read_inbox(&app, &records(), &ada.reader(), &place)
+        .await
+        .unwrap()
+        .tickets;
     assert_eq!(first.len(), 1);
     // Minted before the filing's notice, kept only now.
     let late = Notice {
@@ -780,7 +1230,10 @@ async fn a_notice_kept_after_a_later_minted_one_is_still_read() {
         .blocking(move |store| store.add_note(&on, &note, &[late]))
         .await
         .unwrap();
-    let then = read_inbox(&app, &ada.reader(), &place).await.unwrap();
+    let then = read_inbox(&app, &records(), &ada.reader(), &place)
+        .await
+        .unwrap()
+        .tickets;
     assert_eq!(
         then.iter()
             .map(|(n, _)| n.kind.as_str())
@@ -788,9 +1241,10 @@ async fn a_notice_kept_after_a_later_minted_one_is_still_read() {
         ["noted"],
         "the notice kept late is read"
     );
-    assert!(read_inbox(&app, &ada.reader(), &place)
+    assert!(read_inbox(&app, &records(), &ada.reader(), &place)
         .await
         .unwrap()
+        .tickets
         .is_empty());
 }
 

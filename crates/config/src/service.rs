@@ -219,6 +219,31 @@ pub const SEND_DIAGNOSTIC_BUNDLE: &str = "platform.config.command.send-diagnosti
 pub const SET_PLUGIN_SETTINGS: &str = "platform.config.command.set-plugin-settings";
 pub const PLUGIN_CONFIGURATION: &str = "platform.config.query.read-plugin-configuration";
 pub const PLUGIN_CONFIGURATION_CHANGED: &str = "platform.config.event.plugin-configuration-changed";
+/// That the access records may have changed (contract 32, row 28): heard by
+/// each dashboard replica, which reads them again at once.
+pub const ACCESS_CHANGED: &str = "platform.config.event.access-changed";
+
+/// The store's announcement of one committed transaction, published by its
+/// tail ([`crate::postgres::CHANGES`]) whoever made it -- this member, a
+/// migration, a restore -- and whether or not its log is followed: its
+/// sequence and commit time, no row (the CTO's consensus of 2026-12-11).
+/// Every transaction, not only the access tables': one that cannot miss
+/// them. Lost, it is the dashboard's 30-second read that finds the change.
+pub fn announce_access_changed(bus: &Bus, change: &meridian_domain::v1::Change) {
+    let event = meridian_domain::v1::AccessChangedEvent {
+        sequence: change.sequence,
+        committed_at_ns: change.committed_at_ns,
+    };
+    if let Err(failed) = bus.publish(
+        ACCESS_CHANGED,
+        "meridian.v1.AccessChangedEvent",
+        event.encode_to_vec(),
+        None,
+        None,
+    ) {
+        tracing::warn!(%failed, sequence = change.sequence, "the access records' change was not announced");
+    }
+}
 pub const PLUGIN_ACCESS: &str = "platform.config.query.read-plugin-access";
 pub const PLUGIN_REPORT: &str = "platform.deployment.event.plugin-reported";
 /// W2.8: the external accounts each custody connection reaches, which a

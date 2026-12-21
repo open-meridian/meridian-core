@@ -1524,6 +1524,54 @@ async fn only_the_dashboard_may_publish_an_access_change() {
     }
 }
 
+/// The configuration store's announcement that the access records may have
+/// changed (contract 32 row 28), on a real broker: the dashboard hears it,
+/// and every component's and plugin's credential this broker admits is
+/// refused it -- the conductor's, which announces it, too. Not the tests'
+/// own harness credential, which may subscribe to anything
+/// (deploy/nats/dev-users.json).
+#[tokio::test]
+async fn only_the_dashboard_may_subscribe_to_the_access_changed_announcement() {
+    let topic = "platform.config.event.access-changed";
+    let mut refused = Vec::new();
+    for credential in [
+        "MERIDIAN_TEST_BROKER_URL_CUSTODY",
+        "MERIDIAN_TEST_BROKER_URL_CUSTODY_TWO",
+        "MERIDIAN_TEST_BROKER_URL_REFERENCE",
+        "MERIDIAN_TEST_BROKER_URL_RUNTIME",
+        "MERIDIAN_TEST_BROKER_URL_INSTRUMENT",
+        "MERIDIAN_TEST_BROKER_URL_ANALYTICS",
+        "MERIDIAN_TEST_BROKER_URL_DATA",
+        "MERIDIAN_TEST_BROKER_URL_LAUNCHER",
+        "MERIDIAN_TEST_BROKER_URL_LAUNCHED_HASHED",
+    ] {
+        let client = raw(credential).await;
+        let subscription = client.subscribe(topic).await.unwrap();
+        client.flush().await.unwrap();
+        refused.push((credential, client, subscription));
+    }
+    let dashboard = raw("MERIDIAN_TEST_BROKER_URL_DASHBOARD").await;
+    let mut heard_on = dashboard.subscribe(topic).await.unwrap();
+    dashboard.flush().await.unwrap();
+    settle().await;
+
+    let conductor = raw("MERIDIAN_TEST_BROKER_URL_RUNTIME").await;
+    let sent = mark("access-changed");
+    conductor.publish(topic, sent.clone().into()).await.unwrap();
+    conductor.flush().await.unwrap();
+
+    assert!(
+        heard(&mut heard_on, &sent).await,
+        "the dashboard did not hear the announcement"
+    );
+    for (credential, _client, mut subscription) in refused {
+        assert!(
+            !heard(&mut subscription, &sent).await,
+            "{credential} heard the announcement"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_instrument_store_asks_for_the_plugin_catalogue_with_its_own_credential() {
     // Contract v20 (the product owner, 2026-10-11): the instrument store reads
@@ -3201,8 +3249,11 @@ async fn a_member_refused_again_on_its_next_connection_is_still_not_subscribed()
         for _ in 0..20 {
             let (before, _) = backend.connection();
             let said = member.subscribed().await;
-            let Err(BusError::HandlerFailed { detail, .. }) = said else {
-                panic!("subscribed with its subscriptions refused: {said:?}");
+            let detail = match said {
+                Err(BusError::HandlerFailed { detail, .. }) => detail,
+                // Not known yet: the connection made again while it was asked.
+                Err(BusError::Unsettled { .. }) => String::new(),
+                _ => panic!("subscribed with its subscriptions refused: {said:?}"),
             };
             if detail.contains("of its subscriptions") && backend.connection().0 == before {
                 return (detail, before);
@@ -3220,6 +3271,50 @@ async fn a_member_refused_again_on_its_next_connection_is_still_not_subscribed()
         // Two, not four: counted on this connection, from none.
         assert!(again.contains("2 of its subscriptions"), "{again}");
     }
+}
+
+/// The re-review of C1 part 3's fixes, N9: a member the broker refused one
+/// subscription is told so of that one, and not of another it holds; the
+/// member as a whole is still not subscribed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_subscription_is_judged_apart_from_the_members_others() {
+    let backend = Arc::new(
+        NatsBackend::connect(&cluster_as("refused"))
+            .await
+            .expect("could not reach the test cluster as `refused`"),
+    );
+    let member = Bus::single(
+        "refused",
+        Arc::clone(&backend) as Arc<dyn Backend>,
+        Arc::new(meridian_clock::SystemClock),
+    );
+    let refused = format!("platform.refused.event.judged-{}", mark("refused"));
+    let held = format!("platform.config.event.judged-{}", mark("held"));
+    let _refused = member.subscribe_every(&refused);
+    let _held = member.subscribe_every(&held);
+    // Asked until the answers are of a connection that stayed while they
+    // were asked.
+    for _ in 0..20 {
+        let (before, _) = backend.connection();
+        let whole = member.subscribed().await;
+        let one = member.subscribed_to(&refused).await;
+        let other = member.subscribed_to(&held).await;
+        if backend.connection().0 != before {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        }
+        assert!(whole.is_err(), "subscribed with a subscription refused");
+        let Err(BusError::HandlerFailed { detail, .. }) = one else {
+            panic!("the refused subscription was judged held: {one:?}");
+        };
+        assert!(detail.contains(&refused), "{detail}");
+        assert!(
+            other.is_ok(),
+            "a subscription the broker holds was judged by another's refusal: {other:?}"
+        );
+        return;
+    }
+    panic!("never asked on a connection that stayed");
 }
 
 /// Two servers of the test broker's three-server cluster.

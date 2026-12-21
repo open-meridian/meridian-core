@@ -47,7 +47,15 @@ pub struct Spec {
     /// another source fills again, or working state the record never was.
     /// Named so a test can hold every table to one list or the other.
     pub not_captured: &'static [(&'static str, &'static str)],
+    /// What the store's tail publishes besides the log's page, once for each
+    /// committed transaction, whether or not the log is followed: a small
+    /// event a component that needs no rows hears (the configuration store's
+    /// access announcement, contract 32 row 28). None for a store with none.
+    pub announce: Option<Announce>,
 }
+
+/// Publishes one committed transaction's announcement on the bus.
+pub type Announce = fn(&meridian_bus::Bus, &Change);
 
 impl Spec {
     /// Every partition the log keeps: the store's own, and `control`.
@@ -1036,8 +1044,9 @@ fn json_string(text: &str) -> String {
 
 /// The tail of a captured log: each change published on its partition's
 /// tail after it commits, at most once, from a connection that listens for
-/// the store's commits (`{prefix}_changes`) and reads what is new. It starts
-/// at the head: a member that wants what came before reads it.
+/// the store's commits (`{prefix}_changes`) and reads what is new, and its
+/// store's announcement of each ([`Spec::announce`]). It starts at the head:
+/// a member that wants what came before reads it.
 pub struct Tail;
 
 impl Tail {
@@ -1065,7 +1074,7 @@ impl Tail {
 
     fn run(url: &str, spec: &Spec, bus: &meridian_bus::Bus, domain: &str) -> Result<(), String> {
         use postgres::fallible_iterator::FallibleIterator;
-        let config: postgres::Config = url.parse().map_err(|e: postgres::Error| e.to_string())?;
+        let config = tail_config(url).map_err(|e| e.to_string())?;
         let (config, tls) = crate::tls::secured(config, crate::tls::names_ssl_mode(url))
             .map_err(|e| e.to_string())?;
         let mut client = config.connect(tls).map_err(|e| e.to_string())?;
@@ -1098,6 +1107,9 @@ impl Tail {
                 // rows share its sequence), so each is its own page.
                 for change in &page.changes {
                     crate::publish(bus, domain, after, std::slice::from_ref(change));
+                    if let Some(announce) = spec.announce {
+                        announce(bus, change);
+                    }
                     after = change.sequence;
                 }
                 if page.changes.is_empty() || after >= page.head {
@@ -1106,6 +1118,17 @@ impl Tail {
             }
         }
     }
+}
+
+/// The tail's connection: the URL's, with the bounds every store's
+/// connection takes ([`crate::DATABASE_GIVE_UP`]), so a primary lost with no
+/// reset is given up within them and the tail starts again on the promoted
+/// one, rather than waiting on the old for the kernel's retransmissions. The
+/// timeouts alone: it keeps the URL's own login, as it always has.
+fn tail_config(url: &str) -> Result<postgres::Config, postgres::Error> {
+    let mut config: postgres::Config = url.parse()?;
+    crate::gives_up(&mut config);
+    Ok(config)
 }
 
 /// A partition's state as its rows: each table's rows by primary key, as
@@ -1370,4 +1393,23 @@ pub fn log_control_bytes(
         &[&at_ns, &kind, &body],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tail_bounds {
+    /// The review of C1 part 3, R3: the tail's connection gives a silent
+    /// database up within the bounds every store's connection takes, not the
+    /// kernel's retransmissions, minutes later.
+    #[test]
+    fn the_tail_gives_a_silent_database_up_as_every_connection_does() {
+        let config = super::tail_config("postgres://meridian@db:5432/meridian").unwrap();
+        assert_eq!(
+            config.get_tcp_user_timeout(),
+            Some(&crate::DATABASE_GIVE_UP)
+        );
+        assert_eq!(config.get_connect_timeout(), Some(&crate::DATABASE_GIVE_UP));
+        assert!(config.get_keepalives());
+        assert_eq!(config.get_keepalives_idle(), crate::DATABASE_GIVE_UP);
+        assert_eq!(config.get_user(), Some("meridian"), "the URL's own login");
+    }
 }

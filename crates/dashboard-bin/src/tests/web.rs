@@ -126,6 +126,22 @@ async fn a_dashboard_with_fresh_records_serves() {
     assert_eq!(get(app, "/healthz", None).await.0, StatusCode::OK);
 }
 
+/// The review of C1 part 3, M2: a subscription to the store's
+/// announcements the broker would not make is said in health, which still
+/// serves.
+#[tokio::test]
+async fn announcements_not_heard_are_said_in_health_which_still_serves() {
+    let app = app_with(Some(AccessRecords::default()), T0, T0);
+    app.records
+        .not_heard("the configuration store's announcements are not heard (refused)");
+    let (status, body) = get(app, "/healthz", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body.contains("announcements are not heard (refused)"),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn a_dashboard_past_the_ceiling_refuses_every_page_and_says_so() {
     let stale = || app_with(Some(AccessRecords::default()), T0, T0 + CEILING_NS + 1);
