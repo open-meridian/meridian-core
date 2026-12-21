@@ -619,3 +619,77 @@ pub(super) async fn a_move_into_the_first_group_with_its_seat_taken_at_the_open(
         (took, tip, control as u64, next, partition.clone())
     })
 }
+
+// ---- The carrier of the handed-on open ------------------------------------
+// (DL 2026-12-20, rows 5f's stopped questions, B)
+
+/// `partition`'s open handed by group 0's member of `h` to group 1's, as
+/// the mover hands it on, naming writer group `named`: what it answered.
+fn open_handed_to_group_one(
+    h: &TwoDatabases,
+    partition: &str,
+    named: u32,
+) -> meridian_bus::HandlerReply {
+    use meridian_bor::partition_moves::MOVE_PARTITION;
+    let bus = &h.zero.0;
+    let now = bus.clock().now_ns();
+    let envelope = Envelope {
+        meta: Some(meridian_bus::MessageMeta {
+            topic: MOVE_PARTITION.into(),
+            publisher_instance_id: bus.instance_id().to_string(),
+            message_id: format!("partition-open:{partition}:{named}:{now}"),
+            published_at_ns: now,
+            deadline_ns: bus.deadline_from(now),
+            ..Default::default()
+        }),
+        payload_type: "meridian.v1.MoveBookPartitionRequest".into(),
+        payload: MoveBookPartitionRequest {
+            partition: partition.to_string(),
+            target_group: named,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    };
+    bus.hand_to_owner(1, MOVE_PARTITION, envelope)
+}
+
+/// B, condition 3: an open handed to a member naming another writer group
+/// than its own is refused, nothing opened and nothing handed on; the same
+/// hand-on naming its own group opens the partition. Before, the member
+/// opened whatever partition was handed to it, whichever group the
+/// request named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_open_handed_on_naming_another_writer_group_is_refused_and_opens_nothing() {
+    let h = blocking(two_databases);
+    meridian_bor::partition_moves::serve_opens(
+        &h.one.0,
+        (0..h.urls.len() as u32)
+            .map(|d| h.one.1.database(d).clone())
+            .collect(),
+    );
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-5H-B3", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    blocking(|| {
+        let (ended, opens) = moved_counting_opens(&h, &partition, 1);
+        assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+        assert_eq!(opens, 0, "the mover opened group 1's partition");
+        let handed = h.broker.handed.load(Ordering::SeqCst);
+        let refused = open_handed_to_group_one(&h, &partition, 0);
+        assert!(
+            refused.is_err(),
+            "handed to group 1's member to open for group 0, and answered: {refused:?}"
+        );
+        let tips = heads_of(&h.urls, &partition);
+        assert!(tips[1].let_go, "nothing opened: {tips:?}");
+        assert_eq!(
+            h.broker.handed.load(Ordering::SeqCst),
+            handed + 1,
+            "nothing handed on from there"
+        );
+        open_handed_to_group_one(&h, &partition, 1).expect("handed to group 1 for group 1");
+        let tips = heads_of(&h.urls, &partition);
+        assert!(!tips[1].let_go, "opened by its writer: {tips:?}");
+    });
+    blocking(move || drop(h));
+}

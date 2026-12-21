@@ -52,7 +52,8 @@ pub fn opens_handed_on(bus: Arc<meridian_bus::Bus>) -> Arc<HandOpen> {
 /// ([`PostgresStore::open_from_record`]) -- learning its token, opening
 /// its head, serving it -- so a read of it is answered before its first
 /// write. A row that is not this writer's to open opens nothing and is
-/// refused, to be asked again. A request not handed here is the control
+/// refused, to be asked again; one handed here naming another group is
+/// refused the same way. A request not handed here is the control
 /// group's to run, and is handed to it.
 pub fn serve_opens(bus: &Arc<meridian_bus::Bus>, stores: Vec<Arc<PostgresStore>>) {
     bus.serve(MOVE_PARTITION, move |envelope| {
@@ -64,6 +65,18 @@ pub fn serve_opens(bus: &Arc<meridian_bus::Bus>, stores: Vec<Arc<PostgresStore>>
                 group: 0,
                 partition: crate::store::CONTROL_PARTITION.to_string(),
             }
+            .on_the_bus());
+        }
+        // Handed here for another group to open: never this member's, and
+        // refused, nothing opened and nothing handed on (DL 2026-12-20,
+        // rows 5f's stopped questions, B).
+        let mine = stores.first().map(|store| store.groups().mine());
+        if mine.is_some_and(|mine| mine != request.target_group) {
+            return Err(StoreError::Unavailable(format!(
+                "partition {} was handed to this writer group to open for writer group {}, \
+                 which it is not: not opened",
+                request.partition, request.target_group
+            ))
             .on_the_bus());
         }
         let mut opened = None;
