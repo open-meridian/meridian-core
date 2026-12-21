@@ -195,6 +195,61 @@ impl PostgresStore {
         }
     }
 
+    /// `account_id` copied into this database from `source`, the database
+    /// its move's close was made in, for the open kept under `key` (step
+    /// 3d; section 6.4, "a move between databases copies the data"; M2 4.2
+    /// step 3). `here` says whether a partition is written in this
+    /// database. Nothing where `source` is this database, where this one
+    /// holds the open already, or where `source`'s row names no partition
+    /// written here: its close is toward none.
+    ///
+    /// The one database asked is the one the open's key names, never every
+    /// database whose row names a partition written here: a database the
+    /// account left before and never let go of -- its let-go failed after
+    /// the open -- keeps such a row, and copied from, it wrote that
+    /// placement over the row the account's own database had just closed
+    /// with; the move back then never opened (the second review of #149,
+    /// F1; M2 4.2, Abort; T9). What this database kept of the account from
+    /// before it left is let go first, its entries kept: the copy adds rows
+    /// by their own keys, and would leave what was projected here then in
+    /// place of what its own database projected since.
+    pub(crate) fn brought_from(
+        &self,
+        source: &PostgresStore,
+        account_id: &str,
+        key: &str,
+        here: &dyn Fn(&str) -> bool,
+    ) -> Result<()> {
+        if std::ptr::eq(self, source) || self.holds_entry(account_id, key)? {
+            return Ok(());
+        }
+        if !source
+            .account_row(account_id)?
+            .is_some_and(|toward| here(&toward))
+        {
+            return Ok(());
+        }
+        if self
+            .account_row(account_id)?
+            .is_some_and(|kept| !here(&kept))
+        {
+            let gone = self.forget_moved_out(account_id)?;
+            tracing::info!(
+                account_id,
+                gone,
+                "an account moved back to a database that had not let it go: what it kept is let go"
+            );
+        }
+        let added = self.copy_account_from(source, account_id)?;
+        tracing::info!(
+            account_id,
+            from = source.database_number(),
+            added,
+            "an account's move copied it into this database"
+        );
+        Ok(())
+    }
+
     /// The partition the record holds `account_id` in, read on this
     /// member's cache miss (M2 4.5): `Some(None)` where the record holds no
     /// row of it; none where no record is wired. An index, never cached

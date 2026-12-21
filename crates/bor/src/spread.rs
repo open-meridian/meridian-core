@@ -187,30 +187,18 @@ impl Spread {
         &self.stores[0]
     }
 
-    /// The account copied into database `here`, where its act goes, from
-    /// any other whose row names a partition written there: its move closed
-    /// there, toward this database (step 3d; section 6.4). Nothing where it
-    /// is here already, or closed toward nowhere here.
-    fn bring_in(&self, account_id: &str, here: u32) -> Result<()> {
-        let into = self.database(here);
-        for (d, store) in self.stores.iter().enumerate() {
-            if Arc::ptr_eq(store, into) {
-                continue;
-            }
-            let Some(partition) = store.account_row(account_id)? else {
-                continue;
-            };
-            if self.of(&partition) == here {
-                let added = into.copy_account_from(store, account_id)?;
-                tracing::info!(
-                    account_id,
-                    from = d,
-                    added,
-                    "an account's move copied it into this database"
-                );
-            }
-        }
-        Ok(())
+    /// The account copied into database `here`, where its move's open goes,
+    /// from the database its close was made in, which the open's `key`
+    /// names ([`PostgresStore::brought_from`]; step 3d; section 6.4).
+    fn bring_in(&self, account_id: &str, here: u32, key: &str) -> Result<()> {
+        let Some(from) = crate::moves::opens_from(key) else {
+            return Ok(());
+        };
+        let source = self.database(self.of(from));
+        self.database(here)
+            .brought_from(source, account_id, key, &|named: &str| {
+                self.of(named) == here
+            })
     }
 
     /// The databases past this member's own where its group holds a
@@ -785,7 +773,7 @@ impl Store for Spread {
             // everything that one holds of it copied here first (step 3d;
             // section 6.4, "a move between databases copies the data").
             if crate::moves::is_book_open(idempotency_key, &caller.sender) {
-                self.bring_in(account_id, d)?;
+                self.bring_in(account_id, d, idempotency_key)?;
             }
             // An item its member does not serve is refused by name before
             // its database is asked: a silent one is never waited on (E3).
