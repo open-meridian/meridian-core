@@ -720,9 +720,11 @@ async fn stopped_after_its_close(
 /// taking its seat through the record: the close is group 1's, the switch
 /// is made by group 1's seat holder, and the open is group 0's once the
 /// record names the target. Answered, the row names the target, switched
-/// once. Before, the target's member saw the source as another group's and
-/// handed the move back to it before reading the record, which named the
-/// target already: the move went back and forth and never opened.
+/// once, and the request is handed on twice: to group 1 for its close and
+/// its switch, and back to group 0 for its open. Before, the target's
+/// member saw the source as another group's and handed the move back to
+/// it before reading the record, which named the target already: the move
+/// went back and forth and never opened.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_accounts_move_between_writer_groups_by_request_is_switched_by_the_source_and_opened() {
     let h = blocking(two_databases);
@@ -730,8 +732,22 @@ async fn an_accounts_move_between_writer_groups_by_request_is_switched_by_the_so
     let account = accounts_in("ACC-Q2-REQ", &from, 1, &h.one.0, h.one.1.as_ref())
         .await
         .remove(0);
+    HANDED_IN_ORDER.lock().unwrap().clear();
     let answered = moved_by_request(&h, 0, &account, &to).await;
     assert!(answered.is_ok(), "answered: {answered:?}");
+    let way: Vec<u32> = HANDED_IN_ORDER
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(topic, _, _)| topic == meridian_bor::moves::MOVE_ACCOUNT)
+        .map(|(_, _, group)| *group)
+        .collect();
+    assert_eq!(
+        way,
+        [1, 0],
+        "asked of the target's member: handed to the source's group, which closes and switches, \
+         and back for its open"
+    );
     assert!(blocking(|| opened_in(&h, &account, &to)), "opened in {to}");
     assert_eq!(
         blocking(|| held_in(&h, &account)).as_deref(),
