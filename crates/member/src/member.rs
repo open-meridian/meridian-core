@@ -572,6 +572,10 @@ pub struct Member {
     /// Its seat in the ownership record, taken before its store raises
     /// ([`Member::taking_its_seat`]); none: the store raises by itself.
     seats: Option<crate::record::Seats>,
+    /// This process, `<pod>_<start, hex ns>`: its lease's holder where it
+    /// holds one, and its seat's holder (M2 I5: a seat takeover follows a
+    /// Lease grant, or where its group has none, its taker's start).
+    holder: String,
 }
 
 /// A standby's look at the ownership record: whether its writer-group count
@@ -608,18 +612,18 @@ impl Member {
                     .map_err(|_| format!("{name} is {said:?}; a whole number")),
             }
         };
+        // This process, not only its pod: a writer's container restarted in
+        // the same pod is a new member, which comes back as the standby
+        // (spec section 3) rather than finding its pod's name on the lease
+        // and taking it back as its own, and takes its seat again at its
+        // start where it holds no lease. Pod names never hold an underscore.
+        let holder = format!("{}_{:x}", member_name(), now_ns());
         let lease = match var("MERIDIAN_LEASE_NAME") {
             None => None,
             Some(name) => {
-                // This process, not only its pod: a writer's container
-                // restarted in the same pod is a new member, which comes back
-                // as the standby (spec section 3) rather than finding its pod's
-                // name on the lease and taking it back as its own. Pod names
-                // never hold an underscore.
-                let holder = format!("{}_{:x}", member_name(), now_ns());
                 let settings = Settings {
                     name,
-                    holder,
+                    holder: holder.clone(),
                     renew: Duration::from_secs(whole("MERIDIAN_LEASE_RENEW_SECONDS", 2)?),
                     duration: Duration::from_secs(whole("MERIDIAN_LEASE_DURATION_SECONDS", 6)?),
                 };
@@ -639,12 +643,17 @@ impl Member {
         if reader && domain.is_none() {
             return Err(format!("{component} keeps no store, and has no readers"));
         }
-        // A writer with a lease takes its seat through the record the chart
-        // names (M2 4.1 step 1); a reader takes none, and a sole member
-        // takes nothing over.
-        let seats = match (&lease, reader) {
-            (Some(settings), false) => crate::record::Seats::from_env(component, settings.renew)?,
-            _ => None,
+        // Every writer a record is named to takes its seat through it (M2
+        // 4.1 step 1): at a Lease grant, or where it holds no Lease, at its
+        // start (DL 2026-12-21, condition 4). A reader takes none.
+        let seats = if reader {
+            None
+        } else {
+            let api_within = match &lease {
+                Some(settings) => settings.renew,
+                None => Duration::from_secs(whole("MERIDIAN_LEASE_RENEW_SECONDS", 2)?),
+            };
+            crate::record::Seats::from_env(component, api_within)?
         };
         Ok(Self {
             component,
@@ -654,6 +663,7 @@ impl Member {
             reader,
             newer: None,
             seats,
+            holder,
         })
     }
 
@@ -694,6 +704,7 @@ impl Member {
             reader: false,
             newer: None,
             seats: None,
+            holder: format!("{}_{:x}", member_name(), now_ns()),
         }
     }
 
@@ -708,6 +719,7 @@ impl Member {
             reader: true,
             newer: None,
             seats: None,
+            holder: format!("{}_{:x}", member_name(), now_ns()),
         }
     }
 
@@ -809,12 +821,11 @@ impl Member {
             return Ok(Some(Holding {
                 elector: None,
                 component: self.component,
-                why: "",
+                why: meridian_changes::STARTED,
                 previous: String::new(),
                 serving_on: ServingOn::default(),
-                seats: None,
-                holder: String::new(),
-                record_named: crate::var(crate::record::URL_VAR).is_some(),
+                seats: self.seats.clone(),
+                holder: self.holder.clone(),
             }));
         };
         said().set_mode(Mode::Standby);
@@ -872,7 +883,6 @@ impl Member {
             serving_on: ServingOn::default(),
             seats: self.seats.clone(),
             holder,
-            record_named: crate::var(crate::record::URL_VAR).is_some(),
         }))
     }
 }
@@ -1022,12 +1032,9 @@ pub struct Holding {
     serving_on: ServingOn,
     /// Its seat in the ownership record, where it takes one.
     seats: Option<crate::record::Seats>,
-    /// The lease's holder, this process: the seat's holder too.
+    /// This process: the lease's holder, where it holds one, and the
+    /// seat's.
     holder: String,
-    /// Whether an ownership record is named to this member
-    /// ([`crate::record::URL_VAR`]): where one is, its migrate stamps the
-    /// record's generation on its heads, and it adopts nothing before.
-    record_named: bool,
 }
 
 /// The member a lease's holder names: its pod's name, before the process's
@@ -1070,19 +1077,29 @@ impl Holding {
     }
 
     /// A sole member's hold, as [`Member::wait_to_write`] answers one with
-    /// no lease, `record_named` whether a record is named to it: what a
-    /// test starts a writer with.
+    /// no lease and no record named: what a test starts a writer with.
     #[cfg(any(test, feature = "fakes"))]
-    pub fn sole(component: &'static str, record_named: bool) -> Self {
+    pub fn sole(component: &'static str) -> Self {
         Self {
             elector: None,
             component,
-            why: "",
+            why: meridian_changes::STARTED,
             previous: String::new(),
             serving_on: ServingOn::default(),
             seats: None,
             holder: String::new(),
-            record_named,
+        }
+    }
+
+    /// The hold of a writer with no lease that a record is named to, as
+    /// [`Member::wait_to_write`] answers one: its seat `seats`, taken at
+    /// its start for `holder`. What a test starts one with.
+    #[cfg(any(test, feature = "fakes"))]
+    pub fn started(component: &'static str, seats: crate::record::Seats, holder: &str) -> Self {
+        Self {
+            seats: Some(seats),
+            holder: holder.to_string(),
+            ..Self::sole(component)
         }
     }
 
@@ -1129,59 +1146,48 @@ impl Holding {
     }
 
     /// The epoch this writer writes under: the one it finds where it is the
-    /// only member (no lease), or a new one where it took a lease -- its
-    /// store's partitions taken over, the old writer fenced, and who took
-    /// them over and why recorded (`WriterTookOver`) in the same transaction.
+    /// only member and no record is named to it, or a new one where it took
+    /// a lease or a record is named to it -- its store's partitions taken
+    /// over, the old writer fenced, and who took them over and why recorded
+    /// (`WriterTookOver`) in the same transaction.
+    ///
     /// Where it takes its seat through the ownership record, the seat is
     /// taken first (M2 4.1 step 1): `take_over` is handed the record's token
     /// to raise to, and is not called where the take was refused or is not
-    /// settled -- this member takes nothing. The seat is taken only once
-    /// `reach` proves a live connection to the store's database (4.1 step
-    /// 1, 4.1.1(a)): one that cannot reach it takes nothing. Where it
-    /// adopts and a record is named, not before `stamped`, the store's own
-    /// look, finds the migrate's stamp on its heads
-    /// ([`crate::record::wait_for_stamp`]): it adopts nothing, and raises
-    /// nothing by itself, from a head at generation 0. A writer that took
-    /// a lease waits for none: it raises to the record's token, which the
-    /// stamp's rows stay below. None where it adopts and `told` -- to
-    /// stop ([`crate::stopping`]) -- says so while it waits for the stamp,
-    /// or once it has waited: a sole writer that has adopted nothing holds
-    /// nothing, and stops at once as a standby does (ruled 2026-11-15;
-    /// review-245-r6 F1), never adopting or raising on its way out.
-    /// Blocking: the store is read.
+    /// settled. The seat is taken only once `reach` proves a live
+    /// connection to the store's database (4.1 step 1, 4.1.1(a)). A writer
+    /// that took a lease and whose take failed takes nothing and gives the
+    /// lease up. One with no lease takes its seat at its start (DL
+    /// 2026-12-21, condition 4; M2 I5): where the take is refused or not
+    /// settled -- the record names no raise for its control database's
+    /// identity yet, its seat not seeded, the control database silent --
+    /// it waits in place, saying why, at once and every
+    /// [`crate::WAIT_AGAIN_AFTER`], and takes nothing and adopts nothing
+    /// meanwhile; once the take lands it takes over. No restart.
+    ///
+    /// A writer no record is named to adopts, unless `stamped`, the store's
+    /// own look, finds its heads carry a record's generation: a store a
+    /// record named before, and none names now, refuses by name rather than
+    /// write at a token nobody's record answers.
+    ///
+    /// None where `told` -- to stop ([`crate::stopping`]) -- says so before
+    /// it adopted or took over: it holds nothing, and stops at once as a
+    /// standby does (ruled 2026-11-15; review-245-r6 F1). Blocking: the
+    /// store is read.
     pub fn epoch<S, A, R, T>(
         &self,
         told: &tokio::sync::watch::Receiver<bool>,
         stamped: S,
         adopt: A,
-        reach: R,
+        mut reach: R,
         take_over: T,
     ) -> Result<Option<u64>, String>
     where
-        S: FnMut() -> Result<bool, String>,
+        S: FnOnce() -> Result<bool, String>,
         A: FnOnce() -> Result<u64, String>,
-        R: FnOnce() -> Result<(), String>,
+        R: FnMut() -> Result<(), String>,
         T: FnOnce(&meridian_changes::TookOver) -> Result<u64, String>,
     {
-        if !self.took_over() {
-            let stamped = crate::record::wait_for_stamp(
-                self.record_named,
-                self.component,
-                crate::WAIT_AGAIN_AFTER,
-                told,
-                stamped,
-            )?;
-            // Again, right before it adopts: a stop that landed as the
-            // stamp did.
-            if !stamped || *told.borrow() {
-                tracing::info!(
-                    component = self.component,
-                    "told to stop before it adopted its epoch: it holds nothing, and adopts nothing"
-                );
-                return Ok(None);
-            }
-            return adopt().map(Some);
-        }
         let by = meridian_changes::TookOver {
             member: member_name(),
             previous: self.previous.clone(),
@@ -1190,6 +1196,21 @@ impl Holding {
             token: None,
             items: Vec::new(),
         };
+        if !self.took_over() {
+            let Some(by) = (match &self.seats {
+                Some(_) => self.seated_at_start(by, told, &mut reach)?,
+                None => return self.adopted(told, stamped, adopt),
+            }) else {
+                return Ok(None);
+            };
+            let epoch = take_over(&by)?;
+            tracing::info!(
+                component = self.component,
+                epoch,
+                "took the writer's partitions over at its start: a writer before it is refused from here"
+            );
+            return Ok(Some(epoch));
+        }
         let by = self.seated_once_reached(by, reach).map_err(|not| {
             // Blocking, as the take is: the caller is off the runtime's
             // threads (`block_in_place`).
@@ -1208,6 +1229,70 @@ impl Holding {
             "took the writer's partitions over: the old writer's commits are refused from here"
         );
         Ok(Some(epoch))
+    }
+
+    /// A writer no record is named to: its epoch adopted, unless its heads
+    /// carry a record's generation, or it is told to stop first.
+    fn adopted<S, A>(
+        &self,
+        told: &tokio::sync::watch::Receiver<bool>,
+        stamped: S,
+        adopt: A,
+    ) -> Result<Option<u64>, String>
+    where
+        S: FnOnce() -> Result<bool, String>,
+        A: FnOnce() -> Result<u64, String>,
+    {
+        if *told.borrow() {
+            tracing::info!(
+                component = self.component,
+                "told to stop before it adopted its epoch: it holds nothing, and adopts nothing"
+            );
+            return Ok(None);
+        }
+        if stamped()? {
+            return Err(format!(
+                "{} adopts nothing: its heads carry an ownership record's generation, and no \
+                 record is named to it ({} unset); a store a record numbered takes its seat \
+                 through that record (M2 2.5, 4.1)",
+                self.component,
+                crate::record::URL_VAR
+            ));
+        }
+        adopt().map(Some)
+    }
+
+    /// `by` seated at this writer's start, it holding no lease: the take
+    /// tried at once and again every [`crate::WAIT_AGAIN_AFTER`] while it
+    /// is refused or not settled, saying why; None where `told` says to
+    /// stop first.
+    fn seated_at_start<R>(
+        &self,
+        by: meridian_changes::TookOver,
+        told: &tokio::sync::watch::Receiver<bool>,
+        reach: &mut R,
+    ) -> Result<Option<meridian_changes::TookOver>, String>
+    where
+        R: FnMut() -> Result<(), String>,
+    {
+        let seated = crate::wait_within_unless(
+            &format!("{}'s seat in the ownership record", self.component),
+            None,
+            crate::WAIT_AGAIN_AFTER,
+            Some(told),
+            || {
+                self.seated_once_reached(by.clone(), &mut *reach)
+                    .map_err(|not| crate::Wait::NotYet(not.words))
+            },
+        )?;
+        if seated.is_none() || *told.borrow() {
+            tracing::info!(
+                component = self.component,
+                "told to stop before it took over at its start: it takes nothing over"
+            );
+            return Ok(None);
+        }
+        Ok(seated)
     }
 
     /// `by` seated ([`Self::seated`]) once `reach` proves a live connection

@@ -55,9 +55,11 @@ impl Seats {
     /// within `api_within`, the floor's `deployment` key
     /// `MERIDIAN_DEPLOYMENT_ID` (empty before registration, and no reason
     /// to refuse a take). None where the URL is unset or the component holds
-    /// no seat (M2 2.1, decision 18). A seat holder told the record and not
-    /// the floor does not start: it would take seats on a control timeline
-    /// nobody answered (M2 6.4).
+    /// no seat (M2 2.1, decision 18). Told the floor, its look raises for a
+    /// new control timeline; told none, it waits for that raise and holds
+    /// no API client ([`crate::floor::Look::waiting`]; DL 2026-12-21,
+    /// condition 4). The conductor told the record and not the floor does
+    /// not start ([`raises`]).
     pub fn from_env(
         component: &str,
         api_within: std::time::Duration,
@@ -68,19 +70,17 @@ impl Seats {
         if !meridian_changes::serving::SEAT_HOLDERS.contains(&component) {
             return Ok(None);
         }
-        let floor = crate::var(FLOOR_VAR).ok_or_else(|| {
-            format!(
-                "{component} takes its seat through the ownership record ({URL_VAR}) and is told \
-                 no generation floor ({FLOOR_VAR} unset): it would take a seat on a control \
-                 timeline nobody answered (M2 6.4)"
-            )
-        })?;
-        let floors = crate::floor::KubeFloors {
-            api: Arc::new(crate::lease::KubeLeases::in_cluster(api_within)?),
-            name: floor,
-            deployment: crate::var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default(),
+        let floor = crate::var(FLOOR_VAR);
+        let look = if raises(component, floor.is_some())? {
+            let floors = crate::floor::KubeFloors {
+                api: Arc::new(crate::lease::KubeLeases::in_cluster(api_within)?),
+                name: floor.unwrap_or_default(),
+                deployment: crate::var("MERIDIAN_DEPLOYMENT_ID").unwrap_or_default(),
+            };
+            crate::floor::Look::at(&url, floors, crate::member::member_name())?
+        } else {
+            crate::floor::Look::waiting()
         };
-        let look = crate::floor::Look::at(&url, floors, crate::member::member_name())?;
         let groups = meridian_changes::groups::Groups::from_env()?;
         let config = meridian_changes::database_config(&url)
             .map_err(|failed| format!("the record's database URL: {failed}"))?;
@@ -96,6 +96,12 @@ impl Seats {
             look: Arc::new(look),
             taken: Arc::default(),
         }))
+    }
+
+    /// Whether this seat's look raises for a new control timeline (a member
+    /// told the floor), rather than waiting for that raise.
+    pub fn raises(&self) -> bool {
+        self.look.raises()
     }
 
     /// `seat`, through sessions `open` makes, each looked at by `look`: what
@@ -221,6 +227,22 @@ fn named(client: &mut postgres::Client, component: &str, failed: String) -> Stri
         Some(refused) => format!("{refused} ({failed})"),
         None => failed,
     }
+}
+
+/// Whether `component`, told the record, raises for a new control timeline:
+/// where it is told the floor (`floor`). A store told none waits for that
+/// raise (DL 2026-12-21, condition 4). The conductor told none does not
+/// start: it is the raiser in every profile (condition 5), and with none
+/// nobody would answer a new control timeline (M2 6.4).
+pub fn raises(component: &str, floor: bool) -> Result<bool, String> {
+    if !floor && component == "conductor" {
+        return Err(format!(
+            "the conductor takes its seat through the ownership record ({URL_VAR}) and is told \
+             no generation floor ({FLOOR_VAR} unset): it raises for every new control timeline, \
+             and with no floor nobody would answer one (M2 6.4)"
+        ));
+    }
+    Ok(floor)
 }
 
 /// Seed `component`'s seats in the record at [`URL_VAR`] from `epochs`,
@@ -400,87 +422,6 @@ fn seed_store_from_env(
     )?
     .generation;
     Ok(Some(generation))
-}
-
-/// A writer that adopts its epoch (a sole member: no lease, no seat) waits
-/// here, where a record is named ([`URL_VAR`], what the seed and the stamp
-/// are keyed on), until its store's migrate has stamped the record's
-/// generation on its heads: `stamped`, the store's own look, at once and
-/// every [`crate::WAIT_AGAIN_AFTER`], saying what it waits for as a
-/// database or a schema not there yet is said ([`crate::wait_until`]; rule
-/// 1051). A head at generation 0 with a record named is a migration not
-/// finished, as a schema not applied is (M2 2.5, 3.1: no head sits at 0
-/// with a live epoch). Before, a member that started between its migrate's
-/// schema and its stamp adopted at generation 0, the stamp moved its head
-/// to the record's generation under it, and its next commit was refused
-/// as fenced by its own head (debug-245-r7; PR CI 49184770063). The stamp
-/// is one statement or one transaction a database, and one-way, so one
-/// look that finds it removes the window. No record named: nothing is
-/// stamped, generation 0 stays for good, and nothing is waited for.
-///
-/// `named` is whether a record is, and `every` how often it looks.
-/// Whether the stamp is there: false where `told` -- to stop
-/// ([`crate::stopping`]) -- says so first: this runs inside the runtime,
-/// after the process listens for its signals, and a stamp landing after a
-/// stop nobody heard let a member already told to stop adopt, or raise by
-/// itself and fence its replacement (review-245-r6 F1). Blocking.
-pub(crate) fn wait_for_stamp<S>(
-    named: bool,
-    component: &str,
-    every: std::time::Duration,
-    told: &tokio::sync::watch::Receiver<bool>,
-    mut stamped: S,
-) -> Result<bool, String>
-where
-    S: FnMut() -> Result<bool, String>,
-{
-    if !named {
-        return Ok(true);
-    }
-    crate::wait_within_unless(
-        &format!("the ownership record's generation on {component}'s heads"),
-        None,
-        every,
-        Some(told),
-        || match stamped() {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(crate::Wait::NotYet(not_stamped(
-                component,
-                databases_of(component),
-            ))),
-            Err(failed) => Err(crate::Wait::NotYet(format!(
-                "its heads could not be read: {failed}"
-            ))),
-        },
-    )
-    .map(|stamped| stamped.is_some())
-}
-
-/// What a writer waiting for its stamp says it waits on, and where the
-/// cause is while it goes on (rule 1051; review-245-r6 F3): the migrate
-/// Job never retries, so one that stopped after this store's schema and
-/// before its stamp -- its seed refused, its seed's check, the stamp's own
-/// error -- leaves this wait with no end of its own. The Job is the
-/// chart's `<release>-migrate-<revision>`; `component`'s container in it
-/// stamps database 0, and where the store has `databases` of them, its
-/// `<component>-database-<n>` container each one past it.
-pub(crate) fn not_stamped(component: &str, databases: u32) -> String {
-    let past_the_first = if databases > 1 {
-        format!(
-            ", or its `{component}-database-<n>` container for a database past the first \
-             (n from 1 to {})",
-            databases - 1
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        "its migration has not stamped them yet (a head is at generation 0, and \
-         {URL_VAR} names a record): this writer adopts no epoch before it has. The stamp is \
-         the last step of the `{component}` container of this release's migrate Job \
-         (`<release>-migrate-<revision>`){past_the_first}: where this goes on, that \
-         container's log says why"
-    )
 }
 
 /// How many databases the chart gives `component`'s store

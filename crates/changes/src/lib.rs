@@ -986,6 +986,11 @@ impl TookOver {
 pub const LEASE_LAPSED: &str = "the writer's lease lapsed";
 pub const LEASE_RELEASED: &str = "the writer released its lease";
 pub const LEASE_FREE: &str = "no member held the lease";
+/// A writer with no Lease taking its seat at its process's start (M2 I5;
+/// DL 2026-12-21, condition 4). Recorded as a lapse (`reason_of`'s other
+/// arm) until the contract names a reason of its own: the words are a
+/// candidate.
+pub const STARTED: &str = "the writer started, holding no lease";
 
 /// Set once a commit of this process was refused by a newer epoch: another
 /// member took the partition over, and this one steps down and follows as a

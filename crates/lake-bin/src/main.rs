@@ -470,23 +470,27 @@ fn run() -> Result<(), String> {
                 }
             }
         }
-        // A sole writer waits here for its migrate's stamp, and told to
-        // stop meanwhile adopts nothing and stops (review-245-r6 F1).
+        // A writer with no lease a record is named to takes its seat here
+        // at its start, waiting in place while it is not taken; one no
+        // record is named to adopts, unless its heads carry a record's
+        // generation (DL 2026-12-21). Told to stop meanwhile, it takes and
+        // adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {
             holding.epoch(
                 &told,
-                // Every database it adopts in: its own, and each its
-                // ranges' heads are ahead in (step 3d).
+                // Whether any database it adopts in -- its own, and each
+                // its ranges' heads are ahead in (step 3d) -- carries a
+                // record's generation.
                 || {
                     for database in &every_database {
-                        if !database
+                        if database
                             .stamped()
                             .map_err(|failed| format!("the lake's database: {failed}"))?
                         {
-                            return Ok(false);
+                            return Ok(true);
                         }
                     }
-                    Ok(true)
+                    Ok(false)
                 },
                 || {
                     store

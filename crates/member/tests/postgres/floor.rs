@@ -1077,3 +1077,69 @@ fn a_raise_lost_with_its_tail_holds_takes_until_the_raiser_raises_above_the_floo
         .expect("the record names the server's identity now");
     assert_eq!(taken.generation, 4);
 }
+
+/// DL 2026-12-21, condition 4 (the 2026-12-20 red): a writer with no lease
+/// takes its seat at each start, as the process it is. A restart takes it
+/// again at a higher token, one change row a start, and the writer before
+/// it is the seat's holder no longer; neither adopts.
+#[test]
+fn a_writer_with_no_lease_takes_its_seat_again_at_each_start() {
+    let url = record_at("own_start");
+    seeded(&url, "street", 1);
+    let start = |holder: &str| {
+        let at = url.clone();
+        let seats = Seats::through(
+            Seat {
+                store: "street".into(),
+                writer_group: 0,
+                writer_groups: 1,
+            },
+            move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+            Look::waiting(),
+        );
+        let (_never, told) = tokio::sync::watch::channel(false);
+        let raised = std::sync::Mutex::new(None);
+        let epoch = meridian_member::member::Holding::started("street", seats, holder)
+            .epoch(
+                &told,
+                || panic!("a record is named: nothing adopted"),
+                || panic!("a record is named: nothing adopted"),
+                || Ok(()),
+                |by| {
+                    assert_eq!(by.why, meridian_changes::STARTED);
+                    *raised.lock().unwrap() = by.token;
+                    Ok(by.token.map_or(0, |token| token.epoch))
+                },
+            )
+            .unwrap()
+            .expect("not told to stop");
+        (
+            epoch,
+            raised.into_inner().unwrap().expect("a token to raise to"),
+        )
+    };
+    let (first, first_token) = start("street-0_1");
+    let (second, second_token) = start("street-0_2");
+    assert!(
+        second > first,
+        "a restart's token is higher: {second} after {first}"
+    );
+    assert_eq!(first_token.generation, second_token.generation);
+    let mut client = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let holder: Option<String> = client
+        .query_one(
+            "SELECT holder FROM ownership_seat WHERE store = 'street' AND writer_group = 0",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(holder.as_deref(), Some("street-0_2"));
+    let taken: i64 = client
+        .query_one(
+            "SELECT count(*) FROM ownership_change WHERE what = 'seat:street/0' AND cause = $1",
+            &[&meridian_changes::STARTED],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(taken, 2, "one change row a start");
+}
