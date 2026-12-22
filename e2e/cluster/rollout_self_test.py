@@ -698,16 +698,19 @@ def self_test():
     # then on, a fault, whether it came before the takeover was looked at or
     # after: nothing writes a statement to that store there.
     def since(after):
-        return [line[0] for line in kept.execute(street_since_sql(9, after)).fetchall()]
-    holds(stale_commits(since(0)), False, "both of its commits stamped before the take")
-    holds(commits_before_the_take(since(0)) == [1, 2] and not commits_before_the_take(since(2)), True,
-          "those past the last read before the upgrade said, and none where there is none")
+        return stale_commits("\n".join(line[0] for line in kept.execute(street_since_sql(9, after)).fetchall()))
+    holds(since(0) == ([], [1, 2]), True, "both of its commits stamped before the take, and said")
+    holds(since(2) == ([], []), True, "none past the last read before the upgrade, and that was read")
+    # A read that failed answers nothing, and is no answer that there is none
+    # (the second review of 2026-12-22, 4).
+    for unread in ("", "error: unable to upgrade connection"):
+        holds(stale_commits(unread) == (["not read"], []), True, f"answered {unread!r}: not read, a fault")
     kept.executescript("delete from street_change where partition = 'street' and epoch = 9;"
                        "insert into street_change values ('street', 3, 4, 'statement.insert', 200);")
     looked = street_take(one(STREET_TAKE_SQL))
     holds(not_taken_over((0, 4), looked, ["street-new-2"]) or one(street_below_sql(9)) != str(looked["last_below"]), False,
           "a stale commit before the look, none under the take yet: the look takes it in")
-    holds(stale_commits(since(2)) == [3], True, "a commit of the published pod's stamped as the take began: stale")
+    holds(since(2) == ([3], []), True, "a commit of the published pod's stamped as the take began: stale")
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.py")) as source:
         arm = source.read()
     holds(0 <= arm.find("asked(rollout.STREET_HEAD_SQL)") < arm.find("kept = helm(") < arm.find(
@@ -955,6 +958,17 @@ def self_test():
     holds(after_it(bare, before=""), False, "the floor before the upgrade not read: not a fault")
     holds("no answer" in getattr(arms[-1], "unheld", ""), True, f"but said ({getattr(arms[-1], 'unheld', '')})")
     holds(after_it(leased, before={**leased, "raises": "{"}), False, "the raises before the upgrade not reading: not a fault")
+    # What `carried_on` passes over is said (the second review, 10).
+    for floor in ("", "two"):
+        holds(after_it(leased, before={**leased, "floor": floor}), False, "the floor before the upgrade no number: not a fault")
+        holds(f"the floor before the upgrade is {floor or 'none'}, no number" in arms[-1].unheld, True,
+              f"but said ({arms[-1].unheld})")
+    many = [{**one, "generation": generation, "database_identity": f"73/{generation:08d}"} for generation in range(2, 66)]
+    full = {**leased, "floor": "65", "raises": json.dumps(many)}
+    after_it({**full, "floor": "66", "raises": json.dumps([*many[1:], {**many[-1], "generation": 66}])}, before=full)
+    holds("64 raises before the upgrade, the most it keeps" in arms[-1].unheld, True,
+          f"a floor that lists all it keeps drops its oldest: said, not judged ({arms[-1].unheld})")
+    after_it(leased, before={**leased, "raises": "{"})
     holds("do not read" in arms[-1].unheld, True, f"but said ({arms[-1].unheld})")
     for what, text, name in (("the cluster's", harness, "arm"), ("the failover harness's", failover, "UPGRADE_FLOOR")):
         holds(f"if written and {name}.unheld:" in text, True, f"{what} arm says so")
