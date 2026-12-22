@@ -426,10 +426,37 @@ impl PostgresStore {
     /// successor's token. A seat that cannot be read refuses as
     /// [`Self::row_in_record`] does.
     pub(crate) fn mine_to_learn(&self, partition: &str, row: &Assigned) -> Result<bool> {
-        if row.moving_to.is_some()
-            || row.writer_group != self.groups.mine()
-            || row.database != Some(self.database_number())
-        {
+        Ok(row.database == Some(self.database_number()) && self.my_seats(partition, row)?)
+    }
+
+    /// Whether `partition`, its head let go here, is this writer's in
+    /// another of the book's databases by `row`, read just before -- moved
+    /// home, its group unchanged, its open not made or not known here (M2
+    /// 4.2 step 5, and Crashes after step 4): learnt then in every
+    /// database's store, each of which routes by its own (review rows PR 1,
+    /// R5 F3), so the act goes where the record names and opens it there.
+    /// Learnt from the record's answer alone, under the seat
+    /// [`Self::mine_to_learn`] asks for: where the record is silent, what
+    /// the member holds of the partition stays.
+    pub(super) fn learnt_elsewhere(&self, partition: &str, row: &Assigned) -> Result<bool> {
+        let others = self.other_databases();
+        let elsewhere = |d: u32| others.iter().any(|other| other.database_number() == d);
+        if !row.database.is_some_and(elsewhere) || !self.my_seats(partition, row)? {
+            return Ok(false);
+        }
+        self.fence.learn(partition, row.token, row.database);
+        for other in &others {
+            other.fence.learn(partition, row.token, row.database);
+        }
+        self.groups.assign(partition, Some(row.writer_group));
+        Ok(true)
+    }
+
+    /// Whether `row` is open naming this writer's group, whose seat this
+    /// member still holds ([`Self::mine_to_learn`]), whatever database it
+    /// names.
+    fn my_seats(&self, partition: &str, row: &Assigned) -> Result<bool> {
+        if row.moving_to.is_some() || row.writer_group != self.groups.mine() {
             return Ok(false);
         }
         let Some(placing) = self.placing.get() else {
