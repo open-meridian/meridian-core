@@ -1,6 +1,7 @@
 //! What the book answers a command routed to its writer group (M5 5.3).
 
 use meridian_bus::routing::asked;
+use meridian_changes::assignment::Assigned;
 use meridian_changes::owning::{facts, finds, Finds};
 
 use super::PostgresStore;
@@ -101,6 +102,13 @@ impl PostgresStore {
             partition: partition.to_string(),
             group,
         })
+    }
+
+    /// Whether a command, its partition's head let go here, was routed to an
+    /// owner value and `row` still names this writer until the switch: held
+    /// then, whatever group the head names (M5 5.3).
+    pub(super) fn holds_routed(&self, partition: &str, row: &Assigned) -> Result<bool> {
+        Ok(asked::now().is_some() && self.moving_from_here(partition, row)?)
     }
 
     /// The facts of `failed`, a routed command's refusal about ownership,

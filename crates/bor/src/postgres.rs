@@ -2830,6 +2830,12 @@ impl PostgresStore {
                                 partition: partition.to_string(),
                                 group: row.writer_group,
                             }));
+                        } else if let_go
+                            && self
+                                .holds_routed(partition, &row)
+                                .map_err(Unbatched::Whole)?
+                        {
+                            return Err(Unbatched::Whole(owning::moving_away(partition)));
                         }
                     }
                 }

@@ -577,7 +577,7 @@ async fn a_routed_command_is_held_until_its_moves_switch_and_then_the_targets() 
         let token = || token_of(&h, &partition);
         let before = token();
         let said: Arc<std::sync::Mutex<Vec<Result<(), String>>>> = Default::default();
-        points::arm("book.switch.let-go", &partition, {
+        points::arm("book.switch.committed", &partition, {
             let (zero, said) = (h.zero.1.clone(), Arc::clone(&said));
             let (partition, account) = (partition.clone(), account.clone());
             Arc::new(move |_| {
@@ -591,7 +591,7 @@ async fn a_routed_command_is_held_until_its_moves_switch_and_then_the_targets() 
             })
         });
         let (ended, opens) = moved_in::moved_counting_opens(&h, &partition, 1);
-        points::disarm("book.switch.let-go", &partition);
+        points::disarm("book.switch.committed", &partition);
         assert!(
             matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
             "{ended:?}"
