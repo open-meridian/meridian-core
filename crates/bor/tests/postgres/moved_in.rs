@@ -150,6 +150,81 @@ async fn the_targets_next_write_after_a_move_between_writer_groups_is_accepted_n
     blocking(move || drop(h));
 }
 
+/// `h`'s record's item reads made to fail, or to answer again: what a
+/// control database out of reach leaves a member reading an item's row.
+fn item_reads_fail(h: &TwoDatabases, fail: bool) {
+    let (from, to) = if fail {
+        ("ownership_item_now", "ownership_item_now_away")
+    } else {
+        ("ownership_item_now_away", "ownership_item_now")
+    };
+    let mut admin = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+    admin
+        .batch_execute(&format!("ALTER FUNCTION {from}(text, text) RENAME TO {to}"))
+        .unwrap();
+}
+
+/// R4 F1 (M2 6.1: "commits and reads go on under the tokens members hold";
+/// 4.1, a refusal per item; section 5 rule 8; T12): a partition moved into
+/// group 1 and opened there by its writer's seat in another process, written
+/// at group 1's member while the record's item rows cannot be read. The
+/// token it holds for the partition is not learnt: that write alone is
+/// refused, to be asked again, naming the control database and the
+/// partition -- never fenced, so the member never steps down -- and once
+/// the record answers it is written under the record's token. Before, the
+/// read failed silently, the head decided, and the write was refused as
+/// fenced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_into_a_group_written_while_the_record_does_not_answer_is_refused_by_name_never_fenced(
+) {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 7);
+    let accounts = accounts_in("ACC-R4-SILENT", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Opened under the record's token by group 1's seat in another
+    // process: this member holds its seat's token for it alone.
+    let urls = [h.urls[0].to_string(), h.urls[1].to_string()];
+    let record = h.record.to_string();
+    blocking(|| opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition));
+    blocking(|| h.one.1.database(1).read_owner(&partition)).unwrap();
+    blocking(|| item_reads_fail(&h, true));
+    let act = |key: &'static str| {
+        let (one, account) = (h.one.1.clone(), accounts[0].clone());
+        blocking(move || {
+            let mut decided = false;
+            let acted = Store::act(
+                one.as_ref(),
+                &account,
+                "",
+                key,
+                key.as_bytes(),
+                &mut |_, _| {
+                    decided = true;
+                    Err(StoreError::Invalid("decided".into()))
+                },
+            );
+            (decided, acted.map(|_| ()))
+        })
+    };
+    let (decided, acted) = act("r4-silent-1");
+    assert!(!decided, "never decided while its token is not learnt");
+    match &acted {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains("control database") && words.contains(partition.as_str()),
+            "refused naming the control database and the partition: {words}"
+        ),
+        other => panic!("refused to be asked again, never fenced: {other:?}"),
+    }
+    assert!(!meridian_changes::fenced_seen(), "no writer fenced");
+    blocking(|| item_reads_fail(&h, false));
+    let (decided, _) = act("r4-silent-2");
+    assert!(decided, "decided once the record answers");
+    assert!(!meridian_changes::fenced_seen(), "no writer fenced");
+    blocking(move || drop(h));
+}
+
 /// The target group's writer serves a partition moved into its group: it
 /// learns the item's token from the record's row and opens the head there
 /// under it, served on its own store; the mover, group 0's, never opens at
@@ -886,6 +961,169 @@ async fn an_account_that_left_its_partition_is_answered_from_its_close_naming_wh
             "not the owner, naming the partition its close names"
         ),
         other => panic!("answered not the owner: {other:?}"),
+    }
+    blocking(move || drop(h));
+}
+
+/// R4 F2 (M2 4.2 step 5: a request that reaches the target before its head
+/// is open is held there until it opens; 4.5, "which wins: the record's
+/// row"; the routing spec's 5.3: the record names it owner and its head is
+/// not open yet, held): an account moved out of a partition of group 0's,
+/// the partition then moved into group 1's database, and the account moved
+/// back -- closed where it went, switched in the record to the partition
+/// it first left, and not opened there yet. Acted on at group 1, by the
+/// record's word read on its member's miss, it meets its first close in
+/// that partition, older than the record's switch: the record is read once
+/// and holds it there, so the act is held for its open, never decided and
+/// never sent back where that close named; once opened, it is served at
+/// group 1. Before, the old close answered "not the owner", naming group
+/// 0 and the partition it had left, over the record's word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_moved_back_and_not_opened_yet_is_held_for_its_open_never_sent_where_an_older_close_names(
+) {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 5), partition_of(0, 6));
+    assert_ne!(from, to);
+    let accounts = accounts_in("ACC-BACK", &from, 2, &h.zero.0, h.zero.1.as_ref()).await;
+    let (stays, back) = (accounts[0].clone(), accounts[1].clone());
+    super::placing::moved_by_request(&h, 0, &back, &to)
+        .await
+        .expect("moved within group 0");
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &from, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Opened at group 1's database by its writer's next write there.
+    write_once(&h.one.0, &stays, 1).await.unwrap();
+    points::arm(
+        "book.account.switched",
+        &back,
+        Arc::new(|_| Err("its member stopped after the switch".into())),
+    );
+    let stopped = super::placing::moved_by_request(&h, 0, &back, &from).await;
+    points::disarm("book.account.switched", &back);
+    assert!(stopped.is_err(), "stopped after its switch: {stopped:?}");
+    assert_eq!(
+        blocking(|| super::placing::held_in(&h, &back)).as_deref(),
+        Some(from.as_str()),
+        "the record names the partition it moved back to"
+    );
+    let act = |key: &str| {
+        blocking(|| {
+            let mut decided = false;
+            let acted = Store::act(
+                h.one.1.as_ref(),
+                &back,
+                "",
+                key,
+                key.as_bytes(),
+                &mut |_, _| {
+                    decided = true;
+                    Err(StoreError::Invalid("decided".into()))
+                },
+            );
+            (decided, acted.map(|_| ()))
+        })
+    };
+    let (decided, acted) = act("back-1");
+    assert!(!decided, "never decided before its open");
+    match &acted {
+        Err(StoreError::Held(words)) | Err(StoreError::Unavailable(words)) => assert!(
+            words.contains(back.as_str()),
+            "held for its open, naming the account: {words}"
+        ),
+        other => panic!("held for its open, never sent where its older close names: {other:?}"),
+    }
+    assert!(
+        blocking(|| super::placing::swept_until_opened(&h, &back, &from)),
+        "opened in {from}"
+    );
+    let (decided, acted) = act("back-2");
+    assert!(decided, "served at group 1 once opened: {acted:?}");
+    blocking(move || drop(h));
+}
+
+/// How many rows database `d` of `h` holds of `account` in each table the
+/// book projects it into.
+fn projected(h: &TwoDatabases, d: usize, account: &str) -> Vec<(&'static str, i64)> {
+    let mut client = postgres::Client::connect(&h.urls[d], postgres::NoTls).unwrap();
+    [
+        "book_position",
+        "book_lot",
+        "book_figures",
+        "book_attributes",
+    ]
+    .into_iter()
+    .map(|table| {
+        let count = client
+            .query_one(
+                &format!("SELECT count(*) FROM {table} WHERE account_id = $1"),
+                &[&account],
+            )
+            .unwrap()
+            .get(0);
+        (table, count)
+    })
+    .collect()
+}
+
+/// R4 F7 (M2 4.2 step 3: the open is made over the account's copied data):
+/// two accounts closed in a partition of group 0's toward partitions of
+/// group 1's, their moves stopped there, and the partition they left then
+/// moved into group 1's database. The open picks the database it copies
+/// from by where that partition is now, which holds no row of either
+/// account. Each open is refused, to be asked again, naming the partition
+/// -- never made without what the account held -- and once the partition
+/// is back in the database the closes were made in, each is opened with
+/// all of it. One goes to the book's first partition, where an account no
+/// row is held of is taken to be: before, it was opened there without its
+/// projections. The other goes to another partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_open_whose_named_source_holds_no_row_of_its_account_is_refused_by_name_never_made_without_its_data(
+) {
+    let h = blocking(two_databases);
+    let from = partition_of(0, 3);
+    let targets = [
+        meridian_bor::store::FIRST_PARTITION.to_string(),
+        partition_of(1, 3),
+    ];
+    let theirs = accounts_in("ACC-SOURCE", &from, 3, &h.zero.0, h.zero.1.as_ref()).await;
+    let mut moving = Vec::new();
+    for (account, to) in theirs[1..].iter().zip(&targets) {
+        write_once(&h.zero.0, account, 1).await.unwrap();
+        let held = blocking(|| projected(&h, 0, account));
+        super::placing::stopped_after_its_close(&h, 0, account, &from, to).await;
+        moving.push((account, to, held));
+    }
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &from, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Opened at group 1's database by its writer's next write there.
+    write_once(&h.one.0, &theirs[0], 1).await.unwrap();
+    for (account, to, held) in &moving {
+        let opened = super::placing::moved_by_request(&h, 1, account, to).await;
+        if opened.is_ok() {
+            assert_eq!(
+                &blocking(|| projected(&h, 1, account)),
+                held,
+                "{account} opened in {to} without what it held"
+            );
+        }
+        let refused = opened.expect_err("refused while its source holds no row of it");
+        assert!(
+            refused.contains(from.as_str()) && refused.contains("holds no row"),
+            "refused naming its source: {refused}"
+        );
+    }
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &from, 0));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    for (account, to, held) in &moving {
+        assert!(
+            blocking(|| super::placing::swept_until_opened(&h, account, to)),
+            "{account} opened in {to} once its source is back"
+        );
+        assert_eq!(
+            &blocking(|| projected(&h, 1, account)),
+            held,
+            "{account} opened in {to} with what it held"
+        );
     }
     blocking(move || drop(h));
 }

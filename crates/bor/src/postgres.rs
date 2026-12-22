@@ -196,6 +196,10 @@ pub struct PostgresStore {
     lanes: Mutex<HashMap<String, Arc<Lane>>>,
     /// The partition each account was last found in.
     placed: Mutex<HashMap<String, String>>,
+    /// The partition the record named for an account where this member's
+    /// view of it is the record's word, read on a miss (M2 4.5): a close
+    /// that says the account left it is checked against the record once.
+    record_named: Mutex<HashMap<String, String>>,
     /// Told of each batch's commits, in their order, once it commits.
     committed: Mutex<Option<Committed>>,
     /// Its writer group and the book's count (step 3d; section 6.3): the
@@ -287,6 +291,7 @@ impl PostgresStore {
             watch,
             lanes: Mutex::default(),
             placed: Mutex::default(),
+            record_named: Mutex::default(),
             committed: Mutex::default(),
             groups: meridian_changes::groups::Groups::one(),
             adopting: Mutex::new(()),
@@ -2783,16 +2788,21 @@ impl PostgresStore {
                 // learnt, and a head let go opened by this writer from the
                 // record before the batch. Open naming another group, the
                 // head let go: not the owner, naming the row's group. Any
-                // other row -- moving, none, not read -- leaves the head to
-                // decide as before.
+                // other row -- moving, or none -- leaves the head to decide
+                // as before. Not read, this partition's batch alone is
+                // refused, to be asked again, naming the control database:
+                // never compared, so never fenced (M2 6.1; rule 8; T12).
                 let let_go = held.get::<_, &str>(5) == meridian_changes::moves::LET_GO;
                 let above = meridian_changes::token::Token {
                     generation: u32::try_from(held.get::<_, i32>(4)).unwrap_or_default(),
                     epoch: held.get::<_, i64>(1) as u64,
                 } > self.fence.token_of(partition);
                 if (let_go || above) && self.looks_up_in_record() {
-                    if let Some(row) = self.row_in_record(partition) {
-                        if self.mine_to_learn(&row) {
+                    if let Some(row) = self.row_in_record(partition).map_err(Unbatched::Whole)? {
+                        if self
+                            .mine_to_learn(partition, &row)
+                            .map_err(Unbatched::Whole)?
+                        {
                             self.fence.learn(partition, row.token, row.database);
                             self.groups.assign(partition, Some(row.writer_group));
                             if let_go {
@@ -3495,7 +3505,33 @@ impl PostgresStore {
                 // view, naming it -- the caller re-routes once; neither the
                 // record nor another database is read for an act the view
                 // placed. This group's is acted on where it went.
+                //
+                // A view that placed it here by the record's word, the
+                // close saying it left: that close may be older than the
+                // record's switch -- moved back, its open here not made
+                // yet. The record is read once, as on a miss (4.5, "which
+                // wins: the record's row"): naming this partition, the act
+                // is held for its open (4.2 step 5; routing 5.3), never
+                // sent where the close names; naming another, it is
+                // followed; naming the close's, answered from the close.
                 Err(StoreError::Left(to)) => {
+                    if self.named_by_record(account_id, &partition) {
+                        let found = self.found_for(&mut command)?;
+                        if found == partition {
+                            return Err(StoreError::Held(format!(
+                                "account {account_id} is moving in {partition}: ask again in a moment"
+                            )));
+                        }
+                        // In every database's view, so it is read once.
+                        self.learn_recorded(account_id, &found);
+                        for other in self.other_databases() {
+                            other.learn_recorded(account_id, &found);
+                        }
+                        if found != to {
+                            partition = found;
+                            continue;
+                        }
+                    }
                     self.place(account_id, &to);
                     command.nowhere_else = false;
                     if !self.groups.owns(&to) {
@@ -7546,6 +7582,31 @@ impl PostgresStore {
     /// it there, never placing it again.
     pub fn learn_placement(&self, account_id: &str, partition: &str) {
         self.place(account_id, partition);
+    }
+
+    /// [`Self::learn_placement`], `partition` the record's word for
+    /// `account_id`, read on this member's miss (M2 4.5).
+    pub fn learn_recorded(&self, account_id: &str, partition: &str) {
+        self.place(account_id, partition);
+        self.record_named
+            .lock()
+            .expect("placements poisoned")
+            .insert(account_id.to_string(), partition.to_string());
+    }
+
+    /// Whether this member's view holds `account_id` in `partition` by the
+    /// record's word ([`Self::learn_recorded`]), in any of its databases'
+    /// stores.
+    fn named_by_record(&self, account_id: &str, partition: &str) -> bool {
+        let named = |store: &PostgresStore| {
+            store
+                .record_named
+                .lock()
+                .expect("placements poisoned")
+                .get(account_id)
+                .is_some_and(|named| named == partition)
+        };
+        named(self) || self.other_databases().iter().any(|other| named(other))
     }
 
     /// The takeovers and findings database `d`'s store keeps beside its

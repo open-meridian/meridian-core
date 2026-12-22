@@ -116,52 +116,67 @@ impl PostgresStore {
     /// writer finds its head held above the token it holds for it (M2 2.3:
     /// a token per item, from the record; 4.2 step 5; 7.1: the refreshed
     /// map is the learn; DL 2026-12-20, ruling A): a range moved into this
-    /// writer's group, its head opened under the switch's token. Learnt
-    /// only where the row is open naming this writer's group and this
-    /// database, and this member still holds its group's seat at the token
-    /// it took it under, read after the row: read before a later take of
-    /// the seat, the row's token is this seat's or a move's; read after
-    /// one, the seat names the later take, and a writer deposed never
-    /// learns its successor's token. Nothing learnt where the record is
-    /// not wired, holds no row of it or does not answer: the head decides
-    /// as before. The book's writer learns the same way.
-    pub(super) fn learn_from_record(&self, item: &str) {
+    /// writer's group, its head opened under the switch's token. Three
+    /// ways:
+    ///
+    /// - **Learnt** where the row is open naming this writer's group and
+    ///   this database, and this member still holds its group's seat at the
+    ///   token it took it under, read after the row: read before a later
+    ///   take of the seat, the row's token is this seat's or a move's; read
+    ///   after one, the seat names the later take, and a writer deposed
+    ///   never learns its successor's token.
+    /// - **Refused** -- nothing learnt, and the head decides as before --
+    ///   where the record is not wired, holds no row of it, or its row
+    ///   names another group or database, a move, or a seat taken since.
+    /// - **Not read** where the record does not answer: that item's write
+    ///   alone is refused, to be asked again, naming the control database
+    ///   and the item -- never compared, so never fenced, and its writer
+    ///   never steps down (M2 6.1, "commits and reads go on under the
+    ///   tokens members hold"; 4.1; section 5 rule 8; T12).
+    ///
+    /// The book's writer learns the same way.
+    pub(super) fn learn_from_record(&self, item: &str) -> Result<()> {
         let Some(placing) = self.placing.get() else {
-            return;
+            return Ok(());
         };
-        let Ok(mut client) = (placing.open)() else {
-            return;
+        let unread = |words: String| {
+            StoreError::Unavailable(format!(
+                "{item}'s token is not learnt: the control database's row of it cannot be read \
+                 ({words}): ask again"
+            ))
         };
+        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
         let mine = self.groups.mine();
         let held = Item {
             store: LAKE.into(),
             item: item.to_string(),
         };
-        let Ok(Some(row)) = assignment::now(&mut client, &held) else {
-            return;
+        let Some(row) = assignment::now(&mut client, &held).map_err(unread)? else {
+            return Ok(());
         };
         if row.moving_to.is_some()
             || row.writer_group != mine
             || row.database != Some(self.database)
         {
-            return;
+            return Ok(());
         }
         let Some(seated) = (placing.seated)() else {
-            return;
+            return Ok(());
         };
         let seat = Seat {
             store: LAKE.into(),
             writer_group: mine,
             writer_groups: self.groups.count(),
         };
-        let seated_still = meridian_changes::seat::now(&mut client, &seat).is_ok_and(|now| {
-            now.holder.as_deref() == Some(seated.holder.as_str())
-                && (now.generation, now.epoch) == (seated.seat.generation, seated.seat.epoch)
-        });
-        if seated_still {
+        let now = meridian_changes::seat::now(&mut client, &seat)
+            .map_err(|failed| unread(silent_where_cancelled(failed)))?;
+        if now.holder.as_deref() == Some(seated.holder.as_str())
+            && (now.generation, now.epoch) == (seated.seat.generation, seated.seat.epoch)
+        {
             self.fence.learn(item, row.token, row.database);
             self.groups.assign(item, Some(mine));
         }
+        Ok(())
     }
 
     /// `dataset` placed: its row as the record holds it where there is one,

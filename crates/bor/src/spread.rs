@@ -194,7 +194,8 @@ impl Spread {
         let Some(from) = crate::moves::opens_from(key) else {
             return Ok(());
         };
-        let source = self.database(self.of(from));
+        let named = self.own().database_in_record(from)?;
+        let source = self.database(named.unwrap_or_else(|| self.of(from)));
         self.database(here)
             .brought_from(source, account_id, key, &|named: &str| {
                 self.of(named) == here
@@ -484,7 +485,7 @@ impl Spread {
                 .map(|held| held.partition);
             // Kept, so the record is read on a miss only, never per act.
             if let Some(partition) = &placed {
-                self.own().learn_placement(account_id, partition);
+                self.own().learn_recorded(account_id, partition);
             }
             return Ok(placed);
         }

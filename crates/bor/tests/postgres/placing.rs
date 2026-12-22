@@ -701,7 +701,7 @@ pub(super) async fn moved_by_request(
 
 /// The control group's sweep over `h`'s databases, until `account` is
 /// opened in `to`, within fifteen seconds: whether it was.
-fn swept_until_opened(h: &TwoDatabases, account: &str, to: &str) -> bool {
+pub(super) fn swept_until_opened(h: &TwoDatabases, account: &str, to: &str) -> bool {
     let databases: Vec<Arc<PostgresStore>> = (0..h.urls.len() as u32)
         .map(|d| h.zero.1.database(d).clone())
         .collect();
@@ -727,7 +727,7 @@ fn swept_until_opened(h: &TwoDatabases, account: &str, to: &str) -> bool {
 /// A move of `account` from `from` to `to`, asked of writer group
 /// `group`'s member, its member stopped after the close and before the
 /// switch: the record's row still names `from`.
-async fn stopped_after_its_close(
+pub(super) async fn stopped_after_its_close(
     h: &TwoDatabases,
     group: u32,
     account: &str,
