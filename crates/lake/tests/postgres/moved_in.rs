@@ -315,8 +315,8 @@ fn an_open_under_a_token_done_already_answers_done_and_never_takes_the_head_back
 /// split's children stay with their parent's group): a range moved into
 /// group 1 through the record and split by its writer is written by that
 /// writer, each child under its parent's token, and nothing says a newer
-/// writer holds one. A split writes no row of a child in the record.
-/// Before, each child's head was made at the switch's token, above the
+/// writer holds one, by another of its processes' stores too, which learns
+/// a child from the record. Before, each child's head was made at the switch's token, above the
 /// seat's the writer held for it: its first write was refused as fenced,
 /// and the writer's member told to step down.
 #[test]

@@ -22,18 +22,19 @@ use crate::partition_moves::OpenRecord;
 /// The ownership record a writer places its new datasets through, and its
 /// own seat in it as held at each ask.
 pub(super) struct Placing {
-    open: Arc<OpenRecord>,
-    seated: Arc<Seated>,
+    pub(super) open: Arc<OpenRecord>,
+    pub(super) seated: Arc<Seated>,
 }
 
 /// The record's store name for the lake's items.
-const LAKE: &str = "lake";
+pub(super) const LAKE: &str = "lake";
 
 impl PostgresStore {
     /// Each new dataset this writer is asked to write placed first in the
     /// ownership record `open` makes sessions on, under this writer's seat
-    /// as `seated` answers it at each ask (M2 10.7; L9). Set once; with one
-    /// writer group, nothing is placed.
+    /// as `seated` answers it at each ask (M2 10.7; L9), and each range it
+    /// splits split there ([`super::split`]). Set once; with one writer
+    /// group, nothing is placed.
     pub fn places_through_record(&self, open: Arc<OpenRecord>, seated: Arc<Seated>) {
         let _ = self.placing.set(Placing { open, seated });
     }
@@ -46,11 +47,13 @@ impl PostgresStore {
     }
 
     /// Each of `datasets` not yet begun in this database placed in the
-    /// record, before the write's transaction, on `conn` with none open.
+    /// record, before the write's transaction, on `conn` with none open;
+    /// and any split of theirs owed there made first.
     pub(super) fn placed_first(&self, conn: &mut Connection, datasets: &[&str]) -> Result<()> {
         let Some(placing) = self.placing.get() else {
             return Ok(());
         };
+        self.finish_owed_splits(datasets);
         if !self.groups.several() {
             return Ok(());
         }
@@ -90,9 +93,8 @@ impl PostgresStore {
     /// generation, epoch 0 (N1), and raised by the commit's compare. None
     /// where nothing is placed here: one writer group, no record, or a
     /// split's child. A child's head is made by its split beside its
-    /// parent's, under the parent's token, and the record holds no row of
-    /// it: a known gap, its own short proposal (DL 2026-12-20, CTO 4d L9
-    /// 1.5); its move is refused by name, its routing rides its parent's.
+    /// parent's, under the parent's token, and its row in the record by that
+    /// split too ([`super::split`]): it is never placed here.
     pub(super) fn placed_at(&self, partition: &str) -> Result<Option<Token>> {
         if self.placing.get().is_none()
             || !self.groups.several()
@@ -142,9 +144,9 @@ impl PostgresStore {
     ///   tokens members hold"; 4.1; section 5 rule 8; T12).
     ///
     /// The record's row for it is its own, else that of the nearest range it
-    /// was split from ([`crate::range::lineage`]): a split writes no row of
-    /// its children's, which stay with their parent's group under the token
-    /// its head was at, until a move makes one of them a row (section 6.1).
+    /// was split from ([`crate::range::lineage`]): while its split is owed
+    /// there ([`super::split`]) a child has none, and stays with its
+    /// parent's group under the token its head was at (section 6.1).
     ///
     /// The book's writer learns the same way.
     pub(super) fn learn_from_record(&self, item: &str) -> Result<()> {
@@ -200,8 +202,9 @@ impl PostgresStore {
 
     /// The `children` of `parent`'s split held as it is: named to its group
     /// `named` (section 6.1), and at the token learnt for it where that is
-    /// above the seat's, which each child's head was made at. The record
-    /// holds no row of a child ([`Self::learn_from_record`]).
+    /// above the seat's, which each child's head was made at: the record
+    /// answers the same token for a child once it holds the split, so none
+    /// is asked for.
     pub(super) fn held_as_their_parent(
         &self,
         parent: &str,

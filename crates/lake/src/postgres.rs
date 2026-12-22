@@ -26,6 +26,7 @@ use meridian_domain::v1::{
 mod moves;
 mod placing;
 mod seed;
+pub(crate) mod split;
 pub use moves::{RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
 
@@ -206,6 +207,8 @@ pub struct PostgresStore {
     placing: std::sync::OnceLock<placing::Placing>,
     placed:
         std::sync::Mutex<std::collections::HashMap<String, Option<meridian_changes::token::Token>>>,
+    /// The splits made here that the record does not hold yet.
+    owed_splits: split::OwedSplits,
 }
 
 /// The dataset locks' space (several writer groups): a dataset's batch
@@ -476,6 +479,7 @@ impl PostgresStore {
             latest_all: std::sync::atomic::AtomicBool::new(false),
             placing: std::sync::OnceLock::new(),
             placed: std::sync::Mutex::default(),
+            owed_splits: split::OwedSplits::default(),
             retakes_as: "lake",
         })
     }
@@ -4234,6 +4238,7 @@ impl Store for PostgresStore {
         // A range another group writes is its writer's to split.
         self.owned(partition)?;
         self.epoch_now()?;
+        let recorded = self.split_read(partition)?;
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
         // Its batches wait for this one commit (section 6.1).
@@ -4338,6 +4343,9 @@ impl Store for PostgresStore {
         tx.commit().map_err(unavailable)?;
         // The children stay with the parent's group (section 6.1).
         self.held_as_their_parent(partition, &children, named.map(|group| group as u32));
+        if let Some(read) = recorded {
+            self.split_recorded(partition, &children, read);
+        }
         Ok(split)
     }
 
@@ -5918,6 +5926,7 @@ impl Store for PostgresStore {
                     self.fence.adopt_token(token);
                     // A token per item, as the record answered them (M2 2.3).
                     self.fence.adopt_taken(by);
+                    self.finish_taken_splits(conn, by);
                     return Ok(token.epoch);
                 }
             }

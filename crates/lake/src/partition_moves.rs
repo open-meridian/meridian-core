@@ -187,7 +187,8 @@ impl Mover {
     /// where the record names that group and database already (a range
     /// moved home to the database its row names, or a target its switch
     /// left let go): the open is under it. Refused by name where the record
-    /// holds no row for it, or refuses the intent.
+    /// holds no row for it, or refuses the intent; and to be asked again
+    /// where it does not hold the split that made the range yet.
     fn intend(
         &self,
         partition: &str,
@@ -205,6 +206,18 @@ impl Mover {
         };
         let mut client = open()
             .map_err(|failed| StoreError::Unavailable(meridian_changes::seat::silent(&failed)))?;
+        // Split, and its split not in the record yet: whatever row it has is
+        // not its own to move until its range's writer has recorded it.
+        if let Some((above, row)) = crate::postgres::split::owed_above(&mut client, partition)
+            .map_err(StoreError::Unavailable)?
+        {
+            return Err(StoreError::Unavailable(format!(
+                "{partition} is not moved yet: the ownership record does not hold the split of \
+                 {above} that made it, which writer group {}'s writer owes there: ask again in a \
+                 moment",
+                row.writer_group
+            )));
+        }
         let read = assignment::now(&mut client, &item)
             .map_err(StoreError::Unavailable)?
             .ok_or_else(|| StoreError::FailedPrecondition {

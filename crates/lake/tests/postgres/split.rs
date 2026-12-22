@@ -1,108 +1,608 @@
-//! Rows PR 1b: a range split while a move of it is under way (DL
-//! 2026-12-22, "a split range in the ownership record", test 9): the split
-//! is one transaction and cannot abort, so the move does. Whatever the
-//! mover read before, it finds the range closed at its switch.
+//! Rows PR 1b: a range's split in the ownership record, made by the lake
+//! after its own (DL 2026-12-22, "a split range in the ownership record",
+//! its tests 4 to 10, and "three follow-ups to the split ruling"). Each
+//! seat's holder here is a process, as a member's is, never its member's
+//! name.
 
 use super::moved_in::{mover, two_groups, written_by};
-use super::moves::{mover_of, now, range_row, record_of};
+use super::moves::{now, opener, range_row};
 use super::*;
+use meridian_changes::assignment::{self, Assigned, Change, Item};
+use meridian_changes::groups::Groups;
 use meridian_changes::moves::points;
-use meridian_lake::partition_moves::Asked;
+use meridian_changes::seat::Seat;
+use meridian_changes::token::Token;
+use meridian_lake::partition_moves::{Asked, Ended, Mover, OpenRecord};
+use meridian_lake::store::StoreError;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
-/// Group 0's range, its row in the record, and a mover stopped just after
-/// its intent, where `dataset` is split by its writer: what the move
-/// answered, the mover then ended there where `ends`.
-fn split_after_the_intent(
-    tag: &str,
-    ends: bool,
-    after: impl FnOnce(&meridian_lake::partition_moves::Mover, Result<String, String>),
-) {
-    let (url, zero, _one) = two_groups(&format!("lake-split-{tag}"));
+/// The seat a writer's store is wired to answer.
+type Held = Arc<Mutex<Option<assignment::Mover>>>;
+
+/// `store` wired to the record `open` reaches, `held` its seat at each ask,
+/// as a member wires it before it takes over.
+fn wired(store: &PostgresStore, open: Arc<OpenRecord>, held: &Held) -> Arc<assignment::Seated> {
+    let held = Arc::clone(held);
+    let seated: Arc<assignment::Seated> = Arc::new(move || held.lock().unwrap().clone());
+    store.places_through_record(open, Arc::clone(&seated));
+    seated
+}
+
+/// `group`'s seat of `count` taken in the record by the process `holder`,
+/// kept in `held` as a member keeps it, and `store` taken over under it by
+/// the member `lake-<group>`.
+fn taken_over(
+    store: &PostgresStore,
+    record: &Scratch,
+    (group, count): (u32, u32),
+    holder: &str,
+    held: Option<&Held>,
+) -> Token {
+    let seat = Seat {
+        store: "lake".into(),
+        writer_group: group,
+        writer_groups: count,
+    };
+    let taken =
+        meridian_changes::seat::take_items(&*opener(record), &seat, holder, "a test's writer")
+            .unwrap();
+    if let Some(held) = held {
+        *held.lock().unwrap() = Some(assignment::Mover {
+            holder: holder.into(),
+            seat: taken.token,
+        });
+    }
+    Store::take_over(
+        store,
+        &meridian_changes::TookOver {
+            member: format!("lake-{group}"),
+            token: Some(taken.token),
+            items: taken.items,
+            ..meridian_changes::TookOver::unnamed("a test's takeover")
+        },
+    )
+    .expect("a take never fails for a split owed");
+    taken.token
+}
+
+/// A record of the lake at `count` groups, each of `items` in group 0 and
+/// database 0.
+fn seeded(tag: &str, count: i32, items: &[&str]) -> Scratch {
+    clocked();
+    let record = Scratch::ownership_record(&test_database(), &unique(tag).replace(['-', ':'], "_"));
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    for group in 0..count {
+        client
+            .execute(
+                "SELECT ownership_seed_seat('lake', $1, $2, 1)",
+                &[&count, &group],
+            )
+            .unwrap();
+    }
+    for name in items {
+        assignment::seed(&mut client, &item(name), 0, 0, 1).unwrap();
+    }
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
+    record
+}
+
+fn item(name: &str) -> Item {
+    Item {
+        store: "lake".into(),
+        item: name.into(),
+    }
+}
+
+/// The record's rows of `dataset` and its ranges, by name.
+fn rows(record: &Scratch, dataset: &str) -> Vec<(String, Assigned)> {
+    let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    let mut rows: Vec<(String, Assigned)> = assignment::list(&mut client, "lake", None)
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|held| meridian_lake::range::dataset_of(&held.item) == dataset)
+        .map(|held| (held.item, held.assigned))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+fn names(record: &Scratch, dataset: &str) -> Vec<String> {
+    rows(record, dataset).into_iter().map(|row| row.0).collect()
+}
+
+/// Two writer groups over one database, group 0's seated, a dataset of its
+/// own in the record.
+struct Lake {
+    url: Scratch,
+    zero: Arc<PostgresStore>,
+    one: Arc<PostgresStore>,
+    dataset: String,
+    record: Scratch,
+    held: Held,
+    seated: Arc<assignment::Seated>,
+    silent: Arc<AtomicBool>,
+}
+
+fn lake(tag: &str) -> Lake {
+    let (url, zero, one) = two_groups(&format!("lake-split-{tag}"));
     let dataset = written_by(&zero, 0, tag);
     zero.pin_owners().unwrap();
-    let record = record_of(&format!("lake_split_{tag}_record"), &dataset, 2, (0, 0));
-    // Read once the seat is taken: the take raises its group's token.
-    let seated = mover_of(&record);
-    let read = now(&record, &dataset);
-    let mover = mover(&zero, &record, seated);
-    let children = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seeded(&format!("lake_split_{tag}_record"), 2, &[&dataset]);
+    let silent = Arc::new(AtomicBool::new(false));
+    let open: Arc<OpenRecord> = {
+        let (silent, record) = (Arc::clone(&silent), opener(&record));
+        Arc::new(move || {
+            if silent.load(Ordering::SeqCst) {
+                return Err("connection refused: the record is out of reach".into());
+            }
+            record()
+        })
+    };
+    let held = Held::default();
+    let seated = wired(&zero, open, &held);
+    taken_over(&zero, &record, (0, 2), "lake-0_a1", Some(&held));
+    Lake {
+        url,
+        zero,
+        one,
+        dataset,
+        record,
+        held,
+        seated,
+        silent,
+    }
+}
+
+impl Lake {
+    fn mover(&self) -> Mover {
+        mover(&self.zero, &self.record, Arc::clone(&self.seated))
+    }
+
+    fn halves(&self) -> [String; 2] {
+        ["0000-7fff", "8000-ffff"].map(|range| format!("{}/{range}", self.dataset))
+    }
+
+    fn split(&self, partition: &str) -> Result<Vec<String>, StoreError> {
+        self.zero
+            .split_partition(partition, "tests", "a test", 1_500)
+            .map(|split| split.children)
+    }
+
+    /// The dataset split, its writer stopped after its store's commit and
+    /// before the record's.
+    fn split_and_stopped(&self) {
+        points::arm(
+            "lake.split.committed",
+            &self.dataset,
+            Arc::new(|_| Err("a test's writer stopped here".into())),
+        );
+        let split = self.split(&self.dataset);
+        points::disarm("lake.split.committed", &self.dataset);
+        assert_eq!(split.expect("split in the store"), self.halves());
+        assert_eq!(
+            names(&self.record, &self.dataset),
+            std::slice::from_ref(&self.dataset)
+        );
+    }
+
+    fn write(&self, key: &str) {
+        self.zero
+            .record(
+                &self.dataset,
+                vec![trade(&self.dataset, key, "BTC-USD", 20)],
+                2_000,
+            )
+            .unwrap_or_else(|refused| panic!("written on by its writer: {refused:?}"));
+    }
+
+    /// Written on until the record holds the split: an owed one tried is
+    /// left a few seconds.
+    fn written_until_recorded(&self) {
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        for n in 0.. {
+            self.write(&format!("until{n}"));
+            if names(&self.record, &self.dataset) == self.halves() {
+                return;
+            }
+            assert!(std::time::Instant::now() < by, "its split stays owed");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+
+    /// `child` moved to group 1 by group 0's mover.
+    fn moved(&self, child: &str) {
+        let ended = self
+            .mover()
+            .run(child, 1, &Asked::default())
+            .unwrap_or_else(|refused| panic!("{child} is moved: {refused:?}"));
+        assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+        let row = now(&self.record, child);
+        assert_eq!((row.writer_group, row.moving_to), (1, None), "{child}");
+        let (group, epoch, _, state) = range_row(&self.url, child);
+        assert_eq!(
+            (group, epoch as u64, state.as_str()),
+            (1, row.token.epoch, "open"),
+            "{child} opened under the record's token"
+        );
+    }
+}
+
+/// Tests 1 and 4: a split in the lake leaves its two children's rows in the
+/// record, at the parent's group, database and token, and none of the
+/// parent's; a child is moved at once. Before, the record held the parent's
+/// row alone and a child's move was refused: it held no row for it.
+#[test]
+fn a_range_split_is_split_in_the_record_and_its_child_moves_at_once() {
+    let lake = lake("moves");
+    let before = now(&lake.record, &lake.dataset);
+    let children = lake.split(&lake.dataset).unwrap();
+    assert_eq!(
+        rows(&lake.record, &lake.dataset),
+        children
+            .iter()
+            .map(|child| (child.clone(), before.clone()))
+            .collect::<Vec<_>>(),
+        "each child where its parent was, at its token"
+    );
+    lake.moved(&children[1]);
+    assert_eq!(now(&lake.record, &children[0]), before, "the other stays");
+}
+
+/// Test 5: a writer stopped after its store's split and before the
+/// record's. The record holds the parent still: a child's move is refused,
+/// to be asked again, naming the group that owes the split, and the next
+/// write to the dataset makes it.
+#[test]
+fn a_split_whose_writer_stopped_before_the_record_is_made_by_the_next_write() {
+    let lake = lake("stopped");
+    lake.split_and_stopped();
+    let child = lake.halves()[1].clone();
+    match lake.mover().run(&child, 1, &Asked::default()) {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains("writer group 0") && words.contains(&lake.dataset),
+            "{words}"
+        ),
+        other => panic!("a child moved before its split is recorded: {other:?}"),
+    }
+    lake.write("next");
+    assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+    lake.moved(&child);
+}
+
+/// Test 5 with a failover in the window: the next holder of the seat makes
+/// the split at its take, under the seat as this take holds it -- its
+/// holder the process, not the member's name the take is recorded under.
+#[test]
+fn a_split_whose_writer_stopped_before_the_record_is_made_by_the_next_take() {
+    let lake = lake("failover");
+    lake.split_and_stopped();
+    let held = Held::default();
+    let next = lake.one_more_of_group_0();
+    wired(&next, opener(&lake.record), &held);
+    let seat = taken_over(&next, &lake.record, (0, 2), "lake-0_b2", Some(&held));
+    assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+    for (child, row) in rows(&lake.record, &lake.dataset) {
+        assert_eq!((row.writer_group, row.token), (0, seat), "{child}");
+    }
+    next.record(
+        &lake.dataset,
+        vec![trade(&lake.dataset, "after", "BTC-USD", 20)],
+        2_000,
+    )
+    .expect("written on by the next writer");
+    assert!(!meridian_changes::fenced_seen());
+}
+
+/// The take where the seat this store is wired to answer is not the one it
+/// took: nothing is asked of the record under another's seat, the take is
+/// good, and the split stays owed for a write once the seat is that one.
+#[test]
+fn a_take_under_a_seat_its_store_does_not_answer_leaves_the_split_owed() {
+    let lake = lake("elsewhere");
+    lake.split_and_stopped();
+    let next = lake.one_more_of_group_0();
+    let held: Held = Arc::new(Mutex::new(lake.held.lock().unwrap().clone()));
+    wired(&next, opener(&lake.record), &held);
+    let seat = taken_over(&next, &lake.record, (0, 2), "lake-0_b2", None);
+    assert_eq!(
+        names(&lake.record, &lake.dataset),
+        std::slice::from_ref(&lake.dataset)
+    );
+    *held.lock().unwrap() = Some(assignment::Mover {
+        holder: "lake-0_b2".into(),
+        seat,
+    });
+    next.record(
+        &lake.dataset,
+        vec![trade(&lake.dataset, "after", "BTC-USD", 20)],
+        2_000,
+    )
+    .expect("written on");
+    assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+}
+
+/// Test 6: a range moved into group 1 and split by its writer: its
+/// children's rows are group 1's, at the switch's token, no epoch minted.
+#[test]
+fn a_range_moved_in_and_split_leaves_its_children_at_the_switchs_token() {
+    let lake = lake("movedin");
+    let held = Held::default();
+    wired(&lake.one, opener(&lake.record), &held);
+    taken_over(&lake.one, &lake.record, (1, 2), "lake-1_c3", Some(&held));
+    lake.moved(&lake.dataset);
+    let moved = now(&lake.record, &lake.dataset);
+    lake.one.read_owners().unwrap();
+    let children = lake
+        .one
+        .split_partition(&lake.dataset, "tests", "moved in", 1_500)
+        .unwrap()
+        .children;
+    assert_eq!(
+        rows(&lake.record, &lake.dataset),
+        children
+            .into_iter()
+            .map(|child| (child, moved.clone()))
+            .collect::<Vec<_>>()
+    );
+    lake.one
+        .record(
+            &lake.dataset,
+            vec![trade(&lake.dataset, "in", "BTC-USD", 20)],
+            2_000,
+        )
+        .expect("written on by group 1's writer");
+    assert!(!meridian_changes::fenced_seen());
+}
+
+/// Test 7: a child's split is the same act, and is refused, to be asked
+/// again and with nothing split, while the record owes the child itself:
+/// here its parent's row is under a move, which the owed split waits for.
+#[test]
+fn a_childs_split_waits_for_its_own_row_and_is_the_same_act() {
+    let lake = lake("child");
+    lake.split_and_stopped();
+    let [low, high] = lake.halves();
+    let by = lake.held.lock().unwrap().clone().unwrap();
+    let read = now(&lake.record, &lake.dataset);
+    let change = |change: Change| {
+        assignment::set(&*opener(&lake.record), &item(&lake.dataset), &change, &by).unwrap()
+    };
+    change(Change::Intent {
+        read,
+        to: (1, 0),
+        why: "a test's move".into(),
+    });
+    match lake.split(&low) {
+        Err(StoreError::Unavailable(words)) => assert!(words.contains(&lake.dataset), "{words}"),
+        other => panic!("a child split before its own row: {other:?}"),
+    }
+    assert_eq!(range_row(&lake.url, &low).3, "open");
+    lake.write("moving"); // A split not made refuses no write.
+    change(Change::Abort {
+        read: now(&lake.record, &lake.dataset),
+    });
+    lake.written_until_recorded();
+    let row = now(&lake.record, &low);
+    let quarters = lake.split(&low).expect("split once its row is there");
+    assert_eq!(
+        rows(&lake.record, &lake.dataset),
+        [quarters[0].clone(), quarters[1].clone(), high].map(|range| (range, row.clone()))
+    );
+}
+
+/// Test 8: the lake's own seed, run between the store's split and the
+/// record's, makes the children's rows beside the parent's; the next take
+/// removes the parent's, though it is answered with the children's. Run
+/// again after, it leaves the same rows.
+#[test]
+fn a_seed_in_the_window_and_one_after_it_leave_the_childrens_rows_alone() {
+    let lake = lake("seeded");
+    lake.split_and_stopped();
+    let seed = || {
+        let mut client = postgres::Client::connect(&lake.record, postgres::NoTls).unwrap();
+        for head in lake.zero.seed_heads(2, 0, 1).unwrap() {
+            if meridian_lake::range::dataset_of(&head.item) == lake.dataset {
+                assignment::seed_head(&mut client, "lake", 0, &head).unwrap();
+            }
+        }
+    };
+    seed();
+    assert_eq!(names(&lake.record, &lake.dataset).len(), 3, "all three");
+    let next = lake.one_more_of_group_0();
+    let held = Held::default();
+    wired(&next, opener(&lake.record), &held);
+    taken_over(&next, &lake.record, (0, 2), "lake-0_b2", Some(&held));
+    let after = rows(&lake.record, &lake.dataset);
+    assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+    seed();
+    assert_eq!(rows(&lake.record, &lake.dataset), after);
+}
+
+/// Test 9, the intent before the split's read: the split is refused at its
+/// read, naming the move, nothing split; the move goes on and ends.
+#[test]
+fn a_split_asked_while_the_record_holds_its_range_moving_is_refused_and_the_move_ends() {
+    let lake = lake("intended");
+    let asked = Arc::new(Mutex::new(None));
     {
-        let (zero, children, dataset) = (zero.clone(), children.clone(), dataset.clone());
+        let (zero, dataset, asked) = (lake.zero.clone(), lake.dataset.clone(), asked.clone());
         points::arm(
             "lake.move.intended",
-            &dataset.clone(),
+            &lake.dataset,
             Arc::new(move |_| {
-                let split = zero
-                    .split_partition(&dataset, "tests", "under a move", 1_500)
-                    .map_err(|failed| failed.to_string())?;
-                *children.lock().unwrap() = split.children;
-                if ends {
-                    return Err("its mover stopped".into());
-                }
+                *asked.lock().unwrap() =
+                    Some(zero.split_partition(&dataset, "tests", "under a move", 1_500));
                 Ok(())
             }),
         );
     }
-    let ended = mover.run(&dataset, 1, &Asked::default());
-    points::disarm("lake.move.intended", &dataset);
-    let children = children.lock().unwrap().clone();
-    assert_eq!(children.len(), 2, "split after the intent: {ended:?}");
-    if ends {
-        assert!(
-            now(&record, &dataset).moving_to.is_some(),
-            "a mover stopped there leaves the row moving"
-        );
+    let ended = lake.mover().run(&lake.dataset, 1, &Asked::default());
+    points::disarm("lake.move.intended", &lake.dataset);
+    match asked.lock().unwrap().take() {
+        Some(Err(StoreError::FailedPrecondition { words, .. })) => {
+            assert!(words.contains("moving to writer group 1"), "{words}")
+        }
+        other => panic!("split under a move the record holds: {other:?}"),
     }
-    after(
-        &mover,
-        ended
-            .map(|ended| format!("{ended:?}"))
-            .map_err(|failed| failed.to_string()),
+    assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+    let row = now(&lake.record, &lake.dataset);
+    assert_eq!((row.writer_group, row.moving_to), (1, None));
+}
+
+/// Test 9, the intent between the split's read and its store's commit. The
+/// split commits; its compare-and-set is refused, the row moving; the
+/// mover finds the range closed at its switch, or stops there where
+/// `ends`; its intent is aborted in the record; and the split is made by a
+/// write after it.
+fn intended_after_the_splits_read(tag: &str, ends: bool) {
+    let lake = lake(tag);
+    let before = now(&lake.record, &lake.dataset);
+    let mover = lake.mover();
+    let (at_intent, intended) = std::sync::mpsc::channel();
+    let (split_made, made) = std::sync::mpsc::channel::<()>();
+    let (at_intent, made) = (Mutex::new(at_intent), Mutex::new(made));
+    let within = std::time::Duration::from_secs(20);
+    points::arm(
+        "lake.move.intended",
+        &lake.dataset,
+        Arc::new(move |_| {
+            at_intent.lock().unwrap().send(()).unwrap();
+            made.lock()
+                .unwrap()
+                .recv_timeout(within)
+                .map_err(|_| "the split was never made".to_string())?;
+            if ends {
+                return Err("its mover stopped".into());
+            }
+            Ok(())
+        }),
     );
-    assert_eq!(
-        now(&record, &dataset),
-        read,
-        "the parent's row open, as the split's writer read it, its token unchanged"
+    let (start, started) = std::sync::mpsc::channel::<()>();
+    let (start, intended) = (Mutex::new(start), Mutex::new(intended));
+    let started = Mutex::new(started);
+    points::arm(
+        "lake.split.read",
+        &lake.dataset,
+        Arc::new(move |_| {
+            start.lock().unwrap().send(()).unwrap();
+            intended
+                .lock()
+                .unwrap()
+                .recv_timeout(within)
+                .map_err(|_| "the move was never intended".to_string())
+        }),
     );
-    let closed: Option<i64> = postgres::Client::connect(&url, postgres::NoTls)
-        .unwrap()
-        .query_one(
-            "SELECT closed_at FROM lake_partition WHERE dataset = $1",
-            &[&dataset],
-        )
-        .unwrap()
-        .get(0);
-    assert_eq!(
-        closed,
-        Some(1),
-        "the parent stays closed where it was split"
-    );
-    let (group, _, _, state) = range_row(&url, &dataset);
-    assert_eq!((group, state.as_str()), (0, "open"), "and never let go");
-    zero.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
-        .expect("its children are written on by their writer");
-    for child in children {
-        let (group, _, _, state) = range_row(&url, &child);
+    let (split, ended) = std::thread::scope(|scope| {
+        let moving = scope.spawn(|| {
+            started
+                .lock()
+                .unwrap()
+                .recv_timeout(within)
+                .expect("the split read its row");
+            mover.run(&lake.dataset, 1, &Asked::default())
+        });
+        let split = lake.split(&lake.dataset);
+        split_made.send(()).unwrap();
+        (split, moving.join().unwrap())
+    });
+    points::disarm("lake.split.read", &lake.dataset);
+    points::disarm("lake.move.intended", &lake.dataset);
+    assert_eq!(split.expect("the store's split stands"), lake.halves());
+    let refused = ended.expect_err("never moved").to_string();
+    if ends {
+        assert!(now(&lake.record, &lake.dataset).moving_to.is_some());
+        assert!(mover.finish_or_undo().is_empty(), "undone, not finished");
+    } else {
+        assert!(refused.contains("was split"), "{refused}");
+    }
+    assert_eq!(now(&lake.record, &lake.dataset), before, "aborted");
+    lake.written_until_recorded();
+    for (child, row) in rows(&lake.record, &lake.dataset) {
+        assert_eq!(row, before, "{child}: at its parent's token");
+        let (group, _, _, state) = range_row(&lake.url, &child);
         assert_eq!((group, state.as_str()), (0, "open"), "{child}");
     }
 }
 
-/// The mover goes on to its switch: refused there by name, and its intent
-/// aborted in the record.
 #[test]
-fn a_range_split_after_its_mover_intended_a_move_aborts_the_move_cleanly() {
-    split_after_the_intent("live", false, |_, ended| {
-        let refused = ended.expect_err("never moved");
-        assert!(refused.contains("was split"), "{refused}");
-    });
+fn a_range_split_as_its_move_is_intended_aborts_the_move_and_is_recorded_after() {
+    intended_after_the_splits_read("crossed", false);
 }
 
-/// The mover stops there: the next sweep undoes its intent from the
-/// record, and opens nothing.
 #[test]
-fn a_range_split_after_a_mover_intended_its_move_and_stopped_is_undone_from_the_record() {
-    split_after_the_intent("stopped", true, |mover, ended| {
-        assert!(ended.is_err(), "{ended:?}");
-        assert!(mover.finish_or_undo().is_empty(), "nothing finished");
-    });
+fn a_range_split_as_its_move_is_intended_by_a_mover_that_stops_is_recorded_after() {
+    intended_after_the_splits_read("crossedstop", true);
+}
+
+/// Test 10: the control database silent, a split is refused, to be asked
+/// again and naming it, and the lake is as it was; a write goes on.
+#[test]
+fn a_split_the_record_does_not_answer_for_is_refused_and_splits_nothing() {
+    let lake = lake("silent");
+    let row = range_row(&lake.url, &lake.dataset);
+    lake.silent.store(true, Ordering::SeqCst);
+    match lake.split(&lake.dataset) {
+        Err(StoreError::Unavailable(words)) => {
+            assert!(words.contains("control database"), "{words}")
+        }
+        other => panic!("split unrecorded: {other:?}"),
+    }
+    lake.silent.store(false, Ordering::SeqCst);
+    assert_eq!(range_row(&lake.url, &lake.dataset), row);
+    assert_eq!(lake.zero.splits().unwrap(), []);
+    lake.split(&lake.dataset).expect("split once it answers");
+    // Silent after the split committed: owed, and no write refused for it.
+    let [low, _] = lake.halves();
+    let silent = Arc::clone(&lake.silent);
+    points::arm(
+        "lake.split.read",
+        &low,
+        Arc::new(move |_| {
+            silent.store(true, Ordering::SeqCst);
+            Ok(())
+        }),
+    );
+    let split = lake.split(&low);
+    points::disarm("lake.split.read", &low);
+    split.expect("the store's split stands");
+    lake.write("silent");
+    assert!(names(&lake.record, &lake.dataset).contains(&low), "owed");
+}
+
+/// With several groups, a range the record holds no row of is not split
+/// (the ruling's point 2): not to be asked again as it is.
+#[test]
+fn a_range_the_record_does_not_place_is_not_split_with_several_groups() {
+    let lake = lake("absent");
+    let absent = written_by(&lake.zero, 0, "absentrow");
+    postgres::Client::connect(&lake.record, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "DELETE FROM ownership_assignment WHERE store = 'lake' AND item = $1",
+            &[&absent],
+        )
+        .unwrap();
+    match lake.split(&absent) {
+        Err(StoreError::FailedPrecondition { field, words }) => assert!(
+            field == "partition" && words.contains("holds no row"),
+            "{words}"
+        ),
+        other => panic!("split though the record places it nowhere: {other:?}"),
+    }
+    assert_eq!(range_row(&lake.url, &absent).3, "open");
+}
+
+impl Lake {
+    /// Another process's store of group 0's writer over the same database.
+    fn one_more_of_group_0(&self) -> Arc<PostgresStore> {
+        let store = Arc::new(
+            PostgresStore::connect(&self.url, 4)
+                .unwrap()
+                .with_groups(Groups::new(0, 2).unwrap()),
+        );
+        store.read_owners().unwrap();
+        store
+    }
 }
