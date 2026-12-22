@@ -150,6 +150,49 @@ async fn the_targets_next_write_after_a_move_between_writer_groups_is_accepted_n
     blocking(move || drop(h));
 }
 
+/// PR CI 50963125803 (failover ha-2 and tolerant, scaled, reconfigure: "the
+/// store's epoch is 34, another writer's"): a partition moved into group 1
+/// is opened by its writer under the record's token for it, the item's own
+/// (M2 2.3: a token per item; 4.2 step 5), above its seat's. Where that
+/// partition is the one its look reads -- the first its group owns in its
+/// database -- the look compares the head with the token this writer holds
+/// for that item, as its commits do (3.3), and finds it its own: never
+/// "another writer's", which steps its member down. Before, the look
+/// compared it with the seat's epoch alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_into_a_group_is_its_writers_own_at_the_look_never_another_writers() {
+    use meridian_changes::timeline::Timeline;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-CI1-LOOK", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Written by group 1's member, which learns the item's token from the
+    // record and opens it under that.
+    write_once(&h.one.0, &accounts[0], 2).await.unwrap();
+    let row = blocking(|| row_of(&h, &partition));
+    let database = row.database.expect("the record names its database");
+    let own = h.one.1.database(database).clone();
+    let seat = Store::epoch(own.as_ref());
+    assert!(
+        row.token.epoch > seat,
+        "the move's switch gave the item its own token, above the seat's: {row:?}, seat {seat}"
+    );
+    let looks = blocking(|| {
+        [
+            own.follow_timeline_from(&partition).unwrap(),
+            own.follow_timeline_from(&partition).unwrap(),
+        ]
+    });
+    assert!(
+        !matches!(looks[0], Timeline::NotMine(_)) && looks[1] == Timeline::Same,
+        "the head a move opened under the item's token is this writer's own at its look: {looks:?}"
+    );
+    assert_eq!(Store::epoch(own.as_ref()), seat, "no epoch raised");
+    blocking(move || drop((own, h)));
+}
+
 /// `h`'s record's item reads made to fail, or to answer again: what a
 /// control database out of reach leaves a member reading an item's row.
 fn item_reads_fail(h: &TwoDatabases, fail: bool) {

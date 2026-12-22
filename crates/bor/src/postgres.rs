@@ -552,6 +552,18 @@ impl PostgresStore {
         self.follow_from(&mut conn, Some(anchor))
     }
 
+    /// The epoch this writer holds `anchor`'s head at, for its look: the
+    /// record's token for that item where it holds one above its seat's --
+    /// a partition moved into its group, opened under the token its move's
+    /// switch gave it (M2 2.3, 4.2 step 5) -- as its commits compare it
+    /// (3.3), else its seat's. A head at that token is this writer's own,
+    /// never another's (PR CI 50963125803: group 1's writer stepped down on
+    /// "the store's epoch is 34, another writer's" at the look after it
+    /// opened P0, the first head it owned).
+    fn looks_at(&self, anchor: &str) -> u64 {
+        self.fence.token_of(anchor).epoch
+    }
+
     fn follow_from(
         &self,
         conn: &mut Connection,
@@ -587,7 +599,7 @@ impl PostgresStore {
                     &mut **conn,
                     "book_partition_head",
                     &anchor,
-                    mine,
+                    self.looks_at(&anchor),
                 )
                 .map_err(unavailable)?;
                 if moved {
@@ -644,7 +656,7 @@ impl PostgresStore {
                         return Ok(Looked::Left);
                     };
                     if !identity.is_empty()
-                        && as_it_is.get::<_, i64>(2) as u64 == mine
+                        && as_it_is.get::<_, i64>(2) as u64 == self.looks_at(&anchor)
                         && as_it_is.get::<_, String>(3) == identity
                     {
                         return Ok(Looked::Same(identity));
@@ -682,7 +694,7 @@ impl PostgresStore {
                     tx,
                     "book_partition_head",
                     &anchor,
-                    mine,
+                    self.looks_at(&anchor),
                     |tx| raise(tx, &by, groups, self.retakes_as, here),
                 )
                 .map_err(unavailable)?;
