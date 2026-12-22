@@ -5675,6 +5675,8 @@ def properties(s, after):
     # read now holds the split and the move of each commit read.
     ranges = ranges_split()
     faults, unjudged = split_faults(ranges)
+    if not any(held["parent"] for held in ranges.values()):
+        unjudged.append("the lake's splits: no range split from another was read (split_faults)")
     broken += [f"lake: {said}" for said in faults]
     for said in unjudged:
         print(f"      properties after {after}: not judged: {said}", flush=True)
@@ -8467,7 +8469,7 @@ def rebalance(s):
 
 def moves(s, dash):
     dataset = "drive-data:drive"
-    # INTERIM(v32): the rebalance class splits no range and moves the driver's dataset whole, as the ownership record holds no row of a split's child and refuses its move by name, until rows PR 1b has the split write its children's rows and the class halves the dataset and moves the driver's half again
+    # INTERIM(v32): the rebalance class splits no range and moves the driver's dataset whole, as the ownership record holds no row of a split's child and refuses its move by name, and split_faults reads no split range here, until rows PR 1b has the split write its children's rows and the class halves the dataset and moves the driver's half again
     since_ns = time.time_ns()
     whole = happens(lambda: int(psql(
         f"select count(*) from lake_row where dataset = '{dataset}' and coalesce(partition, dataset) = '{dataset}' "

@@ -112,6 +112,12 @@ class TakeoversAreOrderedByWhatTheirStampsShow(unittest.TestCase):
                       run.takeover_faults(took, seats, lone=lambda at_ns: True))
 
 
+def no_split(after):
+    """What `properties` prints where the lake holds no range split from another."""
+    return (f"      properties after {after}: not judged: the lake's splits: no range split from another was read "
+            f"(split_faults)")
+
+
 class Recorded:
     """The stores' change logs, their takeovers and the ownership record's
     feed as `properties` reads them, its own statements run over them in
@@ -262,11 +268,29 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.kept.moved(f"lake/{self.HALF}", "1/0@0", "0/0", 97)
         self.kept.closes["lake", self.HALF, 97] = 12
 
+    def test_that_no_split_range_was_read_is_said(self):
+        """The review of 2026-12-22, F: the split's check held over nothing."""
+        said = no_split("two groups rolled")
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn(said, self.kept.printed)
+        self.kept.printed.clear()
+        self.kept.priced("drive:x", 92, 4)
+        self.kept.split("drive:x", "drive:x/0", "drive:x/8")
+        self.kept.broken()
+        self.assertNotIn(said, self.kept.printed)
+
+    def test_the_interim_that_splits_no_range_names_the_check(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "interims.tsv"),
+                  encoding="utf-8") as held:
+            row, = (line for line in held if "the rebalance class splits no range" in line)
+        self.assertIn("split_faults", row)
+
     def test_its_own_partitions_commits_hold_and_are_said(self):
         self.kept.wrote("P0", 96, 12)
         self.kept.wrote("P0", 100, 4)
         self.assertEqual(self.kept.broken(), "")
-        self.assertEqual(self.kept.printed, ["      properties after two groups rolled: book's commits at a move's token: "
+        self.assertEqual(self.kept.printed, [no_split("two groups rolled"),
+                                             "      properties after two groups rolled: book's commits at a move's token: "
                                              "12 on P0 at epoch 96, given to bor's P0"])
 
     def test_a_commit_at_it_at_or_below_the_moves_close_is_a_fault(self):
@@ -443,7 +467,7 @@ class AMoveBetweenDatabasesIsReadInBoth(unittest.TestCase):
     def test_a_move_between_databases_holds_and_its_close_is_the_let_go_heads(self):
         self.assertEqual(self.kept.across("P0", 101, 4), 8)
         self.assertEqual(self.kept.broken(), "")
-        self.assertFalse([line for line in self.kept.printed if "not judged" in line], self.kept.printed)
+        self.assertEqual([line for line in self.kept.printed if "not judged" in line], [no_split("two groups rolled")])
 
     def test_a_sequence_missing_there_is_a_fault(self):
         self.kept.across("P0", 101, 4)
@@ -807,12 +831,13 @@ class ALogCorruptedOnPurposeIsLeftOutAlone(unittest.TestCase):
     def test_the_corrupted_log_is_not_read_and_its_order_is_said_left_out(self):
         fault, printed = self.said()
         self.assertEqual(fault, "")
-        self.assertEqual(printed, ["      properties after bit-rot: config's takeovers not held to the order "
+        self.assertEqual(printed, [no_split("bit-rot"), "      properties after bit-rot: config's takeovers not held to the order "
                                    "config_change recorded them in: this run corrupted that table on purpose (bit-rot); "
                                    "held to their stamps' order, as the book's are"])
 
     def test_nothing_is_said_or_left_out_where_nothing_was_corrupted(self):
-        self.assertEqual(self.said(corrupted=(), unread=()), ("", []))
+        """But that no split range was read."""
+        self.assertEqual(self.said(corrupted=(), unread=()), ("", [no_split("bit-rot")]))
 
     def test_a_log_not_read_and_not_corrupted_on_purpose_is_still_a_fault(self):
         for corrupted, unread in (((), "config_change"), (("config_change",), "street_change"),
