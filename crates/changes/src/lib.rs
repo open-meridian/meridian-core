@@ -756,11 +756,18 @@ impl Fence {
     /// good on `identity`, both as the raise answered them, and the take's
     /// items ([`Fence::adopt_taken`]).
     pub fn adopt_raised(&self, by: &TookOver, token: token::Token, identity: String) {
-        *self.held() = Held {
-            token,
-            good_on: Some(identity),
-            awaiting: None,
-        };
+        {
+            let mut held = self.held();
+            // A look took the seat again meanwhile: that one stands.
+            if held.token > token {
+                return;
+            }
+            *held = Held {
+                token,
+                good_on: Some(identity),
+                awaiting: None,
+            };
+        }
         self.adopt_taken(by);
     }
 

@@ -3707,7 +3707,9 @@ impl Store for PostgresStore {
         // The record's answer, held before the raise: between the two, no
         // commit passes here under the token before it (M2 3.3).
         self.fence.hold_taken(by);
-        let mut conn = self.conn()?;
+        // Not looked at first (`conn`): this raise is what a look would do,
+        // and only it ends the deposed writer's session it may wait for.
+        let mut conn = self.pool.get().map_err(unavailable)?;
         let (token, identity) = transaction::write(&mut conn, unavailable, |tx| {
             // A deposed writer stopped mid-entry holds the head row it took.
             if self.groups.several() {

@@ -6646,8 +6646,9 @@ async fn an_epoch_an_earlier_move_made_with_no_takeover_is_recorded_before_anyth
         let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
         admin
             .query_one(
-                "INSERT INTO book_writer_group (writer_group, epoch, origin)
-                 SELECT 1, max(epoch) + 1, '' FROM book_partition_head RETURNING epoch",
+                "INSERT INTO book_writer_group (writer_group, epoch, origin, database_identity)
+                 SELECT 1, max(epoch) + 1, '', max(database_identity) FROM book_partition_head
+                 RETURNING epoch",
                 &[],
             )
             .unwrap()
@@ -7892,6 +7893,9 @@ async fn a_partition_never_written_deposes_no_writer_at_its_groups_look_at_the_t
         admin
             .batch_execute(
                 "UPDATE book_partition_head SET epoch = 20, writer_group = 1 WHERE partition = 'P0';
+                 INSERT INTO book_writer_group (writer_group, epoch, generation, database_identity)
+                 SELECT 1, 20, generation, database_identity FROM book_partition_head
+                  WHERE partition = 'control';
                  UPDATE book_partition_head SET epoch = 10 WHERE partition = 'control'",
             )
             .unwrap();
@@ -8016,6 +8020,9 @@ fn started_before_its_heads(url: &str, partitions: u32) -> (Arc<GroupsBroker>, [
     admin
         .batch_execute(
             "UPDATE book_partition_head SET epoch = 20, writer_group = 1 WHERE partition = 'P0';
+                 INSERT INTO book_writer_group (writer_group, epoch, generation, database_identity)
+                 SELECT 1, 20, generation, database_identity FROM book_partition_head
+                  WHERE partition = 'control';
              UPDATE book_partition_head SET epoch = 10 WHERE partition = 'control'",
         )
         .unwrap();
