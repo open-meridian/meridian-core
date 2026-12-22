@@ -1152,7 +1152,7 @@ class Taking:
     def properties(self):
         """`properties` over it, the change logs whole: its checks."""
         said = Checks()
-        with mock.patch.object(run, "psql", lambda sql, **given: "log|0|0"), \
+        with mock.patch.object(run, "psql", lambda sql, **given: "log|0|0" if "'log|'" in sql else ""), \
                 mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")]), \
                 mock.patch.object(run, "takeovers_recorded", self.takeovers_recorded), \
                 mock.patch.object(run, "seat_feed", self.seat_feed), \
@@ -1220,7 +1220,8 @@ class Recorded:
             self.db.execute(f"create table {store}_writer_took_over (epoch integer)")
         self.db.executescript(
             "create table lake_row (dataset text, partition text, sequence integer, epoch integer);"
-            "create table lake_partition (dataset text, parent text);"
+            "create table lake_partition (dataset text primary key, parent text, head integer, closed_at integer,"
+            " kept_from integer);"
             "create table lake_control_change (sequence integer, epoch integer);"
             "create table book_entry (partition text, first_sequence integer, last_sequence integer, epoch integer);"
             "create table ownership_change (sequence integer, what text, was text, became text, cause text);")
@@ -1254,14 +1255,26 @@ class Recorded:
     def priced(self, name, epoch, many, after=0):
         """`many` rows of the lake's range `name`, on from its last or, its
         first, from its parent's close, `after`; a full range's rows kept
-        from before ranges name none (0019)."""
+        from before ranges name none (0019). Its head is raised with them."""
+        self.db.execute("insert or ignore into lake_partition values (?, null, 0, null, 1)", (name,))
         for _ in range(many):
             self.db.execute("insert into lake_row select ?, ?, coalesce(max(sequence), ?) + 1, ? from lake_row "
                             "where coalesce(partition, dataset) = ?",
                             (name.split("/")[0], name if "/" in name else None, after, epoch, name))
+        self.db.execute("update lake_partition set head = (select max(sequence) from lake_row where "
+                        "coalesce(partition, dataset) = ?) where dataset = ?", (name, name))
 
     def split(self, parent, *children):
-        self.db.executemany("insert into lake_partition values (?, ?)", [(child, parent) for child in children])
+        """`parent` closed at its head, each child opened naming it, its
+        head there and its log reaching from the next (`split_partition`)."""
+        self.db.execute("update lake_partition set closed_at = head where dataset = ?", (parent,))
+        self.db.executemany("insert into lake_partition select ?, dataset, head, null, head + 1 from lake_partition "
+                            "where dataset = ?", [(child, parent) for child in children])
+
+    def dropped(self, name, to):
+        """Retention removed `name`'s rows up to sequence `to`."""
+        self.db.execute("delete from lake_row where coalesce(partition, dataset) = ? and sequence <= ?", (name, to))
+        self.db.execute("update lake_partition set kept_from = max(kept_from, ?) where dataset = ?", (to + 1, name))
 
     def psql(self, sql, database="meridian", quiet=False, pod=None):
         self.asked.append(sql)
@@ -1350,15 +1363,28 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.kept.priced("drive-data:drive/c000-ffff", 97, 3, after=17)
         self.assertEqual(self.kept.broken(), "")
 
-    def test_a_ranges_token_on_its_sibling_its_parent_or_a_childs_child_is_a_fault(self):
-        for name, after in ((self.OTHER, 14), ("drive-data:drive", 10), ("drive-data:drive/8000-9fff", 20)):
+    def descended(self):
+        """The moved half split twice more, and its sibling once."""
+        self.ranged()
+        self.kept.split(self.HALF, "drive-data:drive/8000-bfff", "drive-data:drive/c000-ffff")
+        self.kept.split("drive-data:drive/8000-bfff", "drive-data:drive/8000-9fff", "drive-data:drive/a000-bfff")
+        self.kept.split(self.OTHER, "drive-data:drive/0000-3fff", "drive-data:drive/4000-7fff")
+
+    def test_a_ranges_token_holds_on_a_child_of_its_child(self):
+        """However many splits down its line (ruled 2026-12-21)."""
+        self.descended()
+        self.kept.priced("drive-data:drive/8000-9fff", 97, 2, after=12)
+        self.kept.priced("drive-data:drive/a000-bfff", 97, 2, after=12)
+        self.assertEqual(self.kept.broken(), "")
+
+    def test_a_ranges_token_on_its_sibling_its_siblings_child_or_its_parent_is_a_fault(self):
+        for name, after in ((self.OTHER, 14), ("drive-data:drive/0000-3fff", 14), ("drive-data:drive/4000-7fff", 14),
+                            ("drive-data:drive", 10)):
             self.setUp()
-            self.ranged()
-            self.kept.split(self.HALF, "drive-data:drive/8000-bfff", "drive-data:drive/c000-ffff")
-            self.kept.split("drive-data:drive/8000-bfff", "drive-data:drive/8000-9fff", "drive-data:drive/a000-bfff")
+            self.descended()
             self.kept.priced(name, 97, 1, after=after)
-            self.assertEqual(self.kept.broken(), f"lake: 1 commit(s) on {name} at epoch 97, the token a move gave "
-                                                 f"lake's {self.HALF}")
+            self.assertIn(f"lake: 1 commit(s) on {name} at epoch 97, the token a move gave lake's {self.HALF}",
+                          self.kept.broken())
 
     def test_no_other_stores_commit_is_at_it(self):
         """A store that moves no item, the lake's control partition, and an
@@ -1386,6 +1412,105 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.kept.wrote("P0", 96, 12)
         self.assertEqual(self.kept.broken(), "book: 12 commit(s) on P0 at epoch 96, which no takeover recorded and no "
                                              "move gave it")
+
+
+class AChildFollowsItsParentsClose(unittest.TestCase):
+    """A split closes a range at N and opens two children, each numbering
+    from N + 1 at the parent's token (the lake's `split_partition`). Read by
+    range, a change log says nothing of the step between them, where a split
+    could lose rows: ruled 2026-12-21, each child's first sequence follows
+    its parent's close, its first epoch not below the parent's last, and
+    what cannot be told is said by name."""
+
+    WHOLE, CHILDREN = "drive-data:drive", ("drive-data:drive/0000-7fff", "drive-data:drive/8000-ffff")
+
+    def split(self, wrong=None, after=10, epoch=92):
+        """The dataset split at 10, its rows to epoch 92, each child holding
+        rows from 11; `wrong` its rows from past `after` at `epoch`."""
+        self.kept = Recorded()
+        self.kept.took("lake", 87)
+        self.kept.priced(self.WHOLE, 87, 4)
+        self.kept.priced(self.WHOLE, 92, 6)
+        self.kept.split(self.WHOLE, *self.CHILDREN)
+        for child in self.CHILDREN:
+            self.kept.priced(child, *((epoch, 3, after) if child == wrong else (92, 3, 10)))
+
+    def test_children_that_follow_it_hold(self):
+        self.split()
+        self.assertEqual((self.kept.broken(), self.kept.printed), ("", []))
+
+    def test_a_gap_an_overlap_and_a_lower_epoch_are_faults_on_either_child(self):
+        for child in self.CHILDREN:
+            for wrong, said in ((dict(after=12), f"{child} begins at sequence 13, and {self.WHOLE} closed at 10: "
+                                                 f"2 sequence(s) missing between them"),
+                                (dict(after=8), f"{child} begins at sequence 9, and {self.WHOLE} closed at 10: "
+                                                f"2 sequence(s) taken twice"),
+                                (dict(epoch=87), f"{child} begins at epoch 87, below 92, the last of {self.WHOLE}")):
+                self.split(child, **wrong)
+                self.assertEqual(self.kept.broken(), f"lake: {said}")
+
+    def test_a_parents_rows_short_of_its_close_or_past_it_are_faults(self):
+        self.split()
+        self.kept.db.execute("delete from lake_row where partition is null and sequence = 10")
+        self.assertEqual(self.kept.broken(), f"lake: {self.WHOLE} closed at 10, and its rows end at 9")
+        self.split()
+        self.kept.priced(self.WHOLE, 92, 1)
+        self.assertEqual(self.kept.broken(), f"lake: {self.WHOLE} closed at 10, and its rows end at 11")
+
+    def test_a_childs_rows_lost_whole_are_a_fault(self):
+        for child in self.CHILDREN:
+            self.split()
+            self.kept.db.execute("delete from lake_row where partition = ?", (child,))
+            self.assertEqual(self.kept.broken(), f"lake: {child} is at sequence 13, and none of its rows from 11 is kept")
+
+    def test_a_child_with_no_rows_yet_is_said_by_name(self):
+        self.split()
+        self.kept.split(self.CHILDREN[1], "drive-data:drive/8000-bfff", "drive-data:drive/c000-ffff")
+        self.assertEqual(self.kept.broken(), "")
+        self.assertEqual(self.kept.printed, [
+            f"      properties after two groups rolled: not judged: {child} has no row yet, after "
+            f"{self.CHILDREN[1]}'s close at 13" for child in ("drive-data:drive/8000-bfff", "drive-data:drive/c000-ffff")])
+
+    def test_a_parent_that_wrote_none_is_judged_by_the_one_before_it(self):
+        self.split()
+        self.kept.split(self.CHILDREN[1], "drive-data:drive/8000-bfff", "drive-data:drive/c000-ffff")
+        self.kept.split("drive-data:drive/8000-bfff", "drive-data:drive/8000-9fff", "drive-data:drive/a000-bfff")
+        self.kept.priced("drive-data:drive/c000-ffff", 92, 1, after=13)
+        self.kept.priced("drive-data:drive/8000-9fff", 92, 1, after=13)
+        self.kept.priced("drive-data:drive/a000-bfff", 87, 1, after=13)
+        self.assertEqual(self.kept.broken(), "lake: drive-data:drive/a000-bfff begins at epoch 87, below 92, the last "
+                                             "of drive-data:drive/8000-ffff")
+
+    def test_rows_retention_dropped_are_said_and_the_rest_still_judged(self):
+        self.split()
+        self.kept.dropped(self.WHOLE, 10)
+        self.assertEqual(self.kept.broken(), "")
+        self.assertEqual(self.kept.printed, [
+            f"      properties after two groups rolled: not judged: {child}'s first epoch, 92, against {self.WHOLE}'s "
+            f"last: retention dropped the rows it closed with" for child in self.CHILDREN])
+        for child in self.CHILDREN:
+            self.split(child, after=12)
+            self.kept.dropped(self.WHOLE, 10)
+            self.assertIn(f"{child} begins at sequence 13", self.kept.broken())
+            self.split()
+            self.kept.dropped(child, 11)
+            self.assertEqual(self.kept.broken(), "")
+            self.assertIn(f"not judged: {child}'s first sequence: retention dropped its rows to 11",
+                          "".join(self.kept.printed))
+            self.kept.db.execute("delete from lake_row where partition = ? and sequence = 12", (child,))
+            self.assertIn(f"{child} begins at sequence 13", self.kept.broken())
+            self.split()
+            self.kept.dropped(child, 13)
+            self.assertEqual(self.kept.broken(), "")
+            self.assertIn(f"not judged: {child}'s first sequence: retention dropped its rows to 13",
+                          "".join(self.kept.printed))
+
+    def test_a_parent_with_no_close_recorded_is_said(self):
+        self.split()
+        self.kept.db.execute("update lake_partition set closed_at = null")
+        self.assertEqual(self.kept.broken(), "")
+        self.assertEqual(self.kept.printed, [f"      properties after two groups rolled: not judged: {child} was split "
+                                             f"from {self.WHOLE}, which holds no close" for child in self.CHILDREN])
 
 
 class TakesMintAboveEveryHead(unittest.TestCase):

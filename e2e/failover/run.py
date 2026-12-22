@@ -5504,8 +5504,9 @@ def properties(s, after):
     or two writers at one sequence), no epoch going back along the sequence
     (a fenced writer's commit kept after its successor's), every epoch
     above the first raised by a recorded takeover or given by a move to the
-    item it is a commit of (`off_takeover`), and each store's takeovers one
-    to a token, rising, each a seat taken in the ownership record
+    item it is a commit of (`off_takeover`), each lake range split from
+    another following its close (`split_faults`), and each store's
+    takeovers one to a token, rising, each a seat taken in the ownership record
     (`takeover_faults`)."""
     broken, unrecorded = [], {}
     for store, table, partition, first, last, took in CHANGE_LOGS:
@@ -5529,10 +5530,16 @@ def properties(s, after):
             broken.append(f"{store}: {gaps} sequence(s) missing or taken twice")
         if back:
             broken.append(f"{store}: {back} commit(s) at an epoch below one before it")
+    # After the change logs: a range is split before any commit of its
+    # children, and a switch made before any commit at its token, so what is
+    # read now holds the split and the move of each commit read.
+    ranges = ranges_split()
+    faults, unjudged = split_faults(ranges)
+    broken += [f"lake: {said}" for said in faults]
+    for said in unjudged:
+        print(f"      properties after {after}: not judged: {said}", flush=True)
     if unrecorded:
-        # After the change logs: a switch is made before any commit at its
-        # token, so the record read now holds the move of each one read.
-        given, split_from = items_moved(), ranges_split()
+        given, split_from = items_moved(), {name: held["parent"] for name, held in ranges.items()}
         for store, commits in unrecorded.items():
             faults, at_moves = off_takeover(store, commits, given, split_from)
             broken += [f"{store}: {said}" for said in faults]
@@ -5584,23 +5591,112 @@ def items_moved():
 
 
 def ranges_split():
-    """Each lake range a split made and the range it was split from, as the
-    lake keeps it (`lake_partition.parent`)."""
-    said = psql("select dataset || '|' || parent from lake_partition where parent is not null")
-    return dict(row.rsplit("|", 1) for row in filter(None, said.splitlines()))
+    """Each lake range a split made or closed, by name, as the lake keeps it
+    (`lake_partition`): its `parent` (None where no split made it), its
+    `head`, where a split `closed` it (None while open), the sequence
+    retention `kept` its rows from, and its `first` and `last` rows, each
+    `(sequence, epoch)`, None where it holds no row. One statement, so its
+    head and its rows are of one moment."""
+    said = psql(
+        "with s as (select dataset, parent, head, closed_at, kept_from from lake_partition where parent is not null "
+        "or dataset in (select parent from lake_partition where parent is not null)), "
+        "r as (select coalesce(partition, dataset) as p, sequence, epoch from lake_row "
+        "where coalesce(partition, dataset) in (select dataset from s)), "
+        "e as (select p, min(sequence) as f, max(sequence) as l from r group by p), "
+        "t as (select e.p, e.f, e.l, min(case when r.sequence = e.f then r.epoch end) as fe, "
+        "max(case when r.sequence = e.l then r.epoch end) as le from e join r on r.p = e.p group by e.p, e.f, e.l) "
+        "select s.dataset || '|' || coalesce(s.parent, '') || '|' || s.head || '|' || "
+        "coalesce(cast(s.closed_at as text), '') || '|' || s.kept_from || '|' || "
+        "coalesce(t.f || '|' || t.fe || '|' || t.l || '|' || t.le, '|||') "
+        "from s left join t on t.p = s.dataset order by s.dataset")
+    ranges = {}
+    for row in filter(None, said.splitlines()):
+        name, parent, *numbers = row.split("|")
+        head, closed, kept, first, first_epoch, last, last_epoch = (int(n) if n else None for n in numbers)
+        ranges[name] = {"parent": parent or None, "head": head, "closed": closed, "kept": kept,
+                        "first": None if first is None else (first, first_epoch),
+                        "last": None if last is None else (last, last_epoch)}
+    return ranges
+
+
+def split_faults(ranges):
+    """What the lake's splits break, and what of them cannot be told, each by
+    name: `(faults, unjudged)`, of `ranges_split`'s ranges.
+
+    A split closes a range at N, its rows kept, and opens two children, each
+    numbering from N + 1 at the parent's token (`split_partition`). Each
+    range's log is read on its own, so the step between them is asked here
+    (ruled 2026-12-21): the parent's rows end at its close, each child's
+    first follows it, none missing or taken twice, and its first epoch is
+    not below the parent's last -- the last of the nearest range up its line
+    that wrote any, where the parent wrote none. A child that wrote nothing
+    yet and rows retention dropped are said, never held to have followed."""
+    faults, unjudged = [], []
+
+    def began(name):
+        """The sequence before `name`'s own first."""
+        return (ranges.get(ranges[name]["parent"]) or {}).get("closed") or 0
+    for name in sorted({held["parent"] for held in ranges.values()} & set(ranges)):
+        held = ranges[name]
+        closed, last = held["closed"], held["last"]
+        if closed is None or closed == began(name) and not last:
+            continue  # said of each child; or it wrote nothing
+        if last and last[0] > closed or held["kept"] <= closed and (not last or last[0] < closed):
+            faults.append(f"{name} closed at {closed}, and " + (f"its rows end at {last[0]}" if last else
+                                                                "none of its rows is kept"))
+    for name, held in sorted(ranges.items()):
+        parent = held["parent"]
+        if parent is None:
+            continue
+        closed = (ranges.get(parent) or {}).get("closed")
+        if closed is None:
+            unjudged.append(f"{name} was split from {parent}, which holds no close")
+            continue
+        first, kept = held["first"], held["kept"]
+        if first is None and held["head"] == closed:
+            unjudged.append(f"{name} has no row yet, after {parent}'s close at {closed}")
+            continue
+        if first is None and kept <= held["head"]:
+            faults.append(f"{name} is at sequence {held['head']}, and none of its rows from {kept} is kept")
+            continue
+        if first and first[0] <= closed:
+            faults.append(f"{name} begins at sequence {first[0]}, and {parent} closed at {closed}: "
+                          f"{closed + 1 - first[0]} sequence(s) taken twice")
+        elif first and first[0] > max(closed + 1, kept):
+            faults.append(f"{name} begins at sequence {first[0]}, and " + (
+                f"{parent} closed at {closed}: {first[0] - closed - 1} sequence(s) missing between them"
+                if kept <= closed + 1 else f"retention kept it from {kept}"))
+        elif first is None or first[0] > closed + 1:
+            unjudged.append(f"{name}'s first sequence: retention dropped its rows to {kept - 1}")
+        if first is None:
+            continue
+        # The nearest range up the line that wrote any row.
+        above = parent
+        while above in ranges and not ranges[above]["last"] and ranges[above]["closed"] == began(above) \
+                and ranges[above]["parent"]:
+            above = ranges[above]["parent"]
+        held_above = ranges.get(above) or {}
+        last = held_above.get("last")
+        if last and last[0] >= held_above["closed"]:
+            if first[1] < last[1]:
+                faults.append(f"{name} begins at epoch {first[1]}, below {last[1]}, the last of {above}")
+        elif held_above.get("closed") and held_above["kept"] > held_above["closed"]:
+            unjudged.append(f"{name}'s first epoch, {first[1]}, against {above}'s last: retention dropped the rows it "
+                            f"closed with")
+    return faults, unjudged
 
 
 def off_takeover(store, commits, given, split_from):
     """What a change log's commits at epochs none of its store's takeovers
     recorded break: `(faults, at_moves)`, `commits` each `(partition,
     epoch, how many)`, `given` the record's moves (`items_moved`) and
-    `split_from` the lake's splits (`ranges_split`).
+    `split_from` the range each lake range was split from (`ranges_split`).
 
     Ruled 2026-12-21 (the decisions log, "PR 253's first red round", 1; M2
     3.2, 4.2 steps 4 and 5): such an epoch holds only where it is the token
     a move gave the item these are commits of -- the partition itself, or
-    for a range the one it was split from, whose token a split makes its
-    children at. At a move's token anywhere else, or at an epoch no move
+    for a range any it descends from by splits, however many, each of which
+    makes its children at its own token. At a move's token anywhere else, or at an epoch no move
     gave either, they are a fault. A takeover row at a move's open was
     refused: each takeover is a seat taken in the record.
 
@@ -5612,7 +5708,10 @@ def off_takeover(store, commits, given, split_from):
     for name, epoch, many in commits:
         items = given.get(epoch, [])
         whose = " and ".join(f"{owner}'s {item}" for owner, item in items)
-        its = {(RECORD_STORE.get(store, store), of) for of in (name, split_from.get(name))}
+        line = [name]
+        while split_from.get(line[-1]):
+            line.append(split_from[line[-1]])
+        its = {(RECORD_STORE.get(store, store), of) for of in line}
         if items:
             at_moves.append(f"{many} on {name} at epoch {epoch}, given to {whose}")
         else:
