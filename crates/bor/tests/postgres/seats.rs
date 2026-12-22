@@ -782,7 +782,9 @@ fn each_item_is_raised_in_the_database_the_record_names_and_only_there() {
 /// member serving the others' items. An act needing one of its items is
 /// refused UNAVAILABLE naming the item and that database, until the
 /// database answers; then the raise commits there and the act goes on.
-/// Before (rows part 3b), the whole takeover failed closed.
+/// Before (rows part 3b), the whole takeover failed closed: this test
+/// replaces the one that asked that,
+/// `a_database_silent_at_the_raise_fails_the_takeover_naming_it`.
 #[test]
 fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_served() {
     use meridian_bor::store::placement_of;

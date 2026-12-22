@@ -817,7 +817,9 @@ fn each_dataset_is_raised_in_the_database_the_record_names_and_only_there() {
 /// member serving the other's datasets. A write needing one of its datasets
 /// is refused UNAVAILABLE naming the dataset and that database, until the
 /// database answers; then the raise commits there and the write goes on.
-/// Before (rows part 3b), the whole takeover failed closed.
+/// Before (rows part 3b), the whole takeover failed closed: this test
+/// replaces the one that asked that,
+/// `a_lake_database_silent_at_the_raise_fails_the_takeover_naming_it`.
 #[test]
 fn a_lake_database_silent_at_the_raise_refuses_its_datasets_by_name_and_serves_the_rest() {
     let (urls, stores, spread) = two_lake_databases(Some(1000));
