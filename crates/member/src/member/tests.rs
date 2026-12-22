@@ -2857,6 +2857,7 @@ async fn a_taker_whose_seat_take_is_refused_gives_its_lease_back() {
             .into(),
         refused: true,
         another: false,
+        not_yet: false,
     };
     given_back_where_refused(Some(&elector), "lake", &refused).await;
     assert_eq!(
@@ -2881,6 +2882,7 @@ async fn a_taker_that_did_not_reach_the_record_keeps_its_lease() {
             words: failed.into(),
             refused: false,
             another: false,
+            not_yet: false,
         };
         given_back_where_refused(Some(&elector), "lake", &not).await;
         assert_eq!(api.holder(), "bor-a_1", "{failed}");
@@ -2904,9 +2906,75 @@ async fn a_taker_whose_login_may_not_call_the_take_keeps_its_lease() {
             .into(),
         refused: false,
         another: false,
+        not_yet: false,
     };
     given_back_where_refused(Some(&elector), "lake", &not).await;
     assert_eq!(api.holder(), "bor-a_1", "{not:?}");
+}
+
+/// Review rows PR 1 R4 F4 (M2 2.5: "v32 members come up and stand by"): a
+/// writer that took its lease and whose seat take waits on what time
+/// settles -- its store's seed not passed -- gives the lease back and stands
+/// by, never ending its process; once the seed passes it takes the lease
+/// again and its seat, without a restart. Before, it gave the lease back
+/// and ended: CrashLoopBackOff through the migrate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leased_writer_whose_take_waits_on_its_seed_stands_by_and_takes_its_seat_unrestarted() {
+    let api = Unreliable::default();
+    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
+    let (_tell, told) = tokio::sync::watch::channel(false);
+    let mut held_while_refused = Vec::new();
+    let seated = tokio::task::block_in_place(|| {
+        seated_holding_its_lease(
+            &elector,
+            "lake",
+            (Duration::from_secs(1), None),
+            &told,
+            || {
+                held_while_refused.push(api.holder());
+                if held_while_refused.len() < 3 {
+                    return Err(NotSeated {
+                        words: "seat take refused: the store's seed has not passed".into(),
+                        refused: true,
+                        another: false,
+                        not_yet: true,
+                    });
+                }
+                Ok(meridian_changes::TookOver::unnamed("seated"))
+            },
+        )
+    });
+    assert!(
+        matches!(seated, Ok(Some(_))),
+        "seated once the seed passed, never ended: {seated:?}"
+    );
+    assert_eq!(
+        held_while_refused, ["bor-a_1"; 3],
+        "each try made holding the lease, taken again after each give-back"
+    );
+    assert_eq!(api.holder(), "bor-a_1");
+    // A final refusal ends it, its lease given back, as before.
+    let ended = tokio::task::block_in_place(|| {
+        seated_holding_its_lease(
+            &elector,
+            "lake",
+            (Duration::from_secs(1), None),
+            &told,
+            || {
+                Err(NotSeated {
+                    words: "seat take refused: another took it".into(),
+                    refused: true,
+                    another: true,
+                    not_yet: false,
+                })
+            },
+        )
+    });
+    assert!(
+        matches!(ended, Err(ref words) if words.contains("another took it")),
+        "{ended:?}"
+    );
+    assert_eq!(api.holder(), "", "the lease given back");
 }
 
 /// The coordinator's ruling (2026-12-13): a standby whose look at the
@@ -3047,6 +3115,7 @@ async fn a_writer_with_no_lease_steps_down_once_its_epoch_is_passed() {
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        standing_by: None,
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3091,6 +3160,7 @@ async fn a_writer_fenced_while_it_serves_on_answers_ask_again_until_another_serv
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        standing_by: None,
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3162,6 +3232,7 @@ async fn a_writer_fenced_while_it_serves_on_ends_at_the_serve_ons_own_bound() {
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        standing_by: None,
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3235,6 +3306,7 @@ async fn a_writers_periodic_looks_are_made_one_at_a_time() {
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        standing_by: None,
     };
     holding.keep_or(
         || 5,
@@ -4060,6 +4132,7 @@ async fn a_writer_fenced_while_it_serves_on_commits_nothing_more_through_any_dat
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        standing_by: None,
     };
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
@@ -4146,6 +4219,7 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_to_be
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
+        standing_by: None,
     };
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
@@ -4378,6 +4452,7 @@ fn a_writer_whose_seat_was_not_taken_takes_nothing() {
         serving_on: ServingOn::default(),
         seats: Some(seats.clone()),
         holder: "seat-test-a_1".into(),
+        standing_by: None,
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding
@@ -4409,6 +4484,7 @@ fn a_seat_holder_with_a_lease_and_no_seat_takes_nothing() {
         serving_on: ServingOn::default(),
         seats: None,
         holder: "seat-test-b_1".into(),
+        standing_by: None,
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding("bor")
@@ -4455,6 +4531,7 @@ fn a_writer_that_cannot_reach_its_stores_database_takes_no_seat() {
         serving_on: ServingOn::default(),
         seats: Some(seats),
         holder: "seat-test-c_1".into(),
+        standing_by: None,
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding

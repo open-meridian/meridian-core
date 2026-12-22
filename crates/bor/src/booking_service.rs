@@ -158,43 +158,48 @@ fn order_records(bus: &Bus, store: &dyn Store, account: &str, order_id: &str, ct
 }
 
 /// Each account's attributes, read before the lock (W11.27): which are
-/// marked error accounts or allocation accounts.
+/// marked error accounts or allocation accounts. Refused where a read is
+/// not answered -- the ownership record silent for an account not found
+/// yet -- never taken for "not marked" (M2 section 5 rule 8; review rows
+/// PR 1 R4 F5).
 pub fn account_marks(
     store: &dyn Store,
     accounts: impl IntoIterator<Item = String>,
-) -> BTreeMap<String, meridian_domain::v1::AccountAttributes> {
+) -> crate::store::Result<BTreeMap<String, meridian_domain::v1::AccountAttributes>> {
     let mut marks = BTreeMap::new();
     for account in accounts {
         if account.is_empty() || marks.contains_key(&account) {
             continue;
         }
-        if let Ok(page) = store.attributes(&AttributesRead {
+        let page = store.attributes(&AttributesRead {
             scope: Scope::Everything,
             account_id: account.clone(),
             since: None,
             limit: 1,
             cursor: String::new(),
-        }) {
-            if let Some(held) = page.records.into_iter().next() {
-                marks.insert(account, held);
-            }
+        })?;
+        if let Some(held) = page.records.into_iter().next() {
+            marks.insert(account, held);
         }
     }
-    marks
+    Ok(marks)
 }
 
 /// A block's members, each read from its own account before the lock
 /// (W11.1). One the book does not hold is left out, and the decision names
-/// it.
-pub fn member_views(store: &dyn Store, members: &[String]) -> BTreeMap<String, MemberView> {
+/// it. Refused where a read is not answered -- the ownership record silent
+/// for an account not found yet -- never taken for "not held" (M2 section
+/// 5 rule 8; review rows PR 1 R4 F5).
+pub fn member_views(
+    store: &dyn Store,
+    members: &[String],
+) -> crate::store::Result<BTreeMap<String, MemberView>> {
     let mut views = BTreeMap::new();
     for member in members {
-        let Ok(Some(account)) = store.owner(Record::Order, member) else {
+        let Some(account) = store.owner(Record::Order, member)? else {
             continue;
         };
-        let Ok(book) = store.book(&account) else {
-            continue;
-        };
+        let book = store.book(&account)?;
         let Some(held) = book.ledger.orders.get(member) else {
             continue;
         };
@@ -241,7 +246,7 @@ pub fn member_views(store: &dyn Store, members: &[String]) -> BTreeMap<String, M
             },
         );
     }
-    views
+    Ok(views)
 }
 
 /// The escape hatch's setting in force (W11.36), read from the control
@@ -627,7 +632,7 @@ pub fn sweep_children(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
                 .map(|order| booking::joined_members(&order.order))
                 .unwrap_or_default();
             let ctx = Context {
-                members: member_views(store, &members),
+                members: member_views(store, &members).map_err(|failed| failed.to_string())?,
                 ..Default::default()
             };
             moves.extend(booking::child_moves(&book, id, &ctx).map_err(|f| f.to_string())?);
@@ -916,12 +921,14 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut ctx = context_of(&envelope, clock.as_ref());
             let account = owner(store.as_ref(), Record::Order, &request.order_id, "order_id")?;
             ctx.account_marks =
-                account_marks(store.as_ref(), allocation_accounts(&request.allocations));
+                account_marks(store.as_ref(), allocation_accounts(&request.allocations))
+                    .map_err(|failed| failed.on_the_bus())?;
             ctx.clearing =
                 clearing_partitions(store.as_ref(), allocation_accounts(&request.allocations))
                     .map_err(|failed| failed.on_the_bus())?;
-            let members = block_members(store.as_ref(), &account, &request.order_id);
-            ctx.members = member_views(store.as_ref(), &members);
+            let members = block_members(store.as_ref(), &account, &request.order_id)?;
+            ctx.members =
+                member_views(store.as_ref(), &members).map_err(|failed| failed.on_the_bus())?;
             order_records(&bus2, store.as_ref(), &account, &request.order_id, &mut ctx);
             let decided_ctx = ctx.clone();
             let booked = std::sync::Mutex::new(None::<(String, Book)>);
@@ -981,7 +988,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &request.booking_id,
                 "booking_id",
             )?;
-            let order_id = booking_order(store.as_ref(), &account, &request.booking_id);
+            let order_id = booking_order(store.as_ref(), &account, &request.booking_id)?;
             order_records(&bus2, store.as_ref(), &account, &order_id, &mut ctx);
             act(
                 &bus2,
@@ -1018,15 +1025,17 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 "booking_id",
             )?;
             ctx.account_marks =
-                account_marks(store.as_ref(), allocation_accounts(&request.allocations));
+                account_marks(store.as_ref(), allocation_accounts(&request.allocations))
+                    .map_err(|failed| failed.on_the_bus())?;
             ctx.clearing =
                 clearing_partitions(store.as_ref(), allocation_accounts(&request.allocations))
                     .map_err(|failed| failed.on_the_bus())?;
             // A block's members, read from their own accounts, as its booking
             // read them: a replace allocates to the same instructed accounts.
-            let order_id = booking_order(store.as_ref(), &account, &request.booking_id);
-            let members = block_members(store.as_ref(), &account, &order_id);
-            ctx.members = member_views(store.as_ref(), &members);
+            let order_id = booking_order(store.as_ref(), &account, &request.booking_id)?;
+            let members = block_members(store.as_ref(), &account, &order_id)?;
+            ctx.members =
+                member_views(store.as_ref(), &members).map_err(|failed| failed.on_the_bus())?;
             order_records(&bus2, store.as_ref(), &account, &order_id, &mut ctx);
             let decided_ctx = ctx.clone();
             let corrected = std::sync::Mutex::new(None::<(Book, Book)>);
@@ -1076,9 +1085,10 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                         store.as_ref(),
                         &account,
                         &after.ledger.bookings[&request.booking_id].booking.order_id,
-                    );
+                    )?;
                     let ctx = Context {
-                        members: member_views(store.as_ref(), &members),
+                        members: member_views(store.as_ref(), &members)
+                            .map_err(|failed| failed.on_the_bus())?,
                         ..decided_ctx.clone()
                     };
                     booking::child_moves(&after, &request.booking_id, &ctx)
@@ -1448,26 +1458,26 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
     });
 }
 
-/// A block's members, where the order is one (W11.1).
-/// The order a booking books, from its account's journal.
-fn booking_order(store: &dyn Store, account: &str, booking_id: &str) -> String {
-    let Ok(book) = store.book(account) else {
-        return String::new();
-    };
-    book.ledger
+/// The order a booking books, from its account's journal. Refused where
+/// the book is not read, never taken for "no order" (M2 section 5 rule 8).
+fn booking_order(store: &dyn Store, account: &str, booking_id: &str) -> Result<String, String> {
+    let book = store.book(account).map_err(|failed| failed.on_the_bus())?;
+    Ok(book
+        .ledger
         .bookings
         .get(booking_id)
         .map(|held| held.booking.order_id.clone())
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
-fn block_members(store: &dyn Store, account: &str, order_id: &str) -> Vec<String> {
-    let Ok(book) = store.book(account) else {
-        return Vec::new();
-    };
-    book.ledger
+/// A block's members, where the order is one (W11.1). Refused where the
+/// book is not read, never taken for "no members" (M2 section 5 rule 8).
+fn block_members(store: &dyn Store, account: &str, order_id: &str) -> Result<Vec<String>, String> {
+    let book = store.book(account).map_err(|failed| failed.on_the_bus())?;
+    Ok(book
+        .ledger
         .orders
         .get(order_id)
         .map(|held| booking::joined_members(&held.order))
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
