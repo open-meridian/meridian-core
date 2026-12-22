@@ -48,8 +48,10 @@ fn seated_lake(tag: &str) -> (Scratch, Arc<PostgresStore>, String, Scratch) {
     (url, zero, dataset, record)
 }
 
+/// Sessions on `record`, by its text: a store held past its test never
+/// holds the Scratch.
 pub(super) fn opener(record: &Scratch) -> Arc<meridian_lake::partition_moves::OpenRecord> {
-    let record = record.clone();
+    let record = record.to_string();
     Arc::new(move || {
         postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
     })
