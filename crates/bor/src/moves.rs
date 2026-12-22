@@ -396,7 +396,7 @@ pub fn move_account_with(
     // before its copy, its gate or an abort. One closed and not opened is
     // its new partition's writer's, which its open's act checks.
     if let Standing::In(partition) = &standing {
-        store.answers_as_routed(account, partition)?;
+        store.answers_as_routed(partition)?;
     }
     let closed = match standing {
         Standing::Between(moved) if moved.to_partition != target => {

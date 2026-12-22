@@ -3491,8 +3491,7 @@ impl PostgresStore {
                 return Err(StoreError::NotOwned { group, partition });
             }
             // Routed here by its asker's map: M5 5.3's table, before any work.
-            let opens = crate::moves::is_book_open(idempotency_key, &caller.sender);
-            self.routed_here(account_id, &partition, opens)?;
+            self.routed_here(&partition)?;
             let lane = self.lane(&partition);
             let acted =
                 crate::group_commit::act(&lane, command.clone(), decide, |batch, decider| {
@@ -3592,8 +3591,8 @@ impl PostgresStore {
 }
 
 impl Store for PostgresStore {
-    fn answers_as_routed(&self, account_id: &str, partition: &str) -> Result<()> {
-        self.routed_here(account_id, partition, false)
+    fn answers_as_routed(&self, partition: &str) -> Result<()> {
+        self.routed_here(partition)
     }
 
     fn act_stamped(

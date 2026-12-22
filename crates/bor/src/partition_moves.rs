@@ -1266,10 +1266,7 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, store: &Arc<dyn Store>, mover: &Arc<M
             ));
         }
         let from = store
-            .answers_as_routed(
-                crate::store::CONTROL_ACCOUNT,
-                crate::store::CONTROL_PARTITION,
-            )
+            .answers_as_routed(crate::store::CONTROL_PARTITION)
             .and_then(|()| mover.check(&request))
             .map_err(|failed| failed.on_the_bus())?;
         if !mover.begin(&request.partition) {

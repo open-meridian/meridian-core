@@ -206,7 +206,7 @@ impl Store for ReaderStore {
     }
 
     /// A reader acts for nobody, whatever a request was addressed.
-    fn answers_as_routed(&self, _: &str, _: &str) -> Result<()> {
+    fn answers_as_routed(&self, _: &str) -> Result<()> {
         Err(acted())
     }
 

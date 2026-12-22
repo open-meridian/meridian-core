@@ -2,23 +2,83 @@
 //! two writer groups and a database each, the record wired.
 
 use super::*;
+use meridian_bor::spread::Spread;
 use meridian_bor::store::StoreError;
 use meridian_bus::routing::asked::{self, Asked, OwnershipFacts};
-use meridian_bus::routing::Token;
+use meridian_bus::routing::{self, Heard, Next, OwnerMap, Retry, Token};
 
-/// `account` acted on by `book` as a command addressed `owner`, its account
-/// routed by `routed`: what the bus would carry back where it was refused.
+/// `account` acted on by `book` as a command addressed `owner`, routed by
+/// `routed`, the token its asker's map holds for the partition it holds the
+/// account in: what the bus would carry back where it was refused.
 fn asked_of(
-    book: &meridian_bor::spread::Spread,
+    book: &Spread,
     owner: &str,
-    account: &str,
+    (partition, account): (&str, &str),
     routed: Token,
 ) -> Result<(), String> {
-    asked::within(Asked::new(owner, &[routed.routed(account)]), || {
-        seats::act_once(book, account)
-            .map(drop)
-            .map_err(|failed: StoreError| failed.on_the_bus())
+    asked::within(Asked::new(owner, &[routed.routed(partition)]), || {
+        acted(book, account)
     })
+}
+
+/// `account` acted on by `book`, as the bus would carry it.
+fn acted(book: &Spread, account: &str) -> Result<(), String> {
+    seats::act_once(book, account).map_err(|failed: StoreError| failed.on_the_bus())
+}
+
+/// The token `h`'s record holds for `partition`.
+fn token_of(h: &TwoDatabases, partition: &str) -> Token {
+    let held = moved_in::row_of(h, partition).token;
+    Token::new(held.generation, held.epoch)
+}
+
+/// A map holding `account` in `partition`, owned as `h`'s record says.
+fn mapped(h: &TwoDatabases, account: &str, partition: &str) -> OwnerMap {
+    let map = OwnerMap::new();
+    let (group, token) = (
+        moved_in::row_of(h, partition).writer_group,
+        token_of(h, partition),
+    );
+    map.correct("bor", partition, &routing::writer(group), token, 1);
+    map.seed_account("bor", account, partition);
+    map
+}
+
+/// A command for `account` asked as an asker's bus asks it (M5 5.2, 5.4):
+/// where `map` says, re-routed once by a refusal's facts, `answer` answering
+/// as each owner's member. The owner values asked, and the answer.
+fn asked_by<R>(
+    map: &OwnerMap,
+    account: &str,
+    answer: impl Fn(&str) -> Result<R, String>,
+) -> (Vec<String>, Result<R, String>) {
+    let row = routing::row("platform.book.command.record-order").unwrap();
+    let mut sent = routing::address(map, &row, account, true);
+    let (mut retry, mut owners) = (Retry::default(), Vec::new());
+    loop {
+        owners.push(sent.owner.clone());
+        let routed: Vec<_> = sent.routed.iter().cloned().collect();
+        let answered = asked::within(Asked::new(&sent.owner, &routed), || answer(&sent.owner));
+        let heard = match &answered {
+            Err(refused) if routing::is_ownership_refusal(refused) => {
+                Heard::Ownership(Some(facts_in(refused)))
+            }
+            _ => Heard::Final,
+        };
+        match retry.after(&heard, map, &row, account, true, &sent) {
+            Next::Send(to) => sent = to,
+            _ => return (owners, answered),
+        }
+    }
+}
+
+/// `h`'s member that `owner` addresses.
+fn addressed<'a>(h: &'a TwoDatabases, owner: &str) -> &'a (Arc<Bus>, Arc<Spread>) {
+    match owner {
+        "g0" => &h.zero,
+        "g1" => &h.one,
+        other => panic!("nobody serves {other}"),
+    }
 }
 
 fn facts_of(refused: &str) -> OwnershipFacts {
@@ -27,6 +87,11 @@ fn facts_of(refused: &str) -> OwnershipFacts {
         "{refused}"
     );
     assert!(refused.contains("not the owner"), "{refused}");
+    facts_in(refused)
+}
+
+/// The ownership facts `refused` carries, "not the owner" or "fenced".
+fn facts_in(refused: &str) -> OwnershipFacts {
     match meridian_bus::refusal_facts(refused).and_then(|facts| facts.kind) {
         Some(meridian_pb::v1::refusal_facts::Kind::Ownership(facts)) => facts,
         other => panic!("no ownership facts: {other:?} in {refused}"),
@@ -47,16 +112,16 @@ async fn a_routed_command_is_served_by_its_owner_alone() {
     blocking(|| {
         let row = moved_in::row_of(&h, &partition);
         let own = Token::new(row.token.generation, row.token.epoch);
-        asked_of(&h.zero.1, "g0", &account, own).expect("served at its own token");
+        asked_of(&h.zero.1, "g0", (&partition, &account), own).expect("served at its own token");
         asked_of(
             &h.zero.1,
             "g0",
-            &account,
+            (&partition, &account),
             Token::new(own.generation, own.epoch - 1),
         )
         .expect("served by a map behind the owner's token");
 
-        let missed = facts_of(&asked_of(&h.one.1, "g1", &account, own).unwrap_err());
+        let missed = facts_of(&asked_of(&h.one.1, "g1", (&partition, &account), own).unwrap_err());
         assert_eq!(missed.owner_segment, "g0");
         assert_eq!(
             (missed.owner_generation, missed.owner_epoch),
@@ -65,7 +130,8 @@ async fn a_routed_command_is_served_by_its_owner_alone() {
         assert_eq!((missed.held_generation, missed.held_epoch), (0, 0));
 
         let above = Token::new(own.generation, own.epoch + 100);
-        let behind = facts_of(&asked_of(&h.zero.1, "g0", &account, above).unwrap_err());
+        let behind =
+            facts_of(&asked_of(&h.zero.1, "g0", (&partition, &account), above).unwrap_err());
         assert_eq!(behind.held_epoch, own.epoch);
     });
     blocking(move || drop(h));
@@ -90,7 +156,8 @@ async fn a_command_routed_to_the_group_its_partition_left_names_the_target() {
         let after = moved_in::row_of(&h, &partition).token;
         assert!(after > before, "{after:?} {before:?}");
         let routed = Token::new(before.generation, before.epoch);
-        let missed = facts_of(&asked_of(&h.zero.1, "g0", &account, routed).unwrap_err());
+        let missed =
+            facts_of(&asked_of(&h.zero.1, "g0", (&partition, &account), routed).unwrap_err());
         assert_eq!(missed.owner_segment, "g1");
         assert_eq!(
             (missed.owner_generation, missed.owner_epoch),
@@ -101,13 +168,13 @@ async fn a_command_routed_to_the_group_its_partition_left_names_the_target() {
 }
 
 /// `account`'s move to `to`, asked of group `group`'s member as a request
-/// addressed its owner value, the account routed by `routed`.
+/// addressed its owner value, routed by `routed`, a partition and its token.
 fn moved_as(
     h: &TwoDatabases,
     group: u32,
     account: &str,
     to: &str,
-    routed: Token,
+    (held, routed): (&str, Token),
 ) -> Result<meridian_domain::v1::AccountMoved, String> {
     let (bus, book) = if group == 0 { &h.zero } else { &h.one };
     let now = bus.clock().now_ns();
@@ -125,7 +192,7 @@ fn moved_as(
         idempotency_key: String::new(),
     };
     asked::within(
-        Asked::new(&format!("g{group}"), &[routed.routed(account)]),
+        Asked::new(&format!("g{group}"), &[routed.routed(held)]),
         || {
             meridian_bor::moves::move_account(bus, book.as_ref(), &ctx, &request)
                 .map_err(|failed| failed.on_the_bus())
@@ -154,23 +221,89 @@ async fn a_routed_move_of_an_account_is_closed_by_its_owner_and_opened_by_the_ne
         let handed = h.broker.handed.load(Ordering::SeqCst);
         let entries = h.zero.1.journal(&account).unwrap().len();
 
-        let missed = facts_of(&moved_as(&h, 1, &account, &to, left).unwrap_err());
+        let missed = facts_of(&moved_as(&h, 1, &account, &to, (&from, left)).unwrap_err());
         assert_eq!(missed.owner_segment, "g0");
         assert_eq!(h.zero.1.journal(&account).unwrap().len(), entries);
 
-        let closed = moved_as(&h, 0, &account, &to, left).unwrap_err();
+        let closed = moved_as(&h, 0, &account, &to, (&from, left)).unwrap_err();
         assert!(closed.contains(&to), "names where it went: {closed}");
         let closed = facts_of(&closed);
-        assert_eq!(closed.item, account);
+        assert_eq!(closed.item, to);
         assert_eq!(closed.owner_segment, "g1");
         assert_eq!(
             (closed.owner_generation, closed.owner_epoch),
             (entered.generation, entered.epoch)
         );
 
-        let opened = moved_as(&h, 1, &account, &to, entered).expect("opened by its new owner");
+        let opened =
+            moved_as(&h, 1, &account, &to, (&to, entered)).expect("opened by its new owner");
         assert!(opened.opening_sequence > 0, "{opened:?}");
         assert_eq!(h.broker.handed.load(Ordering::SeqCst), handed);
+    });
+    blocking(move || drop(h));
+}
+
+/// An account in `partition`, group 1's, which then moves into group 0: its
+/// token is above `below`'s.
+async fn moved_into_zero(h: &TwoDatabases, tag: &str, partition: &str, below: &str) -> String {
+    let account = accounts_in(tag, partition, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let (ended, _) = moved_in::moved_counting_opens(h, partition, 0);
+        assert!(
+            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+            "{ended:?}"
+        );
+        assert!(token_of(h, partition) > token_of(h, below));
+    });
+    account
+}
+
+/// Review b2-part2b F2 (M5 5.1, 5.3): an account moved from a partition at
+/// a higher token into one its writer holds at a lower: tokens compare
+/// within one partition, so its owner serves it, refusing nothing. Before,
+/// the token of the partition it left was compared with the one it is in,
+/// and its owner answered "not the owner" of its own item for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_moved_to_a_partition_at_a_lower_token_is_served_by_its_group() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(1, 1), partition_of(0, 0));
+    let account = moved_into_zero(&h, "ACC-2B-WITHIN", &from, &to).await;
+    let map = blocking(|| mapped(&h, &account, &from));
+    placing::moved_by_request(&h, 0, &account, &to)
+        .await
+        .expect("moved within group 0");
+    blocking(|| {
+        let (owners, served) = asked_by(&map, &account, |owner| {
+            acted(&addressed(&h, owner).1, &account)
+        });
+        served.expect("served by its owner");
+        assert_eq!(owners, ["g0"], "refused nothing");
+    });
+    blocking(move || drop(h));
+}
+
+/// The same across writer groups: the owner it left names the partition it
+/// is in, and the asker follows it there in its one re-route, whatever
+/// token the partition it left was held at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_moved_to_another_groups_partition_at_a_lower_token_is_followed() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(1, 1), partition_of(1, 0));
+    let account = moved_into_zero(&h, "ACC-2B-ACROSS", &from, &to).await;
+    let map = blocking(|| mapped(&h, &account, &from));
+    placing::moved_by_request(&h, 0, &account, &to)
+        .await
+        .expect("moved to group 1");
+    blocking(|| {
+        for asked in [vec!["g0", "g1"], vec!["g1"]] {
+            let (owners, served) = asked_by(&map, &account, |owner| {
+                acted(&addressed(&h, owner).1, &account)
+            });
+            served.expect("served by its new owner");
+            assert_eq!(owners, asked);
+        }
     });
     blocking(move || drop(h));
 }
@@ -246,9 +379,9 @@ async fn a_routed_partition_move_is_not_the_owner_at_a_member_without_control() 
 
 /// [`asked_of`], its caller waiting a second: a hold is over by then.
 fn asked_briefly(
-    book: &meridian_bor::spread::Spread,
+    book: &Spread,
     owner: &str,
-    account: &str,
+    account: (&str, &str),
     routed: Token,
 ) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
@@ -269,19 +402,18 @@ async fn a_routed_command_is_held_until_its_moves_switch_and_then_the_targets() 
         .await
         .remove(0);
     blocking(|| {
-        let token = || {
-            let held = moved_in::row_of(&h, &partition).token;
-            Token::new(held.generation, held.epoch)
-        };
+        let token = || token_of(&h, &partition);
         let before = token();
         let said: Arc<std::sync::Mutex<Vec<Result<(), String>>>> = Default::default();
         points::arm("book.switch.let-go", &partition, {
-            let (zero, said, account) = (h.zero.1.clone(), Arc::clone(&said), account.clone());
+            let (zero, said) = (h.zero.1.clone(), Arc::clone(&said));
+            let (partition, account) = (partition.clone(), account.clone());
             Arc::new(move |_| {
                 // On a thread of its own, as a request is.
-                let (zero, account) = (zero.clone(), account.clone());
-                let answered =
-                    std::thread::spawn(move || asked_briefly(&zero, "g0", &account, before));
+                let (zero, partition, account) = (zero.clone(), partition.clone(), account.clone());
+                let answered = std::thread::spawn(move || {
+                    asked_briefly(&zero, "g0", (&partition, &account), before)
+                });
                 said.lock().unwrap().push(answered.join().unwrap());
                 Ok(())
             })
@@ -301,7 +433,8 @@ async fn a_routed_command_is_held_until_its_moves_switch_and_then_the_targets() 
             meridian_bus::refusal_retry_after(held).is_some(),
             "held, to be asked again: {held}"
         );
-        asked_of(&h.one.1, "g1", &account, token()).expect("served by the target once open");
+        asked_of(&h.one.1, "g1", (&partition, &account), token())
+            .expect("served by the target once open");
     });
     blocking(move || drop(h));
 }
@@ -329,13 +462,11 @@ async fn a_deposed_writers_refusals_name_both_tokens() {
         let taken = moved_in::token_in(&next.takes().expect("group 0's seat taken"), &partition);
         let owner = Token::new(taken.generation, taken.epoch);
         assert!(owner > held, "{owner:?} {held:?}");
-        let refused = facts_of(&asked_of(&h.zero.1, "g0", &account, owner).unwrap_err());
-        let fenced = asked_of(&h.zero.1, "g0", &account, held).unwrap_err();
+        let refused =
+            facts_of(&asked_of(&h.zero.1, "g0", (&partition, &account), owner).unwrap_err());
+        let fenced = asked_of(&h.zero.1, "g0", (&partition, &account), held).unwrap_err();
         assert!(fenced.contains("fenced:"), "{fenced}");
-        let fenced = match meridian_bus::refusal_facts(&fenced).and_then(|facts| facts.kind) {
-            Some(meridian_pb::v1::refusal_facts::Kind::Ownership(facts)) => facts,
-            other => panic!("fenced without its facts: {other:?}"),
-        };
+        let fenced = facts_in(&fenced);
         for facts in [refused, fenced] {
             assert_eq!(facts.owner_segment, "g0");
             assert_eq!(
@@ -347,7 +478,8 @@ async fn a_deposed_writers_refusals_name_both_tokens() {
                 (held.generation, held.epoch)
             );
         }
-        asked_of(&next.spread, "g0", &account, owner).expect("served by its successor");
+        asked_of(&next.spread, "g0", (&partition, &account), owner)
+            .expect("served by its successor");
     });
     blocking(move || drop(h));
 }
@@ -375,9 +507,18 @@ async fn a_command_for_an_account_that_left_its_partition_names_where_it_went() 
         h.one.1.database(1).learn_placement(&left, &from);
         let row = moved_in::row_of(&h, &from).token;
         let routed = Token::new(row.generation, row.epoch);
-        let refused = asked_of(&h.one.1, "g1", &left, routed).unwrap_err();
+        let refused = asked_of(&h.one.1, "g1", (&from, &left), routed).unwrap_err();
         assert!(refused.contains(&to), "names where it went: {refused}");
-        assert_eq!(facts_of(&refused).owner_segment, "g0");
+        let refused = facts_of(&refused);
+        let owner = token_of(&h, &to);
+        assert_eq!(
+            (refused.item.as_str(), refused.owner_segment.as_str()),
+            (to.as_str(), "g0")
+        );
+        assert_eq!(
+            (refused.owner_generation, refused.owner_epoch),
+            (owner.generation, owner.epoch)
+        );
     });
     blocking(move || drop(h));
 }
@@ -389,7 +530,7 @@ fn with_one_writer_group_no_routed_command_is_not_the_owner() {
     let store: &dyn Store = store.as_ref();
     let account = unique("ACC-2B-ONE");
     for routed in [Token::default(), Token::new(1, 1)] {
-        asked::within(Asked::new("g0", &[routed.routed(&account)]), || {
+        asked::within(Asked::new("g0", &[routed.routed("P0")]), || {
             seats::act_once(store, &account)
                 .map_err(|failed| failed.on_the_bus())
                 .expect("served by its one writer")

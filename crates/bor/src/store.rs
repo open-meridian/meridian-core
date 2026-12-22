@@ -870,12 +870,12 @@ pub trait Store: Send + Sync {
     }
 
     /// What this member answers a request addressed to an owner value about
-    /// `account_id` in `partition`, before any work on it (M5 5.3's table):
+    /// `partition` or an account in it, before any work on it (M5 5.3's table):
     /// served, or refused "not the owner" with the facts said
     /// ([`meridian_bus::routing::asked`]). An act is asked by its store
     /// itself; this is a request's that does more than act. Every store says
     /// its own: a default would answer for one that reads the record.
-    fn answers_as_routed(&self, account_id: &str, partition: &str) -> Result<()>;
+    fn answers_as_routed(&self, partition: &str) -> Result<()>;
 
     /// An account's move settled where it crossed databases (step 3d;
     /// section 6.4, "a move between databases copies the data"): once its

@@ -109,21 +109,21 @@ fn the_map_is_corrected_only_upward_by_token() {
     assert_eq!(map.position(), 7);
     // Lower and equal change nothing.
     assert_eq!(
-        map.correct("bor", "P3", false, "g2", Token::new(1, 3), 9),
+        map.correct("bor", "P3", "g2", Token::new(1, 3), 9),
         Corrected::Unchanged
     );
     assert_eq!(
-        map.correct("bor", "P3", false, "g2", Token::new(1, 4), 9),
+        map.correct("bor", "P3", "g2", Token::new(1, 4), 9),
         Corrected::Unchanged
     );
     assert_eq!(map.item("bor", "P3").unwrap().segment, "g1");
     // A higher epoch, and a higher generation over any epoch, are taken.
     assert_eq!(
-        map.correct("bor", "P3", false, "g2", Token::new(1, 5), 9),
+        map.correct("bor", "P3", "g2", Token::new(1, 5), 9),
         Corrected::Raised
     );
     assert_eq!(
-        map.correct("bor", "P3", false, "g0", Token::new(2, 1), 11),
+        map.correct("bor", "P3", "g0", Token::new(2, 1), 11),
         Corrected::Raised
     );
     let owner = map.item("bor", "P3").unwrap();
@@ -134,7 +134,7 @@ fn the_map_is_corrected_only_upward_by_token() {
     assert_eq!(map.position(), 11);
     // A segment that could not stand is never taken.
     assert_eq!(
-        map.correct("bor", "P3", false, "G9", Token::new(9, 9), 12),
+        map.correct("bor", "P3", "G9", Token::new(9, 9), 12),
         Corrected::Unchanged
     );
     // The stores are kept apart.
@@ -180,16 +180,14 @@ fn each_rows_routing_key_reads_as_one_of_the_four_forms() {
 #[test]
 fn a_one_item_request_is_addressed_to_its_owner_with_its_token_and_a_miss_to_any() {
     let map = OwnerMap::new();
-    map.seed(&[entry("lake", "control", "g1", 1, 3)], 7);
-    map.seed_account(
-        "bor",
-        "ACC-1",
-        Owner {
-            segment: "g2".into(),
-            token: Token::new(1, 8),
-            map_position: 7,
-        },
+    map.seed(
+        &[
+            entry("lake", "control", "g1", 1, 3),
+            entry("bor", "P3", "g2", 1, 8),
+        ],
+        7,
     );
+    map.seed_account("bor", "ACC-1", "P3");
     let write = row_of("platform.lake.command.register-wants");
     let read = row_of("platform.lake.query.list-prices");
     assert_eq!(read.answerer, Answerer::Readers);
@@ -201,7 +199,8 @@ fn a_one_item_request_is_addressed_to_its_owner_with_its_token_and_a_miss_to_any
     assert_eq!(order.key, Key::Account);
     let to_account = address(&map, &order, "ACC-1", true);
     assert_eq!(to_account.owner, "g2");
-    assert_eq!(to_account.routed.unwrap().epoch, 8);
+    // Its partition's token, under the partition's name.
+    assert_eq!(to_account.routed, Some(Token::new(1, 8).routed("P3")));
     // Not in the map: `any`, no token.
     assert_eq!(address(&map, &order, "ACC-9", true), Address::any());
     // A row answered by any member: `any` whatever the map holds.

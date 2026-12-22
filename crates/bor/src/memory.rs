@@ -354,7 +354,7 @@ impl MemoryStore {
 
 impl Store for MemoryStore {
     /// One store and one group: every partition is its own.
-    fn answers_as_routed(&self, _account_id: &str, _partition: &str) -> Result<()> {
+    fn answers_as_routed(&self, _partition: &str) -> Result<()> {
         #[cfg(test)]
         if meridian_bus::routing::asked::now().is_some() {
             let others = self.others.lock().expect("unpoisoned");

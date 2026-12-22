@@ -1,26 +1,16 @@
 //! What the book answers a command routed to its writer group (M5 5.3).
 
-use meridian_bus::routing::asked::{self, Asked};
-use meridian_bus::routing::Token;
+use meridian_bus::routing::asked;
 use meridian_changes::owning::{facts, finds, Finds};
 
 use super::PostgresStore;
 use crate::store::{Result, StoreError};
 
-/// The token the command was routed by for `partition`, which `account_id`
-/// was found in: its account's in its asker's map, else its partition's. A
-/// move's open is routed by the partition the account left, so its account's
-/// token says nothing of the one it enters.
-fn routed_by(asked: &Asked, account_id: &str, partition: &str, opens: bool) -> Option<Token> {
-    let by_account = asked.routed(account_id).filter(|_| !opens);
-    by_account.or_else(|| asked.routed(partition))
-}
-
 impl PostgresStore {
-    /// M5 5.3's table for `partition`, which `account_id` was found in,
-    /// before any work on a command addressed to an owner value: the one
-    /// place the book decides it. A command that was not is answered as
-    /// before.
+    /// M5 5.3's table for `partition`, which the command's account was
+    /// found in, before any work on a command addressed to an owner value:
+    /// the one place the book decides it. A command that was not is answered
+    /// as before.
     ///
     /// Nothing is read where this member holds the partition at or above the
     /// token the command was routed by. A routed token above its own reads
@@ -29,12 +19,14 @@ impl PostgresStore {
     /// head under the lock ([`Self::try_batch`]); anything else is "not the
     /// owner", with the facts said for its refusal.
     ///
-    /// `opens` where the act is a move's open.
-    pub(super) fn routed_here(&self, account_id: &str, partition: &str, opens: bool) -> Result<()> {
+    /// The routed token compared is `partition`'s own, never that of the
+    /// partition its asker's map held the account in: tokens compare within
+    /// one item (M2 2.3), and an account that moved is served where it is.
+    pub(super) fn routed_here(&self, partition: &str) -> Result<()> {
         let Some(asked) = asked::now() else {
             return Ok(());
         };
-        let routed = routed_by(&asked, account_id, partition, opens);
+        let routed = asked.routed(partition);
         let held = self
             .groups
             .owns(partition)
@@ -62,7 +54,7 @@ impl PostgresStore {
         let group = row
             .as_ref()
             .map_or_else(|| self.groups.owner(partition), |row| row.writer_group);
-        let said = facts(account_id, held, row.as_ref(), Some(group));
+        let said = facts(partition, held, row.as_ref(), Some(group));
         // This group's, in another of its databases: its book routes the
         // command there (`Spread::act_stamped`), and says nothing of it here.
         let elsewhere = row
@@ -95,8 +87,9 @@ impl PostgresStore {
     }
 
     /// The facts of `failed`, a routed command's refusal about ownership,
-    /// said beside it (M5 5.3): the owner read once from the record's row,
-    /// where [`Self::routed_here`] has not said them already.
+    /// said beside it (M5 5.3): the owner of the partition it was refused
+    /// for, read once from the record's row, where [`Self::routed_here`] has
+    /// not said them already.
     pub(super) fn says_owner(&self, account_id: &str, failed: &StoreError) {
         if asked::now().is_none() || asked::noted().is_some() {
             return;
@@ -112,26 +105,6 @@ impl PostgresStore {
             .then(|| self.fence.token_of(&partition));
         let row = self.row_in_record(&partition).ok().flatten();
         let viewed = self.groups.owner(&partition);
-        asked::note(facts(account_id, held, row.as_ref(), Some(viewed)));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A move addressed to its account's owner opens it in another
-    /// partition: the token it was routed by is the one it left's, never
-    /// compared with the one it enters, whose writer would answer "not the
-    /// owner" of its own partition with the account closed.
-    #[test]
-    fn a_moves_open_is_not_compared_with_the_token_of_the_partition_it_left() {
-        let left = Token::new(1, 12);
-        let asked = Asked::new("g0", &[left.routed("ACC-1")]);
-        assert_eq!(routed_by(&asked, "ACC-1", "P1", false), Some(left));
-        assert_eq!(routed_by(&asked, "ACC-1", "P1", true), None);
-        let entered = Token::new(1, 5);
-        let asked = Asked::new("g0", &[left.routed("ACC-1"), entered.routed("P1")]);
-        assert_eq!(routed_by(&asked, "ACC-1", "P1", true), Some(entered));
+        asked::note(facts(&partition, held, row.as_ref(), Some(viewed)));
     }
 }
