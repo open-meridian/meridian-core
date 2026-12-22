@@ -2929,7 +2929,7 @@ async fn a_leased_writer_whose_take_waits_on_its_seed_stands_by_and_takes_its_se
     let standing_by = standing::standing_by_as_the_lake(bus);
     let mut held_while_refused = Vec::new();
     let seated = tokio::task::block_in_place(|| {
-        seated_holding_its_lease(&elector, &standing_by, &told, || {
+        seated_holding_its_lease(&elector, &standing_by, &told, |_| {
             held_while_refused.push(api.holder());
             if held_while_refused.len() < 3 {
                 return Err(NotSeated {
@@ -2953,7 +2953,7 @@ async fn a_leased_writer_whose_take_waits_on_its_seed_stands_by_and_takes_its_se
     assert_eq!(api.holder(), "bor-a_1");
     // A final refusal ends it, its lease given back, as before.
     let ended = tokio::task::block_in_place(|| {
-        seated_holding_its_lease(&elector, &standing_by, &told, || {
+        seated_holding_its_lease(&elector, &standing_by, &told, |_| {
             Err(NotSeated {
                 words: "seat take refused: another took it".into(),
                 refused: true,
@@ -3102,8 +3102,6 @@ async fn a_writer_with_no_lease_steps_down_once_its_epoch_is_passed() {
     let holding = Holding {
         elector: None,
         component: "lake",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
@@ -3147,8 +3145,6 @@ async fn a_writer_fenced_while_it_serves_on_answers_ask_again_until_another_serv
     let holding = Holding {
         elector: None,
         component: "bor",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
@@ -3219,8 +3215,6 @@ async fn a_writer_fenced_while_it_serves_on_ends_at_the_serve_ons_own_bound() {
     let holding = Holding {
         elector: None,
         component: "lake",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
@@ -3293,8 +3287,6 @@ async fn a_writers_periodic_looks_are_made_one_at_a_time() {
     let holding = Holding {
         elector: None,
         component: "lake",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
@@ -4119,8 +4111,6 @@ async fn a_writer_fenced_while_it_serves_on_commits_nothing_more_through_any_dat
     let holding = Holding {
         elector: None,
         component: "bor",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
@@ -4206,8 +4196,6 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_to_be
     let holding = Holding {
         elector: None,
         component: "bor",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
@@ -4439,8 +4427,6 @@ fn a_writer_whose_seat_was_not_taken_takes_nothing() {
     let holding = Holding {
         elector: None,
         component: "seat-test-unreached",
-        why: "the writer's lease lapsed",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: Some(seats.clone()),
         holder: "seat-test-a_1".into(),
@@ -4471,8 +4457,6 @@ fn a_seat_holder_with_a_lease_and_no_seat_takes_nothing() {
     let holding = |component: &'static str| Holding {
         elector: None,
         component,
-        why: "the writer's lease lapsed",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: "seat-test-b_1".into(),
@@ -4518,8 +4502,6 @@ fn a_writer_that_cannot_reach_its_stores_database_takes_no_seat() {
     let holding = Holding {
         elector: None,
         component: "seat-test-reach",
-        why: "the writer's lease lapsed",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: Some(seats),
         holder: "seat-test-c_1".into(),

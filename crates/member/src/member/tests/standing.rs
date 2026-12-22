@@ -19,7 +19,7 @@ async fn a_leased_writer_told_to_stop_before_its_first_seat_take_gives_its_lease
             &elector,
             &standing_by_as_the_lake(a_bus_whose_writer_answers("member-test-standing")),
             &told,
-            || {
+            |_| {
                 tried += 1;
                 Ok(meridian_changes::TookOver::unnamed("seated"))
             },
@@ -119,7 +119,7 @@ async fn a_leased_writer_standing_by_again_follows_its_writer_and_is_ready() {
             &elector,
             &standing_by_as_the_lake(Arc::clone(&bus)),
             &told,
-            || {
+            |_| {
                 tries += 1;
                 if tries == 1 {
                     return Err(seed_not_passed());
@@ -142,5 +142,49 @@ async fn a_leased_writer_standing_by_again_follows_its_writer_and_is_ready() {
         serving_as_it_tried,
         vec![("writer".to_string(), false); 3],
         "a standby still as it took its seat: ready, or its follower left running"
+    );
+}
+
+/// Review rows PR 1 R5 F8 (M2 2.4: the store's row written at its raise is a
+/// record): a writer that stood by again records the take of the lease it
+/// holds now -- why, from whom, when -- never the first one's. Before, the
+/// record said why it first took the lease, though another member had held
+/// it since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_leased_writer_seated_after_standing_by_again_records_the_take_it_holds_by() {
+    let api = Unreliable::default();
+    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
+    let bus = a_bus_whose_writer_answers("member-test-take-it-holds-by");
+    let (_tell, told) = tokio::sync::watch::channel(false);
+    // Another member takes the lease given back, and never renews it.
+    let other = api.clone();
+    let taken = tokio::spawn(async move {
+        until("the lease given back", || other.holder().is_empty()).await;
+        named(&other, "bor-b_1");
+    });
+    let mut takes = Vec::new();
+    let seated = tokio::task::block_in_place(|| {
+        seated_holding_its_lease(
+            &elector,
+            &standing_by_as_the_lake(Arc::clone(&bus)),
+            &told,
+            |by| {
+                takes.push((by.why.clone(), by.previous.clone()));
+                if takes.len() == 1 {
+                    return Err(seed_not_passed());
+                }
+                Ok(by)
+            },
+        )
+    });
+    taken.await.unwrap();
+    assert!(matches!(seated, Ok(Some(_))), "{seated:?}");
+    assert_eq!(
+        takes,
+        [
+            (meridian_changes::LEASE_FREE.to_string(), String::new()),
+            (meridian_changes::LEASE_LAPSED.to_string(), "bor-b".into()),
+        ],
+        "why it took the lease, and from whom, each time it did"
     );
 }

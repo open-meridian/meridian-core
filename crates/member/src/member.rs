@@ -825,8 +825,6 @@ impl Member {
             return Ok(Some(Holding {
                 elector: None,
                 component: self.component,
-                why: meridian_changes::STARTED,
-                previous: String::new(),
                 serving_on: ServingOn::default(),
                 seats: self.seats.clone(),
                 holder: self.holder.clone(),
@@ -846,17 +844,10 @@ impl Member {
         if !standing_by.until_held(&mut elector, told).await {
             return Ok(None);
         }
-        let (why, from) = elector.takeover();
         let holder = elector.settings().holder.clone();
         Ok(Some(Holding {
             elector: Some(Arc::new(tokio::sync::Mutex::new(elector))),
             component: self.component,
-            why,
-            previous: if from.is_empty() {
-                from
-            } else {
-                holder_member(&from)
-            },
             serving_on: ServingOn::default(),
             seats: self.seats.clone(),
             holder,
@@ -1003,9 +994,6 @@ pub(crate) async fn stand_by<L: Leases>(
 pub struct Holding {
     elector: Option<Arc<tokio::sync::Mutex<Elector<KubeLeases>>>>,
     component: &'static str,
-    why: &'static str,
-    /// The member that held the lease before, where one did.
-    previous: String,
     /// Its serve-on once it is told to stop, which a fence waits out.
     serving_on: ServingOn,
     /// Its seat in the ownership record, where it takes one.
@@ -1064,8 +1052,6 @@ impl Holding {
         Self {
             elector: None,
             component,
-            why: meridian_changes::STARTED,
-            previous: String::new(),
             serving_on: ServingOn::default(),
             seats: None,
             holder: String::new(),
@@ -1170,17 +1156,12 @@ impl Holding {
         R: FnMut() -> Result<(), String>,
         T: FnOnce(&meridian_changes::TookOver) -> Result<u64, String>,
     {
-        let by = meridian_changes::TookOver {
-            member: member_name(),
-            previous: self.previous.clone(),
-            why: self.why.to_string(),
-            at_ns: now_ns(),
-            token: None,
-            items: Vec::new(),
-        };
         if !self.took_over() {
             let Some(by) = (match &self.seats {
-                Some(_) => self.seated_at_start(by, told, &mut reach)?,
+                Some(_) => {
+                    let by = taking_over(meridian_changes::STARTED, String::new());
+                    self.seated_at_start(by, told, &mut reach)?
+                }
                 None => return self.adopted(told, stamped, adopt),
             }) else {
                 return Ok(None);
@@ -1199,8 +1180,8 @@ impl Holding {
                 self.component
             ));
         };
-        let seated = seated_holding_its_lease(elector, standing_by, told, || {
-            self.seated_once_reached(by.clone(), &mut reach)
+        let seated = seated_holding_its_lease(elector, standing_by, told, |by| {
+            self.seated_once_reached(by, &mut reach)
         })?;
         let Some(by) = seated else {
             return Ok(None);
@@ -1209,7 +1190,7 @@ impl Holding {
         tracing::info!(
             component = self.component,
             epoch,
-            why = self.why,
+            why = %by.why,
             "took the writer's partitions over: the old writer's commits are refused from here"
         );
         Ok(Some(epoch))
@@ -1690,6 +1671,31 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
     }
 }
 
+/// The takeover this member makes now, for `why`, from `previous`: its seat
+/// not taken yet.
+fn taking_over(why: &str, previous: String) -> meridian_changes::TookOver {
+    meridian_changes::TookOver {
+        member: member_name(),
+        previous,
+        why: why.to_string(),
+        at_ns: now_ns(),
+        token: None,
+        items: Vec::new(),
+    }
+}
+
+/// The takeover of the lease this member holds: why it took it, and from
+/// whom, as its elector says of its last take.
+fn taking_over_by_its_lease<L: Leases>(elector: &Elector<L>) -> meridian_changes::TookOver {
+    let (why, from) = elector.takeover();
+    let previous = if from.is_empty() {
+        from
+    } else {
+        holder_member(&from)
+    };
+    taking_over(why, previous)
+}
+
 /// A writer that took its lease, seated through the record by `seat` (M2
 /// 4.1 step 1). Where the record refuses the take for what time settles --
 /// the store's seed not passed, its shape not seeded, no raise named for
@@ -1698,8 +1704,10 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
 /// [`crate::WAIT_AGAIN_AFTER`] later, stands by again as it did the first
 /// time ([`StandingBy::until_held`]: following its writer, ready while its
 /// lag is under its bound) until it takes the lease again; then it tries
-/// again. It never ends its process for that (review rows PR 1 R4
-/// F4). Every other refusal ends it as before, its lease given back
+/// again. Each try is handed the takeover of the lease as it holds it then:
+/// why it last took it, and from whom, which the store records (M2 2.4).
+/// It never ends its process for that (review rows PR 1 R4 F4). Every other
+/// refusal ends it as before, its lease given back
 /// ([`given_back_where_refused`]); a take that did not reach its store's
 /// database or the record ends it keeping its lease. None where `told` --
 /// to stop -- says so before it is seated: it holds no lease then, one it
@@ -1710,7 +1718,7 @@ pub(crate) fn seated_holding_its_lease<L: Leases>(
     elector: &tokio::sync::Mutex<Elector<L>>,
     standing_by: &StandingBy,
     told: &tokio::sync::watch::Receiver<bool>,
-    mut seat: impl FnMut() -> Result<meridian_changes::TookOver, NotSeated>,
+    mut seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
 ) -> Result<Option<meridian_changes::TookOver>, String> {
     let component = standing_by.component;
     // Blocking, as the take is: the caller is off the runtime's threads
@@ -1736,7 +1744,8 @@ pub(crate) fn seated_holding_its_lease<L: Leases>(
                 }
                 given_back = false;
             }
-            let not = match seat() {
+            let by = runtime.block_on(async { taking_over_by_its_lease(&*elector.lock().await) });
+            let not = match seat(by) {
                 Ok(by) => return Ok(by),
                 Err(not) => not,
             };
