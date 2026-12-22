@@ -127,6 +127,7 @@ class Recorded:
         self.db = sqlite3.connect(":memory:")
         self.asked, self.printed, self.record = [], [], True
         self.closes, self.opens = {("bor", "P0", 96): 5}, {}
+        self.second = None
         for table in self.LOGS.values():
             self.db.execute(f"create table {table} (partition text, sequence integer, epoch integer)")
         for store in (*self.LOGS, "lake", "book"):
@@ -134,7 +135,8 @@ class Recorded:
         self.db.executescript(
             "create table lake_row (dataset text, partition text, sequence integer, epoch integer);"
             "create table lake_partition (dataset text primary key, parent text, head integer, closed_at integer,"
-            " kept_from integer);"
+            " kept_from integer, state text default 'open');"
+            "create table book_partition_head (partition text, sequence integer, state text);"
             "create table lake_control_change (sequence integer, epoch integer);"
             "create table book_entry (partition text, first_sequence integer, last_sequence integer, epoch integer);"
             "create table ownership_change (sequence integer, what text, was text, became text, cause text);")
@@ -169,7 +171,7 @@ class Recorded:
         """`many` rows of the lake's range `name`, on from its last or, its
         first, from its parent's close, `after`; a full range's rows kept
         from before ranges name none (0019). Its head is raised with them."""
-        self.db.execute("insert or ignore into lake_partition values (?, null, 0, null, 1)", (name,))
+        self.db.execute("insert or ignore into lake_partition values (?, null, 0, null, 1, 'open')", (name,))
         for _ in range(many):
             self.db.execute("insert into lake_row select ?, ?, coalesce(max(sequence), ?) + 1, ? from lake_row "
                             "where coalesce(partition, dataset) = ?",
@@ -181,7 +183,7 @@ class Recorded:
         """`parent` closed at its head, each child opened naming it, its
         head there and its log reaching from the next (`split_partition`)."""
         self.db.execute("update lake_partition set closed_at = head where dataset = ?", (parent,))
-        self.db.executemany("insert into lake_partition select ?, dataset, head, null, head + 1 from lake_partition "
+        self.db.executemany("insert into lake_partition select ?, dataset, head, null, head + 1, 'open' from lake_partition "
                             "where dataset = ?", [(child, parent) for child in children])
 
     def dropped(self, name, to):
@@ -193,8 +195,34 @@ class Recorded:
         self.asked.append(sql)
         if "to_regclass" in sql:
             return "t" if self.record else "f"
+        db = self.second.db if pod == "db-1" else self.db
         return "\n".join("|".join("" if value is None else str(value) for value in row)
-                         for row in self.db.execute(sql).fetchall())
+                         for row in db.execute(sql).fetchall())
+
+    def two(self):
+        """A second database of the book and the lake, holding nothing; the
+        first's own heads, each partition's at its last entry, open."""
+        self.second = Recorded()
+        for table in ("book_entry", "book_writer_took_over", "lake_writer_took_over"):
+            self.second.db.execute(f"delete from {table}")
+        self.db.execute("insert into book_partition_head select partition, max(last_sequence), 'open' from book_entry "
+                        "group by partition")
+        self.second.db.execute("insert into book_partition_head select distinct partition, 0, 'open' from "
+                               "(select 'P0' as partition union select 'P1')")
+        return self.second
+
+    def across(self, partition, epoch, more):
+        """`partition` of the book moved to the second database at `epoch`:
+        its entries copied, its head here let go at the last, opened there,
+        and `more` written there."""
+        last, = self.db.execute("select max(last_sequence) from book_entry where partition = ?", (partition,)).fetchone()
+        self.second.db.executemany("insert into book_entry values (?, ?, ?, ?)", self.db.execute(
+            "select * from book_entry where partition = ?", (partition,)).fetchall())
+        self.db.execute("update book_partition_head set state = 'let-go', sequence = ? where partition = ?", (last, partition))
+        self.moved(f"bor/{partition}", "1/0@96" if partition == "P0" else "0/0@4", "1/1", epoch)
+        self.second.wrote(partition, epoch, more)
+        self.second.db.execute("update book_partition_head set sequence = ? where partition = ?", (last + more, partition))
+        return last
 
     def broken(self):
         """What `properties` says is broken over it, "" where it holds."""
@@ -202,6 +230,8 @@ class Recorded:
         with mock.patch.object(run, "psql", self.psql), mock.patch.object(run, "properties_broken", lambda _: None), \
                 mock.patch.object(run, "takeovers_then_seats", lambda: ({}, None)), \
                 mock.patch.object(run, "closes_said", lambda: (self.closes, self.opens)), \
+                mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")] + (
+                    [(1, "db-1")] if self.second and store in ("book", "lake") else [])), \
                 mock.patch("builtins.print", lambda line, **_: self.printed.append(line)):
             run.properties(said, "two groups rolled")
         (ok, what), = said.said
@@ -379,6 +409,116 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.kept.wrote("P0", 96, 12)
         self.assertEqual(self.kept.broken(), "book: 12 commit(s) on P0 at epoch 96, which no takeover recorded and no "
                                              "move gave it")
+
+
+class AMoveBetweenDatabasesIsReadInBoth(unittest.TestCase):
+    """The review of 2026-12-22, C: the change logs' own properties were
+    read from the first database alone, so what a move to another lost or
+    replaced there was seen by nothing."""
+
+    def setUp(self):
+        self.kept = Recorded()
+        self.kept.wrote("P0", 96, 3)
+        self.second = self.kept.two()
+
+    def test_a_move_between_databases_holds_and_its_close_is_the_let_go_heads(self):
+        self.assertEqual(self.kept.across("P0", 101, 4), 8)
+        self.assertEqual(self.kept.broken(), "")
+        self.assertFalse([line for line in self.kept.printed if "not judged" in line], self.kept.printed)
+
+    def test_a_sequence_missing_there_is_a_fault(self):
+        self.kept.across("P0", 101, 4)
+        self.second.db.execute("delete from book_entry where partition = 'P0' and first_sequence = 10")
+        self.assertEqual(self.kept.broken(), "book: database 1: 1 sequence(s) missing or taken twice")
+
+    def test_a_stale_commit_kept_there_is_a_fault(self):
+        self.kept.across("P0", 101, 4)
+        self.second.db.execute("update book_entry set epoch = 95 where partition = 'P0' and first_sequence = 11")
+        self.assertEqual(self.kept.broken(), "book: database 1: 1 commit(s) at an epoch below one before it")
+
+    def test_a_commit_there_in_the_place_of_the_sources_last_is_a_fault_with_no_log_kept(self):
+        self.kept.across("P0", 101, 4)
+        self.second.db.execute("update book_entry set epoch = 101 where partition = 'P0' and first_sequence >= 7")
+        self.assertEqual(self.kept.broken(), "book: database 1: P0 has a commit at sequence 7 at epoch 101, the token a "
+                                             "move gave bor's P0, which closed at 8")
+
+    def test_a_let_go_head_is_no_close_where_a_later_move_named_its_database(self):
+        """An injected abort leaves the target's row let go where the copy
+        stood: no close of the move that went the other way before it."""
+        self.kept.across("P0", 101, 4)
+        self.kept.changed("bor/P0", "1/1@101", "1/1@101 moving to 0/0", "count-changed")
+        self.kept.changed("bor/P0", "1/1@101 moving to 0/0", "1/1@101", "PartitionMoveAborted")
+        self.kept.db.execute("update book_partition_head set sequence = 11 where partition = 'P0'")
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn("      properties after two groups rolled: not judged: book: database 1: P0's first commit at epoch "
+                      "101, at sequence 9, against the close of bor's P0: no mover's log kept says it", self.kept.printed)
+
+    def test_an_epoch_only_the_other_database_recorded_holds_on_what_moved_alone(self):
+        self.kept.across("P0", 101, 4)
+        self.second.db.execute("update book_partition_head set sequence = 1 where partition = 'P1'")
+        self.second.wrote("P1", 90, 1)
+        self.assertEqual(self.kept.broken(), "book: database 1: 1 commit(s) on P1 at epoch 90, which database 0's "
+                                             "takeovers recorded, and no move between databases took P1")
+
+    def test_copies_an_accounts_move_brought_are_said_and_not_held_whole(self):
+        """An account's move copies its own entries of a partition whose
+        home is elsewhere, with those of other accounts missing between."""
+        for sequence in (2, 5, 7):
+            self.second.db.execute("insert into book_entry values ('P1', ?, ?, 90)", (sequence, sequence))
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn("      properties after two groups rolled: not judged: book: database 1: P1's 2 step(s) between "
+                      "entries: its home is another database, so they are copies", self.kept.printed)
+
+    def test_but_a_partition_whose_home_is_there_is_held_whole(self):
+        self.kept.changed("bor/P1", None, "1/1@0", "ItemAssigned")
+        for sequence in (2, 5):
+            self.second.db.execute("insert into book_entry values ('P1', ?, ?, 90)", (sequence, sequence))
+        self.assertIn("book: database 1: 1 step(s) over missing entries of P1, whose home it is", self.kept.broken())
+
+    def test_one_sequence_twice_is_a_fault_among_copies_too(self):
+        for epoch in (90, 94):
+            self.second.db.execute("insert into book_entry values ('P1', 5, 5, ?)", (epoch,))
+        self.assertEqual(self.kept.broken(), "book: database 1: 1 sequence(s) missing or taken twice")
+
+    def test_a_move_there_undone_on_purpose_is_no_loss(self):
+        """The rebalance class's injected abort: no token minted, the
+        target's copy without a hole, its row let go there."""
+        self.kept.changed("bor/P1", "0/0@4", "0/0@4 moving to 1/1", "count-changed")
+        self.kept.changed("bor/P1", "0/0@4 moving to 1/1", "0/0@4", "PartitionMoveAborted")
+        self.second.db.execute("update book_partition_head set state = 'let-go', sequence = 6 where partition = 'P1'")
+        self.second.wrote("P1", 90, 5)
+        self.second.wrote("P1", 94, 1)
+        self.assertEqual(self.kept.broken(), "")
+
+    def test_past_its_let_go_head_a_partitions_rows_are_copies_and_below_it_they_are_held(self):
+        self.kept.across("P0", 101, 4)
+        self.kept.db.execute("insert into book_entry values ('P0', 11, 11, 101)")
+        self.assertEqual(self.kept.broken(), "")
+        self.kept.db.execute("delete from book_entry where partition = 'P0' and first_sequence = 8")
+        self.assertEqual(self.kept.broken(), "book: 1 sequence(s) missing or taken twice")
+
+    def test_a_range_of_the_lake_moved_there_is_held_too(self):
+        self.kept.priced("drive:x", 92, 4)
+        self.second.priced("drive:x", 92, 4)
+        self.kept.db.execute("update lake_partition set state = 'let-go'")
+        self.kept.moved("lake/drive:x", "0/0@92", "1/1", 102)
+        self.second.priced("drive:x", 102, 3)
+        self.assertEqual(self.kept.broken(), "")
+        self.second.db.execute("delete from lake_row where sequence = 6")
+        self.assertEqual(self.kept.broken(), "lake: database 1: 1 sequence(s) missing or taken twice")
+
+    def test_the_other_databases_control_log_is_held_to_its_own_takeovers(self):
+        self.second.db.execute("insert into lake_control_change values (1, 99)")
+        self.assertEqual(self.kept.broken(), "lake control: database 1: 1 commit(s) on control at epoch 99, which no "
+                                             "takeover recorded and no move gave it")
+
+    def test_the_classes_after_the_failures_are_read_too(self):
+        """`writer_groups` and `rebalance` make the moves, after the last
+        class the properties followed."""
+        with open(run.__file__, encoding="utf-8") as source:
+            text = source.read()
+        for asked in ('properties(s, "writer groups")', 'properties(s, "rebalance")', 'driver_rpo_held(s, "rebalance")'):
+            self.assertIn(asked, text[text.index("def main("):])
 
 
 class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
