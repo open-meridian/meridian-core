@@ -243,3 +243,156 @@ async fn a_routed_partition_move_is_not_the_owner_at_a_member_without_control() 
     });
     blocking(move || drop(h));
 }
+
+/// [`asked_of`], its caller waiting a second: a hold is over by then.
+fn asked_briefly(
+    book: &meridian_bor::spread::Spread,
+    owner: &str,
+    account: &str,
+    routed: Token,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    meridian_bus::read_after::within_deadline(Some(deadline), || {
+        asked_of(book, owner, account, routed)
+    })
+}
+
+/// M5 5.3, a move's rows: let go and not switched yet, the command is held,
+/// never "not the owner"; switched and not opened by its target yet, the
+/// target serves it once its head opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_command_is_held_until_its_moves_switch_and_then_the_targets() {
+    use meridian_changes::moves::points;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in("ACC-2B-HELD", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let token = || {
+            let held = moved_in::row_of(&h, &partition).token;
+            Token::new(held.generation, held.epoch)
+        };
+        let before = token();
+        let said: Arc<std::sync::Mutex<Vec<Result<(), String>>>> = Default::default();
+        points::arm("book.switch.let-go", &partition, {
+            let (zero, said, account) = (h.zero.1.clone(), Arc::clone(&said), account.clone());
+            Arc::new(move |_| {
+                // On a thread of its own, as a request is.
+                let (zero, account) = (zero.clone(), account.clone());
+                let answered =
+                    std::thread::spawn(move || asked_briefly(&zero, "g0", &account, before));
+                said.lock().unwrap().push(answered.join().unwrap());
+                Ok(())
+            })
+        });
+        let (ended, opens) = moved_in::moved_counting_opens(&h, &partition, 1);
+        points::disarm("book.switch.let-go", &partition);
+        assert!(
+            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+            "{ended:?}"
+        );
+        assert_eq!(opens, 0, "the mover opened group 1's partition");
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 1, "asked once, let go: {said:?}");
+        let held = said[0].as_ref().unwrap_err();
+        assert!(!meridian_bus::routing::is_ownership_refusal(held), "{held}");
+        assert!(
+            meridian_bus::refusal_retry_after(held).is_some(),
+            "held, to be asked again: {held}"
+        );
+        asked_of(&h.one.1, "g1", &account, token()).expect("served by the target once open");
+    });
+    blocking(move || drop(h));
+}
+
+/// The writer whose group's seat another member took: a command routed at
+/// the new token is "not the owner", one routed at its own is refused at
+/// the head as fenced, and both carry its token and the owner's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_deposed_writers_refusals_name_both_tokens() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in(
+        "ACC-2B-DEPOSED",
+        &partition,
+        1,
+        &h.zero.0,
+        h.zero.1.as_ref(),
+    )
+    .await
+    .remove(0);
+    blocking(|| {
+        let held = moved_in::row_of(&h, &partition).token;
+        let held = Token::new(held.generation, held.epoch);
+        let next = moved_in::next_member(&h, 0);
+        let taken = moved_in::token_in(&next.takes().expect("group 0's seat taken"), &partition);
+        let owner = Token::new(taken.generation, taken.epoch);
+        assert!(owner > held, "{owner:?} {held:?}");
+        let refused = facts_of(&asked_of(&h.zero.1, "g0", &account, owner).unwrap_err());
+        let fenced = asked_of(&h.zero.1, "g0", &account, held).unwrap_err();
+        assert!(fenced.contains("fenced:"), "{fenced}");
+        let fenced = match meridian_bus::refusal_facts(&fenced).and_then(|facts| facts.kind) {
+            Some(meridian_pb::v1::refusal_facts::Kind::Ownership(facts)) => facts,
+            other => panic!("fenced without its facts: {other:?}"),
+        };
+        for facts in [refused, fenced] {
+            assert_eq!(facts.owner_segment, "g0");
+            assert_eq!(
+                (facts.owner_generation, facts.owner_epoch),
+                (owner.generation, owner.epoch)
+            );
+            assert_eq!(
+                (facts.held_generation, facts.held_epoch),
+                (held.generation, held.epoch)
+            );
+        }
+        asked_of(&next.spread, "g0", &account, owner).expect("served by its successor");
+    });
+    blocking(move || drop(h));
+}
+
+/// The account has left its partition, which then moved to group 1: its
+/// writer answers "not the owner", naming the partition the account's
+/// close names and that partition's group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_command_for_an_account_that_left_its_partition_names_where_it_went() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 5), partition_of(0, 6));
+    assert_ne!(from, to);
+    let accounts = accounts_in("ACC-2B-LEFT", &from, 2, &h.zero.0, h.zero.1.as_ref()).await;
+    let (stays, left) = (accounts[0].clone(), accounts[1].clone());
+    placing::moved_by_request(&h, 0, &left, &to)
+        .await
+        .expect("moved within group 0");
+    let (ended, _) = blocking(|| moved_in::moved_counting_opens(&h, &from, 1));
+    assert!(
+        matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+        "{ended:?}"
+    );
+    write_once(&h.one.0, &stays, 1).await.unwrap();
+    blocking(|| {
+        h.one.1.database(1).learn_placement(&left, &from);
+        let row = moved_in::row_of(&h, &from).token;
+        let routed = Token::new(row.generation, row.epoch);
+        let refused = asked_of(&h.one.1, "g1", &left, routed).unwrap_err();
+        assert!(refused.contains(&to), "names where it went: {refused}");
+        assert_eq!(facts_of(&refused).owner_segment, "g0");
+    });
+    blocking(move || drop(h));
+}
+
+/// T18, one group: nothing is answered "not the owner".
+#[test]
+fn with_one_writer_group_no_routed_command_is_not_the_owner() {
+    let (_url, store) = isolated();
+    let store: &dyn Store = store.as_ref();
+    let account = unique("ACC-2B-ONE");
+    for routed in [Token::default(), Token::new(1, 1)] {
+        asked::within(Asked::new("g0", &[routed.routed(&account)]), || {
+            seats::act_once(store, &account)
+                .map_err(|failed| failed.on_the_bus())
+                .expect("served by its one writer")
+        });
+    }
+}

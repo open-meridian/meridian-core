@@ -13,7 +13,7 @@ use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
 
 /// One lake database and two writer groups, each its own store, adopted
 /// there: the database and group 0's and group 1's stores.
-fn two_groups(tag: &str) -> (Scratch, Arc<PostgresStore>, Arc<PostgresStore>) {
+pub(super) fn two_groups(tag: &str) -> (Scratch, Arc<PostgresStore>, Arc<PostgresStore>) {
     let (url, migrated) = isolated(tag);
     drop(migrated);
     let member = |group: u32| {
@@ -31,7 +31,7 @@ fn two_groups(tag: &str) -> (Scratch, Arc<PostgresStore>, Arc<PostgresStore>) {
 
 /// A dataset whose rendezvous owner over two groups is `group`, written
 /// once by `writer`.
-fn written_by(writer: &PostgresStore, group: u32, tag: &str) -> String {
+pub(super) fn written_by(writer: &PostgresStore, group: u32, tag: &str) -> String {
     let dataset = (0..)
         .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
         .find(|dataset| meridian_changes::groups::owner(dataset, 2) == group)
@@ -46,7 +46,7 @@ fn written_by(writer: &PostgresStore, group: u32, tag: &str) -> String {
 /// over under the take's answer and placing through the record under it,
 /// as a writer starting with several groups does: the seat as the record
 /// answers it at each ask.
-fn seated(
+pub(super) fn seated(
     store: &PostgresStore,
     record: &Scratch,
     group: u32,
@@ -62,6 +62,36 @@ fn seated_through(
     group: u32,
     holder: &str,
     open: Arc<meridian_lake::partition_moves::OpenRecord>,
+) -> Arc<assignment::Seated> {
+    let seated = taken_over(store, record, group, holder);
+    store.places_through_record(open, Arc::clone(&seated));
+    seated
+}
+
+/// [`seated`], a member's store in each of the lake's databases.
+pub(super) fn seated_spread(
+    spread: &meridian_lake::spread::Spread,
+    databases: u32,
+    record: &Scratch,
+    group: u32,
+    holder: &str,
+) -> Arc<assignment::Seated> {
+    let seated = taken_over(spread, record, group, holder);
+    for d in 0..databases {
+        spread
+            .database(d)
+            .places_through_record(opener(record), Arc::clone(&seated));
+    }
+    seated
+}
+
+/// Group `group`'s seat taken in the record by `holder`, and `store` taken
+/// over under the take's answer: the seat as held from then.
+fn taken_over(
+    store: &dyn Store,
+    record: &Scratch,
+    group: u32,
+    holder: &str,
 ) -> Arc<assignment::Seated> {
     let seat = Seat {
         store: "lake".into(),
@@ -84,18 +114,20 @@ fn seated_through(
     )
     .unwrap();
     let (holder, seat) = (holder.to_string(), taken.token);
-    let seated: Arc<assignment::Seated> = Arc::new(move || {
+    Arc::new(move || {
         Some(assignment::Mover {
             holder: holder.clone(),
             seat,
         })
-    });
-    store.places_through_record(open, Arc::clone(&seated));
-    seated
+    })
 }
 
 /// Group 0's mover over `zero`'s database, through `record` under `seat`.
-fn mover(zero: &Arc<PostgresStore>, record: &Scratch, seat: Arc<assignment::Seated>) -> Mover {
+pub(super) fn mover(
+    zero: &Arc<PostgresStore>,
+    record: &Scratch,
+    seat: Arc<assignment::Seated>,
+) -> Mover {
     Mover::new(
         vec![Arc::clone(zero)],
         zero.groups(),

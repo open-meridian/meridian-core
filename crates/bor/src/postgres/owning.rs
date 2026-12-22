@@ -96,7 +96,7 @@ impl PostgresStore {
 
     /// The facts of `failed`, a routed command's refusal about ownership,
     /// said beside it (M5 5.3): the owner read once from the record's row,
-    /// where [`Self::answers_as_routed`] has not said them already.
+    /// where [`Self::routed_here`] has not said them already.
     pub(super) fn says_owner(&self, account_id: &str, failed: &StoreError) {
         if asked::now().is_none() || asked::noted().is_some() {
             return;

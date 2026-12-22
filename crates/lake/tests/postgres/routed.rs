@@ -1,0 +1,205 @@
+//! What the lake answers a write routed to its writer group (M5 5.3), over
+//! two writer groups, the record wired.
+
+use super::moved_in::{mover, seated, two_groups, written_by};
+use super::moves::{now, record_of};
+use super::*;
+use meridian_bus::routing::asked::{self, Asked, OwnershipFacts};
+use meridian_bus::routing::Token;
+use meridian_changes::moves::points;
+use meridian_lake::partition_moves::{Asked as Move, Ended};
+use meridian_lake::store::StoreError;
+
+/// A row of `dataset` keyed `key` written by `store` as a write addressed
+/// `owner`, its dataset routed by `routed`: what the bus would carry back
+/// where it was refused.
+fn written_as(
+    store: &dyn Store,
+    owner: &str,
+    dataset: &str,
+    key: &str,
+    routed: Token,
+) -> Result<(), String> {
+    asked::within(Asked::new(owner, &[routed.routed(dataset)]), || {
+        store
+            .answers_as_routed(dataset, None)
+            .and_then(|()| store.record(dataset, vec![trade(dataset, key, "BTC-USD", 10)], 5_000))
+            .map(drop)
+            .map_err(|failed| {
+                if matches!(failed, StoreError::Fenced(_)) {
+                    store.says_owner(&[dataset.to_string()]);
+                }
+                failed.on_the_bus()
+            })
+    })
+}
+
+fn facts_of(refused: &str) -> OwnershipFacts {
+    match meridian_bus::refusal_facts(refused).and_then(|facts| facts.kind) {
+        Some(meridian_pb::v1::refusal_facts::Kind::Ownership(facts)) => facts,
+        other => panic!("no ownership facts: {other:?} in {refused}"),
+    }
+}
+
+fn missed(refused: &str) -> OwnershipFacts {
+    assert!(
+        meridian_bus::routing::is_ownership_refusal(refused),
+        "{refused}"
+    );
+    facts_of(refused)
+}
+
+/// `dataset`'s token in the record.
+fn token_in(record: &Scratch, dataset: &str) -> Token {
+    let held = now(record, dataset).token;
+    Token::new(held.generation, held.epoch)
+}
+
+fn owner_of(facts: &OwnershipFacts) -> (&str, Token) {
+    (
+        facts.owner_segment.as_str(),
+        Token::new(facts.owner_generation, facts.owner_epoch),
+    )
+}
+
+/// T18, two groups: a dataset's writer serves a write routed at its own
+/// token and below it; the other group's member answers "not the owner",
+/// naming the owner and its token; and one routed above the token the
+/// record holds is not its writer's to serve.
+#[test]
+fn a_routed_write_is_served_by_its_owner_alone() {
+    let (_url, zero, one) = two_groups("lake-routed");
+    let dataset = written_by(&zero, 0, "routed");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_routed_record", &dataset, 2, (0, 0));
+    seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
+    let own = token_in(&record, &dataset);
+    written_as(zero.as_ref(), "g0", &dataset, "r1", own).expect("served at its own token");
+    let below = Token::new(own.generation, own.epoch - 1);
+    written_as(zero.as_ref(), "g0", &dataset, "r2", below).expect("served by a map behind it");
+
+    let refused = missed(&written_as(one.as_ref(), "g1", &dataset, "r3", own).unwrap_err());
+    assert_eq!(owner_of(&refused), ("g0", own));
+    assert_eq!((refused.held_generation, refused.held_epoch), (0, 0));
+
+    let above = Token::new(own.generation, own.epoch + 100);
+    missed(&written_as(zero.as_ref(), "g0", &dataset, "r4", above).unwrap_err());
+    // An owner value it does not serve.
+    missed(&written_as(zero.as_ref(), "g1", &dataset, "r5", own).unwrap_err());
+}
+
+/// T18, one group: nothing is answered "not the owner", before the writer
+/// has adopted its epoch as after.
+#[test]
+fn with_one_writer_group_no_routed_write_is_not_the_owner() {
+    let (_url, writer) = isolated("lake-routed-one");
+    let dataset = unique("coinbase-1:daily");
+    for key in ["a", "b"] {
+        written_as(&writer, "g0", &dataset, key, Token::default()).expect("served");
+    }
+}
+
+/// M5 5.3, a move's rows: let go before the switch, the write is held; from
+/// the switch the source answers "not the owner" naming the target and its
+/// token, whatever its view says, and the target serves it.
+#[test]
+fn a_routed_write_is_held_until_its_moves_switch_and_then_the_targets() {
+    let (_url, zero, one) = two_groups("lake-routed-move");
+    let dataset = written_by(&zero, 0, "routedmove");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_routed_move_record", &dataset, 2, (0, 0));
+    let mine = seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
+    let before = token_in(&record, &dataset);
+    let said: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    points::arm("lake.switch.let-go", &dataset, {
+        let (zero, said, held) = (Arc::clone(&zero), Arc::clone(&said), dataset.clone());
+        Arc::new(move |_| {
+            // On a thread of its own, as a request is.
+            let (zero, held) = (Arc::clone(&zero), held.clone());
+            let refused = std::thread::spawn(move || {
+                written_as(zero.as_ref(), "g0", &held, "m1", before).unwrap_err()
+            });
+            said.lock().unwrap().push(refused.join().unwrap());
+            Ok(())
+        })
+    });
+    let ended = mover(&zero, &record, mine)
+        .run(&dataset, 1, &Move::default())
+        .expect("the move ran");
+    points::disarm("lake.switch.let-go", &dataset);
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    let said = said.lock().unwrap();
+    assert_eq!(said.len(), 1, "asked once, let go: {said:?}");
+    for held in said.iter() {
+        assert!(!meridian_bus::routing::is_ownership_refusal(held), "{held}");
+        assert!(
+            meridian_bus::refusal_retry_after(held).is_some(),
+            "held, to be asked again: {held}"
+        );
+    }
+    let after = token_in(&record, &dataset);
+    assert!(after > before, "{after:?} {before:?}");
+    let refused = missed(&written_as(zero.as_ref(), "g0", &dataset, "m2", before).unwrap_err());
+    assert_eq!(owner_of(&refused), ("g1", after));
+    // Its view of the range's owner is still the source's.
+    written_as(one.as_ref(), "g1", &dataset, "m3", after).expect("the target serves it");
+}
+
+/// The writer whose seat another took: routed at the new token, "not the
+/// owner"; routed at its own, refused at the head as fenced. The facts of
+/// both name its token and the owner's.
+#[test]
+fn a_deposed_writers_refusals_name_both_tokens() {
+    let (url, zero, _one) = two_groups("lake-routed-deposed");
+    let dataset = written_by(&zero, 0, "routeddeposed");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_routed_deposed_record", &dataset, 2, (0, 0));
+    seated(&zero, &record, 0, "lake-0");
+    let held = token_in(&record, &dataset);
+    let next = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .with_groups(zero.groups());
+    seated(&next, &record, 0, "lake-0-next");
+    let owner = token_in(&record, &dataset);
+    assert!(owner > held, "{owner:?} {held:?}");
+
+    let fenced = written_as(zero.as_ref(), "g0", &dataset, "d1", held).unwrap_err();
+    assert!(fenced.contains("fenced:"), "{fenced}");
+    let refused = missed(&written_as(zero.as_ref(), "g0", &dataset, "d2", owner).unwrap_err());
+    for facts in [facts_of(&fenced), refused] {
+        assert_eq!(owner_of(&facts), ("g0", owner));
+        assert_eq!(
+            Token::new(facts.held_generation, facts.held_epoch),
+            held,
+            "its own"
+        );
+    }
+    written_as(&next, "g0", &dataset, "d3", owner).expect("served by its successor");
+}
+
+/// A split's child has no row of its own in the record: its parent's says
+/// whose it is.
+#[test]
+fn a_split_ranges_child_is_answered_by_its_parents_row() {
+    let (_url, zero, one) = two_groups("lake-routed-split");
+    let dataset = written_by(&zero, 0, "routedsplit");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_routed_split_record", &dataset, 2, (0, 0));
+    seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
+    let split = Store::split_partition(zero.as_ref(), &dataset, "admin", "busy", 6_000).unwrap();
+    let own = token_in(&record, &dataset);
+    let asks = |store: &PostgresStore, owner: &str, child: &str| {
+        asked::within(Asked::new(owner, &[own.routed(&dataset)]), || {
+            Store::answers_as_routed(store, child, None).map_err(|failed| failed.on_the_bus())
+        })
+    };
+    for child in [&split.children[0], &split.children[1]] {
+        asks(&zero, "g0", child).expect("its writer's");
+        let refused = missed(&asks(&one, "g1", child).unwrap_err());
+        assert_eq!(owner_of(&refused), ("g0", own));
+        assert_eq!(refused.item, dataset, "by the item its asker routed");
+    }
+}

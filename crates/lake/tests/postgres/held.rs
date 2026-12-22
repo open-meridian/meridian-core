@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Writer group 1 of two over two databases, its dataset `dataset` held in
 /// the first (the count raised, not yet moved home), a row of `subject`
-/// recorded there while the lake had one database.
+/// recorded there while the lake had one database; its seat and the
+/// dataset held in the ownership record its stores place through.
 struct Away {
     one: Arc<meridian_lake::spread::Spread>,
     dataset: String,
     subject: String,
     urls: Vec<Scratch>,
+    _record: Scratch,
 }
 
 fn away() -> Away {
@@ -43,12 +45,14 @@ fn away() -> Away {
         .unwrap();
     }
     let one = Arc::new(spread(&urls, 1));
-    one.adopt().unwrap();
+    let record = super::moves::record_of("lake_held_record", &dataset, 2, (1, 0));
+    super::moved_in::seated_spread(&one, urls.len() as u32, &record, 1, "lake-1");
     Away {
         one,
         dataset,
         subject,
         urls,
+        _record: record,
     }
 }
 

@@ -514,3 +514,20 @@ fn an_addressed_requests_route_and_facts_are_its_own() {
     assert_eq!(asked::now(), None);
     assert_eq!(asked::noted(), None);
 }
+
+/// T18 for the components without writer groups: every request the
+/// conductor, the instrument master and the street answer is any member's,
+/// so none of theirs is ever answered "not the owner".
+#[test]
+fn every_request_of_a_component_without_writer_groups_is_any_members() {
+    for component in ["conductor", "instrument", "street"] {
+        let rows: Vec<_> = crate::bus_tables::REQUESTS
+            .iter()
+            .filter(|row| row.queue_group == Some(component))
+            .collect();
+        assert!(!rows.is_empty(), "{component} answers no request");
+        for row in rows {
+            assert_eq!(row.owner_form, "any", "{component}'s {}", row.name);
+        }
+    }
+}
