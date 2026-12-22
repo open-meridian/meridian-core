@@ -369,6 +369,30 @@ async fn a_target_whose_view_names_the_source_serves_by_the_record() {
     blocking(move || drop(h));
 }
 
+/// Review b2-part2b F5 (M2 3.4; M5 5.5; DL 2026-12-21): the writer that
+/// reads in the record that its own seat is another member's answers "not
+/// the owner", as 5.3 says of a routed token above its own, and steps down,
+/// as one refused at the head does. Before, it kept its seat's place until
+/// its epoch watch ended it, and could refuse both of a request's attempts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_writer_that_reads_its_seat_is_anothers_steps_down() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in("ACC-2B-SEAT", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        moved_in::next_member(&h, 0)
+            .takes()
+            .expect("group 0's seat taken");
+        assert!(!meridian_changes::fenced_seen(), "nothing refused yet");
+        let owner = token_of(&h, &partition);
+        facts_of(&asked_of(&h.zero.1, "g0", (&partition, &account), owner).unwrap_err());
+        assert!(meridian_changes::fenced_seen(), "told to step down");
+    });
+    blocking(move || drop(h));
+}
+
 /// The handlers a bus serves, for a test to ask as the broker delivers.
 #[derive(Default)]
 struct Served {

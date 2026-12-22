@@ -194,8 +194,7 @@ impl PostgresStore {
         let mut client = (placing.open)().map_err(|failed| unlearnt(item, silent(&failed)))?;
         let now = meridian_changes::seat::now(&mut client, &seat)
             .map_err(|failed| unlearnt(item, silent_where_cancelled(failed)))?;
-        Ok(now.holder.as_deref() == Some(seated.holder.as_str())
-            && (now.generation, now.epoch) == (seated.seat.generation, seated.seat.epoch))
+        Ok(meridian_changes::owning::still_seated(&seated, &now))
     }
 
     /// `dataset` placed: its row as the record holds it where there is one,

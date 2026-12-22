@@ -479,8 +479,7 @@ impl PostgresStore {
         let mut client = (placing.open)().map_err(|failed| unlearnt(partition, silent(&failed)))?;
         let now = meridian_changes::seat::now(&mut client, &seat)
             .map_err(|failed| unlearnt(partition, silent_where_cancelled(failed)))?;
-        Ok(now.holder.as_deref() == Some(held.holder.as_str())
-            && (now.generation, now.epoch) == (held.seat.generation, held.seat.epoch))
+        Ok(meridian_changes::owning::still_seated(&held, &now))
     }
 
     /// [`crate::Store::head_shows`] in a database the control partition is

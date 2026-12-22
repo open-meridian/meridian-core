@@ -1011,6 +1011,13 @@ pub fn fenced_seen() -> bool {
     FENCED_SEEN.load(Ordering::SeqCst)
 }
 
+/// This process's writer told to step down where it read that its seat is
+/// another member's ([`owning::still_seated`]), as a commit refused at the
+/// head tells it.
+fn step_down() {
+    FENCED_SEEN.store(true, Ordering::SeqCst);
+}
+
 /// A commit refused by the token: another writer took the partition over.
 /// Both tokens whole, generation and epoch (M2 3.4: the refusal carries the
 /// token held): a writer at an earlier generation refused by a head whose

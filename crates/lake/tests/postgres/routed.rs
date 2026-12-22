@@ -203,3 +203,24 @@ fn a_split_ranges_child_is_answered_by_its_parents_row() {
         assert_eq!(refused.item, dataset, "by the item its asker routed");
     }
 }
+
+/// Review b2-part2b F5 (M2 3.4; DL 2026-12-21): the writer that reads in
+/// the record that its own seat is another member's answers as 5.3 says of
+/// a routed token above its own, and steps down, as one refused at the head
+/// does.
+#[test]
+fn a_writer_that_reads_its_seat_is_anothers_steps_down() {
+    let (url, zero, _one) = two_groups("lake-routed-seat");
+    let dataset = written_by(&zero, 0, "routedseat");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_routed_seat_record", &dataset, 2, (0, 0));
+    seated(&zero, &record, 0, "lake-0");
+    let next = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .with_groups(zero.groups());
+    seated(&next, &record, 0, "lake-0-next");
+    assert!(!meridian_changes::fenced_seen(), "nothing refused yet");
+    let owner = token_in(&record, &dataset);
+    missed(&written_as(zero.as_ref(), "g0", &dataset, "s1", owner).unwrap_err());
+    assert!(meridian_changes::fenced_seen(), "told to step down");
+}

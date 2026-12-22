@@ -13,7 +13,8 @@ use meridian_bus::routing::{
     writer, Token as Routed,
 };
 
-use crate::assignment::Assigned;
+use crate::assignment::{Assigned, Mover};
+use crate::seat::Now;
 use crate::token::Token;
 
 /// What a member finds of an item a request was routed to it for, with
@@ -47,6 +48,22 @@ pub fn finds(asked: &Asked, mine: u32, held: Option<Token>, routed: Option<Route
         }
         _ => Finds::Holds,
     }
+}
+
+/// Whether the seat `held` by this member is its own still, by the record
+/// as read `now`. Where another member has taken it since, this one steps
+/// down ([`crate::fenced_seen`]; M2 3.4, 4.1 step 4), whatever it answers
+/// the request it read it for.
+pub fn still_seated(held: &Mover, now: &Now) -> bool {
+    let token = Token {
+        generation: now.generation,
+        epoch: now.epoch,
+    };
+    let mine = now.holder.as_deref() == Some(held.holder.as_str());
+    if now.holder.is_some() && !mine && token > held.seat {
+        crate::step_down();
+    }
+    mine && token == held.seat
 }
 
 /// The facts an ownership refusal of `item` carries (M5 5.3; M2 3.4): the
