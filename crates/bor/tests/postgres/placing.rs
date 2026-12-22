@@ -709,7 +709,7 @@ pub(super) fn swept_until_opened(h: &TwoDatabases, account: &str, to: &str) -> b
 /// A move of `account` from `from` to `to`, asked of writer group
 /// `group`'s member, its member stopped after the close and before the
 /// switch: the record's row still names `from`.
-async fn stopped_after_its_close(
+pub(super) async fn stopped_after_its_close(
     h: &TwoDatabases,
     group: u32,
     account: &str,

@@ -1040,3 +1040,90 @@ async fn an_account_moved_back_and_not_opened_yet_is_held_for_its_open_never_sen
     assert!(decided, "served at group 1 once opened: {acted:?}");
     blocking(move || drop(h));
 }
+
+/// How many rows database `d` of `h` holds of `account` in each table the
+/// book projects it into.
+fn projected(h: &TwoDatabases, d: usize, account: &str) -> Vec<(&'static str, i64)> {
+    let mut client = postgres::Client::connect(&h.urls[d], postgres::NoTls).unwrap();
+    [
+        "book_position",
+        "book_lot",
+        "book_figures",
+        "book_attributes",
+    ]
+    .into_iter()
+    .map(|table| {
+        let count = client
+            .query_one(
+                &format!("SELECT count(*) FROM {table} WHERE account_id = $1"),
+                &[&account],
+            )
+            .unwrap()
+            .get(0);
+        (table, count)
+    })
+    .collect()
+}
+
+/// R4 F7 (M2 4.2 step 3: the open is made over the account's copied data):
+/// two accounts closed in a partition of group 0's toward partitions of
+/// group 1's, their moves stopped there, and the partition they left then
+/// moved into group 1's database. The open picks the database it copies
+/// from by where that partition is now, which holds no row of either
+/// account. Each open is refused, to be asked again, naming the partition
+/// -- never made without what the account held -- and once the partition
+/// is back in the database the closes were made in, each is opened with
+/// all of it. One goes to the book's first partition, where an account no
+/// row is held of is taken to be: before, it was opened there without its
+/// projections. The other goes to another partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_open_whose_named_source_holds_no_row_of_its_account_is_refused_by_name_never_made_without_its_data(
+) {
+    let h = blocking(two_databases);
+    let from = partition_of(0, 3);
+    let targets = [
+        meridian_bor::store::FIRST_PARTITION.to_string(),
+        partition_of(1, 3),
+    ];
+    let theirs = accounts_in("ACC-SOURCE", &from, 3, &h.zero.0, h.zero.1.as_ref()).await;
+    let mut moving = Vec::new();
+    for (account, to) in theirs[1..].iter().zip(&targets) {
+        write_once(&h.zero.0, account, 1).await.unwrap();
+        let held = blocking(|| projected(&h, 0, account));
+        super::placing::stopped_after_its_close(&h, 0, account, &from, to).await;
+        moving.push((account, to, held));
+    }
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &from, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Opened at group 1's database by its writer's next write there.
+    write_once(&h.one.0, &theirs[0], 1).await.unwrap();
+    for (account, to, held) in &moving {
+        let opened = super::placing::moved_by_request(&h, 1, account, to).await;
+        if opened.is_ok() {
+            assert_eq!(
+                &blocking(|| projected(&h, 1, account)),
+                held,
+                "{account} opened in {to} without what it held"
+            );
+        }
+        let refused = opened.expect_err("refused while its source holds no row of it");
+        assert!(
+            refused.contains(from.as_str()) && refused.contains("holds no row"),
+            "refused naming its source: {refused}"
+        );
+    }
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &from, 0));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    for (account, to, held) in &moving {
+        assert!(
+            blocking(|| super::placing::swept_until_opened(&h, account, to)),
+            "{account} opened in {to} once its source is back"
+        );
+        assert_eq!(
+            &blocking(|| projected(&h, 1, account)),
+            held,
+            "{account} opened in {to} with what it held"
+        );
+    }
+    blocking(move || drop(h));
+}

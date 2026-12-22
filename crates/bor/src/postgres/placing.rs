@@ -201,7 +201,12 @@ impl PostgresStore {
     /// step 3). `here` says whether a partition is written in this
     /// database. Nothing where `source` is this database, where this one
     /// holds the open already, or where `source`'s row names no partition
-    /// written here: its close is toward none.
+    /// written here: its close is toward none. Where neither holds a row of
+    /// the account, the open is refused, to be asked again, naming the
+    /// partition it comes from: that partition moved to another database
+    /// between the account's close and its open, so the database it is in
+    /// now is not the one the close was made in, and the account is never
+    /// opened without its data.
     ///
     /// The one database asked is the one the open's key names, never every
     /// database whose row names a partition written here: a database the
@@ -220,13 +225,18 @@ impl PostgresStore {
         key: &str,
         here: &dyn Fn(&str) -> bool,
     ) -> Result<()> {
-        if std::ptr::eq(self, source) || self.holds_entry(account_id, key)? {
+        if self.holds_entry(account_id, key)? {
             return Ok(());
         }
-        if !source
-            .account_row(account_id)?
-            .is_some_and(|toward| here(&toward))
-        {
+        let toward = source.account_row(account_id)?;
+        if toward.is_none() && self.account_row(account_id)?.is_none() {
+            return Err(StoreError::Unavailable(format!(
+                "account {account_id} is not opened: the database {} is in now holds no row of \
+                 it: ask again",
+                crate::moves::opens_from(key).unwrap_or("its old partition")
+            )));
+        }
+        if std::ptr::eq(self, source) || !toward.is_some_and(|toward| here(&toward)) {
             return Ok(());
         }
         if self
@@ -317,12 +327,33 @@ impl PostgresStore {
     /// database: never answered from a database's head instead (DL
     /// 2026-12-20, rows part 5 item 4, Q4; M2 section 5 rule 8; T12).
     pub(crate) fn owner_in_record(&self, partition: &str) -> Result<Option<Option<u32>>> {
+        Ok(self
+            .assigned_in_record(partition, "writer group")?
+            .map(|held| held.map(|held| held.writer_group)))
+    }
+
+    /// The database the record's row of `partition` names, for an account's
+    /// open to copy from: read for the open, since another group's move of
+    /// it leaves this member's view as it was. None where no record is
+    /// wired or its row names none of the book's; one that does not answer
+    /// refuses, as [`Self::owner_in_record`] does.
+    pub(crate) fn database_in_record(&self, partition: &str) -> Result<Option<u32>> {
+        let count = self.databases.get().map_or(1, |linked| linked.len() as u32);
+        Ok(self
+            .assigned_in_record(partition, "database")?
+            .flatten()
+            .and_then(|held| held.database)
+            .filter(|named| *named < count))
+    }
+
+    /// `partition`'s row in the record, read for its `what`.
+    fn assigned_in_record(&self, partition: &str, what: &str) -> Result<Option<Option<Assigned>>> {
         let Some(placing) = self.placing.get() else {
             return Ok(None);
         };
         let unread = |words: String| {
             StoreError::Unavailable(format!(
-                "partition {partition}'s writer group cannot be read: {words}: ask again"
+                "partition {partition}'s {what} cannot be read: {words}: ask again"
             ))
         };
         let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
@@ -332,7 +363,7 @@ impl PostgresStore {
         };
         let held = meridian_changes::assignment::now(&mut client, &item)
             .map_err(|failed| unread(silent_where_cancelled(failed.to_string())))?;
-        Ok(Some(held.map(|held| held.writer_group)))
+        Ok(Some(held))
     }
 
     /// Where this store last found `account_id`, from its cache alone.
