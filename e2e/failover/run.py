@@ -5539,11 +5539,12 @@ def properties(s, after):
     broken += [f"lake: {said}" for said in faults]
     for said in unjudged:
         print(f"      properties after {after}: not judged: {said}", flush=True)
+    given, split_from = items_moved(), {name: held["parent"] for name, held in ranges.items()}
+    closes, opens = closes_said() if given else ({}, {})
+    broken += [f"{'book' if store == 'bor' else store}: {said}" for store, said in opened_below(closes, opens)]
     if unrecorded:
-        given, split_from = items_moved(), {name: held["parent"] for name, held in ranges.items()}
-        closes = closes_said() if any(epoch in given for its in unrecorded.values() for _, epoch, *_ in its) else {}
         for store, commits in unrecorded.items():
-            faults, at_moves, unjudged = off_takeover(store, commits, given, split_from, closes)
+            faults, at_moves, unjudged = off_takeover(store, commits, given, split_from, closes, opens)
             broken += [f"{store}: {said}" for said in faults]
             for said in unjudged:
                 print(f"      properties after {after}: not judged: {store}: {said}", flush=True)
@@ -5599,20 +5600,29 @@ def items_moved():
     return given
 
 
-# What a book's or a lake's member says of a move it switched, finished or
-# opened: the item, the sequence its source closed at and the token.
+# What a book's or a lake's member says of a move: the item, a sequence and
+# the token. The mover's, as it switched or finished it (CLOSED_WORDS), names
+# the sequence its source closed at; the target writer's, as it opened it from
+# the record (OPENED_WORDS), the last its own database held.
 CLOSE_SAID = re.compile(r'partition="([^"]+)".* closing=(\d+) epoch=(\d+)')
+CLOSED_WORDS = ("a partition moved to another writer group", "a range moved to another writer group",
+                "a move its mover stopped in after its source let go is finished from the record")
+OPENED_WORDS = "a partition moved into this writer group is opened by its writer from the record"
 
 
 def closes_said():
-    """The sequence each move's source closed at, as the members of the
-    stores that move items said it (M2 4.2 step 2): `{(store, item, epoch):
-    sequence}`, the epoch the token its switch gave. Read from their logs,
-    each container's and its previous one's: no row keeps a close once the
-    item is open again. The least said at a token is its move's: a later
-    move that was undone lets the item go again, further on, and leaves its
-    token. A move whose members' logs are all gone has none."""
-    closes = {}
+    """The sequence each move's source closed at, as its mover said it, and
+    the one its target opened it at, as that writer said it (M2 4.2 steps 2
+    and 5): `(closes, opens)`, each `{(store, item, epoch): sequence}`, the
+    epoch the token its switch gave. Read from the logs of the stores that
+    move items, each container's and its previous one's: no row keeps a
+    close once the item is open again. The mover's line alone is the close:
+    a target that lost the source's last says a lower one, and would be
+    judged by it (the review of 2026-12-22, B). The least said at a token is
+    its move's: a later move that was undone lets the item go again, further
+    on, and leaves its token. A move whose mover's logs are all gone has no
+    close."""
+    closes, opens = {}, {}
     listed = json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
     for store in (RECORD_STORE.get(store, store) for store in MOVES_ITEMS):
         for pod in listed:
@@ -5621,10 +5631,27 @@ def closes_said():
             for container, previous in itertools.product(pod["spec"]["containers"], ((), ("--previous",))):
                 said = kubectl("logs", pod["metadata"]["name"], "-c", container["name"], "--tail=-1", *previous,
                                check=False, quiet=True).stdout.decode(errors="replace")
-                for item, closed, epoch in CLOSE_SAID.findall(re.sub(r"\x1b\[[0-9;]*m", "", said)):
-                    key = (store, item, int(epoch))
-                    closes[key] = min(closes.get(key, int(closed)), int(closed))
-    return closes
+                closes_in(store, said, closes, opens)
+    return closes, opens
+
+
+def closes_in(store, said, closes, opens):
+    """What `said`, a log of `store`'s member, says of its moves, added to
+    `closes` and `opens` (`closes_said`)."""
+    for line in re.sub(r"\x1b\[[0-9;]*m", "", said).splitlines():
+        of = opens if OPENED_WORDS in line else closes if any(words in line for words in CLOSED_WORDS) else None
+        for item, sequence, epoch in CLOSE_SAID.findall(line) if of is not None else ():
+            key = (store, item, int(epoch))
+            of[key] = min(of.get(key, int(sequence)), int(sequence))
+
+
+def opened_below(closes, opens):
+    """Each move whose target opened it below where its source closed: what
+    the source committed between them is lost (M2 4.2 steps 2 to 5)."""
+    return [(store, f"{item} was opened at sequence {opens[store, item, epoch]} at epoch {epoch}, and its source closed "
+                    f"at {closed}: {closed - opens[store, item, epoch]} sequence(s) lost")
+            for (store, item, epoch), closed in sorted(closes.items())
+            if opens.get((store, item, epoch), closed) < closed]
 
 
 def ranges_split():
@@ -5723,13 +5750,14 @@ def split_faults(ranges):
     return faults, unjudged
 
 
-def off_takeover(store, commits, given, split_from, closes):
+def off_takeover(store, commits, given, split_from, closes, opens):
     """What a change log's commits at epochs none of its store's takeovers
     recorded break, and what of them cannot be told: `(faults, at_moves,
     unjudged)`, `commits` each `(partition, epoch, how many, the first's
     sequence)`, `given` the record's moves (`items_moved`), `split_from`
-    the range each lake range was split from (`ranges_split`) and `closes`
-    where each move's source closed (`closes_said`).
+    the range each lake range was split from (`ranges_split`), and `closes`
+    and `opens` where each move's source closed and its target opened
+    (`closes_said`).
 
     Ruled 2026-12-21 (the decisions log, "PR 253's first red round", 1; M2
     3.2, 4.2 steps 4 and 5): such an epoch holds only where it is the token
@@ -5742,8 +5770,9 @@ def off_takeover(store, commits, given, split_from, closes):
     And only past the sequence the move closed at (ruled 2026-12-21, "PR
     253's first red round", the CTO's amendment): the source closes at N and
     the target opens at N + 1, so a commit at the token at or below N took
-    the place of one the source had made. A move whose close no log still
-    says is named, never held to have followed it.
+    the place of one the source had made. A move whose close no mover's log
+    still says is named, never held to have followed it, and held to its
+    target's open where that is said: no commit at the token is at or below it.
 
     PR CI 50963125803, reconfigure: "book: 12 commit(s) at an epoch no
     takeover recorded", at 96, which the switch gave P0. Nothing kept said
@@ -5765,10 +5794,14 @@ def off_takeover(store, commits, given, split_from, closes):
             faults.append(f"{many} commit(s) on {name} at epoch {epoch}, the token a move gave {whose}")
             continue
         for owner, item in sorted(its & set(items)):
-            closed = closes.get((owner, item, epoch))
-            if closed is None:
+            closed, opened = closes.get((owner, item, epoch)), opens.get((owner, item, epoch))
+            if closed is None and opened is not None and first <= opened:
+                faults.append(f"{name} has a commit at sequence {first} at epoch {epoch}, the token a move gave "
+                              f"{owner}'s {item}, which its target opened at {opened}")
+            elif closed is None:
                 unjudged.append(f"{name}'s first commit at epoch {epoch}, at sequence {first}, against the close of "
-                                f"{owner}'s {item}: no member's log kept says it")
+                                f"{owner}'s {item}: no mover's log kept says it"
+                                + ("" if opened is None else f" (its target opened it at {opened})"))
             elif first <= closed:
                 faults.append(f"{name} has a commit at sequence {first} at epoch {epoch}, the token a move gave "
                               f"{owner}'s {item}, which closed at {closed}")

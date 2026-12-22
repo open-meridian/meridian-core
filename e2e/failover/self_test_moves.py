@@ -3,6 +3,8 @@ leaves in the stores: its token, its close, a split's children, and a log
 corrupted on purpose; no cluster. Run with the rest by self_test.py (`make e2e-harness-check`)."""
 
 import json
+import os
+import re
 import sqlite3
 import types
 import unittest
@@ -124,7 +126,7 @@ class Recorded:
     def __init__(self):
         self.db = sqlite3.connect(":memory:")
         self.asked, self.printed, self.record = [], [], True
-        self.closes = {("bor", "P0", 96): 5}
+        self.closes, self.opens = {("bor", "P0", 96): 5}, {}
         for table in self.LOGS.values():
             self.db.execute(f"create table {table} (partition text, sequence integer, epoch integer)")
         for store in (*self.LOGS, "lake", "book"):
@@ -199,7 +201,7 @@ class Recorded:
         said = Checks()
         with mock.patch.object(run, "psql", self.psql), mock.patch.object(run, "properties_broken", lambda _: None), \
                 mock.patch.object(run, "takeovers_then_seats", lambda: ({}, None)), \
-                mock.patch.object(run, "closes_said", lambda: self.closes), \
+                mock.patch.object(run, "closes_said", lambda: (self.closes, self.opens)), \
                 mock.patch("builtins.print", lambda line, **_: self.printed.append(line)):
             run.properties(said, "two groups rolled")
         (ok, what), = said.said
@@ -258,7 +260,35 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.kept.wrote("P0", 96, 12)
         self.assertEqual(self.kept.broken(), "")
         self.assertIn("      properties after two groups rolled: not judged: book: P0's first commit at epoch 96, at "
-                      "sequence 6, against the close of bor's P0: no member's log kept says it", self.kept.printed)
+                      "sequence 6, against the close of bor's P0: no mover's log kept says it", self.kept.printed)
+
+    def test_a_target_that_opened_below_its_sources_close_is_a_fault(self):
+        """The review of 2026-12-22, B: the opener's line names the sequence
+        its own database held. One that lost the source's last two opened
+        at 3, commits on from 4, and was judged by its own 3."""
+        self.kept.opens["bor", "P0", 96] = 3
+        opened = "book: P0 was opened at sequence 3 at epoch 96, and its source closed at 5: 2 sequence(s) lost"
+        self.assertEqual(self.kept.broken(), opened)
+        self.kept.db.execute("delete from book_entry where partition = 'P0' and first_sequence > 3")
+        self.kept.wrote("P0", 96, 4)
+        self.assertEqual(self.kept.broken(), f"{opened}; book: P0 has a commit at sequence 4 at epoch 96, the token a "
+                                             f"move gave bor's P0, which closed at 5")
+
+    def test_a_target_opened_at_its_sources_close_or_again_past_it_holds(self):
+        for opened in (5, 9):
+            self.kept.opens["bor", "P0", 96] = opened
+            self.assertEqual(self.kept.broken(), "")
+
+    def test_where_no_mover_says_the_close_its_target_is_no_judge_of_itself(self):
+        self.kept.closes, self.kept.opens = {}, {("bor", "P0", 96): 5}
+        self.kept.wrote("P0", 96, 2)
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn("      properties after two groups rolled: not judged: book: P0's first commit at epoch 96, at "
+                      "sequence 6, against the close of bor's P0: no mover's log kept says it (its target opened it at 5)",
+                      self.kept.printed)
+        self.kept.db.execute("update book_entry set epoch = 96 where partition = 'P0' and first_sequence = 5")
+        self.assertEqual(self.kept.broken(), "book: P0 has a commit at sequence 5 at epoch 96, the token a move gave "
+                                             "bor's P0, which its target opened at 5")
 
     def test_another_partitions_commits_at_it_are_a_fault_named(self):
         self.kept.wrote("P0", 96, 12)
@@ -383,12 +413,27 @@ class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
     def test_each_line_that_says_a_close_is_read(self):
         self.assertEqual(self.said({("bor", False): [self.MOVED, "a line of nothing"], ("bor-group-1", True): [self.FINISHED],
                                     ("lake", False): [self.RANGE, self.SPLIT], ("street", False): [self.MOVED]}),
-                         {("bor", "P0", 58): 12102, ("bor", "P7", 39): 1089,
-                          ("lake", "drive-data:drive/8000-ffff", 32): 1334})
+                         ({("bor", "P0", 58): 12102, ("bor", "P7", 39): 1089,
+                           ("lake", "drive-data:drive/8000-ffff", 32): 1334}, {}))
 
-    def test_a_later_let_go_under_the_same_token_is_not_its_close(self):
-        for lines in ([self.OPENED.format(13000), self.MOVED], [self.MOVED, self.OPENED.format(13000)]):
-            self.assertEqual(self.said({("bor", False): lines}), {("bor", "P0", 58): 12102})
+    def test_the_movers_line_is_the_close_and_the_openers_its_open(self):
+        """An opener that lost a tail says a lower sequence, and one that
+        opens the item again after a later move was undone a higher one."""
+        for at, opened in ((12100, 12100), (13000, 13000)):
+            for lines in ([self.OPENED.format(at), self.MOVED], [self.MOVED, self.OPENED.format(at)]):
+                self.assertEqual(self.said({("bor", False): lines}),
+                                 ({("bor", "P0", 58): 12102}, {("bor", "P0", 58): opened}))
+        self.assertEqual(self.said({("bor", False): [self.OPENED.format(13000)], ("bor-group-1", False): [
+            self.OPENED.format(12102)]}), ({}, {("bor", "P0", 58): 12102}))
+
+    def test_the_words_are_the_products_own(self):
+        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates")
+        text = ""
+        for path in ("bor/src/partition_moves.rs", "bor/src/postgres/placing.rs", "lake/src/partition_moves.rs"):
+            with open(os.path.join(source, path), encoding="utf-8") as held:
+                text += re.sub(r"\\\n\s*", "", held.read())
+        for words in (*run.CLOSED_WORDS, run.OPENED_WORDS):
+            self.assertIn(f'"{words}"', text)
 
 
 class AChildFollowsItsParentsClose(unittest.TestCase):
