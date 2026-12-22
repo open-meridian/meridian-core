@@ -821,14 +821,17 @@ def control_identity(ask=psql, seconds=60):
     return ""
 
 
-def floor_found(schemas, namespace=None, full=None):
+def floor_found(schemas, namespace=None, full=None, ask=psql):
     """The generation floor read before an arm's upgrade, with each store's
-    schema version then (`schemas`, schemas_now): the raises it lists, which
-    the upgrade that applies config's 0044 may repeat the last of once
-    (rollout.ruled_repeat). Nothing where the chart has no floor."""
+    schema version then (`schemas`, schemas_now) and, after it, the config
+    database's identity: the raises it lists, the last of which the upgrade
+    that applies config's 0044 repeats once (rollout.ruled_repeat). Nothing
+    where the chart has no floor."""
     if rollout.floor_carried(CHART):
         where = (namespace or NAMESPACE, full or FULL)
-        FLOOR_WRITTEN.setdefault(where, rollout.FloorHeld()).found(rollout.floor_asked(*where), schemas)
+        arm = FLOOR_WRITTEN.setdefault(where, rollout.FloorHeld())
+        arm.found(rollout.floor_asked(*where), schemas)
+        arm.saw(control_identity(ask))
 
 
 def floor_held(s, what, written=False, namespace=None, full=None, release=None, ask=psql, rolled_back=False):
@@ -853,6 +856,9 @@ def floor_held(s, what, written=False, namespace=None, full=None, release=None, 
     leased = bool(data and "raises" in data) and not rolled_back
     left = arm.faults(said, release or RELEASE, control_identity(ask), written, leased,
                       schemas_now(ask) if written else None)
+    if written and arm.unread:
+        s.note(f"{what}: not judged, whether the floor's last raise had to be repeated: not read: "
+               f"{'; '.join(arm.unread)}")
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
 
@@ -3679,7 +3685,7 @@ volumeBindingMode: WaitForFirstConsumer
             return there("exec", f"{full}-database-0", "-c", "postgres", "--", "psql", "-U", "postgres", "-d",
                          "meridian", "-Atc", sql).stdout.strip()
         schemas = schemas_now(asked)
-        floor_found(schemas, namespace, full)
+        floor_found(schemas, namespace, full, asked)
         images_on_every_node(s, "host paths: before the upgrade")
         up = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m",
                   *helm_conflicts(release, namespace), *ours)

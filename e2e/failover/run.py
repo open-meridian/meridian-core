@@ -8646,6 +8646,9 @@ def floor_held(s, what, written=False, rolled_back=False):
     if not rollout.floor_carried(CHART):
         return
     left = floor_faults(UPGRADE_FLOOR, written, leased=not rolled_back, schemas=schemas_now() if written else None)
+    if written and UPGRADE_FLOOR.unread:
+        s.note(f"{what}: not judged, whether the floor's last raise had to be repeated: not read: "
+               f"{'; '.join(UPGRADE_FLOOR.unread)}")
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
 

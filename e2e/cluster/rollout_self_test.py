@@ -754,7 +754,9 @@ def self_test():
     # identity answered, and its first leased start raises once more for the
     # one the floor lists. Its floor there: 2, then 3 for one identity, then
     # a raise for each timeline the upgrade's roll of the set made.
-    def upgraded_floor(raises, before=(one,), config=(40, 44), seen=(at_one,), floor=None):
+    arms = []
+
+    def upgraded_floor(raises, before=(one,), config=(40, 44), seen=(at_one, at_one), floor=None):
         """An arm's faults after an upgrade: `before` listed before it
         (None: the floor not read), config's schema `config`, the database
         at `seen` before it and since, and `raises` listed now."""
@@ -764,6 +766,7 @@ def self_test():
             {"config": config[0]} if config[0] else {})
         for identity in seen[:-1]:
             kept.saw(identity)
+        arms.append(kept)
         now = {**leased, "floor": str(floor or raises[-1]["generation"]), "raises": json.dumps(raises)}
         return kept.faults(json.dumps({**kept_floor, "data": now}), "trial", seen[-1], written=True, leased=True,
                            schemas={"config": config[1]} if config[1] else {})
@@ -774,7 +777,22 @@ def self_test():
           "that run's floor: the repeat, then the raises of the three timelines the set's roll made")
     holds(upgraded_floor([one, newer, {**newer, "generation": 4}], before=(one, newer), seen=(at_one, at_two)), False,
           "the last of two identities listed before 0044, raised for once more")
-    holds(upgraded_floor([one]), False, "0044 applied and nothing raised again: floor 2 with one entry, as before")
+    # Condition 3, "otherwise it raises": where the floor listed a raise, the
+    # upgrade applied 0044 and the database's identity did not move, a repeat
+    # that is missing is a fault (ruled 2026-12-21).
+    holds(bool(upgraded_floor([one])), True, "0044 applied, the identity as it was, and nothing raised again")
+    holds(arms[-1].unread, False, "judged on what was read")
+    holds(upgraded_floor([one], config=(44, 45)), False, "0044 applied before: nothing raised again, as ruled")
+    holds(upgraded_floor([one], before=()), False, "nothing listed before the upgrade: its first raise alone")
+    holds(upgraded_floor([one], before=(), config=(None, 44)) or arms[-1].unread, False,
+          "nor is anything said of a floor that listed nothing")
+    holds(upgraded_floor([one, newer], seen=(at_one, at_two)), False,
+          "the identity moved: the new one's raise stands in the repeat's place")
+    for what, missing in {"floor": dict(before=None), "schema before": dict(config=(None, 44)),
+                          "schema after": dict(config=(40, None)), "identity": dict(seen=(at_one,))}.items():
+        holds(upgraded_floor([one], **missing), False, f"nothing raised again, the {what} not read: not a fault")
+        holds(what.split()[0] in " ".join(arms[-1].unread), True,
+              f"but said: the {what} was not read ({arms[-1].unread})")
     for what, faults in {
         "a second repeat": upgraded_floor([one, again, {**again, "generation": 4}]),
         "a second repeat, after a timeline's raise": upgraded_floor(
@@ -814,7 +832,7 @@ def self_test():
     # upgrade, and the schema again where it holds the floor after it.
     for what, text, found, upgrade in (
             ("the cluster's", harness, "floor_found(schemas)\n", "        upgraded(s)\n"),
-            ("host paths'", harness, "floor_found(schemas, namespace, full)\n",
+            ("host paths'", harness, "floor_found(schemas, namespace, full, asked)\n",
              'up = helm("upgrade", release, CHART, "--reset-then-reuse-values"'),
             ("the failover harness's", failover, "UPGRADE_FLOOR.found(rollout.floor_asked(NAMESPACE, FULL), "
              "schemas)\n", '    began = time.time()\n    repository, _, tag = IMAGE.rpartition(":")')):

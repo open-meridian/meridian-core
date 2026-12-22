@@ -440,7 +440,11 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
 # is answered where the floor lists it and the record names it, and config's
 # 0044 gave the record the column that names it. So the upgrade that applies
 # 0044 finds an identity the floor lists and the record does not name, and
-# its first leased start raises for it once more (ruled_repeat).
+# its first leased start raises for it once more (ruled_repeat). That raise
+# missing is a fault where the database's identity did not move between the
+# reads before the upgrade and after; where it moved, the new identity's
+# raise stands in its place (ruled 2026-12-21, on condition 3's "otherwise
+# it raises").
 FLOOR_TEMPLATE = os.path.join("templates", "generation-floor.yaml")
 FLOOR_HELD = {"floor": "1", "deployment": "DEP-e2e-floor"}
 FIRST_IDENTITY, NEW_TIMELINE = "control-first-identity", "control-timeline"
@@ -510,7 +514,7 @@ def ruled_repeat(raises, listed):
     return at if ruled else None
 
 
-def floor_first_raised(data, seen, listed=()):
+def floor_first_raised(data, seen, listed=(), due=False):
     """Why the floor a leased start wrote is not as ruled (condition 2c):
     floor 2 with one entry, the first identity's raise from 1, where the
     config database stayed at one identity across the reads `seen`, oldest
@@ -522,7 +526,9 @@ def floor_first_raised(data, seen, listed=()):
     `listed`: the raises the floor listed before the upgrade, given only
     where that upgrade applied config's 0044. One raise may then repeat the
     last identity they list (ruled_repeat): floor 3 with two entries where
-    the database stayed at one identity."""
+    the database stayed at one identity. `due`: what tells whether it must
+    was all read, so where the database stayed at one identity the repeat
+    missing is a fault."""
     raises = floor_raises(data)
     if not raises:
         return [f"no raise listed: a member with a lease raises for the first identity before its first take "
@@ -534,6 +540,9 @@ def floor_first_raised(data, seen, listed=()):
     first = raises[0]
     if (first.get("cause"), first.get("generation")) != (FIRST_IDENTITY, 2):
         left.append(f"the first raise listed is {first}, not the first identity's to generation 2")
+    if due and listed and repeat is None and len(at) == 1:
+        left.append(f"no raise repeats the last the floor listed before the upgrade ({listed[-1]}): the upgrade applied "
+                    f"config's 0044, so the record named no identity answered, and the config database stayed at {at[0]}")
     wanted = ("2", 1) if repeat is None else ("3", 2)
     if len(at) == 1 and (str(data.get("floor")), len(raises)) != wanted:
         left.append(f"floor {data.get('floor')} with {len(raises)} entries, and the config database stayed at "
@@ -630,7 +639,7 @@ class FloorHeld:
 
     def __init__(self):
         self.held, self.before, self.since = None, [], []
-        self.listed, self.schemas = [], {}
+        self.listed, self.schemas, self.floor_unread, self.unread = [], None, "", []
 
     def saw(self, identity):
         """An identity read between two looks at the floor: before the
@@ -642,7 +651,25 @@ class FloorHeld:
         """The floor as the API answers it before an upgrade (`said`), and
         each store's schema version then (schemas_read). A floor that did
         not read lists nothing, so no repeat is ruled over it."""
-        self.listed, self.schemas = floor_raises(floor_data(said)[0] or {}) or [], schemas
+        data, _, self.floor_unread = floor_data(said)
+        self.listed, self.schemas = floor_raises(data or {}) or [], schemas
+
+    def repeat_asked(self, identity, now):
+        """Whether the upgrade's first leased start may repeat the last raise
+        listed before it, and whether it must (`(named, due)`), `now`
+        config's schema version after it; `unread` names what was not read
+        where that leaves the second untold."""
+        was = (self.schemas or {}).get("config")
+        named = was is not None and now is not None and was < IDENTITY_NAMED <= now
+        self.unread = [what for what, missing in (
+            ("config's schema before the upgrade", was is None), ("config's schema after the upgrade", now is None),
+            (f"the floor before the upgrade ({self.floor_unread})", self.floor_unread),
+            ("the config database's identity before the upgrade", not self.before),
+            ("the config database's identity now", not identity)) if missing]
+        if (self.schemas is None or was is not None and was >= IDENTITY_NAMED or now is not None
+                and now < IDENTITY_NAMED or not self.floor_unread and not self.listed):
+            self.unread = []  # no upgrade held here, or none that asks a repeat
+        return named, named and not self.unread
 
     def faults(self, said, release, identity, written=False, leased=False, schemas=None):
         """Why the floor, as the API answers it now (`said`) with the config
@@ -652,18 +679,18 @@ class FloorHeld:
         `leased` at any look: the floor lists `identity`. An identity not
         read ("") is a fault. `schemas`: each store's schema version now,
         read with `written` after an upgrade; where config's went past 0044
-        since `found`, that start's one repeat is ruled (ruled_repeat), and
-        a version not read rules none."""
+        since `found`, that start's one repeat is ruled, and asked where the
+        identity did not move (ruled_repeat, repeat_asked); a version not
+        read rules none, and what was not read is in `unread`."""
         left = []
         if written:
             self.held, self.since = floor_data(said)[0], []
         if identity:
             self.since.append(identity)
         if written and leased:
-            was, now = self.schemas.get("config"), (schemas or {}).get("config")
-            named = was is not None and now is not None and was < IDENTITY_NAMED <= now
+            named, due = self.repeat_asked(identity, (schemas or {}).get("config"))
             left += floor_first_raised(self.held or {}, (self.before + self.since) if identity else [],
-                                       self.listed if named else [])
+                                       self.listed if named else [], due)
         return left + floor_stands(said, release, self.held, self.since if identity else [],
                                    identity if leased else None)
 
