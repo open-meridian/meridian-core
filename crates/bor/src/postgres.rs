@@ -6214,7 +6214,7 @@ impl PostgresStore {
                     // the serving session's statement_timeout (section 10a).
                     meridian_changes::serving::unbounded(warm).map_err(unavailable)?;
                     let mut reading = self.conn()?;
-                    let (at, warmed_accounts) = transaction::read(
+                    let (at, warmed_accounts, behind) = transaction::read(
                         &mut reading,
                         unavailable,
                         |snapshot| {
@@ -6226,15 +6226,8 @@ impl PostgresStore {
                                 )
                                 .map_err(unavailable)?
                                 .get::<_, i64>(0) as u64;
-                            let warmed_accounts: Vec<String> = snapshot
-                                .query(
-                                    "SELECT account_id FROM book_account WHERE partition = $1 ORDER BY account_id",
-                                    &[&partition],
-                                )
-                                .map_err(unavailable)?
-                                .iter()
-                                .map(|row| row.get(0))
-                                .collect();
+                            let (warmed_accounts, behind) =
+                                Self::placed_here(snapshot, partition, None)?;
                             Self::copy_accounts(
                                 snapshot,
                                 warm,
@@ -6243,7 +6236,7 @@ impl PostgresStore {
                                 partition,
                                 "warmed",
                             )?;
-                            Ok((at, warmed_accounts))
+                            Ok((at, warmed_accounts, behind))
                         },
                     )?;
                     drop(reading);
@@ -6309,19 +6302,9 @@ impl PostgresStore {
                     // review's C6), and none in the target before.
                     let part = std::time::Instant::now();
                     let mut reading = self.conn()?;
-                    let (stale, placed) = transaction::read(
-                        &mut reading,
-                        unavailable,
-                        |current| {
-                            let placed: Vec<String> = current
-                                .query(
-                                    "SELECT account_id FROM book_account WHERE partition = $1 ORDER BY account_id",
-                                    &[&partition],
-                                )
-                                .map_err(unavailable)?
-                                .iter()
-                                .map(|row| row.get(0))
-                                .collect();
+                    let (stale, placed) =
+                        transaction::read(&mut reading, unavailable, |current| {
+                            let (placed, _) = Self::placed_here(current, partition, Some(&behind))?;
                             let written: std::collections::BTreeSet<String> = current
                                 .query(
                                     "SELECT DISTINCT account_id FROM book_entry
@@ -6374,13 +6357,13 @@ impl PostgresStore {
                                 "switched",
                             )?;
                             Ok((stale, placed))
-                        },
-                    )?;
+                        })?;
                     drop(reading);
-                    Ok(Ok((source, part, stale, placed)))
+                    let gone = Self::let_go_left(warm, partition, &placed)?;
+                    Ok(Ok((source, part, stale, placed, gone)))
                 })?;
                 // The target's transaction committed: its accounts are there.
-                let (source, part, stale, placed) = match copied {
+                let (source, part, stale, placed, gone) = match copied {
                     Ok(copied) => copied,
                     Err(answered) => return Ok(Ending::Answered(answered)),
                 };
@@ -6391,6 +6374,7 @@ impl PostgresStore {
                 for account in &placed {
                     to.place(account, partition);
                 }
+                to.unplace(partition, &gone);
                 times.accounts = part.elapsed();
                 times.copied = stale.len();
                 times.placed = placed.len();

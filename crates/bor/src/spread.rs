@@ -196,10 +196,7 @@ impl Spread {
         };
         let named = self.own().database_in_record(from)?;
         let source = self.database(named.unwrap_or_else(|| self.of(from)));
-        self.database(here)
-            .brought_from(source, account_id, key, &|named: &str| {
-                self.of(named) == here
-            })
+        self.database(here).brought_from(source, account_id, key)
     }
 
     /// The databases past this member's own where its group holds a

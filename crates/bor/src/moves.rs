@@ -68,12 +68,18 @@ pub fn open_key(account_id: &str, from: &str, closing_sequence: u64) -> String {
 }
 
 /// The partition the close `key`, a move's open, is the open of was made
-/// in: where the account is brought from. An account's ID may hold a
-/// colon; a partition's name and a sequence hold none.
+/// in: where the account is brought from.
 pub fn opens_from(key: &str) -> Option<&str> {
+    opens_close(key).map(|(from, _)| from)
+}
+
+/// [`opens_from`], and the close's sequence there. An account's ID may hold
+/// a colon; a partition's name and a sequence hold none.
+pub(crate) fn opens_close(key: &str) -> Option<(&str, u64)> {
     let mut parts = key.strip_prefix("account-open:")?.rsplitn(3, ':');
-    parts.next()?;
-    parts.next().filter(|_| parts.next().is_some())
+    let closing = parts.next()?.parse().ok()?;
+    let from = parts.next()?;
+    parts.next().map(|_| (from, closing))
 }
 
 /// Whether `key` is a move's open: the one act an account between its

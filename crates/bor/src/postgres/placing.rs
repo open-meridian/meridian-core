@@ -202,51 +202,54 @@ impl PostgresStore {
     /// `account_id` copied into this database from `source`, the database
     /// its move's close was made in, for the open kept under `key` (step
     /// 3d; section 6.4, "a move between databases copies the data"; M2 4.2
-    /// step 3). `here` says whether a partition is written in this
-    /// database. Nothing where `source` is this database, where this one
-    /// holds the open already, or where `source`'s row names no partition
-    /// written here: its close is toward none. Where neither holds a row of
-    /// the account, the open is refused, to be asked again, naming the
-    /// partition it comes from: that partition moved to another database
-    /// between the account's close and its open, so the database it is in
+    /// step 3). Nothing where this one holds the open already.
+    ///
+    /// The close entry decides which row of the account is the one it
+    /// closed with: the close named the partition it goes to in that row,
+    /// in its own transaction, so a row naming any other partition is one a
+    /// database never let go of -- its let-go failed after an earlier open
+    /// -- and what stands beside it is older than the close (review rows PR
+    /// 1, R5 F5). `source`'s row naming it is copied, unless `source` is
+    /// this database, which holds it already; so does this one where a
+    /// move of the partition the account goes to brought it. Where neither
+    /// names it, the open is refused, to be asked again, naming the
+    /// partition the account comes from: that partition moved to another
+    /// database between the close and the open, so the database it is in
     /// now is not the one the close was made in, and the account is never
     /// opened without its data.
     ///
     /// The one database asked is the one the open's key names, never every
-    /// database whose row names a partition written here: a database the
-    /// account left before and never let go of -- its let-go failed after
-    /// the open -- keeps such a row, and copied from, it wrote that
-    /// placement over the row the account's own database had just closed
-    /// with; the move back then never opened (the second review of #149,
-    /// F1; M2 4.2, Abort; T9). What this database kept of the account from
-    /// before it left is let go first, its entries kept: the copy adds rows
-    /// by their own keys, and would leave what was projected here then in
-    /// place of what its own database projected since.
+    /// database whose row names the partition: copied from one the account
+    /// left before, the move back then never opened (the second review of
+    /// #149, F1; M2 4.2, Abort; T9). What this database kept of the account
+    /// from before it left is let go first, its entries kept: the copy adds
+    /// rows by their own keys, and would leave what was projected here then
+    /// in place of what its own database projected since.
     pub(crate) fn brought_from(
         &self,
         source: &PostgresStore,
         account_id: &str,
         key: &str,
-        here: &dyn Fn(&str) -> bool,
     ) -> Result<()> {
         if self.holds_entry(account_id, key)? {
             return Ok(());
         }
-        let toward = source.account_row(account_id)?;
-        if toward.is_none() && self.account_row(account_id)?.is_none() {
+        let Some((from, closing)) = crate::moves::opens_close(key) else {
+            return Ok(());
+        };
+        let toward = source.close_at(account_id, from, closing)?;
+        let closed = |row: Option<String>| row.is_some() && row == toward;
+        let kept = self.account_row(account_id)?;
+        if std::ptr::eq(self, source) || !closed(source.account_row(account_id)?) {
+            if closed(kept) {
+                return Ok(());
+            }
             return Err(StoreError::Unavailable(format!(
-                "account {account_id} is not opened: the database {} is in now holds no row of \
-                 it: ask again",
-                crate::moves::opens_from(key).unwrap_or("its old partition")
+                "account {account_id} is not opened: the database {from} is in now holds no row \
+                 of it as it closed there: ask again"
             )));
         }
-        if std::ptr::eq(self, source) || !toward.is_some_and(|toward| here(&toward)) {
-            return Ok(());
-        }
-        if self
-            .account_row(account_id)?
-            .is_some_and(|kept| !here(&kept))
-        {
+        if kept.is_some() && !closed(kept) {
             let gone = self.forget_moved_out(account_id)?;
             tracing::info!(
                 account_id,
@@ -262,6 +265,173 @@ impl PostgresStore {
             "an account's move copied it into this database"
         );
         Ok(())
+    }
+
+    /// The partition `account_id`'s close in `from` at sequence `closing`
+    /// goes to, by the entry itself; none where this database holds none.
+    fn close_at(&self, account_id: &str, from: &str, closing: u64) -> Result<Option<String>> {
+        self.conn()?
+            .query_opt(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS} FROM book_entry
+                      WHERE account_id = $1 AND partition = $2 AND first_sequence = $3"
+                ),
+                &[&account_id, &from, &(closing as i64)],
+            )
+            .map_err(unavailable)?
+            .map(|row| entry_of(&row))
+            .transpose()
+            .map(|close| close.as_ref().and_then(crate::journal::closes))
+    }
+
+    /// Of the accounts `tx`'s database places in `partition` -- of `among`
+    /// alone where given -- those whose row is one it never let go (review
+    /// rows PR 1, R5 F5; M2 4.5: the source's close entry decides): the
+    /// account's last move in `partition` is its close there, so it left,
+    /// and no close toward `partition` held here still waits for its open.
+    /// `partition`'s entries are here whole: this database writes it, or a
+    /// move has just copied them. An account whose database failed to let
+    /// it go after its open keeps such a row; it names a partition of
+    /// another database's, and nothing reads it for the account's, until
+    /// that partition arrives here beside it.
+    pub(super) fn left_behind(
+        tx: &mut Transaction<'_>,
+        partition: &str,
+        among: Option<&[String]>,
+    ) -> Result<Vec<String>> {
+        let moves = tx
+            .query(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS} FROM book_entry
+                      WHERE kind = $2 AND account_id IN (
+                            SELECT a.account_id
+                              FROM book_account a
+                              JOIN book_entry e ON e.account_id = a.account_id
+                                               AND e.partition = a.partition AND e.kind = $2
+                             WHERE a.partition = $1
+                               AND ($3::text[] IS NULL OR a.account_id = ANY($3)))"
+                ),
+                &[&partition, &crate::journal::ACCOUNT_MOVED, &among],
+            )
+            .map_err(unavailable)?;
+        let mut by: std::collections::BTreeMap<String, Vec<crate::journal::Entry>> =
+            Default::default();
+        for row in &moves {
+            let entry = entry_of(row)?;
+            by.entry(entry.account_id.clone()).or_default().push(entry);
+        }
+        let left = |moves: &[crate::journal::Entry]| {
+            let last = moves
+                .iter()
+                .filter(|entry| entry.partition == partition)
+                .max_by_key(|entry| entry.first_sequence);
+            let waits = moves.iter().any(|close| {
+                crate::journal::closes(close).as_deref() == Some(partition) && {
+                    let open = crate::moves::open_key(
+                        &close.account_id,
+                        &close.partition,
+                        close.first_sequence,
+                    );
+                    !moves.iter().any(|entry| entry.idempotency_key == open)
+                }
+            });
+            last.is_some_and(|entry| crate::journal::closes(entry).is_some()) && !waits
+        };
+        Ok(by
+            .into_iter()
+            .filter(|(_, moves)| left(moves))
+            .map(|(account, _)| account)
+            .collect())
+    }
+
+    /// The accounts `tx`'s database places in `partition`, in order, but
+    /// those that left it ([`Self::left_behind`], of `among` alone where
+    /// given): what a move of `partition` copies.
+    pub(super) fn placed_here(
+        tx: &mut Transaction<'_>,
+        partition: &str,
+        among: Option<&[String]>,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let left = Self::left_behind(tx, partition, among)?;
+        let placed = tx
+            .query(
+                "SELECT account_id FROM book_account
+                  WHERE partition = $1 AND NOT account_id = ANY($2) ORDER BY account_id",
+                &[&partition, &left],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        Ok((placed, left))
+    }
+
+    /// `partition` arriving in `tx`'s database, its entries copied and its
+    /// accounts `placed`: each row here that names it for an account that
+    /// left it is let go now, with what stands beside it, its entries kept
+    /// ([`Self::left_behind`]). Left, it would be the account's from the
+    /// moment the partition is written here: its writes taken in a
+    /// partition it closed in, and copied over its own when the partition
+    /// moves on.
+    pub(super) fn let_go_left(
+        tx: &mut Transaction<'_>,
+        partition: &str,
+        placed: &[String],
+    ) -> Result<Vec<String>> {
+        let others: Vec<String> = tx
+            .query(
+                "SELECT account_id FROM book_account
+                  WHERE partition = $1 AND NOT account_id = ANY($2)",
+                &[&partition, &placed],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        if others.is_empty() {
+            return Ok(others);
+        }
+        let left = Self::left_behind(tx, partition, Some(&others))?;
+        // Its row first, locked as it still names the partition: one an
+        // open is bringing in just then is that open's.
+        let gone: Vec<String> = tx
+            .query(
+                "DELETE FROM book_account WHERE partition = $1 AND account_id = ANY($2)
+                 RETURNING account_id",
+                &[&partition, &left],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        for table in ACCOUNT_TABLES
+            .iter()
+            .filter(|table| !["book_account", "book_entry"].contains(table))
+        {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE account_id = ANY($1)"),
+                &[&gone],
+            )
+            .map_err(unavailable)?;
+        }
+        Ok(gone)
+    }
+
+    /// `gone`, let go here as `partition` arrived ([`Self::let_go_left`]),
+    /// found nowhere by this store from now on, until looked up again.
+    pub(super) fn unplace(&self, partition: &str, gone: &[String]) {
+        if gone.is_empty() {
+            return;
+        }
+        let mut placed = self.placed.lock().expect("placements poisoned");
+        for account in gone {
+            placed.remove(account);
+        }
+        tracing::info!(
+            partition,
+            ?gone,
+            "a partition arrived beside rows of accounts that had left it: let go"
+        );
     }
 
     /// The partition the record holds `account_id` in, read on this
