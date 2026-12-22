@@ -1304,3 +1304,45 @@ fn a_bookings_allocation_with_the_record_silent_is_refused_never_placed_in_no_pa
         "refused, naming the control database: {answered}"
     );
 }
+
+/// Review rows PR 1 R4 F5 (M2 section 5 rule 8; T12): the other readers a
+/// booking is decided on -- each allocation account's marks, and a block's
+/// member orders, each read from its own account -- are refused while the
+/// record is silent for an account this member has not found yet, naming
+/// the control database, before the booking is decided. Before, each read's
+/// failure was taken for "no mark" or "no member": a booking decided with
+/// a mark or a member missing, refused finally ("the book holds no order"),
+/// or its error account read as not marked.
+#[test]
+fn a_bookings_marks_and_members_with_the_record_silent_are_refused_never_read_as_none() {
+    let book = placing("bor_marks_silent", true);
+    let account = account_for(&group_zeros());
+    let marks = format!(
+        "{:?}",
+        meridian_bor::booking_service::account_marks(book.spread.as_ref(), [account.clone()])
+    );
+    assert!(
+        marks.starts_with("Err(") && marks.contains(CONTROL_SILENT),
+        "marks refused, naming the control database: {marks}"
+    );
+    // A member order of the block, held in its account's partition in
+    // database 0; this member has not found the account.
+    let member = unique("ORD-member");
+    postgres::Client::connect(&book.urls[0], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO book_order (account_id, order_id, partition, sequence, state, \
+             instrument_id, side, sleeve, parent_order_id, record) \
+             VALUES ($1, $2, $3, 1, 1, 'INS-AAPL', 1, 'core', '', '\\x'::bytea)",
+            &[&account, &member, &group_zeros()],
+        )
+        .unwrap();
+    let views = format!(
+        "{:?}",
+        meridian_bor::booking_service::member_views(book.spread.as_ref(), &[member])
+    );
+    assert!(
+        views.starts_with("Err(") && views.contains(CONTROL_SILENT),
+        "members refused, naming the control database: {views}"
+    );
+}
