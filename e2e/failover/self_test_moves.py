@@ -127,7 +127,7 @@ class Recorded:
         self.db = sqlite3.connect(":memory:")
         self.asked, self.printed, self.record = [], [], True
         self.closes, self.opens = {("bor", "P0", 96): 5}, {}
-        self.second = None
+        self.second, self.logs, self.running = None, ([], []), []
         for table in self.LOGS.values():
             self.db.execute(f"create table {table} (partition text, sequence integer, epoch integer)")
         for store in (*self.LOGS, "lake", "book"):
@@ -229,7 +229,8 @@ class Recorded:
         said = Checks()
         with mock.patch.object(run, "psql", self.psql), mock.patch.object(run, "properties_broken", lambda _: None), \
                 mock.patch.object(run, "takeovers_then_seats", lambda: ({}, None)), \
-                mock.patch.object(run, "closes_said", lambda: (self.closes, self.opens)), \
+                mock.patch.object(run, "closes_said", lambda: (self.closes, self.opens, *self.logs)), \
+                mock.patch.object(run, "movers_running", lambda moves: self.running), \
                 mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")] + (
                     [(1, "db-1")] if self.second and store in ("book", "lake") else [])), \
                 mock.patch("builtins.print", lambda line, **_: self.printed.append(line)):
@@ -308,6 +309,24 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         for opened in (5, 9):
             self.kept.opens["bor", "P0", 96] = opened
             self.assertEqual(self.kept.broken(), "")
+
+    def test_a_live_pods_unread_log_is_a_fault_of_its_own(self):
+        self.kept.logs = ["bor-0 runs, ready, and its log could not be read: timed out"], ["bor-1's log: gone"]
+        self.assertEqual(self.kept.broken(), "the moves' closes: bor-0 runs, ready, and its log could not be read: timed out")
+        self.assertIn("      properties after two groups rolled: not judged: the moves' closes: bor-1's log: gone",
+                      self.kept.printed)
+
+    def test_no_close_judged_at_all_with_the_mover_still_running_is_a_fault(self):
+        self.kept.closes = {}
+        self.assertEqual(self.kept.broken(), "", "its mover was replaced")
+        self.assertIn("      properties after two groups rolled: not judged: the moves' closes: none of 1 move(s)' is known, "
+                      "and no mover runs still", self.kept.printed)
+        self.kept.running = [("bor", "P0", 96, "bor-0")]
+        self.assertEqual(self.kept.broken(), "the moves' closes: none of 1 move(s)' is judged, and bor-0, which moved "
+                                             "bor's P0 at epoch 96, runs still")
+        self.kept.closes = {("lake", "drive", 98): 3}
+        self.kept.moved("lake/drive", "0/0@92", "1/0", 98)
+        self.assertEqual(self.kept.broken(), "", "one is judged: the other is said")
 
     def test_where_no_mover_says_the_close_its_target_is_no_judge_of_itself(self):
         self.kept.closes, self.kept.opens = {}, {("bor", "P0", 96): 5}
@@ -538,17 +557,86 @@ class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
     SPLIT = ('INFO meridian_lake::service: a range was split: its children number on from its close '
              'parent="drive-data:drive" closing_sequence=800')
 
-    def said(self, logs):
-        """`closes_said` over pods' `{(component, previous): lines}`."""
+    @staticmethod
+    def pod(component, restarts=0, ready=True, uid="1", began="2026-12-22T03:00:00Z", going=False):
+        return {"metadata": {"name": f"{component}-pod", "uid": uid, "labels": {"meridian.dev/component": component},
+                             **({"deletionTimestamp": began} if going else {})},
+                "spec": {"containers": [{"name": component}]},
+                "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": str(ready)}], "containerStatuses": [
+                    {"name": component, "restartCount": restarts, "state": {"running": {"startedAt": began}}}]}}
+
+    def read(self, logs, refused=(), pods=None, again=None, kept=None):
+        """`closes_said` over pods' `{(component, previous): lines}`, those
+        `refused` not answered; `again` the pods as listed a second time,
+        `kept` what the run read before."""
         def kubectl(*args, **_):
-            component = args[1].removesuffix("-pod")
-            lines = logs.get((component, "--previous" in args), [])
-            return types.SimpleNamespace(stdout="\n".join(lines).encode())
-        listed = {"items": [{"metadata": {"name": f"{component}-pod", "labels": {"meridian.dev/component": component}},
-                             "spec": {"containers": [{"name": component}]}} for component in sorted({c for c, _ in logs})]}
-        with mock.patch.object(run, "out", lambda *_, **__: json.dumps(listed)), \
-                mock.patch.object(run, "kubectl", kubectl):
+            asked = args[1].removesuffix("-pod"), "--previous" in args
+            return types.SimpleNamespace(stdout="\n".join(logs.get(asked, [])).encode(), returncode=int(asked in refused),
+                                         stderr=b"the kubelet did not answer")
+        pods = pods or [self.pod(component, int((component, True) in {*logs, *refused}))
+                        for component in sorted({c for c, _ in (*logs, *refused)})]
+        lists = iter([pods, pods if again is None else again])
+        with mock.patch.object(run, "out", lambda *_, **__: json.dumps({"items": next(lists)})), \
+                mock.patch.object(run, "kubectl", kubectl), \
+                mock.patch.object(run, "MOVES_SAID", {"closes": {}, "opens": {}} if kept is None else kept):
             return run.closes_said()
+
+    def said(self, logs):
+        closes, opens, unread, gone = self.read(logs)
+        self.assertEqual((unread, gone), ([], []))
+        return closes, opens
+
+    def test_a_close_read_once_is_kept_for_the_run(self):
+        """The review of 2026-12-22, D: a mover's close went with its pod."""
+        kept = {"closes": {}, "opens": {}}
+        self.read({("bor", False): [self.MOVED]}, kept=kept)
+        self.assertEqual(self.read({("bor", False): []}, kept=kept)[0], {("bor", "P0", 58): 12102})
+
+    def test_the_logs_are_read_before_an_upgrade_replaces_their_pods(self):
+        order = []
+        with mock.patch.object(run, "closes_said", lambda: order.append("read") or ({}, {}, [], [])), \
+                mock.patch.object(run, "pins_held", lambda *_, **__: order.append("upgraded")), \
+                mock.patch.object(run, "helm_takes_counts", lambda: []):
+            run.upgrade("bor.writerGroups=2")
+        self.assertEqual(order, ["read", "upgraded"])
+
+        def refused():
+            raise SystemExit("no answer")
+        with mock.patch.object(run, "closes_said", refused), mock.patch.object(run, "pins_held", lambda *_, **__: "upgraded"), \
+                mock.patch.object(run, "helm_takes_counts", lambda: []), mock.patch("builtins.print") as printed:
+            self.assertEqual(run.upgrade("bor.writerGroups=2"), "upgraded")
+        self.assertIn("no answer", str(printed.call_args_list))
+
+    def test_a_live_pod_whose_log_does_not_read_is_named(self):
+        refused = {("bor", False)}
+        self.assertEqual(self.read({}, refused)[2:],
+                         (["bor-pod runs, ready, and its log could not be read: the kubelet did not answer"], []))
+        for what, given in {"gone since": dict(again=[]), "replaced since": dict(again=[self.pod("bor", uid="2")]),
+                            "not ready": dict(pods=[self.pod("bor", ready=False)]),
+                            "going": dict(pods=[self.pod("bor", going=True)])}.items():
+            _, _, unread, gone = self.read({}, refused, **given)
+            self.assertEqual(unread, [], what)
+            self.assertEqual(gone, ["bor-pod's log: the kubelet did not answer"], what)
+
+    def test_a_run_befores_log_that_does_not_read_is_said_alone(self):
+        _, _, unread, gone = self.read({}, {("bor", True)})
+        self.assertEqual((unread, gone), ([], ["bor-pod's log of its run before: the kubelet did not answer"]))
+
+    def test_a_mover_runs_still_where_its_container_began_before_its_switch(self):
+        """The mover is the holder of its store's group-0 seat: the member
+        of the last such takeover before the switch."""
+        def psql(sql, **_):
+            if "assignment:" in sql:
+                return "96|1797911370.5|bor/P0"
+            return "5|bor-pod" if "from book_writer_took_over" in sql else ""
+        feed = [("bor", 0, 1, 5, False), ("bor", 1, 1, 7, False), ("bor", 0, 1, 97, False)]
+        for began, going, want in (("2026-12-22T03:00:00Z", False, [("bor", "P0", 96, "bor-pod")]),
+                                   ("2026-12-22T04:00:00Z", False, []), ("2026-12-22T03:00:00Z", True, [])):
+            pods = {"items": [self.pod("bor", began=began, going=going)]}
+            with mock.patch.object(run, "psql", psql), mock.patch.object(run, "seat_feed", lambda: feed), \
+                    mock.patch.object(run, "out", lambda *_, **__: json.dumps(pods)):
+                self.assertEqual(run.movers_running({("bor", "P0", 96)}), want)
+                self.assertEqual(run.movers_running({("bor", "P1", 98)}), [])
 
     def test_each_line_that_says_a_close_is_read(self):
         self.assertEqual(self.said({("bor", False): [self.MOVED, "a line of nothing"], ("bor-group-1", True): [self.FINISHED],

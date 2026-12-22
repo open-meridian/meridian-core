@@ -3760,6 +3760,12 @@ def upgrade(*sets):
     Helm 4 the chart's own counts taken back (--force-conflicts). CI runs it
     on Helm 4.2.3, the newest the CLI meets and the stricter (ci.yaml)."""
     values = [arg for value in sets for arg in ("--set", value)]
+    # The closes the members' logs say, before it replaces their pods.
+    try:
+        for said in sum(closes_said()[2:], []):
+            print(f"      before the upgrade: the moves' closes not read: {said}", flush=True)
+    except (Exception, SystemExit) as failed:
+        print(f"      before the upgrade: the moves' closes not read: {failed}", flush=True)
     # The pin is this run's, not the chart's: Helm puts the chart's spread
     # back on the sets it pinned (Helm 3 merges it in, Helm 4 applies it),
     # the zones' node affinity beside the pin's selector of the server node,
@@ -5673,9 +5679,22 @@ def properties(s, after):
     for said in unjudged:
         print(f"      properties after {after}: not judged: {said}", flush=True)
     given, split_from = items_moved(), {name: held["parent"] for name, held in ranges.items()}
-    closes, opens = closes_said() if given else ({}, {})
+    closes, opens, unread, gone = closes_said() if given else ({}, {}, [], [])
+    broken += [f"the moves' closes: {said}" for said in unread]
+    for said in gone:
+        print(f"      properties after {after}: not judged: the moves' closes: {said}", flush=True)
     closes = {**let_go_closes(moved, {RECORD_STORE.get(store, store): pods for store, pods in several.items()}), **closes}
     broken += [f"{'book' if store == 'bor' else store}: {said}" for store, said in opened_below(closes, opens)]
+    moves = {(store, item, token) for token, items in given.items() for store, item in items}
+    if moves and not moves & set(closes):
+        # Not one close known: said of each below, and a fault where a mover
+        # is there to say its own.
+        still = movers_running(moves)
+        broken += [f"the moves' closes: none of {len(moves)} move(s)' is judged, and {pod}, which moved {store}'s {item} "
+                   f"at epoch {token}, runs still" for store, item, token, pod in still[:1]]
+        if not still:
+            print(f"      properties after {after}: not judged: the moves' closes: none of {len(moves)} move(s)' is known, "
+                  f"and no mover runs still", flush=True)
     # And after them, each database's own takeovers.
     recorded = {store: {d: {int(epoch) for epoch in psql(f"select distinct epoch from {store}_writer_took_over",
                                                          **({"pod": pod} if d else {})).splitlines()}
@@ -5751,29 +5770,84 @@ CLOSED_WORDS = ("a partition moved to another writer group", "a range moved to a
 OPENED_WORDS = "a partition moved into this writer group is opened by its writer from the record"
 
 
+# What the members' logs said of the run's moves, by `closes_said`: kept once
+# read, for the whole run, as a log goes with its pod.
+MOVES_SAID = {"closes": {}, "opens": {}}
+
+
 def closes_said():
     """The sequence each move's source closed at, as its mover said it, and
     the one its target opened it at, as that writer said it (M2 4.2 steps 2
-    and 5): `(closes, opens)`, each `{(store, item, epoch): sequence}`, the
-    epoch the token its switch gave. Read from the logs of the stores that
-    move items, each container's and its previous one's: no row keeps a
+    and 5): `(closes, opens, unread, gone)`, the first two each
+    `{(store, item, epoch): sequence}`, the epoch the token its switch gave.
+    Read from the logs of the stores that
+    move items, each container's and its previous one's, and kept for the
+    run (MOVES_SAID): no row keeps a
     close once the item is open again. The mover's line alone is the close:
     a target that lost the source's last says a lower one, and would be
     judged by it (the review of 2026-12-22, B). The least said at a token is
     its move's: a later move that was undone lets the item go again, further
-    on, and leaves its token. A move whose mover's logs are all gone has no
-    close."""
-    closes, opens = {}, {}
-    listed = json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
+    on, and leaves its token.
+
+    `unread` names each pod that runs, ready and not going, before the read
+    and after it, whose log was not answered; `gone` every other log that was
+    not: a pod's that is going or not ready, and a container's run before."""
+    def listed():
+        return json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
+
+    def live(pod, pods):
+        return any(p["metadata"].get("uid") == pod["metadata"].get("uid") and rollout.pod_ready(p)
+                   for p in rollout.staying(pods))
+    pods, missed, gone = listed(), [], []
     for store in (RECORD_STORE.get(store, store) for store in MOVES_ITEMS):
-        for pod in listed:
+        for pod in pods:
             if not pod["metadata"].get("labels", {}).get("meridian.dev/component", "").startswith(store):
                 continue
-            for container, previous in itertools.product(pod["spec"]["containers"], ((), ("--previous",))):
-                said = kubectl("logs", pod["metadata"]["name"], "-c", container["name"], "--tail=-1", *previous,
-                               check=False, quiet=True).stdout.decode(errors="replace")
-                closes_in(store, said, closes, opens)
-    return closes, opens
+            name = pod["metadata"]["name"]
+            for container in pod.get("status", {}).get("containerStatuses", []):
+                for previous in ((), ("--previous",)) if container.get("restartCount") else ((),):
+                    said = kubectl("logs", name, "-c", container["name"], "--tail=-1", *previous,
+                                   check=False, quiet=True)
+                    closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID["closes"], MOVES_SAID["opens"])
+                    if said.returncode != 0:
+                        why = said.stderr.decode(errors="replace").strip()[-200:] or "nothing said"
+                        (gone if previous or not live(pod, pods) else missed).append(
+                            (pod, name, f"{name}'s log{' of its run before' if previous else ''}: {why}", why))
+    after = listed() if missed else []
+    unread = [f"{name} runs, ready, and its log could not be read: {why}" for pod, name, _, why in missed if live(pod, after)]
+    gone += [each for each in missed if not live(each[0], after)]
+    return dict(MOVES_SAID["closes"]), dict(MOVES_SAID["opens"]), unread, [line for _, _, line, _ in gone]
+
+
+def movers_running(moves):
+    """Those of `moves`, `(store, item, token)` each, whose mover still runs
+    in the container that made the switch: `(store, item, token, pod)`. A
+    move is made only by the holder of its store's group-0 seat, so its
+    mover is the member of the last takeover at one of that seat's epochs
+    below the token the switch minted; its container began before the
+    switch, by the record's `at`."""
+    at = {}
+    for row in psql("select substring(became from '@([0-9]+)$') || '|' || extract(epoch from at) || '|' || substr(what, 12) "
+                    "from ownership_change where cause = 'PartitionMoved' and what like 'assignment:%'").splitlines():
+        token, when, what = row.split("|", 2)
+        store, _, item = what.partition("/")
+        at[store, item, int(token)] = float(when)
+    seats, members, running = seat_feed() or [], {}, []
+    began = {pod["metadata"]["name"]: [(c.get("state", {}).get("running") or {}).get("startedAt")
+                                       for c in pod.get("status", {}).get("containerStatuses", [])]
+             for pod in rollout.staying(json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}",
+                                                       "-o", "json"))["items"])}
+    for store in {store for store, _, _ in moves}:
+        named = next((name for name, component in RECORD_STORE.items() if component == store), store)
+        members[store] = dict(row.split("|", 1) for row in psql(
+            f"select epoch || '|' || member from {named}_writer_took_over").splitlines())
+    for move in sorted(moves):
+        store, item, token = move
+        held = max((epoch for of, group, _, epoch, _ in seats if (of, group) == (store, 0) and epoch < token), default=None)
+        pod = members[store].get(str(held))
+        if move in at and began.get(pod) and all(start and rollout.stamp_s(start) < at[move] for start in began[pod]):
+            running.append((*move, pod))
+    return running
 
 
 def closes_in(store, said, closes, opens):
