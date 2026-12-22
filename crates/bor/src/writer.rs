@@ -421,6 +421,10 @@ impl Store for Writer {
         self.inner.partition_of(account_id)
     }
 
+    fn partition_now(&self, account_id: &str) -> Result<Option<String>> {
+        self.inner.partition_now(account_id)
+    }
+
     fn journal(&self, account_id: &str) -> Result<Vec<Entry>> {
         self.inner.journal(account_id)
     }

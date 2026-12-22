@@ -279,7 +279,8 @@ services:
       # No ownership record is named here, to the conductor or any store: a
       # member told one takes its seat through it, and the conductor, the
       # raiser, would need a generation floor, which compose has no API
-      # server for (DL 2026-12-21). Every member adopts its epoch.
+      # server for (DL 2026-12-21). Every member adopts its epoch. A compose
+      # database made before this needs `docker compose down -v` once.
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
       MERIDIAN_PLATFORM_ADDRESS: ${MERIDIAN_PLATFORM_ADDRESS:-http://site:8000}

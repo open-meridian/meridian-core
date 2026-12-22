@@ -2856,6 +2856,7 @@ async fn a_taker_whose_seat_take_is_refused_gives_its_lease_back() {
                 the record's count is 1 (shape 3)"
             .into(),
         refused: true,
+        another: false,
     };
     given_back_where_refused(Some(&elector), "lake", &refused).await;
     assert_eq!(
@@ -2879,6 +2880,7 @@ async fn a_taker_that_did_not_reach_the_record_keeps_its_lease() {
         let not = NotSeated {
             words: failed.into(),
             refused: false,
+            another: false,
         };
         given_back_where_refused(Some(&elector), "lake", &not).await;
         assert_eq!(api.holder(), "bor-a_1", "{failed}");
@@ -2901,6 +2903,7 @@ async fn a_taker_whose_login_may_not_call_the_take_keeps_its_lease() {
                 permission denied for function ownership_take_seat"
             .into(),
         refused: false,
+        another: false,
     };
     given_back_where_refused(Some(&elector), "lake", &not).await;
     assert_eq!(api.holder(), "bor-a_1", "{not:?}");

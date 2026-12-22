@@ -1264,8 +1264,12 @@ impl Holding {
 
     /// `by` seated at this writer's start, it holding no lease: the take
     /// tried at once and again every [`crate::WAIT_AGAIN_AFTER`] while it
-    /// is refused or not settled, saying why; None where `told` says to
-    /// stop first.
+    /// is refused for what time settles -- no raise named, the record
+    /// silent, its shape or seed not there yet -- or its read-back is not
+    /// settled, saying why; None where `told` says to stop first. Where
+    /// another member took the seat, refused, final for this process: it
+    /// stops, and its next start takes the seat (M2 I5, as ruled
+    /// 2026-12-20: the newer start deposes the older one).
     fn seated_at_start<R>(
         &self,
         by: meridian_changes::TookOver,
@@ -1282,7 +1286,17 @@ impl Holding {
             Some(told),
             || {
                 self.seated_once_reached(by.clone(), &mut *reach)
-                    .map_err(|not| crate::Wait::NotYet(not.words))
+                    .map_err(|not| {
+                        if not.another {
+                            crate::Wait::Refused(format!(
+                                "{}; it stops, deposed: a writer with no lease takes its seat \
+                                 again only at its next start (M2 I5)",
+                                not.words
+                            ))
+                        } else {
+                            crate::Wait::NotYet(not.words)
+                        }
+                    })
             },
         )?;
         if seated.is_none() || *told.borrow() {
@@ -1357,6 +1371,7 @@ impl Holding {
                 seats.seat().writer_group
             ),
             refused: not.refused(),
+            another: not.another_took(),
         })?;
         let token = taken.token;
         tracing::info!(
@@ -1645,6 +1660,9 @@ impl Holding {
 pub(crate) struct NotSeated {
     pub(crate) words: String,
     pub(crate) refused: bool,
+    /// Another member took the seat since this take read it
+    /// ([`meridian_changes::seat::NotTaken::AnotherTook`]).
+    pub(crate) another: bool,
 }
 
 impl NotSeated {
@@ -1653,6 +1671,7 @@ impl NotSeated {
         Self {
             words,
             refused: false,
+            another: false,
         }
     }
 }

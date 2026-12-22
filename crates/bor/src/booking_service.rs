@@ -276,25 +276,26 @@ const NOTHING_OWED: &str = "the child entry was made already";
 /// lock (step 3d; section 6.3): in every profile (M8 4.2, K7), so a leg to
 /// another account balances through `~clearing/<partition>` -- with one
 /// partition, that partition's own -- and the booking posts once each child
-/// is journalled. Never `None`.
+/// is journalled. Never `None`. Refused where the ownership record does
+/// not answer for an account not found yet: never taken for "not placed"
+/// (M2 section 5 rule 8).
 pub fn clearing_partitions(
     store: &dyn Store,
     accounts: impl IntoIterator<Item = String>,
-) -> Option<BTreeMap<String, String>> {
+) -> crate::store::Result<Option<BTreeMap<String, String>>> {
     let accounts: Vec<String> = accounts.into_iter().collect();
     #[cfg(test)]
     if crate::conservation::before_clearing(&accounts) {
-        return None;
+        return Ok(None);
     }
-    Some(
-        accounts
-            .into_iter()
-            .map(|account| {
-                let partition = store.partition_of(&account).unwrap_or_default();
-                (account, partition)
-            })
-            .collect(),
-    )
+    accounts
+        .into_iter()
+        .map(|account| {
+            let partition = store.partition_now(&account)?.unwrap_or_default();
+            Ok((account, partition))
+        })
+        .collect::<crate::store::Result<_>>()
+        .map(Some)
 }
 
 /// The idempotency key of a booking's post (step 3d; ruled 2026-11-13):
@@ -917,7 +918,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             ctx.account_marks =
                 account_marks(store.as_ref(), allocation_accounts(&request.allocations));
             ctx.clearing =
-                clearing_partitions(store.as_ref(), allocation_accounts(&request.allocations));
+                clearing_partitions(store.as_ref(), allocation_accounts(&request.allocations))
+                    .map_err(|failed| failed.on_the_bus())?;
             let members = block_members(store.as_ref(), &account, &request.order_id);
             ctx.members = member_views(store.as_ref(), &members);
             order_records(&bus2, store.as_ref(), &account, &request.order_id, &mut ctx);
@@ -1018,7 +1020,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             ctx.account_marks =
                 account_marks(store.as_ref(), allocation_accounts(&request.allocations));
             ctx.clearing =
-                clearing_partitions(store.as_ref(), allocation_accounts(&request.allocations));
+                clearing_partitions(store.as_ref(), allocation_accounts(&request.allocations))
+                    .map_err(|failed| failed.on_the_bus())?;
             // A block's members, read from their own accounts, as its booking
             // read them: a replace allocates to the same instructed accounts.
             let order_id = booking_order(store.as_ref(), &account, &request.booking_id);
