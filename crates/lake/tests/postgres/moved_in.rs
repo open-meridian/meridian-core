@@ -1,6 +1,7 @@
 //! Rows PR 1, review R3: a range moved into a writer group through the
 //! ownership record, as its target writer learns it and as its open
-//! leaves it (M2 2.3, 3.3, 4.2 step 5; DL 2026-12-20, ruling A).
+//! leaves it (M2 2.3, 3.3, 4.2 step 5; DL 2026-12-20, ruling A); and a
+//! split's child, which the record places nowhere and no move takes.
 
 use super::moves::{mover_of, now, opener, range_row, record_of};
 use super::seats::token;
@@ -304,5 +305,110 @@ fn an_open_under_a_token_done_already_answers_done_and_never_takes_the_head_back
         (tip.head, tip.let_go, tip.epoch),
         (written, false, 41),
         "the head is never taken back to its close"
+    );
+}
+
+/// How many rows the record's changes, `child`'s item in it and the lake's
+/// control log hold: what an act that writes nothing leaves as they were.
+fn written_down(record: &Scratch, url: &Scratch, child: &str) -> (i64, i64, i64) {
+    let one = |url: &Scratch, sql: &str, given: &[&(dyn postgres::types::ToSql + Sync)]| -> i64 {
+        postgres::Client::connect(url, postgres::NoTls)
+            .unwrap()
+            .query_one(sql, given)
+            .unwrap()
+            .get(0)
+    };
+    (
+        one(record, "SELECT count(*) FROM ownership_change", &[]),
+        one(
+            record,
+            "SELECT count(*) FROM ownership_assignment WHERE store = 'lake' AND item = $1",
+            &[&child],
+        ),
+        one(url, "SELECT count(*) FROM lake_control_change", &[]),
+    )
+}
+
+/// A split writes its children in the lake alone, so the ownership record
+/// holds no row of either, and a child's move is refused by name, nothing
+/// written: not in the record, not in the lake's control log, not on the
+/// child's row. The child is served on by its parent's group. Rows PR 1b
+/// has the split write the children's rows and inverts this test: the
+/// same move is then made.
+#[test]
+fn a_splits_child_holds_no_row_in_the_record_and_its_move_is_refused_by_name_and_it_is_served_on() {
+    let (url, zero, _one) = two_groups("lake-split-child");
+    let dataset = written_by(&zero, 0, "splitchild");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_split_child_record", &dataset, 2, (0, 0));
+    let seat = seated(&zero, &record, 0, "lake-0");
+    let split = zero
+        .split_partition(&dataset, "admin-1", "two halves", 1_100)
+        .expect("split");
+    zero.read_owners().unwrap();
+    let mover = mover(&zero, &record, seat);
+    let subjects = halves_of("splitchild");
+    for (child, subject) in split.children.iter().zip([subjects.0, subjects.1]) {
+        zero.record(
+            &dataset,
+            vec![trade(&dataset, &format!("{subject}-0"), &subject, 20)],
+            2_000,
+        )
+        .expect("the child is written after the split");
+        let before = (
+            written_down(&record, &url, child),
+            range_row(&url, child),
+            zero.range_tip(child).unwrap().expect("the child's row"),
+        );
+        assert_eq!(before.0 .1, 0, "the record holds no row of {child}");
+        let refused = mover
+            .run(child, 1, &Asked::default())
+            .expect_err("a child the record does not place is not moved")
+            .to_string();
+        assert!(
+            refused.contains(&format!(
+                "the ownership record holds no row for {child}: a move is made only of a range \
+                 the record places"
+            )),
+            "{refused}"
+        );
+        let after = (
+            written_down(&record, &url, child),
+            range_row(&url, child),
+            zero.range_tip(child).unwrap().expect("the child's row"),
+        );
+        assert_eq!(after, before, "nothing written of {child}'s move");
+        zero.record(
+            &dataset,
+            vec![trade(&dataset, &format!("{subject}-1"), &subject, 30)],
+            3_000,
+        )
+        .expect("the child is written on after the refusal");
+        assert_eq!(
+            zero.range_tip(child)
+                .unwrap()
+                .expect("the child's row")
+                .head,
+            before.2.head + 1,
+            "{child} took the write"
+        );
+        let read = zero
+            .read(&Query {
+                datasets: vec![dataset.clone()],
+                data_type: DataType::Trade,
+                subjects: vec![subject],
+                kinds: vec![],
+                interval_ns: 0,
+                when: When::Latest { at_ns: 0 },
+                as_of_ns: 0,
+                published_as_of_ns: 0,
+                latest_only: false,
+            })
+            .unwrap();
+        assert_eq!(read.len(), 2, "{child}'s rows are read: {read:?}");
+    }
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "the writer was told a newer writer holds a child"
     );
 }
