@@ -1365,6 +1365,7 @@ from self_test_moves import (  # noqa: E402,F401
     ALogCorruptedOnPurposeIsLeftOutAlone,
     AMovesCloseIsWhatItsMembersSaid,
     TakeoversAreOrderedByWhatTheirStampsShow,
+    TheRebalanceClassMovesTheDriversDatasetWhole,
 )
 
 

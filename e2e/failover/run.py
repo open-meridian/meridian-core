@@ -8212,45 +8212,43 @@ def rebalance(s):
 
 def moves(s, dash):
     dataset = "drive-data:drive"
-    # The driver's dataset halved, its rows (one instrument's) in one half:
-    # that half is what moves under load.
-    answer = dash.call("dashboard__split_partition", {"partition": dataset, "note": "rebalance: halves to move"})
-    s.check(answer.get("outcome") == "made", f"rebalance: {dataset} split by dashboard__split_partition ({answer})")
-    halves = [f"{dataset}/0000-7fff", f"{dataset}/8000-ffff"]
-    loaded = ""
-
-    def newest_half():
-        nonlocal loaded
-        loaded = psql(f"select partition from lake_row where dataset = '{dataset}' and partition is not null "
-                      "order by sequence desc limit 1")
-        return loaded in halves
-    s.check(happens(newest_half, 120), f"rebalance: the driver writes into a half ({loaded})")
-    if loaded not in halves:
+    # INTERIM(v32): the rebalance class splits no range and moves the driver's dataset whole, as the ownership record holds no row of a split's child and refuses its move by name, until rows PR 1b has the split write its children's rows and the class halves the dataset and moves the driver's half again
+    since_ns = time.time_ns()
+    whole = happens(lambda: int(psql(
+        f"select count(*) from lake_row where dataset = '{dataset}' and coalesce(partition, dataset) = '{dataset}' "
+        f"and recorded_at_ns >= {since_ns}") or 0) > 0, 120)
+    s.check(whole, f"rebalance: the driver writes into its dataset, held whole ({dataset})")
+    if not whole:
         return
     accounts = [a for a in DRIVER_ACCOUNTS if psql(
         f"select partition from book_account where account_id = '{a}'") == "P0"]
     owners = {p: str(book_owner(p)) for p in book_partitions()}
-    # Within one database: the driver's half and the book's P0 to the other
-    # group; an account to a partition of the group P0 left.
-    half_from = lake_owner(loaded)
+    # Within one database: the driver's dataset (group 1's by rendezvous) and
+    # the book's P0 to the other group; an account to a partition of the group
+    # P0 left; and the dataset back, for the databases' count to move home:
+    # in tolerant group 1 holds no other lake range.
+    held_by = lake_owner(dataset)
     p0_from = int(owners.get("P0", "-1"))
-    s.check(half_from in (0, 1) and p0_from in (0, 1),
-            f"rebalance: the driver's half and P0 each held by a group ({half_from} and {p0_from})")
-    if half_from not in (0, 1) or p0_from not in (0, 1) or len(accounts) < 2:
+    s.check(held_by == 1 and p0_from in (0, 1),
+            f"rebalance: the driver's dataset held by group 1 and P0 by a group ({held_by} and {p0_from})")
+    if held_by != 1 or p0_from not in (0, 1) or len(accounts) < 2:
         return
     phase = len(WINDOWS)
     restarts_before = writers_restarts()
-    a_move(s, dash, "lake", "range", loaded, 1 - half_from, (0, 0))
+    away = a_move(s, dash, "lake", "range", dataset, 0, (0, 0))
     a_move(s, dash, "book", "partition", "P0", 1 - p0_from, (0, 0), by_dialog=True)
     others = sorted(p for p, g in owners.items() if p != "P0" and int(g) == p0_from) or \
         sorted(p for p in owners if p != "P0")
     a_move(s, dash, "book", "account", accounts[0], others[0], (0, 0))
+    if away:
+        a_move(s, dash, "lake", "range", dataset, 1, (0, 0))
     refused_between(s, "within one database", WINDOWS[phase:])
     none_restarted(s, "within one database", restarts_before)
     # Across two databases: each store's second database brought by an
     # upgrade, group 1 writing to it; its partitions moved there by the
-    # count's change; then the driver's half, P0 and an account moved from
-    # group 0's database to group 1's.
+    # count's change, the driver's dataset among them; then that dataset
+    # moved to group 0's database, and it, P0 and an account from group 0's
+    # database to group 1's.
     upgraded = upgrade_kept("lake.databases=2", "bor.databases=2")
     s.check(upgraded.returncode == 0, "rebalance: the lake and the book at two databases")
     if upgraded.returncode != 0:
@@ -8303,11 +8301,11 @@ def moves(s, dash):
     in_one = happens(lambda: int(psql("select count(*) from book_entry where account_id <> '~control'",
                                       pod=database_pod("bor", 1)) or 0) > 0, 300, every=5)
     s.check(in_one, "rebalance: group 1's book partitions moved to database 1 by the count's change")
-    # A range is home once its row is in database 1, named group 1's: the
-    # driver's rows are in a half group 0 holds by then, and group 1's
-    # other half holds none to count (CI 43626539705).
+    # The driver's dataset is home once its row in database 1 is group 1's
+    # and open: let go, it is still owed its open.
     lake_in_one = happens(lambda: int(psql(
-        "select count(*) from lake_partition where writer_group = 1 and closed_at is null",
+        f"select count(*) from lake_partition where dataset = '{dataset}' and writer_group = 1 "
+        f"and closed_at is null and state <> '{LET_GO}'",
         pod=database_pod("lake", 1)) or 0) > 0, 300, every=5)
     s.check(lake_in_one, "rebalance: group 1's lake ranges moved to database 1 by the count's change")
     # Written where each head is until moved home (ruled 2026-11-14): from
@@ -8325,10 +8323,12 @@ def moves(s, dash):
         a_move(s, dash, "book", "account", held[0], ones[0], (0, 1))
     else:
         s.check(False, f"rebalance: an account in group 0's database to move ({held}, {ones})")
-    if lake_owner(loaded) == 0:
-        a_move(s, dash, "lake", "range", loaded, 1, (0, 1))
+    if lake_in_one:
+        a_move(s, dash, "lake", "range", dataset, 0, (1, 0))
+    if lake_owner(dataset) == 0:
+        a_move(s, dash, "lake", "range", dataset, 1, (0, 1))
     else:
-        s.check(False, f"rebalance: the driver's half in group 0's database to move ({lake_owner(loaded)})")
+        s.check(False, f"rebalance: the driver's dataset in group 0's database to move ({lake_owner(dataset)})")
     moved_p0 = "P0" in zeros and a_move(s, dash, "book", "partition", "P0", 1, (0, 1))
     if "P0" not in zeros:
         s.check(False, f"rebalance: P0 in group 0's database to move ({owners})")
@@ -8337,8 +8337,8 @@ def moves(s, dash):
     # The aborts, from group 1's database back towards group 0's: the
     # lake's range by an injected digest mismatch, the book's P0 by an
     # injected lag (the gate held shut for moves.switchSeconds).
-    if lake_owner(loaded) == 1:
-        an_abort(s, dash, "lake", loaded, 0, "digest")
+    if lake_owner(dataset) == 1:
+        an_abort(s, dash, "lake", dataset, 0, "digest")
     if moved_p0:
         an_abort(s, dash, "bor", "P0", 0, "lag")
 
