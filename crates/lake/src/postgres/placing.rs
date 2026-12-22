@@ -141,6 +141,11 @@ impl PostgresStore {
     ///   never steps down (M2 6.1, "commits and reads go on under the
     ///   tokens members hold"; 4.1; section 5 rule 8; T12).
     ///
+    /// The record's row for it is its own, else that of the nearest range it
+    /// was split from ([`crate::range::lineage`]): a split writes no row of
+    /// its children's, which stay with their parent's group under the token
+    /// its head was at, until a move makes one of them a row (section 6.1).
+    ///
     /// The book's writer learns the same way.
     pub(super) fn learn_from_record(&self, item: &str) -> Result<()> {
         let Some(placing) = self.placing.get() else {
@@ -154,11 +159,18 @@ impl PostgresStore {
         };
         let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
         let mine = self.groups.mine();
-        let held = Item {
-            store: LAKE.into(),
-            item: item.to_string(),
-        };
-        let Some(row) = assignment::now(&mut client, &held).map_err(unread)? else {
+        let mut row = None;
+        for item in crate::range::lineage(item) {
+            let held = Item {
+                store: LAKE.into(),
+                item,
+            };
+            row = assignment::now(&mut client, &held).map_err(unread)?;
+            if row.is_some() {
+                break;
+            }
+        }
+        let Some(row) = row else {
             return Ok(());
         };
         if row.moving_to.is_some()
@@ -184,6 +196,26 @@ impl PostgresStore {
             self.groups.assign(item, Some(mine));
         }
         Ok(())
+    }
+
+    /// The `children` of `parent`'s split held as it is: named to its group
+    /// `named` (section 6.1), and at the token learnt for it where that is
+    /// above the seat's, which each child's head was made at. The record
+    /// holds no row of a child ([`Self::learn_from_record`]).
+    pub(super) fn held_as_their_parent(
+        &self,
+        parent: &str,
+        children: &[String],
+        named: Option<u32>,
+    ) {
+        let token = self.fence.token_of(parent);
+        for child in children {
+            self.groups.assign(child, named);
+            if token > self.fence.token() {
+                let database = self.fence.placed_in(parent);
+                self.fence.learn(child, token, database);
+            }
+        }
     }
 
     /// `dataset` placed: its row as the record holds it where there is one,

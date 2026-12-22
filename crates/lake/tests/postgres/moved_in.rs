@@ -306,3 +306,77 @@ fn an_open_under_a_token_done_already_answers_done_and_never_takes_the_head_back
         "the head is never taken back to its close"
     );
 }
+
+/// Review rows PR 1b, the split of a range moved in (M2 2.3; section 6.1, a
+/// split's children stay with their parent's group): a range moved into
+/// group 1 through the record and split by its writer is written by that
+/// writer, each child under its parent's token, and nothing says a newer
+/// writer holds one. A split writes no row of a child in the record.
+/// Before, each child's head was made at the switch's token, above the
+/// seat's the writer held for it: its first write was refused as fenced,
+/// and the writer's member told to step down.
+#[test]
+fn a_range_moved_into_a_group_and_split_is_written_by_its_writer_never_fenced() {
+    let (url, zero, one) = two_groups("lake-learn-split");
+    let dataset = written_by(&zero, 0, "learnsplit");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_learn_split_record", &dataset, 2, (0, 0));
+    let seat = seated(&one, &record, 1, "lake-1");
+    // The same writer's, over the same database: it does not split, and
+    // learns a child from the record alone.
+    let beside = Arc::new(
+        PostgresStore::connect(&url, 4)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap()),
+    );
+    beside.adopt().unwrap();
+    Store::take_over(
+        &*beside,
+        &meridian_changes::TookOver {
+            member: "lake-1".into(),
+            token: seat().map(|by| by.seat),
+            ..meridian_changes::TookOver::unnamed("a test's takeover")
+        },
+    )
+    .unwrap();
+    beside.places_through_record(opener(&record), seat);
+    let ended = mover(&zero, &record, mover_of(&record))
+        .run(&dataset, 1, &Asked::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    let row = now(&record, &dataset);
+    one.read_owners().unwrap();
+    let split = one
+        .split_partition(&dataset, "tests", "a range moved in", 1_500)
+        .expect("group 1's writer splits the range moved into its group");
+    // A subject of each child's, with no address: the lake places it.
+    let subject = |child: &str| {
+        let (_, lo, hi) = meridian_lake::range::parse(child);
+        (0..)
+            .map(|n| format!("SUBJECT-{n}"))
+            .find(|subject| (lo..=hi).contains(&meridian_lake::range::hash(subject)))
+            .unwrap()
+    };
+    let children = split.children.iter().zip([&one, &beside]);
+    for (at, (child, writer)) in children.enumerate() {
+        let at = at as i64;
+        writer.read_owners().unwrap();
+        writer
+            .record(
+                &dataset,
+                vec![trade(&dataset, &format!("s{at}"), &subject(child), 20 + at)],
+                2_000 + at,
+            )
+            .unwrap_or_else(|refused| panic!("{child} is written by its writer: {refused:?}"));
+        assert!(
+            !meridian_changes::fenced_seen(),
+            "group 1's writer was told a newer writer holds {child}"
+        );
+        let (group, epoch, generation, state) = range_row(&url, child);
+        assert_eq!(
+            (group, epoch as u64, generation as u32, state.as_str()),
+            (1, row.token.epoch, row.token.generation, "open"),
+            "{child} is written under its parent's token"
+        );
+    }
+}

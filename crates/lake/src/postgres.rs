@@ -4337,9 +4337,7 @@ impl Store for PostgresStore {
         )?;
         tx.commit().map_err(unavailable)?;
         // The children stay with the parent's group (section 6.1).
-        for child in &children {
-            self.groups.assign(child, named.map(|group| group as u32));
-        }
+        self.held_as_their_parent(partition, &children, named.map(|group| group as u32));
         Ok(split)
     }
 
