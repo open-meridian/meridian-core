@@ -26,7 +26,7 @@ impl Lake {
     ) -> StoreResult<()> {
         let hold = Hold::begun();
         for (dataset, rows) in &by_dataset {
-            self.answers_ranges(&self.ranges(dataset, rows), None)?;
+            self.first_look(&hold, &self.ranges(dataset, rows))?;
         }
         for (dataset, rows) in by_dataset {
             let done = self.held_as_routed(
@@ -50,8 +50,8 @@ impl Lake {
             return act();
         }
         let ranges = [range.to_string()];
-        self.answers_ranges(&ranges, None)?;
         let hold = Hold::begun();
+        self.first_look(&hold, &ranges)?;
         self.held_as_routed(&hold, || ranges.to_vec(), act)
     }
 
@@ -116,7 +116,10 @@ impl Lake {
             if let Err(unread) = self.read_owners_again() {
                 tracing::debug!(%unread, "the ranges' owners were not read again");
             }
-            self.answers_ranges(&ranges(), Some(&failed))?;
+            match self.answers_ranges(&ranges(), Some(&failed)) {
+                Ok(()) | Err(StoreError::Held(_)) => {}
+                Err(refused) => return Err(refused),
+            }
             if !hold.lasts() {
                 return Err(match failed {
                     StoreError::NotOwned { partition, .. } => StoreError::Held(format!(
@@ -138,6 +141,21 @@ impl Lake {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
+    }
+
+    /// Each of `ranges` this member's, before any work: one held -- between
+    /// two of its group's databases -- is looked at again within `hold`, as
+    /// one held at a try is.
+    fn first_look(&self, hold: &Hold, ranges: &[String]) -> StoreResult<()> {
+        loop {
+            match self.answers_ranges(ranges, None) {
+                Err(StoreError::Held(words)) if hold.lasts() => {
+                    tracing::debug!(%words, "a routed write held: looked at again");
+                    hold.wait();
+                }
+                answered => return answered,
+            }
+        }
     }
 
     fn answers_ranges(&self, ranges: &[String], tried: Option<&StoreError>) -> StoreResult<()> {

@@ -178,3 +178,48 @@ async fn a_control_request_addressed_to_an_owner_value_is_checked_too() {
     assert!(refused.contains("not the owner"), "{refused}");
     assert_eq!(*looked.lock().unwrap(), ["control"]);
 }
+
+/// Review b2-part2b F13: a range held where a routed write is first looked
+/// at -- between two of its group's databases -- is held within the write's
+/// hold, as one held at a try of it is, never answered at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_write_whose_range_is_held_at_its_first_look_is_held_then_written() {
+    let g = two_groups();
+    let looked = Arc::new(AtomicUsize::new(0));
+    let looks = Arc::clone(&looked);
+    g.store.answer_as_routed(move |range, _| {
+        if looks.fetch_add(1, Ordering::SeqCst) < 2 {
+            return Err(crate::store::StoreError::Held(format!(
+                "range {range} is moving between databases"
+            )));
+        }
+        Ok(())
+    });
+    let reply = addressed(&g, 0, vec![price("coinbase-1:daily", "k", "7")], "")
+        .await
+        .expect("held, then written");
+    assert_eq!(reply.recorded, 1);
+    assert_eq!(looked.load(Ordering::SeqCst), 3);
+}
+
+/// The same of a later look: a range held where its write is tried again is
+/// held on, never answered while its hold lasts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_write_whose_range_is_held_at_a_later_look_is_held_on_then_written() {
+    let g = two_groups();
+    let looked = Arc::new(AtomicUsize::new(0));
+    let looks = Arc::clone(&looked);
+    g.store.answer_as_routed(move |range, _| {
+        if looks.fetch_add(1, Ordering::SeqCst) == 1 {
+            return Err(crate::store::StoreError::Held(format!(
+                "range {range} is moving between databases"
+            )));
+        }
+        Ok(())
+    });
+    g.store.say_moved_once("coinbase-1:daily", 1);
+    let reply = addressed(&g, 0, vec![price("coinbase-1:daily", "k", "7")], "")
+        .await
+        .expect("held on, then written");
+    assert_eq!(reply.recorded, 1);
+}
