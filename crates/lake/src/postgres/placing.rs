@@ -26,6 +26,15 @@ pub(super) struct Placing {
     seated: Arc<Seated>,
 }
 
+/// What refuses `item`'s write alone where the record does not answer for
+/// it: to be asked again, naming the control database and the item.
+fn unlearnt(item: &str, words: String) -> StoreError {
+    StoreError::Unavailable(format!(
+        "{item}'s token is not learnt: the control database's row of it cannot be read \
+         ({words}): ask again"
+    ))
+}
+
 /// The record's store name for the lake's items.
 const LAKE: &str = "lake";
 
@@ -136,47 +145,57 @@ impl PostgresStore {
     ///
     /// The book's writer learns the same way.
     pub(super) fn learn_from_record(&self, item: &str) -> Result<()> {
-        let Some(placing) = self.placing.get() else {
+        let Some(row) = self.row_in_record(item)? else {
             return Ok(());
         };
-        let unread = |words: String| {
-            StoreError::Unavailable(format!(
-                "{item}'s token is not learnt: the control database's row of it cannot be read \
-                 ({words}): ask again"
-            ))
+        if self.mine_to_learn(item, &row)? {
+            self.fence.learn(item, row.token, row.database);
+            self.groups.assign(item, Some(self.groups.mine()));
+        }
+        Ok(())
+    }
+
+    /// `item`'s row in the record; none where no record is wired or it
+    /// holds no row of it.
+    pub(super) fn row_in_record(&self, item: &str) -> Result<Option<Assigned>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
         };
-        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
-        let mine = self.groups.mine();
+        let mut client = (placing.open)().map_err(|failed| unlearnt(item, silent(&failed)))?;
         let held = Item {
             store: LAKE.into(),
             item: item.to_string(),
         };
-        let Some(row) = assignment::now(&mut client, &held).map_err(unread)? else {
-            return Ok(());
-        };
+        assignment::now(&mut client, &held).map_err(|failed| unlearnt(item, failed))
+    }
+
+    /// Whether `row`, read just before, is this writer's to learn
+    /// ([`Self::learn_from_record`]): open, naming its group and this
+    /// database, its seat still held, read after the row.
+    pub(super) fn mine_to_learn(&self, item: &str, row: &Assigned) -> Result<bool> {
+        let mine = self.groups.mine();
         if row.moving_to.is_some()
             || row.writer_group != mine
             || row.database != Some(self.database)
         {
-            return Ok(());
+            return Ok(false);
         }
+        let Some(placing) = self.placing.get() else {
+            return Ok(false);
+        };
         let Some(seated) = (placing.seated)() else {
-            return Ok(());
+            return Ok(false);
         };
         let seat = Seat {
             store: LAKE.into(),
             writer_group: mine,
             writer_groups: self.groups.count(),
         };
+        let mut client = (placing.open)().map_err(|failed| unlearnt(item, silent(&failed)))?;
         let now = meridian_changes::seat::now(&mut client, &seat)
-            .map_err(|failed| unread(silent_where_cancelled(failed)))?;
-        if now.holder.as_deref() == Some(seated.holder.as_str())
-            && (now.generation, now.epoch) == (seated.seat.generation, seated.seat.epoch)
-        {
-            self.fence.learn(item, row.token, row.database);
-            self.groups.assign(item, Some(mine));
-        }
-        Ok(())
+            .map_err(|failed| unlearnt(item, silent_where_cancelled(failed)))?;
+        Ok(now.holder.as_deref() == Some(seated.holder.as_str())
+            && (now.generation, now.epoch) == (seated.seat.generation, seated.seat.epoch))
     }
 
     /// `dataset` placed: its row as the record holds it where there is one,

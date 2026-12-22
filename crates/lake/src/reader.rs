@@ -203,6 +203,13 @@ impl Store for ReaderStore {
         Ok(())
     }
 
+    /// A reader writes no range, whatever a write was addressed.
+    fn answers_as_routed(&self, _: &str, _: Option<u32>) -> Result<()> {
+        Err(written())
+    }
+
+    fn says_owner(&self, _: &[String]) {}
+
     fn record(&self, _: &str, _: Vec<Observation>, _: i64) -> Result<Recorded> {
         Err(written())
     }

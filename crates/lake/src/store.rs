@@ -43,6 +43,14 @@ pub enum StoreError {
     #[error("dataset {partition} is writer group {group}'s to write; this member's group does not own it")]
     NotOwned { partition: String, group: u32 },
 
+    /// A write routed here by an owner value (M5 5.3), of a range the record
+    /// gives this member's group under a token this writer does not hold:
+    /// its seat another's, or a newer owner known to the asker alone.
+    #[error(
+        "range {partition} is writer group {group}'s, under a token this member does not hold"
+    )]
+    NotThisWriters { partition: String, group: u32 },
+
     /// A write to a range a move is switching (step 3d; section 6.8, the
     /// hold): tried again until the switch ends, at most
     /// `moves.holdSeconds`, then refused OVERLOADED with a retry-after.
@@ -107,6 +115,11 @@ impl StoreError {
                 meridian_bus::refusal(meridian_pb::v1::RefusalReason::ShardFenced as i32, fenced)
             }
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
+            // Routed here and not this writer's (M5 5.3): never handed on.
+            StoreError::NotThisWriters { .. } => meridian_bus::routing::asked::not_the_owner(self),
+            StoreError::NotOwned { .. } if meridian_bus::routing::asked::now().is_some() => {
+                meridian_bus::routing::asked::not_the_owner(self)
+            }
             StoreError::FailedPrecondition { field, words } => meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::FailedPrecondition,
                 &[field.to_string()],
@@ -1202,6 +1215,18 @@ pub trait Store: Send + Sync {
     /// a default here, the hot layer answered for the record and a member
     /// behind it never read a move (PR CI 43684440785).
     fn read_owners_again(&self) -> Result<()>;
+
+    /// What this member answers a write addressed to an owner value about
+    /// `range`, before any work on it (M5 5.3's table): served, or refused
+    /// "not the owner" with the facts said ([`meridian_bus::routing::asked`]).
+    /// `tried` is the group a try of this write was told the range is, this
+    /// member's own where the range was held; none before the first. Every
+    /// store says its own, as [`Store::read_owners_again`].
+    fn answers_as_routed(&self, range: &str, tried: Option<u32>) -> Result<()>;
+
+    /// The facts of a routed write of `ranges` this store refused as
+    /// fenced, said for its refusal (M5 5.3).
+    fn says_owner(&self, ranges: &[String]);
 
     /// Writer group `group`'s position in the write-ahead stream, kept as
     /// `key` in the database it writes (step 3d): how far that group has

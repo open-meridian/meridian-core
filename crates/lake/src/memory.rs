@@ -67,6 +67,11 @@ pub struct MemoryStore {
     #[cfg(test)]
     #[allow(clippy::type_complexity)]
     owners_read: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// What a write addressed to an owner value is answered of a range, told
+    /// what a try of it met.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    as_routed: Mutex<Option<std::sync::Arc<dyn Fn(&str, Option<u32>) -> Result<()> + Send + Sync>>>,
     /// Whether every write-ahead batch is refused, as a store that cannot
     /// be reached refuses it.
     #[cfg(test)]
@@ -104,6 +109,16 @@ impl MemoryStore {
     #[cfg(test)]
     pub(crate) fn on_owners_read(&self, read: impl Fn() + Send + 'static) {
         *self.owners_read.lock().unwrap() = Some(Box::new(read));
+    }
+
+    /// `answer` what each write addressed to an owner value is answered of
+    /// a range: a store holding tokens, stood in.
+    #[cfg(test)]
+    pub(crate) fn answer_as_routed(
+        &self,
+        answer: impl Fn(&str, Option<u32>) -> Result<()> + Send + Sync + 'static,
+    ) {
+        *self.as_routed.lock().unwrap() = Some(std::sync::Arc::new(answer));
     }
 
     /// Refuse every write-ahead batch from now (`refused`), or take them
@@ -402,6 +417,17 @@ impl Store for MemoryStore {
         }
         Ok(())
     }
+
+    /// One store and one group: every range is its own.
+    fn answers_as_routed(&self, _range: &str, _tried: Option<u32>) -> Result<()> {
+        #[cfg(test)]
+        if let Some(answer) = self.as_routed.lock().unwrap().clone() {
+            return answer(_range, _tried);
+        }
+        Ok(())
+    }
+
+    fn says_owner(&self, _: &[String]) {}
 
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
         #[cfg(test)]

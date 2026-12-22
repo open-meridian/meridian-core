@@ -76,6 +76,7 @@ use prost::Message;
 
 pub use meridian_clock::Clock;
 
+mod as_routed;
 mod filings;
 
 use crate::config::{DataConfig, Reader};
@@ -571,6 +572,25 @@ struct Said {
     reply: RecordObservationsReply,
     datasets: BTreeSet<String>,
     subjects: Vec<String>,
+}
+
+/// A move's hold of one request (section 6.8): from its beginning,
+/// [`meridian_changes::moves::hold_now`].
+struct Hold(std::time::Instant);
+
+impl Hold {
+    fn begun() -> Self {
+        Self(std::time::Instant::now() + meridian_changes::moves::hold_now())
+    }
+
+    fn lasts(&self) -> bool {
+        std::time::Instant::now() < self.0
+    }
+
+    /// The wait before what is held is tried again.
+    fn wait(&self) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// The lake's change log, read from its store.
@@ -2263,16 +2283,26 @@ impl Lake {
         let now = self.clock.now_ns();
         let shard = shard_of(envelope);
         let mut said = Said::default();
+        // Addressed to this member's owner value (M5 5.3): written here
+        // whole, never split between the groups nor handed on.
+        let addressed = meridian_bus::routing::asked::now().is_some();
+        if addressed {
+            let whole = std::mem::take(&mut pending);
+            self.record_as_routed(whole, want_id, shard.as_ref(), now, &mut said)
+                .map_err(|failed| refusal_of(failed, field, &keys))?;
+        }
         // A range a move is switching holds its rows -- its siblings'
         // commit -- until the switch ends, at most `moves.holdSeconds`;
         // they are then routed again, to the group it moved to (step 3d;
         // section 6.8, the hold) -- and never past the caller's deadline:
         // answered OVERLOADED with a retry-after while the caller still
         // waits, as the book's held write is.
-        let until = std::time::Instant::now() + meridian_changes::moves::hold_now();
+        let hold = Hold::begun();
         let mut again = false;
         loop {
-            let mine = if self.groups.several() {
+            let mine = if addressed {
+                BTreeMap::new()
+            } else if self.groups.several() {
                 match self.routed(pending, want_id, envelope, &mut said, again)? {
                     Some(mine) => mine,
                     None => return Err("handed to the lake's writer group 0".into()),
@@ -2288,7 +2318,7 @@ impl Lake {
                     Err(
                         failed @ (crate::store::StoreError::Held(_)
                         | crate::store::StoreError::NotOwned { .. }),
-                    ) if std::time::Instant::now() < until => {
+                    ) if hold.lasts() => {
                         tracing::debug!(dataset, %failed, "a write's rows held: routed again");
                         held.insert(dataset, kept.unwrap_or_default());
                     }
@@ -2298,7 +2328,7 @@ impl Lake {
             if held.is_empty() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            hold.wait();
             pending = held;
             again = true;
         }
@@ -6400,13 +6430,14 @@ impl Lake {
             ));
         }
         let split = self
-            .store
-            .split_partition(
-                &request.partition,
-                &meta.acting_for_subject,
-                &request.reason,
-                self.clock.now_ns(),
-            )
+            .of_range_as_routed(&request.partition, || {
+                self.store.split_partition(
+                    &request.partition,
+                    &meta.acting_for_subject,
+                    &request.reason,
+                    self.clock.now_ns(),
+                )
+            })
             .map_err(|failed| match failed {
                 crate::store::StoreError::Invalid { field, words } => {
                     refusal_with_status(RefusalStatus::InvalidArgument, &[field.to_string()], words)
@@ -7869,6 +7900,7 @@ fn serve_on<Req, Rep, F>(
             HANDED_ON.with(|handed| handed.set(false));
         }
         let request: Req = decode(&envelope, request_type)?;
+        lake.control_as_routed(topic)?;
         let answered = handle(&lake, request, &envelope);
         // A reader's read whose answer depends on the writer's own acts or
         // memory (contract v30, stage B): handed on, unchanged, and answered

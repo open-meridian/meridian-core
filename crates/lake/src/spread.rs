@@ -35,7 +35,7 @@ use meridian_changes::groups::Groups;
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
-use crate::postgres::{PostgresStore, Standing};
+use crate::postgres::{PostgresStore, Routed, Standing};
 use crate::row::{DataType, Observation};
 use crate::store::{shard_at, ShardStamp};
 use crate::store::{
@@ -228,6 +228,17 @@ impl Spread {
             .lock()
             .expect("settled poisoned")
             .retain(|(held, _)| held != partition);
+    }
+
+    /// This member's store in the database `range` is written in, its own
+    /// database's for another group's, as [`Self::write_dbs`] sends its rows.
+    fn store_of(&self, range: &str) -> &Arc<PostgresStore> {
+        let dataset = crate::range::dataset_of(range);
+        if self.groups.owner_by(range, dataset) == self.groups.mine() {
+            self.database(self.of(range))
+        } else {
+            self.own()
+        }
     }
 
     /// The database each of `rows` of `dataset` is written in: its range's
@@ -994,6 +1005,29 @@ impl Store for Spread {
             }
         }
         Ok(())
+    }
+
+    /// Asked of the store its database is by the ranges' heads, and once of
+    /// the one the record names where that is another: a range of this
+    /// member's group between two of its databases is held.
+    fn answers_as_routed(&self, range: &str, tried: Option<u32>) -> Result<()> {
+        let store = self.store_of(range);
+        let Routed::In(there) = store.routed_here(range, tried)? else {
+            return Ok(());
+        };
+        self.route_again(range);
+        let named = usize::try_from(there).ok().and_then(|d| self.stores.get(d));
+        match named.map(|named| named.routed_here(range, tried)) {
+            Some(Ok(Routed::Served)) => Ok(()),
+            Some(Err(failed)) => Err(failed),
+            Some(Ok(Routed::In(_))) | None => Err(store.moving_between(range, there)),
+        }
+    }
+
+    fn says_owner(&self, ranges: &[String]) {
+        if let Some(first) = ranges.first() {
+            self.store_of(first).says_owner(ranges)
+        }
     }
 
     fn group_position(&self, key: &str, group: u32) -> Result<Option<WriteAheadPosition>> {

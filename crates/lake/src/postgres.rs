@@ -24,6 +24,8 @@ use meridian_domain::v1::{
 };
 
 mod moves;
+mod owning;
+pub(crate) use owning::Routed;
 mod placing;
 mod seed;
 pub use moves::{RangeTip, Standing, SwitchTimes, Switched, Switching};
@@ -2402,6 +2404,10 @@ fn again(failed: &StoreError) -> StoreError {
             partition: partition.clone(),
             group: *group,
         },
+        StoreError::NotThisWriters { partition, group } => StoreError::NotThisWriters {
+            partition: partition.clone(),
+            group: *group,
+        },
         StoreError::Held(words) => StoreError::Held(words.clone()),
         StoreError::KeyFixed {
             data_type,
@@ -3871,6 +3877,17 @@ impl Store for PostgresStore {
 
     fn read_owners_again(&self) -> Result<()> {
         self.read_owners().map(|_| ())
+    }
+
+    fn answers_as_routed(&self, range: &str, tried: Option<u32>) -> Result<()> {
+        match self.routed_here(range, tried)? {
+            Routed::Served => Ok(()),
+            Routed::In(there) => Err(self.moving_between(range, there)),
+        }
+    }
+
+    fn says_owner(&self, ranges: &[String]) {
+        PostgresStore::says_owner(self, ranges)
     }
 
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {

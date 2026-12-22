@@ -1071,6 +1071,14 @@ impl Store for HotStore {
         self.inner.read_owners_again()
     }
 
+    fn answers_as_routed(&self, range: &str, tried: Option<u32>) -> Result<()> {
+        self.inner.answers_as_routed(range, tried)
+    }
+
+    fn says_owner(&self, ranges: &[String]) {
+        self.inner.says_owner(ranges)
+    }
+
     fn group_position(
         &self,
         key: &str,

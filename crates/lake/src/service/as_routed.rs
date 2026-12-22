@@ -1,0 +1,128 @@
+//! A request addressed to this member's owner value (M5 5.2, 5.3): the
+//! store says of each range it names whether this member serves it
+//! ([`Store::answers_as_routed`]), before any work; a range let go is held
+//! for its move's hold, and nothing is passed to another member.
+
+use meridian_bus::routing::{self, asked};
+
+use super::*;
+use crate::store::{Result as StoreResult, ShardStamp, StoreError};
+
+impl Lake {
+    /// Record a checked batch addressed to this member's owner value into
+    /// `said`: every row's range is this member's before any is written, or
+    /// the whole write is refused. A range that leaves while the write is
+    /// made is refused naming where it went; what was written before it
+    /// stands, and is found unchanged by its key when the write is sent
+    /// again.
+    // INTERIM(v32): a write naming a want, addressed to another group than 0, records its rows and leaves the want open, since wants are group 0's; until the spec says who settles it
+    pub(super) fn record_as_routed(
+        &self,
+        by_dataset: BTreeMap<String, Vec<Observation>>,
+        want_id: &str,
+        shard: Option<&ShardStamp>,
+        now: i64,
+        said: &mut Said,
+    ) -> StoreResult<()> {
+        let hold = Hold::begun();
+        for (dataset, rows) in &by_dataset {
+            self.answers_ranges(&self.ranges(dataset, rows), None)?;
+        }
+        for (dataset, rows) in by_dataset {
+            let done = self.held_as_routed(
+                &hold,
+                || self.ranges(&dataset, &rows),
+                || self.write_one(&dataset, rows.clone(), want_id, shard, now),
+            )?;
+            self.published(&dataset, &done, said);
+        }
+        Ok(())
+    }
+
+    /// `act` on `range` alone, a split's: checked, and held, as a routed
+    /// write is, where the request was addressed to an owner value.
+    pub(super) fn of_range_as_routed<T>(
+        &self,
+        range: &str,
+        mut act: impl FnMut() -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        if asked::now().is_none() {
+            return act();
+        }
+        let ranges = [range.to_string()];
+        self.answers_ranges(&ranges, None)?;
+        let hold = Hold::begun();
+        self.held_as_routed(&hold, || ranges.to_vec(), act)
+    }
+
+    /// A request about no dataset, whose owner is the control partition's,
+    /// where it was addressed to an owner value.
+    pub(super) fn control_as_routed(&self, topic: &str) -> Result<(), String> {
+        if asked::now().is_none()
+            || routing::row(topic).is_none_or(|row| row.key != routing::Key::Control)
+        {
+            return Ok(());
+        }
+        self.store
+            .answers_as_routed(meridian_changes::CONTROL, None)
+            .map_err(StoreError::on_the_bus)
+    }
+
+    /// `act` on `ranges` tried until it is done, refused, or the hold is
+    /// over: where a range is held, or the store's row of it says
+    /// another group's, the store says whose it is by now -- the record's
+    /// word, so a range its row has not caught up with is held until its
+    /// head opens.
+    fn held_as_routed<T>(
+        &self,
+        hold: &Hold,
+        ranges: impl Fn() -> Vec<String>,
+        mut act: impl FnMut() -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        loop {
+            let failed = match act() {
+                Err(failed @ (StoreError::Held(_) | StoreError::NotOwned { .. })) => failed,
+                Err(fenced @ StoreError::Fenced(_)) => {
+                    self.store.says_owner(&ranges());
+                    return Err(fenced);
+                }
+                ended => return ended,
+            };
+            if let Err(unread) = self.read_owners_again() {
+                tracing::debug!(%unread, "the ranges' owners were not read again");
+            }
+            self.answers_ranges(&ranges(), Some(&failed))?;
+            if !hold.lasts() {
+                return Err(match failed {
+                    StoreError::NotOwned { partition, .. } => StoreError::Held(format!(
+                        "range {partition} is moving to this writer group and not open here yet: \
+                         ask again in a moment"
+                    )),
+                    held => held,
+                });
+            }
+            tracing::debug!(%failed, "a routed write held: tried again");
+            hold.wait();
+        }
+    }
+
+    /// The ranges `rows` of `dataset` go to, each once.
+    fn ranges(&self, dataset: &str, rows: &[Observation]) -> Vec<String> {
+        ranges_of_rows(self.groups, self.store.as_ref(), dataset, rows)
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn answers_ranges(&self, ranges: &[String], tried: Option<&StoreError>) -> StoreResult<()> {
+        for range in ranges {
+            let tried = tried.map(|failed| match failed {
+                StoreError::NotOwned { partition, group } if partition == range => *group,
+                _ => self.groups.mine(),
+            });
+            self.store.answers_as_routed(range, tried)?;
+        }
+        Ok(())
+    }
+}

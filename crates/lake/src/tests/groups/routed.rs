@@ -1,0 +1,180 @@
+//! A write addressed to a writer group's owner value (M5 5.3): answered by
+//! the member it was delivered to, by the tokens it holds, never split
+//! between the groups and never handed on.
+
+use meridian_bus::routing::asked::{self, Asked};
+
+use super::*;
+
+/// `prices` written of the member of group `to` as a request addressed its
+/// owner value: what the member answers.
+async fn addressed(
+    g: &Groups2,
+    to: usize,
+    prices: Vec<Price>,
+    want_id: &str,
+) -> Result<RecordObservationsReply, String> {
+    let handler = Arc::clone(
+        &g.broker
+            .offered
+            .lock()
+            .unwrap()
+            .get(service::RECORD_PRICES)
+            .unwrap()[to],
+    );
+    let envelope = Envelope {
+        meta: Some(meridian_bus::MessageMeta {
+            topic: service::RECORD_PRICES.into(),
+            publisher_instance_id: "coinbase-1".into(),
+            message_id: format!("routed-{to}"),
+            published_at_ns: NOW,
+            ..Default::default()
+        }),
+        payload_type: "meridian.v1.RecordPricesRequest".into(),
+        payload: RecordPricesRequest {
+            prices,
+            want_id: want_id.into(),
+        }
+        .encode_to_vec(),
+    };
+    tokio::task::spawn_blocking(move || {
+        asked::within(Asked::new(&format!("g{to}"), &[]), || handler(envelope))
+    })
+    .await
+    .unwrap()
+    .map(|(_, reply)| RecordObservationsReply::decode(&reply[..]).unwrap())
+}
+
+/// A write addressed to group 0 naming a dataset of group 1's is "not the
+/// owner" whole: no part of it is handed to group 1, and none recorded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_addressed_to_an_owner_value_is_never_split_nor_handed_on() {
+    let g = two_groups();
+    answers_for(&g, 0);
+    let refused = addressed(
+        &g,
+        0,
+        vec![
+            price("coinbase-1:daily", "k", "100"),
+            price("coinbase-1:hourly", "k", "101"),
+        ],
+        "",
+    )
+    .await;
+    assert!(
+        g.broker.handed.lock().unwrap().is_empty(),
+        "handed on: {:?}",
+        g.broker.handed.lock().unwrap()
+    );
+    let refused = refused.unwrap_err();
+    assert!(
+        meridian_bus::routing::is_ownership_refusal(&refused),
+        "{refused}"
+    );
+    assert_eq!(g.store.heads().unwrap().get("coinbase-1:daily"), None);
+    assert_eq!(g.store.heads().unwrap().get("coinbase-1:hourly"), None);
+}
+
+/// "Not the owner" of every range but those `mine` names, by the group its
+/// dataset's constant gives it.
+fn answers_for(g: &Groups2, mine: u32) {
+    g.store.answer_as_routed(move |range, _| {
+        let group = owner(crate::range::dataset_of(range), 2);
+        if group == mine {
+            return Ok(());
+        }
+        Err(crate::store::StoreError::NotOwned {
+            partition: range.to_string(),
+            group,
+        })
+    });
+}
+
+/// Its own group's rows are recorded and counted by it, and a write naming
+/// a want is no longer group 0's to pass on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_addressed_to_its_owner_is_recorded_by_it() {
+    let g = two_groups();
+    answers_for(&g, 1);
+    for (key, want_id) in [("k", ""), ("w", "want-1")] {
+        let reply = addressed(&g, 1, vec![price("coinbase-1:hourly", key, "7")], want_id)
+            .await
+            .unwrap();
+        assert_eq!(reply.recorded, 1);
+        assert_eq!(named(&reply), ["coinbase-1:hourly"]);
+    }
+    assert!(g.broker.handed.lock().unwrap().is_empty());
+}
+
+/// A range let go is held; where the switch gives it to the other group
+/// under the hold, the write is "not the owner", never written here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_write_is_held_and_refused_once_its_range_is_the_other_groups() {
+    let g = two_groups();
+    let looked = Arc::new(AtomicUsize::new(0));
+    let looks = Arc::clone(&looked);
+    g.store.answer_as_routed(move |range, tried| {
+        let look = looks.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(tried, (look > 0).then_some(0), "look {look}");
+        // The record's switch, seen at the third look.
+        if look < 2 {
+            return Ok(());
+        }
+        Err(crate::store::StoreError::NotOwned {
+            partition: range.to_string(),
+            group: 1,
+        })
+    });
+    g.store
+        .hold_for("coinbase-1:daily", Duration::from_secs(30));
+    let refused = addressed(&g, 0, vec![price("coinbase-1:daily", "k", "7")], "")
+        .await
+        .unwrap_err();
+    assert!(refused.contains("not the owner"), "{refused}");
+    assert_eq!(looked.load(Ordering::SeqCst), 3);
+    assert_eq!(g.store.heads().unwrap().get("coinbase-1:daily"), None);
+}
+
+/// A range the record names here, whose row still names its source: held
+/// until its head opens, then written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_write_ahead_of_its_ranges_open_is_held_then_written() {
+    let g = two_groups();
+    g.store.answer_as_routed(|_, _| Ok(()));
+    g.store.say_moved_once("coinbase-1:daily", 1);
+    let reply = addressed(&g, 0, vec![price("coinbase-1:daily", "k", "7")], "")
+        .await
+        .unwrap();
+    assert_eq!(reply.recorded, 1);
+    assert!(g.broker.handed.lock().unwrap().is_empty());
+}
+
+/// A request whose owner is the control partition's, addressed to a writer
+/// that no longer holds it, is refused before any work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_control_request_addressed_to_an_owner_value_is_checked_too() {
+    let g = two_groups();
+    let looked = Arc::new(Mutex::new(Vec::new()));
+    let looks = Arc::clone(&looked);
+    g.store.answer_as_routed(move |range, _| {
+        looks.lock().unwrap().push(range.to_string());
+        Err(crate::store::StoreError::NotThisWriters {
+            partition: range.to_string(),
+            group: 0,
+        })
+    });
+    let handler =
+        Arc::clone(&g.broker.offered.lock().unwrap()[meridian_bus::owners::RECORD_LIVENESS][0]);
+    let envelope = Envelope {
+        payload_type: "meridian.v1.RecordLivenessRequest".into(),
+        ..Default::default()
+    };
+    let refused = tokio::task::spawn_blocking(move || {
+        asked::within(Asked::new("g0", &[]), || handler(envelope))
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(refused.contains("not the owner"), "{refused}");
+    assert_eq!(*looked.lock().unwrap(), ["control"]);
+}

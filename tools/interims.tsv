@@ -63,6 +63,7 @@ v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 
 v32	crates/lake/src/service.rs	removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/service.rs	removed by contract 31's row 24; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/service.rs	v32 takes the stream off the write path.
+v32	crates/lake/src/service/as_routed.rs	a write naming a want, addressed to another group than 0, records its rows and leaves the want open, since wants are group 0's; until the spec says who settles it
 v32	crates/lake/src/spread.rs	a stop-gap for a view of the owners read on a timer;
 v32	crates/lake/src/spread.rs	closed-day re-checks and quality assessments go to the database of their dataset, not of the row's range, and a move copies neither, so a split child range moved to another database reads its rows with the old flag, until v32 item 2's stage 2 copies each to every database holding a range of its dataset, through `reconcile`
 v32	crates/lake/src/spread.rs	gone with [`Self::follow_owners`], when v32's

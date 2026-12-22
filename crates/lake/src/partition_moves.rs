@@ -41,7 +41,7 @@ use meridian_domain::v1::{
 use prost::Message;
 
 use crate::postgres::{PostgresStore, Switched, Switching};
-use crate::store::{Result, StoreError};
+use crate::store::{Result, Store, StoreError};
 
 /// A compare-and-set on the record that changed nothing, as the store says
 /// it: refused by the record by name, or not answered.
@@ -1380,6 +1380,11 @@ pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
         }
         let request = MoveLakePartitionRequest::decode(envelope.payload.as_slice())
             .map_err(|failed| format!("a MoveLakePartitionRequest did not read: {failed}"))?;
+        // The control partition's writer's to make, where it was addressed
+        // to an owner value (M5 5.3).
+        mover.stores[0]
+            .answers_as_routed(meridian_changes::CONTROL, None)
+            .map_err(StoreError::on_the_bus)?;
         let meta = envelope.meta.clone().unwrap_or_default();
         if meta.acting_for_subject.is_empty() {
             return Err(meridian_bus::refusal_with_status(

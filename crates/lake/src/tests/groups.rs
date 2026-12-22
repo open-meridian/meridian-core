@@ -16,6 +16,8 @@ use meridian_domain::v1::{RecordObservationsReply, RecordPricesRequest};
 
 use super::*;
 
+mod routed;
+
 /// The broker, stood in: publishes and subscriptions the in-process
 /// backend's; a public request taken by the member `to` names, as the
 /// lake's queue group gives it to one; a hand-off answered by the member
