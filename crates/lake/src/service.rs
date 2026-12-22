@@ -7904,9 +7904,13 @@ fn serve_on<Req, Rep, F>(
         let answered = handle(&lake, request, &envelope);
         // A reader's read whose answer depends on the writer's own acts or
         // memory (contract v30, stage B): handed on, unchanged, and answered
-        // with the writer's reply.
+        // with the writer's reply; addressed to an owner value, "not the
+        // owner", naming the writer (M5 5.3).
         if read && HANDED_ON.with(|handed| handed.replace(false)) {
             let _ = crate::hot::noted::take();
+            if let Some(refused) = lake.writers_to_answer(topic) {
+                return Err(refused);
+            }
             return lake.hand_to_writer(topic, envelope, started);
         }
         if read {

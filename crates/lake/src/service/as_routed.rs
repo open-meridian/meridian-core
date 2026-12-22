@@ -73,6 +73,26 @@ impl Lake {
             .map_err(StoreError::on_the_bus)
     }
 
+    /// What a reader answers a routed read that needs the writer's own acts
+    /// or memory (M5 5.3): "not the owner", naming its group's writer and
+    /// handing nothing on. The token named is the one the read was routed
+    /// by, which its asker follows to the segment beside it (5.4: "an equal
+    /// token with another segment is the reader's answer"). None for a read
+    /// addressed to no owner value.
+    pub(super) fn writers_to_answer(&self, topic: &str) -> Option<String> {
+        let control = meridian_changes::CONTROL;
+        let routed = asked::now()?.routed(control).unwrap_or_default();
+        let named = meridian_changes::owning::facts(control, None, None, Some(self.groups.mine()));
+        asked::note(asked::OwnershipFacts {
+            owner_generation: routed.generation,
+            owner_epoch: routed.epoch,
+            ..named
+        });
+        Some(asked::not_the_owner(format!(
+            "{topic} needs the lake writer's own acts, and this member serves reads alone"
+        )))
+    }
+
     /// `act` on `ranges` tried until it is done, refused, or the hold is
     /// over: where a range is held, or the store's row of it says
     /// another group's, the store says whose it is by now -- the record's

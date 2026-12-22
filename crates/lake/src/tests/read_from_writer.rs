@@ -515,3 +515,47 @@ async fn a_read_addressed_to_its_groups_readers_is_answered_by_a_reader_and_by_t
         assert_eq!(reply.prices.len(), 1, "member {member}");
     }
 }
+
+/// Review b2-part2b F7 (M5 5.3, "a read that needs the writer's own acts
+/// reaches a reader"; 5.4, "an equal token with another segment is the
+/// reader's answer"): a read addressed to its group's readers that raises a
+/// want is "not the owner" at a reader, naming the writer under the token
+/// the read was routed by, and is never handed on. Addressed to the writer
+/// it named, it is answered there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_read_that_depends_on_the_writer_names_it_at_a_reader_and_is_never_handed_on() {
+    let m = members(&configuration(true, &[]));
+    let handed = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&handed);
+    let on: Handler = Arc::new(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Err("handed on".into())
+    });
+    let handers = vec![on];
+    let topic = service::READ_FROM_WRITER.to_string();
+    m.broker.offered.lock().unwrap().insert(topic, handers);
+    let routed = Token::new(1, 3);
+    let refused = read_as(&m, READER, "r0", routed, "2026-10-07")
+        .await
+        .unwrap_err();
+    assert_eq!(handed.load(Ordering::SeqCst), 0, "handed on: {refused}");
+    assert!(
+        meridian_bus::routing::is_ownership_refusal(&refused),
+        "{refused}"
+    );
+    let facts = match meridian_bus::refusal_facts(&refused).and_then(|facts| facts.kind) {
+        Some(meridian_pb::v1::refusal_facts::Kind::Ownership(facts)) => facts,
+        other => panic!("no ownership facts: {other:?} in {refused}"),
+    };
+    assert_eq!(
+        (facts.item.as_str(), facts.owner_segment.as_str()),
+        ("control", "g0")
+    );
+    assert_eq!(
+        Token::new(facts.owner_generation, facts.owner_epoch),
+        routed
+    );
+    read_as(&m, WRITER, "g0", routed, "2026-10-07")
+        .await
+        .expect("answered by the writer it named");
+}
