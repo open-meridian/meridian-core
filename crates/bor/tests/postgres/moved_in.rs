@@ -193,6 +193,57 @@ async fn a_partition_moved_into_a_group_is_its_writers_own_at_the_look_never_ano
     blocking(move || drop((own, h)));
 }
 
+/// M2 7.1 I1, the tail (PR CI 51017592445's review, finding 2): a commit
+/// to a partition held above its writer's seat -- moved into its group
+/// through the record, so under its move's token -- is told under the
+/// epoch its entry says in the store, the head's as the commit read it:
+/// carried out of the commit. Before, the commit's observer was told the
+/// writer's seat's epoch, read again after the commit: below the entry's,
+/// so a follower comparing the change with the store's dropped the
+/// partition and read it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_commit_to_a_partition_held_above_its_writers_seat_is_told_under_its_entrys_epoch() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-CI2-TOLD", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    let row = blocking(|| row_of(&h, &partition));
+    let own = h
+        .one
+        .1
+        .database(row.database.expect("the record names its database"))
+        .clone();
+    // Each commit's epoch as its store tells it, in place of the writer's
+    // own observer.
+    let told = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    {
+        let told = Arc::clone(&told);
+        assert!(own.on_commit(Box::new(move |epoch, decided| {
+            told.lock().unwrap().extend(decided.iter().map(|_| epoch));
+        })));
+    }
+    write_once(&h.one.0, &accounts[0], 2).await.unwrap();
+    let seat = Store::epoch(own.as_ref());
+    assert!(
+        row.token.epoch > seat,
+        "held above its seat: {row:?}, seat {seat}"
+    );
+    let kept = blocking(|| {
+        own.read_changes(&partition, 0, meridian_changes::PAGE_MOST)
+            .expect("the partition's log is read")
+    });
+    let entry = kept.changes.last().expect("the entry committed").epoch;
+    assert_eq!(entry, row.token.epoch, "the entry says the record's token");
+    assert_eq!(
+        told.lock().unwrap().as_slice(),
+        [entry],
+        "told under its entry's epoch (the seat's is {seat})"
+    );
+    blocking(move || drop((own, h)));
+}
+
 /// `h`'s record's item reads made to fail, or to answer again: what a
 /// control database out of reach leaves a member reading an item's row.
 fn item_reads_fail(h: &TwoDatabases, fail: bool) {

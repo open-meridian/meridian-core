@@ -2834,6 +2834,7 @@ impl PostgresStore {
             for (at, part) in places.into_iter().zip(done) {
                 if let Ok(answer) = &mut answered[at] {
                     answer.joined(dataset, part, &partition);
+                    answer.committed_under(&partition, epoch);
                 }
             }
         }
@@ -4469,6 +4470,7 @@ impl Store for PostgresStore {
                 }
                 Self::move_head(tx, &partition, head, 0)?;
                 answer.joined(dataset, done, &partition);
+                answer.committed_under(&partition, epoch);
             }
             Ok(answer)
         })
