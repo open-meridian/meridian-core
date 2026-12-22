@@ -601,6 +601,7 @@ impl PostgresStore {
         // How a look ends: nothing kept, or committed, an epoch adopted
         // around the commit where the look raised it.
         enum Looked {
+            NoneOwned,
             Left,
             Same(String),
             Found(Timeline, String, Option<meridian_changes::token::Token>),
@@ -614,7 +615,7 @@ impl PostgresStore {
                     None => anchor_of(&mut **tx, self.groups, Some(mine))?,
                 };
                 let Some(anchor) = anchor else {
-                    return Ok(Looked::Left);
+                    return Ok(Looked::NoneOwned);
                 };
                 // A group past the first anchors on a partition it writes: held
                 // here against a move's switch while it is followed, and read again
@@ -694,6 +695,15 @@ impl PostgresStore {
                 Ok(Looked::Found(found, identity, raised))
             },
             |looked, commit| match looked {
+                Looked::NoneOwned => Ok(Timeline::Same),
+                // Its partition moved away while it looked: on a timeline
+                // met and not settled, no connection is handed out to write
+                // the group's others at their old token.
+                Looked::Left if self.watch.moved() => Err(StoreError::Unavailable(
+                    "the database is on a new timeline, and the partition this writer's look \
+                     read moved away while it looked: ask again"
+                        .into(),
+                )),
                 Looked::Left => Ok(Timeline::Same),
                 Looked::Same(identity) => {
                     commit.commit().map_err(unavailable)?;

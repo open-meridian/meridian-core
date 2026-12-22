@@ -213,3 +213,31 @@ fn a_seat_taken_again_raises_whatever_moved_before_the_looks_transaction() {
         assert_eq!(kept(&mut admin, &second).1, raised as i64, "{sql}");
     }
 }
+
+/// The partition a look read as its group's moved away before the look
+/// held it, on a timeline this writer has met and not settled: it hands out
+/// no connection to write the group's other partitions at their old token,
+/// refused to be asked again. The next look reads the group's next head.
+#[test]
+fn a_look_whose_partition_moved_away_on_a_new_timeline_answers_nothing_settled() {
+    let (_url, store, mut admin, owned) = group_one("bor-look-test-away");
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    admin
+        .execute(
+            "UPDATE book_partition_head SET writer_group = 0 WHERE partition = $1",
+            &[&owned[0]],
+        )
+        .unwrap();
+    // No new timeline met: looked at again at the next look, as before.
+    assert_eq!(
+        store.follow_timeline_from(&owned[0]).unwrap(),
+        Timeline::Same
+    );
+    store.timeline_watch().opened(ANOTHER);
+    let looked = store.follow_timeline_from(&owned[0]);
+    assert!(
+        matches!(looked, Err(StoreError::Unavailable(_))),
+        "{looked:?}"
+    );
+    assert!(store.timeline_watch().moved(), "not settled");
+}
