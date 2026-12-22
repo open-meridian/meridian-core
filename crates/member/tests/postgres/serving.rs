@@ -413,3 +413,30 @@ fn a_take_refused_for_what_time_settles_is_not_yet_and_a_final_one_is_not() {
         "a count not the record's is final: {another_count}"
     );
 }
+
+/// Review rows PR 1 R4 F6 (a) (M2 I5 as ruled 2026-12-20): the seed
+/// raising the seat's epoch, its holder kept, between a starting writer's
+/// read and its compare-and-set is no other's take: decided from the seat's
+/// change row, a seed's. The writer waits and takes its seat. Before, the
+/// higher epoch under a holder not its own was "another took it", and the
+/// writer stopped.
+#[test]
+fn a_seed_raised_between_a_writers_read_and_its_take_is_waited_out_never_another_took_it() {
+    super::floor::deposed_at_its_start_stops_and_never_takes_the_seat_again(
+        "seeded_compare",
+        super::floor::TookMeanwhile::SeededBeforeTheCompare,
+    );
+}
+
+/// Review rows PR 1 R4 F6 (b): a writer whose take was refused and whose
+/// read of the seat after it failed does not take from a holder other than
+/// the one it first read, until its next start: another took it meanwhile.
+/// Before, the refusal was waited on as one not settled, and the next try
+/// took the seat from the other.
+#[test]
+fn a_writer_whose_read_after_a_refused_take_failed_never_takes_from_another_holder() {
+    super::floor::deposed_at_its_start_stops_and_never_takes_the_seat_again(
+        "deposed_unread",
+        super::floor::TookMeanwhile::BeforeTheCompareUnread,
+    );
+}

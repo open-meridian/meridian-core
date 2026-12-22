@@ -1289,13 +1289,19 @@ fn a_writer_starting_before_its_stores_seed_has_passed_waits_and_nothing_is_plac
 /// How another member took a writer's seat while the writer's own take was
 /// in flight.
 #[derive(Clone, Copy)]
-enum TookMeanwhile {
+pub(super) enum TookMeanwhile {
     /// Between the writer's read of the seat and its compare-and-set: the
     /// record refuses the take, another took it.
     BeforeTheCompare,
     /// After the writer's take, whose answer was lost, and before its
     /// read-back, which finds the seat another's.
     BeforeTheReadBack,
+    /// Between the writer's read and its compare-and-set, and the writer's
+    /// read of the seat after the refusal fails (R4 F6 b).
+    BeforeTheCompareUnread,
+    /// No other: the seed raised the seat's epoch, its holder kept, between
+    /// the writer's read and its compare-and-set (R4 F6 a).
+    SeededBeforeTheCompare,
 }
 
 /// Review rows PR 1 R2 F2 (M2 I5 as ruled 2026-12-20: a writer with no
@@ -1308,7 +1314,10 @@ enum TookMeanwhile {
 /// the same name earlier on its search path, as the read-back's failover is
 /// above. Before, the refusal was waited on as one not settled, and the
 /// writer's next look took the seat back, deposing the other.
-fn deposed_at_its_start_stops_and_never_takes_the_seat_again(tag: &str, how: TookMeanwhile) {
+pub(super) fn deposed_at_its_start_stops_and_never_takes_the_seat_again(
+    tag: &str,
+    how: TookMeanwhile,
+) {
     let url = record_at(tag);
     seeded(&url, "street", 1);
     let seat = Seat {
@@ -1323,7 +1332,36 @@ fn deposed_at_its_start_stops_and_never_takes_the_seat_again(tag: &str, how: Too
         .get(0);
     let lost = format!("{schema}_lost");
     let _dropped = DroppedAfter((*url).to_string(), lost.clone());
+    // A plant that acts once a session: its first read of the seat.
+    let once = "coalesce(current_setting('meridian.planted', true), '') = ''";
     let planted = match how {
+        TookMeanwhile::SeededBeforeTheCompare | TookMeanwhile::BeforeTheCompareUnread => format!(
+            "CREATE FUNCTION {lost}.ownership_seat_now(s text, g integer,
+                 OUT holder text, OUT epoch bigint, OUT generation integer,
+                 OUT writer_groups integer)
+             LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NOT {once} AND {unread} THEN
+                     RAISE EXCEPTION 'the read after the refusal is lost';
+                 END IF;
+                 SELECT n.holder, n.epoch, n.generation, n.writer_groups
+                   INTO holder, epoch, generation, writer_groups
+                   FROM {schema}.ownership_seat_now(s, g) n;
+                 IF {once} THEN
+                     PERFORM set_config('meridian.planted', '1', false);
+                     {act};
+                 END IF;
+             END $$;",
+            unread = matches!(how, TookMeanwhile::BeforeTheCompareUnread),
+            act = if matches!(how, TookMeanwhile::SeededBeforeTheCompare) {
+                format!("PERFORM {schema}.ownership_seed_seat(s, writer_groups, g, epoch + 5)")
+            } else {
+                format!(
+                    "PERFORM {schema}.ownership_take_seat(s, g, writer_groups, holder, epoch, \
+                     'street-0_2', 'another start')"
+                )
+            },
+        ),
         TookMeanwhile::BeforeTheCompare => format!(
             "CREATE FUNCTION {lost}.ownership_seat_now(s text, g integer,
                  OUT holder text, OUT epoch bigint, OUT generation integer,
@@ -1351,6 +1389,12 @@ fn deposed_at_its_start_stops_and_never_takes_the_seat_again(tag: &str, how: Too
     setup
         .batch_execute(&format!("CREATE SCHEMA {lost}; {planted}"))
         .unwrap();
+    if matches!(how, TookMeanwhile::SeededBeforeTheCompare) {
+        let connect =
+            || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+        meridian_changes::seat::take_items(&connect, &seat, "street-0_0", "an older start")
+            .unwrap();
+    }
     let sessions = std::sync::Arc::new(AtomicU64::new(0));
     let (opened, at, other) = (
         std::sync::Arc::clone(&sessions),
@@ -1405,6 +1449,14 @@ fn deposed_at_its_start_stops_and_never_takes_the_seat_again(tag: &str, how: Too
         )
         .unwrap()
         .get(0);
+    if matches!(how, TookMeanwhile::SeededBeforeTheCompare) {
+        assert_eq!(
+            holder.as_deref(),
+            Some("street-0_1"),
+            "a seed's raise is no take: the writer waits and takes; it ended {ended:?}"
+        );
+        return;
+    }
     assert_eq!(
         holder.as_deref(),
         Some("street-0_2"),

@@ -37,6 +37,11 @@ pub struct Seats {
     /// The token this member last took the seat at, through this `Seats`
     /// or a clone of it: what a re-take answers for (verify-b1-pr2-r3 N1).
     taken: Arc<std::sync::Mutex<Option<Token>>>,
+    /// The seat as a take of this process's read it, where that take was
+    /// refused or lost and the seat could not be read after: until its next
+    /// start, no other holder is taken from (review rows PR 1 R4 F6 b;
+    /// [`meridian_changes::seat::take_items_since`]).
+    first: Arc<std::sync::Mutex<Option<meridian_changes::seat::Now>>>,
 }
 
 impl std::fmt::Debug for Seats {
@@ -95,6 +100,7 @@ impl Seats {
             open: Arc::new(move || crate::floor::opened(&config, tls.clone())),
             look: Arc::new(look),
             taken: Arc::default(),
+            first: Arc::default(),
         }))
     }
 
@@ -117,6 +123,7 @@ impl Seats {
             open: Arc::new(open),
             look: Arc::new(look),
             taken: Arc::default(),
+            first: Arc::default(),
         }
     }
 
@@ -152,11 +159,18 @@ impl Seats {
 
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
     pub fn take(&self, holder: &str, why: &str) -> Result<meridian_changes::seat::Taken, NotTaken> {
-        meridian_changes::seat::take_items(&|| self.looked(), &self.seat, holder, why)
-            .inspect(|taken| {
-                self.took(taken.token);
-            })
-            .map_err(|failed| self.named(failed))
+        let mut first = self.first.lock().unwrap_or_else(|held| held.into_inner());
+        meridian_changes::seat::take_items_since(
+            &|| self.looked(),
+            &self.seat,
+            holder,
+            why,
+            &mut first,
+        )
+        .inspect(|taken| {
+            self.took(taken.token);
+        })
+        .map_err(|failed| self.named(failed))
     }
 
     /// `token`, kept as the one this member last took the seat at.

@@ -40,6 +40,9 @@
 --   the same identity would otherwise wait for a raise nobody makes (the
 --   floor lists that identity), and one to a new identity is answered by
 --   the 6.4 raise that follows (the restore orchestrator 5.1).
+-- - `ownership_seat_cause(store, writer_group, holder, epoch)`: the cause
+--   of the change row that set the seat to holder@epoch: a
+--   take's why, or `seed` (review rows PR 1 R4 F6).
 --
 -- A record whose raise predates this migration names no identity: its
 -- raiser raises once more, and every seat is taken again at the first
@@ -265,5 +268,33 @@ $body$);
 END
 $do$;
 
+-- The cause of the change row that set a seat to `holder`@`epoch`: a
+-- take's `why`, or `seed` where the seed raised its epoch and kept its
+-- holder (0039, 0042). What a taker reads where its compare-and-set was
+-- refused, or its read-back finds the seat moved on: another took it only
+-- where a take set it (M2 I5 as ruled 2026-12-20; review rows PR 1 R4 F6).
+-- None where no change row set it so. Read only there, never per look.
+DO $do$
+BEGIN
+    EXECUTE
+        'CREATE FUNCTION ownership_seat_cause(store text, writer_group integer, holder text,
+                                              epoch bigint)
+         RETURNS text
+         LANGUAGE sql
+         STABLE
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+    SELECT c.cause
+      FROM ownership_change c
+     WHERE c.what = 'seat:' || $1 || '/' || $2
+       AND c.became = coalesce($3, 'none') || '@' || $4
+     ORDER BY c.sequence DESC
+     LIMIT 1
+$body$);
+END
+$do$;
+
 REVOKE ALL ON FUNCTION ownership_database_identity() FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_identity_answered() FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_seat_cause(text, integer, text, bigint) FROM PUBLIC;
