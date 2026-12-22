@@ -345,6 +345,26 @@ fn aborted(
     }
 }
 
+/// What a move's request is refused once its own act has closed the
+/// account: never as one about ownership, which is final and says nothing
+/// was recorded (M5 5.3). The close is made and its open owed, so it is to
+/// be asked again: the owner then names the partition the account went to,
+/// and its writer opens it. A request not addressed to an owner is handed
+/// on, as before.
+fn owed_after(closed_here: bool, account: &str, target: &str, failed: StoreError) -> StoreError {
+    let addressed = meridian_bus::routing::asked::now().is_some();
+    if !closed_here
+        || !addressed
+        || !meridian_bus::routing::is_ownership_refusal(&failed.on_the_bus())
+    {
+        return failed;
+    }
+    StoreError::Held(format!(
+        "account {account} is closed for its move to {target}, whose writer has its open to make: \
+         ask again in a moment"
+    ))
+}
+
 /// [`move_account`] under `settings` (`moves.switchSeconds`, readyLagMs,
 /// CI's lag and digest files).
 pub fn move_account_with(
@@ -398,6 +418,8 @@ pub fn move_account_with(
     if let Standing::In(partition) = &standing {
         store.answers_as_routed(partition)?;
     }
+    // Whether this request's own act closed it.
+    let mut closed_here = false;
     let closed = match standing {
         Standing::Between(moved) if moved.to_partition != target => {
             return Err(StoreError::Precondition {
@@ -545,6 +567,7 @@ pub fn move_account_with(
             })?;
             meridian_changes::moves::points::reached("book.account.closed", account)
                 .map_err(StoreError::Unavailable)?;
+            closed_here = true;
             closed
         }
     };
@@ -557,7 +580,9 @@ pub fn move_account_with(
     // after the account moved on and back would move the record's row
     // again.
     if !journal.iter().any(|entry| entry.idempotency_key == key) {
-        store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
+        store
+            .switch_account(account, &closed.from_partition, &closed.to_partition)
+            .map_err(|failed| owed_after(closed_here, account, target, failed))?;
     }
     // A member stopped between the switch and the open leaves the record
     // naming the target, not opened there (M2 4.2 step 5): a test stops it
@@ -589,7 +614,8 @@ pub fn move_account_with(
             if matches!(failed, StoreError::NotOwned { .. }) {
                 meridian_bus::owners::named_by_the_record();
             }
-        })?;
+        })
+        .map_err(|failed| owed_after(closed_here, account, target, failed))?;
     let opened = match acted {
         crate::store::Acted::Committed(decided) => {
             crate::service::announce(bus, &decided, None, None);

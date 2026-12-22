@@ -167,16 +167,15 @@ async fn a_command_routed_to_the_group_its_partition_left_names_the_target() {
     blocking(move || drop(h));
 }
 
-/// `account`'s move to `to`, asked of group `group`'s member as a request
-/// addressed its owner value, routed by `routed`, a partition and its token.
-fn moved_as(
+/// `account`'s move to `to`, answered by `h`'s member that `owner`
+/// addresses, as the bus would carry it.
+fn moved_at(
     h: &TwoDatabases,
-    group: u32,
+    owner: &str,
     account: &str,
     to: &str,
-    (held, routed): (&str, Token),
 ) -> Result<meridian_domain::v1::AccountMoved, String> {
-    let (bus, book) = if group == 0 { &h.zero } else { &h.one };
+    let (bus, book) = addressed(h, owner);
     let now = bus.clock().now_ns();
     let ctx = meridian_bor::decide::Context {
         acting_for: PERSON.into(),
@@ -191,20 +190,57 @@ fn moved_as(
         reason: "to the other writer group".into(),
         idempotency_key: String::new(),
     };
-    asked::within(
-        Asked::new(&format!("g{group}"), &[routed.routed(held)]),
-        || {
-            meridian_bor::moves::move_account(bus, book.as_ref(), &ctx, &request)
-                .map_err(|failed| failed.on_the_bus())
-        },
-    )
+    meridian_bor::moves::move_account(bus, book.as_ref(), &ctx, &request)
+        .map_err(|failed| failed.on_the_bus())
 }
 
-/// M5 5.2 and 5.3: an account's move into the other group's partition. The
+/// M5 5.2 and 5.3: an account's move into the other group's partition,
+/// `to`, from `from`, group 0's, each asked as an asker's bus asks it. The
 /// member that is not its account's owner answers "not the owner" and
-/// closes nothing; the owner closes it and, the account having left its
-/// partition, answers "not the owner" naming the new partition's; asked
-/// there again, it is opened. Nothing is handed on.
+/// closes nothing. The owner closes it and answers that its open is owed,
+/// asked again in a moment: never an ownership refusal once its close has
+/// committed (review b2-part2b F3), which says nothing was recorded. Asked
+/// again, the account having left, the owner names the new partition, whose
+/// writer opens it in the one re-route. Nothing is handed on.
+fn closed_by_its_owner_and_opened_by_the_next(
+    h: &TwoDatabases,
+    account: &str,
+    from: &str,
+    to: &str,
+) {
+    let map = mapped(h, account, from);
+    let entries = || h.zero.1.journal(account).unwrap().len();
+    let handed = h.broker.handed.load(Ordering::SeqCst);
+    let before = entries();
+    let missed = asked::within(Asked::new("g1", &[token_of(h, from).routed(from)]), || {
+        moved_at(h, "g1", account, to)
+    });
+    let missed = facts_of(&missed.unwrap_err());
+    assert_eq!(
+        (missed.item.as_str(), missed.owner_segment.as_str()),
+        (from, "g0")
+    );
+    assert_eq!(entries(), before);
+
+    let (owners, closed) = asked_by(&map, account, |owner| moved_at(h, owner, account, to));
+    let closed = closed.unwrap_err();
+    assert_eq!(entries(), before + 1, "closed: {closed}");
+    assert!(!routing::is_ownership_refusal(&closed), "{closed}");
+    assert!(closed.contains(to), "names where it goes: {closed}");
+    assert!(
+        meridian_bus::refusal_retry_after(&closed).is_some(),
+        "to be asked again: {closed}"
+    );
+    assert_eq!(owners, ["g0"]);
+
+    let (owners, opened) = asked_by(&map, account, |owner| moved_at(h, owner, account, to));
+    let opened = opened.expect("opened by its new owner");
+    assert_eq!(owners, ["g0", "g1"], "in one re-route");
+    assert!(opened.opening_sequence > 0, "{opened:?}");
+    assert_eq!(map.account("bor", account).as_deref(), Some(to));
+    assert_eq!(h.broker.handed.load(Ordering::SeqCst), handed);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_routed_move_of_an_account_is_closed_by_its_owner_and_opened_by_the_next() {
     let h = blocking(two_databases);
@@ -212,34 +248,18 @@ async fn a_routed_move_of_an_account_is_closed_by_its_owner_and_opened_by_the_ne
     let account = accounts_in("ACC-2B-MOVE", &from, 1, &h.zero.0, h.zero.1.as_ref())
         .await
         .remove(0);
-    blocking(|| {
-        let token = |partition: &str| {
-            let held = moved_in::row_of(&h, partition).token;
-            Token::new(held.generation, held.epoch)
-        };
-        let (left, entered) = (token(&from), token(&to));
-        let handed = h.broker.handed.load(Ordering::SeqCst);
-        let entries = h.zero.1.journal(&account).unwrap().len();
+    blocking(|| closed_by_its_owner_and_opened_by_the_next(&h, &account, &from, &to));
+    blocking(move || drop(h));
+}
 
-        let missed = facts_of(&moved_as(&h, 1, &account, &to, (&from, left)).unwrap_err());
-        assert_eq!(missed.owner_segment, "g0");
-        assert_eq!(h.zero.1.journal(&account).unwrap().len(), entries);
-
-        let closed = moved_as(&h, 0, &account, &to, (&from, left)).unwrap_err();
-        assert!(closed.contains(&to), "names where it went: {closed}");
-        let closed = facts_of(&closed);
-        assert_eq!(closed.item, to);
-        assert_eq!(closed.owner_segment, "g1");
-        assert_eq!(
-            (closed.owner_generation, closed.owner_epoch),
-            (entered.generation, entered.epoch)
-        );
-
-        let opened =
-            moved_as(&h, 1, &account, &to, (&to, entered)).expect("opened by its new owner");
-        assert!(opened.opening_sequence > 0, "{opened:?}");
-        assert_eq!(h.broker.handed.load(Ordering::SeqCst), handed);
-    });
+/// The same where the partition it enters is held at a lower token than the
+/// one it leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_move_into_a_partition_at_a_lower_token_is_opened_by_its_owner() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(1, 1), partition_of(1, 0));
+    let account = moved_into_zero(&h, "ACC-2B-LOWER", &from, &to).await;
+    blocking(|| closed_by_its_owner_and_opened_by_the_next(&h, &account, &from, &to));
     blocking(move || drop(h));
 }
 
