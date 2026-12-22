@@ -354,12 +354,6 @@ impl Spread {
             .lock()
             .expect("settled poisoned")
             .retain(|(held, _)| held != partition);
-        // Where the record named it, a move's pointer may have let it go
-        // there: found by its heads until a move's switch updates the
-        // record (rows part 4).
-        for store in &self.stores {
-            store.unplace(partition);
-        }
     }
 
     /// The database a read naming an account of `partition` is sent to, by
@@ -744,7 +738,7 @@ impl Store for Spread {
     ) -> Result<Acted> {
         // Where it is placed, wherever that is: the store then hands an
         // account of another group's on, never placing it again here.
-        let placed = self.placed_now(account_id)?;
+        let mut placed = self.placed_now(account_id)?;
         // A write that finds its partition moving between databases waits
         // for the target's open within the hold (step 3d; the review's C3),
         // and never past its caller's deadline (section 6.8): each
@@ -796,9 +790,12 @@ impl Store for Spread {
             let now = std::time::Instant::now();
             let waits = match acted {
                 // Its own group's partition headed elsewhere: moved home, or
-                // not yet -- routed again.
+                // not yet, or the account found in another of the group's
+                // partitions, written in another database (R1 F4) -- routed
+                // again, to the partition the store names.
                 Err(StoreError::NotOwned { partition, group }) if group == self.groups.mine() => {
                     self.route_again(&partition);
+                    placed = Some(partition);
                     routed += 1;
                     false
                 }

@@ -116,7 +116,7 @@ impl PostgresStore {
     /// row names (`named`, M2 2.3), else the one this member took it in
     /// with its seat, else its group's home by the view. No database is
     /// asked.
-    fn database_of_partition(&self, partition: &str, named: Option<u32>) -> u32 {
+    pub(super) fn database_of_partition(&self, partition: &str, named: Option<u32>) -> u32 {
         let count = self.databases.get().map_or(1, |linked| linked.len() as u32);
         named
             .filter(|d| *d < count)
@@ -333,6 +333,21 @@ impl PostgresStore {
         let held = meridian_changes::assignment::now(&mut client, &item)
             .map_err(|failed| unread(silent_where_cancelled(failed.to_string())))?;
         Ok(Some(held.map(|held| held.writer_group)))
+    }
+
+    /// Whether `partition`, which this database's row of an account names,
+    /// is this group's and written in another of its databases, the one
+    /// the record names for it: the account closed here toward it (M2 4.2,
+    /// steps 2 to 5; 4.5). Where the record holds the account is read
+    /// before it is acted on -- held here until its switch, never routed
+    /// between the group's databases (review rows PR 1, R1 F4). With no
+    /// record wired, never.
+    pub(super) fn closed_toward_another(&self, partition: &str) -> bool {
+        self.looks_up_in_record()
+            && self.groups.owns(partition)
+            && self
+                .home_of(partition)
+                .is_some_and(|home| !std::ptr::eq(home.as_ref(), self))
     }
 
     /// Where this store last found `account_id`, from its cache alone.

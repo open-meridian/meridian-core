@@ -8947,6 +8947,16 @@ fn two_databases_handing_opens() -> TwoDatabases {
 /// [`two_databases_snapshotting`] over `count` databases: the two groups'
 /// own, and past them databases neither group's home is in.
 fn databases(count: usize, interval: Option<u64>) -> TwoDatabases {
+    databases_placing(count, interval, &[])
+}
+
+/// [`databases`], each partition `placed` names held by the record in the
+/// database beside it ([`placing::book_record_placing`]).
+fn databases_placing(
+    count: usize,
+    interval: Option<u64>,
+    placed: &[(String, u32)],
+) -> TwoDatabases {
     use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = (0..count)
@@ -8965,7 +8975,7 @@ fn databases(count: usize, interval: Option<u64>) -> TwoDatabases {
     // Each group's seat taken through the record by its member, with its
     // items, and its stores taken over by the take (M2 4.1 steps 1-2), as
     // bor-bin's holding does.
-    let record = placing::book_record("bor_databases", 2, count as u32);
+    let record = placing::book_record_placing("bor_databases", 2, count as u32, placed);
     let seats = [
         placing::seat_taken(&record, 0, 2),
         placing::seat_taken(&record, 1, 2),

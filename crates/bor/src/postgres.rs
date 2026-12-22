@@ -2502,19 +2502,19 @@ impl PostgresStore {
             .unwrap_or_default()
     }
 
-    /// The store of the database `partition`'s writer group is at home in;
-    /// none where the book has one database.
+    /// The store of the database `partition` is written in: the one the
+    /// record named for it, else its writer group's home
+    /// ([`Self::database_of_partition`]; M2 2.3, A11). None where the book
+    /// has one database.
     fn home_of(&self, partition: &str) -> Option<Arc<PostgresStore>> {
         let linked = self.databases.get().filter(|linked| linked.len() > 1)?;
-        let home = meridian_changes::databases::of_group(
-            self.groups.owner(partition),
-            linked.len() as u32,
-        );
-        linked.get(home as usize)?.upgrade()
+        linked
+            .get(self.database_of_partition(partition, None) as usize)?
+            .upgrade()
     }
 
-    /// Whether this database is the one `partition`'s writer group is at
-    /// home in.
+    /// Whether this database is the one `partition` is written in
+    /// ([`Self::home_of`]).
     fn is_home_of(&self, partition: &str) -> bool {
         self.home_of(partition)
             .is_some_and(|home| std::ptr::eq(home.as_ref(), self))
@@ -3475,8 +3475,12 @@ impl PostgresStore {
                 });
             match acted {
                 // No row of it here: where the other databases hold it,
-                // read outside its batch's transaction.
-                Err(StoreError::Moved(now)) if now.is_empty() => {
+                // read outside its batch's transaction. Or its row here
+                // names another of this group's databases' partitions:
+                // where the record holds it (R1 F4).
+                Err(StoreError::Moved(now))
+                    if now.is_empty() || self.closed_toward_another(&now) =>
+                {
                     let found = self.found_for(&mut command)?;
                     self.place(account_id, &found);
                     partition = found;
@@ -7223,11 +7227,6 @@ impl PostgresStore {
     /// ([`meridian_changes::Fence::placed_in`]).
     pub fn placed_in(&self, item: &str) -> Option<u32> {
         self.fence.placed_in(item)
-    }
-
-    /// `item` found by its heads from here ([`meridian_changes::Fence::unplace`]).
-    pub fn unplace(&self, item: &str) -> bool {
-        self.fence.unplace(item)
     }
 
     /// This store's database among the book's: its place in the list it

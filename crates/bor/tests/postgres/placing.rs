@@ -63,6 +63,18 @@ pub(super) fn record_of(tag: &str, groups: u32) -> Scratch {
 /// partitions held at its owner, in its owner's home database -- as the
 /// book's heads place them before any move.
 pub(super) fn book_record(tag: &str, groups: u32, databases: u32) -> Scratch {
+    book_record_placing(tag, groups, databases, &[])
+}
+
+/// [`book_record`], each partition `placed` names held in the database
+/// beside it, its owner's still: where its heads are when the database
+/// count was raised and it is not moved home yet (M2 2.5; A11).
+pub(super) fn book_record_placing(
+    tag: &str,
+    groups: u32,
+    databases: u32,
+    placed: &[(String, u32)],
+) -> Scratch {
     let record = Scratch::ownership_record(&super::url(), &unique(tag).replace('-', "_"));
     let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
     for group in 0..groups as i32 {
@@ -77,7 +89,13 @@ pub(super) fn book_record(tag: &str, groups: u32, databases: u32) -> Scratch {
     for n in 0..8 {
         let partition = meridian_bor::store::partition_named(n);
         let owner = meridian_changes::groups::owner(&partition, groups);
-        let home = meridian_changes::databases::of_group(owner, databases);
+        let home = placed
+            .iter()
+            .find(|(named, _)| *named == partition)
+            .map_or_else(
+                || meridian_changes::databases::of_group(owner, databases),
+                |(_, database)| *database,
+            );
         let item = Item {
             store: "bor".into(),
             item: partition,
@@ -1303,4 +1321,60 @@ fn a_bookings_allocation_with_the_record_silent_is_refused_never_placed_in_no_pa
         answered.starts_with("Err(") && answered.contains(CONTROL_SILENT),
         "refused, naming the control database: {answered}"
     );
+}
+
+/// Review rows PR 1 R1 F4 (M2 4.2, between steps 2 and 4: the account has
+/// no writer, and its writes are held up to `moves.holdSeconds`; 4.5; M5
+/// 5.5): an account moved between two partitions of writer group 0's, the
+/// target placed by the record in another of the group's databases, its
+/// member stopped after the close and before the switch. A write asked of
+/// the group then is held for the switch, and written once the move,
+/// asked again, switches and opens it. Before, the group's own database
+/// was taken for the target's home, so the write was routed between the
+/// two databases and refused "switching" at once, never held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_write_between_a_close_and_its_switch_into_another_of_the_groups_databases_is_held() {
+    let (from, to) = (partition_of(0, 0), partition_of(0, 1));
+    let h = blocking({
+        let placed = [(to.clone(), 1)];
+        move || databases_placing(2, None, &placed)
+    });
+    assert_eq!(
+        h.zero.1.database(0).placed_in(&to),
+        Some(1),
+        "the target placed by the record in group 0's other database"
+    );
+    let account = accounts_in("ACC-F4-HELD", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    stopped_after_its_close(&h, 0, &account, &from, &to).await;
+    let started = std::time::Instant::now();
+    let write = {
+        let (bus, account) = (h.zero.0.clone(), account.clone());
+        tokio::spawn(async move {
+            let written = write_within(
+                &bus,
+                &account,
+                "between its close and its switch",
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            (written, started.elapsed())
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let switched = moved_by_request(&h, 0, &account, &to).await;
+    assert!(switched.is_ok(), "switched and opened: {switched:?}");
+    let (written, after) = write.await.unwrap();
+    assert!(
+        written.is_ok(),
+        "held for the switch and written once it opened, not refused after {after:?}: {written:?}"
+    );
+    assert!(blocking(|| opened_in(&h, &account, &to)), "opened in {to}");
+    assert_eq!(
+        blocking(|| held_in(&h, &account)).as_deref(),
+        Some(to.as_str()),
+        "the record's row names the target"
+    );
+    blocking(move || drop(h));
 }
