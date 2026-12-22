@@ -873,7 +873,55 @@ def none_serving(moved, namespace=None):
     return rollout.none_serving(sorted(moved), json.loads(done.stdout)["items"] if done.returncode == 0 else [])
 
 
-def rolled_back_as_ruled(s, what, moved, release=None, namespace=None, seconds=600):
+def waiting_for_the_raise(s, what, release, namespace, seconds=300):
+    """After an upgrade that applied config's 0044 with no conductor to
+    raise: the street store's, the book's and the lake's upgraded pods each
+    unready, saying what they wait for (rollout.not_waiting), checked, the
+    words printed so the run's log keeps them. Answers why each is not."""
+    left, said = {workload: ["not read"] for workload in rollout.WAITING}, {}
+
+    def waiting():
+        nonlocal left, said
+        left, said = rollout.waiting_read(namespace, release, IMAGE)
+        return not any(left.values())
+    try:
+        wait_for("the stores' members waiting for the raise", waiting, seconds=seconds)
+    except SystemExit:
+        pass
+    for pod, line in sorted(said.items()):
+        print(f"    | {pod}: {line[:500] or 'said nothing of it'}", flush=True)
+    for workload, why in left.items():
+        s.check(not why, f"{what}: with no conductor to raise, the {workload} workload's upgraded pod is not ready and says it "
+                f"waits for the raise" + (f"; not: {'; '.join(why)}" if why else ""))
+    return left
+
+
+def street_taken_over(s, what, release, namespace, ask, wrote, seconds=300):
+    """The street store, upgraded again over the published pod that went on
+    writing at the token `wrote`: taken over by its upgraded pod
+    (rollout.not_taken_over), waited for within `seconds` and checked.
+    Answers the epoch and the last sequence committed below it, or None."""
+    left, now = ["not read"], None
+
+    def taken():
+        nonlocal left, now
+        done = subprocess.run(["kubectl", "--namespace", namespace, "get", "pods", "-l",
+                               f"app.kubernetes.io/instance={release}", "-o", "json"], capture_output=True, text=True,
+                              errors="replace")
+        now = rollout.street_take(ask(rollout.STREET_TAKE_SQL))
+        left = rollout.not_taken_over(wrote, now, [p["metadata"]["name"] for p in rollout.upgraded_pods(
+            rollout.SERVES_THROUGH, json.loads(done.stdout)["items"], IMAGE)])
+        return not left
+    try:
+        wait_for("the street store's takeover", taken, seconds=seconds)
+    except SystemExit:
+        pass
+    s.check(not left, f"{what}: the street store taken over from the published pod by its upgraded one, a WriterTookOver "
+            f"above the token it wrote at ({wrote} then {now and now['took']})" + (f"; not: {'; '.join(left)}" if left else ""))
+    return None if left else (now["took"][1], now["last_below"])
+
+
+def rolled_back_as_ruled(s, what, moved, release=None, namespace=None, seconds=600, waited=None):
     """After a rollback: every workload of the release rolled out
     (rolled_out), or, where the upgrade moved a ruled store's schema
     (`moved`, moved_by_the_upgrade), the state ruled until v33 item 2:
@@ -882,16 +930,21 @@ def rolled_back_as_ruled(s, what, moved, release=None, namespace=None, seconds=6
     newer than its binary understands -- its other copies still the upgraded
     release's and serving (rollout.refused_as_ruled). Waited for within the
     limit `rolled_out` has, no longer; what the refused pod said is printed,
-    so the run's log keeps it."""
-    state, left, said = rollout.rollback_settled(namespace or NAMESPACE, release or RELEASE, sorted(moved), IMAGE,
-                                                 seconds)
+    so the run's log keeps it. With `waited`, read before the rollback, the
+    street store's published pod may have served through it all
+    (rollout.refused_as_ruled)."""
+    state, left, said = rollout.rollback_settled(
+        namespace or NAMESPACE, release or RELEASE, sorted(moved), IMAGE, seconds,
+        read=lambda *args: rollout.rollback_read(*args, waited=waited))
     for pod, lines in sorted(said.items()):
         print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
     if state == "refused as ruled":
         s.check(True, f"{what}: every workload of the release rolled out but the "
                 f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, refused on a schema ahead "
                 f"of it with exit 1 and its upgraded copies, as its strategy keeps them, serving, and any that "
-                f"waits on one with none serving up and not ready, as ruled until v33 item 2 "
+                f"waits on one with none serving up and not ready"
+                + (", or the street's published pod, never stopped and still serving" if waited else "")
+                + ", as ruled until v33 item 2 "
                 f"({'; '.join(left[:2])}; {'; '.join(rollout.refusal_said(said)[:2])})")
     else:
         s.check(state == "rolled out", f"{what}: every workload of the release rolled out"
@@ -3722,6 +3775,11 @@ volumeBindingMode: WaitForFirstConsumer
         checked = archived("check")
         s.check(checked.returncode == 0, "host paths: a segment archived by the database as 70 and found there "
                 "(pgBackRest's check)" + ("" if checked.returncode == 0 else f": {(checked.stdout + checked.stderr)[-300:]}"))
+        # Only where this upgrade applied config's 0044: from a release that
+        # has it, the record names the identity its conductor answered.
+        unraised = {}
+        if schemas.get("config", rollout.IDENTITY_NAMED) < rollout.IDENTITY_NAMED <= schemas_now(asked).get("config", 0):
+            unraised = waiting_for_the_raise(s, "host paths", release, namespace)
 
         print("H2: rolled back by `meridian rollback-deployment`", flush=True)
         moved = moved_by_the_upgrade(s, schemas, asked, "host paths: ")
@@ -3747,7 +3805,9 @@ volumeBindingMode: WaitForFirstConsumer
                     f"host paths: meridian rollback-deployment waited its limit for the workload the published "
                     f"release refuses to start ({', '.join(waited)}) and no other, and did not call the rollback "
                     f"done: exit {back.returncode}")
-            rolled_back_as_ruled(s, "host paths: rolled back", moved, release, namespace, seconds=0)
+            rolled_back_as_ruled(s, "host paths: rolled back", moved, release, namespace, seconds=0,
+                                 waited=(unraised["street"], rollout.migrated_at_ns(moved["street"][1]))
+                                 if unraised and "street" in moved else None)
         else:
             s.check(back.returncode == 0,
                     f"host paths: meridian rollback-deployment returned it: exit {back.returncode}")
@@ -3768,6 +3828,7 @@ volumeBindingMode: WaitForFirstConsumer
         print("H3: upgraded with the conductor and the database kept as root, and no pod held to runAsNonRoot",
               flush=True)
         images_on_every_node(s, "host paths: before the second upgrade")
+        wrote = tuple(int(part) for part in asked(rollout.STREET_HEAD_SQL).split("|") if part.isdigit())
         kept = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m",
                     *helm_conflicts(release, namespace), *ours, "--set", "conductor.runAsUser=0", "--set", "database.runAsUser=0",
                     "--set", "podSecurityContext.runAsNonRoot=false")
@@ -3783,10 +3844,16 @@ volumeBindingMode: WaitForFirstConsumer
                 f"database the same rows ({last})")
         floor_held(s, "host paths: upgraded again, the floor adopted", False, namespace, full, release, asked)
         migrated_nothing(s, "host paths: upgraded again", moved, asked)
+        took = unraised and street_taken_over(s, "host paths: upgraded again", release, namespace, asked, wrote)
         started = wait_for("the edge plugin started", lambda: (p := plugin()).get("state") == "running" and p,
                            seconds=300)
         s.check(started.get("image", "").endswith(rootless),
                 f"host paths: with podSecurityContext.runAsNonRoot false the edge plugin on {rootless} runs ({started})")
+        if took:
+            epoch, last = took
+            now = asked(rollout.street_below_sql(epoch))
+            s.check(now == str(last), f"host paths: upgraded again: nothing committed to the street store by the published "
+                    f"pod after it was taken over at epoch {epoch} (its last at sequence {last}; now {now or 'not read'})")
     except SystemExit as stopped:
         s.check(False, f"host paths: {str(stopped)[-300:]}")
         # What the namespace held when it stopped, before it is deleted: the

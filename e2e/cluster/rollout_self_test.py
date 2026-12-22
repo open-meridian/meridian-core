@@ -6,6 +6,8 @@ that file is held under the size limit (S2)."""
 
 import json
 import os
+import re
+import sqlite3
 import sys
 
 from rollout import *  # noqa: F401,F403  (the helpers under test, by the names rollout.py gives them)
@@ -599,6 +601,97 @@ def self_test():
     holds(not why and not any("broker" in line for line in whole), True,
           f"the broker's set excused by name, read across a dashboard migration ({whole}; {why})")
     holds(bool(told.get("dashboard-old-wpsmt")), True, "and the refused copy's log read")
+    # Host paths, PR CI 50963125803: 0044 applied with no conductor to raise,
+    # so the street store's upgraded pod was never ready and its published one
+    # never stopped; rolled back, that pod is the Deployment's again. Admitted
+    # with every condition of 2026-12-21's ruling, and each failing by itself
+    # is a fault. The migration is the run's; its rows as migrations_sql says.
+    migrated = migrated_at_ns("15 rows, newest 15, last applied at 1797911080527725783")
+    holds(migrated == 1797911080527725783, True, "when the last migration was applied, from its rows")
+    holds(migrated_at_ns("0 rows, newest 0, last applied at 0") or migrated_at_ns(""), False, "no migration: no time")
+    before, after = "2026-12-22T03:43:02Z", "2026-12-22T03:44:41Z"
+    holds(stamp_s(before) * 1_000_000_000 < migrated < stamp_s(after) * 1_000_000_000, True, "the two times straddle it")
+
+    def published(made=before, started=before, ready=True, restarts=0, component="street"):
+        pod = copy(f"{component}-old-fb79t", theirs, ready, restarts=restarts, waiting=False, component=component)
+        pod["metadata"]["creationTimestamp"] = made
+        pod["status"]["containerStatuses"][0]["state"] = {"running": {"startedAt": started} if started else {}}
+        return pod
+    surge = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}}
+    street = labelled(deployment("street", 1, 1, 1, strategy=surge), "street")
+    said_so = (f"INFO meridian_member: waiting for street's seat in the ownership record: the record names no raise "
+               f"answering it yet: {WAITS_FOR_THE_RAISE}; the member told the floor (the conductor) raises for it")
+    waiting_pod = copy("street-new-kt5xf", ours, False, waiting=False, component="street")
+
+    def through(want, what, workload="street", waited=((), migrated), **state):
+        back = {"moved": [workload], "deployments": [street], "statefulsets": [], "ours": ours, "said": {},
+                "pods": [published()], **state}
+        why = refused_as_ruled(**back, waited=waited)
+        if bool(why) == want:
+            failed.append(f"a store migrated beneath a pod that never stopped, {what}: {'as ruled' if want else 'a fault'} "
+                          f"was wanted, it said {why or 'as ruled'}")
+    through(True, "every condition met")
+    through(False, "nothing read before the rollback", waited=None)
+    through(False, "the pod made since the migration, serving", pods=[published(made=after, started=after)])
+    through(False, "the pod's container started since the migration", pods=[published(started=after)])
+    through(False, "the pod made in the migration's own second", pods=[published(started="2026-12-22T03:44:40Z")])
+    through(False, "when the pod's container started not said", pods=[published(started=None)])
+    through(False, "when the store was migrated not read", waited=((), None))
+    through(False, "the pod restarted", pods=[published(restarts=1)])
+    through(False, "the pod not ready", pods=[published(ready=False)])
+    through(False, "the Deployment not rolled out on it",
+            deployments=[labelled(deployment("street", 1, 1, 0, strategy=surge), "street")])
+    through(False, "the upgraded pod ready before the rollback",
+            waited=(not_waiting("street", [copy("street-new-kt5xf", ours, True, waiting=False, component="street")], ours,
+                                {"street-new-kt5xf": said_so}), migrated))
+    through(False, "the upgraded pod unready for another reason",
+            waited=(not_waiting("street", [waiting_pod], ours, {"street-new-kt5xf": "no database answers"}), migrated))
+    through(False, "an upgraded pod left beside it", pods=[published(), waiting_pod])
+    for store, workload in (("book", "bor"), ("lake", "lake")):
+        through(False, f"the {store}'s, which its strategy stops first", moved=[store],
+                deployments=[labelled(deployment(workload, 1, 1, 1, strategy=NO_SURGE), workload)],
+                pods=[published(component=workload)])
+    holds(not_waiting("street", [waiting_pod], ours, {"street-new-kt5xf": said_so}), False,
+          "the upgraded pod unready and saying what it waits for")
+    holds(not_waiting("street", [published()], ours, {}), True, "no upgraded pod")
+
+    def three(args, **_):
+        if args[3] == "get":
+            return Answered(json.dumps({"items": [published()] + [
+                copy(f"{workload}-new", ours, False, waiting=False, component=workload) for workload in WAITING]}))
+        return Answered("" if args[4] == "lake-new" else f"started\n{said_so}\nanother line")
+    left, told = waiting_read("ns", "trial", ours, run=three)
+    holds({workload: bool(why) for workload, why in left.items()} == {"street": False, "bor": False, "lake": True}, True,
+          f"the three read, the one that says nothing named ({left})")
+    holds(told == {"street-new": said_so, "bor-new": said_so, "lake-new": ""}, True, "and each one's words kept")
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates", "member", "src",
+                           "floor.rs")) as source:
+        holds(WAITS_FOR_THE_RAISE in re.sub(r"\\\n\s*", "", source.read()), True, "the words are the member's own")
+    # Upgraded again: its upgraded pod takes over from that one, above the
+    # token it wrote at, and nothing of the published pod's comes after.
+    kept = sqlite3.connect(":memory:")
+    kept.executescript(
+        "create table partition_head (partition text, generation integer, epoch integer);"
+        "create table street_writer_took_over (generation integer, epoch integer, member text, at_ns integer);"
+        "create table street_change (partition text, sequence integer, epoch integer, kind text, committed_at_ns integer);"
+        "insert into partition_head values ('street', 2, 9), ('control', 2, 9);"
+        "insert into street_writer_took_over values (0, 4, 'street-old-fb79t', 100), (2, 9, 'street-new-2', 200);"
+        "insert into street_change values ('street', 1, 4, 'statement.insert', 110), ('street', 2, 4, 'statement.insert', 120),"
+        "('control', 1, 9, 'meridian.v1.WriterTookOver', 200), ('street', 3, 9, 'statement.insert', 210);")
+
+    def one(sql):
+        return "|".join(str(value) for value in kept.execute(sql).fetchone())
+    now = street_take(one(STREET_TAKE_SQL))
+    holds(now == {"head": (2, 9), "took": (2, 9), "member": "street-new-2", "recorded": 1, "last_below": 2, "first_at": 3},
+          True, f"the street store's take read ({now})")
+    holds((one(STREET_HEAD_SQL), one(street_below_sql(9))) == ("2|9", "2"), True, "its head, and its last below the take")
+    holds(not_taken_over((0, 4), now, ["street-new-2"]), False, "taken over by its upgraded pod")
+    for want, what in ((None, "nothing read"), ({"took": (0, 4), "head": (0, 4)}, "no takeover above the published pod's token"),
+                       ({"head": (2, 10)}, "its head at another token"), ({"member": "street-old-fb79t"}, "another pod's takeover"),
+                       ({"recorded": 0}, "no WriterTookOver in its log"),
+                       ({"last_below": 4}, "a commit of the published pod after the first under the take")):
+        holds(not_taken_over((0, 4), want and {**now, **want}, ["street-new-2"]), True, f"upgraded again, {what}")
+    holds(not_taken_over((), now, ["street-new-2"]), True, "upgraded again, the published pod's token not read")
     # The generation floor, held through a rollback where the chart has it.
     import tempfile
     with tempfile.TemporaryDirectory() as chart:
