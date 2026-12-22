@@ -41,6 +41,7 @@ pub const IN_RECOVERY: &str = "the control database is in recovery and has no id
 /// What a member told no generation floor says while the record names no
 /// raise for the control database's identity (DL 2026-12-21, condition
 /// 4): it raises nothing, and waits for the member that is told the floor.
+// INTERIM(v32): said in the member's log alone, while `meridian status` shows ready counts, until the CLI's next release prints it for each pod that waits
 pub const WAITS_FOR_THE_RAISE: &str = "the record names no raise answering it yet: this member is \
      told no generation floor and raises nothing; the member told the floor (the conductor) \
      raises for it, and no seat is taken on it until that raise lands (M2 6.4)";
