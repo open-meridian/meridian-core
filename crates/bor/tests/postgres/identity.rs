@@ -296,3 +296,93 @@ fn a_writer_at_a_database_added_later_raises_there_and_takes_nothing_again() {
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
 }
+
+/// A start adopts its group's row only where that was made good on the
+/// identity the database has now (M2 4.6): on another, or a row that keeps
+/// none, the seat is taken again and raised.
+#[test]
+fn a_start_on_another_identity_takes_the_seat_again() {
+    for (component, kept_on) in [
+        ("bor-identity-start-another", ANOTHER),
+        ("bor-identity-start-none", ""),
+    ] {
+        let (url, store, mut admin, _) = group_one(component);
+        let retaken = retakes(component, 60);
+        let started = || {
+            let store = PostgresStore::connect(&url, 2)
+                .unwrap()
+                .with_groups(Groups::new(1, 2).unwrap())
+                .with_partitions(8)
+                .retaking_as(component);
+            store.adopt().unwrap()
+        };
+        assert_eq!(started(), 41, "adopted: its row's identity is the server's");
+        assert_eq!(retaken.load(Ordering::SeqCst), 0);
+        admin
+            .execute(
+                "UPDATE book_writer_group SET database_identity = $1 WHERE writer_group = 1",
+                &[&kept_on],
+            )
+            .unwrap();
+        assert_eq!(started(), 60, "kept {kept_on:?}");
+        assert_eq!(retaken.load(Ordering::SeqCst), 1, "kept {kept_on:?}");
+        assert_eq!(started(), 60, "and then adopted");
+        assert_eq!(retaken.load(Ordering::SeqCst), 1, "once");
+        drop(store);
+    }
+}
+
+/// A re-take whose raise fails is raised by the next look under the token
+/// it holds, the seat not taken a second time; nothing commits between, and
+/// the look says the timeline moved, for what followers and reads forget.
+#[test]
+fn a_re_take_whose_raise_fails_is_raised_by_the_next_look() {
+    let (_url, store, mut admin) = one_group("bor-identity-raise-fails");
+    let retaken = retakes("bor-identity-raise-fails", 60);
+    failed_over(&store, &mut admin);
+    admin
+        .batch_execute(
+            "CREATE FUNCTION raise_fails() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN RAISE EXCEPTION 'the raise fails'; END $$;
+             CREATE TRIGGER raise_fails BEFORE INSERT ON book_writer_took_over
+                FOR EACH ROW EXECUTE FUNCTION raise_fails();",
+        )
+        .unwrap();
+    assert!(store.follow_timeline().is_err(), "the raise failed");
+    assert_eq!(kept(&mut admin, "control").1, 41, "nothing raised");
+    admin
+        .batch_execute("DROP TRIGGER raise_fails ON book_writer_took_over")
+        .unwrap();
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(60));
+    assert_eq!(retaken.load(Ordering::SeqCst), 1, "taken again once");
+    assert_eq!(kept(&mut admin, "control").1, 60);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+}
+
+/// Group 0's own row is the control head in every database it raises, the
+/// one the record places `control` in or not (M2 3.3): left below the
+/// token, each look would read it as a raise the failover lost, and take
+/// the seat again without end.
+#[test]
+fn group_zeros_row_is_raised_where_the_record_places_control_elsewhere() {
+    let component = "bor-identity-control";
+    let (url, migrated) = isolated();
+    drop(migrated);
+    let store = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as(component);
+    let retaken = retakes(component, 60);
+    let mut by = taken(41);
+    by.items = vec![meridian_changes::assignment::ItemToken {
+        item: "control".into(),
+        assigned: meridian_changes::assignment::Assigned {
+            writer_group: 0,
+            database: Some(1),
+            moving_to: None,
+            token: at(41),
+        },
+    }];
+    assert_eq!(store.take_over(&by).unwrap(), 41);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+    assert_eq!(retaken.load(Ordering::SeqCst), 0, "nothing taken again");
+}

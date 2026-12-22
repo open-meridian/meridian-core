@@ -561,3 +561,50 @@ fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
         "a take that commits serves what it raised"
     );
 }
+
+/// M2 3.3, 4.6: a writer's token and the identity it was made good on are
+/// set together, by the transaction that raises or adopts. A take answered
+/// and not raised here has none; a raise whose commit fails leaves the pair
+/// before it; and what an older take answers never brings the token down.
+#[test]
+fn a_token_is_held_with_the_identity_it_was_made_good_on() {
+    let at = |epoch| token::Token {
+        generation: 1,
+        epoch,
+    };
+    let take = |epoch| TookOver {
+        token: Some(at(epoch)),
+        ..TookOver::unnamed("a test's take")
+    };
+    let on = |identity: &str| Some(identity.to_string());
+    let fence = Fence::new();
+    fence.adopt_raised(&take(41), at(41), "1/00000001".into());
+    assert_eq!(fence.pair(), (at(41), on("1/00000001")));
+    // Raised here already, or passed by a later take: held as it is.
+    fence.hold_taken(&take(41));
+    fence.hold_taken(&take(40));
+    assert_eq!(fence.pair(), (at(41), on("1/00000001")));
+    // A later take, not raised here: nothing to present.
+    fence.hold_taken(&take(50));
+    assert_eq!(fence.presented("P0"), (at(50), None));
+    let failed: Result<(), &str> =
+        fence.adopt_committing_on(at(50), "1/00000001".into(), || Err("the commit failed"));
+    assert!(failed.is_err());
+    assert_eq!(fence.pair(), (at(50), None));
+    // What the look raises then: the take, with an item learnt since at its
+    // own token and database.
+    fence.learn("P7", at(55), Some(1));
+    let awaiting = fence.awaiting(1);
+    assert_eq!(awaiting.token, Some(at(50)));
+    assert_eq!(awaiting.why, "a test's take");
+    assert_eq!(awaiting.above_the_seat("P7"), Some(at(55)));
+    assert!(awaiting.lives_elsewhere("P7", 0));
+    fence
+        .adopt_committing_on(at(50), "1/00000001".into(), || Ok::<_, &str>(()))
+        .unwrap();
+    assert_eq!(fence.presented("P0"), (at(50), on("1/00000001")));
+    assert_eq!(fence.presented("P7"), (at(55), on("1/00000001")));
+    // The answer to an earlier take's raise, read late.
+    fence.adopt_raised(&take(41), at(41), "1/00000001".into());
+    assert_eq!(fence.token(), at(50));
+}
