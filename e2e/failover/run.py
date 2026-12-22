@@ -2346,20 +2346,20 @@ def driver_acked():
 
 # What the stores hold of the driver, by kind: the store, and its read --
 # each key, and whether this database is its partition's or range's home:
-# 'left' where its head here is a move's pointer (POINTER_EPOCH), so the
+# 'left' where its head here is one a move let go (LET_GO), so the
 # key is a copy the move left behind, never read (the review's M1: a lake
 # move keeps the source's rows).
 KEPT_SQL = {
     "order": ("book", "select o.order_id || '|' || case when exists (select 1 from book_partition_head h "
-                      "where h.partition = o.partition and h.epoch = -1) then 'left' else 'home' end "
+                      "where h.partition = o.partition and h.state = 'let-go') then 'left' else 'home' end "
                       "from book_order o where o.account_id like 'ACC-DRIVE-%'"),
     "placement": ("book", "select p.placement_id || '|' || case when exists (select 1 from book_partition_head h "
-                          "where h.partition = p.partition and h.epoch = -1) then 'left' else 'home' end "
+                          "where h.partition = p.partition and h.state = 'let-go') then 'left' else 'home' end "
                           "from book_placement p where p.account_id like 'ACC-DRIVE-%'"),
     # A row's range: its `partition`, or its dataset's whole range where
     # it names none (kept before 3d).
     "price": ("lake", "select r.row_key || '|' || case when exists (select 1 from lake_partition p "
-                      "where p.dataset = coalesce(nullif(r.partition, ''), r.dataset) and p.epoch = -1) "
+                      "where p.dataset = coalesce(nullif(r.partition, ''), r.dataset) and p.state = 'let-go') "
                       "then 'left' else 'home' end from lake_row r where r.dataset = 'drive-data:drive'"),
 }
 KEPT_KINDS = {"book": ("order", "placement"), "lake": ("price",)}
@@ -4816,8 +4816,8 @@ def no_lease_lapsed(s, what, since_ns, groups=1):
 
 
 # A partition's head a move between databases let go, in the database it
-# left: its epoch (`meridian_changes::moves::POINTER_EPOCH`).
-POINTER_EPOCH = -1
+# left: its state (M2 11: "a moved-away head is `let-go`"), its epoch kept.
+LET_GO = "let-go"
 # Each store's heads: its table, how a row names its partition, and its head.
 HEADS = {"bor": ("book_partition_head", "partition", "sequence", "partition <> 'control'"),
          "lake": ("lake_partition", "dataset", "head", "closed_at is null")}
@@ -4828,10 +4828,10 @@ def away_from_home(component, group=1):
     database still holds written and not let go: each is still to be moved
     home to the group's own database, or is being moved now. None, and
     every move of the count's change is done: the first database's head of
-    each is a move's pointer."""
+    each is one a move let go."""
     table, _, head, live = HEADS[component]
     return int(psql(f"select count(*) from {table} where writer_group = {group} and {head} > 0 "
-                    f"and epoch <> {POINTER_EPOCH} and {live}") or 0)
+                    f"and state <> '{LET_GO}' and {live}") or 0)
 
 
 def moved_home(component, group=1):
@@ -4841,7 +4841,7 @@ def moved_home(component, group=1):
     let go (stage T's review, findings 2 and 8: one partition home said
     nothing of the rest, whose moves ran on)."""
     table, _, head, live = HEADS[component]
-    there = int(psql(f"select count(*) from {table} where {head} > 0 and epoch <> {POINTER_EPOCH} and {live}",
+    there = int(psql(f"select count(*) from {table} where {head} > 0 and state <> '{LET_GO}' and {live}",
                      pod=database_pod(component, 1)) or 0)
     return there > 0 and away_from_home(component, group) == 0
 
@@ -5394,9 +5394,9 @@ def stretches_held(component, d):
 
 def let_go_at(component, d):
     """Each partition `component`'s database `d` let go to another, and the
-    sequence it let it go at: its head there a move's pointer."""
+    sequence it let it go at: its head there let go."""
     table, partition, head, _ = HEADS[component]
-    said = psql(f"select {partition} || '|' || {head} from {table} where epoch = {POINTER_EPOCH}",
+    said = psql(f"select {partition} || '|' || {head} from {table} where state = '{LET_GO}'",
                 pod=database_pod(component, d))
     return {line.rsplit("|", 1)[0]: int(line.rsplit("|", 1)[1]) for line in said.splitlines()}
 
