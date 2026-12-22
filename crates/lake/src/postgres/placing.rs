@@ -38,6 +38,13 @@ impl PostgresStore {
         let _ = self.placing.set(Placing { open, seated });
     }
 
+    /// The ownership record this store's member reads where its items are
+    /// (M2 2.3, the feed; 5 rules 2 to 4), where it is wired: the one its
+    /// new datasets are placed through.
+    pub(crate) fn record_open(&self) -> Option<Arc<OpenRecord>> {
+        self.placing.get().map(|placing| Arc::clone(&placing.open))
+    }
+
     /// Each of `datasets` not yet begun in this database placed in the
     /// record, before the write's transaction, on `conn` with none open.
     pub(super) fn placed_first(&self, conn: &mut Connection, datasets: &[&str]) -> Result<()> {

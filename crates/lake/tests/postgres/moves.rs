@@ -1207,7 +1207,9 @@ fn a_write_finding_no_row_for_its_range_makes_it_empty_at_its_own_database_under
 
 /// The lake's tables at `url` locked by a session of its own until the
 /// sender is dropped: a database that answers nothing in time.
-fn silenced(url: &Scratch) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+pub(super) fn silenced(
+    url: &Scratch,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
     let url = url.to_string();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (locked, is_locked) = std::sync::mpsc::channel::<()>();
