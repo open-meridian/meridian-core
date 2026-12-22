@@ -2925,26 +2925,22 @@ async fn a_leased_writer_whose_take_waits_on_its_seed_stands_by_and_takes_its_se
     let api = Unreliable::default();
     let elector = tokio::sync::Mutex::new(holding_on(&api).await);
     let (_tell, told) = tokio::sync::watch::channel(false);
+    let bus = standing::a_bus_whose_writer_answers("member-test-seed-waited-on");
+    let standing_by = standing::standing_by_as_the_lake(bus);
     let mut held_while_refused = Vec::new();
     let seated = tokio::task::block_in_place(|| {
-        seated_holding_its_lease(
-            &elector,
-            "lake",
-            (Duration::from_secs(1), None),
-            &told,
-            || {
-                held_while_refused.push(api.holder());
-                if held_while_refused.len() < 3 {
-                    return Err(NotSeated {
-                        words: "seat take refused: the store's seed has not passed".into(),
-                        refused: true,
-                        another: false,
-                        not_yet: true,
-                    });
-                }
-                Ok(meridian_changes::TookOver::unnamed("seated"))
-            },
-        )
+        seated_holding_its_lease(&elector, &standing_by, &told, || {
+            held_while_refused.push(api.holder());
+            if held_while_refused.len() < 3 {
+                return Err(NotSeated {
+                    words: "seat take refused: the store's seed has not passed".into(),
+                    refused: true,
+                    another: false,
+                    not_yet: true,
+                });
+            }
+            Ok(meridian_changes::TookOver::unnamed("seated"))
+        })
     });
     assert!(
         matches!(seated, Ok(Some(_))),
@@ -2957,20 +2953,14 @@ async fn a_leased_writer_whose_take_waits_on_its_seed_stands_by_and_takes_its_se
     assert_eq!(api.holder(), "bor-a_1");
     // A final refusal ends it, its lease given back, as before.
     let ended = tokio::task::block_in_place(|| {
-        seated_holding_its_lease(
-            &elector,
-            "lake",
-            (Duration::from_secs(1), None),
-            &told,
-            || {
-                Err(NotSeated {
-                    words: "seat take refused: another took it".into(),
-                    refused: true,
-                    another: true,
-                    not_yet: false,
-                })
-            },
-        )
+        seated_holding_its_lease(&elector, &standing_by, &told, || {
+            Err(NotSeated {
+                words: "seat take refused: another took it".into(),
+                refused: true,
+                another: true,
+                not_yet: false,
+            })
+        })
     });
     assert!(
         matches!(ended, Err(ref words) if words.contains("another took it")),
