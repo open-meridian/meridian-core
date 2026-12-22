@@ -224,7 +224,7 @@ pub fn check_kept(after_sequence: u64, lowest_kept: u64, head: u64) -> Result<()
     } else {
         lowest_kept
     };
-    if after_sequence + 1 < floor && after_sequence < head {
+    if after_sequence < head && after_sequence + 1 < floor {
         return Err(ReadError::Behind {
             after_sequence,
             lowest_kept,
