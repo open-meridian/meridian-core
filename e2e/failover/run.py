@@ -5485,12 +5485,14 @@ def restored_across(s, to):
 # ── The record's properties, held after every class (ruling 1105) ─────────
 
 # Each store's change log: its table, how a row names its partition and its
-# sequences, and the store's takeovers.
+# sequences, and the store's takeovers. A lake row's partition is its range,
+# numbered on its own from its parent's close; none is named on a row kept
+# before ranges, its dataset's full one (the lake's 0019).
 CHANGE_LOGS = [
     ("config", "config_change", "partition", "sequence", "sequence", "config_writer_took_over"),
     ("street", "street_change", "partition", "sequence", "sequence", "street_writer_took_over"),
     ("instrument", "instrument_change", "partition", "sequence", "sequence", "instrument_writer_took_over"),
-    ("lake", "lake_row", "dataset", "sequence", "sequence", "lake_writer_took_over"),
+    ("lake", "lake_row", "coalesce(partition, dataset)", "sequence", "sequence", "lake_writer_took_over"),
     ("lake control", "lake_control_change", "'control'", "sequence", "sequence", "lake_writer_took_over"),
     ("book", "book_entry", "partition", "first_sequence", "last_sequence", "book_writer_took_over"),
 ]
@@ -5501,10 +5503,11 @@ def properties(s, after):
     its takeovers: no sequence missing or taken twice in a partition (a gap
     or two writers at one sequence), no epoch going back along the sequence
     (a fenced writer's commit kept after its successor's), every epoch
-    above the first raised by a recorded takeover, and each store's
-    takeovers one to a token, rising, each a seat taken in the ownership
-    record (`takeover_faults`)."""
-    broken = []
+    above the first raised by a recorded takeover or given by a move to the
+    item it is a commit of (`off_takeover`), and each store's takeovers one
+    to a token, rising, each a seat taken in the ownership record
+    (`takeover_faults`)."""
+    broken, unrecorded = [], {}
     for store, table, partition, first, last, took in CHANGE_LOGS:
         if table in CORRUPTED:
             # Its only copy's page flipped on purpose (bit-rot, tolerant):
@@ -5514,18 +5517,28 @@ def properties(s, after):
             f"with d as (select distinct {partition} as p, {first} as f, {last} as l, epoch from {table}), "
             f"c as (select p, f, l, epoch, lag(l) over w as prev_l, lag(epoch) over w as prev_epoch "
             f"from d window w as (partition by p order by f, l, epoch)) "
-            f"select count(*), "
-            f"count(*) filter (where prev_l is not null and f <> prev_l + 1), "
-            f"count(*) filter (where prev_epoch is not null and epoch < prev_epoch), "
-            f"count(*) filter (where epoch > 1 and epoch not in (select epoch from {took})) "
-            f"from c")
-        rows, gaps, back, unrecorded = (int(x) for x in said.split("|"))
+            f"select 'log|' || count(*) filter (where prev_l is not null and f <> prev_l + 1) || '|' || "
+            f"count(*) filter (where prev_epoch is not null and epoch < prev_epoch) from c "
+            f"union all select 'at|' || epoch || '|' || count(*) || '|' || p from c "
+            f"where epoch > 1 and epoch not in (select epoch from {took}) group by p, epoch").splitlines()
+        (gaps, back), = ([int(x) for x in line.split("|")[1:]] for line in said if line.startswith("log|"))
+        at = [line.split("|", 3)[1:] for line in said if line.startswith("at|")]
+        if at:
+            unrecorded[store] = sorted((name, int(epoch), int(many)) for epoch, many, name in at)
         if gaps:
             broken.append(f"{store}: {gaps} sequence(s) missing or taken twice")
         if back:
             broken.append(f"{store}: {back} commit(s) at an epoch below one before it")
-        if unrecorded:
-            broken.append(f"{store}: {unrecorded} commit(s) at an epoch no takeover recorded")
+    if unrecorded:
+        # After the change logs: a switch is made before any commit at its
+        # token, so the record read now holds the move of each one read.
+        given, split_from = items_moved(), ranges_split()
+        for store, commits in unrecorded.items():
+            faults, at_moves = off_takeover(store, commits, given, split_from)
+            broken += [f"{store}: {said}" for said in faults]
+            if at_moves:
+                print(f"      properties after {after}: {store}'s commits at a move's token: {'; '.join(at_moves)}",
+                      flush=True)
     took, feed = takeovers_then_seats()
     seats = seat_changes(feed)
     for store, its in took.items():
@@ -5542,6 +5555,71 @@ def properties(s, after):
 
 # A store as the ownership record names it: its component.
 RECORD_STORE = {"book": "bor", "config": "conductor"}
+# The change logs whose items a move takes to another writer group or
+# database (M2 4.2): the book's partitions and the lake's ranges. The lake's
+# control partition is an item no operation moves (M2 2.2).
+MOVES_ITEMS = ("book", "lake")
+
+
+def items_moved():
+    """The tokens the record's moves gave: `{epoch: [(store, item)]}`, each
+    the epoch a switch minted as it opened the item's assignment under its
+    target (M2 3.2, 4.2 step 4; config's 0043, `ownership_move_switch`).
+    Read from the switch's own change row alone: an intent and an abort
+    leave the token as it was, an assignment gives none, and a seed's is the
+    epoch a head was found at, whose takeover its store recorded. None given
+    where the database holds no record."""
+    if psql("select to_regclass('ownership_change') is not null") != "t":
+        return {}
+    said = psql("select what || '|' || became from ownership_change "
+                "where cause = 'PartitionMoved' and what like 'assignment:%' order by sequence")
+    given = {}
+    for row in filter(None, said.splitlines()):
+        what, became = row.rsplit("|", 1)
+        opened = re.fullmatch(r"\d+/\d+@(\d+)", became)
+        if opened:
+            store, _, item = what.removeprefix("assignment:").partition("/")
+            given.setdefault(int(opened[1]), []).append((store, item))
+    return given
+
+
+def ranges_split():
+    """Each lake range a split made and the range it was split from, as the
+    lake keeps it (`lake_partition.parent`)."""
+    said = psql("select dataset || '|' || parent from lake_partition where parent is not null")
+    return dict(row.rsplit("|", 1) for row in filter(None, said.splitlines()))
+
+
+def off_takeover(store, commits, given, split_from):
+    """What a change log's commits at epochs none of its store's takeovers
+    recorded break: `(faults, at_moves)`, `commits` each `(partition,
+    epoch, how many)`, `given` the record's moves (`items_moved`) and
+    `split_from` the lake's splits (`ranges_split`).
+
+    Ruled 2026-12-21 (the decisions log, "PR 253's first red round", 1; M2
+    3.2, 4.2 steps 4 and 5): such an epoch holds only where it is the token
+    a move gave the item these are commits of -- the partition itself, or
+    for a range the one it was split from, whose token a split makes its
+    children at. At a move's token anywhere else, or at an epoch no move
+    gave either, they are a fault. A takeover row at a move's open was
+    refused: each takeover is a seat taken in the record.
+
+    PR CI 50963125803, reconfigure: "book: 12 commit(s) at an epoch no
+    takeover recorded", at 96, which the switch gave P0. Nothing kept said
+    which partition the 12 were on, so `at_moves` says it of every commit at
+    a move's token, held or not."""
+    faults, at_moves = [], []
+    for name, epoch, many in commits:
+        items = given.get(epoch, [])
+        whose = " and ".join(f"{owner}'s {item}" for owner, item in items)
+        its = {(RECORD_STORE.get(store, store), of) for of in (name, split_from.get(name))}
+        if items:
+            at_moves.append(f"{many} on {name} at epoch {epoch}, given to {whose}")
+        else:
+            faults.append(f"{many} commit(s) on {name} at epoch {epoch}, which no takeover recorded and no move gave it")
+        if items and not (store in MOVES_ITEMS and its & set(items)):
+            faults.append(f"{many} commit(s) on {name} at epoch {epoch}, the token a move gave {whose}")
+    return faults, at_moves
 
 
 def takeovers_then_seats():
