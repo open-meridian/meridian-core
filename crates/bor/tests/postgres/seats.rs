@@ -92,7 +92,7 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
         .unwrap()
         .retaking_as("bor-seat-test-retake");
     assert_eq!(store.take_over(&token(41)).unwrap(), 41);
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -101,6 +101,7 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     meridian_changes::seat::retake_through(
         "bor-seat-test-retake",
         Arc::new(|_: &meridian_changes::TookOver, _: u64| {
@@ -152,7 +153,7 @@ fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
         .unwrap()
         .retaking_as("bor-seat-test-window");
     assert_eq!(store.take_over(&token(41)).unwrap(), 41);
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -161,6 +162,7 @@ fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     let (entered, in_retake) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let released = std::sync::Mutex::new(released);
@@ -431,6 +433,7 @@ async fn a_sole_writers_raise_on_a_new_timeline_is_adopted_whole() {
                   WHERE partition = 'control';",
             )
             .unwrap();
+        writer.known_by("another/00000001");
     });
     assert_eq!(
         blocking(|| writer.follow_timeline()).unwrap(),
@@ -1071,7 +1074,7 @@ fn a_re_take_on_a_new_timeline_raises_an_item_above_the_seat_to_its_token() {
         .collect();
     let items: Vec<(&str, u64)> = partitions.iter().map(|p| (p.as_str(), 50)).collect();
     assert_eq!(store.take_over(&with_items(45, &items)).unwrap(), 45);
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     admin
         .execute(
             "UPDATE book_partition_head SET database_identity = 'another/00000001'
@@ -1079,6 +1082,7 @@ fn a_re_take_on_a_new_timeline_raises_an_item_above_the_seat_to_its_token() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     meridian_changes::seat::retake_through(
         "bor-seat-test-retake-item",
         Arc::new(|_: &meridian_changes::TookOver, _: u64| {

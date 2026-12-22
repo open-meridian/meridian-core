@@ -181,8 +181,8 @@ async fn a_partition_moved_into_a_group_is_its_writers_own_at_the_look_never_ano
     );
     let looks = blocking(|| {
         [
-            own.follow_timeline_from(&partition).unwrap(),
-            own.follow_timeline_from(&partition).unwrap(),
+            Store::follow_timeline(own.as_ref()).unwrap(),
+            Store::follow_timeline(own.as_ref()).unwrap(),
         ]
     });
     assert!(

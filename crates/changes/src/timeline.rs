@@ -257,7 +257,8 @@ impl Watch {
 
     /// The identity connections are held to: the one a look last settled
     /// on, or the first this process met. None before any was.
-    pub fn held_to(&self) -> Option<String> {
+    #[cfg(test)]
+    fn held_to(&self) -> Option<String> {
         self.met().seen.clone().filter(|held| !held.is_empty())
     }
 

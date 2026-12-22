@@ -1106,6 +1106,10 @@ impl Store for Spread {
         let mut silent = std::collections::BTreeMap::new();
         for (d, answered) in meridian_changes::databases::in_parallel(&every, |d| {
             let store = self.database(d);
+            // Held with no identity until raised there, and where it is not
+            // raised, until a look does: nothing the writer commits there
+            // passes before (M2 3.3, 4.6).
+            store.hold_taken(by);
             if d != own && !named.contains(&d) && (by_record || !self.ahead_in(store)?) {
                 return Ok(None);
             }

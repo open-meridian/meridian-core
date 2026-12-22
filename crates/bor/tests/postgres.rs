@@ -2948,7 +2948,7 @@ fn a_new_database_timeline_raises_the_books_epoch() {
     use meridian_changes::timeline::Timeline;
     let (url, store) = isolated();
     let epoch = store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
@@ -2958,6 +2958,7 @@ fn a_new_database_timeline_raises_the_books_epoch() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(epoch + 1));
     assert_eq!(store.epoch(), epoch + 1);
     let why: String = admin
@@ -2981,7 +2982,7 @@ fn a_raise_on_a_new_timeline_is_the_books_epoch_before_its_commit_can_be_read() 
     use meridian_changes::timeline::Timeline;
     let (url, store) = isolated();
     let epoch = store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let hold: i64 = 0x6335_7233;
     admin
@@ -3008,6 +3009,7 @@ fn a_raise_on_a_new_timeline_is_the_books_epoch_before_its_commit_can_be_read() 
                 &[&to],
             )
             .unwrap();
+        store.known_by(to);
     };
     moved(&mut admin, "another/00000002");
     admin
@@ -7832,11 +7834,8 @@ async fn a_partition_moved_away_while_its_group_looks_at_the_timeline_steps_no_m
     blocking(|| {
         let held = Store::epoch(one_store.as_ref());
         assert!(held > 0);
-        let looked = one_store.follow_timeline_from("P4").unwrap();
-        assert!(
-            matches!(looked, Timeline::Same | Timeline::First),
-            "{looked:?}"
-        );
+        let looked = Store::follow_timeline(one_store.as_ref()).unwrap();
+        assert!(matches!(looked, Timeline::Same), "{looked:?}");
         // P4 moved to group 0 between a look's read of its anchor and its
         // follow.
         assert!(mover.begin("P4"));
@@ -7855,7 +7854,7 @@ async fn a_partition_moved_away_while_its_group_looks_at_the_timeline_steps_no_m
         let tip = zero_store.tip("P4").unwrap().unwrap();
         assert_eq!(tip.writer_group, Some(0));
         assert_ne!(tip.epoch, held, "P4 carries group 0's epoch now");
-        let looked = one_store.follow_timeline_from("P4").unwrap();
+        let looked = Store::follow_timeline(one_store.as_ref()).unwrap();
         assert!(
             !matches!(looked, Timeline::NotMine(_)),
             "group 1's member is not deposed by group 0's epoch: {looked:?}"
@@ -7943,7 +7942,7 @@ async fn a_partition_never_written_deposes_no_writer_at_its_groups_look_at_the_t
         }
         let looked = Store::follow_timeline(one_store.as_ref()).unwrap();
         assert!(
-            matches!(looked, Timeline::Same | Timeline::First),
+            matches!(looked, Timeline::Same),
             "anchored on P0: {looked:?}"
         );
         // P0 moved to group 0 by hand: P1 is the first group 1 owns.
@@ -9488,13 +9487,10 @@ fn a_look_at_a_new_timeline_and_its_groups_takeover_never_wait_for_each_other() 
         )
         .map(|kept| assert_eq!(kept, 1, "{anchor} is at the epoch its group raised"))
         .unwrap();
+    looking.known_by("another/00000001");
     let (took, looked) = one_behind_the_other(&url, &head_held(&first), takes_over(&successor), {
-        let (looking, anchor) = (Arc::clone(&looking), anchor.clone());
-        move || {
-            looking
-                .follow_timeline_from(&anchor)
-                .map_err(|failed| format!("{failed:?}"))
-        }
+        let looking = Arc::clone(&looking);
+        move || Store::follow_timeline(looking.as_ref()).map_err(|failed| format!("{failed:?}"))
     });
     let took = took.unwrap();
     assert!(took > mine, "{took}");
@@ -9629,13 +9625,10 @@ fn a_look_at_a_new_timeline_and_another_groups_takeover_never_wait_for_each_othe
         )
         .map(|kept| assert_eq!(kept, 1, "{anchor} is at the epoch its group raised"))
         .unwrap();
+    looking.known_by("another/00000001");
     let (took, looked) = one_behind_the_other(&url, &head_held(&first), takes_over(&zero), {
-        let (looking, anchor) = (Arc::clone(&looking), anchor.clone());
-        move || {
-            looking
-                .follow_timeline_from(&anchor)
-                .map_err(|failed| format!("{failed:?}"))
-        }
+        let looking = Arc::clone(&looking);
+        move || Store::follow_timeline(looking.as_ref()).map_err(|failed| format!("{failed:?}"))
     });
     let took = took.expect("group 0's takeover");
     assert!(
@@ -9675,6 +9668,7 @@ fn a_rebuild_and_a_look_at_a_new_timeline_never_wait_for_each_other() {
         )
         .map(|kept| assert_eq!(kept, 1, "the control head is at the epoch raised"))
         .unwrap();
+    alone.known_by("another/00000001");
     let (rebuilt, looked) = one_behind_the_other(
         &url,
         &head_held("P1"),
@@ -10893,6 +10887,7 @@ async fn review_a2_a_group_writing_away_follows_that_databases_timeline() {
                 &[],
             )
             .unwrap();
+        one.database(0).known_by("another/00000001");
         let found = Store::follow_timeline(&one).unwrap();
         assert!(matches!(found, Timeline::Moved(_)), "{found:?}");
     });
@@ -10957,6 +10952,7 @@ async fn a_writer_taken_over_at_home_that_follows_another_databases_new_timeline
             &[],
         )
         .unwrap();
+        one.database(0).known_by("another/00000001");
         let looked = Store::follow_timeline(&one).unwrap();
         let Timeline::Moved(taken) = looked else {
             panic!("the gap: database 0's Moved answered, not home's NotMine: {looked:?}");
