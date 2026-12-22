@@ -38,9 +38,10 @@ pub struct Seats {
     /// or a clone of it: what a re-take answers for (verify-b1-pr2-r3 N1).
     taken: Arc<std::sync::Mutex<Option<Token>>>,
     /// The seat as a take of this process's read it, where that take was
-    /// refused or lost and the seat could not be read after: until its next
-    /// start, no other holder is taken from (review rows PR 1 R4 F6 b;
-    /// [`meridian_changes::seat::take_items_since`]).
+    /// refused or lost and the seat could not be read after, or refused for
+    /// what time settles: until its next start, or its next grant of the
+    /// lease ([`Self::granted`]), no other holder is taken from (review rows
+    /// PR 1 R4 F6 b, R5 F6; [`meridian_changes::seat::take_items_since`]).
     first: Arc<std::sync::Mutex<Option<meridian_changes::seat::Now>>>,
 }
 
@@ -171,6 +172,15 @@ impl Seats {
             self.took(taken.token);
         })
         .map_err(|failed| self.named(failed))
+    }
+
+    /// This member holds its lease by a new grant: the seat is its to take
+    /// from whoever holds it, another writer that took it since this
+    /// member's last take included. What bars it is the grant it was
+    /// deposed under (M2 I5: "does not take that seat again under the same
+    /// grant"), never a grant after it.
+    pub fn granted(&self) {
+        *self.first.lock().unwrap_or_else(|held| held.into_inner()) = None;
     }
 
     /// `token`, kept as the one this member last took the seat at.
