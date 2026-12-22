@@ -583,7 +583,7 @@ impl PostgresStore {
         if let Some(retake) = meridian_changes::seat::retake_of(self.retakes_as) {
             let anchor = match seen {
                 Some(seen) => Some(seen.to_string()),
-                None => anchor_of(&mut **conn, self.groups, Some(mine))?,
+                None => anchor_of(&mut **conn, self.groups, Some(&self.fence))?,
             };
             if let Some(anchor) = anchor {
                 left = self.timeline_left(&mut **conn, &anchor)?;
@@ -612,7 +612,7 @@ impl PostgresStore {
             |tx| {
                 let anchor = match seen {
                     Some(seen) => Some(seen.to_string()),
-                    None => anchor_of(&mut **tx, self.groups, Some(mine))?,
+                    None => anchor_of(&mut **tx, self.groups, Some(&self.fence))?,
                 };
                 let Some(anchor) = anchor else {
                     return Ok(Looked::NoneOwned);
@@ -5294,8 +5294,9 @@ fn record_adopted(
 /// group or for group 0, else the first partition it owns; none where it
 /// owns none.
 ///
-/// For a writer at epoch `mine`, never a head never written at another
-/// epoch while its group's own epoch is `mine`: made at the control
+/// For a writer holding `fence`, never a head never written at another
+/// epoch than its token for it while its group's own epoch is its seat's
+/// (one a move opened at its item's own is its own): made at the control
 /// partition's for a partition this group owns (`make_partitions`, a raised
 /// `bor.partitions`), it is taken at the group's epoch by its first batch,
 /// by this same rule under its head's lock (`try_batch`), and names no
@@ -5314,7 +5315,7 @@ fn record_adopted(
 fn anchor_of(
     client: &mut impl GenericClient,
     groups: meridian_changes::groups::Groups,
-    mine: Option<u64>,
+    fence: Option<&meridian_changes::Fence>,
 ) -> Result<Option<String>> {
     if groups.holds_control() {
         return Ok(Some(CONTROL_PARTITION.to_string()));
@@ -5332,7 +5333,10 @@ fn anchor_of(
         .filter(|head| owned_in_row(groups, head))
         .collect();
     let unwritten_at_another = |head: &Row| {
-        head.get::<_, i64>(2) == 0 && mine.is_some_and(|mine| head.get::<_, i64>(3) as u64 != mine)
+        head.get::<_, i64>(2) == 0
+            && fence.is_some_and(|fence| {
+                head.get::<_, i64>(3) as u64 != fence.token_of(head.get(0)).epoch
+            })
     };
     // The first head it owns decides, unless it was never written and is
     // at another epoch while the group's own is the writer's: only then
@@ -5340,7 +5344,9 @@ fn anchor_of(
     let Some(first) = owned.first() else {
         return Ok(None);
     };
-    if !unwritten_at_another(first) || own_epoch(client, groups.mine())? != mine {
+    if !unwritten_at_another(first)
+        || own_epoch(client, groups.mine())? != fence.map(|fence| fence.epoch())
+    {
         return Ok(Some(first.get(0)));
     }
     let tokens: Vec<(i32, i64)> = owned

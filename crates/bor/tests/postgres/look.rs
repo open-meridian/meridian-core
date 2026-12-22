@@ -241,3 +241,38 @@ fn a_look_whose_partition_moved_away_on_a_new_timeline_answers_nothing_settled()
     );
     assert!(store.timeline_watch().moved(), "not settled");
 }
+
+/// Finding H: a partition never written, moved into group 1 at its item's
+/// own token, is this writer's by that token, as at any head it holds. All
+/// the group owns there, it is what the look reads, and the timeline is
+/// settled. Before, it was read at the seat's epoch as another's to name,
+/// and the look ended with nothing kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_never_written_moved_in_alone_settles_the_timeline() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 5);
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    let own = h.one.1.database(1).clone();
+    let (looked, (identity, epoch)) = blocking(|| {
+        let opened = own.open_from_record(&partition).unwrap();
+        assert!(opened.is_some_and(|epoch| epoch > Store::epoch(own.as_ref())));
+        let tip = own.tip(&partition).unwrap().unwrap();
+        assert_eq!((tip.head, tip.let_go), (0, false), "never written, open");
+        let mut admin = postgres::Client::connect(&h.urls[1], postgres::NoTls).unwrap();
+        // All group 1 owns there.
+        admin
+            .execute(
+                "UPDATE book_partition_head SET writer_group = 0
+                  WHERE partition NOT IN ('control', $1)",
+                &[&partition],
+            )
+            .unwrap();
+        let looked = Store::follow_timeline(own.as_ref()).unwrap();
+        (looked, kept(&mut admin, &partition))
+    });
+    assert_eq!(looked, Timeline::First);
+    assert!(!identity.is_empty(), "the identity kept");
+    assert!(epoch as u64 > Store::epoch(own.as_ref()), "nothing raised");
+    blocking(move || drop((own, h)));
+}
