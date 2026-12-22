@@ -1513,6 +1513,94 @@ class AChildFollowsItsParentsClose(unittest.TestCase):
                                              f"from {self.WHOLE}, which holds no close" for child in self.CHILDREN])
 
 
+class ALogCorruptedOnPurposeIsLeftOutAlone(unittest.TestCase):
+    """PR CI 50963125803, tolerant: bit-rot flipped a page of config_change
+    on purpose, and after it and the five classes that followed,
+    "properties after ...: the change logs could not be read". Each store's
+    takeovers are read with the order its control log recorded them in, and
+    config's is that table. Ruled 2026-12-21: that order alone is left out,
+    said, and all else of the store, and every other store, still asked."""
+
+    # Each store's one seat, seeded at 1 and taken at 5 and 9: generation 1.
+    ROWS = [(1, 5, 100, "a", 1), (1, 9, 200, "b", 2)]
+
+    def said(self, corrupted=("config_change",), unread=("config_change",), rows=None, seats=None):
+        """`properties` with `corrupted` flipped on purpose and any read of
+        a table in `unread` refused: `(its fault, "" where it holds, what it
+        printed)`. `rows` and `seats` are the stores' own where given."""
+        printed, said = [], Checks()
+
+        def psql(sql, **_):
+            if any(table in sql for table in unread):
+                raise SystemExit("kubectl exec failed (3)")
+            if "'log|'" in sql:
+                return "log|0|0"
+            store = next((store for store in ("book", "lake", "config", "street", "instrument")
+                          if f"from {store}_writer_took_over t" in sql), None)
+            if store is None or "string_agg(g ||" not in sql:
+                return ""
+            return ";".join(f"{g}|{e}|{at}|{n if store != 'book' and 'c.sequence' in sql else ''}|{member}"
+                            for g, e, at, member, n in (rows or {}).get(store, self.ROWS))
+        feed = [(store, 0, 1, epoch, epoch == 1) for epoch in (1, 5, 9)
+                for store in ("bor", "lake", "conductor", "street", "instrument")]
+        with mock.patch.object(run, "CORRUPTED", set(corrupted)), mock.patch.object(run, "psql", psql), \
+                mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")]), \
+                mock.patch.object(run, "seat_feed", lambda: feed if seats is None else seats), \
+                mock.patch.object(run, "mint_faults", lambda _: []), \
+                mock.patch.object(run, "held_no_lease", lambda at_ns: False), \
+                mock.patch.object(run, "properties_broken", lambda _: None), \
+                mock.patch("builtins.print", lambda line, **_: printed.append(line)):
+            run.properties(said, "bit-rot")
+        (ok, what), = said.said
+        return "" if ok else what.partition("held before it: ")[2], printed
+
+    def test_the_corrupted_log_is_not_read_and_its_order_is_said_left_out(self):
+        fault, printed = self.said()
+        self.assertEqual(fault, "")
+        self.assertEqual(printed, ["      properties after bit-rot: config's takeovers not held to the order "
+                                   "config_change recorded them in: this run corrupted that table on purpose (bit-rot); "
+                                   "held to their stamps' order, as the book's are"])
+
+    def test_nothing_is_said_or_left_out_where_nothing_was_corrupted(self):
+        self.assertEqual(self.said(corrupted=(), unread=()), ("", []))
+
+    def test_a_log_not_read_and_not_corrupted_on_purpose_is_still_a_fault(self):
+        for corrupted, unread in (((), "config_change"), (("config_change",), "street_change"),
+                                  (("config_change",), "config_writer_took_over")):
+            with self.assertRaises(SystemExit):
+                self.said(corrupted=corrupted, unread=(unread,))
+
+    def test_all_else_of_its_takeovers_is_still_asked(self):
+        for rows, wanted in (
+                (self.ROWS + [(1, 9, 300, "c", 3)], "config: database 0 records two takeovers at epoch 9 of generation 1"),
+                (self.ROWS + [(1, 12, 300, "c", 3)],
+                 "config: the takeover at epoch 12 of generation 1 is no seat taken in the ownership record"),
+                ([(1, 9, 100, "b", 1), (1, 5, 200, "a", 2)],
+                 "config: database 0 records a's takeover at epoch 5 of generation 1 after one at epoch 9 of "
+                 "generation 1")):
+            self.assertEqual(self.said(rows={"config": rows})[0], wanted)
+        seats = [("conductor", 0, 1, 9, False), ("conductor", 0, 1, 5, False)]
+        self.assertIn("config: writer group 0's seat went from epoch 9 of generation 1 to epoch 5 of generation 1 in "
+                      "the record", self.said(seats=seats)[0])
+
+    def test_every_other_store_is_asked_in_full(self):
+        """By its own log's order, which its stamps do not show."""
+        rows = [(1, 5, 100, "a", 2), (1, 9, 200, "b", 1)]
+        for store in ("lake", "street", "instrument"):
+            self.assertEqual(self.said(rows={store: rows})[0],
+                             f"{store}: database 0 records a's takeover at epoch 5 of generation 1 after one at epoch 9 "
+                             f"of generation 1")
+
+    def test_a_sole_raise_stamped_across_a_take_is_no_fault_without_the_log(self):
+        """What is left out: PR CI 49168594006's pair, whose stamps read the
+        other way round, holds by its log and holds with that log gone."""
+        logged = TakeoversAreOrderedByWhatTheirStampsShow.LOGGED
+        without = {0: [(*row[:4], None) for row in logged[0]]}
+        for took in (logged, without):
+            self.assertEqual(run.takeover_faults(took, TakeoversAreOrderedByWhatTheirStampsShow.SEATS,
+                                                 lone=lambda at_ns: True), [])
+
+
 class TakesMintAboveEveryHead(unittest.TestCase):
     """PR CI 49152927795, reconfigure (debug-245-r3 cause 2b): the record
     minted at and below epochs its seats had been seeded from, after its

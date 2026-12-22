@@ -5547,6 +5547,11 @@ def properties(s, after):
                 print(f"      properties after {after}: {store}'s commits at a move's token: {'; '.join(at_moves)}",
                       flush=True)
     took, feed = takeovers_then_seats()
+    for store, (table, _) in TAKEOVER_LOGS.items():
+        if table in CORRUPTED:
+            print(f"      properties after {after}: {store}'s takeovers not held to the order {table} recorded them in: "
+                  f"this run corrupted that table on purpose (bit-rot); held to their stamps' order, as the book's are",
+                  flush=True)
     seats = seat_changes(feed)
     for store, its in took.items():
         broken += [f"{store}: {said}" for said in
@@ -5828,10 +5833,12 @@ TAKEOVER_LOGS = {
 def takeovers_recorded_sql(store):
     """The read `takeovers_recorded` makes: one line, each takeover as
     `generation|epoch|at_ns|recorded|member`, `recorded` empty where no
-    control record is the takeover's."""
+    control record is the takeover's, or where this run corrupted the log
+    on purpose (CORRUPTED): read, its flipped page fails its checksum, and
+    only the order it recorded them in needs it (`properties` says so)."""
     generation = "coalesce((to_jsonb(t)->>'generation')::int, 0)"
     recorded = "null::bigint"
-    if store in TAKEOVER_LOGS:
+    if store in TAKEOVER_LOGS and TAKEOVER_LOGS[store][0] not in CORRUPTED:
         table, control = TAKEOVER_LOGS[store]
         # The record is written with the takeover's own stamp, in its
         # transaction. Not by its epoch: a lake writer group that does not
@@ -5851,8 +5858,8 @@ def takeovers_recorded(store, pod):
     release before the token). `recorded` is the sequence of the takeover's
     record in the store's control log, written in the raise's own
     transaction under the control head's lock: the order the store recorded
-    its takeovers in. None where the store logs none there (the book) or
-    the takeover is older than the log. In that order, those with none
+    its takeovers in. None where the store logs none there (the book), the
+    takeover is older than the log, or this run corrupted the log. In that order, those with none
     first by their stamps."""
     said = psql(takeovers_recorded_sql(store), pod=pod)
     return [(int(generation), int(epoch), int(at_ns), member, int(recorded) if recorded else None)
@@ -5930,7 +5937,7 @@ def takeover_faults(took, seats, lone=held_no_lease):
 
     A known gap, where a row holds no `recorded` (the book, whose raise
     logs no record in its transaction; a takeover older than the control
-    log; rows given without one): those are ordered by their stamps, the
+    log; a log this run corrupted on purpose; rows given without one): those are ordered by their stamps, the
     seats' takes among themselves and the sole members' raises among
     themselves, and a take against a sole raise is not ordered, either way
     round. So there a sole raise recorded below a take before it is not
