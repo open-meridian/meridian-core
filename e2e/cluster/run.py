@@ -900,7 +900,7 @@ def waiting_for_the_raise(s, what, release, namespace, seconds=300):
 
 def street_taken_over(s, what, release, namespace, ask, wrote, seconds=300):
     """The street store, upgraded again over the published pod that went on
-    writing at the token `wrote`: taken over by its upgraded pod
+    writing at the token `wrote` begins with: taken over by its upgraded pod
     (rollout.not_taken_over), waited for within `seconds` and checked.
     Answers the epoch and the last sequence committed below it, or None."""
     left, now = ["not read"], None
@@ -911,7 +911,7 @@ def street_taken_over(s, what, release, namespace, ask, wrote, seconds=300):
                                f"app.kubernetes.io/instance={release}", "-o", "json"], capture_output=True, text=True,
                               errors="replace")
         now = rollout.street_take(ask(rollout.STREET_TAKE_SQL))
-        left = rollout.not_taken_over(wrote, now, [p["metadata"]["name"] for p in rollout.upgraded_pods(
+        left = rollout.not_taken_over(wrote[:2], now, [p["metadata"]["name"] for p in rollout.upgraded_pods(
             rollout.SERVES_THROUGH, json.loads(done.stdout)["items"], IMAGE)])
         return not left
     try:
@@ -919,7 +919,7 @@ def street_taken_over(s, what, release, namespace, ask, wrote, seconds=300):
     except SystemExit:
         pass
     s.check(not left, f"{what}: the street store taken over from the published pod by its upgraded one, a WriterTookOver "
-            f"above the token it wrote at ({wrote} then {now and now['took']})" + (f"; not: {'; '.join(left)}" if left else ""))
+            f"above the token it wrote at ({wrote[:2]} then {now and now['took']})" + (f"; not: {'; '.join(left)}" if left else ""))
     return None if left else (now["took"][1], now["last_below"])
 
 
@@ -3856,6 +3856,15 @@ volumeBindingMode: WaitForFirstConsumer
             now = asked(rollout.street_below_sql(epoch))
             s.check(now == str(last), f"host paths: upgraded again: nothing committed to the street store by the published "
                     f"pod after it was taken over at epoch {epoch} (its last at sequence {last}; now {now or 'not read'})")
+            # And from its last commit read before the upgrade: what it
+            # committed between the take and the look is in `last`.
+            since = asked(rollout.street_since_sql(epoch, wrote[2])).splitlines()
+            stale, own = rollout.stale_commits(since), rollout.commits_before_the_take(since)
+            s.check(not stale, f"host paths: upgraded again: none of the published pod's commits past sequence {wrote[2]}, "
+                    f"its last before the upgrade, is stamped after the take at epoch {epoch} began ({stale or 'none'})")
+            if own:
+                s.note(f"host paths: upgraded again: not judged, whether each was committed before the take ended, stamped "
+                       f"before it began: the published pod's commits at {own}")
     except SystemExit as stopped:
         s.check(False, f"host paths: {str(stopped)[-300:]}")
         # What the namespace held when it stopped, before it is deleted: the

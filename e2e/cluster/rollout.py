@@ -327,7 +327,32 @@ def street_below_sql(epoch):
     return f"select coalesce(max(sequence), 0) from street_change where partition = 'street' and epoch < {epoch}"
 
 
-STREET_HEAD_SQL = "select generation || '|' || epoch from partition_head where partition = 'street'"
+def street_since_sql(epoch, after):
+    """Each sequence past `after` the street store holds committed below
+    `epoch`, and whether it is stamped before the take of that epoch began.
+    A take is stamped as it begins and raises the epoch after, so one
+    stamped between the two may be the older pod's own to make; no row says
+    which. Read where nothing writes a statement to the store, so none is
+    made there at all."""
+    return ("select c.sequence || '|' || case when c.committed_at_ns < (select max(t.at_ns) from street_writer_took_over t "
+            f"where t.epoch = {epoch}) then 'before' else 'after' end from street_change c "
+            f"where c.partition = 'street' and c.epoch < {epoch} and c.sequence > {after} order by c.sequence")
+
+
+def stale_commits(since):
+    """Of `street_since_sql`'s answer's lines, the sequences stamped once
+    the take began: none but one made before its raise is the older pod's."""
+    return [int(line.split("|")[0]) for line in since if line.endswith("|after")]
+
+
+def commits_before_the_take(since):
+    """And those stamped before it: the older pod's own to make."""
+    return [int(line.split("|")[0]) for line in since if line.endswith("|before")]
+
+
+# The street store's head: its token, and its last commit's sequence.
+STREET_HEAD_SQL = ("select h.generation || '|' || h.epoch || '|' || (select coalesce(max(sequence), 0) from street_change c "
+                   "where c.partition = h.partition) from partition_head h where h.partition = 'street'")
 
 
 def street_take(line):
