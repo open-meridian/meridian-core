@@ -7041,18 +7041,6 @@ impl PostgresStore {
             .map(|row| row.get(0))
             .collect())
     }
-
-    /// What this database projected of the accounts `partition` places let
-    /// go, their entries kept: the partition moved to another database,
-    /// which holds them whole (as [`Self::forget_moved_out`] for an
-    /// account). Says how many accounts.
-    pub fn forget_partition(&self, partition: &str) -> Result<usize> {
-        let accounts = self.accounts_in(partition)?;
-        for account in &accounts {
-            self.forget_moved_out(account)?;
-        }
-        Ok(accounts.len())
-    }
 }
 
 impl PostgresStore {

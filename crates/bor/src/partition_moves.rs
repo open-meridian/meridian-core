@@ -428,7 +428,7 @@ impl Mover {
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
             if across {
-                self.let_go_aborted(to, partition);
+                self.let_go_aborted(source, to, partition);
             }
             tracing::info!(
                 partition,
@@ -460,7 +460,7 @@ impl Mover {
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
             if across {
-                self.let_go_aborted(to, partition);
+                self.let_go_aborted(source, to, partition);
             }
             tracing::info!(
                 partition,
@@ -505,7 +505,7 @@ impl Mover {
         to.serve([partition]);
         source.serve([partition]);
         if across {
-            if let Err(failed) = source.forget_partition(partition) {
+            if let Err(failed) = source.forget_partition(partition, to) {
                 tracing::warn!(
                     partition,
                     %failed,
@@ -783,7 +783,7 @@ impl Mover {
                 .tip(partition)?
                 .is_some_and(|tip| tip.let_go && tip.head <= opened);
             if pointer {
-                gone += store.forget_partition(partition)?;
+                gone += store.forget_partition(partition, &self.stores[home])?;
             }
         }
         Ok(gone)
@@ -1049,20 +1049,20 @@ impl Mover {
             }
             Err(failed) => {
                 if across {
-                    self.let_go_aborted(to, partition);
+                    self.let_go_aborted(source, to, partition);
                 }
                 return Err(failed);
             }
         };
         if across && !matches!(switched, Switched::Moved { .. } | Switched::LetGo { .. }) {
-            self.let_go_aborted(to, partition);
+            self.let_go_aborted(source, to, partition);
         }
         match switched {
             Switched::Moved { closing, epoch } | Switched::LetGo { closing, epoch } => {
                 if across && matches!(switched, Switched::Moved { .. }) {
                     // Moved, whatever comes of this: never an error that
                     // reads as the source still owning (the review's C8).
-                    match source.forget_partition(partition) {
+                    match source.forget_partition(partition, to) {
                         Ok(gone) => tracing::info!(
                             partition,
                             accounts = gone,
@@ -1136,14 +1136,14 @@ impl Mover {
 impl Mover {
     /// What an aborted move copied into `to` of `partition`'s accounts let
     /// go there, where its head is not written (the review's M4, C5).
-    fn let_go_aborted(&self, to: &PostgresStore, partition: &str) {
+    fn let_go_aborted(&self, source: &PostgresStore, to: &PostgresStore, partition: &str) {
         let written = to.tip(partition).ok().flatten().is_some_and(|tip| {
             !tip.let_go && tip.writer_group == Some(self.owner_now(partition).unwrap_or(u32::MAX))
         });
         if written {
             return;
         }
-        if let Err(failed) = to.forget_partition(partition) {
+        if let Err(failed) = to.forget_partition(partition, source) {
             tracing::warn!(partition, %failed, "an aborted move's copies are let go on the sweep");
         }
     }

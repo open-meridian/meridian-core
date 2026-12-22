@@ -284,6 +284,73 @@ impl PostgresStore {
             .map(|close| close.as_ref().and_then(crate::journal::closes))
     }
 
+    /// The key the open of `entry`'s move is kept under, where `entry` closes
+    /// its account toward `partition`.
+    fn opens_toward(entry: &crate::journal::Entry, partition: &str) -> Option<String> {
+        crate::journal::closes(entry)
+            .is_some_and(|to| to == partition)
+            .then(|| {
+                crate::moves::open_key(&entry.account_id, &entry.partition, entry.first_sequence)
+            })
+    }
+
+    /// What this database projected of the accounts `partition` places let
+    /// go, their entries kept: the partition is written in another
+    /// database, `written`, which holds them whole (as
+    /// [`Self::forget_moved_out`] for an account). An account closed here
+    /// toward `partition` whose open `written` does not hold yet is kept,
+    /// row and projections: they are what its open copies
+    /// ([`Self::brought_from`]), and no other database holds them. Its
+    /// move lets it go once it opens. Says how many accounts went.
+    pub fn forget_partition(&self, partition: &str, written: &PostgresStore) -> Result<usize> {
+        let mut gone = 0;
+        for account in self.accounts_in(partition)? {
+            if self.waits_for_its_open(&account, partition, written)? {
+                tracing::info!(
+                    account_id = account,
+                    partition,
+                    "an account closed toward a partition written elsewhere is kept for its open"
+                );
+                continue;
+            }
+            self.forget_moved_out(&account)?;
+            gone += 1;
+        }
+        Ok(gone)
+    }
+
+    /// Whether `account_id` is closed here toward `partition` by a move
+    /// whose open is not in `written`, the database that holds
+    /// `partition`'s entries whole.
+    fn waits_for_its_open(
+        &self,
+        account_id: &str,
+        partition: &str,
+        written: &PostgresStore,
+    ) -> Result<bool> {
+        let opens: Vec<String> = self
+            .conn()?
+            .query(
+                &format!(
+                    "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE account_id = $1 AND kind = $2"
+                ),
+                &[&account_id, &crate::journal::ACCOUNT_MOVED],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(entry_of)
+            .collect::<Result<Vec<_>>>()?
+            .iter()
+            .filter_map(|entry| Self::opens_toward(entry, partition))
+            .collect();
+        for open in opens {
+            if !written.holds_entry(account_id, &open)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Of the accounts `tx`'s database places in `partition` -- of `among`
     /// alone where given -- those whose row is one it never let go (review
     /// rows PR 1, R5 F5; M2 4.5: the source's close entry decides): the
@@ -325,16 +392,10 @@ impl PostgresStore {
                 .iter()
                 .filter(|entry| entry.partition == partition)
                 .max_by_key(|entry| entry.first_sequence);
-            let waits = moves.iter().any(|close| {
-                crate::journal::closes(close).as_deref() == Some(partition) && {
-                    let open = crate::moves::open_key(
-                        &close.account_id,
-                        &close.partition,
-                        close.first_sequence,
-                    );
-                    !moves.iter().any(|entry| entry.idempotency_key == open)
-                }
-            });
+            let waits = moves
+                .iter()
+                .filter_map(|close| Self::opens_toward(close, partition))
+                .any(|open| !moves.iter().any(|entry| entry.idempotency_key == open));
             last.is_some_and(|entry| crate::journal::closes(entry).is_some()) && !waits
         };
         Ok(by

@@ -96,7 +96,7 @@ pub(super) fn row_of(h: &TwoDatabases, partition: &str) -> Assigned {
 
 /// `partition` moved to writer group `to` by `h`'s mover, through the
 /// record: how it ended, and how many opens of it the mover reached.
-fn moved_counting_opens(h: &TwoDatabases, partition: &str, to: u32) -> (Ended, usize) {
+pub(super) fn moved_counting_opens(h: &TwoDatabases, partition: &str, to: u32) -> (Ended, usize) {
     let opens = Arc::new(AtomicU64::new(0));
     {
         let opens = Arc::clone(&opens);
@@ -1043,7 +1043,7 @@ async fn an_account_moved_back_and_not_opened_yet_is_held_for_its_open_never_sen
 
 /// How many rows database `d` of `h` holds of `account` in each table the
 /// book projects it into.
-fn projected(h: &TwoDatabases, d: usize, account: &str) -> Vec<(&'static str, i64)> {
+pub(super) fn projected(h: &TwoDatabases, d: usize, account: &str) -> Vec<(&'static str, i64)> {
     let mut client = postgres::Client::connect(&h.urls[d], postgres::NoTls).unwrap();
     [
         "book_position",
@@ -1132,7 +1132,7 @@ async fn an_open_whose_named_source_holds_no_row_of_its_account_is_refused_by_na
 
 /// The mover's sweep of `h` over each partition, which moves home one
 /// written in another database than its group's (M2 2.5): what ended.
-fn swept(h: &TwoDatabases) -> Vec<Ended> {
+pub(super) fn swept(h: &TwoDatabases) -> Vec<Ended> {
     meridian_bor::partition_moves::rebalance(&h.zero.0, h.zero.1.as_ref(), &h.mover)
 }
 
@@ -1269,7 +1269,11 @@ async fn a_write_of_an_account_closed_toward_a_partition_that_left_its_group_is_
 
 /// What database `d` of `h` holds of `account`: the partition its row
 /// names, and each row the book projects it into, word for word.
-fn held_whole(h: &TwoDatabases, d: usize, account: &str) -> (Option<String>, Vec<String>) {
+pub(super) fn held_whole(
+    h: &TwoDatabases,
+    d: usize,
+    account: &str,
+) -> (Option<String>, Vec<String>) {
     let mut client = postgres::Client::connect(&h.urls[d], postgres::NoTls).unwrap();
     let placed = client
         .query_opt(
@@ -1306,7 +1310,7 @@ fn held_whole(h: &TwoDatabases, d: usize, account: &str) -> (Option<String>, Vec
 /// once, database 0 failing to let it go once it opened (M2 4.2: the let-go
 /// follows the open): database 0 keeps its row, naming `to`, and what it
 /// projected before the move.
-async fn moved_and_never_let_go(h: &TwoDatabases, account: &str, to: &str) {
+pub(super) async fn moved_and_never_let_go(h: &TwoDatabases, account: &str, to: &str) {
     let admin = |statements: String| {
         blocking(|| {
             postgres::Client::connect(&h.urls[0], postgres::NoTls)
@@ -1333,7 +1337,7 @@ async fn moved_and_never_let_go(h: &TwoDatabases, account: &str, to: &str) {
 
 /// `partition` moved to writer group `to`, and opened there by a write of
 /// `account`, which is placed in it.
-async fn moved_and_written(h: &TwoDatabases, partition: &str, to: u32, account: &str) {
+pub(super) async fn moved_and_written(h: &TwoDatabases, partition: &str, to: u32, account: &str) {
     let (ended, _) = blocking(|| moved_counting_opens(h, partition, to));
     assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
     write_once(&member_of(h, to).0, account, 1).await.unwrap();
