@@ -187,7 +187,7 @@ impl PostgresStore {
     /// the nearest range it was split from, whose group its children stay
     /// with (section 6.1); none where no record is wired or it holds none.
     fn line_in_record(&self, range: &str) -> Result<Option<Assigned>> {
-        for item in crate::range::line(range) {
+        for item in crate::range::lineage(range) {
             if let Some(row) = self.row_in_record(&item)? {
                 return Ok(Some(row));
             }

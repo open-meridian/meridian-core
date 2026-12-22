@@ -50,14 +50,14 @@ pub fn halves(lo: u16, hi: u16) -> Option<((u16, u16), (u16, u16))> {
 }
 
 /// `partition` and every range it can have been split from, nearest first,
-/// the dataset's full range last: a split halves a range, so its line is
-/// the halvings that lead to it.
-pub fn line(partition: &str) -> Vec<String> {
+/// the dataset's full range last: a split halves a range, so its lineage
+/// is the halvings that lead to it.
+pub fn lineage(partition: &str) -> Vec<String> {
     let (dataset, lo, hi) = parse(partition);
-    let mut line = vec![partition.to_string()];
+    let mut lineage = vec![partition.to_string()];
     let mut within = (0, TOP);
     while within != (lo, hi) {
-        line.insert(1, id(dataset, within.0, within.1));
+        lineage.insert(1, id(dataset, within.0, within.1));
         let Some((low, high)) = halves(within.0, within.1) else {
             break;
         };
@@ -69,7 +69,7 @@ pub fn line(partition: &str) -> Vec<String> {
             break;
         }
     }
-    line
+    lineage
 }
 
 /// A row key's 32-bit hash (FNV-1a), stable across releases: what a page
@@ -193,11 +193,14 @@ mod tests {
 
     #[test]
     fn a_ranges_line_is_the_halvings_that_lead_to_it() {
-        assert_eq!(line("d"), vec!["d"]);
-        assert_eq!(line("d/8000-ffff"), vec!["d/8000-ffff", "d"]);
-        assert_eq!(line("d/4000-7fff"), vec!["d/4000-7fff", "d/0000-7fff", "d"]);
+        assert_eq!(lineage("d"), vec!["d"]);
+        assert_eq!(lineage("d/8000-ffff"), vec!["d/8000-ffff", "d"]);
+        assert_eq!(
+            lineage("d/4000-7fff"),
+            vec!["d/4000-7fff", "d/0000-7fff", "d"]
+        );
         // A range no halving leads to: itself, then those it lies within.
-        assert_eq!(line("d/4000-bfff"), vec!["d/4000-bfff", "d"]);
+        assert_eq!(lineage("d/4000-bfff"), vec!["d/4000-bfff", "d"]);
     }
 
     #[test]
