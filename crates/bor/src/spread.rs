@@ -788,11 +788,12 @@ impl Store for Spread {
                     }
                     if now >= deadline {
                         // The hold run out: refused naming the item (DL
-                        // 2026-12-19). Its caller's deadline first: answered
-                        // as any write a move holds is, OVERLOADED with a
-                        // retry-after while its caller still waits (section
-                        // 6.8), naming the item.
-                        return Err(if cut_short {
+                        // 2026-12-19). Its caller's deadline first, or a
+                        // command addressed to an owner value (M5 5.5):
+                        // answered as any write a move holds is, with a
+                        // retry-after, naming the item.
+                        let routed = meridian_bus::routing::asked::now().is_some();
+                        return Err(if cut_short || routed {
                             StoreError::Held(words)
                         } else {
                             StoreError::Unavailable(words)

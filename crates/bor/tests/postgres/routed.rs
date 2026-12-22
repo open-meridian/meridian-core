@@ -619,6 +619,46 @@ async fn a_routed_command_is_held_until_its_moves_switch_and_then_the_targets() 
     blocking(move || drop(h));
 }
 
+/// M5 5.5, "the hold ends first": a partition its move let go, whose switch
+/// the record has not answered, holds a routed command for the hold; run
+/// out while its caller still waits, the command is refused UNAVAILABLE
+/// with a retry-after, naming the partition. One no owner value routed is
+/// refused as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_command_whose_hold_ran_out_while_its_caller_waits_is_told_to_ask_again() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in("ACC-2B-OUT", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let token = token_of(&h, &partition);
+        h.zero.1.database(0).hold_moving(&partition);
+        let waits = meridian_changes::moves::hold() + std::time::Duration::from_secs(5);
+        let began = std::time::Instant::now();
+        let ask = |routed: bool| {
+            let deadline = std::time::Instant::now() + waits;
+            meridian_bus::read_after::within_deadline(Some(deadline), || {
+                if routed {
+                    asked_of(&h.zero.1, "g0", (&partition, &account), token)
+                } else {
+                    acted(&h.zero.1, &account)
+                }
+            })
+            .unwrap_err()
+        };
+        let held = ask(true);
+        assert!(began.elapsed() >= meridian_changes::moves::hold(), "{held}");
+        assert!(began.elapsed() < waits, "its caller still waits: {held}");
+        hold_ended(&held);
+        assert!(held.contains(&partition), "{held}");
+        let unrouted = ask(false);
+        assert_eq!(meridian_bus::refusal_retry_after(&unrouted), None);
+        assert!(unrouted.contains(&partition), "{unrouted}");
+    });
+    blocking(move || drop(h));
+}
+
 /// The writer whose group's seat another member took: a command routed at
 /// the new token is "not the owner", one routed at its own is refused at
 /// the head as fenced, and both carry its token and the owner's.
