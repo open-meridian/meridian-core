@@ -2,6 +2,7 @@
 # version	place	reason
 v32	crates/bor/src/group_commit.rs	a command carries no deadline, so one waiting behind a slow or hung batch is decided and recorded after its caller has gone (the record-store spec's section 13, row 4), until v32 item 2 bounds the book's lane by it
 v32	crates/bor/src/order_decide.rs	a send intent is refused, as before it was named, until
+v32	crates/bor/src/order_decide.rs	contract 32's row 17 field is refused when set, never accepted and dropped, until its own build applies the quote currency's checks to a recorded order
 v32	crates/bor/src/postgres.rs	a COMMIT that fails here is answered unavailable, in words, and reaches the plugin as ABORTED, a final refusal, though the entry may be recorded (the record-store spec's section 13, row 3), until v32 item 2 codes it, with v32 item 10
 v32	crates/bor/src/postgres.rs	asked before every read naming an account only because
 v32	crates/bor/src/postgres.rs	every other database is asked for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
@@ -52,6 +53,8 @@ v32	crates/dashboard-admin/src/component_health.rs
 v32	crates/dashboard-admin/src/component_health.rs	
 v32	crates/dashboard-admin/src/component_health.rs	
 v32	crates/dashboard-admin/src/component_health.rs	both notices go when v32 takes the stream off the lake's write path.
+v32	crates/dashboard-admin/src/tools.rs	row 1's widget catalogue, held until L2's core build serves it
+v32	crates/dashboard-admin/src/tools.rs	row 16's read, held until its build after the lake lane (A4) serves it
 v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so its version
 v32	crates/lake/src/hot.rs	a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
 v32	crates/lake/src/hot/counts.rs	the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.
@@ -94,6 +97,7 @@ v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's wri
 v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's write path and this guard with it.
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
+v32	crates/member/src/broker/rows_32.rs	the generator grants the broker's own credential its inbox, though it serves with none (P-1 amendment 2), and the runtime's publish into it (its answer-inboxes rule, every other credential), until the registry-only bundle 32.1 removes both
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
@@ -115,7 +119,6 @@ v32	tools/code-structure.toml	held in config's memory from a plugin's report, wh
 v32	tools/code-structure.toml	kept by the street from a plugin's report, which neither core nor the SDK sends again; until a re-sender a test shows
 v32	tools/code-structure.toml	kept from the conductor's answer to an ask; the store asks again at the licence list's pace (ask_again_forever), which no test shows for a pull it lost
 v32	tools/code-structure.toml	published once per sign-in and re-sent by nobody; a sign-in becomes an ask to config, asked again from the dashboard's session rows, at contract 32
-v32	tools/code-structure.toml	split move-only in the contract's next revision, as its first change to core, before anything is added to the file
 v32	tools/code-structure.toml	the lake keeps the replaced ID's alias from the event alone, with no sweep as the street and the book have; until a re-sender a test shows
 v32	tools/code-structure.toml	the lake re-checks a dataset's closed days on a calendar's new version, heard once and sent once; until a re-sender a test shows
 v32	tools/code-structure.toml	the lake's count of a plugin's misses loses a dropped one, which nothing sends again; until a re-sender a test shows
@@ -182,13 +185,113 @@ v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31;
 v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
 v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
 v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
+v35	crates/dashboard-admin/src/tools/fields.json	no length bound in contract 31; a cited bound arrives by proposal, at v35 at the latest",
 v35	crates/domain/src/lake.rs	reads `derived_use` until each kept licence has a change stating both fields.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	crates/domain/src/v1.rs	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
 v35	crates/domain/src/v1.rs	read until a street provenance backfill states each stored true.
 v35	crates/domain/src/v1.rs	read until a street provenance backfill states each stored true.
 v35	crates/domain/src/v1.rs	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
 v35	crates/domain/src/v1.rs	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.
 v35	crates/domain/src/v1.rs	until every kept template version reads a specified requirement.
 v35	crates/domain/src/v1.rs	until the platform's records carry listing_venue_id, stored MICs
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
+v35	proto/meridian/v1/book.proto	no length bound yet; a cited bound arrives by proposal, by this marker's version at the latest.
 v35	proto/meridian/v1/holdings.proto	read until a street provenance backfill states each stored true.
 v35	proto/meridian/v1/holdings.proto	read until a street provenance backfill states each stored true.
 v35	proto/meridian/v1/reference.proto	removed with InstrumentRecord.exchange_mic, once MICs are venue IDs.

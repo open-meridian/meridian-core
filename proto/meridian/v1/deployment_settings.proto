@@ -1,0 +1,197 @@
+// What a deployment admin authors, and what the conductor's configuration
+// store serves from it: the deployment's settings -- its identifier usage
+// report, its time zone, its FX pivot currencies, its rule for asking the
+// platform for listed series, and the actions permitted on a stale reference
+// price.
+//
+// Derived from workflows W3 (instrument resolution) and W6 (a person in a
+// deployment). Every message here
+// traces to a matrix row; see matrix/matrix.tsv.
+//
+// Everything here lives in the conductor's configuration store. The dashboard
+// writes it by command and reads it by query; a sidecar reads its own plugin's
+// part by query, answered for the instance the envelope names and no other.
+
+syntax = "proto3";
+
+package meridian.v1;
+
+// IdentifierUsageReport: a usage report the conductor sent (W3.28, contract
+// v24).
+import "meridian/v1/reference.proto";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// W3.28 — the deployment's identifier usage report, contract v24
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// The deployment admin's setting `reports_usage`, shown "Report identifier
+// usage", on by default and kept by the conductor, each change recorded as
+// any setting's; the reports the conductor sent, kept on the deployment as
+// its own records (the platform-master intent's ruling 15).
+
+// A deployment admin turns the report on or off, with a reason.
+message SetReportsInstrumentUsageRequest {
+  bool reports_usage = 1;
+  string reason = 2;
+}
+
+// The setting in force.
+message ReportsUsageSetting {
+  bool reports_usage = 1;
+
+  // The identifier schemes the deployment declares it is licensed for
+  // (W3.28, contract v25), as the report carries them; empty until a
+  // deployment admin declares one.
+  repeated string licensed_schemes = 2;
+}
+
+// The deployment admin declares the identifier schemes the deployment is
+// licensed for (W3.28, contract v25): the whole list, replacing the last,
+// each a scheme the licence list names. Each change is its own record, as
+// any setting's is.
+message SetLicensedSchemesRequest {
+  repeated string licensed_schemes = 1;
+  string reason = 2;
+}
+
+// The reports the conductor sent.
+message ListInstrumentUsageReportsRequest {}
+
+message ListInstrumentUsageReportsReply {
+  repeated SentUsageReport reports = 1;
+
+  // The setting in force (`reports_usage`), so the page says whether the
+  // report is on.
+  bool reports_usage = 2;
+
+  // The schemes the deployment declares it is licensed for (contract v25).
+  repeated string licensed_schemes = 3;
+}
+
+// A usage report the conductor sent, kept on the deployment as its own
+// record.
+message SentUsageReport {
+  int64 sent_at_ns = 1;
+  // Whether the platform received it.
+  bool received = 2;
+  IdentifierUsageReport report = 3;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// W6.35 — the deployment's time zone, contract v26
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The deployment admin sets the deployment's time zone (W6.35; the v26
+// plan's question 229): each change its own record.
+message SetDeploymentTimeZoneRequest {
+  // An IANA time-zone ID (RFC 6557's database): `America/New_York`.
+  string deployment_time_zone = 1;
+  string reason = 2;
+}
+
+// W6.35: the zone read, by the book for due_by (W11.34) and the dashboard.
+message ReadDeploymentTimeZoneRequest {}
+
+// The deployment's time zone in force, and beside it the deadline the book
+// sets a held booking's due_by from (W11.34; question 230).
+message DeploymentTimeZoneSetting {
+  // `America/New_York` by default.
+  string deployment_time_zone = 1;
+  // The last change; 0 and empty for the default never changed.
+  int64 changed_at_ns = 2;
+  string changed_by = 3;
+  // The earliest affirmation_deadline a launched operations instance
+  // declares (W8.1), minutes after midnight in the zone, 1 to 1440; 0 where
+  // none is launched or none declares one.
+  uint32 affirmation_deadline = 4;
+  // The instance declaring it; empty with 0.
+  string affirmation_deadline_instance_id = 5;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// W6.36 — the deployment's FX pivot currencies, contract v27
+// ─────────────────────────────────────────────────────────────────────────────
+
+// The deployment admin sets the order of the pivots the analytics component
+// crosses a fiat cash leg through when the lake holds no direct rate in
+// either direction (W6.36, W12.2; rulings 462 and 483): each change its own
+// record.
+message SetFxPivotCurrenciesRequest {
+  // Fiat cash instruments by their `INS-` IDs, tried in order: one to four,
+  // none repeated, never a crypto or stablecoin instrument.
+  repeated string fx_pivot_currencies = 1;
+  string reason = 2;
+}
+
+// W6.36: the pivots read, by the analytics component as it converts a job's
+// legs (W12.2) and by the dashboard.
+message ReadFxPivotCurrenciesRequest {}
+
+// The deployment's FX pivot currencies in force.
+message FxPivotCurrenciesSetting {
+  // USD's cash instrument, then EUR's, by default.
+  repeated string fx_pivot_currencies = 1;
+  // The last change; 0 and empty for the default never changed.
+  int64 changed_at_ns = 2;
+  string changed_by = 3;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Contract v28, track A: listed options and futures
+// (sdk-contract/listed-options-and-futures-contract)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// W6.37 (ruling 561; its shape ruled 2026-10-24, 589): the deployment
+// admin's standing acceptance rule for asking the platform to mint listed
+// series: an order's want, a standing want, and a daily limit. Each change
+// its own record.
+message SetSeriesRequestRuleRequest {
+  SeriesRequestRule rule = 1;
+  string reason = 2;
+}
+
+// W6.37: the rule read, by the instrument store before it asks
+// (RequestSeriesRecords, W3.31) and by the dashboard.
+message ReadSeriesRequestRuleRequest {}
+
+// The series request rule in force (W6.37; 589).
+message SeriesRequestRule {
+  // True: a series an order or a proposal names is asked for. On by
+  // default.
+  bool orders = 1;
+  // True: a standing want's series (a signal plugin's watched chains) are
+  // asked for. Off by default, refused by rule.
+  bool standing_wants = 2;
+  // The most series asked for in a day, 1 or more; 500 by default.
+  uint32 daily_limit = 3;
+  // The last change; 0 and empty for the default never changed.
+  int64 changed_at_ns = 4;
+  string changed_by = 5;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Contract v28, track D: the latency remainder
+// (sdk-contract/sessions-and-data-report-their-latency-contract)
+// ─────────────────────────────────────────────────────────────────────────────
+
+// W6.38 (rulings 515 and 517): whether an ems plugin's admin may choose
+// to warn, beside refuse, when an order is placed on a reference price past
+// its ceiling. Refuse only by default. Each change its own record.
+message SetStaleReferenceActionsPermittedRequest {
+  bool warn_permitted = 1;
+  string reason = 2;
+}
+
+// W6.38: the setting read, by an ems plugin before it places on a stale
+// reference, and by the dashboard.
+message ReadStaleReferenceActionsPermittedRequest {}
+
+// The stale-reference actions permitted in force (W6.38).
+message StaleReferenceActionsPermittedSetting {
+  // True: an ems plugin admin may choose warn; false: refuse only, and a
+  // plugin's warn is read as refuse.
+  bool warn_permitted = 1;
+  // The last change; 0 and empty for the default never changed.
+  int64 changed_at_ns = 2;
+  string changed_by = 3;
+}

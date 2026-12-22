@@ -117,4 +117,9 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "the_bounds_a_session_is_counted_by",
         sql: include_str!("../migrations/0020_the_bounds_a_session_is_counted_by.sql"),
     },
+    Migration {
+        version: 21,
+        name: "every_notice_in_the_inbox_sequence",
+        sql: include_str!("../migrations/0021_every_notice_in_the_inbox_sequence.sql"),
+    },
 ];

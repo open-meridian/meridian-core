@@ -4103,6 +4103,8 @@ fn a_migrations_backfilled_records_are_in_the_change_log() {
     assert_eq!(logged, recorded, "every backfilled record is in the log");
 }
 
+#[path = "postgres/access_changed.rs"]
+mod access_changed;
 #[path = "postgres/account.rs"]
 mod account;
 #[path = "postgres/answered.rs"]

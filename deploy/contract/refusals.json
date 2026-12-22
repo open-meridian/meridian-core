@@ -643,6 +643,25 @@
       "status": [
         "FAILED_PRECONDITION"
       ]
+    },
+    {
+      "carries": [
+        "held_epoch",
+        "held_generation",
+        "item",
+        "map_position",
+        "owner_epoch",
+        "owner_generation",
+        "owner_segment",
+        "shape_number"
+      ],
+      "is_refusal": true,
+      "reason": "REFUSAL_REASON_WRITER_FENCED",
+      "retried_by_sdk": "yes",
+      "retry_after": 1,
+      "status": [
+        "UNAVAILABLE"
+      ]
     }
   ]
 }

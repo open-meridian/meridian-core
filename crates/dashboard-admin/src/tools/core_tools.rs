@@ -28,7 +28,7 @@ pub struct CoreTool {
 }
 
 /// Every core tool, by name.
-pub static CORE_TOOLS: [CoreTool; 99] = [
+pub static CORE_TOOLS: [CoreTool; 101] = [
     CoreTool {
         name: "accept_offered_values",
         page: "Instruments",
@@ -240,6 +240,16 @@ pub static CORE_TOOLS: [CoreTool; 99] = [
         sends: &["ListDatasetGaps"],
     },
     CoreTool {
+        name: "list_dataset_subjects",
+        page: "Plugins",
+        area: "plugins:anyone",
+        opens_to: &["plugin-access", "deployment-admin"],
+        level: Some("any"),
+        read_only: true,
+        preparable: false,
+        sends: &["ListDatasetSubjects"],
+    },
+    CoreTool {
         name: "list_datasets",
         page: "Data sources",
         area: "data-sources",
@@ -368,6 +378,16 @@ pub static CORE_TOOLS: [CoreTool; 99] = [
         read_only: true,
         preparable: false,
         sends: &["ListTradingInstructions", "ReadLocalRecordOrders"],
+    },
+    CoreTool {
+        name: "list_widgets",
+        page: "Plugins",
+        area: "plugins:anyone",
+        opens_to: &["plugin-access", "deployment-admin"],
+        level: Some("any"),
+        read_only: true,
+        preparable: false,
+        sends: &[],
     },
     CoreTool {
         name: "make_prepared",

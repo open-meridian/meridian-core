@@ -1339,6 +1339,13 @@ pub fn record_order(
             "an order names its instrument",
         ));
     }
+    // INTERIM(v32): contract 32's row 17 field is refused when set, never accepted and dropped, until its own build applies the quote currency's checks to a recorded order
+    if !request.quote_currency_instrument_id.is_empty() {
+        return Err(malformed(
+            &["quote_currency_instrument_id"],
+            "a recorded order's quote currency is not served yet",
+        ));
+    }
     if request.side == Side::Unspecified as i32 || Side::try_from(request.side).is_err() {
         return Err(malformed(&["side"], "an order names its side"));
     }

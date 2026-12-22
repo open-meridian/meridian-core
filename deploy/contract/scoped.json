@@ -99,6 +99,12 @@
     },
     {
       "account_field": "unscoped",
+      "arm": null,
+      "caught_up_by": null,
+      "message": "meridian.v1.FindInstrumentsRequest"
+    },
+    {
+      "account_field": "unscoped",
       "arm": 39,
       "caught_up_by": "ListReplacements",
       "message": "meridian.v1.InstrumentReplacedEvent"
@@ -174,6 +180,12 @@
       "arm": null,
       "caught_up_by": null,
       "message": "meridian.v1.ListCustodialPositionsRequest"
+    },
+    {
+      "account_field": "unscoped",
+      "arm": null,
+      "caught_up_by": null,
+      "message": "meridian.v1.ListDatasetSubjectsRequest"
     },
     {
       "account_field": "unscoped",

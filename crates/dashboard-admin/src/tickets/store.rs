@@ -14,6 +14,37 @@ use std::sync::Mutex;
 use super::{Author, Change, Note, Notice, Provenance, Reference, State, Subject, Ticket};
 use crate::database::{said, Database};
 
+mod numbering;
+use numbering::page_after;
+
+/// One notice in a person's inbox, of whichever kind: every kind is
+/// numbered in the person's one sequence and read after a place (the
+/// dashboard event stream spec, ruling 3; migration 21).
+#[derive(Debug, Clone, PartialEq)]
+pub enum InboxNotice {
+    /// A ticket's.
+    Ticket(Notice),
+    /// A service account's, to its owner: disabled or removed, or one of
+    /// its prepared changes lapsed with it.
+    ServiceAccount(crate::service_accounts::store::Notice),
+    /// A prepared change's, to everyone it is shown to.
+    Prepared(crate::prepared::store::PreparedNotice),
+    /// A latency or backlog episode's, a component's or a plugin's health,
+    /// or a dataset's gap: what the latency notices' store keeps.
+    Episode(crate::latency::notices::Notice),
+}
+
+impl InboxNotice {
+    pub fn notice_id(&self) -> &str {
+        match self {
+            InboxNotice::Ticket(notice) => &notice.notice_id,
+            InboxNotice::ServiceAccount(notice) => &notice.notice_id,
+            InboxNotice::Prepared(notice) => &notice.notice_id,
+            InboxNotice::Episode(notice) => &notice.notice_id,
+        }
+    }
+}
+
 /// What filing a new ticket came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Inserted {
@@ -81,17 +112,19 @@ pub trait TicketStore: Send + Sync {
         notices: &[Notice],
     ) -> Result<bool, String>;
 
-    /// A person's notices after `after` -- a number of the person's inbox,
-    /// 0 for all -- in the order they were kept, at most `limit`, each with
-    /// its number. A person's notices are numbered as they are kept, inside
-    /// the keeping transaction, so a number is never kept after a higher one
-    /// (W6.24; review-E F2): never by their IDs, which are minted earlier.
+    /// A person's notices of every kind after `after` -- a number of the
+    /// person's inbox, 0 for all -- in the order they were kept, at most
+    /// `limit`, each with its number. A person's notices are numbered as
+    /// they are kept, inside the keeping transaction, so a number is never
+    /// kept after a higher one (W6.24; review-E F2): never by their IDs,
+    /// which are minted earlier. Held in memory, a ticket's notices alone
+    /// are numbered: the other kinds are kept by their own stores there.
     fn notices(
         &self,
         subject: &str,
         after: i64,
         limit: usize,
-    ) -> Result<Vec<(i64, Notice)>, String>;
+    ) -> Result<Vec<(i64, InboxNotice)>, String>;
 
     /// A person's latest notices, newest first, at most `limit`.
     fn latest_notices(&self, subject: &str, limit: usize) -> Result<Vec<Notice>, String>;
@@ -104,13 +137,26 @@ pub trait TicketStore: Send + Sync {
     /// never back, and the notice ID kept beside it never a lower one.
     fn advance(&self, subject: &str, reader: &str, to: i64, notice_id: &str) -> Result<(), String>;
 
-    /// What is new for one reader, at most `limit`, oldest first, and its
-    /// place moved past it, as one step: the reader's place held from its
-    /// read to its move, so one reader's reads at once -- an agent's two
-    /// calls through one delegation, on two copies of the dashboard --
-    /// return each notice to one of them (the review of v31a-core-1,
-    /// finding 4).
-    fn read_new(&self, subject: &str, reader: &str, limit: usize) -> Result<Vec<Notice>, String>;
+    /// What is new for one reader, of every kind, at most `limit`, oldest
+    /// first, each with its number, and the reader's place as it was read
+    /// from: the place is not moved ([`TicketStore::pass`] moves it).
+    fn read_page(&self, subject: &str, reader: &str, limit: usize) -> Result<InboxPage, String>;
+
+    /// The reader's place moved past `read` -- the numbers and IDs of the
+    /// first notices of a page read from `from`, oldest first; the whole
+    /// page where `whole` -- only if it is still where the page was read
+    /// from. False, and nothing moved, where another read moved it since,
+    /// so one reader's reads at once -- an agent's two calls through one
+    /// delegation, on two copies of the dashboard -- return each notice to
+    /// one of them (the review of v31a-core-1, finding 4).
+    fn pass(
+        &self,
+        subject: &str,
+        reader: &str,
+        from: InboxPlace,
+        read: &[(i64, String)],
+        whole: bool,
+    ) -> Result<bool, String>;
 
     /// Mark a person's notices of these tickets read. How many were unread.
     fn mark_read(&self, subject: &str, ticket_ids: &[String]) -> Result<usize, String>;
@@ -125,15 +171,60 @@ pub trait TicketStore: Send + Sync {
 }
 
 /// What is new in `subject`'s inbox for one reader -- a delegation, or
-/// empty for the person's pages -- at most `limit`, oldest first, and the
-/// reader's place advanced past it (W6.24).
+/// empty for the person's pages -- of every kind, at most `limit`, oldest
+/// first, and the reader's place advanced past it (W6.24; the event stream
+/// spec's ruling 3).
 pub fn read_new(
     store: &dyn TicketStore,
     subject: &str,
     reader: &str,
     limit: usize,
-) -> Result<Vec<Notice>, String> {
-    store.read_new(subject, reader, limit)
+) -> Result<Vec<InboxNotice>, String> {
+    for _ in 0..READS_AT_ONCE {
+        let page = store.read_page(subject, reader, limit)?;
+        let read = page.numbered();
+        if store.pass(subject, reader, page.place, &read, true)? {
+            return Ok(page.notices.into_iter().map(|(_, n)| n).collect());
+        }
+    }
+    Err(MOVED_MEANWHILE.into())
+}
+
+/// How many times a read is made again when another read by the same
+/// reader moved its place first.
+pub const READS_AT_ONCE: usize = 8;
+
+/// Why a read gave up: another read by the same reader moved its place
+/// each time.
+pub const MOVED_MEANWHILE: &str =
+    "this reader's place in the inbox was moved by its other reads at once; read again";
+
+/// Where a reader had read a person's inbox to, as a page was read from it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InboxPlace {
+    /// The last number it read.
+    pub after: i64,
+    /// Where a move by the release before 21 began passing notices of
+    /// other kinds, read before those after the place (migration 21).
+    pub kinds_from: Option<i64>,
+}
+
+/// A page of a person's inbox read for one reader, and where from.
+#[derive(Debug, Clone, Default)]
+pub struct InboxPage {
+    pub place: InboxPlace,
+    /// Each with its number, oldest first.
+    pub notices: Vec<(i64, InboxNotice)>,
+}
+
+impl InboxPage {
+    /// Each notice's number and ID, oldest first: what passing it takes.
+    pub fn numbered(&self) -> Vec<(i64, String)> {
+        self.notices
+            .iter()
+            .map(|(number, notice)| (*number, notice.notice_id().to_string()))
+            .collect()
+    }
 }
 
 // ── In memory ────────────────────────────────────────────────────────────────
@@ -343,7 +434,7 @@ impl TicketStore for InMemory {
         subject: &str,
         after: i64,
         limit: usize,
-    ) -> Result<Vec<(i64, Notice)>, String> {
+    ) -> Result<Vec<(i64, InboxNotice)>, String> {
         let kept = self.lock();
         let mut found: Vec<(i64, Notice)> = kept
             .notices
@@ -353,7 +444,10 @@ impl TicketStore for InMemory {
             .collect();
         found.sort_by_key(|(number, _)| *number);
         found.truncate(limit);
-        Ok(found)
+        Ok(found
+            .into_iter()
+            .map(|(number, notice)| (number, InboxNotice::Ticket(notice)))
+            .collect())
     }
 
     fn latest_notices(&self, subject: &str, limit: usize) -> Result<Vec<Notice>, String> {
@@ -389,23 +483,35 @@ impl TicketStore for InMemory {
         Ok(())
     }
 
-    fn read_new(&self, subject: &str, reader: &str, limit: usize) -> Result<Vec<Notice>, String> {
-        // One lock from the read to the move.
+    fn read_page(&self, subject: &str, reader: &str, limit: usize) -> Result<InboxPage, String> {
+        let after = self.cursor(subject, reader)?;
+        Ok(InboxPage {
+            place: InboxPlace {
+                after,
+                kinds_from: None,
+            },
+            notices: self.notices(subject, after, limit)?,
+        })
+    }
+
+    fn pass(
+        &self,
+        subject: &str,
+        reader: &str,
+        from: InboxPlace,
+        read: &[(i64, String)],
+        _: bool,
+    ) -> Result<bool, String> {
+        // One lock from the look to the move.
         let mut kept = self.lock();
         let place = (subject.to_string(), reader.to_string());
-        let after = kept.cursors.get(&place).copied().unwrap_or_default();
-        let mut found: Vec<(i64, Notice)> = kept
-            .notices
-            .iter()
-            .filter(|(number, n)| n.subject == subject && *number > after)
-            .cloned()
-            .collect();
-        found.sort_by_key(|(number, _)| *number);
-        found.truncate(limit);
-        if let Some((to, _)) = found.last() {
+        if kept.cursors.get(&place).copied().unwrap_or_default() != from.after {
+            return Ok(false);
+        }
+        if let Some((to, _)) = read.last() {
             kept.cursors.insert(place, *to);
         }
-        Ok(found.into_iter().map(|(_, notice)| notice).collect())
+        Ok(true)
     }
 
     fn mark_read(&self, subject: &str, ticket_ids: &[String]) -> Result<usize, String> {
@@ -466,6 +572,45 @@ impl InPostgres {
     /// On a database already verified at start.
     pub fn on(database: Database) -> Self {
         Self { database }
+    }
+
+    /// A page of the reader's inbox from their place, the release before's
+    /// notices numbered first where `number` ([`numbering::page_after`]).
+    fn page_read(
+        &self,
+        subject: &str,
+        reader: &str,
+        limit: usize,
+        number: bool,
+    ) -> Result<InboxPage, String> {
+        let mut conn = self.database.conn()?;
+        let mut tx = conn.transaction().map_err(said)?;
+        every_kind(&mut tx)?;
+        // The place made where it is the reader's first.
+        tx.execute(
+            "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+             VALUES ($1, $2, '', 0) ON CONFLICT (subject, reader) DO NOTHING",
+            &[&subject, &reader],
+        )
+        .map_err(said)?;
+        let place = tx
+            .query_one(
+                "SELECT seq, kinds_from FROM dashboard_inbox_cursor
+                  WHERE subject = $1 AND reader = $2",
+                &[&subject, &reader],
+            )
+            .map_err(said)?;
+        let place = InboxPlace {
+            after: place.get(0),
+            kinds_from: place.get(1),
+        };
+        let (after, kinds_from) = (place.after, place.kinds_from);
+        let rows = page_after(&mut tx, subject, after, kinds_from, limit, number)?;
+        tx.commit().map_err(said)?;
+        Ok(InboxPage {
+            place,
+            notices: rows.iter().map(inbox_notice_of).collect(),
+        })
     }
 }
 
@@ -567,6 +712,90 @@ fn notice_of(row: &postgres::Row) -> Notice {
     }
 }
 
+/// A notice of any kind as the inbox reads it: a ticket's columns first, as
+/// [`NOTICE_COLUMNS`] (a ticket's ID empty where there is none), then its
+/// number and what the other kinds name.
+const INBOX_COLUMNS: &str = "notice_id, subject, coalesce(ticket_id, ''), kind, \
+     author_provenance, author_subject, author_person, author_delegation, author_client, \
+     author_instance, changed_ns, read, inbox_seq, service_account_id, prepared_call_id, \
+     plugin_instance_id, about";
+
+/// A notice by what it names: a ticket, a service account, a prepared
+/// change, or else an episode -- a plugin's or a component's -- with its
+/// number.
+fn inbox_notice_of(row: &postgres::Row) -> (i64, InboxNotice) {
+    let number: i64 = row.get(12);
+    let ticket_id: String = row.get(2);
+    let service_account_id: String = row.get(13);
+    let prepared_call_id: String = row.get(14);
+    let (notice_id, subject, kind): (String, String, String) = (row.get(0), row.get(1), row.get(3));
+    let changed_ns: i64 = row.get(10);
+    let notice = if !ticket_id.is_empty() {
+        InboxNotice::Ticket(notice_of(row))
+    } else if !service_account_id.is_empty() {
+        InboxNotice::ServiceAccount(crate::service_accounts::store::Notice {
+            notice_id,
+            subject,
+            service_account_id,
+            kind,
+            prepared_call_id,
+            by_subject: row.get(5),
+            by_name: row.get(6),
+            changed_ns,
+        })
+    } else if !prepared_call_id.is_empty() {
+        InboxNotice::Prepared(crate::prepared::store::PreparedNotice {
+            notice_id,
+            subject,
+            prepared_call_id,
+            kind,
+            by_subject: row.get(5),
+            by_name: row.get(6),
+            through_delegation: row.get(7),
+            client_name: row.get(8),
+            changed_ns,
+            read: row.get(11),
+        })
+    } else {
+        InboxNotice::Episode(crate::latency::notices::Notice {
+            notice_id,
+            subject,
+            plugin_instance_id: row.get(15),
+            kind,
+            about: row.get(16),
+            changed_ns,
+        })
+    };
+    (number, notice)
+}
+
+/// Said in a transaction that moves a reader's place or files a notice:
+/// this release reads and numbers every kind, so migration 21's triggers
+/// keep its moves as they are and number its notices as they are inserted.
+/// A move not said so is the release before's, which reads a ticket's
+/// notices alone: kept where it moved, with where it began passing notices
+/// of another kind. A notice of another kind not said so is the release
+/// before's: inserted with no number, and numbered by this release's next
+/// read of the person's inbox ([`InPostgres::read_new`]).
+pub(crate) fn every_kind(client: &mut impl postgres::GenericClient) -> Result<(), String> {
+    client
+        .execute(
+            "SELECT set_config('meridian.inbox_every_kind', 'on', true)",
+            &[],
+        )
+        .map_err(said)?;
+    Ok(())
+}
+
+/// A reader's place, only where a page was read from it ([`InPostgres::pass`]).
+macro_rules! place_as_read {
+    () => {
+        "
+          WHERE subject = $1 AND reader = $2 AND seq = $3
+            AND kinds_from IS NOT DISTINCT FROM $4"
+    };
+}
+
 /// The references of these tickets, in place, by one read.
 fn with_references(
     conn: &mut impl postgres::GenericClient,
@@ -632,7 +861,7 @@ fn insert_note(
 }
 
 /// Each takes its person's next number as it is inserted (migration 15's
-/// trigger), holding that person's head row until the transaction ends: in
+/// trigger, every kind since migration 21), holding that person's head row until the transaction ends: in
 /// the people's order, so two transactions telling the same people take
 /// their heads in one order and never deadlock on them: the second waits.
 fn insert_notices(tx: &mut postgres::Transaction<'_>, notices: &[Notice]) -> Result<(), String> {
@@ -982,22 +1211,18 @@ impl TicketStore for InPostgres {
         subject: &str,
         after: i64,
         limit: usize,
-    ) -> Result<Vec<(i64, Notice)>, String> {
+    ) -> Result<Vec<(i64, InboxNotice)>, String> {
         let mut conn = self.database.conn()?;
-        let rows = conn
-            .query(
-                &format!(
-                    "SELECT {NOTICE_COLUMNS}, inbox_seq FROM dashboard_notice
-                      WHERE subject = $1 AND ticket_id IS NOT NULL AND inbox_seq > $2
-                      ORDER BY inbox_seq LIMIT $3"
-                ),
-                &[&subject, &after, &(limit as i64)],
-            )
-            .map_err(said)?;
-        Ok(rows
-            .iter()
-            .map(|row| (row.get(12), notice_of(row)))
-            .collect())
+        let mut read = |number| {
+            meridian_changes::transaction::write(&mut conn, said, |tx| {
+                page_after(&mut **tx, subject, after, None, limit, number)
+            })
+        };
+        let rows = match read(true) {
+            Err(held) if held == numbering::HELD => read(false)?,
+            rows => rows?,
+        };
+        Ok(rows.iter().map(inbox_notice_of).collect())
     }
 
     fn latest_notices(&self, subject: &str, limit: usize) -> Result<Vec<Notice>, String> {
@@ -1028,76 +1253,108 @@ impl TicketStore for InPostgres {
 
     fn advance(&self, subject: &str, reader: &str, to: i64, notice_id: &str) -> Result<(), String> {
         let mut conn = self.database.conn()?;
-        // The notice's ID kept beside its number, as the release before
-        // this one reads a place: never a lower one than it holds, since
-        // the numbers' order is not the IDs' (review 2 of v31a-core-1,
-        // finding 3).
-        conn.execute(
-            "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (subject, reader) DO UPDATE
-                SET seq = excluded.seq,
-                    notice_id = greatest(dashboard_inbox_cursor.notice_id, excluded.notice_id)
-              WHERE dashboard_inbox_cursor.seq < excluded.seq",
-            &[&subject, &reader, &notice_id, &to],
-        )
-        .map_err(said)?;
-        Ok(())
+        meridian_changes::transaction::write(&mut conn, said, |tx| {
+            every_kind(&mut **tx)?;
+            // Never across the notices of other kinds a move by the
+            // release before passed, which a read by number does not
+            // return: only a read of the place does (the re-review of C1
+            // part 3's fixes, N4).
+            let marked = tx
+                .query_opt(
+                    "SELECT kinds_from FROM dashboard_inbox_cursor
+                      WHERE subject = $1 AND reader = $2 FOR UPDATE",
+                    &[&subject, &reader],
+                )
+                .map_err(said)?
+                .and_then(|row| row.get::<_, Option<i64>>(0));
+            if let Some(from) = marked {
+                return Err(format!(
+                    "the place has notices of other kinds from number {from} that the release \
+                     before passed and nothing has read: read the place first"
+                ));
+            }
+            // The notice's ID kept beside its number, as the release before
+            // this one reads a place: never a lower one than it holds, since
+            // the numbers' order is not the IDs' (review 2 of v31a-core-1,
+            // finding 3).
+            tx.execute(
+                "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (subject, reader) DO UPDATE
+                    SET seq = excluded.seq,
+                        notice_id = greatest(dashboard_inbox_cursor.notice_id, excluded.notice_id)
+                  WHERE dashboard_inbox_cursor.seq < excluded.seq",
+                &[&subject, &reader, &notice_id, &to],
+            )
+            .map_err(said)?;
+            Ok(())
+        })
     }
 
-    fn read_new(&self, subject: &str, reader: &str, limit: usize) -> Result<Vec<Notice>, String> {
-        let mut conn = self.database.conn()?;
-        let mut tx = conn.transaction().map_err(said)?;
-        // The place made where it is the reader's first, then held to the
-        // end: another read by the same reader waits, and reads on from
-        // where this one moved it.
-        tx.execute(
-            "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
-             VALUES ($1, $2, '', 0) ON CONFLICT (subject, reader) DO NOTHING",
-            &[&subject, &reader],
-        )
-        .map_err(said)?;
-        let after: i64 = tx
-            .query_one(
-                "SELECT seq FROM dashboard_inbox_cursor
-                  WHERE subject = $1 AND reader = $2 FOR UPDATE",
-                &[&subject, &reader],
-            )
-            .map_err(said)?
-            .get(0);
-        let rows = tx
-            .query(
-                &format!(
-                    "SELECT {NOTICE_COLUMNS}, inbox_seq FROM dashboard_notice
-                      WHERE subject = $1 AND ticket_id IS NOT NULL AND inbox_seq > $2
-                      ORDER BY inbox_seq LIMIT $3"
-                ),
-                &[&subject, &after, &(limit as i64)],
-            )
-            .map_err(said)?;
-        if let Some(last) = rows.last() {
-            // The highest notice ID read kept beside the number, as the
-            // release before this one reads a place by ID alone: the last
-            // by number may have a lower ID than one read before it, and
-            // the place's ID never moves back, so the release before reads
-            // nothing this one read again (review 2 of v31a-core-1, finding
-            // 3).
-            let to: i64 = last.get(12);
-            let highest: String = rows
-                .iter()
-                .map(|row| row.get::<_, String>(0))
-                .max()
-                .unwrap_or_default();
-            tx.execute(
-                "UPDATE dashboard_inbox_cursor
-                    SET seq = $3, notice_id = greatest(notice_id, $4)
-                  WHERE subject = $1 AND reader = $2",
-                &[&subject, &reader, &to, &highest],
-            )
-            .map_err(said)?;
+    fn read_page(&self, subject: &str, reader: &str, limit: usize) -> Result<InboxPage, String> {
+        match self.page_read(subject, reader, limit, true) {
+            Err(held) if held == numbering::HELD => self.page_read(subject, reader, limit, false),
+            page => page,
         }
-        tx.commit().map_err(said)?;
-        Ok(rows.iter().map(notice_of).collect())
+    }
+
+    fn pass(
+        &self,
+        subject: &str,
+        reader: &str,
+        from: InboxPlace,
+        read: &[(i64, String)],
+        whole: bool,
+    ) -> Result<bool, String> {
+        let InboxPlace { after, kinds_from } = from;
+        if read.is_empty() && !(whole && kinds_from.is_some()) {
+            return Ok(true);
+        }
+        // The highest notice ID read kept beside the number, as the release
+        // before this one reads a place by ID alone: the last by number may
+        // have a lower ID than one read before it, and the place's ID never
+        // moves back, so the release before reads nothing this one read
+        // again (review 2 of v31a-core-1, finding 3). Every notice passed
+        // was read first.
+        let highest = read
+            .iter()
+            .map(|(_, notice_id)| notice_id.clone())
+            .max()
+            .unwrap_or_default();
+        let mut conn = self.database.conn()?;
+        meridian_changes::transaction::write(&mut conn, said, |tx| {
+            every_kind(&mut **tx)?;
+            // Moved only from where the page was read: a read that moved
+            // it meanwhile returned what this one read.
+            let moved = match read.last() {
+                Some((last, _)) if *last > after => tx.execute(
+                    concat!(
+                        "UPDATE dashboard_inbox_cursor
+                            SET seq = $5, notice_id = greatest(notice_id, $6), kinds_from = NULL",
+                        place_as_read!()
+                    ),
+                    &[&subject, &reader, &after, &kinds_from, last, &highest],
+                ),
+                // A part of the notices passed alone: read on from the next.
+                Some((last, _)) => tx.execute(
+                    concat!(
+                        "UPDATE dashboard_inbox_cursor SET kinds_from = $5",
+                        place_as_read!()
+                    ),
+                    &[&subject, &reader, &after, &kinds_from, &(last + 1)],
+                ),
+                // All of them read: none passed is left.
+                None => tx.execute(
+                    concat!(
+                        "UPDATE dashboard_inbox_cursor SET kinds_from = NULL",
+                        place_as_read!()
+                    ),
+                    &[&subject, &reader, &after, &kinds_from],
+                ),
+            }
+            .map_err(said)?;
+            Ok(moved == 1)
+        })
     }
 
     fn mark_read(&self, subject: &str, ticket_ids: &[String]) -> Result<usize, String> {

@@ -140,12 +140,6 @@ generated = "notices:/notices/THIRD_PARTY_NOTICES"
 # cannot grow, with or without a `Size-Exception:` line, its figure follows
 # it down, and its `why` names its INTERIM(vNN): reason. A change to
 # size_exempt or size_interim carries a `Baseline-Change:` trailer naming it.
-# config.proto is hashed by name in the contract's manifest, so it is split
-# with a contract revision.
-[[size_interim]]
-path = "proto/meridian/v1/config.proto"
-lines = 1687
-why = "INTERIM(v32): split move-only in the contract's next revision, as its first change to core, before anything is added to the file"
 
 # S11: What the bus's queues carry to a subscriber that writes from it, which nothing
 # re-sends, or no test shows re-sent: each topic and subscriber, and `why`, its

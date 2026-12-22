@@ -25,7 +25,7 @@ pub struct Request {
 }
 
 /// Every request, by name.
-pub static REQUESTS: [Request; 236] = [
+pub static REQUESTS: [Request; 245] = [
     Request {
         name: "AcceptExecution",
         topic: "platform.book.command.accept-execution",
@@ -283,6 +283,14 @@ pub static REQUESTS: [Request; 236] = [
         sender: &["dashboard"],
     },
     Request {
+        name: "FindInstruments",
+        topic: "platform.reference.query.find-instruments",
+        queue_group: Some("instrument"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["instance"],
+    },
+    Request {
         name: "GrantPermission",
         topic: "platform.config.command.grant-permission",
         queue_group: Some("conductor"),
@@ -451,6 +459,14 @@ pub static REQUESTS: [Request; 236] = [
         sender: &["dashboard"],
     },
     Request {
+        name: "ListDatasetSubjects",
+        topic: "platform.lake.query.list-dataset-subjects",
+        queue_group: Some("lake"),
+        routing_key: "partition:control",
+        owner_form: "r<n>",
+        sender: &["dashboard", "instance"],
+    },
+    Request {
         name: "ListDatasets",
         topic: "platform.lake.query.list-datasets",
         queue_group: Some("lake"),
@@ -569,6 +585,14 @@ pub static REQUESTS: [Request; 236] = [
         routing_key: "one-item:sender-instance",
         owner_form: "g<n>",
         sender: &["sidecar"],
+    },
+    Request {
+        name: "ListLaunchedWorkloads",
+        topic: "platform.deployment.query.list-launched-workloads",
+        queue_group: Some("launcher"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["conductor"],
     },
     Request {
         name: "ListLifecycleEvents",
@@ -704,7 +728,7 @@ pub static REQUESTS: [Request; 236] = [
         queue_group: Some("instrument"),
         routing_key: "none",
         owner_form: "any",
-        sender: &["instance"],
+        sender: &["instance", "lake"],
     },
     Request {
         name: "ListReportedFacts",
@@ -1243,6 +1267,14 @@ pub static REQUESTS: [Request; 236] = [
         sender: &["analytics"],
     },
     Request {
+        name: "RecordExternalAccounts",
+        topic: "platform.config.command.record-external-accounts",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["instance"],
+    },
+    Request {
         name: "RecordFactors",
         topic: "platform.lake.command.record-factors",
         queue_group: Some("lake"),
@@ -1323,6 +1355,14 @@ pub static REQUESTS: [Request; 236] = [
         sender: &["instance"],
     },
     Request {
+        name: "RecordMissingInstrument",
+        topic: "platform.reference.command.record-missing-instrument",
+        queue_group: Some("instrument"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["instance"],
+    },
+    Request {
         name: "RecordOpeningBalance",
         topic: "platform.book.command.record-opening-balance",
         queue_group: Some("bor"),
@@ -1361,6 +1401,14 @@ pub static REQUESTS: [Request; 236] = [
         routing_key: "several-items",
         owner_form: "g<n>",
         sender: &["instance"],
+    },
+    Request {
+        name: "RecordPulledInstrument",
+        topic: "platform.reference.command.record-pulled-instrument",
+        queue_group: Some("instrument"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["conductor"],
     },
     Request {
         name: "RecordQualityAssessments",
@@ -1427,6 +1475,14 @@ pub static REQUESTS: [Request; 236] = [
         sender: &["instance"],
     },
     Request {
+        name: "RecordSignIn",
+        topic: "platform.config.command.record-sign-in",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["dashboard"],
+    },
+    Request {
         name: "RecordSleeveCross",
         topic: "platform.book.command.record-sleeve-cross",
         queue_group: Some("bor"),
@@ -1443,11 +1499,27 @@ pub static REQUESTS: [Request; 236] = [
         sender: &["instance"],
     },
     Request {
+        name: "RecordSyncStatus",
+        topic: "platform.street.command.record-sync-status",
+        queue_group: Some("street"),
+        routing_key: "none",
+        owner_form: "any",
+        sender: &["instance"],
+    },
+    Request {
         name: "RecordTrades",
         topic: "platform.lake.command.record-trades",
         queue_group: Some("lake"),
         routing_key: "several-items",
         owner_form: "g<n>",
+        sender: &["instance"],
+    },
+    Request {
+        name: "RecordVenueCatalogue",
+        topic: "platform.config.command.record-venue-catalogue",
+        queue_group: Some("conductor"),
+        routing_key: "none",
+        owner_form: "any",
         sender: &["instance"],
     },
     Request {
@@ -1925,7 +1997,7 @@ pub struct Stamped {
 }
 
 /// Every stamped field, by message and field.
-pub static STAMPED: [Stamped; 26] = [
+pub static STAMPED: [Stamped; 27] = [
     Stamped {
         message: "meridian.v1.AnswerPriceBatchRequest",
         field: "pricing_instance_id",
@@ -2052,6 +2124,11 @@ pub static STAMPED: [Stamped; 26] = [
         from: "external-account-link-if-any",
     },
     Stamped {
+        message: "meridian.v1.TakeShardRequest",
+        field: "instance",
+        from: "instance",
+    },
+    Stamped {
         message: "meridian.v1.VenueCatalogueEvent",
         field: "publisher_instance_id",
         from: "instance",
@@ -2129,3 +2206,200 @@ pub static DIRECTED: [Directed; 12] = [
         instance_field: "instance_id",
     },
 ];
+
+/// A field of the envelope, by the trust a store gives it on a request
+/// from a plugin's subject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvelopeField {
+    pub field: &'static str,
+    /// `broker-bound`, `record-checked`, `signed`, `core-only`, `data` or
+    /// `data-checked`.
+    pub trust_class: &'static str,
+    /// For a signed field, the statements it is believed against: `act`,
+    /// `scope`; empty otherwise.
+    pub statement: &'static [&'static str],
+    /// For a core-only field, the component it is believed from, if any.
+    pub believed_from: Option<&'static str>,
+}
+
+/// Every field of the envelope, by field.
+pub static ENVELOPE: [EnvelopeField; 29] = [
+    EnvelopeField {
+        field: "account_scope",
+        trust_class: "signed",
+        statement: &["act", "scope"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "account_scope_applies",
+        trust_class: "signed",
+        statement: &["act", "scope"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "acting_for_assertion",
+        trust_class: "signed",
+        statement: &["act"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "acting_for_kind",
+        trust_class: "signed",
+        statement: &["act"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "acting_for_subject",
+        trust_class: "signed",
+        statement: &["act"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "acting_through_client",
+        trust_class: "signed",
+        statement: &["act"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "acting_through_delegation",
+        trust_class: "signed",
+        statement: &["act"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "algorithm_id",
+        trust_class: "data",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "causation_id",
+        trust_class: "data",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "connectivity_allowed",
+        trust_class: "signed",
+        statement: &["act"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "connectivity_demo",
+        trust_class: "signed",
+        statement: &["act"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "correlation_id",
+        trust_class: "data",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "deadline_ns",
+        trust_class: "data-checked",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "message_id",
+        trust_class: "data",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "on_behalf_of_instance_id",
+        trust_class: "core-only",
+        statement: &[],
+        believed_from: Some("analytics"),
+    },
+    EnvelopeField {
+        field: "owner_subject",
+        trust_class: "signed",
+        statement: &["act"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "prepared_call_id",
+        trust_class: "signed",
+        statement: &["act"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "previous_sequence",
+        trust_class: "data-checked",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "published_at_ns",
+        trust_class: "data",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "publisher_instance_id",
+        trust_class: "broker-bound",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "publisher_sequence",
+        trust_class: "data-checked",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "read_after",
+        trust_class: "data-checked",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "routed_tokens",
+        trust_class: "data",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "schema_version",
+        trust_class: "data",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "scope_statement",
+        trust_class: "signed",
+        statement: &["scope"],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "shard",
+        trust_class: "record-checked",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "shard_epoch",
+        trust_class: "record-checked",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "shard_generation",
+        trust_class: "record-checked",
+        statement: &[],
+        believed_from: None,
+    },
+    EnvelopeField {
+        field: "topic",
+        trust_class: "data-checked",
+        statement: &[],
+        believed_from: None,
+    },
+];
+
+/// Every component's name: a sender named here is a component, any
+/// other a plugin instance.
+pub static COMPONENTS: [&str; 11] = ["analytics", "bor", "broker", "conductor", "dashboard", "first-run", "instrument", "lake", "launcher", "sidecar", "street"];

@@ -36,6 +36,9 @@ pub struct Health {
     /// last registered report said, and when (step 3d, checkpoint 5, item
     /// 30): each shard writes its own folder of the instance's storage.
     shards: Mutex<ShardsStored>,
+    /// When this began hearing reports ([`Health::since`]): zero, long
+    /// ago, where nothing says.
+    since_ns: i64,
 }
 
 /// An instance's shards' storage summed, kind by kind: the records and
@@ -62,6 +65,22 @@ fn summed<'a>(each: impl Iterator<Item = &'a Vec<StoredSpan>>) -> Vec<StoredSpan
 }
 
 impl Health {
+    /// Hearing reports from `now_ns`, as a replica does from its start.
+    pub fn since(now_ns: i64) -> Self {
+        Self {
+            since_ns: now_ns,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a plugin not heard from may yet be, at `now_ns`: within
+    /// [`SILENT_NS`] of when this began hearing -- three of a sidecar's
+    /// reports -- it may only not have reported since. Past it, one not
+    /// heard is silent, or gone.
+    pub fn may_yet_hear(&self, now_ns: i64) -> bool {
+        now_ns - self.since_ns <= SILENT_NS
+    }
+
     fn heard(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, PluginReport>> {
         // Display data; what a poisoned lock holds is still worth showing.
         self.heard

@@ -63,6 +63,7 @@ services:
       MERIDIAN_NATS_RUNTIME: runtime-dev-only
       MERIDIAN_NATS_INSTRUMENT: instrument-dev-only
       MERIDIAN_NATS_ANALYTICS: analytics-dev-only
+      MERIDIAN_NATS_BROKER: broker-dev-only
       MERIDIAN_NATS_REFERENCE_1: reference-1-dev-only
       MERIDIAN_NATS_CUSTODY_TEST_1: custody-test-1-dev-only
       MERIDIAN_NATS_CUSTODY_TEST_2: custody-test-2-dev-only
@@ -94,27 +95,35 @@ services:
   # Three servers of one broker, for the bus's tests alone (step 3d, stage T's
   # review, finding 5): `ha` runs the broker as three, and a member's
   # subscriptions reach the servers it is not connected to after the one it
-  # is. No identities: what is tested is that a member says it is subscribed
-  # only once every server holds its subscriptions. Started by `make
-  # test-broker`; never part of a deployment.
+  # is. No identities but two test users: what is tested is that a member
+  # says it is subscribed only once every server holds its subscriptions,
+  # and that one a server refused says so once it is at a server that
+  # grants (PR 247: nats-a refuses `moved` what nats-b and nats-c grant it;
+  # crates/bus/tests/cluster). Started by `make test-broker`; never part of
+  # a deployment.
   nats-a: &test-cluster-server
     profiles: [tests]
     image: nats:2.14.10-alpine
-    command: ["-n", "core-test-nats-a", "--cluster_name", "core-test", "-m", "8222",
+    volumes:
+      - ./crates/bus/tests/cluster:/etc/nats-test:ro
+    command: ["-c", "/etc/nats-test/refuses.conf",
+              "-n", "core-test-nats-a", "--cluster_name", "core-test", "-m", "8222",
               "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://core-test-nats-a:6222,nats://core-test-nats-b:6222,nats://core-test-nats-c:6222"]
     networks:
       meridian:
         aliases: [core-test-nats-a]
   nats-b:
     <<: *test-cluster-server
-    command: ["-n", "core-test-nats-b", "--cluster_name", "core-test", "-m", "8222",
+    command: ["-c", "/etc/nats-test/grants.conf",
+              "-n", "core-test-nats-b", "--cluster_name", "core-test", "-m", "8222",
               "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://core-test-nats-a:6222,nats://core-test-nats-b:6222,nats://core-test-nats-c:6222"]
     networks:
       meridian:
         aliases: [core-test-nats-b]
   nats-c:
     <<: *test-cluster-server
-    command: ["-n", "core-test-nats-c", "--cluster_name", "core-test", "-m", "8222",
+    command: ["-c", "/etc/nats-test/grants.conf",
+              "-n", "core-test-nats-c", "--cluster_name", "core-test", "-m", "8222",
               "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://core-test-nats-a:6222,nats://core-test-nats-b:6222,nats://core-test-nats-c:6222"]
     networks:
       meridian:

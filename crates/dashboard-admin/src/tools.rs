@@ -41,6 +41,16 @@ pub const DASHBOARD: &str = "dashboard";
 /// use accept.
 pub const MOST_NAME: usize = 64;
 
+/// The contract's tool rows core serves no handler for yet (contract 32):
+/// held, never advertised, each a read. The contract's rows are the served
+/// and these, and never both.
+pub const NOT_SERVED: [&str; 2] = [
+    // INTERIM(v32): row 1's widget catalogue, held until L2's core build serves it
+    "list_widgets",
+    // INTERIM(v32): row 16's read, held until its build after the lake lane (A4) serves it
+    "list_dataset_subjects",
+];
+
 /// Words a plugin or another person wrote, as a tool answers them
 /// (contract v18; the MCP spec, ruled 2026-10-09 on v17's security review,
 /// Nit 2): as written, or, where they read like an instruction to an agent,

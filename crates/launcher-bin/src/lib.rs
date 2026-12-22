@@ -3,5 +3,6 @@
 //! module's paths are what they were.
 
 pub mod launcher;
+pub mod not_served;
 
 pub use meridian_member::*;

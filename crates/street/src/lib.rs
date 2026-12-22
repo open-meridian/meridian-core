@@ -88,6 +88,7 @@ pub mod amounts;
 pub mod cash;
 pub mod ids;
 pub mod migrations;
+pub mod not_served;
 pub mod positions;
 pub mod postgres;
 pub mod record;

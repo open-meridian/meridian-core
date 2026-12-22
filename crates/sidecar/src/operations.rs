@@ -243,6 +243,16 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.book.command.dont-know-execution", "meridian.v1.DontKnowExecutionRequest", message, account, acting_for).await
     }
 
+    /// W3.34: `platform.reference.query.find-instruments` (preview).
+    async fn find_instruments(
+        &self,
+        request: Request<plugin::FindInstrumentsParams>,
+    ) -> Result<Response<plugin::FindInstrumentsResult>, Status> {
+        let message: domain::FindInstrumentsRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.reference.query.find-instruments", "meridian.v1.FindInstrumentsRequest", message, account, None).await
+    }
+
     /// W11.28: `platform.book.command.hand-off-booking` (preview).
     async fn hand_off_booking(
         &self,
@@ -404,6 +414,16 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         let message: domain::ListCustodialPositionsRequest = self.as_domain(request.into_inner())?;
         let account = Some(message.account_id.clone());
         self.call_typed("platform.street.query.list-custodial-positions", "meridian.v1.ListCustodialPositionsRequest", message, account, None).await
+    }
+
+    /// W10.9: `platform.lake.query.list-dataset-subjects` (preview).
+    async fn list_dataset_subjects(
+        &self,
+        request: Request<plugin::ListDatasetSubjectsParams>,
+    ) -> Result<Response<plugin::ListDatasetSubjectsResult>, Status> {
+        let message: domain::ListDatasetSubjectsRequest = self.as_domain(request.into_inner())?;
+        let account = None;
+        self.call_typed("platform.lake.query.list-dataset-subjects", "meridian.v1.ListDatasetSubjectsRequest", message, account, None).await
     }
 
     /// W10.9: `platform.lake.query.list-datasets` (preview).
@@ -1423,6 +1443,23 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.book.command.record-encumbrances", "meridian.v1.RecordEncumbrancesRequest", message, account, acting_for).await
     }
 
+    /// W2.8: `platform.config.command.record-external-accounts` (preview).
+    async fn record_external_accounts(
+        &self,
+        request: Request<plugin::RecordExternalAccountsParams>,
+    ) -> Result<Response<plugin::RecordExternalAccountsResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RecordExternalAccountsRequest = self.as_domain(params)?;
+        if let Some(held0) = message.accounts.as_ref() {
+            for (i1, held1) in held0.accounts.iter().enumerate() {
+                self.known(&format!("accounts.accounts[{i1}].account_kind"), held1.account_kind, domain::AccountKind::try_from(held1.account_kind).is_ok())?;
+            }
+        }
+        let account = None;
+        self.command_typed("platform.config.command.record-external-accounts", "meridian.v1.RecordExternalAccountsRequest", message, account, acting_for).await
+    }
+
     /// W10.4: `platform.lake.command.record-factors` (preview).
     async fn record_factors(
         &self,
@@ -1843,6 +1880,27 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         }
         let account = None;
         self.command_typed("platform.book.command.record-locate-use", "meridian.v1.RecordLocateUseRequest", message, account, acting_for).await
+    }
+
+    /// W3.2: `platform.reference.command.record-missing-instrument` (preview).
+    async fn record_missing_instrument(
+        &self,
+        request: Request<plugin::RecordMissingInstrumentParams>,
+    ) -> Result<Response<plugin::RecordMissingInstrumentResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let mut message: domain::RecordMissingInstrumentRequest = self.as_domain(params)?;
+        if let Some(held0) = message.miss.as_ref() {
+            self.known("miss.asset_class", held0.asset_class, domain::AssetClass::try_from(held0.asset_class).is_ok())?;
+            self.known("miss.reason", held0.reason, domain::MissReason::try_from(held0.reason).is_ok())?;
+        }
+        let stamped0 = message.miss.get_or_insert_with(Default::default);
+        for stamped1 in stamped0.identifiers.iter_mut() {
+            stamped1.valid_from_ns = Default::default();
+            stamped1.valid_until_ns = Default::default();
+        }
+        let account = None;
+        self.command_typed("platform.reference.command.record-missing-instrument", "meridian.v1.RecordMissingInstrumentRequest", message, account, acting_for).await
     }
 
     /// W9.1: `platform.book.command.record-opening-balance` (stable).
@@ -2565,6 +2623,21 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         self.command_typed("platform.lake.command.record-statistics", "meridian.v1.RecordStatisticsRequest", message, account, acting_for).await
     }
 
+    /// W2.1: `platform.street.command.record-sync-status` (preview).
+    async fn record_sync_status(
+        &self,
+        request: Request<plugin::RecordSyncStatusParams>,
+    ) -> Result<Response<plugin::RecordSyncStatusResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RecordSyncStatusRequest = self.as_domain(params)?;
+        if let Some(held0) = message.status.as_ref() {
+            self.known("status.state", held0.state, domain::SyncState::try_from(held0.state).is_ok())?;
+        }
+        let account = None;
+        self.command_typed("platform.street.command.record-sync-status", "meridian.v1.RecordSyncStatusRequest", message, account, acting_for).await
+    }
+
     /// W10.4: `platform.lake.command.record-trades` (preview).
     async fn record_trades(
         &self,
@@ -2659,6 +2732,41 @@ impl plugin::plugin_operations_server::PluginOperations for Sidecar {
         }
         let account = None;
         self.command_typed("platform.lake.command.record-trades", "meridian.v1.RecordTradesRequest", message, account, acting_for).await
+    }
+
+    /// W11.20: `platform.config.command.record-venue-catalogue` (preview).
+    async fn record_venue_catalogue(
+        &self,
+        request: Request<plugin::RecordVenueCatalogueParams>,
+    ) -> Result<Response<plugin::RecordVenueCatalogueResult>, Status> {
+        let mut params = request.into_inner();
+        let acting_for = params.acting_for.take();
+        let message: domain::RecordVenueCatalogueRequest = self.as_domain(params)?;
+        if let Some(held0) = message.catalogue.as_ref() {
+            if let Some(held1) = held0.catalogue.as_ref() {
+                for (i2, held2) in held1.order_types.iter().enumerate() {
+                    self.known(&format!("catalogue.catalogue.order_types[{i2}].order_type"), held2.order_type, domain::OrderType::try_from(held2.order_type).is_ok())?;
+                    for (i3, &value) in held2.times_in_force.iter().enumerate() {
+                        self.known(&format!("catalogue.catalogue.order_types[{i2}].times_in_force[{i3}]"), value, domain::TimeInForce::try_from(value).is_ok())?;
+                    }
+                }
+                for (i2, held2) in held1.strategies.iter().enumerate() {
+                    self.known(&format!("catalogue.catalogue.strategies[{i2}].kind"), held2.kind, domain::StrategyKind::try_from(held2.kind).is_ok())?;
+                    for (i3, held3) in held2.parameters.iter().enumerate() {
+                        self.known(&format!("catalogue.catalogue.strategies[{i2}].parameters[{i3}].type"), held3.r#type, domain::StrategyParameterType::try_from(held3.r#type).is_ok())?;
+                    }
+                }
+                for (i2, held2) in held1.eligibility.iter().enumerate() {
+                    self.known(&format!("catalogue.catalogue.eligibility[{i2}].borrow_status"), held2.borrow_status, domain::BorrowStatus::try_from(held2.borrow_status).is_ok())?;
+                }
+                self.known("catalogue.catalogue.execution_acknowledgement", held1.execution_acknowledgement, domain::ExecutionAcknowledgement::try_from(held1.execution_acknowledgement).is_ok())?;
+                for (i2, &value) in held1.placement_types.iter().enumerate() {
+                    self.known(&format!("catalogue.catalogue.placement_types[{i2}]"), value, domain::PlacementType::try_from(value).is_ok())?;
+                }
+            }
+        }
+        let account = None;
+        self.command_typed("platform.config.command.record-venue-catalogue", "meridian.v1.RecordVenueCatalogueRequest", message, account, acting_for).await
     }
 
     /// W9.18: `platform.book.command.release-lifecycle-event` (preview).

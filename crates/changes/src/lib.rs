@@ -82,6 +82,18 @@ pub const DATABASE_GIVE_UP: std::time::Duration = std::time::Duration::from_secs
 /// primary through the database's Service rather than waiting on the old.
 pub fn database_config(url: &str) -> Result<postgres::Config, postgres::Error> {
     let mut config: postgres::Config = url.parse()?;
+    gives_up(&mut config);
+    // TLS where the deployment's internal TLS is on, or the URL asks for
+    // it; in the clear, as always, otherwise (ruling 1084).
+    tls::database_tls_mode(&mut config, tls::names_ssl_mode(url));
+    // A serving process's own login and its session's bounds (section 10a).
+    serving::applied(&mut config);
+    Ok(config)
+}
+
+/// The bounds above, on `config` where it names none: shared by every
+/// connection a store opens, its pool's and its change log's tail's.
+pub(crate) fn gives_up(config: &mut postgres::Config) {
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(DATABASE_GIVE_UP);
     }
@@ -96,12 +108,6 @@ pub fn database_config(url: &str) -> Result<postgres::Config, postgres::Error> {
             .keepalives_interval(std::time::Duration::from_secs(2))
             .keepalives_retries(2);
     }
-    // TLS where the deployment's internal TLS is on, or the URL asks for
-    // it; in the clear, as always, otherwise (ruling 1084).
-    tls::database_tls_mode(&mut config, tls::names_ssl_mode(url));
-    // A serving process's own login and its session's bounds (section 10a).
-    serving::applied(&mut config);
-    Ok(config)
 }
 
 /// How many connections a store's pool keeps open while it is idle (PO 67,

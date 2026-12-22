@@ -69,8 +69,11 @@
   instrument store holds its own (contract v20): it reads the plugin
   catalogue by its own column in the contract, not the runtime's.
 */}}
-{{- /* The analytics component holds its own too (contract v26, W12). */}}
-{{- $users := list "runtime" "instrument" "analytics" }}
+{{- /* The analytics component holds its own too (contract v26, W12), and
+       the broker its own for its component report (contract 32, row 15):
+       the configuration names its variable, so the broker starts only where
+       this Secret holds it. */}}
+{{- $users := list "runtime" "instrument" "analytics" "broker" }}
 {{- if .Values.dashboard.enabled }}
 {{- $users = append $users (.Values.dashboard.brokerKey | default .Values.dashboard.instanceId) }}
 {{- $users = append $users .Values.firstRun.brokerKey }}

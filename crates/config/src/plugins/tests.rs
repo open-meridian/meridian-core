@@ -778,6 +778,8 @@ async fn core_names_are_reserved_and_an_instance_id_names_one_plugin() {
         "launcher-1",
         // M8 3.6: the sender the book's own acts are kept under.
         "book",
+        // Contract 32, row 15: the broker is one of core's components.
+        "broker-1",
     ] {
         let refused = launch(&bus, launching(name, &["custody"]))
             .await
@@ -795,7 +797,7 @@ async fn core_names_are_reserved_and_an_instance_id_names_one_plugin() {
         "snaptrade-1"
     ));
 
-    launch(&bus, launching("broker-1", &["custody"]))
+    launch(&bus, launching("snaptrade-1", &["custody"]))
         .await
         .unwrap();
     let _: PluginLaunch = ask(
@@ -803,7 +805,7 @@ async fn core_names_are_reserved_and_an_instance_id_names_one_plugin() {
         STOP_PLUGIN,
         "meridian.v1.StopPluginRequest",
         StopPluginRequest {
-            instance_id: "broker-1".into(),
+            instance_id: "snaptrade-1".into(),
             note: "Moving it.".into(),
         },
     )
@@ -816,14 +818,14 @@ async fn core_names_are_reserved_and_an_instance_id_names_one_plugin() {
         &bus,
         LaunchPluginRequest {
             name: "imposter".into(),
-            ..launching("broker-1", &["custody"])
+            ..launching("snaptrade-1", &["custody"])
         },
     )
     .await
     .unwrap_err();
     assert!(reused.contains("launched as snaptrade before"), "{reused}");
     // The same plugin takes its ID again.
-    launch(&bus, launching("broker-1", &["custody"]))
+    launch(&bus, launching("snaptrade-1", &["custody"]))
         .await
         .unwrap();
 }
