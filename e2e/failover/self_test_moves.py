@@ -1,0 +1,578 @@
+"""The failover harness's own tests of the takeovers' order and of what a move
+leaves in the stores: its token, its close, a split's children, and a log
+corrupted on purpose; no cluster. Run with the rest by self_test.py (`make e2e-harness-check`)."""
+
+import json
+import sqlite3
+import types
+import unittest
+from unittest import mock
+
+from stand_ins import Checks  # noqa: E402  (first: it puts the harness on the path)
+import run  # noqa: E402
+
+
+class TakeoversAreOrderedByWhatTheirStampsShow(unittest.TestCase):
+    """PR CI 49168594006, reconfigure, the second move to ha: the ha
+    member won its lease while the database was still switching, and its
+    takeover is stamped there (`at_ns` is when a take began); its take
+    through the record and its store's raise waited for the database. The
+    tolerant member still running reached the new timeline inside that
+    wait and raised its own epoch, one past its head. The store recorded
+    (3, 16) and then (5, 44); by their stamps they read the other way
+    round: "the takeover at epoch 16 of generation 3 after one at epoch 44
+    of generation 5"."""
+
+    # The config store's rows of that run: generation, epoch, at_ns, member.
+    SEATS = [(0, 3, 15, True), (0, 5, 44, False)]
+    TOOK = {0: [(3, 15, 674_970, "c-tolerant-a"), (5, 44, 888_196, "c-ha"), (3, 16, 889_750, "c-tolerant-b")]}
+
+    def test_a_sole_raise_stamped_after_a_take_began_is_not_after_it(self):
+        self.assertEqual(run.takeover_faults(self.TOOK, self.SEATS, lone=lambda at_ns: True), [])
+
+    def test_and_the_other_way_round(self):
+        """A sole member's raise stamped first and held up, recorded after
+        the seat's take, one past it: stamped before the take, and above it."""
+        took = {0: [(5, 45, 100, "c-tolerant"), (5, 44, 200, "c-ha")]}
+        self.assertEqual(run.takeover_faults(took, [(0, 5, 44, False)], lone=lambda at_ns: True), [])
+
+    def test_a_sole_raise_must_still_be_one_past_and_hold_no_lease(self):
+        """Nothing else is let through: the raise that is not one past the
+        takeover before it, or made where members held leases, is named."""
+        took = {0: [(3, 15, 100, "c-a"), (5, 44, 200, "c-ha"), (3, 18, 300, "c-b")]}
+        self.assertEqual(run.takeover_faults(took, self.SEATS, lone=lambda at_ns: True),
+                         ["the takeover at epoch 18 of generation 3 is no seat taken in the ownership record"])
+        self.assertEqual(run.takeover_faults(self.TOOK, self.SEATS, lone=lambda at_ns: False),
+                         ["the takeover at epoch 16 of generation 3 is no seat taken in the ownership record"])
+
+    # The same rows as the store's control log orders them (`recorded`):
+    # the sole raise at sequence 31, the seat's take at 32.
+    LOGGED = {0: [(3, 15, 674_970, "c-tolerant-a", 30), (5, 44, 888_196, "c-ha", 32),
+                  (3, 16, 889_750, "c-tolerant-b", 31)]}
+
+    def test_by_the_control_log_that_runs_pair_is_in_order(self):
+        self.assertEqual(run.takeover_faults(self.LOGGED, self.SEATS, lone=lambda at_ns: True), [])
+
+    def test_by_the_control_log_a_sole_raise_recorded_below_a_take_before_it_is_named(self):
+        """The pair the stamps cannot order, recorded the wrong way round:
+        named where the store's log says so, whatever the stamps say."""
+        for stamps in ((888_196, 889_750), (889_750, 888_196)):
+            took = {0: [(3, 15, 674_970, "c-tolerant-a", 30), (5, 44, stamps[0], "c-ha", 31),
+                        (3, 16, stamps[1], "c-tolerant-b", 32)]}
+            self.assertEqual(run.takeover_faults(took, self.SEATS, lone=lambda at_ns: True),
+                             ["database 0 records c-tolerant-b's takeover at epoch 16 of generation 3 "
+                              "after one at epoch 44 of generation 5"])
+
+    def test_by_the_control_log_stamps_decide_nothing(self):
+        """Seat takes stamped one way and recorded the other are held to
+        the order recorded."""
+        seats = [(0, 5, 44, False), (0, 5, 47, False)]
+        took = {0: [(5, 47, 100, "c-b", 8), (5, 44, 200, "c-a", 7)]}
+        self.assertEqual(run.takeover_faults(took, seats), [])
+        took = {0: [(5, 44, 100, "c-a", 8), (5, 47, 200, "c-b", 7)]}
+        self.assertEqual(run.takeover_faults(took, seats),
+                         ["database 0 records c-a's takeover at epoch 44 of generation 5 "
+                          "after one at epoch 47 of generation 5"])
+
+    def test_the_books_takeovers_hold_no_record_and_keep_the_stamp_order(self):
+        """The book logs no record in its raise: its rows read `recorded`
+        None, and are ordered as rows given without one."""
+        book = {0: [(generation, epoch, at_ns, member, None) for generation, epoch, at_ns, member in self.TOOK[0]]}
+        self.assertEqual(run.takeover_faults(book, self.SEATS, lone=lambda at_ns: True), [])
+        seats = [(0, 5, 44, False), (0, 5, 47, False)]
+        took = {0: [(5, 47, 100, "b-b", None), (5, 44, 200, "b-a", None)]}
+        self.assertEqual(run.takeover_faults(took, seats),
+                         ["database 0 records b-a's takeover at epoch 44 of generation 5 "
+                          "after one at epoch 47 of generation 5"])
+
+    def test_the_read_orders_by_the_control_log_where_the_store_keeps_one(self):
+        for store, table in (("config", "config_change"), ("street", "street_change"),
+                             ("instrument", "instrument_change"), ("lake", "lake_control_change")):
+            sql = run.takeovers_recorded_sql(store)
+            self.assertIn(f"from {table} c where", sql, store)
+            self.assertIn("c.kind = 'meridian.v1.WriterTookOver' and c.committed_at_ns = t.at_ns", sql, store)
+        self.assertIn("c.partition = 'control' and ", run.takeovers_recorded_sql("config"))
+        self.assertNotIn("partition", run.takeovers_recorded_sql("lake"))
+        self.assertIn("null::bigint as recorded", run.takeovers_recorded_sql("book"))
+
+    def test_seat_takes_stay_ordered_by_their_stamps(self):
+        seats = [(0, 5, 44, False), (0, 5, 47, False)]
+        took = {0: [(5, 47, 100, "c-b"), (5, 44, 200, "c-a")]}
+        self.assertEqual(run.takeover_faults(took, seats),
+                         ["database 0 records c-a's takeover at epoch 44 of generation 5 "
+                          "after one at epoch 47 of generation 5"])
+
+    def test_sole_raises_stay_ordered_by_their_stamps(self):
+        seats = [(0, 3, 14, True)]
+        took = {0: [(3, 16, 100, "c-b"), (3, 15, 200, "c-a")]}
+        self.assertIn("database 0 records c-a's takeover at epoch 15 of generation 3 "
+                      "after one at epoch 16 of generation 3",
+                      run.takeover_faults(took, seats, lone=lambda at_ns: True))
+
+
+class Recorded:
+    """The stores' change logs, their takeovers and the ownership record's
+    feed as `properties` reads them, its own statements run over them in
+    SQLite: each log whole, its commits at epochs a takeover recorded. The
+    record is PR CI 50963125803's (reconfigure, two writer groups): the
+    book's two seats taken at 94 and 95, then P0 moved to group 1, its
+    switch minting 96, and group 1's seat taken again at 100. `closes` is
+    where the members' logs say each move closed."""
+
+    LOGS = {"config": "config_change", "street": "street_change", "instrument": "instrument_change"}
+
+    def __init__(self):
+        self.db = sqlite3.connect(":memory:")
+        self.asked, self.printed, self.record = [], [], True
+        self.closes = {("bor", "P0", 96): 5}
+        for table in self.LOGS.values():
+            self.db.execute(f"create table {table} (partition text, sequence integer, epoch integer)")
+        for store in (*self.LOGS, "lake", "book"):
+            self.db.execute(f"create table {store}_writer_took_over (epoch integer)")
+        self.db.executescript(
+            "create table lake_row (dataset text, partition text, sequence integer, epoch integer);"
+            "create table lake_partition (dataset text primary key, parent text, head integer, closed_at integer,"
+            " kept_from integer);"
+            "create table lake_control_change (sequence integer, epoch integer);"
+            "create table book_entry (partition text, first_sequence integer, last_sequence integer, epoch integer);"
+            "create table ownership_change (sequence integer, what text, was text, became text, cause text);")
+        self.took("book", 90, 94, 95, 100)
+        self.took("lake", 92, 99)
+        self.moved("bor/P0", "0/0@4", "1/0", 96)
+        self.wrote("P0", 90, 5)
+        self.wrote("P1", 90, 5)
+        self.wrote("P1", 94, 3)
+
+    def took(self, store, *epochs):
+        self.db.executemany(f"insert into {store}_writer_took_over values (?)", [(epoch,) for epoch in epochs])
+
+    def changed(self, what, was, became, cause):
+        self.db.execute("insert into ownership_change select count(*) + 1, ?, ?, ?, ? from ownership_change",
+                        (f"assignment:{what}", was, became, cause))
+
+    def moved(self, item, was, to, epoch):
+        """`item`'s move as the record keeps it: its intent, which mints
+        nothing, and its switch at `epoch` (0043)."""
+        self.changed(item, was, f"{was} moving to {to}", "count-changed")
+        self.changed(item, f"{was} moving to {to}", f"{to}@{epoch}", "PartitionMoved")
+
+    def wrote(self, partition, epoch, many):
+        """`many` entries of the book's `partition`, on from its last."""
+        for _ in range(many):
+            self.db.execute("insert into book_entry select ?, coalesce(max(last_sequence), 0) + 1, "
+                            "coalesce(max(last_sequence), 0) + 1, ? from book_entry where partition = ?",
+                            (partition, epoch, partition))
+
+    def priced(self, name, epoch, many, after=0):
+        """`many` rows of the lake's range `name`, on from its last or, its
+        first, from its parent's close, `after`; a full range's rows kept
+        from before ranges name none (0019). Its head is raised with them."""
+        self.db.execute("insert or ignore into lake_partition values (?, null, 0, null, 1)", (name,))
+        for _ in range(many):
+            self.db.execute("insert into lake_row select ?, ?, coalesce(max(sequence), ?) + 1, ? from lake_row "
+                            "where coalesce(partition, dataset) = ?",
+                            (name.split("/")[0], name if "/" in name else None, after, epoch, name))
+        self.db.execute("update lake_partition set head = (select max(sequence) from lake_row where "
+                        "coalesce(partition, dataset) = ?) where dataset = ?", (name, name))
+
+    def split(self, parent, *children):
+        """`parent` closed at its head, each child opened naming it, its
+        head there and its log reaching from the next (`split_partition`)."""
+        self.db.execute("update lake_partition set closed_at = head where dataset = ?", (parent,))
+        self.db.executemany("insert into lake_partition select ?, dataset, head, null, head + 1 from lake_partition "
+                            "where dataset = ?", [(child, parent) for child in children])
+
+    def dropped(self, name, to):
+        """Retention removed `name`'s rows up to sequence `to`."""
+        self.db.execute("delete from lake_row where coalesce(partition, dataset) = ? and sequence <= ?", (name, to))
+        self.db.execute("update lake_partition set kept_from = max(kept_from, ?) where dataset = ?", (to + 1, name))
+
+    def psql(self, sql, database="meridian", quiet=False, pod=None):
+        self.asked.append(sql)
+        if "to_regclass" in sql:
+            return "t" if self.record else "f"
+        return "\n".join("|".join("" if value is None else str(value) for value in row)
+                         for row in self.db.execute(sql).fetchall())
+
+    def broken(self):
+        """What `properties` says is broken over it, "" where it holds."""
+        said = Checks()
+        with mock.patch.object(run, "psql", self.psql), mock.patch.object(run, "properties_broken", lambda _: None), \
+                mock.patch.object(run, "takeovers_then_seats", lambda: ({}, None)), \
+                mock.patch.object(run, "closes_said", lambda: self.closes), \
+                mock.patch("builtins.print", lambda line, **_: self.printed.append(line)):
+            run.properties(said, "two groups rolled")
+        (ok, what), = said.said
+        return "" if ok else what.partition("held before it: ")[2]
+
+
+class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
+    """PR CI 50963125803, reconfigure: "book: 12 commit(s) at an epoch no
+    takeover recorded", of epoch 96, the token the record's switch gave P0
+    as it moved to group 1 (M2 3.2: an assignment's epoch is raised by the
+    mover's compare-and-set; 4.2 steps 4 and 5). Ruled 2026-12-21: a
+    commit's epoch is a recorded takeover's, or the one a move gave the
+    item it is a commit of, a range's on the range or a child split from it;
+    a move's token on anything else is a fault."""
+
+    HALF, OTHER = "drive-data:drive/8000-ffff", "drive-data:drive/0000-7fff"
+
+    def setUp(self):
+        self.kept = Recorded()
+
+    def ranged(self):
+        """The driver's dataset split at 10, its upper half moved at 97."""
+        self.kept.priced("drive-data:drive", 92, 10)
+        self.kept.split("drive-data:drive", self.OTHER, self.HALF)
+        self.kept.priced(self.HALF, 92, 2, after=10)
+        self.kept.priced(self.OTHER, 92, 4, after=10)
+        self.kept.moved(f"lake/{self.HALF}", "1/0@0", "0/0", 97)
+        self.kept.closes["lake", self.HALF, 97] = 12
+
+    def test_its_own_partitions_commits_hold_and_are_said(self):
+        self.kept.wrote("P0", 96, 12)
+        self.kept.wrote("P0", 100, 4)
+        self.assertEqual(self.kept.broken(), "")
+        self.assertEqual(self.kept.printed, ["      properties after two groups rolled: book's commits at a move's token: "
+                                             "12 on P0 at epoch 96, given to bor's P0"])
+
+    def test_a_commit_at_it_at_or_below_the_moves_close_is_a_fault(self):
+        """P0 closed at 5: the source's last entry, its place taken at the
+        move's token, leaves a log whole and in epoch order."""
+        for at in (5, 4):
+            self.kept = Recorded()
+            self.kept.wrote("P0", 96, 12)
+            self.kept.db.execute("update book_entry set epoch = 96 where partition = 'P0' and first_sequence >= ?", (at,))
+            self.assertEqual(self.kept.broken(), f"book: P0 has a commit at sequence {at} at epoch 96, the token a move "
+                                                 f"gave bor's P0, which closed at 5")
+
+    def test_a_ranges_commit_at_it_at_the_close_is_a_fault(self):
+        self.ranged()
+        self.kept.priced(self.HALF, 97, 5)
+        self.kept.db.execute("update lake_row set epoch = 97 where partition = ? and sequence = 12", (self.HALF,))
+        self.assertEqual(self.kept.broken(), f"lake: {self.HALF} has a commit at sequence 12 at epoch 97, the token a "
+                                             f"move gave lake's {self.HALF}, which closed at 12")
+
+    def test_a_move_whose_close_no_log_says_is_named_and_not_held(self):
+        self.kept.closes = {("bor", "P0", 90): 2, ("lake", "P0", 96): 9}
+        self.kept.wrote("P0", 96, 12)
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn("      properties after two groups rolled: not judged: book: P0's first commit at epoch 96, at "
+                      "sequence 6, against the close of bor's P0: no member's log kept says it", self.kept.printed)
+
+    def test_another_partitions_commits_at_it_are_a_fault_named(self):
+        self.kept.wrote("P0", 96, 12)
+        self.kept.wrote("P1", 96, 3)
+        self.assertEqual(self.kept.broken(), "book: 3 commit(s) on P1 at epoch 96, the token a move gave bor's P0")
+        self.assertIn("12 on P0 at epoch 96, given to bor's P0; 3 on P1 at epoch 96, given to bor's P0",
+                      "".join(self.kept.printed))
+
+    def test_an_epoch_in_neither_list_is_a_fault(self):
+        self.kept.wrote("P0", 96, 12)
+        self.kept.wrote("P0", 98, 2)
+        self.assertEqual(self.kept.broken(), "book: 2 commit(s) on P0 at epoch 98, which no takeover recorded and no "
+                                             "move gave it")
+
+    def test_only_a_switch_gives_a_token(self):
+        """Not a seed's row (the epoch a head was found at), an intent's or
+        an abort's (the token unchanged, M2 4.2), nor an assignment's."""
+        for was, became, cause in ((None, "0/0@97", "seed"),
+                                   ("0/0@97", "0/0@97 moving to 1/0", "PartitionMoved"),
+                                   ("0/0@97", "0/0@97 moving to 1/0", "count-changed"),
+                                   ("0/0@97 moving to 1/0", "0/0@97", "PartitionMoveAborted"),
+                                   (None, "0/0@97", "ItemAssigned")):
+            self.kept = Recorded()
+            self.kept.changed("bor/P1", was, became, cause)
+            self.kept.wrote("P1", 97, 1)
+            self.assertIn("1 commit(s) on P1 at epoch 97, which no takeover recorded", self.kept.broken(), cause)
+
+    def test_a_commit_at_it_kept_after_its_successors_is_still_a_fault(self):
+        self.kept.wrote("P0", 100, 1)
+        self.kept.wrote("P0", 96, 1)
+        self.assertEqual(self.kept.broken(), "book: 1 commit(s) at an epoch below one before it")
+
+    def test_a_ranges_token_holds_on_it_and_on_a_child_split_from_it(self):
+        self.ranged()
+        self.kept.priced(self.HALF, 97, 5)
+        self.assertEqual(self.kept.broken(), "")
+        self.kept.split(self.HALF, "drive-data:drive/8000-bfff", "drive-data:drive/c000-ffff")
+        self.kept.priced("drive-data:drive/8000-bfff", 97, 2, after=17)
+        self.kept.priced("drive-data:drive/c000-ffff", 97, 3, after=17)
+        self.assertEqual(self.kept.broken(), "")
+
+    def descended(self):
+        """The moved half split twice more, and its sibling once."""
+        self.ranged()
+        self.kept.split(self.HALF, "drive-data:drive/8000-bfff", "drive-data:drive/c000-ffff")
+        self.kept.split("drive-data:drive/8000-bfff", "drive-data:drive/8000-9fff", "drive-data:drive/a000-bfff")
+        self.kept.split(self.OTHER, "drive-data:drive/0000-3fff", "drive-data:drive/4000-7fff")
+
+    def test_a_ranges_token_holds_on_a_child_of_its_child(self):
+        """However many splits down its line (ruled 2026-12-21)."""
+        self.descended()
+        self.kept.priced("drive-data:drive/8000-9fff", 97, 2, after=12)
+        self.kept.priced("drive-data:drive/a000-bfff", 97, 2, after=12)
+        self.assertEqual(self.kept.broken(), "")
+
+    def test_a_ranges_token_on_its_sibling_its_siblings_child_or_its_parent_is_a_fault(self):
+        for name, after in ((self.OTHER, 14), ("drive-data:drive/0000-3fff", 14), ("drive-data:drive/4000-7fff", 14),
+                            ("drive-data:drive", 10)):
+            self.setUp()
+            self.descended()
+            self.kept.priced(name, 97, 1, after=after)
+            self.assertIn(f"lake: 1 commit(s) on {name} at epoch 97, the token a move gave lake's {self.HALF}",
+                          self.kept.broken())
+
+    def test_no_other_stores_commit_is_at_it(self):
+        """A store that moves no item, the lake's control partition, and an
+        item of the same name in the other store that moves some."""
+        self.kept.moved("conductor/P2", "0/0@4", "1/0", 97)
+        self.kept.db.execute("insert into config_change values ('P0', 1, 96), ('P2', 1, 97)")
+        self.kept.db.execute("insert into lake_control_change values (1, 96)")
+        self.kept.priced("P0", 96, 1)
+        said = self.kept.broken()
+        for store, partition in (("config", "P0"), ("lake", "P0"), ("lake control", "control")):
+            self.assertIn(f"{store}: 1 commit(s) on {partition} at epoch 96, the token a move gave bor's P0", said)
+        self.assertIn("config: 1 commit(s) on P2 at epoch 97, the token a move gave conductor's P2", said)
+
+    def test_the_record_is_read_after_the_change_logs(self):
+        """A switch is made before any commit at its token, so the record
+        read after them holds the move of every commit they show."""
+        self.kept.wrote("P0", 96, 1)
+        self.kept.broken()
+        logs = [n for n, sql in enumerate(self.kept.asked) if "_writer_took_over" in sql]
+        record = [n for n, sql in enumerate(self.kept.asked) if "ownership_change" in sql]
+        self.assertTrue(logs and record and max(logs) < min(record), self.kept.asked)
+
+    def test_where_there_is_no_record_no_move_excuses_a_commit(self):
+        self.kept.record = False
+        self.kept.wrote("P0", 96, 12)
+        self.assertEqual(self.kept.broken(), "book: 12 commit(s) on P0 at epoch 96, which no takeover recorded and no "
+                                             "move gave it")
+
+
+class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
+    """The lines are the runs' own, of PR CI 50963125803: colours in, the
+    mover's, the opener's and one of a mover stopped before its open."""
+
+    MOVED = ('\x1b[2m2026-12-22T04:01:09.517711Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mmeridian_bor::partition_moves\x1b[0m'
+             '\x1b[2m:\x1b[0m a partition moved to another writer group \x1b[3mpartition\x1b[0m\x1b[2m=\x1b[0m"P0" '
+             '\x1b[3mfrom\x1b[0m\x1b[2m=\x1b[0m0 \x1b[3mtarget\x1b[0m\x1b[2m=\x1b[0m1 '
+             '\x1b[3mclosing\x1b[0m\x1b[2m=\x1b[0m12102 \x1b[3mepoch\x1b[0m\x1b[2m=\x1b[0m58')
+    OPENED = ('INFO meridian_bor::postgres::placing: a partition moved into this writer group is opened by its writer '
+              'from the record partition="P0" group=1 database=1 closing={} epoch=58')
+    FINISHED = ('INFO meridian_bor::partition_moves: a move its mover stopped in after its source let go is finished '
+                'from the record partition="P7" from=1 target=1 closing=1089 epoch=39')
+    RANGE = ('INFO meridian_lake::partition_moves: a range moved to another writer group '
+             'partition="drive-data:drive/8000-ffff" from=1 target=1 closing=1334 epoch=32')
+    SPLIT = ('INFO meridian_lake::service: a range was split: its children number on from its close '
+             'parent="drive-data:drive" closing_sequence=800')
+
+    def said(self, logs):
+        """`closes_said` over pods' `{(component, previous): lines}`."""
+        def kubectl(*args, **_):
+            component = args[1].removesuffix("-pod")
+            lines = logs.get((component, "--previous" in args), [])
+            return types.SimpleNamespace(stdout="\n".join(lines).encode())
+        listed = {"items": [{"metadata": {"name": f"{component}-pod", "labels": {"meridian.dev/component": component}},
+                             "spec": {"containers": [{"name": component}]}} for component in sorted({c for c, _ in logs})]}
+        with mock.patch.object(run, "out", lambda *_, **__: json.dumps(listed)), \
+                mock.patch.object(run, "kubectl", kubectl):
+            return run.closes_said()
+
+    def test_each_line_that_says_a_close_is_read(self):
+        self.assertEqual(self.said({("bor", False): [self.MOVED, "a line of nothing"], ("bor-group-1", True): [self.FINISHED],
+                                    ("lake", False): [self.RANGE, self.SPLIT], ("street", False): [self.MOVED]}),
+                         {("bor", "P0", 58): 12102, ("bor", "P7", 39): 1089,
+                          ("lake", "drive-data:drive/8000-ffff", 32): 1334})
+
+    def test_a_later_let_go_under_the_same_token_is_not_its_close(self):
+        for lines in ([self.OPENED.format(13000), self.MOVED], [self.MOVED, self.OPENED.format(13000)]):
+            self.assertEqual(self.said({("bor", False): lines}), {("bor", "P0", 58): 12102})
+
+
+class AChildFollowsItsParentsClose(unittest.TestCase):
+    """A split closes a range at N and opens two children, each numbering
+    from N + 1 at the parent's token (the lake's `split_partition`). Read by
+    range, a change log says nothing of the step between them, where a split
+    could lose rows: ruled 2026-12-21, each child's first sequence follows
+    its parent's close, its first epoch not below the parent's last, and
+    what cannot be told is said by name."""
+
+    WHOLE, CHILDREN = "drive-data:drive", ("drive-data:drive/0000-7fff", "drive-data:drive/8000-ffff")
+
+    def split(self, wrong=None, after=10, epoch=92):
+        """The dataset split at 10, its rows to epoch 92, each child holding
+        rows from 11; `wrong` its rows from past `after` at `epoch`."""
+        self.kept = Recorded()
+        self.kept.took("lake", 87)
+        self.kept.priced(self.WHOLE, 87, 4)
+        self.kept.priced(self.WHOLE, 92, 6)
+        self.kept.split(self.WHOLE, *self.CHILDREN)
+        for child in self.CHILDREN:
+            self.kept.priced(child, *((epoch, 3, after) if child == wrong else (92, 3, 10)))
+
+    def test_children_that_follow_it_hold(self):
+        self.split()
+        self.assertEqual((self.kept.broken(), self.kept.printed), ("", []))
+
+    def test_a_gap_an_overlap_and_a_lower_epoch_are_faults_on_either_child(self):
+        for child in self.CHILDREN:
+            for wrong, said in ((dict(after=12), f"{child} begins at sequence 13, and {self.WHOLE} closed at 10: "
+                                                 f"2 sequence(s) missing between them"),
+                                (dict(after=8), f"{child} begins at sequence 9, and {self.WHOLE} closed at 10: "
+                                                f"2 sequence(s) taken twice"),
+                                (dict(epoch=87), f"{child} begins at epoch 87, below 92, the last of {self.WHOLE}")):
+                self.split(child, **wrong)
+                self.assertEqual(self.kept.broken(), f"lake: {said}")
+
+    def test_a_parents_rows_short_of_its_close_or_past_it_are_faults(self):
+        self.split()
+        self.kept.db.execute("delete from lake_row where partition is null and sequence = 10")
+        self.assertEqual(self.kept.broken(), f"lake: {self.WHOLE} closed at 10, and its rows end at 9")
+        self.split()
+        self.kept.priced(self.WHOLE, 92, 1)
+        self.assertEqual(self.kept.broken(), f"lake: {self.WHOLE} closed at 10, and its rows end at 11")
+
+    def test_a_childs_rows_lost_whole_are_a_fault(self):
+        for child in self.CHILDREN:
+            self.split()
+            self.kept.db.execute("delete from lake_row where partition = ?", (child,))
+            self.assertEqual(self.kept.broken(), f"lake: {child} is at sequence 13, and none of its rows from 11 is kept")
+
+    def test_a_child_with_no_rows_yet_is_said_by_name(self):
+        self.split()
+        self.kept.split(self.CHILDREN[1], "drive-data:drive/8000-bfff", "drive-data:drive/c000-ffff")
+        self.assertEqual(self.kept.broken(), "")
+        self.assertEqual(self.kept.printed, [
+            f"      properties after two groups rolled: not judged: {child} has no row yet, after "
+            f"{self.CHILDREN[1]}'s close at 13" for child in ("drive-data:drive/8000-bfff", "drive-data:drive/c000-ffff")])
+
+    def test_a_parent_that_wrote_none_is_judged_by_the_one_before_it(self):
+        self.split()
+        self.kept.split(self.CHILDREN[1], "drive-data:drive/8000-bfff", "drive-data:drive/c000-ffff")
+        self.kept.split("drive-data:drive/8000-bfff", "drive-data:drive/8000-9fff", "drive-data:drive/a000-bfff")
+        self.kept.priced("drive-data:drive/c000-ffff", 92, 1, after=13)
+        self.kept.priced("drive-data:drive/8000-9fff", 92, 1, after=13)
+        self.kept.priced("drive-data:drive/a000-bfff", 87, 1, after=13)
+        self.assertEqual(self.kept.broken(), "lake: drive-data:drive/a000-bfff begins at epoch 87, below 92, the last "
+                                             "of drive-data:drive/8000-ffff")
+
+    def test_rows_retention_dropped_are_said_and_the_rest_still_judged(self):
+        self.split()
+        self.kept.dropped(self.WHOLE, 10)
+        self.assertEqual(self.kept.broken(), "")
+        self.assertEqual(self.kept.printed, [
+            f"      properties after two groups rolled: not judged: {child}'s first epoch, 92, against {self.WHOLE}'s "
+            f"last: retention dropped the rows it closed with" for child in self.CHILDREN])
+        for child in self.CHILDREN:
+            self.split(child, after=12)
+            self.kept.dropped(self.WHOLE, 10)
+            self.assertIn(f"{child} begins at sequence 13", self.kept.broken())
+            self.split()
+            self.kept.dropped(child, 11)
+            self.assertEqual(self.kept.broken(), "")
+            self.assertIn(f"not judged: {child}'s first sequence: retention dropped its rows to 11",
+                          "".join(self.kept.printed))
+            self.kept.db.execute("delete from lake_row where partition = ? and sequence = 12", (child,))
+            self.assertIn(f"{child} begins at sequence 13", self.kept.broken())
+            self.split()
+            self.kept.dropped(child, 13)
+            self.assertEqual(self.kept.broken(), "")
+            self.assertIn(f"not judged: {child}'s first sequence: retention dropped its rows to 13",
+                          "".join(self.kept.printed))
+
+    def test_a_parent_with_no_close_recorded_is_said(self):
+        self.split()
+        self.kept.db.execute("update lake_partition set closed_at = null")
+        self.assertEqual(self.kept.broken(), "")
+        self.assertEqual(self.kept.printed, [f"      properties after two groups rolled: not judged: {child} was split "
+                                             f"from {self.WHOLE}, which holds no close" for child in self.CHILDREN])
+
+
+class ALogCorruptedOnPurposeIsLeftOutAlone(unittest.TestCase):
+    """PR CI 50963125803, tolerant: bit-rot flipped a page of config_change
+    on purpose, and after it and the five classes that followed,
+    "properties after ...: the change logs could not be read". Each store's
+    takeovers are read with the order its control log recorded them in, and
+    config's is that table. Ruled 2026-12-21: that order alone is left out,
+    said, and all else of the store, and every other store, still asked."""
+
+    # Each store's one seat, seeded at 1 and taken at 5 and 9: generation 1.
+    ROWS = [(1, 5, 100, "a", 1), (1, 9, 200, "b", 2)]
+
+    def said(self, corrupted=("config_change",), unread=("config_change",), rows=None, seats=None):
+        """`properties` with `corrupted` flipped on purpose and any read of
+        a table in `unread` refused: `(its fault, "" where it holds, what it
+        printed)`. `rows` and `seats` are the stores' own where given."""
+        printed, said = [], Checks()
+
+        def psql(sql, **_):
+            if any(table in sql for table in unread):
+                raise SystemExit("kubectl exec failed (3)")
+            if "'log|'" in sql:
+                return "log|0|0"
+            store = next((store for store in ("book", "lake", "config", "street", "instrument")
+                          if f"from {store}_writer_took_over t" in sql), None)
+            if store is None or "string_agg(g ||" not in sql:
+                return ""
+            return ";".join(f"{g}|{e}|{at}|{n if store != 'book' and 'c.sequence' in sql else ''}|{member}"
+                            for g, e, at, member, n in (rows or {}).get(store, self.ROWS))
+        feed = [(store, 0, 1, epoch, epoch == 1) for epoch in (1, 5, 9)
+                for store in ("bor", "lake", "conductor", "street", "instrument")]
+        with mock.patch.object(run, "CORRUPTED", set(corrupted)), mock.patch.object(run, "psql", psql), \
+                mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")]), \
+                mock.patch.object(run, "seat_feed", lambda: feed if seats is None else seats), \
+                mock.patch.object(run, "mint_faults", lambda _: []), \
+                mock.patch.object(run, "held_no_lease", lambda at_ns: False), \
+                mock.patch.object(run, "properties_broken", lambda _: None), \
+                mock.patch("builtins.print", lambda line, **_: printed.append(line)):
+            run.properties(said, "bit-rot")
+        (ok, what), = said.said
+        return "" if ok else what.partition("held before it: ")[2], printed
+
+    def test_the_corrupted_log_is_not_read_and_its_order_is_said_left_out(self):
+        fault, printed = self.said()
+        self.assertEqual(fault, "")
+        self.assertEqual(printed, ["      properties after bit-rot: config's takeovers not held to the order "
+                                   "config_change recorded them in: this run corrupted that table on purpose (bit-rot); "
+                                   "held to their stamps' order, as the book's are"])
+
+    def test_nothing_is_said_or_left_out_where_nothing_was_corrupted(self):
+        self.assertEqual(self.said(corrupted=(), unread=()), ("", []))
+
+    def test_a_log_not_read_and_not_corrupted_on_purpose_is_still_a_fault(self):
+        for corrupted, unread in (((), "config_change"), (("config_change",), "street_change"),
+                                  (("config_change",), "config_writer_took_over")):
+            with self.assertRaises(SystemExit):
+                self.said(corrupted=corrupted, unread=(unread,))
+
+    def test_all_else_of_its_takeovers_is_still_asked(self):
+        for rows, wanted in (
+                (self.ROWS + [(1, 9, 300, "c", 3)], "config: database 0 records two takeovers at epoch 9 of generation 1"),
+                (self.ROWS + [(1, 12, 300, "c", 3)],
+                 "config: the takeover at epoch 12 of generation 1 is no seat taken in the ownership record"),
+                ([(1, 9, 100, "b", 1), (1, 5, 200, "a", 2)],
+                 "config: database 0 records a's takeover at epoch 5 of generation 1 after one at epoch 9 of "
+                 "generation 1")):
+            self.assertEqual(self.said(rows={"config": rows})[0], wanted)
+        seats = [("conductor", 0, 1, 9, False), ("conductor", 0, 1, 5, False)]
+        self.assertIn("config: writer group 0's seat went from epoch 9 of generation 1 to epoch 5 of generation 1 in "
+                      "the record", self.said(seats=seats)[0])
+
+    def test_every_other_store_is_asked_in_full(self):
+        """By its own log's order, which its stamps do not show."""
+        rows = [(1, 5, 100, "a", 2), (1, 9, 200, "b", 1)]
+        for store in ("lake", "street", "instrument"):
+            self.assertEqual(self.said(rows={store: rows})[0],
+                             f"{store}: database 0 records a's takeover at epoch 5 of generation 1 after one at epoch 9 "
+                             f"of generation 1")
+
+    def test_a_sole_raise_stamped_across_a_take_is_no_fault_without_the_log(self):
+        """What is left out: PR CI 49168594006's pair, whose stamps read the
+        other way round, holds by its log and holds with that log gone."""
+        logged = TakeoversAreOrderedByWhatTheirStampsShow.LOGGED
+        without = {0: [(*row[:4], None) for row in logged[0]]}
+        for took in (logged, without):
+            self.assertEqual(run.takeover_faults(took, TakeoversAreOrderedByWhatTheirStampsShow.SEATS,
+                                                 lone=lambda at_ns: True), [])

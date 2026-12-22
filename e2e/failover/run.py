@@ -96,6 +96,7 @@ import base64
 import calendar
 import datetime
 import http.client
+import itertools
 import json
 import os
 import queue
@@ -4421,17 +4422,17 @@ def control_identity():
         return ""
 
 
-def floor_faults(arm, written=False, leased=False):
+def floor_faults(arm, written=False, leased=False, schemas=None):
     """Why the generation floor does not stand for `arm`, its
     rollout.FloorHeld (its `faults`): the floor read, then the config
     database's identity, so the identity is never older than the floor; read
     again within FLOOR_WAIT_S until it stands, and what the last look
-    left."""
+    left. `schemas`: each store's schema version after an upgrade."""
     left = []
 
     def stands():
         said = rollout.floor_asked(NAMESPACE, FULL, write=written)
-        left[:] = arm.faults(said, RELEASE, control_identity(), written, leased)
+        left[:] = arm.faults(said, RELEASE, control_identity(), written, leased, schemas)
         return not left
     stands() or happens(stands, FLOOR_WAIT_S)
     return left
@@ -5485,12 +5486,14 @@ def restored_across(s, to):
 # ── The record's properties, held after every class (ruling 1105) ─────────
 
 # Each store's change log: its table, how a row names its partition and its
-# sequences, and the store's takeovers.
+# sequences, and the store's takeovers. A lake row's partition is its range,
+# numbered on its own from its parent's close; none is named on a row kept
+# before ranges, its dataset's full one (the lake's 0019).
 CHANGE_LOGS = [
     ("config", "config_change", "partition", "sequence", "sequence", "config_writer_took_over"),
     ("street", "street_change", "partition", "sequence", "sequence", "street_writer_took_over"),
     ("instrument", "instrument_change", "partition", "sequence", "sequence", "instrument_writer_took_over"),
-    ("lake", "lake_row", "dataset", "sequence", "sequence", "lake_writer_took_over"),
+    ("lake", "lake_row", "coalesce(partition, dataset)", "sequence", "sequence", "lake_writer_took_over"),
     ("lake control", "lake_control_change", "'control'", "sequence", "sequence", "lake_writer_took_over"),
     ("book", "book_entry", "partition", "first_sequence", "last_sequence", "book_writer_took_over"),
 ]
@@ -5501,10 +5504,12 @@ def properties(s, after):
     its takeovers: no sequence missing or taken twice in a partition (a gap
     or two writers at one sequence), no epoch going back along the sequence
     (a fenced writer's commit kept after its successor's), every epoch
-    above the first raised by a recorded takeover, and each store's
-    takeovers one to a token, rising, each a seat taken in the ownership
-    record (`takeover_faults`)."""
-    broken = []
+    above the first raised by a recorded takeover or given by a move to the
+    item it is a commit of, past the move's close (`off_takeover`), each lake range split from
+    another following its close (`split_faults`), and each store's
+    takeovers one to a token, rising, each a seat taken in the ownership record
+    (`takeover_faults`)."""
+    broken, unrecorded = [], {}
     for store, table, partition, first, last, took in CHANGE_LOGS:
         if table in CORRUPTED:
             # Its only copy's page flipped on purpose (bit-rot, tolerant):
@@ -5514,19 +5519,43 @@ def properties(s, after):
             f"with d as (select distinct {partition} as p, {first} as f, {last} as l, epoch from {table}), "
             f"c as (select p, f, l, epoch, lag(l) over w as prev_l, lag(epoch) over w as prev_epoch "
             f"from d window w as (partition by p order by f, l, epoch)) "
-            f"select count(*), "
-            f"count(*) filter (where prev_l is not null and f <> prev_l + 1), "
-            f"count(*) filter (where prev_epoch is not null and epoch < prev_epoch), "
-            f"count(*) filter (where epoch > 1 and epoch not in (select epoch from {took})) "
-            f"from c")
-        rows, gaps, back, unrecorded = (int(x) for x in said.split("|"))
+            f"select 'log|' || count(*) filter (where prev_l is not null and f <> prev_l + 1) || '|' || "
+            f"count(*) filter (where prev_epoch is not null and epoch < prev_epoch) from c "
+            f"union all select 'at|' || epoch || '|' || count(*) || '|' || min(f) || '|' || p from c "
+            f"where epoch > 1 and epoch not in (select epoch from {took}) group by p, epoch").splitlines()
+        (gaps, back), = ([int(x) for x in line.split("|")[1:]] for line in said if line.startswith("log|"))
+        at = [line.split("|", 4)[1:] for line in said if line.startswith("at|")]
+        if at:
+            unrecorded[store] = sorted((name, int(epoch), int(many), int(first)) for epoch, many, first, name in at)
         if gaps:
             broken.append(f"{store}: {gaps} sequence(s) missing or taken twice")
         if back:
             broken.append(f"{store}: {back} commit(s) at an epoch below one before it")
-        if unrecorded:
-            broken.append(f"{store}: {unrecorded} commit(s) at an epoch no takeover recorded")
+    # After the change logs: a range is split before any commit of its
+    # children, and a switch made before any commit at its token, so what is
+    # read now holds the split and the move of each commit read.
+    ranges = ranges_split()
+    faults, unjudged = split_faults(ranges)
+    broken += [f"lake: {said}" for said in faults]
+    for said in unjudged:
+        print(f"      properties after {after}: not judged: {said}", flush=True)
+    if unrecorded:
+        given, split_from = items_moved(), {name: held["parent"] for name, held in ranges.items()}
+        closes = closes_said() if any(epoch in given for its in unrecorded.values() for _, epoch, *_ in its) else {}
+        for store, commits in unrecorded.items():
+            faults, at_moves, unjudged = off_takeover(store, commits, given, split_from, closes)
+            broken += [f"{store}: {said}" for said in faults]
+            for said in unjudged:
+                print(f"      properties after {after}: not judged: {store}: {said}", flush=True)
+            if at_moves:
+                print(f"      properties after {after}: {store}'s commits at a move's token: {'; '.join(at_moves)}",
+                      flush=True)
     took, feed = takeovers_then_seats()
+    for store, (table, _) in TAKEOVER_LOGS.items():
+        if table in CORRUPTED:
+            print(f"      properties after {after}: {store}'s takeovers not held to the order {table} recorded them in: "
+                  f"this run corrupted that table on purpose (bit-rot); held to their stamps' order, as the book's are",
+                  flush=True)
     seats = seat_changes(feed)
     for store, its in took.items():
         broken += [f"{store}: {said}" for said in
@@ -5542,6 +5571,208 @@ def properties(s, after):
 
 # A store as the ownership record names it: its component.
 RECORD_STORE = {"book": "bor", "config": "conductor"}
+# The change logs whose items a move takes to another writer group or
+# database (M2 4.2): the book's partitions and the lake's ranges. The lake's
+# control partition is an item no operation moves (M2 2.2).
+MOVES_ITEMS = ("book", "lake")
+
+
+def items_moved():
+    """The tokens the record's moves gave: `{epoch: [(store, item)]}`, each
+    the epoch a switch minted as it opened the item's assignment under its
+    target (M2 3.2, 4.2 step 4; config's 0043, `ownership_move_switch`).
+    Read from the switch's own change row alone: an intent and an abort
+    leave the token as it was, an assignment gives none, and a seed's is the
+    epoch a head was found at, whose takeover its store recorded. None given
+    where the database holds no record."""
+    if psql("select to_regclass('ownership_change') is not null") != "t":
+        return {}
+    said = psql("select what || '|' || became from ownership_change "
+                "where cause = 'PartitionMoved' and what like 'assignment:%' order by sequence")
+    given = {}
+    for row in filter(None, said.splitlines()):
+        what, became = row.rsplit("|", 1)
+        opened = re.fullmatch(r"\d+/\d+@(\d+)", became)
+        if opened:
+            store, _, item = what.removeprefix("assignment:").partition("/")
+            given.setdefault(int(opened[1]), []).append((store, item))
+    return given
+
+
+# What a book's or a lake's member says of a move it switched, finished or
+# opened: the item, the sequence its source closed at and the token.
+CLOSE_SAID = re.compile(r'partition="([^"]+)".* closing=(\d+) epoch=(\d+)')
+
+
+def closes_said():
+    """The sequence each move's source closed at, as the members of the
+    stores that move items said it (M2 4.2 step 2): `{(store, item, epoch):
+    sequence}`, the epoch the token its switch gave. Read from their logs,
+    each container's and its previous one's: no row keeps a close once the
+    item is open again. The least said at a token is its move's: a later
+    move that was undone lets the item go again, further on, and leaves its
+    token. A move whose members' logs are all gone has none."""
+    closes = {}
+    listed = json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
+    for store in (RECORD_STORE.get(store, store) for store in MOVES_ITEMS):
+        for pod in listed:
+            if not pod["metadata"].get("labels", {}).get("meridian.dev/component", "").startswith(store):
+                continue
+            for container, previous in itertools.product(pod["spec"]["containers"], ((), ("--previous",))):
+                said = kubectl("logs", pod["metadata"]["name"], "-c", container["name"], "--tail=-1", *previous,
+                               check=False, quiet=True).stdout.decode(errors="replace")
+                for item, closed, epoch in CLOSE_SAID.findall(re.sub(r"\x1b\[[0-9;]*m", "", said)):
+                    key = (store, item, int(epoch))
+                    closes[key] = min(closes.get(key, int(closed)), int(closed))
+    return closes
+
+
+def ranges_split():
+    """Each lake range a split made or closed, by name, as the lake keeps it
+    (`lake_partition`): its `parent` (None where no split made it), its
+    `head`, where a split `closed` it (None while open), the sequence
+    retention `kept` its rows from, and its `first` and `last` rows, each
+    `(sequence, epoch)`, None where it holds no row. One statement, so its
+    head and its rows are of one moment."""
+    said = psql(
+        "with s as (select dataset, parent, head, closed_at, kept_from from lake_partition where parent is not null "
+        "or dataset in (select parent from lake_partition where parent is not null)), "
+        "r as (select coalesce(partition, dataset) as p, sequence, epoch from lake_row "
+        "where coalesce(partition, dataset) in (select dataset from s)), "
+        "e as (select p, min(sequence) as f, max(sequence) as l from r group by p), "
+        "t as (select e.p, e.f, e.l, min(case when r.sequence = e.f then r.epoch end) as fe, "
+        "max(case when r.sequence = e.l then r.epoch end) as le from e join r on r.p = e.p group by e.p, e.f, e.l) "
+        "select s.dataset || '|' || coalesce(s.parent, '') || '|' || s.head || '|' || "
+        "coalesce(cast(s.closed_at as text), '') || '|' || s.kept_from || '|' || "
+        "coalesce(t.f || '|' || t.fe || '|' || t.l || '|' || t.le, '|||') "
+        "from s left join t on t.p = s.dataset order by s.dataset")
+    ranges = {}
+    for row in filter(None, said.splitlines()):
+        name, parent, *numbers = row.split("|")
+        head, closed, kept, first, first_epoch, last, last_epoch = (int(n) if n else None for n in numbers)
+        ranges[name] = {"parent": parent or None, "head": head, "closed": closed, "kept": kept,
+                        "first": None if first is None else (first, first_epoch),
+                        "last": None if last is None else (last, last_epoch)}
+    return ranges
+
+
+def split_faults(ranges):
+    """What the lake's splits break, and what of them cannot be told, each by
+    name: `(faults, unjudged)`, of `ranges_split`'s ranges.
+
+    A split closes a range at N, its rows kept, and opens two children, each
+    numbering from N + 1 at the parent's token (`split_partition`). Each
+    range's log is read on its own, so the step between them is asked here
+    (ruled 2026-12-21): the parent's rows end at its close, each child's
+    first follows it, none missing or taken twice, and its first epoch is
+    not below the parent's last -- the last of the nearest range up its line
+    that wrote any, where the parent wrote none. A child that wrote nothing
+    yet and rows retention dropped are said, never held to have followed."""
+    faults, unjudged = [], []
+
+    def began(name):
+        """The sequence before `name`'s own first."""
+        return (ranges.get(ranges[name]["parent"]) or {}).get("closed") or 0
+    for name in sorted({held["parent"] for held in ranges.values()} & set(ranges)):
+        held = ranges[name]
+        closed, last = held["closed"], held["last"]
+        if closed is None or closed == began(name) and not last:
+            continue  # said of each child; or it wrote nothing
+        if last and last[0] > closed or held["kept"] <= closed and (not last or last[0] < closed):
+            faults.append(f"{name} closed at {closed}, and " + (f"its rows end at {last[0]}" if last else
+                                                                "none of its rows is kept"))
+    for name, held in sorted(ranges.items()):
+        parent = held["parent"]
+        if parent is None:
+            continue
+        closed = (ranges.get(parent) or {}).get("closed")
+        if closed is None:
+            unjudged.append(f"{name} was split from {parent}, which holds no close")
+            continue
+        first, kept = held["first"], held["kept"]
+        if first is None and held["head"] == closed:
+            unjudged.append(f"{name} has no row yet, after {parent}'s close at {closed}")
+            continue
+        if first is None and kept <= held["head"]:
+            faults.append(f"{name} is at sequence {held['head']}, and none of its rows from {kept} is kept")
+            continue
+        if first and first[0] <= closed:
+            faults.append(f"{name} begins at sequence {first[0]}, and {parent} closed at {closed}: "
+                          f"{closed + 1 - first[0]} sequence(s) taken twice")
+        elif first and first[0] > max(closed + 1, kept):
+            faults.append(f"{name} begins at sequence {first[0]}, and " + (
+                f"{parent} closed at {closed}: {first[0] - closed - 1} sequence(s) missing between them"
+                if kept <= closed + 1 else f"retention kept it from {kept}"))
+        elif first is None or first[0] > closed + 1:
+            unjudged.append(f"{name}'s first sequence: retention dropped its rows to {kept - 1}")
+        if first is None:
+            continue
+        # The nearest range up the line that wrote any row.
+        above = parent
+        while above in ranges and not ranges[above]["last"] and ranges[above]["closed"] == began(above) \
+                and ranges[above]["parent"]:
+            above = ranges[above]["parent"]
+        held_above = ranges.get(above) or {}
+        last = held_above.get("last")
+        if last and last[0] >= held_above["closed"]:
+            if first[1] < last[1]:
+                faults.append(f"{name} begins at epoch {first[1]}, below {last[1]}, the last of {above}")
+        elif held_above.get("closed") and held_above["kept"] > held_above["closed"]:
+            unjudged.append(f"{name}'s first epoch, {first[1]}, against {above}'s last: retention dropped the rows it "
+                            f"closed with")
+    return faults, unjudged
+
+
+def off_takeover(store, commits, given, split_from, closes):
+    """What a change log's commits at epochs none of its store's takeovers
+    recorded break, and what of them cannot be told: `(faults, at_moves,
+    unjudged)`, `commits` each `(partition, epoch, how many, the first's
+    sequence)`, `given` the record's moves (`items_moved`), `split_from`
+    the range each lake range was split from (`ranges_split`) and `closes`
+    where each move's source closed (`closes_said`).
+
+    Ruled 2026-12-21 (the decisions log, "PR 253's first red round", 1; M2
+    3.2, 4.2 steps 4 and 5): such an epoch holds only where it is the token
+    a move gave the item these are commits of -- the partition itself, or
+    for a range any it descends from by splits, however many, each of which
+    makes its children at its own token. At a move's token anywhere else, or at an epoch no move
+    gave either, they are a fault. A takeover row at a move's open was
+    refused: each takeover is a seat taken in the record.
+
+    And only past the sequence the move closed at (ruled 2026-12-21, "PR
+    253's first red round", the CTO's amendment): the source closes at N and
+    the target opens at N + 1, so a commit at the token at or below N took
+    the place of one the source had made. A move whose close no log still
+    says is named, never held to have followed it.
+
+    PR CI 50963125803, reconfigure: "book: 12 commit(s) at an epoch no
+    takeover recorded", at 96, which the switch gave P0. Nothing kept said
+    which partition the 12 were on, so `at_moves` says it of every commit at
+    a move's token, held or not."""
+    faults, at_moves, unjudged = [], [], []
+    for name, epoch, many, first in commits:
+        items = given.get(epoch, [])
+        whose = " and ".join(f"{owner}'s {item}" for owner, item in items)
+        line = [name]
+        while split_from.get(line[-1]):
+            line.append(split_from[line[-1]])
+        its = {(RECORD_STORE.get(store, store), of) for of in line}
+        if items:
+            at_moves.append(f"{many} on {name} at epoch {epoch}, given to {whose}")
+        else:
+            faults.append(f"{many} commit(s) on {name} at epoch {epoch}, which no takeover recorded and no move gave it")
+        if items and not (store in MOVES_ITEMS and its & set(items)):
+            faults.append(f"{many} commit(s) on {name} at epoch {epoch}, the token a move gave {whose}")
+            continue
+        for owner, item in sorted(its & set(items)):
+            closed = closes.get((owner, item, epoch))
+            if closed is None:
+                unjudged.append(f"{name}'s first commit at epoch {epoch}, at sequence {first}, against the close of "
+                                f"{owner}'s {item}: no member's log kept says it")
+            elif first <= closed:
+                faults.append(f"{name} has a commit at sequence {first} at epoch {epoch}, the token a move gave "
+                              f"{owner}'s {item}, which closed at {closed}")
+    return faults, at_moves, unjudged
 
 
 def takeovers_then_seats():
@@ -5651,10 +5882,12 @@ TAKEOVER_LOGS = {
 def takeovers_recorded_sql(store):
     """The read `takeovers_recorded` makes: one line, each takeover as
     `generation|epoch|at_ns|recorded|member`, `recorded` empty where no
-    control record is the takeover's."""
+    control record is the takeover's, or where this run corrupted the log
+    on purpose (CORRUPTED): read, its flipped page fails its checksum, and
+    only the order it recorded them in needs it (`properties` says so)."""
     generation = "coalesce((to_jsonb(t)->>'generation')::int, 0)"
     recorded = "null::bigint"
-    if store in TAKEOVER_LOGS:
+    if store in TAKEOVER_LOGS and TAKEOVER_LOGS[store][0] not in CORRUPTED:
         table, control = TAKEOVER_LOGS[store]
         # The record is written with the takeover's own stamp, in its
         # transaction. Not by its epoch: a lake writer group that does not
@@ -5674,8 +5907,8 @@ def takeovers_recorded(store, pod):
     release before the token). `recorded` is the sequence of the takeover's
     record in the store's control log, written in the raise's own
     transaction under the control head's lock: the order the store recorded
-    its takeovers in. None where the store logs none there (the book) or
-    the takeover is older than the log. In that order, those with none
+    its takeovers in. None where the store logs none there (the book), the
+    takeover is older than the log, or this run corrupted the log. In that order, those with none
     first by their stamps."""
     said = psql(takeovers_recorded_sql(store), pod=pod)
     return [(int(generation), int(epoch), int(at_ns), member, int(recorded) if recorded else None)
@@ -5753,7 +5986,7 @@ def takeover_faults(took, seats, lone=held_no_lease):
 
     A known gap, where a row holds no `recorded` (the book, whose raise
     logs no record in its transaction; a takeover older than the control
-    log; rows given without one): those are ordered by their stamps, the
+    log; a log this run corrupted on purpose; rows given without one): those are ordered by their stamps, the
     seats' takes among themselves and the sole members' raises among
     themselves, and a take against a sole raise is not ordered, either way
     round. So there a sole raise recorded below a take before it is not
@@ -8457,7 +8690,9 @@ def floor_held(s, what, written=False, rolled_back=False):
     floor's first entry (M2 6.4; the coordinator and the CTO, 2026-12-13),
     and it is not written over: floor 2 with one entry where the config
     database stayed at one identity, an entry more for each it was read at
-    since before the upgrade (rollout.floor_first_raised). Then held to
+    since before the upgrade, and one for the identity answered before it
+    where the upgrade applied config's 0044 (rollout.ruled_repeat, over
+    rollout.floor_first_raised). Then held to
     standing against it, its release's (rollout.floor_stands): a start on
     an identity answered -- the second upgrade's -- raises nothing, a raise
     added names an identity the database was at since, and the identity it
@@ -8466,7 +8701,10 @@ def floor_held(s, what, written=False, rolled_back=False):
     has none."""
     if not rollout.floor_carried(CHART):
         return
-    left = floor_faults(UPGRADE_FLOOR, written, leased=not rolled_back)
+    left = floor_faults(UPGRADE_FLOOR, written, leased=not rolled_back, schemas=schemas_now() if written else None)
+    if written and UPGRADE_FLOOR.unread:
+        s.note(f"{what}: not judged, whether the floor's last raise had to be repeated: not read: "
+               f"{'; '.join(UPGRADE_FLOOR.unread)}")
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
 
@@ -8595,6 +8833,8 @@ def upgraded_from_published(s):
 
     print("U: upgraded in place to this checkout's chart and images", flush=True)
     schemas = schemas_now()
+    if rollout.floor_carried(CHART):
+        UPGRADE_FLOOR.found(rollout.floor_asked(NAMESPACE, FULL), schemas)
     UPGRADE_FLOOR.saw(control_identity())
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
