@@ -701,7 +701,9 @@ fn with_one_writer_group_no_routed_command_is_not_the_owner() {
     let (_url, store) = isolated();
     let store: &dyn Store = store.as_ref();
     let account = unique("ACC-2B-ONE");
-    for routed in [Token::default(), Token::new(1, 1)] {
+    // Routed by no token its asker knows, and by its writer's own.
+    let own = store.token();
+    for routed in [Token::default(), Token::new(own.generation, own.epoch)] {
         asked::within(Asked::new("g0", &[routed.routed("P0")]), || {
             seats::act_once(store, &account)
                 .map_err(|failed| failed.on_the_bus())
