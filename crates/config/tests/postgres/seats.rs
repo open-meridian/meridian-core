@@ -192,13 +192,8 @@ fn a_pointer_only_here_is_decided_across_databases_once_every_one_has_seeded() {
     // Database 0's container: group 0's open head, group 1's pointer.
     assert_eq!(seed(&mut client, "lake", 2, 0, 7), Ok(7));
     assert_eq!(
-        seed(
-            &mut client,
-            "lake",
-            2,
-            1,
-            meridian_changes::moves::POINTER_EPOCH
-        ),
+        // -1: the seed's word for a head a move let go.
+        seed(&mut client, "lake", 2, 1, -1),
         Ok(0),
         "a pointer here and no open head here is not refused here"
     );
@@ -224,13 +219,8 @@ fn a_pointer_only_here_is_decided_across_databases_once_every_one_has_seeded() {
     );
     // A second upgrade: the pointer reported again lowers nothing.
     assert_eq!(
-        seed(
-            &mut client,
-            "lake",
-            2,
-            1,
-            meridian_changes::moves::POINTER_EPOCH
-        ),
+        // -1: the seed's word for a head a move let go.
+        seed(&mut client, "lake", 2, 1, -1),
         Ok(41)
     );
     assert_eq!(seat_now(&mut client, "lake", 1).1, 41);

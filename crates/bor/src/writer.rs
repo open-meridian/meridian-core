@@ -139,6 +139,37 @@ impl Books {
         }
     }
 
+    /// A book a commit decided, under its head's lock (M2 3.3, the
+    /// held-state check, both directions; T8): it is held in place of the
+    /// copy held before, behind it or not. A copy held further on is kept
+    /// only where it holds this commit's entry -- a later commit of the
+    /// same history, put first. One that does not is a history the
+    /// database no longer holds (a store database that lost a tail), or one
+    /// it cannot tell from it: nothing is held, and the next read is the
+    /// record's, never folded forward over it.
+    /// It came from the store databases `from`, as [`Books::put_from`] keeps
+    /// them.
+    pub(crate) fn put_decided(
+        &mut self,
+        book: Book,
+        from: std::collections::BTreeSet<usize>,
+        bound: usize,
+    ) {
+        let ahead = self.held.get(&book.account_id).is_some_and(|(held, _, _)| {
+            reached(held) > reached(&book)
+                && !book.entries.last().is_some_and(|last| {
+                    held.entries
+                        .iter()
+                        .any(|entry| entry.entry_id == last.entry_id)
+                })
+        });
+        if ahead {
+            self.forget(&book.account_id);
+            return;
+        }
+        self.put_from(book, from, bound);
+    }
+
     pub(crate) fn get(&mut self, account: &str) -> Option<Book> {
         let (book, _, used) = self.held.get(account)?;
         let (book, used) = (book.clone(), *used);
@@ -370,7 +401,7 @@ impl Store for Writer {
                 self.books().forget(account_id);
             } else {
                 self.books()
-                    .put_from(decided.book.clone(), from, self.bound);
+                    .put_decided(decided.book.clone(), from, self.bound);
             }
             if self.batched {
                 return Ok(acted);
@@ -398,6 +429,10 @@ impl Store for Writer {
 
     fn settle_move(&self, account_id: &str) -> Result<()> {
         self.inner.settle_move(account_id)
+    }
+
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+        self.inner.switch_account(account_id, from, to)
     }
 
     fn group_of_partition(&self, partition: &str) -> u32 {
@@ -446,6 +481,10 @@ impl Store for Writer {
 
     fn partition_of(&self, account_id: &str) -> Option<String> {
         self.inner.partition_of(account_id)
+    }
+
+    fn partition_now(&self, account_id: &str) -> Result<Option<String>> {
+        self.inner.partition_now(account_id)
     }
 
     fn journal(&self, account_id: &str) -> Result<Vec<Entry>> {

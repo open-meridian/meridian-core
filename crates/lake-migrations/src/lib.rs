@@ -227,4 +227,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "token_generation",
         sql: include_str!("../migrations/0033_token_generation.sql"),
     },
+    // A range's row a move let go is a state, `let-go`, admitting nothing;
+    // v31's pointer rows (epoch -1) let go at their head (M2 3.3, 4.2).
+    Migration {
+        version: 34,
+        name: "head_let_go",
+        sql: include_str!("../migrations/0034_head_let_go.sql"),
+    },
 ];

@@ -266,7 +266,7 @@ fn run() -> Result<(), String> {
         // credential is shared by four (M5 4.1; Q2, condition 1).
         bus.send_as("conductor")?;
         // Told to stop, heard from here on: while it stands by, while it
-        // waits for its migrate's stamp, and while it serves. Before, a
+        // takes its seat at its start, and while it serves. Before, a
         // signal in either wait killed it where it stood (review-245-r6
         // F1). A standby, and a sole writer that has adopted nothing, hold
         // nothing and stop at once (ruled 2026-11-15).

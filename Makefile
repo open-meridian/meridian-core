@@ -3946,9 +3946,11 @@ chart-check:
 	@# cells table L does not carry yet, each pinned in
 	@# tools/check_kubernetes_rights.py (a known gap for v32.8). F15: a
 	@# rendered Role with a verb the table lacks fails -- planted here in the
-	@# real render, as well as in the check's own self-test. And each container
-	@# that takes a seat is told the generation floor and the deployment, its
-	@# account bound to the floor (M2 6.4; planted in the self-test).
+	@# real render, as well as in the check's own self-test. And each seat
+	@# holder is told the record; one told the generation floor is told the
+	@# deployment and its account is bound to the floor, and one bound is told
+	@# it; the conductor in every profile, no store holding no lease (M2 6.4;
+	@# DL 2026-12-21; planted in the self-test).
 	@$(PY) tools/check_kubernetes_rights.py --self-test
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
 	plain="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>&1)" \
@@ -4044,6 +4046,12 @@ chart-check:
 	done; \
 	[ "$$(echo "$$migrate" | awk '/^        - name: /{c = $$3} /name: MERIDIAN_SEED_CHECK$$/{print c}' | tr '\n' ' ')" = "bor-database-1 lake-database-1 " ] \
 		|| { echo "chart-check FAILED: each store's last migrate container, and it alone, checks its seats' seed (MERIDIAN_SEED_CHECK; M2 2.5)" >&2; exit 1; }; \
+	[ "$$(echo "$$migrate" | awk '/^        - name: /{c = $$3} /name: MERIDIAN_SEED_DATABASE$$/{getline; print c "=" $$2}' | tr '\n' ' ')" = 'bor-database-1="1" lake-database-1="1" ' ] \
+		|| { echo "chart-check FAILED: each store's migrate container past its first is not told the database it applies, 1 (MERIDIAN_SEED_DATABASE; M2 2.5: an item is seeded with the database its head is found in)" >&2; exit 1; }; \
+	for container in bor lake bor-database-1 lake-database-1; do \
+		echo "$$migrate" | awk -v c="$$container" '/^        - name: /{mine = ($$3 == c)} mine && /name: MERIDIAN_(BOR|LAKE)_DATABASES$$/{getline; if ($$0 ~ /value: "2"$$/) told = 1} END{exit !told}' \
+			|| { echo "chart-check FAILED: the migrate's $$container container is not told its store's databases, 2 (MERIDIAN_<STORE>_DATABASES), whose unwritten heads its own group's database seeds" >&2; exit 1; }; \
+	done; \
 	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUP$$' | grep -c 'value: "1"')" = 2 ] \
 		|| { echo "chart-check FAILED: the lake's and the book's group-1 writers are not told their group, 1 (MERIDIAN_WRITER_GROUP)" >&2; exit 1; }; \
 	[ "$$(echo "$$two" | grep -A1 'name: MERIDIAN_WRITER_GROUP$$' | grep -c 'value: "0"')" = 2 ] \
@@ -4916,6 +4924,9 @@ SDK ?= ../meridian-python
 interop: network interop-image runtime-image
 	@test -d "$(SDK)" \
 		|| { echo "no SDK at $(SDK); set SDK=<path to meridian-python>" >&2; exit 1; }
+	@# A fresh test database: never one an earlier run left up, made by
+	@# another version, whose heads its conductor would refuse to adopt.
+	@$(COMPOSE_TEST) --profile interop down --remove-orphans >/dev/null 2>&1 || true
 	@$(COMPOSE_TEST) up -d postgres >/dev/null 2>&1
 	@$(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate
 	@# Every service runs the one runtime image, built (or, in CI, pulled) for

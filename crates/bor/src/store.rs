@@ -132,6 +132,14 @@ pub enum StoreError {
     #[error("the account is in partition {0}")]
     Moved(String),
 
+    /// An account that has left the partition its act was queued in,
+    /// answered from that partition's close entry where its database holds
+    /// no row of it (M2 4.5): "not the owner", naming the partition the
+    /// close names. Its act goes on there, or is handed to that
+    /// partition's group by the member's view. Never leaves the store.
+    #[error("the account has left for partition {0}")]
+    Left(String),
+
     /// An act on a partition another writer group owns (step 3d; the
     /// resilience spec's section 6.7): handed to that group's writer.
     #[error("partition {partition} is writer group {group}'s to write; this member's group does not own it")]
@@ -867,6 +875,15 @@ pub trait Store: Send + Sync {
         Ok(())
     }
 
+    /// An account's move switched in the ownership record (M2 4.2's last
+    /// paragraph, 4.5; DL 2026-12-20, 4e option B): its row moved from
+    /// `from` to `to` after its close and before its open, by the holder of
+    /// the seat of `from`'s writer group. Nothing where no record is wired.
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+        let _ = (account_id, from, to);
+        Ok(())
+    }
+
     /// The writer group that owns `partition`, as this store last read it
     /// (step 3d): 0 with one group.
     fn group_of_partition(&self, partition: &str) -> u32 {
@@ -955,6 +972,12 @@ pub trait Store: Send + Sync {
     fn partition_of(&self, account_id: &str) -> Option<String> {
         let _ = account_id;
         None
+    }
+
+    /// [`Self::partition_of`], refused where what it asks does not answer:
+    /// never taken for "not placed" (M2 section 5 rule 8; T12).
+    fn partition_now(&self, account_id: &str) -> Result<Option<String>> {
+        Ok(self.partition_of(account_id))
     }
 
     /// An account's journal, in order.

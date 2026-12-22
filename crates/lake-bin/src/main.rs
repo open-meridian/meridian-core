@@ -92,16 +92,26 @@ fn run() -> Result<(), String> {
                     meridian_member::grant_serving(&url, &serving)
                 })?;
             }
-            // Its writer groups' seats in the ownership record, seeded last
-            // from this database's heads (M2 2.5): the conductor's migrate,
-            // which made the record's functions, ran before.
+            // Its writer groups' seats, its items and (the book's) its
+            // accounts in the ownership record, seeded last from this
+            // database's heads and journals (M2 2.5): the conductor's
+            // migrate, which made the record's functions, ran before.
             // Then its heads still at generation 0 stamped with the
             // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
-            let generation = meridian_member::record::seed_groups("lake", |count| {
-                PostgresStore::connect(&url, 1)
-                    .and_then(|store| store.seed_epochs(count))
-                    .map_err(|failed| failed.to_string())
-            })?;
+            let generation =
+                meridian_member::record::seed_groups("lake", |count, database, databases| {
+                    // One read of this database: its heads and epochs as one
+                    // snapshot (review-b1-rows-1-2 F2).
+                    let held = PostgresStore::connect(&url, 1)
+                        .and_then(|store| store.seed_held(count, database, databases))
+                        .map_err(|failed| failed.to_string())?;
+                    Ok(meridian_member::record::Found {
+                        epochs: held.epochs,
+                        heads: held.heads,
+                        shards: held.shards,
+                        ..Default::default()
+                    })
+                })?;
             if let Some(generation) = generation {
                 PostgresStore::connect(&url, 1)
                     .and_then(|store| store.stamp_generation(generation))
@@ -481,23 +491,38 @@ fn run() -> Result<(), String> {
                 Ok(())
             })?;
         }
-        // A sole writer waits here for its migrate's stamp, and told to
-        // stop meanwhile adopts nothing and stops (review-245-r6 F1).
+        // With several groups, each new dataset this writer is asked to
+        // write is placed first in the ownership record, under its own seat
+        // there, where it took one: only its own group's, over the record's
+        // count (M2 10.7; DL 2026-12-20, L9).
+        if groups.several() {
+            if let Some((open, seated)) = holding.mover() {
+                for store in &every_database {
+                    store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+                }
+            }
+        }
+        // A writer with no lease a record is named to takes its seat here
+        // at its start, waiting in place while it is not taken; one no
+        // record is named to adopts, unless its heads carry a record's
+        // generation (DL 2026-12-21). Told to stop meanwhile, it takes and
+        // adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {
             holding.epoch(
                 &told,
-                // Every database it adopts in: its own, and each its
-                // ranges' heads are ahead in (step 3d).
+                // Whether any database it adopts in -- its own, and each
+                // its ranges' heads are ahead in (step 3d) -- carries a
+                // record's generation.
                 || {
                     for database in &every_database {
-                        if !database
+                        if database
                             .stamped()
                             .map_err(|failed| format!("the lake's database: {failed}"))?
                         {
-                            return Ok(false);
+                            return Ok(true);
                         }
                     }
-                    Ok(true)
+                    Ok(false)
                 },
                 || {
                     store
@@ -657,37 +682,46 @@ fn run() -> Result<(), String> {
         // several groups, those a changed count calls for, at start and
         // each minute after.
         if groups.holds_control() {
-            let mover = Arc::new(
-                meridian_lake::partition_moves::Mover::new(
-                    every_database.clone(),
-                    groups,
-                    meridian_lake::partition_moves::Settings::from_env(),
-                    clock(),
-                )
-                .waiting_for_rollout(
-                    revision.clone(),
-                    meridian_member::member::seen_every_and_within().1,
-                )
-                .logging(),
-            );
+            let mover = meridian_lake::partition_moves::Mover::new(
+                every_database.clone(),
+                groups,
+                meridian_lake::partition_moves::Settings::from_env(),
+                clock(),
+            )
+            .waiting_for_rollout(
+                revision.clone(),
+                meridian_member::member::seen_every_and_within().1,
+            )
+            .logging();
+            // Through the ownership record where this writer took its seat
+            // there (M2 4.2): each move intended, switched or aborted by
+            // the holder of the lake's group-0 seat, at its token as held
+            // at each ask.
+            let mover = Arc::new(match holding.mover() {
+                Some((open, seated)) => mover.through_record(open, seated),
+                None => mover,
+            });
             meridian_lake::partition_moves::serve(&bus, &mover);
-            if groups.several() {
-                meridian_member::background(async move {
-                    loop {
-                        let mover = Arc::clone(&mover);
-                        let moved = tokio::task::spawn_blocking(move || mover.rebalance().len())
-                            .await
-                            .unwrap_or(0);
-                        if moved > 0 {
-                            tracing::info!(
-                                moved,
-                                "ranges moved by the changed count of writer groups"
-                            );
-                        }
-                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            // At start and each minute after, whatever the count of groups:
+            // each move the record holds `moving` finished or undone from
+            // the record (M2 4.2, Crashes); with several groups, then the
+            // moves a changed count calls for.
+            meridian_member::background(async move {
+                loop {
+                    let mover = Arc::clone(&mover);
+                    let moved = tokio::task::spawn_blocking(move || mover.sweep().len())
+                        .await
+                        .unwrap_or(0);
+                    if moved > 0 {
+                        tracing::info!(
+                            moved,
+                            "ranges moved by the sweep: finished from the record, or by the \
+                             changed count of writer groups"
+                        );
                     }
-                });
-            }
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+            });
         }
         // Every plugin shard's epoch, in every database this member writes,
         // raised to the highest its takes' records name before it serves: a

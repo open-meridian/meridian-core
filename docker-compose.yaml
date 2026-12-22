@@ -285,11 +285,11 @@ services:
       # The configuration store: what a deployment admin authors. Its tables
       # are prefixed config_, so it can share a schema with the other stores.
       MERIDIAN_CONFIG_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      # The ownership record, as the chart names it to each seat holder: its
-      # migrate seeds the conductor's seat there (M2 2.5). The stores here
-      # hold no lease and take nothing over, so none is named one: their
-      # migrates run before the conductor's, which makes the record.
-      MERIDIAN_CONTROL_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
+      # No ownership record is named here, to the conductor or any store: a
+      # member told one takes its seat through it, and the conductor, the
+      # raiser, would need a generation floor, which compose has no API
+      # server for (DL 2026-12-21). Every member adopts its epoch. A compose
+      # database made before this needs `docker compose down -v` once.
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
       MERIDIAN_PLATFORM_ADDRESS: ${MERIDIAN_PLATFORM_ADDRESS:-http://site:8000}

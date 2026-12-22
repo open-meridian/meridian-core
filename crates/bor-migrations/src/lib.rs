@@ -128,4 +128,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "token_generation",
         sql: include_str!("../migrations/0019_token_generation.sql"),
     },
+    // A head a move let go is a state, `let-go`, admitting nothing; v31's
+    // pointer heads (epoch -1) let go at their sequence (M2 3.3, 4.2).
+    Migration {
+        version: 20,
+        name: "head_let_go",
+        sql: include_str!("../migrations/0020_head_let_go.sql"),
+    },
 ];

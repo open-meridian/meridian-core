@@ -1,270 +1,294 @@
-//! M2 section 5 rule 5's bound over several store databases: one bound per
-//! seat per database (review-b2-part1 F5), each held book gated on the
-//! bound of the database it came from, and the takeover's order
-//! (verify-b2-part1-fixes V1).
+//! v32 B1 rows part 4e: an account's held book and its keys across a move.
+//! T8 (M2 3.3, the held-state check on every commit, both directions; A4):
+//! a book a member holds after its account moved away and back, one entry
+//! behind its head and one ahead of it. M2 4.2 step 3: a move carries
+//! decision 16's keys, so a command sent again after the move finds its
+//! key where the account is now.
 
 use super::*;
-use meridian_bor::spread::Spread;
-use meridian_bor::writer::{is_command, Writer, INTERNAL_COMMAND};
-use meridian_changes::groups::{owner, Groups};
-use meridian_changes::held::{Bound, Seat, Shown};
-use meridian_changes::token::Token;
+use meridian_bor::writer::Writer;
+use meridian_changes::groups::Groups;
 
-/// A head read of one database, as a test arms it.
-pub(super) type Head = Box<dyn Fn(Token) -> Result<Shown, String> + Send + Sync>;
-
-/// Writer group 1 of two over two databases: its home the second, its
-/// partition `partition` still ahead in the first (the count raised, not
-/// yet moved home), where `account` was opened while the book had one
-/// database.
-pub(super) struct Away {
-    broker: Arc<GroupsBroker>,
-    pub(super) one: Arc<Spread>,
-    pub(super) partition: &'static str,
-    pub(super) account: String,
-    // Last, so the schemas are dropped after the stores over them.
-    urls: Vec<Scratch>,
-}
-
-fn spread_over(urls: &[Scratch], group: u32, databases: usize) -> Arc<Spread> {
-    let groups = Groups::new(group, 2).unwrap();
-    let stores: Vec<Arc<PostgresStore>> = urls[..databases]
-        .iter()
-        .map(|url| {
-            let store = PostgresStore::connect(url, 4)
-                .unwrap()
-                .with_groups(groups)
-                .with_partitions(8);
+/// One database: a member whose books are held -- its writer over the
+/// store -- served on its own bus; where `groups` is given, over those of
+/// the database's eight partitions, its commands handed to their group's
+/// member through `broker`.
+fn held_member(
+    url: &Scratch,
+    groups: Option<Groups>,
+    broker: &Arc<GroupsBroker>,
+) -> (Arc<Bus>, Arc<PostgresStore>, Arc<Writer>) {
+    use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
+    let store = PostgresStore::connect(url, 4).unwrap();
+    let store = match groups {
+        Some(groups) => {
+            let store = store.with_groups(groups).with_partitions(8);
             store.pin_owners().unwrap();
-            Arc::new(store)
-        })
-        .collect();
-    Arc::new(Spread::new(stores, groups))
+            store
+        }
+        None => store,
+    };
+    let store = Arc::new(store);
+    let bus = Arc::new(Bus::single(
+        "bor-held-test",
+        Arc::clone(broker) as Arc<dyn meridian_bus::Backend>,
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    if let Some(groups) = groups {
+        bus.hand_writes_on(INTERNAL_COMMAND, groups.mine(), is_command);
+    }
+    let writer = Arc::new(Writer::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        Arc::clone(&bus),
+    ));
+    serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
+    resolving_equities(&bus);
+    (bus, store, writer)
 }
 
-impl Away {
-    fn bus(&self, group: u32) -> Arc<Bus> {
-        let bus = Arc::new(Bus::single(
-            "bor-away-test",
-            Arc::clone(&self.broker) as Arc<dyn meridian_bus::Backend>,
-            Arc::new(meridian_clock::SystemClock),
-        ));
-        bus.hand_writes_on(INTERNAL_COMMAND, group, is_command);
-        bus
-    }
-
-    pub(super) fn fresh(&self, d: usize) -> PostgresStore {
-        PostgresStore::connect(&self.urls[d], 1).unwrap()
-    }
-
-    /// Another member of group 1 over database `d` alone, raising its
-    /// group's heads there to `epoch` under the generation held.
-    fn raise_alone(&self, d: usize, epoch: u64) -> meridian_bor::store::Result<u64> {
-        let generation = Store::token(self.one.database(d as u32).as_ref()).generation;
-        let other = PostgresStore::connect(&self.urls[d], 1)
-            .unwrap()
-            .with_groups(Groups::new(1, 2).unwrap())
-            .with_partitions(8);
-        Store::take_over(&other, &took(generation, epoch))
-    }
-
-    /// The epoch of its partition's head in database `d`.
-    fn epoch_in(&self, d: usize) -> u64 {
-        blocking(|| self.fresh(d).tip(self.partition).unwrap().unwrap().epoch)
-    }
-
-    /// A writer over its member, held to a seat of one bound per database
-    /// on `clock`, each reading its head by `heads[d]`; the spread confirms
-    /// where each act is admitted. Served on the bus it returns.
-    pub(super) fn writer(
-        &self,
-        clock: &Arc<meridian_clock::ManualClock>,
-        heads: Vec<Head>,
-    ) -> (Arc<Writer>, Arc<Bus>) {
-        let bus = self.bus(1);
-        let writer = Arc::new(Writer::new(self.one.clone() as Arc<dyn Store>, bus.clone()));
-        let seat = Arc::new(Seat::new(
-            1,
-            heads
-                .into_iter()
-                .enumerate()
-                .map(|(d, head)| {
-                    let store = self.one.database(d as u32).clone();
-                    Bound::new(
-                        clock.clone() as Arc<dyn meridian_clock::Clock>,
-                        std::time::Duration::from_secs(6),
-                        move || Store::token(store.as_ref()),
-                        head,
-                    )
-                })
-                .collect(),
-        ));
-        self.one.held_to(seat.clone());
-        writer.held_to(seat);
-        serve(bus.clone(), writer.clone() as Arc<dyn Store>, bus.clock());
-        resolving_equities(&bus);
-        (writer, bus)
-    }
-}
-
-fn took(generation: u32, epoch: u64) -> meridian_changes::TookOver {
-    meridian_changes::TookOver {
-        token: Some(Token { generation, epoch }),
-        ..meridian_changes::TookOver::unnamed("another holder of the seat")
-    }
-}
-
-pub(super) async fn away() -> Away {
-    let urls: Vec<Scratch> = blocking(|| {
-        (0..2)
-            .map(|_| {
-                let (url, migrated) = isolated();
-                migrated.make_partitions(8).unwrap();
-                apart(&url);
-                url
-            })
-            .collect()
-    });
-    let broker = Arc::new(GroupsBroker {
+fn broker() -> Arc<GroupsBroker> {
+    Arc::new(GroupsBroker {
         inner: MemoryBackend::new(),
         groups: Default::default(),
         handed: AtomicU64::new(0),
-    });
-    let partition = ["P4", "P5", "P6", "P7"]
-        .into_iter()
-        .find(|p| owner(p, 2) == 1)
-        .unwrap();
-    let account = (0..)
-        .map(|k| unique(&format!("ACC-AWAY-{k}")))
-        .find(|a| meridian_bor::store::placement_of(a, 8) == partition)
-        .unwrap();
-    let mut away = Away {
-        broker,
-        one: blocking(|| spread_over(&urls, 1, 1)),
-        partition,
-        account,
-        urls,
-    };
-    // One database: group 1 places the account and opens it there.
-    {
-        let zero = blocking(|| spread_over(&away.urls, 0, 1));
-        let (bus_zero, bus_one) = (away.bus(0), away.bus(1));
-        serve(bus_zero.clone(), zero.clone(), bus_zero.clock());
-        resolving_equities(&bus_zero);
-        let one = away.one.clone();
-        serve(bus_one.clone(), one.clone(), bus_one.clock());
-        resolving_equities(&bus_one);
-        blocking(|| one.place_first(&away.account, &away.account)).unwrap();
-        open(&bus_one, &away.account, "INS-AAPL").await;
-        blocking(move || drop((zero, one, bus_zero, bus_one)));
-    }
-    // Two databases: group 1's home is the second; its partition is ahead
-    // in the first.
-    away.one = blocking(|| spread_over(&away.urls, 1, 2));
-    blocking(|| Store::adopt(away.one.as_ref()).unwrap());
-    away
-}
-
-/// A head read that counts itself in `reads` and answers `answer`.
-pub(super) fn counted(reads: &Arc<AtomicU64>, answer: Result<Shown, String>) -> Head {
-    let reads = reads.clone();
-    Box::new(move |_| {
-        reads.fetch_add(1, Ordering::SeqCst);
-        answer.clone()
     })
 }
 
-/// verify-b2-part1-fixes V1 (M2 section 5 rule 5, "The grain"): a book
-/// read in from another database, nothing committed there, is held to that
-/// database's bound, not to its own database's alone. Its own database
-/// answers its head read; another raises the seat in the other database
-/// alone. The next read is the record's at once, that database's head read
-/// showing the raise. Before, an item of a database the writer had not
-/// committed in was held to its own database's bound alone, and answered
-/// from memory with no end while its own database went unraised.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_book_read_from_another_database_is_held_to_that_databases_bound() {
-    let away = away().await;
-    let reads: Vec<Arc<AtomicU64>> = (0..2).map(|_| Arc::new(AtomicU64::new(0))).collect();
-    let there: Head = {
-        let (store, reads) = (away.one.database(0).clone(), reads[0].clone());
-        Box::new(move |token| {
-            reads.fetch_add(1, Ordering::SeqCst);
-            Store::head_shows(store.as_ref(), token).map_err(|failed| failed.to_string())
-        })
-    };
-    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
-    let (writer, _bus) = away.writer(&clock, vec![there, counted(&reads[1], Ok(Shown::Held))]);
-    blocking(|| Store::book(writer.as_ref(), &away.account)).unwrap();
-    assert_eq!(
-        writer.held().0,
-        1,
-        "its book held, read from the first database"
-    );
-    let raised = away.epoch_in(0) + 10;
-    blocking(|| away.raise_alone(0, raised)).unwrap();
-    blocking(|| Store::book(writer.as_ref(), &away.account)).unwrap();
-    assert_eq!(
-        reads[0].load(Ordering::SeqCst),
-        1,
-        "the database it was read from was asked: its head showed the raise, and the record answered"
-    );
-    blocking(move || drop(away));
+/// A database of eight partitions, two writer groups apart.
+fn eight_partitions() -> Scratch {
+    let (url, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    apart(&url);
+    url
 }
 
-/// verify-b2-part1-fixes V1: a takeover raises its own database first, and
-/// no other where that raise is refused -- the order the bound's comment
-/// in `Spread::take_over` calls load-bearing. Another holds its own
-/// database at a higher token: the takeover is refused there, and the
-/// partition ahead in the other database keeps its epoch. A takeover above
-/// both raises both.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_takeover_refused_at_its_own_database_raises_no_other() {
-    let away = away().await;
-    let before = away.epoch_in(0);
-    let generation = blocking(|| Store::token(away.one.own().as_ref()).generation);
-    blocking(|| away.raise_alone(1, before + 100)).unwrap();
-    let refused = blocking(|| Store::take_over(away.one.as_ref(), &took(generation, before + 50)));
-    assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(away.epoch_in(0), before, "no other database raised");
-    blocking(|| Store::take_over(away.one.as_ref(), &took(generation, before + 150))).unwrap();
-    assert_eq!(away.epoch_in(0), before + 150, "both raised");
-    blocking(move || drop(away));
+/// `account`'s entries in the database at `url`, in order: each one's ID,
+/// partition, last sequence and digest.
+fn entries_of(url: &str, account: &str) -> Vec<(String, String, i64, Vec<u8>)> {
+    let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    admin
+        .query(
+            "SELECT entry_id, partition, last_sequence, digest FROM book_entry
+              WHERE account_id = $1 ORDER BY partition, first_sequence",
+            &[&account],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect()
 }
 
-/// verify-b2-part1-fixes V2: an act the spread sends to its own database
-/// confirms that database's bound. Every head silent, the book held after
-/// an act on an account of its own database answers from memory, with no
-/// head read anywhere.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_book_act_admitted_at_its_own_database_confirms_it() {
-    let away = away().await;
-    let reads: Vec<Arc<AtomicU64>> = (0..2).map(|_| Arc::new(AtomicU64::new(0))).collect();
-    let silent = || Err("the database does not answer".to_string());
-    let clock = Arc::new(meridian_clock::ManualClock::at(1_757_462_400_000_000_000));
-    let (writer, bus) = away.writer(
-        &clock,
-        vec![counted(&reads[0], silent()), counted(&reads[1], silent())],
-    );
-    // An account of another of group 1's partitions: none ahead in the
-    // first database, so its acts go to its own.
-    let home = (0..)
-        .map(|k| unique(&format!("ACC-HOME-{k}")))
-        .find(|a| {
-            let placed = meridian_bor::store::placement_of(a, 8);
-            owner(&placed, 2) == 1 && placed != away.partition
-        })
+/// The database at `url` loses its tail of `account`'s partition after
+/// its `kept`-th entry: what came after gone, its head back at that one,
+/// as a store database restored to an earlier point has it.
+fn lose_tail(url: &str, account: &str, kept: usize) -> Vec<String> {
+    let entries = entries_of(url, account);
+    let (_, partition, sequence, digest) = entries[kept - 1].clone();
+    let lost: Vec<String> = entries[kept..].iter().map(|e| e.0.clone()).collect();
+    let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute("SET session_replication_role = replica")
         .unwrap();
-    blocking(|| away.one.place_first(&home, &home)).unwrap();
-    open(&bus, &home, "INS-AAPL").await;
-    let placed = meridian_bor::store::placement_of(&home, 8);
-    blocking(|| assert!(away.fresh(1).tip(&placed).unwrap().unwrap().head > 0));
-    blocking(|| Store::book(writer.as_ref(), &home)).unwrap();
-    let read = |d: usize| reads[d].load(Ordering::SeqCst);
-    assert_eq!(
-        (read(0), read(1)),
-        (0, 0),
-        "the act confirmed its own database: the book answered from memory, no head read"
+    admin
+        .execute(
+            "DELETE FROM book_entry WHERE partition = $1 AND first_sequence > $2",
+            &[&partition, &sequence],
+        )
+        .unwrap();
+    admin
+        .execute(
+            "UPDATE book_partition_head SET sequence = $2, last_digest = $3 WHERE partition = $1",
+            &[&partition, &sequence, &digest],
+        )
+        .unwrap();
+    lost
+}
+
+fn ids(book: &meridian_bor::book::Book) -> Vec<String> {
+    book.entries.iter().map(|e| e.entry_id.clone()).collect()
+}
+
+/// T8, one entry ahead: a member holds an account's book two entries past
+/// what its database now holds (a store database that lost a tail). Its
+/// next commit decides from the database under the head's lock, and the
+/// book it holds after is the database's history: never the lost entries,
+/// never folded forward over them (M2 3.3: "head behind the fold: the
+/// held book is dropped and read again").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_book_ahead_of_its_head_is_dropped_at_the_next_commit() {
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    let account = unique("ACC-HELD-AHEAD");
+    open(&bus, &account, "INS-AAPL").await;
+    for n in 1..=3 {
+        write_once(&bus, &account, n).await.unwrap();
+    }
+    let held = blocking(|| writer.book(&account)).unwrap();
+    let lost = blocking(|| lose_tail(&url, &account, 2));
+    assert!(
+        lost.iter().all(|id| ids(&held).contains(id)),
+        "held through the entries the database lost: {lost:?}"
     );
-    blocking(move || drop(away));
+    write_once(&bus, &account, 4).await.unwrap();
+    let written: Vec<String> = blocking(|| entries_of(&url, &account))
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+    let book = blocking(|| writer.book(&account)).unwrap();
+    assert!(
+        lost.iter().all(|id| !ids(&book).contains(id)),
+        "the lost entries are no longer held: {:?}",
+        ids(&book)
+    );
+    assert_eq!(
+        ids(&book).last(),
+        written.last(),
+        "held at the database's head after the commit"
+    );
+    blocking(move || drop((bus, store, writer, first, url)));
+}
+
+/// T8, one entry behind: another writer commits an entry of the account
+/// the member holds, under the same token (a store database written past
+/// the member's fold). The member's next commit folds it in: the book it
+/// holds after has the entry it missed, and its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_book_behind_its_head_holds_the_entry_it_missed_after_the_next_commit() {
+    let (url, first) = blocking(isolated);
+    let broker = broker();
+    let (bus, store, writer) = blocking(|| held_member(&url, None, &broker));
+    let account = unique("ACC-HELD-BEHIND");
+    open(&bus, &account, "INS-AAPL").await;
+    write_once(&bus, &account, 1).await.unwrap();
+    let held = blocking(|| writer.book(&account)).unwrap();
+    // Past the member's fold, by a store over the same database.
+    let (other, other_store) =
+        blocking(|| wired_with(Arc::new(PostgresStore::connect(&url, 2).unwrap())));
+    write_once(&other, &account, 2).await.unwrap();
+    let missed = blocking(|| entries_of(&url, &account))
+        .last()
+        .map(|e| e.0.clone())
+        .unwrap();
+    assert!(!ids(&held).contains(&missed), "behind the head");
+    write_once(&bus, &account, 3).await.unwrap();
+    let book = blocking(|| writer.book(&account)).unwrap();
+    let written: Vec<String> = blocking(|| entries_of(&url, &account))
+        .into_iter()
+        .map(|e| e.0)
+        .collect();
+    assert!(ids(&book).contains(&missed), "{:?}", ids(&book));
+    assert_eq!(ids(&book).last(), written.last());
+    blocking(move || drop((bus, store, writer, other, other_store, first, url)));
+}
+
+/// T8, after a move away: a member holds an account's book, the account
+/// moves to the other writer group's partition and is written there, then
+/// moves back. The book the member holds once it is back has what was
+/// written while it was away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_book_after_its_account_moved_away_and_back_holds_what_was_written_away() {
+    let url = blocking(eight_partitions);
+    let broker = broker();
+    let (zero_bus, zero_store, zero) =
+        blocking(|| held_member(&url, Some(Groups::new(0, 2).unwrap()), &broker));
+    let (one_bus, one_store, one) =
+        blocking(|| held_member(&url, Some(Groups::new(1, 2).unwrap()), &broker));
+    let (home, away) = (partition_of(0, 0), partition_of(1, 0));
+    let account = accounts_in("ACC-HELD-AWAY", &home, 1, &zero_bus, zero_store.as_ref())
+        .await
+        .remove(0);
+    write_once(&zero_bus, &account, 1).await.unwrap();
+    let held = blocking(|| zero.book(&account)).unwrap();
+    let moving = |to: &str, why: &str| MoveAccountRequest {
+        account_id: account.clone(),
+        target_partition: to.to_string(),
+        reason: why.into(),
+        idempotency_key: String::new(),
+    };
+    send(
+        &zero_bus,
+        meridian_bor::moves::MOVE_ACCOUNT,
+        &moving(&away, "away"),
+        Some(PERSON),
+    )
+    .await
+    .expect("moved away");
+    write_once(&one_bus, &account, 2).await.unwrap();
+    let away_entry = blocking(|| entries_of(&url, &account))
+        .into_iter()
+        .filter(|e| e.1 == away)
+        .map(|e| e.0)
+        .collect::<Vec<_>>();
+    send(
+        &one_bus,
+        meridian_bor::moves::MOVE_ACCOUNT,
+        &moving(&home, "back"),
+        Some(PERSON),
+    )
+    .await
+    .expect("moved back");
+    let book = blocking(|| zero.book(&account)).unwrap();
+    assert!(
+        away_entry.iter().all(|id| ids(&book).contains(id)),
+        "what was written away is held once it is back: {:?} of {:?}",
+        away_entry,
+        ids(&book)
+    );
+    assert!(ids(&book).len() > ids(&held).len());
+    blocking(move || drop((zero_bus, zero_store, zero, one_bus, one_store, one, url)));
+}
+
+/// M2 4.2 step 3 (decision 16's keys): a command written in its account's
+/// partition and sent again, under its idempotency key, after the account
+/// moved to another database, is answered as it was the first time, and
+/// nothing is written again: its key went with the account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_command_sent_again_after_its_account_moved_between_databases_finds_its_key_there() {
+    let h = blocking(two_databases);
+    let (home, away) = (partition_of(0, 2), partition_of(1, 2));
+    let (zero_bus, zero_spread) = member_of(&h, 0);
+    let (one_bus, one_spread) = member_of(&h, 1);
+    let database = |partition: &str| {
+        meridian_changes::databases::of_group(meridian_changes::groups::owner(partition, 2), 2)
+    };
+    assert_ne!(database(&home), database(&away), "between databases");
+    let account = accounts_in("ACC-KEY-MOVED", &home, 1, &zero_bus, zero_spread.as_ref())
+        .await
+        .remove(0);
+    let request = SetAccountAttributeRequest {
+        account_id: account.clone(),
+        attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(true)),
+        reason: "kept by its key".into(),
+        idempotency_key: unique("KEY"),
+    };
+    let first = send(&zero_bus, SET_ACCOUNT_ATTRIBUTE, &request, Some(PERSON))
+        .await
+        .unwrap();
+    let there = MoveAccountRequest {
+        account_id: account.clone(),
+        target_partition: away.clone(),
+        reason: "there".into(),
+        idempotency_key: String::new(),
+    };
+    send(
+        &zero_bus,
+        meridian_bor::moves::MOVE_ACCOUNT,
+        &there,
+        Some(PERSON),
+    )
+    .await
+    .expect("moved there and opened");
+    let before = blocking(|| zero_spread.journal(&account)).unwrap();
+    assert_eq!(
+        before.last().map(|e| e.partition.as_str()),
+        Some(away.as_str())
+    );
+    let again = send(&one_bus, SET_ACCOUNT_ATTRIBUTE, &request, Some(PERSON))
+        .await
+        .expect("answered again");
+    assert_eq!(again, first, "answered with what it was answered first");
+    let after = blocking(|| zero_spread.journal(&account)).unwrap();
+    assert_eq!(after.len(), before.len(), "nothing written again");
+    blocking(move || drop((zero_bus, zero_spread, one_bus, one_spread, h)));
 }

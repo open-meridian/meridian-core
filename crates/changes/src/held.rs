@@ -66,8 +66,9 @@ pub struct Bound {
 
 /// What a read of a seat's head showed: the whole token, (generation,
 /// epoch), compared with the token held inside the statement that read it
-/// (the CTO's condition 2; review-b2-part1 F8). A `let-go` head, its epoch
-/// below any token held, is never `Held`.
+/// (the CTO's condition 2; review-b2-part1 F8). A `let-go` head is never
+/// `Held`, whatever token it keeps: a take stamps one too (M2 3.3), so a
+/// store reads its state, or a head no move lets go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shown {
     /// The token held: it confirms.

@@ -524,7 +524,7 @@ fn run() -> Result<(), String> {
         let custody = Arc::new(Custody::default());
         meridian_dashboard_bin::custody::listen(&bus, Arc::clone(&custody));
         // And what each plugin's sidecar says of it (W4.8, W6.10).
-        let health = Arc::new(meridian_dashboard_bin::health::Health::default());
+        let health = Arc::new(meridian_dashboard_bin::health::Health::since(now_ns()));
         meridian_dashboard_bin::health::listen(&bus, Arc::clone(&health));
 
         let sweeping = Arc::clone(&sessions);

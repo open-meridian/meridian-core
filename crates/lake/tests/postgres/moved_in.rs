@@ -1,0 +1,308 @@
+//! Rows PR 1, review R3: a range moved into a writer group through the
+//! ownership record, as its target writer learns it and as its open
+//! leaves it (M2 2.3, 3.3, 4.2 step 5; DL 2026-12-20, ruling A).
+
+use super::moves::{mover_of, now, opener, range_row, record_of};
+use super::seats::token;
+use super::*;
+use meridian_changes::assignment;
+use meridian_changes::groups::Groups;
+use meridian_changes::seat::Seat;
+use meridian_changes::token::Token;
+use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+
+/// One lake database and two writer groups, each its own store, adopted
+/// there: the database and group 0's and group 1's stores.
+fn two_groups(tag: &str) -> (Scratch, Arc<PostgresStore>, Arc<PostgresStore>) {
+    let (url, migrated) = isolated(tag);
+    drop(migrated);
+    let member = |group: u32| {
+        let store = Arc::new(
+            PostgresStore::connect(&url, 4)
+                .unwrap()
+                .with_groups(Groups::new(group, 2).unwrap()),
+        );
+        store.adopt().unwrap();
+        store
+    };
+    let (zero, one) = (member(0), member(1));
+    (url, zero, one)
+}
+
+/// A dataset whose rendezvous owner over two groups is `group`, written
+/// once by `writer`.
+fn written_by(writer: &PostgresStore, group: u32, tag: &str) -> String {
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == group)
+        .unwrap();
+    writer
+        .record(&dataset, vec![trade(&dataset, "w0", "BTC-USD", 10)], 1_000)
+        .unwrap();
+    dataset
+}
+
+/// Group `group`'s seat taken in the record by `holder`, its store taken
+/// over under the take's answer and placing through the record under it,
+/// as a writer starting with several groups does: the seat as the record
+/// answers it at each ask.
+fn seated(
+    store: &PostgresStore,
+    record: &Scratch,
+    group: u32,
+    holder: &str,
+) -> Arc<assignment::Seated> {
+    seated_through(store, record, group, holder, opener(record))
+}
+
+/// [`seated`], the store placing and learning through `open`.
+fn seated_through(
+    store: &PostgresStore,
+    record: &Scratch,
+    group: u32,
+    holder: &str,
+    open: Arc<meridian_lake::partition_moves::OpenRecord>,
+) -> Arc<assignment::Seated> {
+    let seat = Seat {
+        store: "lake".into(),
+        writer_group: group,
+        writer_groups: 2,
+    };
+    let taken =
+        meridian_changes::seat::take_items(&*opener(record), &seat, holder, "a test's writer")
+            .unwrap();
+    Store::take_over(
+        store,
+        &meridian_changes::TookOver {
+            member: holder.into(),
+            previous: String::new(),
+            why: "a test's takeover".into(),
+            at_ns: 1,
+            token: Some(taken.token),
+            items: taken.items,
+        },
+    )
+    .unwrap();
+    let (holder, seat) = (holder.to_string(), taken.token);
+    let seated: Arc<assignment::Seated> = Arc::new(move || {
+        Some(assignment::Mover {
+            holder: holder.clone(),
+            seat,
+        })
+    });
+    store.places_through_record(open, Arc::clone(&seated));
+    seated
+}
+
+/// Group 0's mover over `zero`'s database, through `record` under `seat`.
+fn mover(zero: &Arc<PostgresStore>, record: &Scratch, seat: Arc<assignment::Seated>) -> Mover {
+    Mover::new(
+        vec![Arc::clone(zero)],
+        zero.groups(),
+        Settings {
+            switch: std::time::Duration::from_secs(2),
+            ..Default::default()
+        },
+        Arc::new(SystemClock),
+    )
+    .through_record(opener(record), seat)
+}
+
+/// R3 F1 (M2 2.3, a token per item from the record; 4.2 step 5, the target
+/// serves; DL 2026-12-20, ruling A): a range moved into group 1 through
+/// the record, its writer seated there before the move, is written by that
+/// writer -- the token it holds for the range learnt from the record's row
+/// -- and nothing says a newer writer holds it. Before, the writer compared
+/// its seat's token with the head the switch's token opened, above it: the
+/// write was refused as fenced, and its member told to step down.
+#[test]
+fn a_range_moved_into_a_group_is_written_by_its_writer_under_the_records_token_never_fenced() {
+    let (url, zero, one) = two_groups("lake-learn-in");
+    let dataset = written_by(&zero, 0, "learnin");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_learn_in_record", &dataset, 2, (0, 0));
+    seated(&one, &record, 1, "lake-1");
+    let ended = mover(&zero, &record, mover_of(&record))
+        .run(&dataset, 1, &Asked::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    let row = now(&record, &dataset);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (1, Some(0), None),
+        "the record names group 1: {row:?}"
+    );
+    one.read_owners().unwrap();
+    one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
+        .expect("group 1's writer writes the range moved into its group");
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "group 1's writer was told a newer writer holds the range"
+    );
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "written under the record's token"
+    );
+}
+
+/// R4 F1 (M2 6.1: "commits and reads go on under the tokens members hold";
+/// 4.1, a refusal per item; section 5 rule 8; T12): a range moved into
+/// group 1 through the record, its writer seated there before the move,
+/// written while the record does not answer that writer. The token it
+/// holds for the range is not learnt: that write alone is refused, to be
+/// asked again, naming the control database and the range -- never fenced,
+/// so the writer never steps down -- while another of group 1's ranges is
+/// written on; once the record answers, the range is written under the
+/// record's token. Before, the learn failed silently, the compare found the
+/// head above the writer's token, and the write was refused as fenced.
+#[test]
+fn a_range_moved_into_a_group_written_while_the_record_does_not_answer_is_refused_by_name_never_fenced(
+) {
+    let (url, zero, one) = two_groups("lake-learn-silent");
+    let dataset = written_by(&zero, 0, "learnsilent");
+    let other = written_by(&one, 1, "learnsilentother");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_learn_silent_record", &dataset, 2, (0, 0));
+    let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let open: Arc<meridian_lake::partition_moves::OpenRecord> = {
+        let (silent, record) = (Arc::clone(&silent), opener(&record));
+        Arc::new(move || {
+            if silent.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("connection refused: the record is out of reach".into());
+            }
+            record()
+        })
+    };
+    seated_through(&one, &record, 1, "lake-1", open);
+    let ended = mover(&zero, &record, mover_of(&record))
+        .run(&dataset, 1, &Asked::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    let row = now(&record, &dataset);
+    one.read_owners().unwrap();
+    silent.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000);
+    match &refused {
+        Err(meridian_lake::store::StoreError::Unavailable(words)) => assert!(
+            words.contains("control database") && words.contains(dataset.as_str()),
+            "refused naming the control database and the range: {words}"
+        ),
+        other => panic!("refused to be asked again, never fenced: {other:?}"),
+    }
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "group 1's writer was told a newer writer holds the range"
+    );
+    one.record(&other, vec![trade(&other, "w2", "BTC-USD", 30)], 3_000)
+        .expect("another of group 1's ranges is written on");
+    silent.store(false, std::sync::atomic::Ordering::SeqCst);
+    one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
+        .expect("written once the record answers");
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "written under the record's token"
+    );
+}
+
+/// R3 F1, the move home to group 0: a range of group 1's moved into group
+/// 0 through the record by group 0's mover is written by group 0's writer,
+/// the mover's own process, under the record's token -- learnt where its
+/// store opened the range -- and nothing says a newer writer holds it.
+/// Before, the mover's own process was refused as fenced by its own move,
+/// and told to step down.
+#[test]
+fn a_range_moved_home_to_group_0_is_written_by_its_writer_under_the_records_token_never_fenced() {
+    let (url, zero, one) = two_groups("lake-learn-home");
+    let dataset = written_by(&one, 1, "learnhome");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_learn_home_record", &dataset, 2, (1, 0));
+    let seat = seated(&zero, &record, 0, "lake-0");
+    let ended = mover(&zero, &record, seat)
+        .run(&dataset, 0, &Asked::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    let row = now(&record, &dataset);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (0, Some(0), None),
+        "the record names group 0: {row:?}"
+    );
+    zero.read_owners().unwrap();
+    zero.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
+        .expect("group 0's writer writes the range moved home");
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "group 0's writer was told a newer writer holds the range"
+    );
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (0, row.token.epoch, row.token.generation, "open"),
+        "written under the record's token"
+    );
+}
+
+/// R3 F2 (M2 3.3, no head brought down; I1, I3): an open under the
+/// record's token done already -- by a mover deposed meanwhile, or by the
+/// sweep of the next -- answers done and writes nothing: the head stays
+/// past its close, at what was written under the token since. Before, the
+/// second open took the head back to the close over the rows written
+/// after it.
+#[test]
+fn an_open_under_a_token_done_already_answers_done_and_never_takes_the_head_back_to_its_close() {
+    let (url, writer) = isolated("lake-open-twice");
+    assert_eq!(writer.adopt().unwrap(), 1);
+    assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
+    let dataset = unique("coinbase-1:daily");
+    let subject = unique("LCL-BTC");
+    writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "a", &subject, "2026-10-01", 1)],
+            10,
+        )
+        .unwrap();
+    let closing = writer.range_tip(&dataset).unwrap().expect("its row").head;
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap();
+    let at = Token {
+        generation: 1,
+        epoch: 41,
+    };
+    assert_eq!(
+        writer
+            .open_under(&writer, &dataset, closing, 0, None, Some(at))
+            .expect("opened"),
+        41
+    );
+    writer
+        .record(
+            &dataset,
+            vec![close(&dataset, "b", &subject, "2026-10-02", 2)],
+            20,
+        )
+        .expect("written under the token it opened at");
+    let written = writer.range_tip(&dataset).unwrap().expect("its row").head;
+    assert!(written > closing, "{written} {closing}");
+    assert_eq!(
+        writer
+            .open_under(&writer, &dataset, closing, 0, None, Some(at))
+            .expect("the same open again answers done"),
+        41
+    );
+    let tip = writer.range_tip(&dataset).unwrap().expect("its row");
+    assert_eq!(
+        (tip.head, tip.let_go, tip.epoch),
+        (written, false, 41),
+        "the head is never taken back to its close"
+    );
+}

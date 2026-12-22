@@ -47,9 +47,11 @@ pub struct Command {
     /// checkpoint 5, item 32): checked in its batch's transaction.
     pub shard: Option<meridian_changes::shard_fence::ShardStamp>,
     /// No other database of the book held a row of its account when they
-    /// were asked, before this try (the review of 2026-11-24, finding 3):
-    /// with no row where it is acted on either, it is in the partition an
-    /// account starts in.
+    /// were asked, before this try (the review of 2026-11-24, finding 3),
+    /// or the record placed it first in the partition it is acted on and
+    /// the book's row was not made (DL 2026-12-20, rows part 5 item 4,
+    /// Q1): with no row where it is acted on either, it is in that
+    /// partition, and its act makes its row there.
     pub nowhere_else: bool,
 }
 

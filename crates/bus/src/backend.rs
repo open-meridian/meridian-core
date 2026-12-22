@@ -24,6 +24,13 @@ pub enum BusError {
     #[error("the bus is shutting down")]
     ShuttingDown,
 
+    /// Whether the broker holds a subscription cannot be told now -- it is
+    /// still being made, or the connection was made again while it was
+    /// asked -- and asked again soon, it may be: not a refusal
+    /// ([`Backend::subscribed`]).
+    #[error("whether the broker holds its subscriptions is not known yet: {detail}")]
+    Unsettled { detail: String },
+
     /// Held back by the sender's own gate ([`crate::Bus::gate_sends`]): a
     /// plugin shard's sidecar whose Lease has gone its renew deadline
     /// unrenewed sends nothing but its lake record writes (review c5a M1).
@@ -1066,6 +1073,16 @@ pub trait Backend: Send + Sync {
     /// from the moment it is asked for.
     fn subscribed(&self) -> Settled<'_> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// As [`Backend::subscribed`], with what the broker refused judged
+    /// against `topic`'s subscription alone: whether a subscription the
+    /// caller watches is held, whatever became of the others. Defaulted to
+    /// [`Backend::subscribed`]: a backend that cannot tell its
+    /// subscriptions apart judges every one.
+    fn subscribed_to<'a>(&'a self, topic: &'a str) -> Settled<'a> {
+        let _ = topic;
+        self.subscribed()
     }
 
     /// Leave what `what` names, from now on (step 3d, stage T's review,
