@@ -596,7 +596,7 @@ pub fn now_ns() -> i64 {
 #[derive(Debug, Default)]
 pub struct Fence {
     /// Absent (0, 0) until adopted.
-    token: std::sync::Mutex<token::Token>,
+    token: std::sync::Mutex<Held>,
     /// A token per item where the record answered one above the seat's
     /// (M2 2.3: "the writer holds a token per item (a map)"): an item a
     /// move raised past the seat's epoch. An item not here is held at
@@ -620,12 +620,32 @@ pub struct Fence {
     stopped: std::sync::atomic::AtomicBool,
 }
 
+/// A writer's token in one store database, and the identity it was made
+/// good on there (M2 4.6): one value, so neither is ever read beside the
+/// other's successor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Held {
+    token: token::Token,
+    /// The database's identity ([`timeline::database_identity`]) as the
+    /// transaction that raised or adopted the token read it. None between a
+    /// take and its raise in this database: the writer has nothing to
+    /// present there (3.3).
+    good_on: Option<String>,
+    /// That take, while its raise here is still to commit: what a look
+    /// raises, under the member and the reason it was taken with.
+    awaiting: Option<TookOver>,
+}
+
 impl Fence {
     pub const fn new() -> Self {
         Self {
-            token: std::sync::Mutex::new(token::Token {
-                generation: 0,
-                epoch: 0,
+            token: std::sync::Mutex::new(Held {
+                token: token::Token {
+                    generation: 0,
+                    epoch: 0,
+                },
+                good_on: None,
+                awaiting: None,
             }),
             items: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             unserved: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -634,7 +654,7 @@ impl Fence {
         }
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, token::Token> {
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
         self.token.lock().unwrap_or_else(|held| held.into_inner())
     }
 
@@ -656,24 +676,116 @@ impl Fence {
 
     /// The epoch adopted; 0 if none yet.
     pub fn epoch(&self) -> u64 {
-        self.held().epoch
+        self.held().token.epoch
     }
 
     /// The token adopted, both parts; absent (0, 0) if none yet.
     pub fn token(&self) -> token::Token {
-        *self.held()
+        self.held().token
     }
 
     /// Adopt `epoch` at the generation held: a store whose heads carry no
     /// generation (the in-memory stores), and a sole member's own raise.
     pub fn adopt(&self, epoch: u64) {
-        self.held().epoch = epoch;
+        self.held().token.epoch = epoch;
     }
 
     /// Adopt `token`, both parts: what a writer does at start, from its
-    /// head, and after it takes over, from the record's answer.
+    /// head, and after it takes over, from the record's answer. No identity
+    /// with it: a store whose commits compare one adopts by
+    /// [`Fence::adopt_raised`] and [`Fence::adopt_once_on`].
     pub fn adopt_token(&self, token: token::Token) {
-        *self.held() = token;
+        *self.held() = Held {
+            token,
+            ..Held::default()
+        };
+    }
+
+    /// The record's answer to a take, held before its raise in this
+    /// database (M2 3.3, 4.6): its tokens, and no identity, so every commit
+    /// is refused there until the raise commits. Nothing where the take
+    /// names no token, or one no higher than the token held: a take raised
+    /// here already, or one a later take passed.
+    pub fn hold_taken(&self, by: &TookOver) {
+        let Some(token) = by.token else {
+            return;
+        };
+        {
+            let mut held = self.held();
+            if token <= held.token {
+                return;
+            }
+            *held = Held {
+                token,
+                good_on: None,
+                awaiting: Some(by.clone()),
+            };
+        }
+        self.name_items(by);
+    }
+
+    /// The take still to be raised in this database, for `group`'s look to
+    /// raise ([`timeline::Look::Raise`]): its items as the writer holds
+    /// them now, one learnt since ([`Fence::learn`]) at the token and the
+    /// database the record answered then.
+    pub fn awaiting(&self, group: u32) -> TookOver {
+        let held = self.held().clone();
+        let mut by = held.awaiting.unwrap_or_else(|| TookOver {
+            member: member().to_string(),
+            token: Some(held.token),
+            ..TookOver::unnamed(groups::ASSIGNED)
+        });
+        let items = self.items().clone();
+        let placed = self.placed();
+        for (item, token) in items {
+            let assigned = assignment::Assigned {
+                writer_group: group,
+                database: placed.get(&item).copied(),
+                moving_to: None,
+                token,
+            };
+            match by.items.iter_mut().find(|held| held.item == item) {
+                Some(held) => held.assigned = assigned,
+                None => by.items.push(assignment::ItemToken { item, assigned }),
+            }
+        }
+        by
+    }
+
+    /// Adopt what a take's raise committed in this database: `token`, made
+    /// good on `identity`, both as the raise answered them, and the take's
+    /// items ([`Fence::adopt_taken`]).
+    pub fn adopt_raised(&self, by: &TookOver, token: token::Token, identity: String) {
+        *self.held() = Held {
+            token,
+            good_on: Some(identity),
+            awaiting: None,
+        };
+        self.adopt_taken(by);
+    }
+
+    /// What this writer presents for `item` in this database: its token for
+    /// it ([`Fence::token_of`]) and the identity its tokens there were made
+    /// good on, read as one. A commit compares both, and writes this token
+    /// and no other read of it: a take answered meanwhile is not raised here
+    /// yet.
+    pub fn presented(&self, item: &str) -> (token::Token, Option<String>) {
+        let held = self.held().clone();
+        (self.at_least(held.token, item), held.good_on)
+    }
+
+    /// The seat's token and the identity it was made good on here, for a
+    /// look ([`timeline::look`]).
+    pub fn pair(&self) -> (token::Token, Option<String>) {
+        let held = self.held().clone();
+        (held.token, held.good_on)
+    }
+
+    /// This writer's token made good on `identity` and not what its raise
+    /// read: what a failover leaves it holding (tests).
+    #[doc(hidden)]
+    pub fn known_by(&self, identity: &str) {
+        self.held().good_on = Some(identity.to_string());
     }
 
     fn items(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, token::Token>> {
@@ -687,10 +799,20 @@ impl Fence {
         let Some(seat) = by.token else {
             return;
         };
-        let mut items = self.items();
-        items.clear();
         // A take whose raise committed here serves every item it raised.
         self.unserved().clear();
+        self.name_items(by);
+        self.held().token = seat;
+    }
+
+    /// Each item of `by`'s take: its token where it is above the seat's, and
+    /// the database the record names for it, replacing those held before.
+    fn name_items(&self, by: &TookOver) {
+        let Some(seat) = by.token else {
+            return;
+        };
+        let mut items = self.items();
+        items.clear();
         let mut placed = self.placed();
         placed.clear();
         for held in &by.items {
@@ -701,7 +823,6 @@ impl Fence {
                 placed.insert(held.item.clone(), database);
             }
         }
-        *self.held() = seat;
     }
 
     fn placed(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, u32>> {
@@ -754,7 +875,11 @@ impl Fence {
     /// The token this writer holds for `item`: the record's answer for it
     /// where one above the seat's was adopted, the seat's otherwise.
     pub fn token_of(&self, item: &str) -> token::Token {
-        let seat = self.token();
+        self.at_least(self.token(), item)
+    }
+
+    /// The token held for `item` where it is above `seat`, else `seat`.
+    fn at_least(&self, seat: token::Token, item: &str) -> token::Token {
         self.items()
             .get(item)
             .copied()
@@ -813,6 +938,16 @@ impl Fence {
         self.compare_held(mine, head)
     }
 
+    /// [`Fence::compare_item`] with the token a commit read once, beside
+    /// the identity it was made good on ([`Fence::presented`]).
+    pub fn compare_presented(
+        &self,
+        presented: token::Token,
+        head: token::Token,
+    ) -> Result<Admitted, Fenced> {
+        self.compare_held(presented, head)
+    }
+
     /// Adopt `token`, which this writer raised in the transaction `commit`
     /// commits, before that commit can be read; where it fails, the token
     /// held before is kept (PR CI 44283011761). A commit of this writer's
@@ -825,11 +960,44 @@ impl Fence {
         token: token::Token,
         commit: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
-        let before = std::mem::replace(&mut *self.held(), token);
+        self.hold_committing(
+            Held {
+                token,
+                ..Held::default()
+            },
+            commit,
+        )
+    }
+
+    /// [`Fence::adopt_committing`] for a look's raise of `token`, read on
+    /// `identity` in the transaction `commit` commits: the two adopted as
+    /// one, or neither.
+    pub fn adopt_committing_on<T, E>(
+        &self,
+        token: token::Token,
+        identity: String,
+        commit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.hold_committing(
+            Held {
+                token,
+                good_on: Some(identity),
+                awaiting: None,
+            },
+            commit,
+        )
+    }
+
+    fn hold_committing<T, E>(
+        &self,
+        raised: Held,
+        commit: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let before = std::mem::replace(&mut *self.held(), raised.clone());
         let committed = commit();
         if committed.is_err() {
             let mut held = self.held();
-            if *held == token {
+            if *held == raised {
                 *held = before;
             }
         }
@@ -839,24 +1007,39 @@ impl Fence {
     /// Adopt `epoch` where nothing was adopted yet, and answer the epoch
     /// held ([`Fence::adopt_once_token`] at the generation held).
     pub fn adopt_once(&self, epoch: u64) -> u64 {
-        let generation = self.held().generation;
+        let generation = self.token().generation;
         self.adopt_once_token(token::Token { generation, epoch })
             .epoch
     }
 
     /// Adopt `token` where nothing was adopted yet, and answer the one held.
     pub fn adopt_once_token(&self, token: token::Token) -> token::Token {
+        self.adopt_once_held(token, None)
+    }
+
+    /// [`Fence::adopt_once_token`], for a token this writer's group's row
+    /// keeps as made good on `identity`, the database's now (M2 4.6, "a
+    /// start").
+    pub fn adopt_once_on(&self, token: token::Token, identity: String) -> token::Token {
+        self.adopt_once_held(token, Some(identity))
+    }
+
+    fn adopt_once_held(&self, token: token::Token, good_on: Option<String>) -> token::Token {
         let mut held = self.held();
-        if held.epoch == 0 {
-            *held = token;
+        if held.token.epoch == 0 {
+            *held = Held {
+                token,
+                good_on,
+                awaiting: None,
+            };
         }
-        *held
+        held.token
     }
 
     /// [`Fence::compare_token`] against a head that holds only an epoch, at
     /// the generation this writer holds: the in-memory stores'.
     pub fn compare(&self, head_epoch: u64) -> Result<Admitted, Fenced> {
-        let generation = self.held().generation;
+        let generation = self.token().generation;
         self.compare_token(token::Token {
             generation,
             epoch: head_epoch,
