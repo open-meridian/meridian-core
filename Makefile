@@ -1,6 +1,12 @@
 SHELL := /bin/bash
 PY     := python3
 
+# git sets these for a hook, and from a linked worktree GIT_DIR is absolute:
+# a target's own `git init` or `git commit`, a self-test's in its temporary
+# directory, would then be the pushing repository's (2026-12-21). No target
+# needs them: each runs in the tree, where git finds the same repository.
+unexport GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
 RUST_VERSION := 1.90
 COMPOSE := docker compose
 # The gate's suites that start a database, use it and throw it away start it
