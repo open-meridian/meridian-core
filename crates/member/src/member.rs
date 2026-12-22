@@ -1730,8 +1730,10 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
 /// F4). Every other refusal ends it as before, its lease given back
 /// ([`given_back_where_refused`]); a take that did not reach its store's
 /// database or the record ends it keeping its lease. None where `told` --
-/// to stop -- says so while it waits: it holds no lease then. Blocking:
-/// for a caller off the runtime's threads (`block_in_place`).
+/// to stop -- says so before it is seated: it holds no lease then, one it
+/// still held given up as on any planned stop ([`release_on_stop`]; ruled
+/// 2026-11-15). Blocking: for a caller off the runtime's threads
+/// (`block_in_place`).
 pub(crate) fn seated_holding_its_lease<L: Leases>(
     elector: &tokio::sync::Mutex<Elector<L>>,
     component: &'static str,
@@ -1744,7 +1746,7 @@ pub(crate) fn seated_holding_its_lease<L: Leases>(
     // (`block_in_place`).
     let runtime = tokio::runtime::Handle::current();
     let mut given_back = false;
-    crate::wait_within_unless(
+    let seated = crate::wait_within_unless(
         &format!("{component}'s seat in the ownership record"),
         None,
         crate::WAIT_AGAIN_AFTER,
@@ -1788,7 +1790,11 @@ pub(crate) fn seated_holding_its_lease<L: Leases>(
             given_back = true;
             Err(crate::Wait::NotYet(not.words))
         },
-    )
+    )?;
+    if seated.is_none() && !given_back {
+        runtime.block_on(release_on_stop(elector, component));
+    }
+    Ok(seated)
 }
 
 /// A writer's lease given up on a planned stop ([`Holding::release`]): read
