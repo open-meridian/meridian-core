@@ -150,6 +150,81 @@ async fn the_targets_next_write_after_a_move_between_writer_groups_is_accepted_n
     blocking(move || drop(h));
 }
 
+/// `h`'s record's item reads made to fail, or to answer again: what a
+/// control database out of reach leaves a member reading an item's row.
+fn item_reads_fail(h: &TwoDatabases, fail: bool) {
+    let (from, to) = if fail {
+        ("ownership_item_now", "ownership_item_now_away")
+    } else {
+        ("ownership_item_now_away", "ownership_item_now")
+    };
+    let mut admin = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+    admin
+        .batch_execute(&format!("ALTER FUNCTION {from}(text, text) RENAME TO {to}"))
+        .unwrap();
+}
+
+/// R4 F1 (M2 6.1: "commits and reads go on under the tokens members hold";
+/// 4.1, a refusal per item; section 5 rule 8; T12): a partition moved into
+/// group 1 and opened there by its writer's seat in another process, written
+/// at group 1's member while the record's item rows cannot be read. The
+/// token it holds for the partition is not learnt: that write alone is
+/// refused, to be asked again, naming the control database and the
+/// partition -- never fenced, so the member never steps down -- and once
+/// the record answers it is written under the record's token. Before, the
+/// read failed silently, the head decided, and the write was refused as
+/// fenced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_into_a_group_written_while_the_record_does_not_answer_is_refused_by_name_never_fenced(
+) {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 7);
+    let accounts = accounts_in("ACC-R4-SILENT", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Opened under the record's token by group 1's seat in another
+    // process: this member holds its seat's token for it alone.
+    let urls = [h.urls[0].to_string(), h.urls[1].to_string()];
+    let record = h.record.to_string();
+    blocking(|| opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition));
+    blocking(|| h.one.1.database(1).read_owner(&partition)).unwrap();
+    blocking(|| item_reads_fail(&h, true));
+    let act = |key: &'static str| {
+        let (one, account) = (h.one.1.clone(), accounts[0].clone());
+        blocking(move || {
+            let mut decided = false;
+            let acted = Store::act(
+                one.as_ref(),
+                &account,
+                "",
+                key,
+                key.as_bytes(),
+                &mut |_, _| {
+                    decided = true;
+                    Err(StoreError::Invalid("decided".into()))
+                },
+            );
+            (decided, acted.map(|_| ()))
+        })
+    };
+    let (decided, acted) = act("r4-silent-1");
+    assert!(!decided, "never decided while its token is not learnt");
+    match &acted {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains("control database") && words.contains(partition.as_str()),
+            "refused naming the control database and the partition: {words}"
+        ),
+        other => panic!("refused to be asked again, never fenced: {other:?}"),
+    }
+    assert!(!meridian_changes::fenced_seen(), "no writer fenced");
+    blocking(|| item_reads_fail(&h, false));
+    let (decided, _) = act("r4-silent-2");
+    assert!(decided, "decided once the record answers");
+    assert!(!meridian_changes::fenced_seen(), "no writer fenced");
+    blocking(move || drop(h));
+}
+
 /// The target group's writer serves a partition moved into its group: it
 /// learns the item's token from the record's row and opens the head there
 /// under it, served on its own store; the mover, group 0's, never opens at

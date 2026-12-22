@@ -2783,16 +2783,21 @@ impl PostgresStore {
                 // learnt, and a head let go opened by this writer from the
                 // record before the batch. Open naming another group, the
                 // head let go: not the owner, naming the row's group. Any
-                // other row -- moving, none, not read -- leaves the head to
-                // decide as before.
+                // other row -- moving, or none -- leaves the head to decide
+                // as before. Not read, this partition's batch alone is
+                // refused, to be asked again, naming the control database:
+                // never compared, so never fenced (M2 6.1; rule 8; T12).
                 let let_go = held.get::<_, &str>(5) == meridian_changes::moves::LET_GO;
                 let above = meridian_changes::token::Token {
                     generation: u32::try_from(held.get::<_, i32>(4)).unwrap_or_default(),
                     epoch: held.get::<_, i64>(1) as u64,
                 } > self.fence.token_of(partition);
                 if (let_go || above) && self.looks_up_in_record() {
-                    if let Some(row) = self.row_in_record(partition) {
-                        if self.mine_to_learn(&row) {
+                    if let Some(row) = self.row_in_record(partition).map_err(Unbatched::Whole)? {
+                        if self
+                            .mine_to_learn(partition, &row)
+                            .map_err(Unbatched::Whole)?
+                        {
                             self.fence.learn(partition, row.token, row.database);
                             self.groups.assign(partition, Some(row.writer_group));
                             if let_go {

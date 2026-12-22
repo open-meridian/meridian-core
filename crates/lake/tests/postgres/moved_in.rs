@@ -52,14 +52,25 @@ fn seated(
     group: u32,
     holder: &str,
 ) -> Arc<assignment::Seated> {
-    let open = opener(record);
+    seated_through(store, record, group, holder, opener(record))
+}
+
+/// [`seated`], the store placing and learning through `open`.
+fn seated_through(
+    store: &PostgresStore,
+    record: &Scratch,
+    group: u32,
+    holder: &str,
+    open: Arc<meridian_lake::partition_moves::OpenRecord>,
+) -> Arc<assignment::Seated> {
     let seat = Seat {
         store: "lake".into(),
         writer_group: group,
         writer_groups: 2,
     };
     let taken =
-        meridian_changes::seat::take_items(&*open, &seat, holder, "a test's writer").unwrap();
+        meridian_changes::seat::take_items(&*opener(record), &seat, holder, "a test's writer")
+            .unwrap();
     Store::take_over(
         store,
         &meridian_changes::TookOver {
@@ -128,6 +139,67 @@ fn a_range_moved_into_a_group_is_written_by_its_writer_under_the_records_token_n
         !meridian_changes::fenced_seen(),
         "group 1's writer was told a newer writer holds the range"
     );
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "written under the record's token"
+    );
+}
+
+/// R4 F1 (M2 6.1: "commits and reads go on under the tokens members hold";
+/// 4.1, a refusal per item; section 5 rule 8; T12): a range moved into
+/// group 1 through the record, its writer seated there before the move,
+/// written while the record does not answer that writer. The token it
+/// holds for the range is not learnt: that write alone is refused, to be
+/// asked again, naming the control database and the range -- never fenced,
+/// so the writer never steps down -- while another of group 1's ranges is
+/// written on; once the record answers, the range is written under the
+/// record's token. Before, the learn failed silently, the compare found the
+/// head above the writer's token, and the write was refused as fenced.
+#[test]
+fn a_range_moved_into_a_group_written_while_the_record_does_not_answer_is_refused_by_name_never_fenced(
+) {
+    let (url, zero, one) = two_groups("lake-learn-silent");
+    let dataset = written_by(&zero, 0, "learnsilent");
+    let other = written_by(&one, 1, "learnsilentother");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_learn_silent_record", &dataset, 2, (0, 0));
+    let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let open: Arc<meridian_lake::partition_moves::OpenRecord> = {
+        let (silent, record) = (Arc::clone(&silent), opener(&record));
+        Arc::new(move || {
+            if silent.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("connection refused: the record is out of reach".into());
+            }
+            record()
+        })
+    };
+    seated_through(&one, &record, 1, "lake-1", open);
+    let ended = mover(&zero, &record, mover_of(&record))
+        .run(&dataset, 1, &Asked::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    let row = now(&record, &dataset);
+    one.read_owners().unwrap();
+    silent.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000);
+    match &refused {
+        Err(meridian_lake::store::StoreError::Unavailable(words)) => assert!(
+            words.contains("control database") && words.contains(dataset.as_str()),
+            "refused naming the control database and the range: {words}"
+        ),
+        other => panic!("refused to be asked again, never fenced: {other:?}"),
+    }
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "group 1's writer was told a newer writer holds the range"
+    );
+    one.record(&other, vec![trade(&other, "w2", "BTC-USD", 30)], 3_000)
+        .expect("another of group 1's ranges is written on");
+    silent.store(false, std::sync::atomic::Ordering::SeqCst);
+    one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
+        .expect("written once the record answers");
     let (group, epoch, generation, state) = range_row(&url, &dataset);
     assert_eq!(
         (group, epoch as u64, generation as u32, state.as_str()),

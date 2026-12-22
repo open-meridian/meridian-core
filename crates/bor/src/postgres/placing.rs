@@ -352,18 +352,22 @@ impl PostgresStore {
     /// `partition`'s row in the record, read where this store's writer
     /// finds its head let go or held above its token (M2 4.2 step 5; 7.1:
     /// the refreshed map is the learn; DL 2026-12-20, ruling A). None where
-    /// no record is wired, it holds no row of it, or it does not answer:
-    /// nothing is learnt, and the head decides as before.
-    pub(crate) fn row_in_record(&self, partition: &str) -> Option<Assigned> {
-        let placing = self.placing.get()?;
-        let mut client = (placing.open)().ok()?;
+    /// no record is wired or it holds no row of it: nothing is learnt, and
+    /// the head decides as before. A record that does not answer refuses
+    /// that item's act alone, to be asked again, naming the control
+    /// database and the partition: never compared, so never fenced, and its
+    /// writer never steps down (M2 6.1; 4.1; section 5 rule 8; T12).
+    pub(crate) fn row_in_record(&self, partition: &str) -> Result<Option<Assigned>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let mut client = (placing.open)().map_err(|failed| unlearnt(partition, silent(&failed)))?;
         let item = meridian_changes::assignment::Item {
             store: "bor".into(),
             item: partition.into(),
         };
         meridian_changes::assignment::now(&mut client, &item)
-            .ok()
-            .flatten()
+            .map_err(|failed| unlearnt(partition, failed))
     }
 
     /// Whether `row`, read just before, is this writer's to learn: open,
@@ -373,32 +377,31 @@ impl PostgresStore {
     /// seat.epoch)` (M2 2.3): read before a later take of the seat, it is
     /// this seat's or a move's; read after one, the seat read after it
     /// names the later take, and a writer deposed never learns its
-    /// successor's token.
-    pub(crate) fn mine_to_learn(&self, row: &Assigned) -> bool {
+    /// successor's token. A seat that cannot be read refuses as
+    /// [`Self::row_in_record`] does.
+    pub(crate) fn mine_to_learn(&self, partition: &str, row: &Assigned) -> Result<bool> {
         if row.moving_to.is_some()
             || row.writer_group != self.groups.mine()
             || row.database != Some(self.database_number())
         {
-            return false;
+            return Ok(false);
         }
         let Some(placing) = self.placing.get() else {
-            return false;
+            return Ok(false);
         };
         let Some(held) = (placing.seated)() else {
-            return false;
+            return Ok(false);
         };
         let seat = meridian_changes::seat::Seat {
             store: "bor".into(),
             writer_group: self.groups.mine(),
             writer_groups: self.groups.count(),
         };
-        let Ok(mut client) = (placing.open)() else {
-            return false;
-        };
-        meridian_changes::seat::now(&mut client, &seat).is_ok_and(|now| {
-            now.holder.as_deref() == Some(held.holder.as_str())
-                && (now.generation, now.epoch) == (held.seat.generation, held.seat.epoch)
-        })
+        let mut client = (placing.open)().map_err(|failed| unlearnt(partition, silent(&failed)))?;
+        let now = meridian_changes::seat::now(&mut client, &seat)
+            .map_err(|failed| unlearnt(partition, silent_where_cancelled(failed)))?;
+        Ok(now.holder.as_deref() == Some(held.holder.as_str())
+            && (now.generation, now.epoch) == (held.seat.generation, held.seat.epoch))
     }
 
     /// `partition` moved into this writer's group, opened here by this
@@ -461,10 +464,10 @@ impl PostgresStore {
     /// and its head opened ([`Self::open_moved_in`]). Its epoch; none where
     /// the record is not wired, or its row is not this writer's to open.
     pub fn open_from_record(&self, partition: &str) -> Result<Option<u64>> {
-        let Some(row) = self.row_in_record(partition) else {
+        let Some(row) = self.row_in_record(partition)? else {
             return Ok(None);
         };
-        if !self.mine_to_learn(&row) {
+        if !self.mine_to_learn(partition, &row)? {
             return Ok(None);
         }
         self.fence.learn(partition, row.token, row.database);
@@ -516,6 +519,16 @@ impl PostgresStore {
         tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
         Err(StoreError::Unavailable(words))
     }
+}
+
+/// `partition`'s token not learnt, its row or its seat in the record not
+/// read (`words`): refused to be asked again, naming the control database
+/// and the partition (M2 6.1; section 5 rule 8).
+fn unlearnt(partition: &str, words: String) -> StoreError {
+    StoreError::Unavailable(format!(
+        "partition {partition}'s token is not learnt: the control database's row of it cannot \
+         be read ({words}): ask again"
+    ))
 }
 
 /// `account_id` held for the book's own open of it, where the record

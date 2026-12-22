@@ -943,10 +943,11 @@ impl PostgresStore {
         // Held above this writer's token for it: a range moved into its
         // group, opened under the switch's token. Learnt from the record's
         // row where it names this writer (M2 2.3, 4.2 step 5; DL
-        // 2026-12-20, ruling A), then compared.
+        // 2026-12-20, ruling A), then compared; a record that does not
+        // answer refuses this item's write alone, never compared (6.1).
         let head = meridian_changes::captured::stored(generation, held);
         if key != meridian_changes::CONTROL && head > self.fence.token_of(key) {
-            self.learn_from_record(key);
+            self.learn_from_record(key)?;
         }
         // This writer's token for this item (M2 2.3: a token per item).
         match self.fence.compare_item(key, head)? {
