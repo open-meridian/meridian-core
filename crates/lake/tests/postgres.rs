@@ -16794,3 +16794,6 @@ mod seats;
 
 #[path = "postgres/seed.rs"]
 mod seed;
+
+#[path = "postgres/split.rs"]
+mod split;

@@ -28,6 +28,11 @@
 //! item and no other's (DL 2026-12-20, "CONSENSUS: rows 4d L9"). Each
 //! refuses a stale expectation by name, and an answer not known is read
 //! back before anything else (2.3). The lake's mover and writer call them.
+//!
+//! A range its store split is split here after, by one more
+//! ([`Change::Split`], through `ownership_split_item`, configuration
+//! migration 0045; DL 2026-12-22): the parent's row deleted and its two
+//! children's made at its epoch, won only by the holder of its group's seat.
 
 use crate::generation::{end, said, session, Session};
 use crate::token::Token;
@@ -306,6 +311,9 @@ pub const MOVE_REFUSED: &str = "item move refused:";
 /// Every refusal of an item's assignment begins with this.
 pub const ASSIGN_REFUSED: &str = "item assignment refused:";
 
+/// Every refusal of an item's split begins with this.
+pub const SPLIT_REFUSED: &str = "item split refused:";
+
 /// A seat's holder and the token it holds the seat under, as its take
 /// answered it: the mover (M2 4.2), the member holding its store's group-0
 /// seat, for a move; the writer of the group a new item's row names, at
@@ -357,6 +365,13 @@ pub enum Change {
     /// 10.7: the item's row inserted, refused where it exists; won only by
     /// the holder of `writer_group`'s seat.
     Assign { writer_group: u32, database: u32 },
+    /// The item, split by its store already, split in the record: its row
+    /// deleted and one made for each of its `children`, at its epoch; won
+    /// only by the holder of its group's seat. No epoch is minted.
+    Split {
+        read: Assigned,
+        children: [String; 2],
+    },
 }
 
 impl Change {
@@ -367,6 +382,15 @@ impl Change {
             Self::Switch { .. } => "ownership_move_switch",
             Self::Abort { .. } => "ownership_move_abort",
             Self::Assign { .. } => "ownership_assign_item",
+            Self::Split { .. } => "ownership_split_item",
+        }
+    }
+
+    /// The configuration migration that made it.
+    fn migration(&self) -> &'static str {
+        match self {
+            Self::Split { .. } => "0045",
+            _ => "0043",
         }
     }
 
@@ -374,6 +398,7 @@ impl Change {
     fn refused(&self) -> &'static str {
         match self {
             Self::Assign { .. } => ASSIGN_REFUSED,
+            Self::Split { .. } => SPLIT_REFUSED,
             _ => MOVE_REFUSED,
         }
     }
@@ -387,8 +412,8 @@ pub enum Set {
     /// Refused, and nothing written: its words.
     Refused(String),
     /// Not made, and known not made: the login lacks a right the call
-    /// needs, or the record has no such function (configuration migration
-    /// 0043 not applied). Nothing written.
+    /// needs, or the record has no such function (its configuration
+    /// migration not applied). Nothing written.
     NotMade(String),
     /// Not known whether it landed: read back before anything else.
     NotKnown(String),
@@ -518,6 +543,24 @@ pub fn call(
                 &mover_epoch,
             ],
         ),
+        Change::Split { read, children } => {
+            let (group, database, epoch, ..) = expected(read);
+            client.query_one(
+                "SELECT generation, epoch
+                   FROM ownership_split_item($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                &[
+                    &item.store,
+                    &item.item,
+                    &group,
+                    &database,
+                    &epoch,
+                    &children.as_slice(),
+                    &mover.holder,
+                    &mover_generation,
+                    &mover_epoch,
+                ],
+            )
+        }
     };
     match answered {
         Ok(row) => match row
@@ -549,8 +592,9 @@ pub fn call(
             // A record without the function: nothing ran, known.
             Some(db) if db.code() == &postgres::error::SqlState::UNDEFINED_FUNCTION => {
                 Set::NotMade(format!(
-                    "{called}: the record has no {} (configuration migration 0043): {}",
+                    "{called}: the record has no {} (configuration migration {}): {}",
                     change.function(),
+                    change.migration(),
                     db.message()
                 ))
             }
@@ -575,7 +619,26 @@ pub fn landed(
     if let Some(lost) = lost {
         end(client, lost)?;
     }
-    let Some(after) = now(client, item)? else {
+    let after = now(client, item)?;
+    if let Change::Split { children, .. } = change {
+        // Only a split deletes an item's row.
+        if after.is_some() {
+            return Ok(None);
+        }
+        let mut token = None;
+        for child in children {
+            let child = Item {
+                store: item.store.clone(),
+                item: child.clone(),
+            };
+            match now(client, &child)? {
+                Some(held) => token = Some(held.token),
+                None => return Ok(None),
+            }
+        }
+        return Ok(token);
+    }
+    let Some(after) = after else {
         return Ok(None);
     };
     let landed = match change {
@@ -600,6 +663,7 @@ pub fn landed(
             writer_group,
             database,
         } => after.writer_group == *writer_group && after.database == Some(*database),
+        Change::Split { .. } => false,
     };
     Ok(landed.then_some(after.token))
 }

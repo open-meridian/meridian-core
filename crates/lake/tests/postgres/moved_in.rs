@@ -13,7 +13,7 @@ use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
 
 /// One lake database and two writer groups, each its own store, adopted
 /// there: the database and group 0's and group 1's stores.
-fn two_groups(tag: &str) -> (Scratch, Arc<PostgresStore>, Arc<PostgresStore>) {
+pub(super) fn two_groups(tag: &str) -> (Scratch, Arc<PostgresStore>, Arc<PostgresStore>) {
     let (url, migrated) = isolated(tag);
     drop(migrated);
     let member = |group: u32| {
@@ -31,7 +31,7 @@ fn two_groups(tag: &str) -> (Scratch, Arc<PostgresStore>, Arc<PostgresStore>) {
 
 /// A dataset whose rendezvous owner over two groups is `group`, written
 /// once by `writer`.
-fn written_by(writer: &PostgresStore, group: u32, tag: &str) -> String {
+pub(super) fn written_by(writer: &PostgresStore, group: u32, tag: &str) -> String {
     let dataset = (0..)
         .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
         .find(|dataset| meridian_changes::groups::owner(dataset, 2) == group)
@@ -95,7 +95,11 @@ fn seated_through(
 }
 
 /// Group 0's mover over `zero`'s database, through `record` under `seat`.
-fn mover(zero: &Arc<PostgresStore>, record: &Scratch, seat: Arc<assignment::Seated>) -> Mover {
+pub(super) fn mover(
+    zero: &Arc<PostgresStore>,
+    record: &Scratch,
+    seat: Arc<assignment::Seated>,
+) -> Mover {
     Mover::new(
         vec![Arc::clone(zero)],
         zero.groups(),

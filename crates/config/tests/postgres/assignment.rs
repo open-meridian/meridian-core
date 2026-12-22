@@ -462,7 +462,7 @@ fn every_seed_refusal_says_what_the_operator_does_next() {
 /// A record of `store` at two writer groups, seat 0 seeded at epoch 4 and
 /// seat 1 at 9, seat 0 taken by `<store>-0`: the mover. The book's P1 in
 /// group 0, database 0, at epoch 3, and P2 there at 5.
-fn movable(tag: &str, store: &str) -> (Scratch, PostgresStore, Mover) {
+pub(super) fn movable(tag: &str, store: &str) -> (Scratch, PostgresStore, Mover) {
     let (url, kept) = store_at(tag);
     let mut record = client(&url);
     seed(&mut record, store, 2, 0, 4).unwrap();
@@ -483,7 +483,7 @@ fn movable(tag: &str, store: &str) -> (Scratch, PostgresStore, Mover) {
 
 /// `writer_group`'s seat of `store` (two groups) taken by `holder`, as
 /// the record holds it now: the holder and its token.
-fn holder_of_seat(
+pub(super) fn holder_of_seat(
     record: &mut postgres::Client,
     store: &str,
     writer_group: i32,
@@ -516,7 +516,7 @@ fn holder_of_seat(
     }
 }
 
-fn opener(url: &Scratch) -> impl Fn() -> Result<postgres::Client, String> + '_ {
+pub(super) fn opener(url: &Scratch) -> impl Fn() -> Result<postgres::Client, String> + '_ {
     move || postgres::Client::connect(url, postgres::NoTls).map_err(|failed| failed.to_string())
 }
 
