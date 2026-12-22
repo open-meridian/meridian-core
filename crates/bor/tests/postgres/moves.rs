@@ -1013,7 +1013,6 @@ fn a_partition_moved_away_and_back_between_databases_opens_at_home() {
 /// account go, then a move back, opens; what was written while away is
 /// read once it is back, never the stale copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-#[ignore = "T9 F1 for an account: placed in v32 rows part 4e (MoveAccount through the record)"]
 async fn a_move_back_over_a_row_not_let_go_opens() {
     let h = blocking(two_databases);
     let (home, away) = (partition_of(0, 1), partition_of(1, 1));
