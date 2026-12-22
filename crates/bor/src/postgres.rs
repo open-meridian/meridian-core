@@ -2787,7 +2787,9 @@ impl PostgresStore {
                 // this database, this member's seat still its own: its token
                 // learnt, and a head let go opened by this writer from the
                 // record before the batch. Open naming another group, the
-                // head let go: not the owner, naming the row's group. Any
+                // head let go: not the owner, naming the row's group. Open
+                // naming this group in another database, the head let go:
+                // learnt, and routed there by its book (R5 F3). Any
                 // other row -- moving, or none -- leaves the head to decide
                 // as before. Not read, this partition's batch alone is
                 // refused, to be asked again, naming the control database:
@@ -2808,6 +2810,15 @@ impl PostgresStore {
                             if let_go {
                                 return Err(Unbatched::Opens(row));
                             }
+                        } else if let_go
+                            && self
+                                .learnt_elsewhere(partition, &row)
+                                .map_err(Unbatched::Whole)?
+                        {
+                            return Err(Unbatched::Whole(StoreError::NotOwned {
+                                partition: partition.to_string(),
+                                group: row.writer_group,
+                            }));
                         } else if let_go
                             && row.moving_to.is_none()
                             && row.writer_group != self.groups.mine()
