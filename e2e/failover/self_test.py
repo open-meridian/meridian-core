@@ -31,6 +31,7 @@ import socket
 import sqlite3
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -1207,13 +1208,15 @@ class Recorded:
     SQLite: each log whole, its commits at epochs a takeover recorded. The
     record is PR CI 50963125803's (reconfigure, two writer groups): the
     book's two seats taken at 94 and 95, then P0 moved to group 1, its
-    switch minting 96, and group 1's seat taken again at 100."""
+    switch minting 96, and group 1's seat taken again at 100. `closes` is
+    where the members' logs say each move closed."""
 
     LOGS = {"config": "config_change", "street": "street_change", "instrument": "instrument_change"}
 
     def __init__(self):
         self.db = sqlite3.connect(":memory:")
         self.asked, self.printed, self.record = [], [], True
+        self.closes = {("bor", "P0", 96): 5}
         for table in self.LOGS.values():
             self.db.execute(f"create table {table} (partition text, sequence integer, epoch integer)")
         for store in (*self.LOGS, "lake", "book"):
@@ -1288,6 +1291,7 @@ class Recorded:
         said = Checks()
         with mock.patch.object(run, "psql", self.psql), mock.patch.object(run, "properties_broken", lambda _: None), \
                 mock.patch.object(run, "takeovers_then_seats", lambda: ({}, None)), \
+                mock.patch.object(run, "closes_said", lambda: self.closes), \
                 mock.patch("builtins.print", lambda line, **_: self.printed.append(line)):
             run.properties(said, "two groups rolled")
         (ok, what), = said.said
@@ -1315,6 +1319,7 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.kept.priced(self.HALF, 92, 2, after=10)
         self.kept.priced(self.OTHER, 92, 4, after=10)
         self.kept.moved(f"lake/{self.HALF}", "1/0@0", "0/0", 97)
+        self.kept.closes["lake", self.HALF, 97] = 12
 
     def test_its_own_partitions_commits_hold_and_are_said(self):
         self.kept.wrote("P0", 96, 12)
@@ -1322,6 +1327,30 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.assertEqual(self.kept.broken(), "")
         self.assertEqual(self.kept.printed, ["      properties after two groups rolled: book's commits at a move's token: "
                                              "12 on P0 at epoch 96, given to bor's P0"])
+
+    def test_a_commit_at_it_at_or_below_the_moves_close_is_a_fault(self):
+        """P0 closed at 5: the source's last entry, its place taken at the
+        move's token, leaves a log whole and in epoch order."""
+        for at in (5, 4):
+            self.kept = Recorded()
+            self.kept.wrote("P0", 96, 12)
+            self.kept.db.execute("update book_entry set epoch = 96 where partition = 'P0' and first_sequence >= ?", (at,))
+            self.assertEqual(self.kept.broken(), f"book: P0 has a commit at sequence {at} at epoch 96, the token a move "
+                                                 f"gave bor's P0, which closed at 5")
+
+    def test_a_ranges_commit_at_it_at_the_close_is_a_fault(self):
+        self.ranged()
+        self.kept.priced(self.HALF, 97, 5)
+        self.kept.db.execute("update lake_row set epoch = 97 where partition = ? and sequence = 12", (self.HALF,))
+        self.assertEqual(self.kept.broken(), f"lake: {self.HALF} has a commit at sequence 12 at epoch 97, the token a "
+                                             f"move gave lake's {self.HALF}, which closed at 12")
+
+    def test_a_move_whose_close_no_log_says_is_named_and_not_held(self):
+        self.kept.closes = {("bor", "P0", 90): 2, ("lake", "P0", 96): 9}
+        self.kept.wrote("P0", 96, 12)
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn("      properties after two groups rolled: not judged: book: P0's first commit at epoch 96, at "
+                      "sequence 6, against the close of bor's P0: no member's log kept says it", self.kept.printed)
 
     def test_another_partitions_commits_at_it_are_a_fault_named(self):
         self.kept.wrote("P0", 96, 12)
@@ -1412,6 +1441,46 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.kept.wrote("P0", 96, 12)
         self.assertEqual(self.kept.broken(), "book: 12 commit(s) on P0 at epoch 96, which no takeover recorded and no "
                                              "move gave it")
+
+
+class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
+    """The lines are the runs' own, of PR CI 50963125803: colours in, the
+    mover's, the opener's and one of a mover stopped before its open."""
+
+    MOVED = ('\x1b[2m2026-12-22T04:01:09.517711Z\x1b[0m \x1b[32m INFO\x1b[0m \x1b[2mmeridian_bor::partition_moves\x1b[0m'
+             '\x1b[2m:\x1b[0m a partition moved to another writer group \x1b[3mpartition\x1b[0m\x1b[2m=\x1b[0m"P0" '
+             '\x1b[3mfrom\x1b[0m\x1b[2m=\x1b[0m0 \x1b[3mtarget\x1b[0m\x1b[2m=\x1b[0m1 '
+             '\x1b[3mclosing\x1b[0m\x1b[2m=\x1b[0m12102 \x1b[3mepoch\x1b[0m\x1b[2m=\x1b[0m58')
+    OPENED = ('INFO meridian_bor::postgres::placing: a partition moved into this writer group is opened by its writer '
+              'from the record partition="P0" group=1 database=1 closing={} epoch=58')
+    FINISHED = ('INFO meridian_bor::partition_moves: a move its mover stopped in after its source let go is finished '
+                'from the record partition="P7" from=1 target=1 closing=1089 epoch=39')
+    RANGE = ('INFO meridian_lake::partition_moves: a range moved to another writer group '
+             'partition="drive-data:drive/8000-ffff" from=1 target=1 closing=1334 epoch=32')
+    SPLIT = ('INFO meridian_lake::service: a range was split: its children number on from its close '
+             'parent="drive-data:drive" closing_sequence=800')
+
+    def said(self, logs):
+        """`closes_said` over pods' `{(component, previous): lines}`."""
+        def kubectl(*args, **_):
+            component = args[1].removesuffix("-pod")
+            lines = logs.get((component, "--previous" in args), [])
+            return types.SimpleNamespace(stdout="\n".join(lines).encode())
+        listed = {"items": [{"metadata": {"name": f"{component}-pod", "labels": {"meridian.dev/component": component}},
+                             "spec": {"containers": [{"name": component}]}} for component in sorted({c for c, _ in logs})]}
+        with mock.patch.object(run, "out", lambda *_, **__: json.dumps(listed)), \
+                mock.patch.object(run, "kubectl", kubectl):
+            return run.closes_said()
+
+    def test_each_line_that_says_a_close_is_read(self):
+        self.assertEqual(self.said({("bor", False): [self.MOVED, "a line of nothing"], ("bor-group-1", True): [self.FINISHED],
+                                    ("lake", False): [self.RANGE, self.SPLIT], ("street", False): [self.MOVED]}),
+                         {("bor", "P0", 58): 12102, ("bor", "P7", 39): 1089,
+                          ("lake", "drive-data:drive/8000-ffff", 32): 1334})
+
+    def test_a_later_let_go_under_the_same_token_is_not_its_close(self):
+        for lines in ([self.OPENED.format(13000), self.MOVED], [self.MOVED, self.OPENED.format(13000)]):
+            self.assertEqual(self.said({("bor", False): lines}), {("bor", "P0", 58): 12102})
 
 
 class AChildFollowsItsParentsClose(unittest.TestCase):
