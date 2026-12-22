@@ -3,6 +3,8 @@ leaves in the stores: its token, its close, a split's children, and a log
 corrupted on purpose; no cluster. Run with the rest by self_test.py (`make e2e-harness-check`)."""
 
 import json
+import os
+import re
 import sqlite3
 import types
 import unittest
@@ -110,6 +112,12 @@ class TakeoversAreOrderedByWhatTheirStampsShow(unittest.TestCase):
                       run.takeover_faults(took, seats, lone=lambda at_ns: True))
 
 
+def no_split(after):
+    """What `properties` prints where the lake holds no range split from another."""
+    return (f"      properties after {after}: not judged: the lake's splits: no range split from another was read "
+            f"(split_faults)")
+
+
 class Recorded:
     """The stores' change logs, their takeovers and the ownership record's
     feed as `properties` reads them, its own statements run over them in
@@ -124,7 +132,8 @@ class Recorded:
     def __init__(self):
         self.db = sqlite3.connect(":memory:")
         self.asked, self.printed, self.record = [], [], True
-        self.closes = {("bor", "P0", 96): 5}
+        self.closes, self.opens = {("bor", "P0", 96): 5}, {}
+        self.second, self.logs, self.running = None, ([], []), []
         for table in self.LOGS.values():
             self.db.execute(f"create table {table} (partition text, sequence integer, epoch integer)")
         for store in (*self.LOGS, "lake", "book"):
@@ -132,7 +141,8 @@ class Recorded:
         self.db.executescript(
             "create table lake_row (dataset text, partition text, sequence integer, epoch integer);"
             "create table lake_partition (dataset text primary key, parent text, head integer, closed_at integer,"
-            " kept_from integer);"
+            " kept_from integer, state text default 'open');"
+            "create table book_partition_head (partition text, sequence integer, state text);"
             "create table lake_control_change (sequence integer, epoch integer);"
             "create table book_entry (partition text, first_sequence integer, last_sequence integer, epoch integer);"
             "create table ownership_change (sequence integer, what text, was text, became text, cause text);")
@@ -167,7 +177,7 @@ class Recorded:
         """`many` rows of the lake's range `name`, on from its last or, its
         first, from its parent's close, `after`; a full range's rows kept
         from before ranges name none (0019). Its head is raised with them."""
-        self.db.execute("insert or ignore into lake_partition values (?, null, 0, null, 1)", (name,))
+        self.db.execute("insert or ignore into lake_partition values (?, null, 0, null, 1, 'open')", (name,))
         for _ in range(many):
             self.db.execute("insert into lake_row select ?, ?, coalesce(max(sequence), ?) + 1, ? from lake_row "
                             "where coalesce(partition, dataset) = ?",
@@ -179,7 +189,7 @@ class Recorded:
         """`parent` closed at its head, each child opened naming it, its
         head there and its log reaching from the next (`split_partition`)."""
         self.db.execute("update lake_partition set closed_at = head where dataset = ?", (parent,))
-        self.db.executemany("insert into lake_partition select ?, dataset, head, null, head + 1 from lake_partition "
+        self.db.executemany("insert into lake_partition select ?, dataset, head, null, head + 1, 'open' from lake_partition "
                             "where dataset = ?", [(child, parent) for child in children])
 
     def dropped(self, name, to):
@@ -191,15 +201,44 @@ class Recorded:
         self.asked.append(sql)
         if "to_regclass" in sql:
             return "t" if self.record else "f"
+        db = self.second.db if pod == "db-1" else self.db
         return "\n".join("|".join("" if value is None else str(value) for value in row)
-                         for row in self.db.execute(sql).fetchall())
+                         for row in db.execute(sql).fetchall())
+
+    def two(self):
+        """A second database of the book and the lake, holding nothing; the
+        first's own heads, each partition's at its last entry, open."""
+        self.second = Recorded()
+        for table in ("book_entry", "book_writer_took_over", "lake_writer_took_over"):
+            self.second.db.execute(f"delete from {table}")
+        self.db.execute("insert into book_partition_head select partition, max(last_sequence), 'open' from book_entry "
+                        "group by partition")
+        self.second.db.execute("insert into book_partition_head select distinct partition, 0, 'open' from "
+                               "(select 'P0' as partition union select 'P1')")
+        return self.second
+
+    def across(self, partition, epoch, more):
+        """`partition` of the book moved to the second database at `epoch`:
+        its entries copied, its head here let go at the last, opened there,
+        and `more` written there."""
+        last, = self.db.execute("select max(last_sequence) from book_entry where partition = ?", (partition,)).fetchone()
+        self.second.db.executemany("insert into book_entry values (?, ?, ?, ?)", self.db.execute(
+            "select * from book_entry where partition = ?", (partition,)).fetchall())
+        self.db.execute("update book_partition_head set state = 'let-go', sequence = ? where partition = ?", (last, partition))
+        self.moved(f"bor/{partition}", "1/0@96" if partition == "P0" else "0/0@4", "1/1", epoch)
+        self.second.wrote(partition, epoch, more)
+        self.second.db.execute("update book_partition_head set sequence = ? where partition = ?", (last + more, partition))
+        return last
 
     def broken(self):
         """What `properties` says is broken over it, "" where it holds."""
         said = Checks()
         with mock.patch.object(run, "psql", self.psql), mock.patch.object(run, "properties_broken", lambda _: None), \
                 mock.patch.object(run, "takeovers_then_seats", lambda: ({}, None)), \
-                mock.patch.object(run, "closes_said", lambda: self.closes), \
+                mock.patch.object(run, "closes_said", lambda: (self.closes, self.opens, *self.logs)), \
+                mock.patch.object(run, "movers_running", lambda moves: self.running), \
+                mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")] + (
+                    [(1, "db-1")] if self.second and store in ("book", "lake") else [])), \
                 mock.patch("builtins.print", lambda line, **_: self.printed.append(line)):
             run.properties(said, "two groups rolled")
         (ok, what), = said.said
@@ -229,11 +268,29 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.kept.moved(f"lake/{self.HALF}", "1/0@0", "0/0", 97)
         self.kept.closes["lake", self.HALF, 97] = 12
 
+    def test_that_no_split_range_was_read_is_said(self):
+        """The review of 2026-12-22, F: the split's check held over nothing."""
+        said = no_split("two groups rolled")
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn(said, self.kept.printed)
+        self.kept.printed.clear()
+        self.kept.priced("drive:x", 92, 4)
+        self.kept.split("drive:x", "drive:x/0", "drive:x/8")
+        self.kept.broken()
+        self.assertNotIn(said, self.kept.printed)
+
+    def test_the_interim_that_splits_no_range_names_the_check(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "interims.tsv"),
+                  encoding="utf-8") as held:
+            row, = (line for line in held if "the rebalance class splits no range" in line)
+        self.assertIn("split_faults", row)
+
     def test_its_own_partitions_commits_hold_and_are_said(self):
         self.kept.wrote("P0", 96, 12)
         self.kept.wrote("P0", 100, 4)
         self.assertEqual(self.kept.broken(), "")
-        self.assertEqual(self.kept.printed, ["      properties after two groups rolled: book's commits at a move's token: "
+        self.assertEqual(self.kept.printed, [no_split("two groups rolled"),
+                                             "      properties after two groups rolled: book's commits at a move's token: "
                                              "12 on P0 at epoch 96, given to bor's P0"])
 
     def test_a_commit_at_it_at_or_below_the_moves_close_is_a_fault(self):
@@ -258,7 +315,53 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.kept.wrote("P0", 96, 12)
         self.assertEqual(self.kept.broken(), "")
         self.assertIn("      properties after two groups rolled: not judged: book: P0's first commit at epoch 96, at "
-                      "sequence 6, against the close of bor's P0: no member's log kept says it", self.kept.printed)
+                      "sequence 6, against the close of bor's P0: no mover's log kept says it", self.kept.printed)
+
+    def test_a_target_that_opened_below_its_sources_close_is_a_fault(self):
+        """The review of 2026-12-22, B: the opener's line names the sequence
+        its own database held. One that lost the source's last two opened
+        at 3, commits on from 4, and was judged by its own 3."""
+        self.kept.opens["bor", "P0", 96] = 3
+        opened = "book: P0 was opened at sequence 3 at epoch 96, and its source closed at 5: 2 sequence(s) lost"
+        self.assertEqual(self.kept.broken(), opened)
+        self.kept.db.execute("delete from book_entry where partition = 'P0' and first_sequence > 3")
+        self.kept.wrote("P0", 96, 4)
+        self.assertEqual(self.kept.broken(), f"{opened}; book: P0 has a commit at sequence 4 at epoch 96, the token a "
+                                             f"move gave bor's P0, which closed at 5")
+
+    def test_a_target_opened_at_its_sources_close_or_again_past_it_holds(self):
+        for opened in (5, 9):
+            self.kept.opens["bor", "P0", 96] = opened
+            self.assertEqual(self.kept.broken(), "")
+
+    def test_a_live_pods_unread_log_is_a_fault_of_its_own(self):
+        self.kept.logs = ["bor-0 runs, ready, and its log could not be read: timed out"], ["bor-1's log: gone"]
+        self.assertEqual(self.kept.broken(), "the moves' closes: bor-0 runs, ready, and its log could not be read: timed out")
+        self.assertIn("      properties after two groups rolled: not judged: the moves' closes: bor-1's log: gone",
+                      self.kept.printed)
+
+    def test_no_close_judged_at_all_with_the_mover_still_running_is_a_fault(self):
+        self.kept.closes = {}
+        self.assertEqual(self.kept.broken(), "", "its mover was replaced")
+        self.assertIn("      properties after two groups rolled: not judged: the moves' closes: none of 1 move(s)' is known, "
+                      "and no mover runs still", self.kept.printed)
+        self.kept.running = [("bor", "P0", 96, "bor-0")]
+        self.assertEqual(self.kept.broken(), "the moves' closes: none of 1 move(s)' is judged, and bor-0, which moved "
+                                             "bor's P0 at epoch 96, runs still")
+        self.kept.closes = {("lake", "drive", 98): 3}
+        self.kept.moved("lake/drive", "0/0@92", "1/0", 98)
+        self.assertEqual(self.kept.broken(), "", "one is judged: the other is said")
+
+    def test_where_no_mover_says_the_close_its_target_is_no_judge_of_itself(self):
+        self.kept.closes, self.kept.opens = {}, {("bor", "P0", 96): 5}
+        self.kept.wrote("P0", 96, 2)
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn("      properties after two groups rolled: not judged: book: P0's first commit at epoch 96, at "
+                      "sequence 6, against the close of bor's P0: no mover's log kept says it (its target opened it at 5)",
+                      self.kept.printed)
+        self.kept.db.execute("update book_entry set epoch = 96 where partition = 'P0' and first_sequence = 5")
+        self.assertEqual(self.kept.broken(), "book: P0 has a commit at sequence 5 at epoch 96, the token a move gave "
+                                             "bor's P0, which its target opened at 5")
 
     def test_another_partitions_commits_at_it_are_a_fault_named(self):
         self.kept.wrote("P0", 96, 12)
@@ -351,6 +454,116 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
                                              "move gave it")
 
 
+class AMoveBetweenDatabasesIsReadInBoth(unittest.TestCase):
+    """The review of 2026-12-22, C: the change logs' own properties were
+    read from the first database alone, so what a move to another lost or
+    replaced there was seen by nothing."""
+
+    def setUp(self):
+        self.kept = Recorded()
+        self.kept.wrote("P0", 96, 3)
+        self.second = self.kept.two()
+
+    def test_a_move_between_databases_holds_and_its_close_is_the_let_go_heads(self):
+        self.assertEqual(self.kept.across("P0", 101, 4), 8)
+        self.assertEqual(self.kept.broken(), "")
+        self.assertEqual([line for line in self.kept.printed if "not judged" in line], [no_split("two groups rolled")])
+
+    def test_a_sequence_missing_there_is_a_fault(self):
+        self.kept.across("P0", 101, 4)
+        self.second.db.execute("delete from book_entry where partition = 'P0' and first_sequence = 10")
+        self.assertEqual(self.kept.broken(), "book: database 1: 1 sequence(s) missing or taken twice")
+
+    def test_a_stale_commit_kept_there_is_a_fault(self):
+        self.kept.across("P0", 101, 4)
+        self.second.db.execute("update book_entry set epoch = 95 where partition = 'P0' and first_sequence = 11")
+        self.assertEqual(self.kept.broken(), "book: database 1: 1 commit(s) at an epoch below one before it")
+
+    def test_a_commit_there_in_the_place_of_the_sources_last_is_a_fault_with_no_log_kept(self):
+        self.kept.across("P0", 101, 4)
+        self.second.db.execute("update book_entry set epoch = 101 where partition = 'P0' and first_sequence >= 7")
+        self.assertEqual(self.kept.broken(), "book: database 1: P0 has a commit at sequence 7 at epoch 101, the token a "
+                                             "move gave bor's P0, which closed at 8")
+
+    def test_a_let_go_head_is_no_close_where_a_later_move_named_its_database(self):
+        """An injected abort leaves the target's row let go where the copy
+        stood: no close of the move that went the other way before it."""
+        self.kept.across("P0", 101, 4)
+        self.kept.changed("bor/P0", "1/1@101", "1/1@101 moving to 0/0", "count-changed")
+        self.kept.changed("bor/P0", "1/1@101 moving to 0/0", "1/1@101", "PartitionMoveAborted")
+        self.kept.db.execute("update book_partition_head set sequence = 11 where partition = 'P0'")
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn("      properties after two groups rolled: not judged: book: database 1: P0's first commit at epoch "
+                      "101, at sequence 9, against the close of bor's P0: no mover's log kept says it", self.kept.printed)
+
+    def test_an_epoch_only_the_other_database_recorded_holds_on_what_moved_alone(self):
+        self.kept.across("P0", 101, 4)
+        self.second.db.execute("update book_partition_head set sequence = 1 where partition = 'P1'")
+        self.second.wrote("P1", 90, 1)
+        self.assertEqual(self.kept.broken(), "book: database 1: 1 commit(s) on P1 at epoch 90, which database 0's "
+                                             "takeovers recorded, and no move between databases took P1")
+
+    def test_copies_an_accounts_move_brought_are_said_and_not_held_whole(self):
+        """An account's move copies its own entries of a partition whose
+        home is elsewhere, with those of other accounts missing between."""
+        for sequence in (2, 5, 7):
+            self.second.db.execute("insert into book_entry values ('P1', ?, ?, 90)", (sequence, sequence))
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn("      properties after two groups rolled: not judged: book: database 1: P1's 2 step(s) between "
+                      "entries: its home is another database, so they are copies", self.kept.printed)
+
+    def test_but_a_partition_whose_home_is_there_is_held_whole(self):
+        self.kept.changed("bor/P1", None, "1/1@0", "ItemAssigned")
+        for sequence in (2, 5):
+            self.second.db.execute("insert into book_entry values ('P1', ?, ?, 90)", (sequence, sequence))
+        self.assertIn("book: database 1: 1 step(s) over missing entries of P1, whose home it is", self.kept.broken())
+
+    def test_one_sequence_twice_is_a_fault_among_copies_too(self):
+        for epoch in (90, 94):
+            self.second.db.execute("insert into book_entry values ('P1', 5, 5, ?)", (epoch,))
+        self.assertEqual(self.kept.broken(), "book: database 1: 1 sequence(s) missing or taken twice")
+
+    def test_a_move_there_undone_on_purpose_is_no_loss(self):
+        """The rebalance class's injected abort: no token minted, the
+        target's copy without a hole, its row let go there."""
+        self.kept.changed("bor/P1", "0/0@4", "0/0@4 moving to 1/1", "count-changed")
+        self.kept.changed("bor/P1", "0/0@4 moving to 1/1", "0/0@4", "PartitionMoveAborted")
+        self.second.db.execute("update book_partition_head set state = 'let-go', sequence = 6 where partition = 'P1'")
+        self.second.wrote("P1", 90, 5)
+        self.second.wrote("P1", 94, 1)
+        self.assertEqual(self.kept.broken(), "")
+
+    def test_past_its_let_go_head_a_partitions_rows_are_copies_and_below_it_they_are_held(self):
+        self.kept.across("P0", 101, 4)
+        self.kept.db.execute("insert into book_entry values ('P0', 11, 11, 101)")
+        self.assertEqual(self.kept.broken(), "")
+        self.kept.db.execute("delete from book_entry where partition = 'P0' and first_sequence = 8")
+        self.assertEqual(self.kept.broken(), "book: 1 sequence(s) missing or taken twice")
+
+    def test_a_range_of_the_lake_moved_there_is_held_too(self):
+        self.kept.priced("drive:x", 92, 4)
+        self.second.priced("drive:x", 92, 4)
+        self.kept.db.execute("update lake_partition set state = 'let-go'")
+        self.kept.moved("lake/drive:x", "0/0@92", "1/1", 102)
+        self.second.priced("drive:x", 102, 3)
+        self.assertEqual(self.kept.broken(), "")
+        self.second.db.execute("delete from lake_row where sequence = 6")
+        self.assertEqual(self.kept.broken(), "lake: database 1: 1 sequence(s) missing or taken twice")
+
+    def test_the_other_databases_control_log_is_held_to_its_own_takeovers(self):
+        self.second.db.execute("insert into lake_control_change values (1, 99)")
+        self.assertEqual(self.kept.broken(), "lake control: database 1: 1 commit(s) on control at epoch 99, which no "
+                                             "takeover recorded and no move gave it")
+
+    def test_the_classes_after_the_failures_are_read_too(self):
+        """`writer_groups` and `rebalance` make the moves, after the last
+        class the properties followed."""
+        with open(run.__file__, encoding="utf-8") as source:
+            text = source.read()
+        for asked in ('properties(s, "writer groups")', 'properties(s, "rebalance")', 'driver_rpo_held(s, "rebalance")'):
+            self.assertIn(asked, text[text.index("def main("):])
+
+
 class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
     """The lines are the runs' own, of PR CI 50963125803: colours in, the
     mover's, the opener's and one of a mover stopped before its open."""
@@ -368,27 +581,111 @@ class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
     SPLIT = ('INFO meridian_lake::service: a range was split: its children number on from its close '
              'parent="drive-data:drive" closing_sequence=800')
 
-    def said(self, logs):
-        """`closes_said` over pods' `{(component, previous): lines}`."""
+    @staticmethod
+    def pod(component, restarts=0, ready=True, uid="1", began="2026-12-22T03:00:00Z", going=False):
+        return {"metadata": {"name": f"{component}-pod", "uid": uid, "labels": {"meridian.dev/component": component},
+                             **({"deletionTimestamp": began} if going else {})},
+                "spec": {"containers": [{"name": component}]},
+                "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": str(ready)}], "containerStatuses": [
+                    {"name": component, "restartCount": restarts, "state": {"running": {"startedAt": began}}}]}}
+
+    def read(self, logs, refused=(), pods=None, again=None, kept=None):
+        """`closes_said` over pods' `{(component, previous): lines}`, those
+        `refused` not answered; `again` the pods as listed a second time,
+        `kept` what the run read before."""
         def kubectl(*args, **_):
-            component = args[1].removesuffix("-pod")
-            lines = logs.get((component, "--previous" in args), [])
-            return types.SimpleNamespace(stdout="\n".join(lines).encode())
-        listed = {"items": [{"metadata": {"name": f"{component}-pod", "labels": {"meridian.dev/component": component}},
-                             "spec": {"containers": [{"name": component}]}} for component in sorted({c for c, _ in logs})]}
-        with mock.patch.object(run, "out", lambda *_, **__: json.dumps(listed)), \
-                mock.patch.object(run, "kubectl", kubectl):
+            asked = args[1].removesuffix("-pod"), "--previous" in args
+            return types.SimpleNamespace(stdout="\n".join(logs.get(asked, [])).encode(), returncode=int(asked in refused),
+                                         stderr=b"the kubelet did not answer")
+        pods = pods or [self.pod(component, int((component, True) in {*logs, *refused}))
+                        for component in sorted({c for c, _ in (*logs, *refused)})]
+        lists = iter([pods, pods if again is None else again])
+        with mock.patch.object(run, "out", lambda *_, **__: json.dumps({"items": next(lists)})), \
+                mock.patch.object(run, "kubectl", kubectl), \
+                mock.patch.object(run, "MOVES_SAID", {"closes": {}, "opens": {}} if kept is None else kept):
             return run.closes_said()
+
+    def said(self, logs):
+        closes, opens, unread, gone = self.read(logs)
+        self.assertEqual((unread, gone), ([], []))
+        return closes, opens
+
+    def test_a_close_read_once_is_kept_for_the_run(self):
+        """The review of 2026-12-22, D: a mover's close went with its pod."""
+        kept = {"closes": {}, "opens": {}}
+        self.read({("bor", False): [self.MOVED]}, kept=kept)
+        self.assertEqual(self.read({("bor", False): []}, kept=kept)[0], {("bor", "P0", 58): 12102})
+
+    def test_the_logs_are_read_before_an_upgrade_replaces_their_pods(self):
+        order = []
+        with mock.patch.object(run, "closes_said", lambda: order.append("read") or ({}, {}, [], [])), \
+                mock.patch.object(run, "pins_held", lambda *_, **__: order.append("upgraded")), \
+                mock.patch.object(run, "helm_takes_counts", lambda: []):
+            run.upgrade("bor.writerGroups=2")
+        self.assertEqual(order, ["read", "upgraded"])
+
+        def refused():
+            raise SystemExit("no answer")
+        with mock.patch.object(run, "closes_said", refused), mock.patch.object(run, "pins_held", lambda *_, **__: "upgraded"), \
+                mock.patch.object(run, "helm_takes_counts", lambda: []), mock.patch("builtins.print") as printed:
+            self.assertEqual(run.upgrade("bor.writerGroups=2"), "upgraded")
+        self.assertIn("no answer", str(printed.call_args_list))
+
+    def test_a_live_pod_whose_log_does_not_read_is_named(self):
+        refused = {("bor", False)}
+        self.assertEqual(self.read({}, refused)[2:],
+                         (["bor-pod runs, ready, and its log could not be read: the kubelet did not answer"], []))
+        for what, given in {"gone since": dict(again=[]), "replaced since": dict(again=[self.pod("bor", uid="2")]),
+                            "not ready": dict(pods=[self.pod("bor", ready=False)]),
+                            "going": dict(pods=[self.pod("bor", going=True)])}.items():
+            _, _, unread, gone = self.read({}, refused, **given)
+            self.assertEqual(unread, [], what)
+            self.assertEqual(gone, ["bor-pod's log: the kubelet did not answer"], what)
+
+    def test_a_run_befores_log_that_does_not_read_is_said_alone(self):
+        _, _, unread, gone = self.read({}, {("bor", True)})
+        self.assertEqual((unread, gone), ([], ["bor-pod's log of its run before: the kubelet did not answer"]))
+
+    def test_a_mover_runs_still_where_its_container_began_before_its_switch(self):
+        """The mover is the holder of its store's group-0 seat: the member
+        of the last such takeover before the switch."""
+        def psql(sql, **_):
+            if "assignment:" in sql:
+                return "96|1797911370.5|bor/P0"
+            return "5|bor-pod" if "from book_writer_took_over" in sql else ""
+        feed = [("bor", 0, 1, 5, False), ("bor", 1, 1, 7, False), ("bor", 0, 1, 97, False)]
+        for began, going, want in (("2026-12-22T03:00:00Z", False, [("bor", "P0", 96, "bor-pod")]),
+                                   ("2026-12-22T04:00:00Z", False, []), ("2026-12-22T03:00:00Z", True, [])):
+            pods = {"items": [self.pod("bor", began=began, going=going)]}
+            with mock.patch.object(run, "psql", psql), mock.patch.object(run, "seat_feed", lambda: feed), \
+                    mock.patch.object(run, "out", lambda *_, **__: json.dumps(pods)):
+                self.assertEqual(run.movers_running({("bor", "P0", 96)}), want)
+                self.assertEqual(run.movers_running({("bor", "P1", 98)}), [])
 
     def test_each_line_that_says_a_close_is_read(self):
         self.assertEqual(self.said({("bor", False): [self.MOVED, "a line of nothing"], ("bor-group-1", True): [self.FINISHED],
                                     ("lake", False): [self.RANGE, self.SPLIT], ("street", False): [self.MOVED]}),
-                         {("bor", "P0", 58): 12102, ("bor", "P7", 39): 1089,
-                          ("lake", "drive-data:drive/8000-ffff", 32): 1334})
+                         ({("bor", "P0", 58): 12102, ("bor", "P7", 39): 1089,
+                           ("lake", "drive-data:drive/8000-ffff", 32): 1334}, {}))
 
-    def test_a_later_let_go_under_the_same_token_is_not_its_close(self):
-        for lines in ([self.OPENED.format(13000), self.MOVED], [self.MOVED, self.OPENED.format(13000)]):
-            self.assertEqual(self.said({("bor", False): lines}), {("bor", "P0", 58): 12102})
+    def test_the_movers_line_is_the_close_and_the_openers_its_open(self):
+        """An opener that lost a tail says a lower sequence, and one that
+        opens the item again after a later move was undone a higher one."""
+        for at, opened in ((12100, 12100), (13000, 13000)):
+            for lines in ([self.OPENED.format(at), self.MOVED], [self.MOVED, self.OPENED.format(at)]):
+                self.assertEqual(self.said({("bor", False): lines}),
+                                 ({("bor", "P0", 58): 12102}, {("bor", "P0", 58): opened}))
+        self.assertEqual(self.said({("bor", False): [self.OPENED.format(13000)], ("bor-group-1", False): [
+            self.OPENED.format(12102)]}), ({}, {("bor", "P0", 58): 12102}))
+
+    def test_the_words_are_the_products_own(self):
+        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates")
+        text = ""
+        for path in ("bor/src/partition_moves.rs", "bor/src/postgres/placing.rs", "lake/src/partition_moves.rs"):
+            with open(os.path.join(source, path), encoding="utf-8") as held:
+                text += re.sub(r"\\\n\s*", "", held.read())
+        for words in (*run.CLOSED_WORDS, run.OPENED_WORDS):
+            self.assertIn(f'"{words}"', text)
 
 
 class AChildFollowsItsParentsClose(unittest.TestCase):
@@ -534,12 +831,13 @@ class ALogCorruptedOnPurposeIsLeftOutAlone(unittest.TestCase):
     def test_the_corrupted_log_is_not_read_and_its_order_is_said_left_out(self):
         fault, printed = self.said()
         self.assertEqual(fault, "")
-        self.assertEqual(printed, ["      properties after bit-rot: config's takeovers not held to the order "
+        self.assertEqual(printed, [no_split("bit-rot"), "      properties after bit-rot: config's takeovers not held to the order "
                                    "config_change recorded them in: this run corrupted that table on purpose (bit-rot); "
                                    "held to their stamps' order, as the book's are"])
 
     def test_nothing_is_said_or_left_out_where_nothing_was_corrupted(self):
-        self.assertEqual(self.said(corrupted=(), unread=()), ("", []))
+        """But that no split range was read."""
+        self.assertEqual(self.said(corrupted=(), unread=()), ("", [no_split("bit-rot")]))
 
     def test_a_log_not_read_and_not_corrupted_on_purpose_is_still_a_fault(self):
         for corrupted, unread in (((), "config_change"), (("config_change",), "street_change"),

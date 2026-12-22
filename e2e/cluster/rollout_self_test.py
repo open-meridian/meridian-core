@@ -684,7 +684,8 @@ def self_test():
     now = street_take(one(STREET_TAKE_SQL))
     holds(now == {"head": (2, 9), "took": (2, 9), "member": "street-new-2", "recorded": 1, "last_below": 2, "first_at": 3},
           True, f"the street store's take read ({now})")
-    holds((one(STREET_HEAD_SQL), one(street_below_sql(9))) == ("2|9", "2"), True, "its head, and its last below the take")
+    holds((one(STREET_HEAD_SQL), one(street_below_sql(9))) == ("2|9|3", "2"), True,
+          "its head and its last commit, and its last below the take")
     holds(not_taken_over((0, 4), now, ["street-new-2"]), False, "taken over by its upgraded pod")
     for want, what in ((None, "nothing read"), ({"took": (0, 4), "head": (0, 4)}, "no takeover above the published pod's token"),
                        ({"head": (2, 10)}, "its head at another token"), ({"member": "street-old-fb79t"}, "another pod's takeover"),
@@ -692,6 +693,25 @@ def self_test():
                        ({"last_below": 4}, "a commit of the published pod after the first under the take")):
         holds(not_taken_over((0, 4), want and {**now, **want}, ["street-new-2"]), True, f"upgraded again, {what}")
     holds(not_taken_over((), now, ["street-new-2"]), True, "upgraded again, the published pod's token not read")
+    # What it committed past its last read before the upgrade, below the
+    # take's epoch: stamped before the take began, its own to make; from
+    # then on, a fault, whether it came before the takeover was looked at or
+    # after: nothing writes a statement to that store there.
+    def since(after):
+        return [line[0] for line in kept.execute(street_since_sql(9, after)).fetchall()]
+    holds(stale_commits(since(0)), False, "both of its commits stamped before the take")
+    holds(commits_before_the_take(since(0)) == [1, 2] and not commits_before_the_take(since(2)), True,
+          "those past the last read before the upgrade said, and none where there is none")
+    kept.executescript("delete from street_change where partition = 'street' and epoch = 9;"
+                       "insert into street_change values ('street', 3, 4, 'statement.insert', 200);")
+    looked = street_take(one(STREET_TAKE_SQL))
+    holds(not_taken_over((0, 4), looked, ["street-new-2"]) or one(street_below_sql(9)) != str(looked["last_below"]), False,
+          "a stale commit before the look, none under the take yet: the look takes it in")
+    holds(stale_commits(since(2)) == [3], True, "a commit of the published pod's stamped as the take began: stale")
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.py")) as source:
+        arm = source.read()
+    holds(0 <= arm.find("asked(rollout.STREET_HEAD_SQL)") < arm.find("kept = helm(") < arm.find(
+        "asked(rollout.street_since_sql(epoch, wrote[2]))"), True, "the arm's baseline is read before the upgrade that takes it over")
     # The generation floor, held through a rollback where the chart has it.
     import tempfile
     with tempfile.TemporaryDirectory() as chart:
@@ -912,6 +932,32 @@ def self_test():
         "the floor above the repeat": upgraded_floor([one, again], floor=4),
     }.items():
         holds(bool(faults), True, f"{what} is a fault")
+    # What the floor listed before the upgrade begins what it lists after it,
+    # and the floor is never lower (the review of 2026-12-22, E): a floor
+    # whose raises are gone lists none, and read as one no lease raised.
+    def after_it(data, before=None, leased_start=False):
+        """An arm's faults after an upgrade over the floor `before` (None:
+        the one raise listed; "" not read), `data` the floor's now."""
+        kept = FloorHeld()
+        kept.found("no answer" if before == "" else json.dumps({**kept_floor, "data": before or leased}), {"config": 44})
+        kept.saw(at_one)
+        arms.append(kept)
+        return kept.faults(json.dumps({**kept_floor, "data": data}), "trial", at_one, written=True, leased=leased_start,
+                           schemas={"config": 44})
+    bare = {key: value for key, value in leased.items() if key != "raises"}
+    for what, data in {"the raises gone": bare, "the raises emptied": {**leased, "raises": "[]"},
+                       "a raise listed before changed": {**leased, "raises": json.dumps([{**one, "by": "d"}])},
+                       "the raises not reading": {**leased, "raises": "{"},
+                       "the floor lowered": {**leased, "floor": "1"}}.items():
+        holds(bool(after_it(data)), True, f"after an upgrade, {what}: a fault")
+    holds(after_it(leased), False, "after an upgrade that raised nothing, the floor as it was")
+    holds(after_it({**bare, "floor": "1"}, before={**bare, "floor": "1"}), False, "a floor that listed none before lists none")
+    holds(after_it(bare, before=""), False, "the floor before the upgrade not read: not a fault")
+    holds("no answer" in getattr(arms[-1], "unheld", ""), True, f"but said ({getattr(arms[-1], 'unheld', '')})")
+    holds(after_it(leased, before={**leased, "raises": "{"}), False, "the raises before the upgrade not reading: not a fault")
+    holds("do not read" in arms[-1].unheld, True, f"but said ({arms[-1].unheld})")
+    for what, text, name in (("the cluster's", harness, "arm"), ("the failover harness's", failover, "UPGRADE_FLOOR")):
+        holds(f"if written and {name}.unheld:" in text, True, f"{what} arm says so")
     kept = FloorHeld()
     kept.found(json.dumps({**kept_floor, "data": leased}), {"config": 40})
     kept.faults(json.dumps({**kept_floor, "data": twice}), "trial", at_one, written=True, leased=True,

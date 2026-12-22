@@ -1363,6 +1363,7 @@ from self_test_moves import (  # noqa: E402,F401
     AChildFollowsItsParentsClose,
     ACommitAtAMovesTokenIsItsItemsAlone,
     ALogCorruptedOnPurposeIsLeftOutAlone,
+    AMoveBetweenDatabasesIsReadInBoth,
     AMovesCloseIsWhatItsMembersSaid,
     TakeoversAreOrderedByWhatTheirStampsShow,
     TheRebalanceClassMovesTheDriversDatasetWhole,

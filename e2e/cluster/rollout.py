@@ -327,7 +327,32 @@ def street_below_sql(epoch):
     return f"select coalesce(max(sequence), 0) from street_change where partition = 'street' and epoch < {epoch}"
 
 
-STREET_HEAD_SQL = "select generation || '|' || epoch from partition_head where partition = 'street'"
+def street_since_sql(epoch, after):
+    """Each sequence past `after` the street store holds committed below
+    `epoch`, and whether it is stamped before the take of that epoch began.
+    A take is stamped as it begins and raises the epoch after, so one
+    stamped between the two may be the older pod's own to make; no row says
+    which. Read where nothing writes a statement to the store, so none is
+    made there at all."""
+    return ("select c.sequence || '|' || case when c.committed_at_ns < (select max(t.at_ns) from street_writer_took_over t "
+            f"where t.epoch = {epoch}) then 'before' else 'after' end from street_change c "
+            f"where c.partition = 'street' and c.epoch < {epoch} and c.sequence > {after} order by c.sequence")
+
+
+def stale_commits(since):
+    """Of `street_since_sql`'s answer's lines, the sequences stamped once
+    the take began: none but one made before its raise is the older pod's."""
+    return [int(line.split("|")[0]) for line in since if line.endswith("|after")]
+
+
+def commits_before_the_take(since):
+    """And those stamped before it: the older pod's own to make."""
+    return [int(line.split("|")[0]) for line in since if line.endswith("|before")]
+
+
+# The street store's head: its token, and its last commit's sequence.
+STREET_HEAD_SQL = ("select h.generation || '|' || h.epoch || '|' || (select coalesce(max(sequence), 0) from street_change c "
+                   "where c.partition = h.partition) from partition_head h where h.partition = 'street'")
 
 
 def street_take(line):
@@ -806,6 +831,8 @@ class FloorHeld:
     def __init__(self):
         self.held, self.before, self.since = None, [], []
         self.listed, self.schemas, self.floor_unread, self.unread = [], None, "", []
+        # The floor before the upgrade, and why it could not be held to it.
+        self.before_it, self.unheld = None, ""
 
     def saw(self, identity):
         """An identity read between two looks at the floor: before the
@@ -817,8 +844,32 @@ class FloorHeld:
         """The floor as the API answers it before an upgrade (`said`), and
         each store's schema version then (schemas_read). A floor that did
         not read lists nothing, so no repeat is ruled over it."""
-        data, _, self.floor_unread = floor_data(said)
-        self.listed, self.schemas = floor_raises(data or {}) or [], schemas
+        self.before_it, _, self.floor_unread = floor_data(said)
+        self.listed, self.schemas = floor_raises(self.before_it or {}) or [], schemas
+
+    def carried_on(self):
+        """Why the floor as held after the upgrade does not carry on from the
+        one before it: every raise listed then listed still, first, and the
+        floor never lower, whether or not it says a member with a lease
+        raised (the review of 2026-12-22, E: `raises` gone read as none
+        ever raised, and passed). Nothing where the arm read none before
+        it; one that did not read is said in `unheld`, held to nothing."""
+        self.unheld = self.floor_unread
+        if self.before_it is None:
+            return []
+        if floor_raises(self.before_it) is None:
+            self.unheld = f"the raises it listed before the upgrade do not read ({self.before_it.get('raises')!r})"
+        raises = floor_raises(self.held or {})
+        if raises is None:
+            return [f"the generation floor's raises do not read ({self.held.get('raises')!r})"]
+        left = []
+        if len(self.listed) < FLOOR_KEPT and raises[:len(self.listed)] != self.listed:
+            left.append(f"a raise the floor listed before the upgrade is gone: {self.listed} before it, "
+                        f"{raises[:len(self.listed)]} now")
+        was, floor = (str((data or {}).get("floor", "")) for data in (self.before_it, self.held))
+        if was.isdigit() and not (floor.isdigit() and int(floor) >= int(was)):
+            left.append(f"the generation floor is {floor or 'none'} after the upgrade, {was} before it")
+        return left
 
     def repeat_asked(self, identity, now):
         """Whether the upgrade's first leased start may repeat the last raise
@@ -851,6 +902,7 @@ class FloorHeld:
         left = []
         if written:
             self.held, self.since = floor_data(said)[0], []
+            left += self.carried_on()
         if identity:
             self.since.append(identity)
         if written and leased:
