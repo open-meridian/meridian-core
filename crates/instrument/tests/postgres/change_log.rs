@@ -7,7 +7,7 @@ use super::*;
 /// raises no other test's epoch.
 /// A store over a schema of its own, dropped with the URL's last clone
 /// (PO 65).
-fn isolated() -> (Scratch, PostgresStore) {
+pub(super) fn isolated() -> (Scratch, PostgresStore) {
     clocked();
     let url = std::env::var("MERIDIAN_TEST_DATABASE_URL").expect("MERIDIAN_TEST_DATABASE_URL");
     let url = Scratch::schema(&url, &unique("ins_log").replace('-', "_").to_lowercase());
