@@ -8,12 +8,14 @@ use super::*;
 use meridian_changes::timeline::Timeline;
 use meridian_changes::token::Token;
 
-const ANOTHER: &str = "another/00000001";
+pub(super) const ANOTHER: &str = "another/00000001";
 
 /// Writer group 1 of two over one database of eight partitions, its seat
 /// taken at epoch 41 and re-taken as `component`: a session beside it, and
 /// its partitions, the first it owns first.
-fn group_one(component: &'static str) -> (Scratch, PostgresStore, postgres::Client, Vec<String>) {
+pub(super) fn group_one(
+    component: &'static str,
+) -> (Scratch, PostgresStore, postgres::Client, Vec<String>) {
     let (url, migrated) = isolated();
     migrated.make_partitions(8).unwrap();
     drop(migrated);
@@ -57,7 +59,7 @@ fn keeps(admin: &mut postgres::Client, partition: &str, identity: &str) {
 }
 
 /// The identity `partition`'s head keeps, and its epoch.
-fn kept(admin: &mut postgres::Client, partition: &str) -> (String, i64) {
+pub(super) fn kept(admin: &mut postgres::Client, partition: &str) -> (String, i64) {
     let row = admin
         .query_one(
             "SELECT database_identity, epoch FROM book_partition_head WHERE partition = $1",
@@ -155,7 +157,8 @@ fn a_head_with_no_identity_is_on_a_new_timeline_where_this_writer_settled_on_ano
             Ok(Token {
                 generation: 1,
                 epoch: 60,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(60));
@@ -202,7 +205,8 @@ fn a_seat_taken_again_raises_whatever_moved_before_the_looks_transaction() {
                 Ok(Token {
                     generation: 1,
                     epoch: raised,
-                })
+                }
+                .into())
             }),
         );
         assert_eq!(

@@ -222,11 +222,18 @@ impl Seats {
     /// of its databases, and one lags the record once another's re-take
     /// raised it, or once a re-take landed whose store transaction did
     /// not. `held` answers only where this `Seats` took nothing yet.
-    pub fn take_again(&self, holder: &str, why: &str, held: u64) -> Result<Token, NotTaken> {
+    pub fn take_again(
+        &self,
+        holder: &str,
+        why: &str,
+        held: u64,
+    ) -> Result<meridian_changes::seat::Taken, NotTaken> {
         let last = *self.taken.lock().unwrap_or_else(|held| held.into_inner());
         let held = last.map_or(held, |token| token.epoch);
         meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why, held)
-            .map(|token| self.took(token))
+            .inspect(|taken| {
+                self.took(taken.token);
+            })
             .map_err(|failed| self.named(failed))
     }
 }

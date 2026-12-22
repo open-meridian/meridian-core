@@ -272,7 +272,8 @@ fn a_move_by_a_mover_whose_seat_was_taken_again_is_intended_and_switched_at_its_
     // Its seat taken again, as on a new database timeline (4.6).
     let again =
         meridian_changes::seat::take_again(&*open, &seat, "lake-0", "a new timeline", taken.epoch)
-            .unwrap();
+            .unwrap()
+            .token;
     assert!(again > taken, "{again:?} {taken:?}");
     *held.lock().unwrap() = Some(again);
     let changed = causes(&record, &dataset);

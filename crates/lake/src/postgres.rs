@@ -704,7 +704,7 @@ impl PostgresStore {
             .map_err(unavailable)?;
             if moved {
                 match retake(&by, mine) {
-                    Ok(token) => by.token = Some(token),
+                    Ok(taken) => by.token = Some(taken.token),
                     Err(why) => {
                         self.watch.unsettled();
                         return Ok(Timeline::NotRetaken(why));

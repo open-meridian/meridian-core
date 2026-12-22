@@ -321,6 +321,18 @@ impl PostgresStore {
         &self.watch
     }
 
+    /// What this writer knows its database by, made `identity`: what a
+    /// failover leaves it holding (tests).
+    #[doc(hidden)]
+    pub fn known_by(&self, identity: &str) {
+        let _alone = self.watch.alone();
+        self.watch.settled(identity);
+    }
+
+    /// `by`, a take answered and not raised in this database (tests).
+    #[doc(hidden)]
+    pub fn hold_taken(&self, _by: &meridian_changes::TookOver) {}
+
     /// The same store, placing new accounts over `count` partitions (step
     /// 3d; section 6.3).
     pub fn with_partitions(mut self, count: u32) -> Self {
@@ -589,7 +601,7 @@ impl PostgresStore {
                 left = self.timeline_left(&mut **conn, &anchor)?;
                 if left.is_some() {
                     match retake(&by, mine) {
-                        Ok(token) => by.token = Some(token),
+                        Ok(taken) => by.token = Some(taken.token),
                         Err(why) => {
                             self.watch.unsettled();
                             return Ok(Timeline::NotRetaken(why));

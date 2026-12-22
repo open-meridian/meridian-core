@@ -588,7 +588,7 @@ impl Spec {
             match crate::timeline::moved_from(client, self.head, CONTROL, mine)? {
                 false => {}
                 true => match retake(&by, mine) {
-                    Ok(token) => by.token = Some(token),
+                    Ok(taken) => by.token = Some(taken.token),
                     Err(why) => {
                         return Ok((crate::timeline::Timeline::NotRetaken(why), String::new()))
                     }

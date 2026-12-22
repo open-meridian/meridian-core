@@ -130,7 +130,8 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
             Ok(Token {
                 generation: 1,
                 epoch: 50,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(50));
@@ -172,7 +173,8 @@ fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
             Ok(Token {
                 generation: 1,
                 epoch: 50,
-            })
+            }
+            .into())
         }),
     );
     store.timeline_watch().opened("another/00000002");
@@ -1083,7 +1085,8 @@ fn a_re_take_on_a_new_timeline_raises_an_item_above_the_seat_to_its_token() {
             Ok(Token {
                 generation: 1,
                 epoch: 60,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(60));

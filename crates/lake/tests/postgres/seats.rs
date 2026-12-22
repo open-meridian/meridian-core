@@ -175,7 +175,8 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
             Ok(meridian_changes::token::Token {
                 generation: 1,
                 epoch: 50,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(writer.follow_timeline().unwrap(), Timeline::Moved(50));
@@ -217,7 +218,8 @@ fn a_connection_taken_while_another_re_takes_the_lakes_seat_waits_for_the_re_tak
             Ok(meridian_changes::token::Token {
                 generation: 1,
                 epoch: 50,
-            })
+            }
+            .into())
         }),
     );
     writer.timeline_watch().opened("another/00000002");

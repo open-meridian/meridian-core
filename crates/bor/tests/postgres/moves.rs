@@ -283,6 +283,7 @@ async fn a_move_asked_of_the_running_book_is_intended_and_switched_in_the_record
     let again = blocking(|| {
         meridian_changes::seat::take_again(&*open, &seat, "bor-0", "a new timeline", taken.epoch)
             .unwrap()
+            .token
     });
     assert!(again > taken, "{again:?} {taken:?}");
     *held.lock().unwrap() = Some(again);

@@ -91,6 +91,16 @@ pub struct Taken {
     pub items: Vec<crate::assignment::ItemToken>,
 }
 
+/// A take of a seat with no items: a single-writer component's.
+impl From<Token> for Taken {
+    fn from(token: Token) -> Self {
+        Self {
+            token,
+            items: Vec::new(),
+        }
+    }
+}
+
 /// Why a take took nothing, with its words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotTaken {
@@ -385,8 +395,8 @@ pub fn take_again(
     holder: &str,
     why: &str,
     held: u64,
-) -> Result<Token, NotTaken> {
-    taking(open, seat, holder, why, Some(held), &mut None).map(|taken| taken.token)
+) -> Result<Taken, NotTaken> {
+    taking(open, seat, holder, why, Some(held), &mut None)
 }
 
 fn taking(
@@ -709,9 +719,9 @@ pub fn pass_seed(client: &mut postgres::Client, store: &str) -> Result<u64, Stri
 }
 
 /// How a writer re-takes its seat through the record, for a store of its
-/// process that finds its database on a new timeline (M2 4.6): the token of
-/// the re-take, or why there is none.
-pub type Retake = dyn Fn(&crate::TookOver, u64) -> Result<Token, String> + Send + Sync;
+/// process that finds its database on a new timeline (M2 4.6): the re-take's
+/// token and the seat's items as it answered them, or why there is none.
+pub type Retake = dyn Fn(&crate::TookOver, u64) -> Result<Taken, String> + Send + Sync;
 
 /// Each component's re-take, by its name.
 type Retakes = Mutex<Vec<(String, Arc<Retake>)>>;

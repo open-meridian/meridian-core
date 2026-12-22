@@ -623,7 +623,8 @@ fn a_seat_holders_first_take_raises_once_for_the_databases_own_identity() {
     );
     let second =
         as_a_member(|| seats.take_again("writer-a", "a new database timeline", first.epoch))
-            .unwrap();
+            .unwrap()
+            .token;
     assert_eq!(second.generation, 2, "answered: nothing raised again");
     assert_eq!(floor.0 .0.lock().unwrap().raises.len(), 1);
 }
@@ -651,7 +652,8 @@ fn a_re_take_from_a_store_whose_fence_lags_the_record_takes_the_cleared_seat() {
     .expect("taken");
     // One store's database moves timeline: its re-take raises the record.
     let second = as_a_member(|| a.take_again("writer-a", "a new database timeline", first.epoch))
-        .expect("its own seat, taken again");
+        .expect("its own seat, taken again")
+        .token;
     assert!(second.epoch > first.epoch, "{second:?} after {first:?}");
     // The control database moves timeline: the look raises the generation
     // and the holders are cleared, the epochs kept. The other store's
@@ -659,7 +661,9 @@ fn a_re_take_from_a_store_whose_fence_lags_the_record_takes_the_cleared_seat() {
     identity.set("7350000000000000001/00000002");
     let third = as_a_member(|| a.take_again("writer-a", "a new database timeline", first.epoch))
         .map_err(|not| not.to_string());
-    let third = third.expect("the seat's last holder re-takes the cleared seat");
+    let third = third
+        .expect("the seat's last holder re-takes the cleared seat")
+        .token;
     assert_eq!(third.generation, second.generation + 1);
     assert!(third.epoch > second.epoch, "{third:?} after {second:?}");
 
@@ -675,7 +679,8 @@ fn a_re_take_from_a_store_whose_fence_lags_the_record_takes_the_cleared_seat() {
         .expect_err("deposed before the raise: not the seat's last holder");
     assert!(refused.refused(), "{refused:?}");
     let now = as_a_member(|| b.take_again("writer-b", "a new database timeline", over.epoch))
-        .expect("the last holder re-takes it");
+        .expect("the last holder re-takes it")
+        .token;
     assert_eq!(now.generation, third.generation + 1);
 }
 
@@ -878,7 +883,8 @@ fn a_take_while_the_control_database_is_silent_is_refused_naming_it() {
     // the token it held through the silence.
     silent.store(false, Ordering::SeqCst);
     let again = as_a_member(|| seats.take_again("writer-a", "a new database timeline", 0))
-        .expect("re-taken from what it held, once the record answers");
+        .expect("re-taken from what it held, once the record answers")
+        .token;
     assert!(again > first, "{again:?} after {first:?}");
 }
 
@@ -956,7 +962,8 @@ fn a_take_whose_statement_on_the_record_times_out_is_refused_naming_the_control_
         );
     }
     let again = as_a_member(|| seats.take_again("writer-a", "a new database timeline", 0))
-        .expect("re-taken from what it held, once the record answers");
+        .expect("re-taken from what it held, once the record answers")
+        .token;
     assert!(again > first, "{again:?} after {first:?}");
 }
 

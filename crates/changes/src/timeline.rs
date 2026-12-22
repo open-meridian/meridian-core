@@ -349,4 +349,44 @@ mod tests {
             "the identity met while it looked is looked at again"
         );
     }
+
+    /// One system identifier's timelines in order: a connection to one
+    /// lower than the one settled is the old primary's, and says nothing
+    /// new. Before, it marked the timeline moved with nothing to settle it.
+    #[test]
+    fn a_late_connection_to_a_lower_timeline_marks_nothing() {
+        let watch = Watch::default();
+        watch.opened("1/00000001");
+        watch.opened("1/00000002");
+        {
+            let _alone = watch.alone();
+            watch.settled("1/00000002");
+        }
+        watch.opened("1/00000001");
+        assert!(!watch.moved(), "nothing to look at");
+        assert_eq!(watch.held_to().as_deref(), Some("1/00000002"));
+        // Another system identifier's is not lower: it is another database.
+        watch.opened("2/00000001");
+        assert!(watch.moved());
+    }
+
+    /// Three timelines met out of order: a look that settles the second
+    /// leaves the third to be looked at, though it was met before it.
+    #[test]
+    fn a_timeline_met_before_a_lower_one_is_still_looked_at() {
+        let watch = Watch::default();
+        watch.opened("1/00000001");
+        watch.opened("1/00000003");
+        watch.opened("1/00000002");
+        {
+            let _alone = watch.alone();
+            watch.settled("1/00000002");
+        }
+        assert!(watch.moved(), "the third is not settled by the second");
+        {
+            let _alone = watch.alone();
+            watch.settled("1/00000003");
+        }
+        assert!(!watch.moved());
+    }
 }

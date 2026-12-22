@@ -44,7 +44,8 @@ fn a_write_while_the_seat_is_re_taken_waits_and_commits_under_the_re_take() {
             Ok(Token {
                 generation: 1,
                 epoch: 88,
-            })
+            }
+            .into())
         }),
     );
     store.timeline_watch().opened("another/00000002");
@@ -424,7 +425,8 @@ fn a_re_take_of_a_seat_the_generations_raise_emptied_takes_it_afresh() {
         meridian_changes::timeline::DATABASE_TIMELINE,
         taken.epoch,
     )
-    .expect("a seat nobody holds is taken afresh");
+    .expect("a seat nobody holds is taken afresh")
+    .token;
     assert_eq!(again.generation, taken.generation + 1);
     assert!(again.epoch > taken.epoch, "{again:?} after {taken:?}");
     assert_eq!(
@@ -499,7 +501,8 @@ fn a_member_deposed_before_the_raise_does_not_retake_the_cleared_seat() {
         meridian_changes::timeline::DATABASE_TIMELINE,
         b.epoch,
     )
-    .expect("its last holder re-takes it");
+    .expect("its last holder re-takes it")
+    .token;
     assert_eq!(again.generation, b.generation + 1);
 }
 
