@@ -105,7 +105,18 @@ impl StoreError {
         match self {
             // An item its move let go and has not opened, past the hold:
             // refused naming it and why (M2 4.2 step 5; DL 2026-12-19).
-            StoreError::Held(words) if meridian_changes::is_not_served(&words) => words,
+            // A request addressed to an owner value carries the retry-after
+            // beside it (M5 5.5: "the hold ends first").
+            StoreError::Held(words) if meridian_changes::is_not_served(&words) => {
+                match meridian_bus::routing::asked::now() {
+                    None => words,
+                    Some(_) => meridian_bus::refusal_status_retrying(
+                        meridian_bus::RefusalStatus::Unavailable,
+                        meridian_changes::moves::HELD_RETRY_SECONDS,
+                        words,
+                    ),
+                }
+            }
             StoreError::Held(words) => meridian_bus::refusal_retrying(
                 meridian_pb::v1::RefusalReason::Overloaded as i32,
                 meridian_changes::moves::HELD_RETRY_SECONDS,
