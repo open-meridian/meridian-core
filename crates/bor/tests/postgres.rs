@@ -8140,8 +8140,8 @@ async fn a_writer_taken_over_is_found_so_by_heads_made_after_its_takeover_and_it
         }
         assert_eq!(
             Store::follow_timeline(one_store.as_ref()).unwrap(),
-            Timeline::NotMine(10),
-            "the writer taken over is another's by a head made after its takeover"
+            Timeline::NotMine(raised),
+            "the writer taken over is another's by its group's own row"
         );
         let looked = Store::follow_timeline(&successor).unwrap();
         assert!(
@@ -8157,10 +8157,10 @@ async fn a_writer_taken_over_is_found_so_by_heads_made_after_its_takeover_and_it
 /// writer of a third group, at a count of three, taking a partition group 1
 /// owns at a count of two: a lowered count, or a raised one's rollout, the
 /// counts side by side (section 6.3) -- deposes group 1's writer at its
-/// look at the timeline, and is never taken at group 1's epoch by a first
-/// batch (step 3d; section 3; the review of 9c382a7f, finding 3). That
-/// takeover raises no row of group 1's, so its own row alone still reads
-/// as its writer's; the takeover's record at the head's epoch names the
+/// first batch there, and is never taken at group 1's epoch by it (step 3d;
+/// section 3; the review of 9c382a7f, finding 3). That takeover raises no
+/// row of group 1's, which is all a look reads (M2 4.6), so the head's own
+/// compare refuses the batch: the takeover's record at the head's epoch names the
 /// partition, which a head made at the control partition's epoch is by
 /// none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8244,8 +8244,8 @@ async fn a_head_never_written_that_another_groups_takeover_raised_deposes_its_wr
     blocking(move || drop((broker, zero, one, zero_store, one_store, migrated)));
     assert_eq!(
         looked,
-        Timeline::NotMine(raised),
-        "group 1's writer is another's by {taken}, which group 2's takeover raised"
+        Timeline::Same,
+        "the look reads group 1's own row, which group 2's takeover did not raise"
     );
     assert!(
         fenced_by(&written, raised),
@@ -8351,8 +8351,9 @@ async fn a_head_never_written_made_above_its_groups_epoch_deposes_no_writer_and_
 /// not reach -- a third group's, by the switch, while a raised count rolls
 /// out and a member of group 1 still runs at two (section 6.3): the switch
 /// names the head its target's and sets it at that group's epoch, and no
-/// takeover's record names it. It deposes the member at two at its look at
-/// the timeline, and is never taken at group 1's epoch by a first batch:
+/// takeover's record names it. It deposes the member at two at its first
+/// batch there, and is never taken at group 1's epoch by it; a look reads
+/// the group's own row alone (M2 4.6):
 /// that member reads a group past its count as its own rendezvous owner's,
 /// so only the name on the head tells it another writer holds it (step 3d;
 /// section 3; the review of 1dffd174, point 2).
@@ -8463,8 +8464,8 @@ async fn a_head_never_written_moved_to_a_group_past_a_members_count_deposes_its_
     blocking(move || drop((broker, zero, one, zero_store, one_store, migrated)));
     assert_eq!(
         looked,
-        Timeline::NotMine(theirs),
-        "group 1's member at two is another's by {moved}, which the switch gave group 2"
+        Timeline::Same,
+        "the look reads group 1's own row, never {moved}'s head"
     );
     assert!(
         fenced_by(&written, theirs),
