@@ -163,6 +163,55 @@ fn a_routed_write_is_held_until_its_moves_switch_and_then_the_targets() {
     written_as(one.as_ref(), "g1", &dataset, "m3", after).expect("the target serves it");
 }
 
+/// Review b2-part2b F11, the lake's (M5 5.5: the source serves until the
+/// let-go): a range moved into group 1 and never written there, its token
+/// not learnt by group 1's writer, is moved out again. Asked while that
+/// move is intended and not let go, the writer holds the write until the
+/// switch: never compared below the head the first move opened, so never
+/// refused as fenced, and never told to step down.
+#[test]
+fn a_source_that_has_not_learnt_its_token_holds_the_write_and_never_steps_down() {
+    let (_url, zero, one) = two_groups("lake-routed-source");
+    let dataset = written_by(&zero, 0, "routedsource");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_routed_source_record", &dataset, 2, (0, 0));
+    let mine = seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
+    let moved = |to: u32| {
+        let ended = mover(&zero, &record, Arc::clone(&mine))
+            .run(&dataset, to, &Move::default())
+            .expect("the move ran");
+        assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+        token_in(&record, &dataset)
+    };
+    let moved_in_at = moved(1);
+    let said: Arc<std::sync::Mutex<Vec<Result<(), String>>>> = Default::default();
+    points::arm("lake.move.intended", &dataset, {
+        let (one, said, held) = (Arc::clone(&one), Arc::clone(&said), dataset.clone());
+        Arc::new(move |_| {
+            // On a thread of its own, as a request is.
+            let (one, held) = (Arc::clone(&one), held.clone());
+            let answered = std::thread::spawn(move || {
+                written_as(one.as_ref(), "g1", &held, "s1", moved_in_at)
+            });
+            said.lock().unwrap().push(answered.join().unwrap());
+            Ok(())
+        })
+    });
+    let home = moved(0);
+    points::disarm("lake.move.intended", &dataset);
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "group 1's writer, its seat its own, was told to step down: {said:?}"
+    );
+    let said = said.lock().unwrap();
+    assert_eq!(said.len(), 1, "asked once, intended: {said:?}");
+    hold_ended(said[0].as_ref().unwrap_err());
+    // Switched since: the target's, named.
+    let refused = missed(&written_as(one.as_ref(), "g1", &dataset, "s2", moved_in_at).unwrap_err());
+    assert_eq!(owner_of(&refused), ("g0", home));
+}
+
 /// The writer whose seat another took: routed at the new token, "not the
 /// owner"; routed at its own, refused at the head as fenced. The facts of
 /// both name its token and the owner's.

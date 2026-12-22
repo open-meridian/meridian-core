@@ -173,11 +173,24 @@ impl PostgresStore {
     /// ([`Self::learn_from_record`]): open, naming its group and this
     /// database, its seat still held, read after the row.
     pub(super) fn mine_to_learn(&self, item: &str, row: &Assigned) -> Result<bool> {
+        Ok(row.moving_to.is_none() && self.seat_still_held(item, row)?)
+    }
+
+    /// Whether `row`, read just before, has a move of `item` from this
+    /// writer's group and this database under way, not switched yet: the
+    /// item is its source's until the switch (M5 5.3), this member's while
+    /// it holds its group's seat.
+    pub(super) fn moving_from_here(&self, item: &str, row: &Assigned) -> Result<bool> {
+        Ok(row.moving_to.is_some() && self.seat_still_held(item, row)?)
+    }
+
+    /// Whether `row` names this writer's group and this database, and this
+    /// member still holds that group's seat, read after the row. One that
+    /// reads the seat is another member's steps down, as one refused at the
+    /// head does (M2 3.4).
+    fn seat_still_held(&self, item: &str, row: &Assigned) -> Result<bool> {
         let mine = self.groups.mine();
-        if row.moving_to.is_some()
-            || row.writer_group != mine
-            || row.database != Some(self.database)
-        {
+        if row.writer_group != mine || row.database != Some(self.database) {
             return Ok(false);
         }
         let Some(placing) = self.placing.get() else {

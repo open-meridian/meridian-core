@@ -16,6 +16,10 @@ enum Answers {
     /// The record names this writer's group and database, under a token it
     /// does not hold yet: learnt where it still holds its seat, and served.
     Learns,
+    /// Moving from here under a token it does not hold, its record's row
+    /// not switched yet: held while it holds its seat, never compared with
+    /// its head, which would refuse it as fenced.
+    MovingAway,
     /// Its group's, in another of the lake's databases: asked of the store
     /// there.
     In(u32),
@@ -64,8 +68,7 @@ fn answers(look: &Look<'_>, mine: u32, here: u32) -> Answers {
     match (look.finds, look.row) {
         (Finds::Holds, _) => Answers::Serves,
         (_, Some(row)) if look.known && row.moving_to.is_none() => Answers::Learns,
-        // Moving from here: its head holds the write, or fences it.
-        (_, Some(_)) if look.known => Answers::Serves,
+        (_, Some(_)) if look.known => Answers::MovingAway,
         _ => Answers::NotThisWriter,
     }
 }
@@ -149,6 +152,11 @@ impl PostgresStore {
             (Answers::Learns, Some(row)) if self.mine_to_learn(range, row)? => {
                 self.fence.learn(range, row.token, row.database);
                 return Ok(Routed::Served);
+            }
+            (Answers::MovingAway, Some(row)) if self.moving_from_here(range, row)? => {
+                return Err(StoreError::Held(format!(
+                    "range {range} is moving to another writer: ask again in a moment"
+                )));
             }
             _ => {}
         }
@@ -252,12 +260,12 @@ mod tests {
             ..look(Finds::Holds, 0)
         };
         assert_eq!(answers(&held, 0, 0), Answers::Serves);
-        // Its token let go already: the head holds the write still.
-        let let_go = Look {
-            finds: Finds::NotHeld,
-            ..held
-        };
-        assert_eq!(answers(&let_go, 0, 0), Answers::Serves);
+        // Under a token it does not hold, let go or not yet: held without
+        // its head asked (review b2-part2b F11).
+        for finds in [Finds::NotHeld, Finds::RoutedAbove] {
+            let not_learnt = Look { finds, ..held };
+            assert_eq!(answers(&not_learnt, 0, 0), Answers::MovingAway);
+        }
         let switched = row(1, 1, None);
         let after = Look {
             row: Some(&switched),
