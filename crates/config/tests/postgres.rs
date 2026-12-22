@@ -4124,3 +4124,5 @@ mod ownership;
 mod raise;
 #[path = "postgres/seats.rs"]
 mod seats;
+#[path = "postgres/split.rs"]
+mod split;

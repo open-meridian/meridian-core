@@ -302,7 +302,7 @@ fn moved_to_another(
 const SEED: &str = "seed";
 
 /// The cause that brought the seat from `read` to `after`, through
-/// `ownership_seat_cause` (0044): the why of the newest take between them,
+/// `ownership_seat_cause` (0045): the why of the newest take between them,
 /// or [`SEED`] where the seed alone raised it.
 fn cause(
     client: &mut postgres::Client,

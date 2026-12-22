@@ -299,6 +299,13 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0044_ownership_answered_identity.sql"),
         then: None,
     },
+    // A seat's cause between two epochs (M2 I5; rows PR 1b).
+    Migration {
+        version: 45,
+        name: "ownership_split",
+        sql: include_str!("../migrations/0045_ownership_split.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account
