@@ -96,7 +96,7 @@ pub(super) fn row_of(h: &TwoDatabases, partition: &str) -> Assigned {
 
 /// `partition` moved to writer group `to` by `h`'s mover, through the
 /// record: how it ended, and how many opens of it the mover reached.
-fn moved_counting_opens(h: &TwoDatabases, partition: &str, to: u32) -> (Ended, usize) {
+pub(super) fn moved_counting_opens(h: &TwoDatabases, partition: &str, to: u32) -> (Ended, usize) {
     let opens = Arc::new(AtomicU64::new(0));
     {
         let opens = Arc::clone(&opens);

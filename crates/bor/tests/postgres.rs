@@ -14177,3 +14177,6 @@ mod placing;
 
 #[path = "postgres/moved_in.rs"]
 mod moved_in;
+
+#[path = "postgres/routed.rs"]
+mod routed;

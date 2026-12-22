@@ -45,6 +45,7 @@ use crate::store::{
 };
 
 mod conservation;
+mod owning;
 mod placing;
 mod seed;
 pub use conservation::{conservation_is_on, conservation_once};
@@ -3478,6 +3479,8 @@ impl PostgresStore {
                 }
                 return Err(StoreError::NotOwned { group, partition });
             }
+            // Routed here by its asker's map: M5 5.3's table, before any work.
+            self.answers_as_routed(account_id, &partition)?;
             let lane = self.lane(&partition);
             let acted =
                 crate::group_commit::act(&lane, command.clone(), decide, |batch, decider| {
@@ -3600,6 +3603,7 @@ impl Store for PostgresStore {
                 decide,
             )
         })
+        .inspect_err(|failed| self.says_owner(account_id, failed))
     }
 
     fn raise_shard(&self, instance: &str, shard: u32, epoch: u64) -> Result<u64> {

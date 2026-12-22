@@ -401,6 +401,10 @@ impl StoreError {
             // Its writer fenced, by a newer epoch or told to stop: asked
             // again of the writer that serves (items 110 and 120).
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
+            // Routed here and another group's (M5 5.3): never handed on.
+            StoreError::NotOwned { .. } if meridian_bus::routing::asked::now().is_some() => {
+                meridian_bus::routing::asked::not_the_owner(self)
+            }
             other => other.to_string(),
         }
     }
