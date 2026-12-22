@@ -2409,6 +2409,7 @@ fn again(failed: &StoreError) -> StoreError {
             group: *group,
         },
         StoreError::Held(words) => StoreError::Held(words.clone()),
+        StoreError::Overloaded(words) => StoreError::Overloaded(words.clone()),
         StoreError::KeyFixed {
             data_type,
             row_key,
@@ -2624,7 +2625,7 @@ impl PostgresStore {
                 // Refused again, or not kept: for load, with a retry-after
                 // ([`StoreError::on_the_bus`]). What it was owed is made
                 // before the batch that asks again.
-                done = Err(StoreError::Held(format!(
+                done = Err(StoreError::Overloaded(format!(
                     "dataset {dataset}'s batch needs more month tables than one transaction \
                      makes: they are made before it; ask again in a moment"
                 )));

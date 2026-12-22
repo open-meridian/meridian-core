@@ -98,6 +98,23 @@ fn facts_in(refused: &str) -> OwnershipFacts {
     }
 }
 
+/// `refused` is a hold that ended first (M5 5.5): UNAVAILABLE, to be asked
+/// again in a second, never "not the owner" and never OVERLOADED.
+fn hold_ended(refused: &str) {
+    assert!(!routing::is_ownership_refusal(refused), "{refused}");
+    let status = meridian_bus::read_refusal_status(refused).map(|(status, _, _)| status);
+    assert_eq!(
+        status,
+        Some(meridian_bus::RefusalStatus::Unavailable),
+        "{refused}"
+    );
+    assert_eq!(
+        meridian_bus::refusal_retry_after(refused),
+        Some(1),
+        "{refused}"
+    );
+}
+
 /// Its writer serves a command routed at its own token and below it; the
 /// other group's member answers "not the owner", naming the owner and the
 /// token the record holds; and one routed above the writer's own token,
@@ -225,12 +242,8 @@ fn closed_by_its_owner_and_opened_by_the_next(
     let (owners, closed) = asked_by(&map, account, |owner| moved_at(h, owner, account, to));
     let closed = closed.unwrap_err();
     assert_eq!(entries(), before + 1, "closed: {closed}");
-    assert!(!routing::is_ownership_refusal(&closed), "{closed}");
+    hold_ended(&closed);
     assert!(closed.contains(to), "names where it goes: {closed}");
-    assert!(
-        meridian_bus::refusal_retry_after(&closed).is_some(),
-        "to be asked again: {closed}"
-    );
     assert_eq!(owners, ["g0"]);
 
     let (owners, opened) = asked_by(&map, account, |owner| moved_at(h, owner, account, to));
@@ -414,8 +427,7 @@ async fn a_source_that_has_not_learnt_its_token_holds_the_command_until_the_swit
         let said = said.lock().unwrap();
         assert_eq!(said.len(), 1, "asked once, let go: {said:?}");
         let held = said[0].as_ref().unwrap_err();
-        assert!(!routing::is_ownership_refusal(held), "{held}");
-        assert!(meridian_bus::refusal_retry_after(held).is_some(), "{held}");
+        hold_ended(held);
         assert!(!meridian_changes::fenced_seen(), "its seat is its own");
     });
     blocking(move || drop(h));
@@ -600,11 +612,7 @@ async fn a_routed_command_is_held_until_its_moves_switch_and_then_the_targets() 
         let said = said.lock().unwrap();
         assert_eq!(said.len(), 1, "asked once, let go: {said:?}");
         let held = said[0].as_ref().unwrap_err();
-        assert!(!meridian_bus::routing::is_ownership_refusal(held), "{held}");
-        assert!(
-            meridian_bus::refusal_retry_after(held).is_some(),
-            "held, to be asked again: {held}"
-        );
+        hold_ended(held);
         asked_of(&h.one.1, "g1", (&partition, &account), token())
             .expect("served by the target once open");
     });

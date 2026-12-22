@@ -106,7 +106,11 @@ impl Lake {
     ) -> StoreResult<T> {
         loop {
             let failed = match act() {
-                Err(failed @ (StoreError::Held(_) | StoreError::NotOwned { .. })) => failed,
+                Err(
+                    failed @ (StoreError::Held(_)
+                    | StoreError::Overloaded(_)
+                    | StoreError::NotOwned { .. }),
+                ) => failed,
                 Err(fenced @ StoreError::Fenced(_)) => {
                     self.store.says_owner(&ranges());
                     return Err(fenced);

@@ -53,11 +53,17 @@ pub enum StoreError {
 
     /// A write to a range a move is switching (step 3d; section 6.8, the
     /// hold): tried again until the switch ends, at most
-    /// `moves.holdSeconds`, then refused OVERLOADED with a retry-after.
-    /// And a batch refused twice for more month tables than its
-    /// transaction makes (v31a.17): they are made before it is asked again.
+    /// `moves.holdSeconds`, then refused with a retry-after: UNAVAILABLE
+    /// where it was addressed to an owner value (M5 5.5), else OVERLOADED.
     #[error("{0}")]
     Held(String),
+
+    /// Refused for load, OVERLOADED with a retry-after whatever it was
+    /// addressed to: a batch refused twice for more month tables than its
+    /// transaction makes (v31a.17), made before it is asked again; and a
+    /// count of the listing that is being read or could not be.
+    #[error("{0}")]
+    Overloaded(String),
 
     /// A restatement that changes its row key's valid time or first subject
     /// (step 3d; the-lake rule 5, ruled 2026-11-12): refused
@@ -94,8 +100,10 @@ pub enum StoreError {
 
 impl StoreError {
     /// As the bus carries it to the writer's caller: held past the hold,
-    /// OVERLOADED with its retry-after (section 6.8), UNAVAILABLE naming
-    /// it where it needs an item its move has not opened; a plugin shard's
+    /// UNAVAILABLE with a retry-after where it was addressed to an owner
+    /// value (M5 5.5), else OVERLOADED with one (section 6.8), or in plain
+    /// words where it needs an item its move has not opened; refused for
+    /// load, OVERLOADED with a retry-after; a plugin shard's
     /// epoch passed, SHARD_FENCED, and its sidecar exits (step 3d,
     /// checkpoint 5, item 32); this writer fenced, UNAVAILABLE with
     /// retry-after 1, to be asked again (items 110 and 120; review-c5n5
@@ -103,25 +111,25 @@ impl StoreError {
     /// other failure as the store said it.
     pub fn on_the_bus(self) -> String {
         match self {
+            // A request addressed to an owner value, its hold ended first
+            // (M5 5.5).
+            StoreError::Held(words) if meridian_bus::routing::asked::now().is_some() => {
+                meridian_bus::refusal_status_retrying(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    meridian_changes::moves::HELD_RETRY_SECONDS,
+                    words,
+                )
+            }
             // An item its move let go and has not opened, past the hold:
             // refused naming it and why (M2 4.2 step 5; DL 2026-12-19).
-            // A request addressed to an owner value carries the retry-after
-            // beside it (M5 5.5: "the hold ends first").
-            StoreError::Held(words) if meridian_changes::is_not_served(&words) => {
-                match meridian_bus::routing::asked::now() {
-                    None => words,
-                    Some(_) => meridian_bus::refusal_status_retrying(
-                        meridian_bus::RefusalStatus::Unavailable,
-                        meridian_changes::moves::HELD_RETRY_SECONDS,
-                        words,
-                    ),
-                }
+            StoreError::Held(words) if meridian_changes::is_not_served(&words) => words,
+            StoreError::Held(words) | StoreError::Overloaded(words) => {
+                meridian_bus::refusal_retrying(
+                    meridian_pb::v1::RefusalReason::Overloaded as i32,
+                    meridian_changes::moves::HELD_RETRY_SECONDS,
+                    words,
+                )
             }
-            StoreError::Held(words) => meridian_bus::refusal_retrying(
-                meridian_pb::v1::RefusalReason::Overloaded as i32,
-                meridian_changes::moves::HELD_RETRY_SECONDS,
-                words,
-            ),
             StoreError::ShardFenced(fenced) => {
                 meridian_bus::refusal(meridian_pb::v1::RefusalReason::ShardFenced as i32, fenced)
             }

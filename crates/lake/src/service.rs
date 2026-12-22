@@ -758,7 +758,7 @@ fn refusal_of(failed: crate::store::StoreError, field: &str, keys: &[(i16, Strin
 /// that read failed (the hot layer's `Count`), counted as a refusal for
 /// load; as the store said it otherwise.
 fn count_refused(failed: crate::store::StoreError) -> String {
-    if matches!(failed, crate::store::StoreError::Held(_)) {
+    if matches!(failed, crate::store::StoreError::Overloaded(_)) {
         meridian_budget::count_refusal();
     }
     failed.on_the_bus()
@@ -2317,6 +2317,7 @@ impl Lake {
                     Ok(done) => self.published(&dataset, &done, &mut said),
                     Err(
                         failed @ (crate::store::StoreError::Held(_)
+                        | crate::store::StoreError::Overloaded(_)
                         | crate::store::StoreError::NotOwned { .. }),
                     ) if hold.lasts() => {
                         tracing::debug!(dataset, %failed, "a write's rows held: routed again");

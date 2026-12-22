@@ -152,10 +152,18 @@ pub enum StoreError {
     NotPlaced(String),
 
     /// An act on an account between its move's close and its open (step
-    /// 3d; the resilience spec's section 6.8, the hold): UNAVAILABLE, with
-    /// a retry-after, until the open.
+    /// 3d; the resilience spec's section 6.8, the hold), or on a partition
+    /// a move holds: refused with a retry-after, UNAVAILABLE where it was
+    /// addressed to an owner value (M5 5.5), else OVERLOADED.
     #[error("{0}")]
     Held(String),
+
+    /// An act refused for load or for a rollout, no hold of its own ended:
+    /// an account's move aborted for its target's lag or its switch's
+    /// bound, or waiting for the book's rollout. OVERLOADED, with a
+    /// retry-after, whatever it was addressed to.
+    #[error("{0}")]
+    Overloaded(String),
 
     /// An act refused while something else under way stands in its way
     /// (step 3d: a move of the same account), naming the field:
@@ -387,12 +395,24 @@ impl StoreError {
                 &[field.to_string()],
                 words,
             ),
-            // Held past the hold (section 6.8): OVERLOADED, its retry-after.
-            StoreError::Held(words) => meridian_bus::refusal_retrying(
-                meridian_pb::v1::RefusalReason::Overloaded as i32,
-                crate::moves::HELD_RETRY_SECONDS,
-                words,
-            ),
+            // A command addressed to an owner value, its hold ended first (M5
+            // 5.5): UNAVAILABLE, its retry-after.
+            StoreError::Held(words) if meridian_bus::routing::asked::now().is_some() => {
+                meridian_bus::refusal_status_retrying(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    crate::moves::HELD_RETRY_SECONDS,
+                    words,
+                )
+            }
+            // Any other held past the hold (section 6.8), and every act
+            // refused for load: OVERLOADED, its retry-after.
+            StoreError::Held(words) | StoreError::Overloaded(words) => {
+                meridian_bus::refusal_retrying(
+                    meridian_pb::v1::RefusalReason::Overloaded as i32,
+                    crate::moves::HELD_RETRY_SECONDS,
+                    words,
+                )
+            }
             // Its plugin shard's epoch is no longer the instance's (step 3d,
             // checkpoint 5, item 32): its sidecar exits.
             StoreError::ShardFenced(fenced) => {

@@ -49,6 +49,26 @@ fn missed(refused: &str) -> OwnershipFacts {
     facts_of(refused)
 }
 
+/// `refused` is a hold that ended first (M5 5.5): UNAVAILABLE, to be asked
+/// again in a second, never "not the owner" and never OVERLOADED.
+fn hold_ended(refused: &str) {
+    assert!(
+        !meridian_bus::routing::is_ownership_refusal(refused),
+        "{refused}"
+    );
+    let status = meridian_bus::read_refusal_status(refused).map(|(status, _, _)| status);
+    assert_eq!(
+        status,
+        Some(meridian_bus::RefusalStatus::Unavailable),
+        "{refused}"
+    );
+    assert_eq!(
+        meridian_bus::refusal_retry_after(refused),
+        Some(1),
+        "{refused}"
+    );
+}
+
 /// `dataset`'s token in the record.
 fn token_in(record: &Scratch, dataset: &str) -> Token {
     let held = now(record, dataset).token;
@@ -133,11 +153,7 @@ fn a_routed_write_is_held_until_its_moves_switch_and_then_the_targets() {
     let said = said.lock().unwrap();
     assert_eq!(said.len(), 1, "asked once, let go: {said:?}");
     for held in said.iter() {
-        assert!(!meridian_bus::routing::is_ownership_refusal(held), "{held}");
-        assert!(
-            meridian_bus::refusal_retry_after(held).is_some(),
-            "held, to be asked again: {held}"
-        );
+        hold_ended(held);
     }
     let after = token_in(&record, &dataset);
     assert!(after > before, "{after:?} {before:?}");

@@ -223,3 +223,27 @@ async fn a_routed_write_whose_range_is_held_at_a_later_look_is_held_on_then_writ
         .expect("held on, then written");
     assert_eq!(reply.recorded, 1);
 }
+
+/// M5 5.5, "the hold ends first": a routed write held past its hold is
+/// UNAVAILABLE, to be asked again in a second. One refused for load is
+/// OVERLOADED, routed or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_write_held_past_its_hold_is_unavailable_and_one_for_load_overloaded() {
+    let g = two_groups();
+    g.store.answer_as_routed(|_, _| Ok(()));
+    g.store
+        .hold_for("coinbase-1:daily", Duration::from_secs(30));
+    let held = addressed(&g, 0, vec![price("coinbase-1:daily", "k", "7")], "")
+        .await
+        .unwrap_err();
+    assert!(held.contains("unavailable retry=1]"), "{held}");
+    assert_eq!(g.store.heads().unwrap().get("coinbase-1:daily"), None);
+    let load = || crate::store::StoreError::Overloaded("its counts".into()).on_the_bus();
+    let routed = asked::within(Asked::new("g0", &[]), load);
+    assert_eq!(routed, load());
+    assert_eq!(
+        meridian_bus::read_refusal(&routed).map(|(reason, _)| reason),
+        Some(meridian_pb::v1::RefusalReason::Overloaded as i32),
+        "{routed}"
+    );
+}

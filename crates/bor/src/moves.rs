@@ -341,7 +341,7 @@ fn aborted(
             field: "account_id",
             words,
         },
-        _ => StoreError::Held(words),
+        _ => StoreError::Overloaded(words),
     }
 }
 
@@ -456,7 +456,7 @@ pub fn move_account_with(
             // and it is answered OVERLOADED with a retry-after, as a move
             // aborted for lag is.
             if let Some(behind) = store.rollout_holds(account, target)? {
-                return Err(StoreError::Held(format!(
+                return Err(StoreError::Overloaded(format!(
                     "the move of account {account} to {target} waits for a rollout in \
                      progress: {behind}; the account stays in {placed}; ask again"
                 )));
@@ -802,6 +802,24 @@ mod tests {
             said.contains(&(meridian_pb::v1::RefusalReason::Overloaded as i32).to_string()),
             "{said}"
         );
+        // Addressed to an owner value, UNAVAILABLE (M5 5.5); a move
+        // refused for load stays OVERLOADED.
+        let routed = meridian_bus::routing::asked::Asked::new("g0", &[]);
+        meridian_bus::routing::asked::within(routed, || {
+            let said = held.on_the_bus();
+            let status = meridian_bus::read_refusal_status(&said).map(|(status, _, _)| status);
+            assert_eq!(status, Some(meridian_bus::RefusalStatus::Unavailable));
+            assert_eq!(
+                meridian_bus::refusal_retry_after(&said),
+                Some(HELD_RETRY_SECONDS)
+            );
+            let load = StoreError::Overloaded("its target's lag".into()).on_the_bus();
+            assert_eq!(
+                meridian_bus::read_refusal(&load).map(|(reason, _)| reason),
+                Some(meridian_pb::v1::RefusalReason::Overloaded as i32),
+                "{load}"
+            );
+        });
         // Anything else is answered at once.
         let mut once = 0;
         let refused = holding(Duration::from_secs(5), || -> Result<()> {
