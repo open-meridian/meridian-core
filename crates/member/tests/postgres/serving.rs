@@ -360,3 +360,56 @@ fn each_components_login_is_tried_with_the_serving_password_and_its_membership()
         None
     );
 }
+
+/// Review rows PR 1 R4 F4 (M2 2.5: "v32 members come up and stand by"): a
+/// take refused for what time settles -- the record holding no shape for
+/// the store yet, or its seed not passed -- is typed not yet, apart from a
+/// final refusal such as a count not the record's. A writer that took its
+/// lease gives it back and stands by again on it, and never ends its
+/// process. Before, both were refusals like any other, and the leased
+/// writer gave its lease back and ended: CrashLoopBackOff through the
+/// migrate.
+#[test]
+fn a_take_refused_for_what_time_settles_is_not_yet_and_a_final_one_is_not() {
+    let url = super::floor::record_at("not_yet");
+    let take = |groups: u32| {
+        super::floor::as_a_member(|| {
+            meridian_member::record::Seats::through(
+                meridian_changes::seat::Seat {
+                    store: "street".into(),
+                    writer_group: 0,
+                    writer_groups: groups,
+                },
+                {
+                    let at = url.to_string();
+                    move || {
+                        postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string())
+                    }
+                },
+                meridian_member::floor::Look::waiting(),
+            )
+            .take("street-0_1", "a start")
+        })
+        .expect_err("refused")
+    };
+    let no_shape = format!("{:?}", take(1));
+    assert!(no_shape.starts_with("NotYet("), "no shape yet: {no_shape}");
+    let mut record = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let seat = meridian_changes::seat::Seat {
+        store: "street".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    meridian_changes::seat::seed(&mut record, &seat, 0).unwrap();
+    let not_passed = format!("{:?}", take(1));
+    assert!(
+        not_passed.starts_with("NotYet("),
+        "seed not passed: {not_passed}"
+    );
+    meridian_changes::seat::pass_seed(&mut record, "street").unwrap();
+    let another_count = format!("{:?}", take(2));
+    assert!(
+        another_count.starts_with("Refused(") && another_count.contains("not the owner"),
+        "a count not the record's is final: {another_count}"
+    );
+}

@@ -28,6 +28,11 @@ use crate::token::Token;
 /// Every refusal of a take begins with this.
 pub const REFUSED: &str = "seat take refused:";
 
+/// The SQLSTATE of a take's refusal that time settles
+/// (`object_not_in_prerequisite_state`): its words begin with [`REFUSED`]
+/// too ([`NotTaken::NotYet`]).
+pub const NOT_YET: &str = "55000";
+
 /// Every refusal of a seed begins with this.
 pub const SEED_REFUSED: &str = "seat seed refused:";
 
@@ -66,6 +71,9 @@ pub enum Take {
     Won(Token),
     /// Refused, and nothing written: its words.
     Refused(String),
+    /// Refused for what time settles ([`NOT_YET`]), nothing written: its
+    /// words.
+    NotYet(String),
     /// Not made: the login lacks a right the call needs. Nothing written,
     /// and nothing the record said of the seat.
     NoRight(String),
@@ -87,10 +95,16 @@ pub struct Taken {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotTaken {
     /// The record answered, and the seat is not this member's to take
-    /// ([`REFUSED`] before its words): its count is not the record's, its
-    /// shape or seed is not there yet, no raise is named for its identity,
-    /// or the take's answer was lost and the seat read back is unchanged.
+    /// ([`REFUSED`] before its words): its count is not the record's, or
+    /// the take's answer was lost and the seat read back is unchanged.
     Refused(String),
+    /// The record answered, and the seat is taken by nobody until time
+    /// settles what it waits on ([`REFUSED`] before its words, SQLSTATE
+    /// [`NOT_YET`]): the control database in recovery, no raise named for
+    /// its identity, the store's shape not seeded or its seed not passed
+    /// (M2 2.5, 6.4). A writer that took its lease gives it back and stands
+    /// by again; it never ends its process for it (review rows PR 1 R4 F4).
+    NotYet(String),
     /// The record answered, and another member holds the seat at an epoch
     /// past the one this take read: it took it ([`REFUSED`] before its
     /// words). Read from the seat, never from the words (L1): a writer
@@ -106,7 +120,15 @@ pub enum NotTaken {
 impl NotTaken {
     /// Whether the record refused the seat.
     pub fn refused(&self) -> bool {
-        matches!(self, Self::Refused(_) | Self::AnotherTook(_))
+        matches!(
+            self,
+            Self::Refused(_) | Self::NotYet(_) | Self::AnotherTook(_)
+        )
+    }
+
+    /// Whether the refusal is one time settles ([`Self::NotYet`]).
+    pub fn not_yet(&self) -> bool {
+        matches!(self, Self::NotYet(_))
     }
 
     /// Whether another member took the seat since this take read it.
@@ -118,9 +140,10 @@ impl NotTaken {
 impl std::fmt::Display for NotTaken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused(words) | Self::AnotherTook(words) | Self::Failed(words) => {
-                f.write_str(words)
-            }
+            Self::Refused(words)
+            | Self::NotYet(words)
+            | Self::AnotherTook(words)
+            | Self::Failed(words) => f.write_str(words),
         }
     }
 }
@@ -191,6 +214,9 @@ pub fn call(
                     && db.message().starts_with(REFUSED) =>
             {
                 Take::Refused(db.message().to_string())
+            }
+            Some(db) if db.code().code() == NOT_YET && db.message().starts_with(REFUSED) => {
+                Take::NotYet(db.message().to_string())
             }
             // Refused before the function ran: nothing written, known. Not
             // a refusal of the seat: the record said nothing of it.
@@ -389,6 +415,7 @@ fn taking_on(
                 _ => NotTaken::Refused(words),
             })
         }
+        Err(Take::NotYet(words)) => return Err(NotTaken::NotYet(words)),
         Err(Take::NoRight(words)) => return Err(NotTaken::Failed(words)),
         Err(Take::NotKnown(words)) => words,
         Err(Take::Won(token)) => {

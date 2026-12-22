@@ -22,6 +22,11 @@
 --   by name where they differ or the server is in recovery (condition 1),
 --   and before the store's seed has passed (0041's `seed_passed`; M2 2.5
 --   rule 2, F2).
+--   Its refusals that time settles -- the server in recovery, the identity
+--   not answered, no shape, the seed not passed -- carry SQLSTATE 55000
+--   (object_not_in_prerequisite_state); every other refusal is P0001: a
+--   leased taker stands by again on the first and ends on the second (M2
+--   2.5, review rows PR 1 R4 F4).
 --   The same compare for shard takes and first placements is a recorded
 --   follow-on, not made here.
 -- - `ownership_identity_answered()` (candidate): whether the record names
@@ -178,7 +183,8 @@ BEGIN
     -- first: a server in recovery has none, and takes nothing.
     here := ownership_database_identity();
     IF here IS NULL OR here = '' THEN
-        RAISE EXCEPTION 'seat take refused: the control database is in recovery and has no identity yet: no seat is taken on it until it answers one';
+        RAISE EXCEPTION 'seat take refused: the control database is in recovery and has no identity yet: no seat is taken on it until it answers one'
+            USING ERRCODE = '55000';
     END IF;
 
     -- The generation held for the take: a raise, which clears every holder,
@@ -187,20 +193,20 @@ BEGIN
       FROM ownership_generation g FOR SHARE;
     IF answered IS DISTINCT FROM here THEN
         RAISE EXCEPTION 'seat take refused: the control database is %, and the record names % as the identity its generation raise answered: no seat is taken on it until the raise for it is written (M2 6.4)',
-            here, coalesce(answered, 'none');
+            here, coalesce(answered, 'none') USING ERRCODE = '55000';
     END IF;
 
     SELECT s.writer_groups, s.shape_number, s.seed_passed INTO counted, numbered, passed
       FROM ownership_shape s WHERE s.store = store FOR SHARE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'seat take refused: the record has no shape for %; its migrate seeds it',
-            store;
+            store USING ERRCODE = '55000';
     END IF;
     -- No seat before the store's seed has passed (M2 2.5 rule 2, F2): the
     -- one state, read under the shape's lock the pass takes to write it.
     IF passed IS NULL THEN
         RAISE EXCEPTION 'seat take refused: the store''s seed has not passed: % takes no seat until its last migrate container has checked its seed (M2 2.5)',
-            store;
+            store USING ERRCODE = '55000';
     END IF;
     IF writer_groups IS DISTINCT FROM counted THEN
         RAISE EXCEPTION 'seat take refused: not the owner: this member of % runs at % writer groups, the record''s count is % (shape %)',

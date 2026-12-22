@@ -66,7 +66,7 @@ impl Floors for Held {
 }
 
 /// A configuration store's schema, migrated: the control database's record.
-fn record_at(tag: &str) -> Scratch {
+pub(super) fn record_at(tag: &str) -> Scratch {
     meridian_changes::set_clock(std::sync::Arc::new(meridian_clock::SystemClock));
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = std::time::SystemTime::now()
@@ -296,7 +296,7 @@ fn conductor_seat(url: &str, floor: &Shared, identity: &Planted, by: &str) -> Se
 
 /// `f` as a member's take makes it: off a multi-threaded runtime's threads
 /// (`block_in_place`), where the look's raise runs on that runtime.
-fn as_a_member<T>(f: impl FnOnce() -> T) -> T {
+pub(super) fn as_a_member<T>(f: impl FnOnce() -> T) -> T {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
