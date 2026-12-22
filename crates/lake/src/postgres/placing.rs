@@ -306,9 +306,35 @@ impl PostgresStore {
             Err(NotSet::Failed(words)) => Err(begun_not(words)),
             Err(NotSet::Refused(words)) => {
                 let mut client = (placing.open)().map_err(|failed| begun_not(silent(&failed)))?;
-                assignment::now(&mut client, item)
-                    .map_err(|failed| begun_not(silent_where_cancelled(failed)))?
-                    .ok_or_else(|| begun_not(words))
+                let held = assignment::now(&mut client, item)
+                    .map_err(|failed| begun_not(silent_where_cancelled(failed)))?;
+                if let Some(held) = held {
+                    return Ok(held);
+                }
+                // Refused and still not there: split, its ranges held where
+                // this member has not read them (DL 2026-12-22, follow-up 1).
+                // Read now, so the write asked again goes to them.
+                self.read_ranges_from_record(&mut client, dataset);
+                Err(begun_not(format!("{words}: ask again")))
+            }
+        }
+    }
+
+    /// The writer group of each range of `dataset`, as the record names it,
+    /// read into this member's view. Not read, the view is read again on its
+    /// own timer.
+    fn read_ranges_from_record(&self, client: &mut postgres::Client, dataset: &str) {
+        match assignment::list(client, LAKE, None) {
+            Ok(listed) => {
+                for held in listed.items {
+                    if held.item != dataset && crate::range::dataset_of(&held.item) == dataset {
+                        self.groups
+                            .assign(&held.item, Some(held.assigned.writer_group));
+                    }
+                }
+            }
+            Err(failed) => {
+                tracing::warn!(dataset, %failed, "a split dataset's ranges were not read again")
             }
         }
     }

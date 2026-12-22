@@ -449,3 +449,99 @@ fn a_dataset_whose_head_was_not_made_under_its_placing_is_placed_again_at_its_ne
         "its head at the new generation"
     );
 }
+
+/// DL 2026-12-22, "three follow-ups to the split ruling", 1 (test 3): two
+/// databases, a dataset of group 1's held in database 0 and split there, its
+/// children's rows in the record and its own gone, as a seed after the split
+/// leaves them. A member of group 1, whose home is database 1, that has read
+/// none of its ranges is asked to write it: no head is made in database 1
+/// and the write is refused to be asked again; asked again, it is recorded
+/// in a child. Before, the record placed the dataset again and its whole
+/// range was begun in database 1, beside its open ranges.
+#[test]
+fn a_dataset_split_in_another_database_is_not_begun_again_by_a_member_that_never_read_it() {
+    clocked();
+    let urls = two_databases();
+    let dataset = owned_by(1, "again");
+    let before = spread(&urls, 1);
+    let there = before.database(0);
+    there.adopt().unwrap();
+    there
+        .record(&dataset, vec![trade(&dataset, "s0", "BTC-USD", 10)], 1_000)
+        .unwrap();
+    let split = there
+        .split_partition(&dataset, "tests", "before the record", 1_100)
+        .unwrap();
+    let record = Scratch::ownership_record(
+        &test_database(),
+        &unique("place_split_record").replace(['-', ':'], "_"),
+    );
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    for group in 0..2 {
+        client
+            .execute("SELECT ownership_seed_seat('lake', 2, $1, 9)", &[&group])
+            .unwrap();
+    }
+    for child in &split.children {
+        assignment::seed(&mut client, &item(child), 1, 0, 1).unwrap();
+    }
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
+    let one = spread(&urls, 1);
+    let taken = meridian_changes::seat::take_items(
+        &*opener(&record),
+        &seat_of(1),
+        "lake-1_a",
+        "a test's writer",
+    )
+    .unwrap();
+    let seat = taken.token;
+    Store::take_over(
+        &one,
+        &meridian_changes::TookOver {
+            token: Some(seat),
+            items: taken.items,
+            ..meridian_changes::TookOver::unnamed("a test's takeover")
+        },
+    )
+    .unwrap();
+    for d in 0..2 {
+        one.database(d).places_through_record(
+            opener(&record),
+            Arc::new(move || {
+                Some(assignment::Mover {
+                    holder: "lake-1_a".into(),
+                    seat,
+                })
+            }),
+        );
+    }
+    let asked = || {
+        meridian_bus::read_after::within_deadline(
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(20)),
+            || one.record(&dataset, vec![trade(&dataset, "s1", "BTC-USD", 20)], 2_000),
+        )
+    };
+    match asked() {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains("was split") && words.contains("ask again"),
+            "{words}"
+        ),
+        other => panic!("a split dataset is begun again: {other:?}"),
+    }
+    assert_eq!(head_row(&urls[1], &dataset), None, "no head in database 1");
+    assert_eq!(held(&record, &dataset), None, "no row of it again");
+    asked().expect("recorded in a range of it, asked again");
+    assert_eq!(head_row(&urls[1], &dataset), None, "none after it either");
+    let heads: i64 = postgres::Client::connect(&urls[0], postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM lake_partition WHERE parent = $1 AND head = 2",
+            &[&dataset],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        heads, 1,
+        "one child holds the second row, past the parent's"
+    );
+}

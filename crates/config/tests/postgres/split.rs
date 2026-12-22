@@ -5,7 +5,7 @@
 use super::assignment::{changed_after, holder_of_seat, item, last_change, movable, opener};
 use super::ownership::client;
 use super::*;
-use meridian_changes::assignment::{self, Assigned, Change, Mover, NotSet, Set};
+use meridian_changes::assignment::{self, Assigned, Change, Item, Mover, NotSet, Set};
 
 /// Each function of the ownership record in the store at `url`, as the
 /// server writes it out, its schema's own name left out, with its rights.
@@ -298,4 +298,122 @@ fn a_seed_run_before_the_records_split_or_after_it_leaves_the_same_rows() {
     let at = last_change(&mut record);
     seeded(&mut record);
     assert_eq!((rows(&mut record), last_change(&mut record)), (held, at));
+}
+
+/// The lake's dataset `item`, one of whose ranges the record holds, placed
+/// whole again by group 1's holder in its own database: refused naming the
+/// range, nothing written.
+fn begun_again_is_refused(url: &Scratch, dataset: &Item, range: &str, one: &Mover) {
+    let mut record = client(url);
+    let at = last_change(&mut record);
+    let begun = Change::Assign {
+        writer_group: 1,
+        database: 1,
+    };
+    let words = match assignment::set(&opener(url), dataset, &begun, one) {
+        Err(NotSet::Refused(words)) => words,
+        other => panic!("a split dataset is assigned again: {other:?}"),
+    };
+    assert!(
+        words.starts_with(assignment::ASSIGN_REFUSED) && words.contains(range),
+        "{words}"
+    );
+    assert_eq!(assignment::now(&mut record, dataset).unwrap(), None);
+    assert_eq!(last_change(&mut record), at, "nothing written");
+}
+
+/// DL 2026-12-22, "three follow-ups to the split ruling", 1 (test 1): a
+/// dataset the record holds ranges of and no row -- split in it, or seeded
+/// after its store's split -- is assigned to nobody. Before, a member of
+/// another group began it whole again, in another database, beside its open
+/// ranges. A dataset whose name another's only begins with is assigned.
+#[test]
+fn a_dataset_whose_ranges_the_record_holds_is_not_assigned_again() {
+    let (url, _store, zero) = movable("own_split_again", "lake");
+    let mut record = client(&url);
+    let one = holder_of_seat(&mut record, "lake", 1, "lake-1");
+    let split = item("lake", "quotes");
+    assignment::seed(&mut record, &split, 0, 0, 3).unwrap();
+    let read = assignment::now(&mut record, &split).unwrap().unwrap();
+    let halves = Change::Split {
+        read,
+        children: ["quotes/0000-7fff", "quotes/8000-ffff"].map(str::to_string),
+    };
+    assignment::set(&opener(&url), &split, &halves, &zero).unwrap();
+    begun_again_is_refused(&url, &split, "quotes/0000-7fff", &one);
+    let seeded = item("lake", "bars");
+    assignment::seed(&mut record, &item("lake", "bars/8000-ffff"), 0, 0, 3).unwrap();
+    begun_again_is_refused(&url, &seeded, "bars/8000-ffff", &one);
+    // No range of `bar`, `quote` or `quotes/8000`: by the whole name alone.
+    for other in ["bar", "quote", "quotes/8000"] {
+        let begun = Change::Assign {
+            writer_group: 1,
+            database: 1,
+        };
+        assert_eq!(
+            assignment::set(&opener(&url), &item("lake", other), &begun, &one),
+            Ok(one.seat),
+            "{other}"
+        );
+    }
+}
+
+/// The same (test 2), the two at once: the split's transaction deletes the
+/// dataset's row and is not committed when the assignment is sent, which
+/// waits on it; the split commits, and the assignment is refused. A look for
+/// ranges made before the insert would have seen none.
+#[test]
+fn a_dataset_assigned_while_it_is_being_split_waits_and_is_refused() {
+    let (url, _store, zero) = movable("own_split_race", "lake");
+    let mut record = client(&url);
+    let one = holder_of_seat(&mut record, "lake", 1, "lake-1");
+    let split = item("lake", "quotes");
+    assignment::seed(&mut record, &split, 0, 0, 3).unwrap();
+    let read = assignment::now(&mut record, &split).unwrap().unwrap();
+    let halves = Change::Split {
+        read,
+        children: ["quotes/0000-7fff", "quotes/8000-ffff"].map(str::to_string),
+    };
+    let mut splitting = client(&url);
+    let mut uncommitted = splitting.transaction().unwrap();
+    assert!(matches!(
+        assignment::call(&mut uncommitted, &split, &halves, &zero),
+        Set::Won(_)
+    ));
+    let mut assigning = client(&url);
+    let pid: i32 = assigning
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    let answered = std::thread::scope(|scope| {
+        let assigned = scope.spawn(|| {
+            let begun = Change::Assign {
+                writer_group: 1,
+                database: 1,
+            };
+            assignment::call(&mut assigning, &split, &begun, &one)
+        });
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let waits: bool = record
+                .query_one("SELECT cardinality(pg_blocking_pids($1)) > 0", &[&pid])
+                .unwrap()
+                .get(0);
+            if waits {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < by && !assigned.is_finished(),
+                "the assignment never waited on the split"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        uncommitted.commit().unwrap();
+        assigned.join().unwrap()
+    });
+    match answered {
+        Set::Refused(words) => assert!(words.contains("quotes/0000-7fff"), "{words}"),
+        other => panic!("assigned beside its ranges: {other:?}"),
+    }
+    assert_eq!(assignment::now(&mut record, &split).unwrap(), None);
 }

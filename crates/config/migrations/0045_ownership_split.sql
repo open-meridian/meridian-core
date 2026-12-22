@@ -25,6 +25,13 @@
 --   cause that brought the seat from epoch `since` to `epoch`: the newest
 --   take's why, or `seed` where the seed alone raised it (review rows PR 1
 --   R4 F6, R5 F7).
+-- - `ownership_assign_item`, 0043's in its place with its rights kept:
+--   refuses an item where the record holds a row of its store named as a
+--   range of it, `<item>/<lo>-<hi>`, four lowercase hex digits each (section
+--   6.1 of the resilience spec). A split deletes the item's row, and a seed
+--   after one makes none: without this, a member that had read none of its
+--   ranges could begin it whole again beside them, in another database (DL
+--   2026-12-22, "three follow-ups to the split ruling", 1).
 --
 -- Same rules as 0043's: SECURITY DEFINER, search path pinned to this schema
 -- with pg_temp last, REVOKE FROM PUBLIC; each serving migrate's narrowing
@@ -185,3 +192,98 @@ $do$;
 
 REVOKE ALL ON FUNCTION ownership_split_item(text, text, integer, integer, bigint, text[], text,
                                             integer, bigint) FROM PUBLIC;
+
+-- 0043's, with one refusal more: an item whose ranges the record holds is
+-- not assigned.
+DO $do$
+BEGIN
+    EXECUTE
+        'CREATE OR REPLACE FUNCTION ownership_assign_item(store text, item text, writer_group integer,
+                                               database integer, mover text,
+                                               mover_generation integer, mover_epoch bigint,
+                                               OUT generation integer, OUT epoch bigint)
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    counted    integer;
+    held_group integer;
+    held_in    integer;
+    seat_by    text;
+    seat_at    bigint;
+    assigned   integer;
+    child      text;
+    sequence   bigint;
+BEGIN
+    IF store IS NULL OR store = '' OR item IS NULL OR item = '' THEN
+        RAISE EXCEPTION 'item assignment refused: an assignment names its store and its item';
+    END IF;
+    IF session_user::text IN ('meridian_lake', 'meridian_bor', 'meridian_instrument',
+                              'meridian_street', 'meridian_conductor')
+       AND session_user::text <> 'meridian_' || store THEN
+        RAISE EXCEPTION 'item assignment refused: % assigns % items only, not %''s',
+            session_user, substr(session_user::text, 10), store;
+    END IF;
+
+    SELECT g.generation INTO STRICT generation FROM ownership_generation g FOR SHARE;
+    SELECT s.writer_groups INTO counted FROM ownership_shape s WHERE s.store = store FOR SHARE;
+    IF writer_group IS NULL OR writer_group < 0 OR writer_group >= coalesce(counted, 0)
+       OR database IS NULL OR database < 0 THEN
+        RAISE EXCEPTION 'item assignment refused: %''s item % cannot be assigned to group % database %: % has % writer groups. Nothing is written',
+            store, item, coalesce(writer_group::text, 'none'), coalesce(database::text, 'none'),
+            store, coalesce(counted, 0);
+    END IF;
+    -- The seat of the group the new row names, held shared: a take of it
+    -- in flight is waited for, and what it committed is compared.
+    SELECT s.holder, s.epoch INTO seat_by, seat_at
+      FROM ownership_seat s WHERE s.store = store AND s.writer_group = writer_group FOR SHARE;
+
+    -- The compare-and-set insert: absent, and the seat of the group it
+    -- names as its caller holds it, in one statement.
+    INSERT INTO ownership_assignment AS a (store, item, writer_group, database, epoch)
+    SELECT store, item, writer_group, database, 0
+      FROM ownership_seat s
+     WHERE s.store = store AND s.writer_group = writer_group
+       AND s.holder = mover AND s.epoch = mover_epoch AND generation = mover_generation
+        ON CONFLICT ON CONSTRAINT ownership_assignment_pkey DO NOTHING
+    RETURNING a.writer_group INTO assigned;
+    IF assigned IS NULL THEN
+        IF seat_by IS DISTINCT FROM mover OR seat_at IS DISTINCT FROM mover_epoch
+           OR generation IS DISTINCT FROM mover_generation THEN
+            RAISE EXCEPTION 'item assignment refused: the seat %/% is %@% under generation % now, not %@% under generation % as this assignment holds it: only its holder assigns %''s item % to writer group %. Nothing is written. Next: read the seat again (ownership_seat_now); a member that does not hold it assigns nothing',
+                store, writer_group, coalesce(seat_by, 'none'), coalesce(seat_at::text, 'none'),
+                generation, coalesce(mover, 'none'), coalesce(mover_epoch::text, 'none'),
+                coalesce(mover_generation::text, 'none'), store, item, writer_group;
+        END IF;
+        SELECT a.writer_group, a.database INTO held_group, held_in
+          FROM ownership_assignment a WHERE a.store = store AND a.item = item;
+        RAISE EXCEPTION 'item assignment refused: %''s item % is assigned already, to group % database %: an item is assigned once, and a move changes it. Nothing is written',
+            store, item, held_group, coalesce(held_in::text, 'none');
+    END IF;
+    -- Split since, or before a seed: its ranges are the record's items, and
+    -- it is none again. Read by a statement of its own after the insert,
+    -- which waits for a split that is deleting the item's row: only a
+    -- statement begun after that split commits sees its children.
+    SELECT a.item INTO child
+      FROM ownership_assignment a
+     WHERE a.store = store AND starts_with(a.item, item)
+       AND substr(a.item, length(item) + 1) ~ '^/[0-9a-f]{4}-[0-9a-f]{4}$'
+     ORDER BY a.item LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'item assignment refused: %''s item % was split: the record holds its range %, and an item split is assigned no more. Nothing is written. Next: read the store''s items again (ownership_list_items); its rows go to its ranges',
+            store, item, child;
+    END IF;
+
+    UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+     RETURNING h.last_sequence INTO STRICT sequence;
+    INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+    VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item, NULL,
+            writer_group || '/' || database || '@0', session_user, 'ItemAssigned');
+    -- Its token: its epoch is 0, so its group's seat's, as compared.
+    epoch := seat_at;
+END
+$body$);
+END
+$do$;
