@@ -328,26 +328,31 @@ def street_below_sql(epoch):
 
 
 def street_since_sql(epoch, after):
-    """Each sequence past `after` the street store holds committed below
-    `epoch`, and whether it is stamped before the take of that epoch began.
+    """`read`, always, and then each sequence past `after` the street store
+    holds committed below `epoch`, and whether it is stamped before the take
+    of that epoch began.
     A take is stamped as it begins and raises the epoch after, so one
     stamped between the two may be the older pod's own to make; no row says
     which. Read where nothing writes a statement to the store, so none is
     made there at all."""
-    return ("select c.sequence || '|' || case when c.committed_at_ns < (select max(t.at_ns) from street_writer_took_over t "
-            f"where t.epoch = {epoch}) then 'before' else 'after' end from street_change c "
-            f"where c.partition = 'street' and c.epoch < {epoch} and c.sequence > {after} order by c.sequence")
+    return ("select l.line from (select 0 as sequence, 'read' as line union all "
+            "select c.sequence, c.sequence || '|' || case when c.committed_at_ns < (select max(t.at_ns) "
+            f"from street_writer_took_over t where t.epoch = {epoch}) then 'before' else 'after' end from street_change c "
+            f"where c.partition = 'street' and c.epoch < {epoch} and c.sequence > {after}) l order by l.sequence")
 
 
-def stale_commits(since):
-    """Of `street_since_sql`'s answer's lines, the sequences stamped once
-    the take began: none but one made before its raise is the older pod's."""
-    return [int(line.split("|")[0]) for line in since if line.endswith("|after")]
-
-
-def commits_before_the_take(since):
-    """And those stamped before it: the older pod's own to make."""
-    return [int(line.split("|")[0]) for line in since if line.endswith("|before")]
+def stale_commits(said):
+    """`street_since_sql`'s answer, `said`: `(left, own)`, `left` the
+    sequences stamped once the take began -- none but one made before its
+    raise is the older pod's -- and `own` those stamped before it, the older
+    pod's to make. `left` is "not read" where the answer does not begin as
+    every one does: a read that failed says nothing, and never that there is
+    none (the second review of 2026-12-22, 4)."""
+    first, *lines = said.splitlines() or [""]
+    if first != "read":
+        return ["not read"], []
+    return ([int(line.split("|")[0]) for line in lines if line.endswith("|after")],
+            [int(line.split("|")[0]) for line in lines if line.endswith("|before")])
 
 
 # The street store's head: its token, and its last commit's sequence.
@@ -853,12 +858,21 @@ class FloorHeld:
         floor never lower, whether or not it says a member with a lease
         raised (the review of 2026-12-22, E: `raises` gone read as none
         ever raised, and passed). Nothing where the arm read none before
-        it; one that did not read is said in `unheld`, held to nothing."""
+        it; what is held to nothing is said in `unheld`: a floor that did not
+        read or is no number, and raises that did not or were as many as it
+        keeps, whose oldest the next drops."""
         self.unheld = self.floor_unread
         if self.before_it is None:
             return []
+        unheld = []
         if floor_raises(self.before_it) is None:
-            self.unheld = f"the raises it listed before the upgrade do not read ({self.before_it.get('raises')!r})"
+            unheld.append(f"the raises it listed before the upgrade do not read ({self.before_it.get('raises')!r})")
+        if len(self.listed) >= FLOOR_KEPT:
+            unheld.append(f"it listed {len(self.listed)} raises before the upgrade, the most it keeps")
+        was, floor = (str((data or {}).get("floor", "")) for data in (self.before_it, self.held))
+        if not was.isdigit():
+            unheld.append(f"the floor before the upgrade is {was or 'none'}, no number")
+        self.unheld = "; ".join(unheld)
         raises = floor_raises(self.held or {})
         if raises is None:
             return [f"the generation floor's raises do not read ({self.held.get('raises')!r})"]
@@ -866,7 +880,6 @@ class FloorHeld:
         if len(self.listed) < FLOOR_KEPT and raises[:len(self.listed)] != self.listed:
             left.append(f"a raise the floor listed before the upgrade is gone: {self.listed} before it, "
                         f"{raises[:len(self.listed)]} now")
-        was, floor = (str((data or {}).get("floor", "")) for data in (self.before_it, self.held))
         if was.isdigit() and not (floor.isdigit() and int(floor) >= int(was)):
             left.append(f"the generation floor is {floor or 'none'} after the upgrade, {was} before it")
         return left

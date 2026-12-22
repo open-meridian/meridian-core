@@ -133,7 +133,7 @@ class Recorded:
         self.db = sqlite3.connect(":memory:")
         self.asked, self.printed, self.record = [], [], True
         self.closes, self.opens = {("bor", "P0", 96): 5}, {}
-        self.second, self.logs, self.running = None, ([], []), []
+        self.second, self.logs, self.running, self.unnamed = None, ([], []), [], []
         for table in self.LOGS.values():
             self.db.execute(f"create table {table} (partition text, sequence integer, epoch integer)")
         for store in (*self.LOGS, "lake", "book"):
@@ -236,7 +236,7 @@ class Recorded:
         with mock.patch.object(run, "psql", self.psql), mock.patch.object(run, "properties_broken", lambda _: None), \
                 mock.patch.object(run, "takeovers_then_seats", lambda: ({}, None)), \
                 mock.patch.object(run, "closes_said", lambda: (self.closes, self.opens, *self.logs)), \
-                mock.patch.object(run, "movers_running", lambda moves: self.running), \
+                mock.patch.object(run, "movers_running", lambda moves: (self.running, self.unnamed)), \
                 mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")] + (
                     [(1, "db-1")] if self.second and store in ("book", "lake") else [])), \
                 mock.patch("builtins.print", lambda line, **_: self.printed.append(line)):
@@ -347,7 +347,12 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
                       "and no mover runs still", self.kept.printed)
         self.kept.running = [("bor", "P0", 96, "bor-0")]
         self.assertEqual(self.kept.broken(), "the moves' closes: none of 1 move(s)' is judged, and bor-0, which moved "
-                                             "bor's P0 at epoch 96, runs still")
+                                             "bor's P0 at epoch 96, runs still: its log was read and holds none, or has "
+                                             "rotated past it (kubectl reads the newest file alone)")
+        self.kept.running, self.kept.unnamed = [], [("bor", "P0", 96)]
+        self.assertEqual(self.kept.broken(), "")
+        self.assertIn("      properties after two groups rolled: not judged: the moves' closes: none of 1 move(s)' is known, "
+                      "and the mover of bor's P0 at epoch 96 is not named", self.kept.printed)
         self.kept.closes = {("lake", "drive", 98): 3}
         self.kept.moved("lake/drive", "0/0@92", "1/0", 98)
         self.assertEqual(self.kept.broken(), "", "one is judged: the other is said")
@@ -589,18 +594,29 @@ class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
                 "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": str(ready)}], "containerStatuses": [
                     {"name": component, "restartCount": restarts, "state": {"running": {"startedAt": began}}}]}}
 
-    def read(self, logs, refused=(), pods=None, again=None, kept=None):
+    def read(self, logs, refused=(), pods=None, again=None, kept=None, answers_after=10**6):
         """`closes_said` over pods' `{(component, previous): lines}`, those
         `refused` not answered; `again` the pods as listed a second time,
-        `kept` what the run read before."""
+        `kept` what the run read before; those refused answer after
+        `answers_after` reads."""
+        self.reads = []
+
         def kubectl(*args, **_):
             asked = args[1].removesuffix("-pod"), "--previous" in args
+            self.reads.append(asked)
+            if self.reads.count(asked) > answers_after:
+                return types.SimpleNamespace(stdout="\n".join(logs.get(asked, [])).encode(), returncode=0, stderr=b"")
             return types.SimpleNamespace(stdout="\n".join(logs.get(asked, [])).encode(), returncode=int(asked in refused),
                                          stderr=b"the kubelet did not answer")
         pods = pods or [self.pod(component, int((component, True) in {*logs, *refused}))
                         for component in sorted({c for c, _ in (*logs, *refused)})]
-        lists = iter([pods, pods if again is None else again])
-        with mock.patch.object(run, "out", lambda *_, **__: json.dumps({"items": next(lists)})), \
+        lists, clock = [pods], [0]
+
+        def slept(seconds):
+            clock[0] += seconds
+        with mock.patch.object(run, "out", lambda *_, **__: json.dumps(
+                {"items": lists.pop() if lists else pods if again is None else again})), \
+                mock.patch.object(run, "time", types.SimpleNamespace(time=lambda: clock[0], sleep=slept)), \
                 mock.patch.object(run, "kubectl", kubectl), \
                 mock.patch.object(run, "MOVES_SAID", {"closes": {}, "opens": {}} if kept is None else kept):
             return run.closes_said()
@@ -614,7 +630,7 @@ class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
         """The review of 2026-12-22, D: a mover's close went with its pod."""
         kept = {"closes": {}, "opens": {}}
         self.read({("bor", False): [self.MOVED]}, kept=kept)
-        self.assertEqual(self.read({("bor", False): []}, kept=kept)[0], {("bor", "P0", 58): 12102})
+        self.assertEqual(self.read({("bor", False): ["a line"]}, kept=kept)[0], {("bor", "P0", 58): 12102})
 
     def test_the_logs_are_read_before_an_upgrade_replaces_their_pods(self):
         order = []
@@ -642,8 +658,22 @@ class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
             self.assertEqual(unread, [], what)
             self.assertEqual(gone, ["bor-pod's log: the kubelet did not answer"], what)
 
+    def test_a_live_pods_log_is_read_again_before_it_is_named(self):
+        """The second review of 2026-12-22, 8: one failed read of a ready
+        pod's log was a fault, and nothing had been lost."""
+        closes, _, unread, gone = self.read({("bor", False): [self.MOVED]}, {("bor", False)}, answers_after=1)
+        self.assertEqual((closes, unread, gone), ({("bor", "P0", 58): 12102}, [], []))
+        self.assertEqual(len(self.read({}, {("bor", False)})[2]), 1)
+        self.assertEqual(len(self.reads), 1 + 10, "asked again every 2s within STORE_LOGS_TIMEOUT, 20s")
+
+    def test_a_live_pods_log_that_answers_nothing_is_said(self):
+        """Every member says something as it starts, so nothing at all is
+        a log just rotated, not one that says no close."""
+        _, _, unread, gone = self.read({("bor", False): []})
+        self.assertEqual((unread, gone), ([], ["bor-pod's log: read, and empty"]))
+
     def test_a_run_befores_log_that_does_not_read_is_said_alone(self):
-        _, _, unread, gone = self.read({}, {("bor", True)})
+        _, _, unread, gone = self.read({("bor", False): ["a line"]}, {("bor", True)})
         self.assertEqual((unread, gone), ([], ["bor-pod's log of its run before: the kubelet did not answer"]))
 
     def test_a_mover_runs_still_where_its_container_began_before_its_switch(self):
@@ -659,11 +689,12 @@ class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
             pods = {"items": [self.pod("bor", began=began, going=going)]}
             with mock.patch.object(run, "psql", psql), mock.patch.object(run, "seat_feed", lambda: feed), \
                     mock.patch.object(run, "out", lambda *_, **__: json.dumps(pods)):
-                self.assertEqual(run.movers_running({("bor", "P0", 96)}), want)
-                self.assertEqual(run.movers_running({("bor", "P1", 98)}), [])
+                self.assertEqual(run.movers_running({("bor", "P0", 96)}), (want, []))
+                self.assertEqual(run.movers_running({("bor", "P1", 98)}), ([], [("bor", "P1", 98)]))
 
     def test_each_line_that_says_a_close_is_read(self):
         self.assertEqual(self.said({("bor", False): [self.MOVED, "a line of nothing"], ("bor-group-1", True): [self.FINISHED],
+                                    ("bor-group-1", False): ["started"],
                                     ("lake", False): [self.RANGE, self.SPLIT], ("street", False): [self.MOVED]}),
                          ({("bor", "P0", 58): 12102, ("bor", "P7", 39): 1089,
                            ("lake", "drive-data:drive/8000-ffff", 32): 1334}, {}))

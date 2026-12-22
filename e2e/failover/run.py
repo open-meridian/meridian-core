@@ -5691,12 +5691,14 @@ def properties(s, after):
     if moves and not moves & set(closes):
         # Not one close known: said of each below, and a fault where a mover
         # is there to say its own.
-        still = movers_running(moves)
+        still, unnamed = movers_running(moves)
         broken += [f"the moves' closes: none of {len(moves)} move(s)' is judged, and {pod}, which moved {store}'s {item} "
-                   f"at epoch {token}, runs still" for store, item, token, pod in still[:1]]
+                   f"at epoch {token}, runs still: its log was read and holds none, or has rotated past it (kubectl reads "
+                   f"the newest file alone)" for store, item, token, pod in still[:1]]
         if not still:
             print(f"      properties after {after}: not judged: the moves' closes: none of {len(moves)} move(s)' is known, "
-                  f"and no mover runs still", flush=True)
+                  + (f"and the mover of {unnamed[0][0]}'s {unnamed[0][1]} at epoch {unnamed[0][2]} is not named" if unnamed
+                     else "and no mover runs still"), flush=True)
     # And after them, each database's own takeovers.
     recorded = {store: {d: {int(epoch) for epoch in psql(f"select distinct epoch from {store}_writer_took_over",
                                                          **({"pod": pod} if d else {})).splitlines()}
@@ -5791,9 +5793,11 @@ def closes_said():
     its move's: a later move that was undone lets the item go again, further
     on, and leaves its token.
 
-    `unread` names each pod that runs, ready and not going, before the read
-    and after it, whose log was not answered; `gone` every other log that was
-    not: a pod's that is going or not ready, and a container's run before."""
+    `unread` names each pod that runs, ready and not going, whose log was
+    not answered, nor when asked again for as long as a call for one may
+    take (STORE_LOGS_TIMEOUT); `gone` every other log that was not: a
+    pod's that is going or not ready, a container's run before, and a live
+    pod's that read empty, as one just rotated does."""
     def listed():
         return json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}", "-o", "json"))["items"]
 
@@ -5811,19 +5815,41 @@ def closes_said():
                     said = kubectl("logs", name, "-c", container["name"], "--tail=-1", *previous,
                                    check=False, quiet=True)
                     closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID["closes"], MOVES_SAID["opens"])
+                    if said.returncode == 0 and not said.stdout.strip() and not previous:
+                        gone.append(f"{name}'s log: read, and empty")
                     if said.returncode != 0:
                         why = said.stderr.decode(errors="replace").strip()[-200:] or "nothing said"
-                        (gone if previous or not live(pod, pods) else missed).append(
-                            (pod, name, f"{name}'s log{' of its run before' if previous else ''}: {why}", why))
-    after = listed() if missed else []
-    unread = [f"{name} runs, ready, and its log could not be read: {why}" for pod, name, _, why in missed if live(pod, after)]
-    gone += [each for each in missed if not live(each[0], after)]
-    return dict(MOVES_SAID["closes"]), dict(MOVES_SAID["opens"]), unread, [line for _, _, line, _ in gone]
+                        if previous or not live(pod, pods):
+                            gone.append(f"{name}'s log{' of its run before' if previous else ''}: {why}")
+                        else:
+                            missed.append((store, pod, container["name"], why))
+
+    def read_again():
+        """Each missed log asked for again; whether none is left missed."""
+        now = listed()
+        for each in list(missed):
+            store, pod, container, why = each
+            name = pod["metadata"]["name"]
+            if not live(pod, now):
+                gone.append(f"{name}'s log: {why}")
+                missed.remove(each)
+                continue
+            said = kubectl("logs", name, "-c", container, "--tail=-1", check=False, quiet=True)
+            if said.returncode == 0:
+                closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID["closes"], MOVES_SAID["opens"])
+                missed.remove(each)
+        return not missed
+    if missed:
+        happens(read_again, int(STORE_LOGS_TIMEOUT.removesuffix("s")))
+    unread = [f"{pod['metadata']['name']} runs, ready, and its log could not be read: {why}" for _, pod, _, why in missed]
+    return dict(MOVES_SAID["closes"]), dict(MOVES_SAID["opens"]), unread, gone
 
 
 def movers_running(moves):
-    """Those of `moves`, `(store, item, token)` each, whose mover still runs
-    in the container that made the switch: `(store, item, token, pod)`. A
+    """`(running, unnamed)`: those of `moves`, `(store, item, token)` each,
+    whose mover still runs in the container that made the switch, with its
+    pod, `(store, item, token, pod)`; and those no takeover read names the
+    mover of, never taken for one that is gone. A
     move is made only by the holder of its store's group-0 seat, so its
     mover is the member of the last takeover at one of that seat's epochs
     below the token the switch minted; its container began before the
@@ -5834,7 +5860,7 @@ def movers_running(moves):
         token, when, what = row.split("|", 2)
         store, _, item = what.partition("/")
         at[store, item, int(token)] = float(when)
-    seats, members, running = seat_feed() or [], {}, []
+    seats, members, running, unnamed = seat_feed() or [], {}, [], []
     began = {pod["metadata"]["name"]: [(c.get("state", {}).get("running") or {}).get("startedAt")
                                        for c in pod.get("status", {}).get("containerStatuses", [])]
              for pod in rollout.staying(json.loads(out("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE}",
@@ -5847,9 +5873,11 @@ def movers_running(moves):
         store, item, token = move
         held = max((epoch for of, group, _, epoch, _ in seats if (of, group) == (store, 0) and epoch < token), default=None)
         pod = members[store].get(str(held))
-        if move in at and began.get(pod) and all(start and rollout.stamp_s(start) < at[move] for start in began[pod]):
+        if move not in at or pod is None:
+            unnamed.append(move)
+        elif began.get(pod) and all(start and rollout.stamp_s(start) < at[move] for start in began[pod]):
             running.append((*move, pod))
-    return running
+    return running, unnamed
 
 
 def closes_in(store, said, closes, opens):

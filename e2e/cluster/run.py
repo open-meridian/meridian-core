@@ -3858,8 +3858,7 @@ volumeBindingMode: WaitForFirstConsumer
                     f"pod after it was taken over at epoch {epoch} (its last at sequence {last}; now {now or 'not read'})")
             # And from its last commit read before the upgrade: what it
             # committed between the take and the look is in `last`.
-            since = asked(rollout.street_since_sql(epoch, wrote[2])).splitlines()
-            stale, own = rollout.stale_commits(since), rollout.commits_before_the_take(since)
+            stale, own = rollout.stale_commits(asked(rollout.street_since_sql(epoch, wrote[2])))
             s.check(not stale, f"host paths: upgraded again: none of the published pod's commits past sequence {wrote[2]}, "
                     f"its last before the upgrade, is stamped after the take at epoch {epoch} began ({stale or 'none'})")
             if own:
