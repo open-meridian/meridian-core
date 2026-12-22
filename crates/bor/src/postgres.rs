@@ -45,6 +45,7 @@ use crate::store::{
 };
 
 mod conservation;
+mod look;
 mod placing;
 mod seed;
 pub use conservation::{conservation_is_on, conservation_once};
@@ -552,18 +553,6 @@ impl PostgresStore {
         self.follow_from(&mut conn, Some(anchor))
     }
 
-    /// The epoch this writer holds `anchor`'s head at, for its look: the
-    /// record's token for that item where it holds one above its seat's --
-    /// a partition moved into its group, opened under the token its move's
-    /// switch gave it (M2 2.3, 4.2 step 5) -- as its commits compare it
-    /// (3.3), else its seat's. A head at that token is this writer's own,
-    /// never another's (PR CI 50963125803: group 1's writer stepped down on
-    /// "the store's epoch is 34, another writer's" at the look after it
-    /// opened P0, the first head it owned).
-    fn looks_at(&self, anchor: &str) -> u64 {
-        self.fence.token_of(anchor).epoch
-    }
-
     fn follow_from(
         &self,
         conn: &mut Connection,
@@ -588,21 +577,17 @@ impl PostgresStore {
         // heads are raised to it (M2 4.6): read with no lock, before the
         // store's transaction, none held across the record's call. Not
         // taken again: nothing raised, nothing settled, and the next look
-        // tries again.
+        // tries again. Taken again, this look raises, whatever moves before
+        // its transaction: `left` stands there.
+        let mut left = None;
         if let Some(retake) = meridian_changes::seat::retake_of(self.retakes_as) {
             let anchor = match seen {
                 Some(seen) => Some(seen.to_string()),
                 None => anchor_of(&mut **conn, self.groups, Some(mine))?,
             };
             if let Some(anchor) = anchor {
-                let moved = meridian_changes::timeline::moved_from(
-                    &mut **conn,
-                    "book_partition_head",
-                    &anchor,
-                    self.looks_at(&anchor),
-                )
-                .map_err(unavailable)?;
-                if moved {
+                left = self.timeline_left(&mut **conn, &anchor)?;
+                if left.is_some() {
                     match retake(&by, mine) {
                         Ok(token) => by.token = Some(token),
                         Err(why) => {
@@ -655,7 +640,8 @@ impl PostgresStore {
                     let Some(as_it_is) = as_it_is else {
                         return Ok(Looked::Left);
                     };
-                    if !identity.is_empty()
+                    if left.is_none()
+                        && !identity.is_empty()
                         && as_it_is.get::<_, i64>(2) as u64 == self.looks_at(&anchor)
                         && as_it_is.get::<_, String>(3) == identity
                     {
@@ -688,6 +674,13 @@ impl PostgresStore {
                     if !still {
                         return Ok(Looked::Left);
                     }
+                }
+                let left = match &left {
+                    Some(left) => Some(left.clone()),
+                    None => self.timeline_left(&mut **tx, &anchor)?,
+                };
+                if let Some(left) = left {
+                    self.follow_from_left(tx, &anchor, &left)?;
                 }
                 let (groups, here) = (self.groups, self.database_number());
                 let (found, identity, raised) = meridian_changes::timeline::follow(
