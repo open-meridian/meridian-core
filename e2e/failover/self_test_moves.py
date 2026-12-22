@@ -397,7 +397,21 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
     def test_a_commit_at_it_kept_after_its_successors_is_still_a_fault(self):
         self.kept.wrote("P0", 100, 1)
         self.kept.wrote("P0", 96, 1)
-        self.assertEqual(self.kept.broken(), "book: 1 commit(s) at an epoch below one before it")
+        self.assertEqual(self.kept.broken(), "book: 1 commit(s) at an epoch below one before it: "
+                                             "P0 sequence 7 at epoch 96 after 100")
+
+    def test_each_step_down_is_named_by_partition_sequence_and_both_epochs_the_first_of_many(self):
+        """PR CI 51017592445 said "lake: 2 commit(s) at an epoch below one
+        before it" and named neither: the range, the sequence and the two
+        epochs were read from the cluster by hand."""
+        for at in range(run.STEPS_NAMED + 2):
+            self.kept.wrote("P1", 100, 1)
+            self.kept.wrote("P1", 96, 1)
+        said = self.kept.broken()
+        self.assertTrue(said.startswith(f"book: {run.STEPS_NAMED + 2} commit(s) at an epoch below one before it: "
+                                        "P1 sequence "), said)
+        self.assertEqual(said.count(" at epoch 96 after 100"), run.STEPS_NAMED, said)
+        self.assertIn("after 100; and 2 more; book: ", said)
 
     def test_a_ranges_token_holds_on_it_and_on_a_child_split_from_it(self):
         self.ranged()
@@ -482,7 +496,8 @@ class AMoveBetweenDatabasesIsReadInBoth(unittest.TestCase):
     def test_a_stale_commit_kept_there_is_a_fault(self):
         self.kept.across("P0", 101, 4)
         self.second.db.execute("update book_entry set epoch = 95 where partition = 'P0' and first_sequence = 11")
-        self.assertEqual(self.kept.broken(), "book: database 1: 1 commit(s) at an epoch below one before it")
+        self.assertEqual(self.kept.broken(), "book: database 1: 1 commit(s) at an epoch below one before it: "
+                         "P0 sequence 11 at epoch 95 after 101")
 
     def test_a_commit_there_in_the_place_of_the_sources_last_is_a_fault_with_no_log_kept(self):
         self.kept.across("P0", 101, 4)

@@ -5505,12 +5505,34 @@ CHANGE_LOGS = [
 ]
 
 
+STEPS_NAMED = 8
+
+
+class Downs(int):
+    """How many commits stand at an epoch below one before them in a change
+    log, with the first of them named: `(partition, sequence, its epoch, the
+    epoch before it)`."""
+
+    def __new__(cls, many, steps=()):
+        found = super().__new__(cls, many)
+        found.steps = list(steps)
+        return found
+
+    def named(self):
+        """Each step down named, as a failure says it; nothing where none was read."""
+        said = "; ".join(f"{name} sequence {first} at epoch {epoch} after {before}"
+                         for name, first, epoch, before in self.steps)
+        more = f"; and {self - len(self.steps)} more" if self.steps and self > len(self.steps) else ""
+        return f": {said}{more}" if said else ""
+
+
 def change_log_read(table, partition, first, last, took, heads=None, pod=None):
     """One database's change log, read in one statement: `(gaps, back, at,
     copies)`. `gaps` sequences missing or taken twice in a partition, `back`
-    commits at an epoch below one before them, and `at` the commits at an
-    epoch its own takeovers do not record, `(epoch, how many, the first's
-    sequence, partition)`.
+    the commits at an epoch below one before them -- a `Downs`: how many, and
+    the first STEPS_NAMED by name, `(partition, sequence, its epoch, the
+    epoch before it)` -- and `at` the commits at an epoch its own takeovers
+    do not record, `(epoch, how many, the first's sequence, partition)`.
 
     With `heads` (HEADS), where a store has several databases, each
     partition is held to this database's head of it: whole where that is
@@ -5535,10 +5557,15 @@ def change_log_read(table, partition, first, last, took, heads=None, pod=None):
                   f"union all select 'copies|' || count(*) || '|' || p from j where {copied} group by p")
     else:
         summed = f"select 'log|' || count(*) filter (where {gap}) || '|' || count(*) filter (where {back}) from c"
-    said = psql(f"{logs} {summed} union all select 'at|' || epoch || '|' || count(*) || '|' || min(f) || '|' || p from c "
+    down = (f"select 'down|' || f || '|' || epoch || '|' || prev_epoch || '|' || p from "
+            f"(select p, f, epoch, prev_epoch from c where {back} order by p, f limit {STEPS_NAMED}) s")
+    said = psql(f"{logs} {summed} union all {down} "
+                f"union all select 'at|' || epoch || '|' || count(*) || '|' || min(f) || '|' || p from c "
                 f"where epoch > 1 and epoch not in (select epoch from {took}) group by p, epoch",
                 **({"pod": pod} if pod else {})).splitlines()
     (gaps, back), = ([int(x) for x in line.split("|")[1:]] for line in said if line.startswith("log|"))
+    back = Downs(back, [(name, int(first), int(epoch), int(before)) for first, epoch, before, name in
+                        (line.split("|", 4)[1:] for line in said if line.startswith("down|"))])
     at = [(int(epoch), int(many), int(first), name) for epoch, many, first, name in
           (line.split("|", 4)[1:] for line in said if line.startswith("at|"))]
     copies = {name: int(many) for many, name in (line.split("|", 2)[1:] for line in said if line.startswith("copies|"))}
@@ -5646,7 +5673,7 @@ def properties(s, after):
             if gaps:
                 broken.append(f"{where}: {gaps} sequence(s) missing or taken twice")
             if back:
-                broken.append(f"{where}: {back} commit(s) at an epoch below one before it")
+                broken.append(f"{where}: {int(back)} commit(s) at an epoch below one before it{back.named()}")
             if copies:
                 copied[store, d] = sorted(copies.items())
     several = {store: pods for store, pods in databases.items() if len(pods) > 1}
