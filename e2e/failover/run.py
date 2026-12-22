@@ -8705,6 +8705,8 @@ def floor_held(s, what, written=False, rolled_back=False):
     if written and UPGRADE_FLOOR.unread:
         s.note(f"{what}: not judged, whether the floor's last raise had to be repeated: not read: "
                f"{'; '.join(UPGRADE_FLOOR.unread)}")
+    if written and UPGRADE_FLOOR.unheld:
+        s.note(f"{what}: not judged, whether the floor still lists what it did before the upgrade: {UPGRADE_FLOOR.unheld}")
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
 

@@ -912,6 +912,32 @@ def self_test():
         "the floor above the repeat": upgraded_floor([one, again], floor=4),
     }.items():
         holds(bool(faults), True, f"{what} is a fault")
+    # What the floor listed before the upgrade begins what it lists after it,
+    # and the floor is never lower (the review of 2026-12-22, E): a floor
+    # whose raises are gone lists none, and read as one no lease raised.
+    def after_it(data, before=None, leased_start=False):
+        """An arm's faults after an upgrade over the floor `before` (None:
+        the one raise listed; "" not read), `data` the floor's now."""
+        kept = FloorHeld()
+        kept.found("no answer" if before == "" else json.dumps({**kept_floor, "data": before or leased}), {"config": 44})
+        kept.saw(at_one)
+        arms.append(kept)
+        return kept.faults(json.dumps({**kept_floor, "data": data}), "trial", at_one, written=True, leased=leased_start,
+                           schemas={"config": 44})
+    bare = {key: value for key, value in leased.items() if key != "raises"}
+    for what, data in {"the raises gone": bare, "the raises emptied": {**leased, "raises": "[]"},
+                       "a raise listed before changed": {**leased, "raises": json.dumps([{**one, "by": "d"}])},
+                       "the raises not reading": {**leased, "raises": "{"},
+                       "the floor lowered": {**leased, "floor": "1"}}.items():
+        holds(bool(after_it(data)), True, f"after an upgrade, {what}: a fault")
+    holds(after_it(leased), False, "after an upgrade that raised nothing, the floor as it was")
+    holds(after_it({**bare, "floor": "1"}, before={**bare, "floor": "1"}), False, "a floor that listed none before lists none")
+    holds(after_it(bare, before=""), False, "the floor before the upgrade not read: not a fault")
+    holds("no answer" in getattr(arms[-1], "unheld", ""), True, f"but said ({getattr(arms[-1], 'unheld', '')})")
+    holds(after_it(leased, before={**leased, "raises": "{"}), False, "the raises before the upgrade not reading: not a fault")
+    holds("do not read" in arms[-1].unheld, True, f"but said ({arms[-1].unheld})")
+    for what, text, name in (("the cluster's", harness, "arm"), ("the failover harness's", failover, "UPGRADE_FLOOR")):
+        holds(f"if written and {name}.unheld:" in text, True, f"{what} arm says so")
     kept = FloorHeld()
     kept.found(json.dumps({**kept_floor, "data": leased}), {"config": 40})
     kept.faults(json.dumps({**kept_floor, "data": twice}), "trial", at_one, written=True, leased=True,

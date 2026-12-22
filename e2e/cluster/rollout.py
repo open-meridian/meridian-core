@@ -806,6 +806,8 @@ class FloorHeld:
     def __init__(self):
         self.held, self.before, self.since = None, [], []
         self.listed, self.schemas, self.floor_unread, self.unread = [], None, "", []
+        # The floor before the upgrade, and why it could not be held to it.
+        self.before_it, self.unheld = None, ""
 
     def saw(self, identity):
         """An identity read between two looks at the floor: before the
@@ -817,8 +819,32 @@ class FloorHeld:
         """The floor as the API answers it before an upgrade (`said`), and
         each store's schema version then (schemas_read). A floor that did
         not read lists nothing, so no repeat is ruled over it."""
-        data, _, self.floor_unread = floor_data(said)
-        self.listed, self.schemas = floor_raises(data or {}) or [], schemas
+        self.before_it, _, self.floor_unread = floor_data(said)
+        self.listed, self.schemas = floor_raises(self.before_it or {}) or [], schemas
+
+    def carried_on(self):
+        """Why the floor as held after the upgrade does not carry on from the
+        one before it: every raise listed then listed still, first, and the
+        floor never lower, whether or not it says a member with a lease
+        raised (the review of 2026-12-22, E: `raises` gone read as none
+        ever raised, and passed). Nothing where the arm read none before
+        it; one that did not read is said in `unheld`, held to nothing."""
+        self.unheld = self.floor_unread
+        if self.before_it is None:
+            return []
+        if floor_raises(self.before_it) is None:
+            self.unheld = f"the raises it listed before the upgrade do not read ({self.before_it.get('raises')!r})"
+        raises = floor_raises(self.held or {})
+        if raises is None:
+            return [f"the generation floor's raises do not read ({self.held.get('raises')!r})"]
+        left = []
+        if len(self.listed) < FLOOR_KEPT and raises[:len(self.listed)] != self.listed:
+            left.append(f"a raise the floor listed before the upgrade is gone: {self.listed} before it, "
+                        f"{raises[:len(self.listed)]} now")
+        was, floor = (str((data or {}).get("floor", "")) for data in (self.before_it, self.held))
+        if was.isdigit() and not (floor.isdigit() and int(floor) >= int(was)):
+            left.append(f"the generation floor is {floor or 'none'} after the upgrade, {was} before it")
+        return left
 
     def repeat_asked(self, identity, now):
         """Whether the upgrade's first leased start may repeat the last raise
@@ -851,6 +877,7 @@ class FloorHeld:
         left = []
         if written:
             self.held, self.since = floor_data(said)[0], []
+            left += self.carried_on()
         if identity:
             self.since.append(identity)
         if written and leased:
