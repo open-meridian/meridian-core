@@ -606,3 +606,105 @@ impl Lake {
         store
     }
 }
+
+/// A lake of one writer group, its writer seated and wired, `dataset`
+/// written before the record's seed where `seeds`, and after it otherwise.
+fn one_group(tag: &str, seeds: bool) -> (Scratch, Arc<PostgresStore>, String, Scratch) {
+    let (url, store) = isolated(&format!("lake-split-{tag}"));
+    let store = Arc::new(store);
+    store.adopt().unwrap();
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == 0)
+        .unwrap();
+    let begin = || {
+        store
+            .record(&dataset, vec![trade(&dataset, "g0", "BTC-USD", 10)], 1_000)
+            .unwrap();
+    };
+    if seeds {
+        begin();
+    }
+    let items: &[&str] = if seeds { &[&dataset] } else { &[] };
+    let record = seeded(&format!("lake_split_{tag}_record"), 1, items);
+    let held = Held::default();
+    wired(&store, opener(&record), &held);
+    taken_over(&store, &record, (0, 1), "lake-0_a1", Some(&held));
+    if !seeds {
+        begin();
+    }
+    (url, store, dataset, record)
+}
+
+/// Follow-ups 2, its first: with one writer group, a dataset begun after
+/// the seed has no row in the record, so its split records nothing, and is
+/// made.
+#[test]
+fn a_one_group_lake_splits_a_dataset_the_record_never_held_and_records_nothing() {
+    let (_url, store, dataset, record) = one_group("onenew", false);
+    store
+        .split_partition(&dataset, "tests", "one group", 1_500)
+        .expect("split as before");
+    assert_eq!(store.splits().unwrap().len(), 1);
+    assert_eq!(names(&record, &dataset), [] as [String; 0]);
+    store
+        .record(&dataset, vec![trade(&dataset, "g1", "BTC-USD", 20)], 2_000)
+        .expect("written on");
+}
+
+/// Follow-ups 2, its second and third: with one writer group, a dataset the
+/// seed gave a row is split in the record too; so once the record is seeded
+/// at two groups a child of it is moved, and the dataset cannot be begun
+/// again. Before, its row was left, and its children had none.
+#[test]
+fn a_one_group_lakes_seeded_dataset_is_split_in_the_record_and_moves_at_two_groups() {
+    let (url, store, dataset, record) = one_group("oneseeded", true);
+    let children = store
+        .split_partition(&dataset, "tests", "one group", 1_500)
+        .unwrap()
+        .children;
+    assert_eq!(names(&record, &dataset), children);
+    // The lake's count raised to two: its migrate seeds the record again.
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    for group in 0..2 {
+        client
+            .execute("SELECT ownership_seed_seat('lake', 2, $1, 1)", &[&group])
+            .unwrap();
+    }
+    for head in store.seed_heads(2, 0, 1).unwrap() {
+        assignment::seed_head(&mut client, "lake", 0, &head).unwrap();
+    }
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
+    assert_eq!(names(&record, &dataset), children, "the same rows");
+    drop(store);
+    let zero = Arc::new(
+        PostgresStore::connect(&url, 4)
+            .unwrap()
+            .with_groups(Groups::new(0, 2).unwrap()),
+    );
+    let held = Held::default();
+    let seat = wired(&zero, opener(&record), &held);
+    taken_over(&zero, &record, (0, 2), "lake-0_b2", Some(&held));
+    // Group 1's writer too: a move waits for its target's.
+    let one = PostgresStore::connect(&url, 4)
+        .unwrap()
+        .with_groups(Groups::new(1, 2).unwrap());
+    let ones = Held::default();
+    wired(&one, opener(&record), &ones);
+    taken_over(&one, &record, (1, 2), "lake-1_c3", Some(&ones));
+    zero.pin_owners().unwrap();
+    zero.read_owners().unwrap();
+    let ended = mover(&zero, &record, seat)
+        .run(&children[0], 1, &Asked::default())
+        .expect("a child is moved");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    let begun = Change::Assign {
+        writer_group: 0,
+        database: 0,
+    };
+    let by = held.lock().unwrap().clone().unwrap();
+    match assignment::set(&*opener(&record), &item(&dataset), &begun, &by) {
+        Err(assignment::NotSet::Refused(words)) => assert!(words.contains("was split"), "{words}"),
+        other => panic!("begun again beside its ranges: {other:?}"),
+    }
+}
