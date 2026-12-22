@@ -490,7 +490,7 @@ impl Spread {
                 .map(|held| held.partition);
             // Kept, so the record is read on a miss only, never per act.
             if let Some(partition) = &placed {
-                self.own().learn_placement(account_id, partition);
+                self.own().learn_recorded(account_id, partition);
             }
             return Ok(placed);
         }

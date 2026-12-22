@@ -552,6 +552,11 @@ pub fn move_account_with(
     if !journal.iter().any(|entry| entry.idempotency_key == key) {
         store.switch_account(account, &closed.from_partition, &closed.to_partition)?;
     }
+    // A member stopped between the switch and the open leaves the record
+    // naming the target, not opened there (M2 4.2 step 5): a test stops it
+    // here.
+    meridian_changes::moves::points::reached("book.account.switched", account)
+        .map_err(StoreError::Unavailable)?;
     // The open is its own entry, not the request's: the close carries the
     // request's message ID, and the book holds a message once (its unique
     // book_entry_message). Within one database the open under the same ID

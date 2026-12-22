@@ -964,3 +964,79 @@ async fn an_account_that_left_its_partition_is_answered_from_its_close_naming_wh
     }
     blocking(move || drop(h));
 }
+
+/// R4 F2 (M2 4.2 step 5: a request that reaches the target before its head
+/// is open is held there until it opens; 4.5, "which wins: the record's
+/// row"; the routing spec's 5.3: the record names it owner and its head is
+/// not open yet, held): an account moved out of a partition of group 0's,
+/// the partition then moved into group 1's database, and the account moved
+/// back -- closed where it went, switched in the record to the partition
+/// it first left, and not opened there yet. Acted on at group 1, by the
+/// record's word read on its member's miss, it meets its first close in
+/// that partition, older than the record's switch: the record is read once
+/// and holds it there, so the act is held for its open, never decided and
+/// never sent back where that close named; once opened, it is served at
+/// group 1. Before, the old close answered "not the owner", naming group
+/// 0 and the partition it had left, over the record's word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_moved_back_and_not_opened_yet_is_held_for_its_open_never_sent_where_an_older_close_names(
+) {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 5), partition_of(0, 6));
+    assert_ne!(from, to);
+    let accounts = accounts_in("ACC-BACK", &from, 2, &h.zero.0, h.zero.1.as_ref()).await;
+    let (stays, back) = (accounts[0].clone(), accounts[1].clone());
+    super::placing::moved_by_request(&h, 0, &back, &to)
+        .await
+        .expect("moved within group 0");
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &from, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Opened at group 1's database by its writer's next write there.
+    write_once(&h.one.0, &stays, 1).await.unwrap();
+    points::arm(
+        "book.account.switched",
+        &back,
+        Arc::new(|_| Err("its member stopped after the switch".into())),
+    );
+    let stopped = super::placing::moved_by_request(&h, 0, &back, &from).await;
+    points::disarm("book.account.switched", &back);
+    assert!(stopped.is_err(), "stopped after its switch: {stopped:?}");
+    assert_eq!(
+        blocking(|| super::placing::held_in(&h, &back)).as_deref(),
+        Some(from.as_str()),
+        "the record names the partition it moved back to"
+    );
+    let act = |key: &str| {
+        blocking(|| {
+            let mut decided = false;
+            let acted = Store::act(
+                h.one.1.as_ref(),
+                &back,
+                "",
+                key,
+                key.as_bytes(),
+                &mut |_, _| {
+                    decided = true;
+                    Err(StoreError::Invalid("decided".into()))
+                },
+            );
+            (decided, acted.map(|_| ()))
+        })
+    };
+    let (decided, acted) = act("back-1");
+    assert!(!decided, "never decided before its open");
+    match &acted {
+        Err(StoreError::Held(words)) | Err(StoreError::Unavailable(words)) => assert!(
+            words.contains(back.as_str()),
+            "held for its open, naming the account: {words}"
+        ),
+        other => panic!("held for its open, never sent where its older close names: {other:?}"),
+    }
+    assert!(
+        blocking(|| super::placing::swept_until_opened(&h, &back, &from)),
+        "opened in {from}"
+    );
+    let (decided, acted) = act("back-2");
+    assert!(decided, "served at group 1 once opened: {acted:?}");
+    blocking(move || drop(h));
+}

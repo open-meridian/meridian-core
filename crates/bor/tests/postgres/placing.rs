@@ -683,7 +683,7 @@ pub(super) async fn moved_by_request(
 
 /// The control group's sweep over `h`'s databases, until `account` is
 /// opened in `to`, within fifteen seconds: whether it was.
-fn swept_until_opened(h: &TwoDatabases, account: &str, to: &str) -> bool {
+pub(super) fn swept_until_opened(h: &TwoDatabases, account: &str, to: &str) -> bool {
     let databases: Vec<Arc<PostgresStore>> = (0..h.urls.len() as u32)
         .map(|d| h.zero.1.database(d).clone())
         .collect();
