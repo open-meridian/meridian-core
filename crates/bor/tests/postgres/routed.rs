@@ -469,6 +469,17 @@ async fn a_refusal_carries_its_own_facts_never_an_earlier_attempts() {
     blocking(move || drop(h));
 }
 
+/// Review b2-part2b F12 (T18): a member that has adopted no epoch yet
+/// adopts it before it says what it holds, as the lake's does.
+#[test]
+fn a_member_that_has_adopted_no_epoch_yet_is_the_owner_with_one_group() {
+    let (url, _migrated) = isolated();
+    let store = PostgresStore::connect(&url, 2).unwrap();
+    asked::within(Asked::new("g0", &[]), || {
+        Store::answers_as_routed(&store, "P0").expect("its one writer's")
+    });
+}
+
 /// The handlers a bus serves, for a test to ask as the broker delivers.
 #[derive(Default)]
 struct Served {

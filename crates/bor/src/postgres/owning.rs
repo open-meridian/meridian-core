@@ -35,6 +35,11 @@ impl PostgresStore {
         let Some(asked) = asked::now() else {
             return Ok(());
         };
+        // Its epoch adopted before it says what it holds: no request is
+        // refused for want of one (T18).
+        if self.fence.epoch() == 0 {
+            self.adopt_epoch(false)?;
+        }
         let routed = asked.routed(partition);
         let held = self
             .groups
