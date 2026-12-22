@@ -4421,17 +4421,17 @@ def control_identity():
         return ""
 
 
-def floor_faults(arm, written=False, leased=False):
+def floor_faults(arm, written=False, leased=False, schemas=None):
     """Why the generation floor does not stand for `arm`, its
     rollout.FloorHeld (its `faults`): the floor read, then the config
     database's identity, so the identity is never older than the floor; read
     again within FLOOR_WAIT_S until it stands, and what the last look
-    left."""
+    left. `schemas`: each store's schema version after an upgrade."""
     left = []
 
     def stands():
         said = rollout.floor_asked(NAMESPACE, FULL, write=written)
-        left[:] = arm.faults(said, RELEASE, control_identity(), written, leased)
+        left[:] = arm.faults(said, RELEASE, control_identity(), written, leased, schemas)
         return not left
     stands() or happens(stands, FLOOR_WAIT_S)
     return left
@@ -8535,7 +8535,9 @@ def floor_held(s, what, written=False, rolled_back=False):
     floor's first entry (M2 6.4; the coordinator and the CTO, 2026-12-13),
     and it is not written over: floor 2 with one entry where the config
     database stayed at one identity, an entry more for each it was read at
-    since before the upgrade (rollout.floor_first_raised). Then held to
+    since before the upgrade, and one for the identity answered before it
+    where the upgrade applied config's 0044 (rollout.ruled_repeat, over
+    rollout.floor_first_raised). Then held to
     standing against it, its release's (rollout.floor_stands): a start on
     an identity answered -- the second upgrade's -- raises nothing, a raise
     added names an identity the database was at since, and the identity it
@@ -8544,7 +8546,7 @@ def floor_held(s, what, written=False, rolled_back=False):
     has none."""
     if not rollout.floor_carried(CHART):
         return
-    left = floor_faults(UPGRADE_FLOOR, written, leased=not rolled_back)
+    left = floor_faults(UPGRADE_FLOOR, written, leased=not rolled_back, schemas=schemas_now() if written else None)
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
 
@@ -8673,6 +8675,8 @@ def upgraded_from_published(s):
 
     print("U: upgraded in place to this checkout's chart and images", flush=True)
     schemas = schemas_now()
+    if rollout.floor_carried(CHART):
+        UPGRADE_FLOOR.found(rollout.floor_asked(NAMESPACE, FULL), schemas)
     UPGRADE_FLOOR.saw(control_identity())
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")

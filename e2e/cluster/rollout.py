@@ -433,9 +433,18 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
 #   raises nothing;
 # - where a member with a lease writes on this chart, the identity the
 #   database is at now is one the floor lists.
+#
+# One repeat is ruled (the decisions log, 2026-12-21: "P1's floor read is
+# the record's own compare", condition 3, and "PR 253's first red round", 2,
+# which supersedes floor 2 with one entry for that start only): an identity
+# is answered where the floor lists it and the record names it, and config's
+# 0044 gave the record the column that names it. So the upgrade that applies
+# 0044 finds an identity the floor lists and the record does not name, and
+# its first leased start raises for it once more (ruled_repeat).
 FLOOR_TEMPLATE = os.path.join("templates", "generation-floor.yaml")
 FLOOR_HELD = {"floor": "1", "deployment": "DEP-e2e-floor"}
 FIRST_IDENTITY, NEW_TIMELINE = "control-first-identity", "control-timeline"
+IDENTITY_NAMED = 44  # config's migration that has the record name the identity answered (0044)
 FLOOR_KEPT = 64  # the newest raises the floor lists (crates/member/src/floor.rs, RAISES_KEPT)
 # The database's identity, `<system identifier>/<timeline>`, empty on a
 # server in recovery: the statement a member's look reads it with
@@ -486,14 +495,34 @@ def floor_raises(data):
     return raises if isinstance(raises, list) else None
 
 
-def floor_first_raised(data, seen):
+def ruled_repeat(raises, listed):
+    """Which of `raises` is the one ruled repeat for an identity answered,
+    its index, None where none is: the first raise after those `listed`
+    before the upgrade that applied config's 0044, for the last identity
+    they list, a control timeline's, one generation above it."""
+    at = len(listed)
+    if not listed or len(raises) <= at or raises[:at] != listed:
+        return None
+    last, again = listed[-1], raises[at]
+    ruled = (again.get("cause") == NEW_TIMELINE and isinstance(last.get("generation"), int)
+             and again.get("generation") == last["generation"] + 1
+             and again.get("database_identity") == last.get("database_identity"))
+    return at if ruled else None
+
+
+def floor_first_raised(data, seen, listed=()):
     """Why the floor a leased start wrote is not as ruled (condition 2c):
     floor 2 with one entry, the first identity's raise from 1, where the
     config database stayed at one identity across the reads `seen`, oldest
     first, from before the upgrade to now. Where it was seen to move, each
     entry after the first is a control timeline's, for an identity it was
     at (identities_spanned), none twice, each generation above the one
-    before; the floor is the last entry's generation. Nothing when it is."""
+    before; the floor is the last entry's generation. Nothing when it is.
+
+    `listed`: the raises the floor listed before the upgrade, given only
+    where that upgrade applied config's 0044. One raise may then repeat the
+    last identity they list (ruled_repeat): floor 3 with two entries where
+    the database stayed at one identity."""
     raises = floor_raises(data)
     if not raises:
         return [f"no raise listed: a member with a lease raises for the first identity before its first take "
@@ -501,14 +530,15 @@ def floor_first_raised(data, seen):
     at = identities_spanned(seen)
     if not at:
         return ["the config database's identity was not read: the floor's raises are held against it"]
-    left = []
+    left, repeat = [], ruled_repeat(raises, list(listed))
     first = raises[0]
     if (first.get("cause"), first.get("generation")) != (FIRST_IDENTITY, 2):
         left.append(f"the first raise listed is {first}, not the first identity's to generation 2")
-    if len(at) == 1 and (str(data.get("floor")), len(raises)) != ("2", 1):
+    wanted = ("2", 1) if repeat is None else ("3", 2)
+    if len(at) == 1 and (str(data.get("floor")), len(raises)) != wanted:
         left.append(f"floor {data.get('floor')} with {len(raises)} entries, and the config database stayed at "
-                    f"{at[0]}: floor 2 with one entry wanted")
-    listed, last = [], 0
+                    f"{at[0]}: floor {'2 with one entry' if repeat is None else '3 with two entries'} wanted")
+    answered, last = [], 0
     for index, raise_ in enumerate(raises):
         identity, generation = raise_.get("database_identity"), raise_.get("generation")
         if index and raise_.get("cause") != NEW_TIMELINE:
@@ -518,9 +548,9 @@ def floor_first_raised(data, seen):
         if identity not in at:
             left.append(f"a raise listed for {identity!r}, an identity the config database was not seen at "
                         f"({', '.join(at)}): {raise_}")
-        if identity in listed:
+        if identity in answered and index != repeat:
             left.append(f"raised twice for one identity: {raise_}")
-        listed.append(identity)
+        answered.append(identity)
         last = generation if isinstance(generation, int) else last
     if str(data.get("floor")) != str(last):
         left.append(f"the generation floor is {data.get('floor')}, and the last raise it lists is to {last}")
@@ -594,11 +624,13 @@ def floor_stands(said, release, held, seen, current=None):
 
 class FloorHeld:
     """A generation floor held through an arm: its data as the arm first
-    held it, and the config database's identity (IDENTITY_SQL's answer) as
-    read before that and at each look since."""
+    held it, the config database's identity (IDENTITY_SQL's answer) as read
+    before that and at each look since, and, where the arm upgrades, the
+    raises listed and the stores' schemas before it."""
 
     def __init__(self):
         self.held, self.before, self.since = None, [], []
+        self.listed, self.schemas = [], {}
 
     def saw(self, identity):
         """An identity read between two looks at the floor: before the
@@ -606,20 +638,32 @@ class FloorHeld:
         if identity:
             (self.before if self.held is None else self.since).append(identity)
 
-    def faults(self, said, release, identity, written=False, leased=False):
+    def found(self, said, schemas):
+        """The floor as the API answers it before an upgrade (`said`), and
+        each store's schema version then (schemas_read). A floor that did
+        not read lists nothing, so no repeat is ruled over it."""
+        self.listed, self.schemas = floor_raises(floor_data(said)[0] or {}) or [], schemas
+
+    def faults(self, said, release, identity, written=False, leased=False, schemas=None):
         """Why the floor, as the API answers it now (`said`) with the config
         database at `identity`, does not stand (floor_stands). `written`: it
         is held from now, and, where members with a lease started on this
         chart (`leased`), is the first leased start's (floor_first_raised).
         `leased` at any look: the floor lists `identity`. An identity not
-        read ("") is a fault."""
+        read ("") is a fault. `schemas`: each store's schema version now,
+        read with `written` after an upgrade; where config's went past 0044
+        since `found`, that start's one repeat is ruled (ruled_repeat), and
+        a version not read rules none."""
         left = []
         if written:
             self.held, self.since = floor_data(said)[0], []
         if identity:
             self.since.append(identity)
         if written and leased:
-            left += floor_first_raised(self.held or {}, (self.before + self.since) if identity else [])
+            was, now = self.schemas.get("config"), (schemas or {}).get("config")
+            named = was is not None and now is not None and was < IDENTITY_NAMED <= now
+            left += floor_first_raised(self.held or {}, (self.before + self.since) if identity else [],
+                                       self.listed if named else [])
         return left + floor_stands(said, release, self.held, self.since if identity else [],
                                    identity if leased else None)
 

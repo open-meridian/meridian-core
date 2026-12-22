@@ -749,6 +749,79 @@ def self_test():
           "the first leased start with the database at one identity throughout: floor 2 with one entry")
     holds(bool(FloorHeld().faults(after, "trial", at_two, written=True, leased=True)), True,
           "two entries, and the database read at one identity only")
+    # The one repeat ruled (2026-12-21; PR CI 50963125803, ha upgrade): the
+    # upgrade that applies config's 0044 finds a record that names no
+    # identity answered, and its first leased start raises once more for the
+    # one the floor lists. Its floor there: 2, then 3 for one identity, then
+    # a raise for each timeline the upgrade's roll of the set made.
+    def upgraded_floor(raises, before=(one,), config=(40, 44), seen=(at_one,), floor=None):
+        """An arm's faults after an upgrade: `before` listed before it
+        (None: the floor not read), config's schema `config`, the database
+        at `seen` before it and since, and `raises` listed now."""
+        kept = FloorHeld()
+        kept.found("not found" if before is None else json.dumps({**kept_floor, "data": {
+            **leased, "floor": str(before[-1]["generation"]) if before else "1", "raises": json.dumps(list(before))}}),
+            {"config": config[0]} if config[0] else {})
+        for identity in seen[:-1]:
+            kept.saw(identity)
+        now = {**leased, "floor": str(floor or raises[-1]["generation"]), "raises": json.dumps(raises)}
+        return kept.faults(json.dumps({**kept_floor, "data": now}), "trial", seen[-1], written=True, leased=True,
+                           schemas={"config": config[1]} if config[1] else {})
+    holds(upgraded_floor([one, again]), False, "0044 applied: the identity answered before it raised for once more")
+    rolls = [one, again, *({**again, "generation": generation, "database_identity": f"73/{generation - 2:08d}"}
+                           for generation in (4, 5, 6))]
+    holds(upgraded_floor(rolls, seen=(at_one, "73/00000004")), False,
+          "that run's floor: the repeat, then the raises of the three timelines the set's roll made")
+    holds(upgraded_floor([one, newer, {**newer, "generation": 4}], before=(one, newer), seen=(at_one, at_two)), False,
+          "the last of two identities listed before 0044, raised for once more")
+    holds(upgraded_floor([one]), False, "0044 applied and nothing raised again: floor 2 with one entry, as before")
+    for what, faults in {
+        "a second repeat": upgraded_floor([one, again, {**again, "generation": 4}]),
+        "a second repeat, after a timeline's raise": upgraded_floor(
+            [one, again, {**newer, "generation": 4}, {**again, "generation": 5}], seen=(at_one, at_two)),
+        "a repeat of the new timeline's raise": upgraded_floor(
+            [one, again, {**newer, "generation": 4}, {**newer, "generation": 5}], seen=(at_one, at_two)),
+        "a repeat for an identity that is not the last listed before": upgraded_floor(
+            [one, newer, {**again, "generation": 4}], before=(one, newer), seen=(at_one, at_two)),
+        "a repeat that is not the first raise after those listed before": upgraded_floor(
+            [one, newer, {**again, "generation": 4}], seen=(at_one, at_two)),
+        "a repeat where 0044 was applied before": upgraded_floor([one, again], config=(44, 45)),
+        "a repeat where 0044 was applied before, no migration since": upgraded_floor([one, again], config=(44, 44)),
+        "a repeat where 0044 is not applied yet": upgraded_floor([one, again], config=(40, 43)),
+        "a repeat, config's schema not read before": upgraded_floor([one, again], config=(None, 44)),
+        "a repeat, config's schema not read after": upgraded_floor([one, again], config=(40, None)),
+        "a repeat a generation too far": upgraded_floor([one, {**again, "generation": 4}]),
+        "a repeat a generation too far, before a timeline's raise": upgraded_floor(
+            [one, {**again, "generation": 4}, {**newer, "generation": 5}], seen=(at_one, at_two)),
+        "a repeat at the generation it repeats": upgraded_floor([one, {**again, "generation": 2}]),
+        "a repeat under the first identity's cause": upgraded_floor([one, {**again, "cause": FIRST_IDENTITY}]),
+        "a repeat, no floor read before": upgraded_floor([one, again], before=None),
+        "a repeat, nothing listed before": upgraded_floor([one, again], before=()),
+        "a repeat, and an entry held before it changed": upgraded_floor([{**one, "by": "d"}, again]),
+        "the floor above the repeat": upgraded_floor([one, again], floor=4),
+    }.items():
+        holds(bool(faults), True, f"{what} is a fault")
+    kept = FloorHeld()
+    kept.found(json.dumps({**kept_floor, "data": leased}), {"config": 40})
+    kept.faults(json.dumps({**kept_floor, "data": twice}), "trial", at_one, written=True, leased=True,
+                schemas={"config": 44})
+    holds(kept.faults(json.dumps({**kept_floor, "data": twice}), "trial", at_one, leased=True), False,
+          "the second upgrade, on the identity the record names now, raises nothing")
+    holds(bool(kept.faults(json.dumps({**kept_floor, "data": {**twice, "floor": "4", "raises": json.dumps(
+        [one, again, {**again, "generation": 4}])}}), "trial", at_one, leased=True, schemas={"config": 44})), True,
+          "nor may it: the repeat is the first upgrade's alone")
+    # Every upgrade arm reads the floor and config's schema before its
+    # upgrade, and the schema again where it holds the floor after it.
+    for what, text, found, upgrade in (
+            ("the cluster's", harness, "floor_found(schemas)\n", "        upgraded(s)\n"),
+            ("host paths'", harness, "floor_found(schemas, namespace, full)\n",
+             'up = helm("upgrade", release, CHART, "--reset-then-reuse-values"'),
+            ("the failover harness's", failover, "UPGRADE_FLOOR.found(rollout.floor_asked(NAMESPACE, FULL), "
+             "schemas)\n", '    began = time.time()\n    repository, _, tag = IMAGE.rpartition(":")')):
+        holds(0 <= text.find(found) < text.find(upgrade, text.find(found)) < text.find(found) + 1500, True,
+              f"{what} arm reads the floor before its upgrade")
+    holds("schemas_now(ask) if written else None)" in harness and "schemas=schemas_now() if written else None)"
+          in failover, True, "and the stores' schemas again as it holds the floor after it")
     # Which stores an upgrade moved, from each store's schema version read
     # before and after it (SCHEMAS_SQL's answer, `store|version` a line).
     holds("= 'schema_migration' then 'street'" in SCHEMAS_SQL and "or c.relname = 'schema_migration'" in SCHEMAS_SQL,

@@ -821,6 +821,16 @@ def control_identity(ask=psql, seconds=60):
     return ""
 
 
+def floor_found(schemas, namespace=None, full=None):
+    """The generation floor read before an arm's upgrade, with each store's
+    schema version then (`schemas`, schemas_now): the raises it lists, which
+    the upgrade that applies config's 0044 may repeat the last of once
+    (rollout.ruled_repeat). Nothing where the chart has no floor."""
+    if rollout.floor_carried(CHART):
+        where = (namespace or NAMESPACE, full or FULL)
+        FLOOR_WRITTEN.setdefault(where, rollout.FloorHeld()).found(rollout.floor_asked(*where), schemas)
+
+
 def floor_held(s, what, written=False, namespace=None, full=None, release=None, ask=psql, rolled_back=False):
     """The generation floor, where this checkout's chart carries it
     (rollout.floor_carried): written now if `written` -- where no member
@@ -841,7 +851,8 @@ def floor_held(s, what, written=False, namespace=None, full=None, release=None, 
     # holds lists a raise.
     data = rollout.floor_data(said)[0] if written else arm.held
     leased = bool(data and "raises" in data) and not rolled_back
-    left = arm.faults(said, release or RELEASE, control_identity(ask), written, leased)
+    left = arm.faults(said, release or RELEASE, control_identity(ask), written, leased,
+                      schemas_now(ask) if written else None)
     s.check(not left, f"{what}: the generation floor {'written and ' if written else ''}standing "
             f"({'; '.join(left) or 'as written'})")
 
@@ -1233,6 +1244,7 @@ spec:
         stored = stored_before(s) if IMAGE else None
         pushed_before(s)
         schemas = schemas_now()
+        floor_found(schemas)
         upgraded(s)
         kept_by_the_first_upgrade(s, held)
         owned_after_the_upgrade(s, owned)
@@ -3667,6 +3679,7 @@ volumeBindingMode: WaitForFirstConsumer
             return there("exec", f"{full}-database-0", "-c", "postgres", "--", "psql", "-U", "postgres", "-d",
                          "meridian", "-Atc", sql).stdout.strip()
         schemas = schemas_now(asked)
+        floor_found(schemas, namespace, full)
         images_on_every_node(s, "host paths: before the upgrade")
         up = helm("upgrade", release, CHART, "--reset-then-reuse-values", "--timeout", "10m",
                   *helm_conflicts(release, namespace), *ours)
