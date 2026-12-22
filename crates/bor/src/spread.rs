@@ -858,6 +858,22 @@ impl Store for Spread {
         self.own().switch_account(account_id, from, to)
     }
 
+    /// Asked of the store of the database `partition` is written in. This
+    /// member's group's in another of its databases is that act's to route
+    /// ([`Spread::act_stamped`]).
+    fn answers_as_routed(&self, account_id: &str, partition: &str) -> Result<()> {
+        let mine = self.groups.mine();
+        let d = if self.groups.owns(partition) {
+            self.of(partition)
+        } else {
+            meridian_changes::databases::of_group(mine, self.count())
+        };
+        match self.database(d).answers_as_routed(account_id, partition) {
+            Err(StoreError::NotOwned { group, .. }) if group == mine => Ok(()),
+            answered => answered,
+        }
+    }
+
     fn settle_move(&self, account_id: &str) -> Result<()> {
         // Its database: where its row names a partition placed in the
         // database holding that row, and holds its open.

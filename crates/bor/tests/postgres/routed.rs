@@ -99,3 +99,147 @@ async fn a_command_routed_to_the_group_its_partition_left_names_the_target() {
     });
     blocking(move || drop(h));
 }
+
+/// `account`'s move to `to`, asked of group `group`'s member as a request
+/// addressed its owner value, the account routed by `routed`.
+fn moved_as(
+    h: &TwoDatabases,
+    group: u32,
+    account: &str,
+    to: &str,
+    routed: Token,
+) -> Result<meridian_domain::v1::AccountMoved, String> {
+    let (bus, book) = if group == 0 { &h.zero } else { &h.one };
+    let now = bus.clock().now_ns();
+    let ctx = meridian_bor::decide::Context {
+        acting_for: PERSON.into(),
+        message_id: unique("move-routed"),
+        received_at_ns: now,
+        committed_at_ns: now,
+        ..Default::default()
+    };
+    let request = meridian_domain::v1::MoveAccountRequest {
+        account_id: account.to_string(),
+        target_partition: to.to_string(),
+        reason: "to the other writer group".into(),
+        idempotency_key: String::new(),
+    };
+    asked::within(
+        Asked::new(&format!("g{group}"), &[routed.routed(account)]),
+        || {
+            meridian_bor::moves::move_account(bus, book.as_ref(), &ctx, &request)
+                .map_err(|failed| failed.on_the_bus())
+        },
+    )
+}
+
+/// M5 5.2 and 5.3: an account's move into the other group's partition. The
+/// member that is not its account's owner answers "not the owner" and
+/// closes nothing; the owner closes it and, the account having left its
+/// partition, answers "not the owner" naming the new partition's; asked
+/// there again, it is opened. Nothing is handed on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_move_of_an_account_is_closed_by_its_owner_and_opened_by_the_next() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 0), partition_of(1, 0));
+    let account = accounts_in("ACC-2B-MOVE", &from, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let token = |partition: &str| {
+            let held = moved_in::row_of(&h, partition).token;
+            Token::new(held.generation, held.epoch)
+        };
+        let (left, entered) = (token(&from), token(&to));
+        let handed = h.broker.handed.load(Ordering::SeqCst);
+        let entries = h.zero.1.journal(&account).unwrap().len();
+
+        let missed = facts_of(&moved_as(&h, 1, &account, &to, left).unwrap_err());
+        assert_eq!(missed.owner_segment, "g0");
+        assert_eq!(h.zero.1.journal(&account).unwrap().len(), entries);
+
+        let closed = moved_as(&h, 0, &account, &to, left).unwrap_err();
+        assert!(closed.contains(&to), "names where it went: {closed}");
+        let closed = facts_of(&closed);
+        assert_eq!(closed.item, account);
+        assert_eq!(closed.owner_segment, "g1");
+        assert_eq!(
+            (closed.owner_generation, closed.owner_epoch),
+            (entered.generation, entered.epoch)
+        );
+
+        let opened = moved_as(&h, 1, &account, &to, entered).expect("opened by its new owner");
+        assert!(opened.opening_sequence > 0, "{opened:?}");
+        assert_eq!(h.broker.handed.load(Ordering::SeqCst), handed);
+    });
+    blocking(move || drop(h));
+}
+
+/// The handlers a bus serves, for a test to ask as the broker delivers.
+#[derive(Default)]
+struct Served {
+    inner: MemoryBackend,
+    offered: std::sync::Mutex<std::collections::BTreeMap<String, meridian_bus::Handler>>,
+}
+
+impl meridian_bus::Backend for Served {
+    fn publish(&self, topic: &str, envelope: Envelope) -> Result<u64, meridian_bus::BusError> {
+        self.inner.publish(topic, envelope)
+    }
+
+    fn subscribe(&self, pattern: &str) -> meridian_bus::Subscription {
+        self.inner.subscribe(pattern)
+    }
+
+    fn subscribe_shared(&self, pattern: &str, group: &str) -> meridian_bus::Subscription {
+        self.inner.subscribe_shared(pattern, group)
+    }
+
+    fn dropped(&self) -> u64 {
+        self.inner.dropped()
+    }
+
+    fn serve(&self, topic: &str, _: &str, handler: meridian_bus::Handler) {
+        let mut offered = self.offered.lock().unwrap();
+        offered.insert(topic.to_string(), handler);
+    }
+}
+
+/// A partition's move addressed to a member that does not hold the control
+/// partition is "not the owner" with the facts, naming group 0, and never
+/// handed on (M5 5.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_partition_move_is_not_the_owner_at_a_member_without_control() {
+    use meridian_bor::partition_moves::{serve_opens, MOVE_PARTITION};
+    let h = blocking(two_databases);
+    let served = Arc::new(Served::default());
+    let bus = Arc::new(Bus::single(
+        "bor-routed-test",
+        served.clone(),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    serve_opens(
+        &bus,
+        (0..h.urls.len() as u32)
+            .map(|d| h.one.1.database(d).clone())
+            .collect(),
+    );
+    let handler = served.offered.lock().unwrap()[MOVE_PARTITION].clone();
+    let envelope = Envelope {
+        payload_type: "meridian.v1.MoveBookPartitionRequest".into(),
+        payload: MoveBookPartitionRequest {
+            partition: partition_of(0, 0),
+            target_group: 1,
+            reason: "asked of group 1's member".into(),
+        }
+        .encode_to_vec(),
+        ..Default::default()
+    };
+    blocking(|| {
+        let refused = asked::within(Asked::new("g1", &[]), || handler(envelope)).unwrap_err();
+        let missed = facts_of(&refused);
+        assert_eq!(missed.owner_segment, "g0");
+        assert_eq!((missed.held_generation, missed.held_epoch), (0, 0));
+    });
+    blocking(move || drop(h));
+}

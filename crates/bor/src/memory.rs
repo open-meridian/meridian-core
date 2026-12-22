@@ -57,6 +57,10 @@ pub struct MemoryStore {
     /// book this key names fails as an unanswering database's would.
     #[cfg(test)]
     unreadable: Mutex<Option<String>>,
+    /// The partitions a test has another writer group write: a request
+    /// addressed to an owner value about one is that group's.
+    #[cfg(test)]
+    others: Mutex<Vec<(String, u32)>>,
 }
 
 /// Which acts a test's crash fails: by account and idempotency key.
@@ -73,6 +77,13 @@ impl MemoryStore {
     /// Fail every read of `key`'s book until it is lifted with `None`.
     pub(crate) fn unreadable(&self, key: Option<&str>) {
         *self.unreadable.lock().expect("unpoisoned") = key.map(str::to_string);
+    }
+
+    /// `partition` writer group `group`'s, to a request addressed to an
+    /// owner value.
+    pub(crate) fn anothers(&self, partition: &str, group: u32) {
+        let mut others = self.others.lock().expect("unpoisoned");
+        others.push((partition.to_string(), group));
     }
 
     /// `partition`'s head gone, as a database missing its row has it.
@@ -143,6 +154,8 @@ impl MemoryStore {
             crash: Mutex::new(None),
             #[cfg(test)]
             unreadable: Mutex::new(None),
+            #[cfg(test)]
+            others: Mutex::default(),
         }
     }
 
@@ -340,6 +353,21 @@ impl MemoryStore {
 }
 
 impl Store for MemoryStore {
+    /// One store and one group: every partition is its own.
+    fn answers_as_routed(&self, _account_id: &str, _partition: &str) -> Result<()> {
+        #[cfg(test)]
+        if meridian_bus::routing::asked::now().is_some() {
+            let others = self.others.lock().expect("unpoisoned");
+            if let Some((partition, group)) = others.iter().find(|(held, _)| held == _partition) {
+                return Err(StoreError::NotOwned {
+                    partition: partition.clone(),
+                    group: *group,
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn partition_count(&self) -> u32 {
         self.partitions
     }

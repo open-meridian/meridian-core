@@ -391,7 +391,14 @@ pub fn move_account_with(
     let placed = store
         .partition_of(account)
         .unwrap_or_else(|| crate::store::FIRST_PARTITION.to_string());
-    let closed = match standing(&journal, &placed) {
+    let standing = standing(&journal, &placed);
+    // Addressed to the owner of the account it names (M5 5.2): checked
+    // before its copy, its gate or an abort. One closed and not opened is
+    // its new partition's writer's, which its open's act checks.
+    if let Standing::In(partition) = &standing {
+        store.answers_as_routed(account, partition)?;
+    }
+    let closed = match standing {
         Standing::Between(moved) if moved.to_partition != target => {
             return Err(StoreError::Precondition {
                 field: "account_id",

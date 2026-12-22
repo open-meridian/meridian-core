@@ -2107,6 +2107,44 @@ async fn an_account_moves_by_continuation_and_replays_the_same() {
         .any(|entry| entry.idempotency_key == crate::moves::control_key(&moved)));
 }
 
+/// M5 5.2 and 5.3: a move is addressed to the owner of the account it
+/// names, and is answered "not the owner" before any work by a member that
+/// is not: nothing closed, and nothing journalled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_addressed_to_a_member_that_does_not_hold_its_account_does_nothing() {
+    use meridian_bus::routing::asked::{self, Asked};
+    let w = wired_with(MemoryStore::new().with_partitions(3));
+    account(&w, ACC).await;
+    let from = w.store.partition_of(ACC).unwrap();
+    let to = (0..3)
+        .map(crate::store::partition_named)
+        .find(|partition| *partition != from)
+        .unwrap();
+    w.store.anothers(&from, 1);
+    let entries = w.store.journal(ACC).unwrap().len();
+    let request = meridian_domain::v1::MoveAccountRequest {
+        account_id: ACC.into(),
+        target_partition: to,
+        reason: "asked of another member".into(),
+        idempotency_key: String::new(),
+    };
+    let ctx = crate::decide::Context {
+        acting_for: ADMIN.into(),
+        message_id: "move-routed".into(),
+        ..Default::default()
+    };
+    let refused = asked::within(Asked::new("g0", &[]), || {
+        crate::moves::move_account(&w.bus, w.store.as_ref(), &ctx, &request)
+            .map_err(|failed| failed.on_the_bus())
+    })
+    .unwrap_err();
+    assert!(
+        meridian_bus::routing::is_ownership_refusal(&refused),
+        "{refused}"
+    );
+    assert_eq!(w.store.journal(ACC).unwrap().len(), entries);
+}
+
 /// Roadmap v31a item 16: a service account known by its `SA-` ID or by an
 /// owner stamped beside it is refused an approval, an override and an
 /// alert's acknowledgement whatever kind it is stamped with -- unset, its

@@ -1,10 +1,20 @@
 //! What the book answers a command routed to its writer group (M5 5.3).
 
-use meridian_bus::routing::asked;
+use meridian_bus::routing::asked::{self, Asked};
+use meridian_bus::routing::Token;
 use meridian_changes::owning::{facts, finds, Finds};
 
 use super::PostgresStore;
 use crate::store::{Result, StoreError};
+
+/// The token the command was routed by for `partition`, which `account_id`
+/// was found in: its account's in its asker's map, else its partition's. A
+/// move's open is routed by the partition the account left, so its account's
+/// token says nothing of the one it enters.
+fn routed_by(asked: &Asked, account_id: &str, partition: &str, opens: bool) -> Option<Token> {
+    let by_account = asked.routed(account_id).filter(|_| !opens);
+    by_account.or_else(|| asked.routed(partition))
+}
 
 impl PostgresStore {
     /// M5 5.3's table for `partition`, which `account_id` was found in,
@@ -18,11 +28,13 @@ impl PostgresStore {
     /// learnt and the command served, or held until its head opens, by the
     /// head under the lock ([`Self::try_batch`]); anything else is "not the
     /// owner", with the facts said for its refusal.
-    pub(super) fn answers_as_routed(&self, account_id: &str, partition: &str) -> Result<()> {
+    ///
+    /// `opens` where the act is a move's open.
+    pub(super) fn routed_here(&self, account_id: &str, partition: &str, opens: bool) -> Result<()> {
         let Some(asked) = asked::now() else {
             return Ok(());
         };
-        let routed = asked.routed(account_id).or_else(|| asked.routed(partition));
+        let routed = routed_by(&asked, account_id, partition, opens);
         let held = self
             .groups
             .owns(partition)
@@ -101,5 +113,25 @@ impl PostgresStore {
         let row = self.row_in_record(&partition).ok().flatten();
         let viewed = self.groups.owner(&partition);
         asked::note(facts(account_id, held, row.as_ref(), Some(viewed)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A move addressed to its account's owner opens it in another
+    /// partition: the token it was routed by is the one it left's, never
+    /// compared with the one it enters, whose writer would answer "not the
+    /// owner" of its own partition with the account closed.
+    #[test]
+    fn a_moves_open_is_not_compared_with_the_token_of_the_partition_it_left() {
+        let left = Token::new(1, 12);
+        let asked = Asked::new("g0", &[left.routed("ACC-1")]);
+        assert_eq!(routed_by(&asked, "ACC-1", "P1", false), Some(left));
+        assert_eq!(routed_by(&asked, "ACC-1", "P1", true), None);
+        let entered = Token::new(1, 5);
+        let asked = Asked::new("g0", &[left.routed("ACC-1"), entered.routed("P1")]);
+        assert_eq!(routed_by(&asked, "ACC-1", "P1", true), Some(entered));
     }
 }
