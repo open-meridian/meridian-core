@@ -16780,6 +16780,9 @@ mod let_go;
 #[path = "postgres/moves.rs"]
 mod moves;
 
+#[path = "postgres/moved_in.rs"]
+mod moved_in;
+
 #[path = "postgres/placing.rs"]
 mod placing;
 

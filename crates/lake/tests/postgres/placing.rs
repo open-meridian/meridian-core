@@ -374,3 +374,78 @@ fn a_one_group_lake_begins_a_new_dataset_as_before_placing_nothing() {
     assert!(head_row(&url, &dataset).is_some());
     assert_eq!(held(&record, &dataset), None, "nothing placed");
 }
+
+/// R3 F3 (M2 3.3 N1, the token the record answered for that act; liveness):
+/// a dataset placed under a generation that its database's heads have
+/// passed before its head is made -- a restore's raise, and a take at the
+/// new generation, between the placing and the head -- is refused as
+/// fenced at that write; once its writer's seat is taken again at the new
+/// generation, its next write places it again and makes its head under
+/// the record's token now. Before, the placing's token stayed cached: every
+/// later write made the head under the old generation and was refused, the
+/// dataset unwritable until the process restarted.
+#[test]
+fn a_dataset_whose_head_was_not_made_under_its_placing_is_placed_again_at_its_next_write() {
+    let lake = placing("place_again");
+    let dataset = owned_by(1, "again");
+    let (url, record) = (lake.url.to_string(), lake.record.to_string());
+    points::arm(
+        "lake.place.assigned",
+        &dataset,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            let failed = |failed: postgres::Error| failed.to_string();
+            postgres::Client::connect(&record, postgres::NoTls)
+                .map_err(failed)?
+                .execute(
+                    "SELECT ownership_raise_generation('restore', 'a-test-restore', 1, 2)",
+                    &[],
+                )
+                .map_err(failed)?;
+            // As a take at the new generation leaves the database's heads.
+            let raised = postgres::Client::connect(&url, postgres::NoTls)
+                .map_err(failed)?
+                .execute(
+                    "UPDATE lake_change_head SET generation = 2 WHERE partition = 'control'",
+                    &[],
+                )
+                .map_err(failed)?;
+            (raised == 1)
+                .then_some(())
+                .ok_or_else(|| "no control head".to_string())
+        }),
+    );
+    let first = write(&lake.one, &dataset, "a0");
+    points::disarm("lake.place.assigned", &dataset);
+    assert!(
+        matches!(first, Err(StoreError::Fenced(_))),
+        "made under the placing's generation, below its database's: {first:?}"
+    );
+    assert_eq!(head_row(&lake.url, &dataset), None, "no head made");
+    let taken = meridian_changes::seat::take_items(
+        &*opener(&lake.record),
+        &seat_of(1),
+        "lake-1",
+        "a test's writer, at the new generation",
+    )
+    .unwrap();
+    assert_eq!(taken.token.generation, 2);
+    Store::take_over(
+        lake.one.as_ref(),
+        &meridian_changes::TookOver {
+            member: "lake-1".into(),
+            previous: String::new(),
+            why: "a test's takeover at the new generation".into(),
+            at_ns: 2,
+            token: Some(taken.token),
+            items: taken.items,
+        },
+    )
+    .unwrap();
+    write(&lake.one, &dataset, "a1")
+        .expect("placed again at the next write, its head made under the record's token now");
+    assert_eq!(
+        head_row(&lake.url, &dataset),
+        Some((Some(1), taken.token.epoch as i64, 2, "open".to_string())),
+        "its head at the new generation"
+    );
+}

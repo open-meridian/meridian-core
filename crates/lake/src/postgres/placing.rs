@@ -105,6 +105,65 @@ impl PostgresStore {
         }
     }
 
+    /// `dataset` placed again at its next write: its head was not made
+    /// under the token it was placed under (M2 3.3 N1), which the record
+    /// answers no more.
+    pub(super) fn unplace(&self, dataset: &str) {
+        self.placed.lock().expect("placed poisoned").remove(dataset);
+    }
+
+    /// `item`'s token learnt from the record's row for it, where this
+    /// writer finds its head held above the token it holds for it (M2 2.3:
+    /// a token per item, from the record; 4.2 step 5; 7.1: the refreshed
+    /// map is the learn; DL 2026-12-20, ruling A): a range moved into this
+    /// writer's group, its head opened under the switch's token. Learnt
+    /// only where the row is open naming this writer's group and this
+    /// database, and this member still holds its group's seat at the token
+    /// it took it under, read after the row: read before a later take of
+    /// the seat, the row's token is this seat's or a move's; read after
+    /// one, the seat names the later take, and a writer deposed never
+    /// learns its successor's token. Nothing learnt where the record is
+    /// not wired, holds no row of it or does not answer: the head decides
+    /// as before. The book's writer learns the same way.
+    pub(super) fn learn_from_record(&self, item: &str) {
+        let Some(placing) = self.placing.get() else {
+            return;
+        };
+        let Ok(mut client) = (placing.open)() else {
+            return;
+        };
+        let mine = self.groups.mine();
+        let held = Item {
+            store: LAKE.into(),
+            item: item.to_string(),
+        };
+        let Ok(Some(row)) = assignment::now(&mut client, &held) else {
+            return;
+        };
+        if row.moving_to.is_some()
+            || row.writer_group != mine
+            || row.database != Some(self.database)
+        {
+            return;
+        }
+        let Some(seated) = (placing.seated)() else {
+            return;
+        };
+        let seat = Seat {
+            store: LAKE.into(),
+            writer_group: mine,
+            writer_groups: self.groups.count(),
+        };
+        let seated_still = meridian_changes::seat::now(&mut client, &seat).is_ok_and(|now| {
+            now.holder.as_deref() == Some(seated.holder.as_str())
+                && (now.generation, now.epoch) == (seated.seat.generation, seated.seat.epoch)
+        });
+        if seated_still {
+            self.fence.learn(item, row.token, row.database);
+            self.groups.assign(item, Some(mine));
+        }
+    }
+
     /// `dataset` placed: its row as the record holds it where there is one,
     /// else inserted for this group where the record's count makes it this
     /// group's; within the write's deadline, the record's calls each
