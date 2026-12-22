@@ -108,7 +108,10 @@ async fn a_commit_on_a_new_identity_before_any_look_is_refused() {
         "committed at the old token on the new timeline: {refused:?}"
     );
     let refused = refused.expect_err("refused, to be asked again");
-    assert!(refused.contains("UNAVAILABLE"), "{refused}");
+    assert!(
+        refused.contains(meridian_changes::timeline::NOT_GOOD_HERE),
+        "{refused}"
+    );
     assert_eq!(Store::epoch(store.as_ref()), 41, "refused, not re-taken");
     assert!(
         !meridian_changes::fenced_seen(),
@@ -267,7 +270,10 @@ async fn a_commit_between_a_take_and_its_raise_is_refused() {
     let after = blocking(|| count(&mut admin(), ENTRIES));
     assert_eq!(after, before, "committed before the raise: {refused:?}");
     let refused = refused.expect_err("refused, to be asked again");
-    assert!(refused.contains("UNAVAILABLE"), "{refused}");
+    assert!(
+        refused.contains(meridian_changes::timeline::NOT_GOOD_HERE),
+        "{refused}"
+    );
     opens(&bus).await.unwrap();
     assert_eq!(Store::epoch(store.as_ref()), 50, "the token it holds");
     assert_eq!(retaken.load(Ordering::SeqCst), 0, "nothing taken again");

@@ -6098,6 +6098,16 @@ fn apart(url: &str) {
             &[],
         )
         .unwrap();
+    // Group 1's own row, on the identity its writer raised it on (M2 4.6).
+    admin
+        .execute(
+            "INSERT INTO book_writer_group (writer_group, epoch, generation, database_identity)
+             SELECT 1, 20, generation, database_identity FROM book_partition_head
+              WHERE partition = 'control'
+             ON CONFLICT (writer_group) DO UPDATE SET epoch = 20",
+            &[],
+        )
+        .unwrap();
 }
 
 /// Two members of two writer groups over one database, each serving the
@@ -9667,6 +9677,10 @@ fn a_rebuild_and_a_look_at_a_new_timeline_never_wait_for_each_other() {
     migrated.make_partitions(8).unwrap();
     let alone = Arc::new(PostgresStore::connect(&url, 2).unwrap().with_partitions(8));
     let mine = takes_over(&alone)().unwrap();
+    // The rebuild's own store, its token good on this timeline: one whose
+    // token is not is refused before it holds a partition's head (M2 3.3).
+    let rebuilding = PostgresStore::connect(&url, 2).unwrap().with_partitions(8);
+    assert_eq!(rebuilding.adopt().unwrap(), mine);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -9680,10 +9694,7 @@ fn a_rebuild_and_a_look_at_a_new_timeline_never_wait_for_each_other() {
     let (rebuilt, looked) = one_behind_the_other(
         &url,
         &head_held("P1"),
-        {
-            let alone = Arc::clone(&alone);
-            move || Store::rebuild(alone.as_ref()).map_err(|failed| format!("{failed:?}"))
-        },
+        move || Store::rebuild(&rebuilding).map_err(|failed| format!("{failed:?}")),
         {
             let alone = Arc::clone(&alone);
             move || Store::follow_timeline(alone.as_ref()).map_err(|failed| format!("{failed:?}"))

@@ -260,8 +260,10 @@ fn an_epoch_adopted_at_a_later_generation_is_recorded_beside_the_earlier_ones_ta
         .batch_execute(
             "UPDATE book_partition_head SET writer_group = 1, epoch = 5, generation = 2
               WHERE partition <> 'control';
-             INSERT INTO book_writer_group (writer_group, epoch, origin, generation)
-             VALUES (1, 5, 'a test', 2);
+             INSERT INTO book_writer_group (writer_group, epoch, origin, generation,
+                                            database_identity)
+             SELECT 1, 5, 'a test', 2, database_identity FROM book_partition_head
+              WHERE partition = 'control';
              INSERT INTO book_writer_took_over
                 (generation, epoch, member, partitions, why, origin, at_ns)
              VALUES (1, 5, 'the earlier one', '{P0}', 'a test', 'a test', 1);",
