@@ -224,3 +224,25 @@ fn a_writer_that_reads_its_seat_is_anothers_steps_down() {
     missed(&written_as(zero.as_ref(), "g0", &dataset, "s1", owner).unwrap_err());
     assert!(meridian_changes::fenced_seen(), "told to step down");
 }
+
+/// Review b2-part2b F10: the facts of a write refused as fenced are its own
+/// range's, never those an earlier look of the same request said.
+#[test]
+fn a_fenced_writes_facts_are_its_own_never_an_earlier_looks() {
+    let (_url, zero, one) = two_groups("lake-routed-facts");
+    let (own, theirs) = (
+        written_by(&zero, 0, "routedfacts"),
+        written_by(&one, 1, "routedfacts"),
+    );
+    zero.pin_owners().unwrap();
+    asked::within(Asked::new("g0", &[]), || {
+        Store::answers_as_routed(zero.as_ref(), &theirs, None).expect_err("group 1's");
+        let said = || match asked::noted().and_then(|facts| facts.kind) {
+            Some(meridian_pb::v1::refusal_facts::Kind::Ownership(facts)) => facts.item,
+            other => panic!("no facts said: {other:?}"),
+        };
+        assert_eq!(said(), theirs);
+        Store::says_owner(zero.as_ref(), std::slice::from_ref(&own));
+        assert_eq!(said(), own);
+    });
+}

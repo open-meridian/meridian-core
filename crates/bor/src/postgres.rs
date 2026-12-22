@@ -3613,6 +3613,8 @@ impl Store for PostgresStore {
         // Held while its move is between its close and its open (step 3d;
         // section 6.8): tried again for at most the hold.
         crate::moves::holding(crate::moves::hold_now(), || {
+            // What an earlier attempt was refused for is not this one's.
+            meridian_bus::routing::asked::forget();
             self.act_once(
                 account_id,
                 message_id,

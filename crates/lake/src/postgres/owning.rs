@@ -161,9 +161,10 @@ impl PostgresStore {
 
     /// The facts of a routed write of `ranges` refused as fenced, said
     /// beside its refusal (M5 5.3, the same facts on "fenced"): of the range
-    /// the record holds above this writer's token, else of the first.
+    /// the record holds above this writer's token, else of the first. They
+    /// replace what an earlier look of the same request said.
     pub(crate) fn says_owner(&self, ranges: &[String]) {
-        if asked::now().is_none() || asked::noted().is_some() {
+        if asked::now().is_none() {
             return;
         }
         let mut first = None;

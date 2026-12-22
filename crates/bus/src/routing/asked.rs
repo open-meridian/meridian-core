@@ -99,6 +99,12 @@ pub fn note(facts: OwnershipFacts) {
     FACTS.with(|held| *held.borrow_mut() = Some(facts));
 }
 
+/// What an attempt of this thread's request said ([`note`]), forgotten
+/// where the store tries it again: an answer carries its own facts.
+pub fn forget() {
+    FACTS.with(|held| *held.borrow_mut() = None);
+}
+
 /// The facts said for this thread's request ([`note`]).
 pub fn noted() -> Option<RefusalFacts> {
     FACTS

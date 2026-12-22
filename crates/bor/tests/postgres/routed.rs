@@ -393,6 +393,30 @@ async fn a_writer_that_reads_its_seat_is_anothers_steps_down() {
     blocking(move || drop(h));
 }
 
+/// Review b2-part2b F10: a request whose first attempt was refused about
+/// one partition and whose next is refused about another carries the facts
+/// of the refusal it is answered with, never the first's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_refusal_carries_its_own_facts_never_an_earlier_attempts() {
+    let h = blocking(two_databases);
+    let (own, theirs) = (partition_of(0, 0), partition_of(1, 0));
+    let held = accounts_in("ACC-2B-OWN", &own, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    let other = accounts_in("ACC-2B-THEIRS", &theirs, 1, &h.one.0, h.one.1.as_ref()).await;
+    blocking(|| {
+        moved_in::next_member(&h, 0)
+            .takes()
+            .expect("group 0's seat taken");
+        let (first, second) = asked::within(Asked::new("g0", &[]), || {
+            (acted(&h.zero.1, &other[0]), acted(&h.zero.1, &held[0]))
+        });
+        assert_eq!(facts_of(&first.unwrap_err()).item, theirs);
+        let second = second.unwrap_err();
+        assert!(second.contains("fenced:"), "{second}");
+        assert_eq!(facts_in(&second).item, own);
+    });
+    blocking(move || drop(h));
+}
+
 /// The handlers a bus serves, for a test to ask as the broker delivers.
 #[derive(Default)]
 struct Served {
