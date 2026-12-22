@@ -3471,6 +3471,10 @@ impl PostgresStore {
                 // looked.
                 self.read_owner(&partition)?;
             }
+            // Routed here by its asker's map: M5 5.3's table, before any
+            // work. This member's view only says where to look: the
+            // record's row decides whose the partition is.
+            let addressed = meridian_bus::routing::asked::now().is_some();
             if !self.groups.owns(&partition) {
                 // The guess read again from the record before the act is
                 // handed on: the account may have moved to this group's.
@@ -3480,17 +3484,18 @@ impl PostgresStore {
                     partition = found;
                     continue;
                 }
-                let group = self.groups.owner(&partition);
-                // The record's word where its head named the group just
-                // now; else the rendezvous owner, a guess.
-                if self.groups.assigned(&partition).is_some() {
-                    meridian_bus::owners::hand_to_named(group);
-                } else {
-                    meridian_bus::owners::hand_to(group);
+                if !addressed {
+                    let group = self.groups.owner(&partition);
+                    // The record's word where its head named the group just
+                    // now; else the rendezvous owner, a guess.
+                    if self.groups.assigned(&partition).is_some() {
+                        meridian_bus::owners::hand_to_named(group);
+                    } else {
+                        meridian_bus::owners::hand_to(group);
+                    }
+                    return Err(StoreError::NotOwned { group, partition });
                 }
-                return Err(StoreError::NotOwned { group, partition });
             }
-            // Routed here by its asker's map: M5 5.3's table, before any work.
             self.routed_here(&partition)?;
             let lane = self.lane(&partition);
             let acted =

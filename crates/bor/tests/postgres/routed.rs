@@ -308,6 +308,47 @@ async fn an_account_moved_to_another_groups_partition_at_a_lower_token_is_follow
     blocking(move || drop(h));
 }
 
+/// Review b2-part2b F1 (M5 5.3, "the record names it as the item's owner
+/// and its head is not open yet"; M2 4.2 step 5): a move's target whose own
+/// view still names the source serves the command routed to it by the
+/// record's word, opening the head the switch left let go. Before, the
+/// stale view refused it "not the owner", naming the target itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_target_whose_view_names_the_source_serves_by_the_record() {
+    use meridian_changes::moves::points;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in("ACC-2B-VIEW", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        // Its look at the owners before the move, as its sweep makes it.
+        assert!(h.one.1.database(1).read_owner(&partition).unwrap());
+        points::arm(
+            "book.switch.between",
+            &partition,
+            Arc::new(|_| Err("its mover stopped after the switch".into())),
+        );
+        let (ended, _) = moved_in::moved_counting_opens(&h, &partition, 1);
+        points::disarm("book.switch.between", &partition);
+        assert!(
+            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+            "{ended:?}"
+        );
+        assert!(heads_of(&h.urls, &partition)[1].let_go, "not opened yet");
+        let view = h.one.1.database(1).groups().assigned(&partition);
+        assert_eq!(view, Some(0), "its view names the source");
+        asked_of(
+            &h.one.1,
+            "g1",
+            (&partition, &account),
+            token_of(&h, &partition),
+        )
+        .expect("served by the target");
+    });
+    blocking(move || drop(h));
+}
+
 /// The handlers a bus serves, for a test to ask as the broker delivers.
 #[derive(Default)]
 struct Served {
