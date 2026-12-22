@@ -87,17 +87,22 @@ async fn opens(bus: &Bus) -> Result<Vec<u8>, String> {
 /// under its token. Before, it passed at the token of the lost timeline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_on_a_new_identity_before_any_look_is_refused() {
-    let (_url, store, mut admin) = blocking(|| one_group("bor-identity-commit"));
+    let (url, store) = blocking(|| {
+        let (url, store, _) = one_group("bor-identity-commit");
+        (url, store)
+    });
+    // A session of its own at each ask: none dropped on the runtime.
+    let admin = || postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let (bus, store) = wired_with(store);
     opens(&bus).await.unwrap();
     let retaken = retakes("bor-identity-commit", 60);
     let before = blocking(|| {
-        failed_over(&store, &mut admin);
+        failed_over(&store, &mut admin());
         assert!(!store.timeline_watch().moved(), "the mark is clear");
-        count(&mut admin, ENTRIES)
+        count(&mut admin(), ENTRIES)
     });
     let refused = opens(&bus).await;
-    let after = blocking(|| count(&mut admin, ENTRIES));
+    let after = blocking(|| count(&mut admin(), ENTRIES));
     assert_eq!(
         after, before,
         "committed at the old token on the new timeline: {refused:?}"
@@ -113,12 +118,12 @@ async fn a_commit_on_a_new_identity_before_any_look_is_refused() {
     assert_eq!(retaken.load(Ordering::SeqCst), 1, "re-taken once");
     let last = blocking(|| {
         count(
-            &mut admin,
+            &mut admin(),
             "SELECT epoch FROM book_entry ORDER BY last_sequence DESC LIMIT 1",
         )
     });
     assert_eq!(last, 60);
-    blocking(move || drop((bus, store, admin)));
+    blocking(move || drop((bus, store)));
 }
 
 /// Red 2: the only heads a group past 0 owns here were never written, or
@@ -245,24 +250,29 @@ fn a_head_the_record_places_in_another_database_is_not_raised() {
 /// raises under the token held, and the seat is not taken again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_between_a_take_and_its_raise_is_refused() {
-    let (_url, store, mut admin) = blocking(|| one_group("bor-identity-between"));
+    let (url, store) = blocking(|| {
+        let (url, store, _) = one_group("bor-identity-between");
+        (url, store)
+    });
+    // A session of its own at each ask: none dropped on the runtime.
+    let admin = || postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let (bus, store) = wired_with(store);
     opens(&bus).await.unwrap();
     let retaken = retakes("bor-identity-between", 60);
     let before = blocking(|| {
         store.hold_taken(&taken(50));
-        count(&mut admin, ENTRIES)
+        count(&mut admin(), ENTRIES)
     });
     let refused = opens(&bus).await;
-    let after = blocking(|| count(&mut admin, ENTRIES));
+    let after = blocking(|| count(&mut admin(), ENTRIES));
     assert_eq!(after, before, "committed before the raise: {refused:?}");
     let refused = refused.expect_err("refused, to be asked again");
     assert!(refused.contains("UNAVAILABLE"), "{refused}");
     opens(&bus).await.unwrap();
     assert_eq!(Store::epoch(store.as_ref()), 50, "the token it holds");
     assert_eq!(retaken.load(Ordering::SeqCst), 0, "nothing taken again");
-    assert_eq!(blocking(|| kept(&mut admin, "control").1), 50);
-    blocking(move || drop((bus, store, admin)));
+    assert_eq!(blocking(|| kept(&mut admin(), "control").1), 50);
+    blocking(move || drop((bus, store)));
 }
 
 /// Red 6: a writer at a database added later -- its group never raised
