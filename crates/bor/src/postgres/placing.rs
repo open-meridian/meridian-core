@@ -462,7 +462,25 @@ impl PostgresStore {
     /// member still holds ([`Self::mine_to_learn`]), whatever database it
     /// names.
     fn my_seats(&self, partition: &str, row: &Assigned) -> Result<bool> {
-        if row.moving_to.is_some() || row.writer_group != self.groups.mine() {
+        Ok(row.moving_to.is_none() && self.seat_still_held(partition, row)?)
+    }
+
+    /// Whether `row`, read just before, has a move of `partition` from this
+    /// writer's group and this database under way, not switched yet: the
+    /// item is its source's until the switch (M5 5.3), this member's while
+    /// it holds its group's seat.
+    pub(super) fn moving_from_here(&self, partition: &str, row: &Assigned) -> Result<bool> {
+        Ok(row.moving_to.is_some()
+            && row.database == Some(self.database_number())
+            && self.seat_still_held(partition, row)?)
+    }
+
+    /// Whether `row` names this writer's group, and this member still holds
+    /// that group's seat at the token it took it under, read after the row.
+    /// One that reads the seat is another member's steps down, as one
+    /// refused at the head does (M2 3.4).
+    fn seat_still_held(&self, partition: &str, row: &Assigned) -> Result<bool> {
+        if row.writer_group != self.groups.mine() {
             return Ok(false);
         }
         let Some(placing) = self.placing.get() else {

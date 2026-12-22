@@ -369,6 +369,58 @@ async fn a_target_whose_view_names_the_source_serves_by_the_record() {
     blocking(move || drop(h));
 }
 
+/// Review b2-part2b F11 (M5 5.5, the source serves until the let-go): the
+/// source of a move that has not learnt the token its partition was moved
+/// in under holds the command until the switch, and never says "not the
+/// owner" of its own partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_source_that_has_not_learnt_its_token_holds_the_command_until_the_switch() {
+    use meridian_changes::moves::points;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in("ACC-2B-SOURCE", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let (ended, _) = moved_in::moved_counting_opens(&h, &partition, 1);
+        assert!(
+            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+            "{ended:?}"
+        );
+        // Opened by group 1's seat in another process: this member holds
+        // its seat's token for it alone.
+        let urls: Vec<&str> = h.urls.iter().map(|url| &**url).collect();
+        moved_in::opened_by_its_writer(&urls, &h.record, &partition);
+        let moved_in_at = token_of(&h, &partition);
+        let said: Arc<std::sync::Mutex<Vec<Result<(), String>>>> = Default::default();
+        points::arm("book.switch.committed", &partition, {
+            let (one, said) = (h.one.1.clone(), Arc::clone(&said));
+            let (partition, account) = (partition.clone(), account.clone());
+            Arc::new(move |_| {
+                let (one, partition, account) = (one.clone(), partition.clone(), account.clone());
+                let answered = std::thread::spawn(move || {
+                    asked_briefly(&one, "g1", (&partition, &account), moved_in_at)
+                });
+                said.lock().unwrap().push(answered.join().unwrap());
+                Ok(())
+            })
+        });
+        let (ended, _) = moved_in::moved_counting_opens(&h, &partition, 0);
+        points::disarm("book.switch.committed", &partition);
+        assert!(
+            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+            "{ended:?}"
+        );
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 1, "asked once, let go: {said:?}");
+        let held = said[0].as_ref().unwrap_err();
+        assert!(!routing::is_ownership_refusal(held), "{held}");
+        assert!(meridian_bus::refusal_retry_after(held).is_some(), "{held}");
+        assert!(!meridian_changes::fenced_seen(), "its seat is its own");
+    });
+    blocking(move || drop(h));
+}
+
 /// Review b2-part2b F5 (M2 3.4; M5 5.5; DL 2026-12-21): the writer that
 /// reads in the record that its own seat is another member's answers "not
 /// the owner", as 5.3 says of a routed token above its own, and steps down,

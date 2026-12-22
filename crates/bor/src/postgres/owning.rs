@@ -6,6 +6,14 @@ use meridian_changes::owning::{facts, finds, Finds};
 use super::PostgresStore;
 use crate::store::{Result, StoreError};
 
+/// What a routed command's source answers of a partition its move has let
+/// go and not switched yet (M5 5.3, 5.5).
+pub(super) fn moving_away(partition: &str) -> StoreError {
+    StoreError::Held(format!(
+        "partition {partition} is moving to another writer: ask again in a moment"
+    ))
+}
+
 impl PostgresStore {
     /// M5 5.3's table for `partition`, which the command's account was
     /// found in, before any work on a command addressed to an owner value:
@@ -16,8 +24,9 @@ impl PostgresStore {
     /// token the command was routed by. A routed token above its own reads
     /// the record's row once: naming this writer still (M2 4.2 step 5), it is
     /// learnt and the command served, or held until its head opens, by the
-    /// head under the lock ([`Self::try_batch`]); anything else is "not the
-    /// owner", with the facts said for its refusal.
+    /// head under the lock ([`Self::try_batch`]); naming it until a move's
+    /// switch, held; anything else is "not the owner", with the facts said
+    /// for its refusal.
     ///
     /// The routed token compared is `partition`'s own, never that of the
     /// partition its asker's map held the account in: tokens compare within
@@ -43,12 +52,15 @@ impl PostgresStore {
             let known = routed.is_none_or(|routed| {
                 (routed.generation, routed.epoch) <= (row.token.generation, row.token.epoch)
             });
-            if known
-                && asked.owner == meridian_bus::routing::writer(self.groups.mine())
-                && self.mine_to_learn(partition, row)?
-            {
-                self.fence.learn(partition, row.token, row.database);
-                return Ok(());
+            let addressed = asked.owner == meridian_bus::routing::writer(self.groups.mine());
+            if known && addressed {
+                if self.mine_to_learn(partition, row)? {
+                    self.fence.learn(partition, row.token, row.database);
+                    return Ok(());
+                }
+                if self.moving_from_here(partition, row)? {
+                    return Err(moving_away(partition));
+                }
             }
         }
         let group = row
