@@ -1127,3 +1127,140 @@ async fn an_open_whose_named_source_holds_no_row_of_its_account_is_refused_by_na
     }
     blocking(move || drop(h));
 }
+
+// ---- Rows PR 1, review R5: where a member writes a partition that moved ---
+
+/// The mover's sweep of `h` over each partition, which moves home one
+/// written in another database than its group's (M2 2.5): what ended.
+fn swept(h: &TwoDatabases) -> Vec<Ended> {
+    meridian_bor::partition_moves::rebalance(&h.zero.0, h.zero.1.as_ref(), &h.mover)
+}
+
+/// R5 F3 (M2 4.2, Crashes after step 4: the target group's writer finishes
+/// step 5 from the record; 2.3): a partition of group 1's the record
+/// placed in database 0 -- the count of databases raised -- moved home to
+/// database 1 by group 0's mover, its group unchanged, and its open not
+/// handed on. Group 1's next write of it finds its head let go in
+/// database 0 and the record naming database 1, and is written there: it
+/// opens the partition from the record. Before, it was held at database
+/// 0's head to its deadline, and every write after it, until a sweep
+/// handed the open on. While the record does not answer, the write is
+/// refused naming it and nothing the member holds changes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_home_within_its_group_is_written_where_the_record_names_it_with_no_open_handed_on(
+) {
+    let partition = partition_of(1, 0);
+    let h = blocking({
+        let placed = [(partition.clone(), 0)];
+        move || databases_placing(2, None, &placed)
+    });
+    assert_eq!(h.one.1.of(&partition), 0, "placed in database 0");
+    let account = accounts_in("ACC-R5-HOME", &partition, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    let ended = blocking(|| swept(&h));
+    assert!(
+        matches!(&ended[..], [Ended::Moved(moved)]
+            if moved.partition == partition && (moved.from_group, moved.to_group) == (1, 1)),
+        "moved home, its group unchanged: {ended:?}"
+    );
+    blocking(|| {
+        let row = row_of(&h, &partition);
+        assert_eq!(
+            (row.writer_group, row.database, row.moving_to),
+            (1, Some(1), None),
+            "switched in the record: {row:?}"
+        );
+        let tips = heads_of(&h.urls, &partition);
+        assert!(tips.iter().all(|tip| tip.let_go), "not opened: {tips:?}");
+    });
+    let within = std::time::Duration::from_secs(5);
+    // The record silent: refused naming the control database, and where the
+    // member holds the partition to be is kept.
+    blocking(|| item_reads_fail(&h, true));
+    let refused = write_within(&h.one.0, &account, "the record silent", within)
+        .await
+        .expect_err("never written where a silent record was not read");
+    assert!(refused.contains("control database"), "{refused}");
+    assert_eq!(h.one.1.of(&partition), 0, "a silent record moves nothing");
+    blocking(|| item_reads_fail(&h, false));
+    let started = std::time::Instant::now();
+    let written = write_within(&h.one.0, &account, "after its move home", within).await;
+    assert!(
+        written.is_ok(),
+        "written in database 1, not refused after {:?}: {written:?}",
+        started.elapsed()
+    );
+    blocking(|| {
+        let tips = heads_of(&h.urls, &partition);
+        assert!(tips[0].let_go, "its source stays let go: {tips:?}");
+        assert!(!tips[1].let_go, "opened at home: {tips:?}");
+        assert_eq!(tips[1].head, tips[0].head + 1, "written there once");
+        for d in 0..2 {
+            let held = h.one.1.database(d).placed_in(&partition);
+            assert_eq!(held, Some(1), "learnt by database {d}'s store");
+        }
+    });
+    assert!(!meridian_changes::fenced_seen(), "no writer fenced");
+    blocking(move || drop(h));
+}
+
+/// R5 F4 (M2 4.2, between steps 2 and 4: an account closed and not
+/// switched has no writer, and its writes are held; 4.5, "which wins: the
+/// record's row"): a partition of group 1's moved to group 0, then an
+/// account of group 1's closed toward it, its member stopped before the
+/// switch. A write asked of group 1 is held for the switch, and written
+/// once the move, asked again, switches and opens it. Before, group 1's
+/// member still took the partition for one in its own database, by the
+/// record's answer to its take, so it handed the write to group 0, which
+/// handed it back by the record's row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_write_of_an_account_closed_toward_a_partition_that_left_its_group_is_held_for_its_switch(
+) {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(1, 0), partition_of(1, 1));
+    assert_ne!(from, to);
+    let there = accounts_in("ACC-R5-LEFT", &to, 1, &h.one.0, h.one.1.as_ref()).await;
+    let account = accounts_in("ACC-R5-CLOSED", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &to, 0));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Handed on by group 1's member, whose view names group 0 from then on.
+    write_once(&h.one.0, &there[0], 1).await.unwrap();
+    super::placing::stopped_after_its_close(&h, 1, &account, &from, &to).await;
+    let handed = h.broker.handed.load(Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let write = {
+        let (bus, account) = (h.one.0.clone(), account.clone());
+        tokio::spawn(async move {
+            let within = std::time::Duration::from_secs(5);
+            let written = write_within(&bus, &account, "between close and switch", within).await;
+            (written, started.elapsed())
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let handed = h.broker.handed.load(Ordering::SeqCst) - handed;
+    let switched = super::placing::moved_by_request(&h, 1, &account, &to).await;
+    assert!(switched.is_ok(), "switched and opened: {switched:?}");
+    let (written, after) = write.await.unwrap();
+    assert!(
+        written.is_ok(),
+        "held for the switch and written once it opened, not refused after {after:?}: {written:?}"
+    );
+    assert_eq!(
+        handed, 0,
+        "held at group 1, never handed on before its switch"
+    );
+    assert_eq!(
+        blocking(|| h.one.1.of(&to)),
+        0,
+        "read by group 1's member where group 0 writes it"
+    );
+    assert_eq!(
+        blocking(|| super::placing::held_in(&h, &account)).as_deref(),
+        Some(to.as_str()),
+        "the record's row names the target"
+    );
+    blocking(move || drop(h));
+}
