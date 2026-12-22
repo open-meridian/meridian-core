@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use meridian_bus::routing::asked::{self, Asked};
+use meridian_bus::routing::Token;
 use meridian_bus::{Answer, Backend, BusError, Handler, Stamp, Subscription};
 use meridian_domain::v1::{
     DatasetLiveness, ListDatasetsReply, ListDatasetsRequest, ListPricesReply, ListPricesRequest,
@@ -453,4 +455,63 @@ async fn a_read_only_liveness_can_settle_is_the_writers_whichever_member_takes_i
         vec![("k".to_string(), "61010".to_string())]
     );
     assert_eq!(said(&at_reader), said(&at_writer), "answered alike");
+}
+
+/// `date`'s prices read of `member` as a request addressed `owner`, its
+/// asker's map holding the control partition at `routed` (M5 5.2).
+async fn read_as(
+    m: &Members,
+    member: usize,
+    owner: &str,
+    routed: Token,
+    date: &str,
+) -> Result<ListPricesReply, String> {
+    let handler = Arc::clone(&m.broker.offered.lock().unwrap()[service::LIST_PRICES][member]);
+    let mut envelope = envelope("reporting-1", true, "");
+    envelope.payload_type = "meridian.v1.ListPricesRequest".into();
+    envelope.payload = btc_on(date).encode_to_vec();
+    let asked = Asked::new(owner, &[routed.routed("control")]);
+    tokio::task::spawn_blocking(move || asked::within(asked, || handler(envelope)))
+        .await
+        .unwrap()
+        .map(|(_, reply)| ListPricesReply::decode(&reply[..]).unwrap())
+}
+
+/// Review b2-part2b F6 (M5 4.2, `r<n>`: "any member that serves reads from
+/// group n's database: reader members and the writer"): a read addressed to
+/// its group's readers is answered by the reader and by the writer alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_addressed_to_its_groups_readers_is_answered_by_a_reader_and_by_the_writer() {
+    let m = members(&configuration(true, &[]));
+    tokio::task::block_in_place(|| {
+        m.writer.record(
+            "prices",
+            vec![Observation::Price(Box::new(close(
+                "coinbase-1",
+                "BTC-USD:2026-10-07",
+                BTC,
+                "2026-10-07",
+                "62000.5",
+            )))],
+            "",
+            &envelope("coinbase-1", true, ""),
+        )
+    })
+    .unwrap();
+    // The writer's store, which holds tokens for its own owner value alone.
+    m.store.answer_as_routed(|range, _| {
+        match asked::now().is_some_and(|asked| asked.owner == "g0") {
+            true => Ok(()),
+            false => Err(crate::store::StoreError::NotThisWriters {
+                partition: range.to_string(),
+                group: 0,
+            }),
+        }
+    });
+    for member in [WRITER, READER] {
+        let reply = read_as(&m, member, "r0", Token::new(1, 3), "2026-10-07")
+            .await
+            .unwrap_or_else(|refused| panic!("member {member}: {refused}"));
+        assert_eq!(reply.prices.len(), 1, "member {member}");
+    }
 }

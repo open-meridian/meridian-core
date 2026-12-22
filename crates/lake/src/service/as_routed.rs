@@ -56,11 +56,16 @@ impl Lake {
     }
 
     /// A request about no dataset, whose owner is the control partition's,
-    /// where it was addressed to an owner value.
+    /// where it was addressed to an owner value. A read addressed to its
+    /// group's readers is any member's that serves reads from that group's
+    /// database, the writer's too (4.2): no token is asked of it.
     pub(super) fn control_as_routed(&self, topic: &str) -> Result<(), String> {
-        if asked::now().is_none()
-            || routing::row(topic).is_none_or(|row| row.key != routing::Key::Control)
-        {
+        let Some((asked, row)) = asked::now().zip(routing::row(topic)) else {
+            return Ok(());
+        };
+        let read_here = row.answerer == routing::Answerer::Readers
+            && asked.owner == routing::readers(self.groups.mine());
+        if row.key != routing::Key::Control || read_here {
             return Ok(());
         }
         self.store
