@@ -283,12 +283,13 @@ impl Spread {
         if partition == crate::store::CONTROL_PARTITION {
             return 0;
         }
-        // An item the record names: the database it names (A11; rows part
-        // 4a), no head read in any database.
+        // An item of this group's the record names: the database it names
+        // (A11; rows part 4a), no head read in any database. Never one that
+        // moved to another group since (R5 F4).
         if let Some(named) = self
             .own()
             .placed_in(partition)
-            .filter(|named| *named < self.count())
+            .filter(|named| *named < self.count() && self.groups.owns(partition))
         {
             return named;
         }
@@ -991,16 +992,9 @@ impl Store for Spread {
         {
             return match self.own().recorded_now(account_id)?.flatten() {
                 Some(held) if held.placed_first() => {
-                    let d = held
-                        .database
-                        .or_else(|| self.own().placed_in(&held.partition))
-                        .filter(|d| *d < self.count())
-                        .unwrap_or_else(|| {
-                            meridian_changes::databases::of_group(
-                                self.groups.owner(&held.partition),
-                                self.count(),
-                            )
-                        });
+                    let d = self
+                        .own()
+                        .database_of_partition(&held.partition, held.database);
                     Ok(self.database(d).placement_held(account_id).is_none())
                 }
                 Some(_) => Ok(false),

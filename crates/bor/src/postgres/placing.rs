@@ -114,13 +114,17 @@ impl PostgresStore {
 
     /// The database `partition` is written in: the one the record's item
     /// row names (`named`, M2 2.3), else the one this member took it in
-    /// with its seat, else its group's home by the view. No database is
-    /// asked.
-    pub(super) fn database_of_partition(&self, partition: &str, named: Option<u32>) -> u32 {
+    /// with its seat, where its group owns it still by the view, else its
+    /// owner's home: once moved to another group, where this member took it
+    /// says nothing (review rows PR 1, R5 F4). No database is asked.
+    pub(crate) fn database_of_partition(&self, partition: &str, named: Option<u32>) -> u32 {
         let count = self.databases.get().map_or(1, |linked| linked.len() as u32);
         named
             .filter(|d| *d < count)
-            .or_else(|| self.fence.placed_in(partition).filter(|d| *d < count))
+            .or_else(|| {
+                self.placed_in(partition)
+                    .filter(|d| *d < count && self.groups.owns(partition))
+            })
             .unwrap_or_else(|| {
                 meridian_changes::databases::of_group(self.groups.owner(partition), count)
             })
@@ -544,6 +548,7 @@ impl PostgresStore {
             return Ok(None);
         }
         self.fence.learn(partition, row.token, row.database);
+        self.groups.assign(partition, Some(row.writer_group));
         match self.open_moved_in(partition, &row) {
             // Refused at the head as fenced (M2 3.3, lower): a later take
             // of this writer's seat raised the head past the token just
