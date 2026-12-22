@@ -128,10 +128,21 @@ impl Watch {
         self.moved.load(Ordering::SeqCst)
     }
 
+    /// The identity connections are held to: the one a look last settled
+    /// on, or the first this process met. None before any was.
+    pub fn held_to(&self) -> Option<String> {
+        self.seen.lock().expect("watch poisoned").clone()
+    }
+
     /// The identity a writer settled on, its look held ([`Self::alone`]):
     /// what later connections are held to. Moved no more, unless a
-    /// connection met another identity while it looked.
+    /// connection met another identity while it looked. An empty one, a
+    /// server in recovery's, settles nothing: what was settled before is
+    /// what the next look compares with.
     pub fn settled(&self, identity: &str) {
+        if identity.is_empty() {
+            return;
+        }
         let mut seen = self.seen.lock().expect("watch poisoned");
         *seen = Some(identity.to_string());
         if self.met.load(Ordering::SeqCst) == self.looked_from.load(Ordering::SeqCst) {
@@ -267,6 +278,23 @@ pub fn moved_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_look_at_a_server_in_recovery_settles_nothing() {
+        let watch = Watch::default();
+        watch.opened("1/00000001");
+        watch.opened("1/00000002");
+        {
+            let _alone = watch.alone();
+            watch.settled("");
+        }
+        assert!(watch.moved(), "every connection taken still looks");
+        assert_eq!(
+            watch.held_to().as_deref(),
+            Some("1/00000001"),
+            "the identity last settled on is not forgotten"
+        );
+    }
 
     #[test]
     fn a_connection_to_a_new_identity_marks_the_timeline_moved_until_a_look_settles_it() {
