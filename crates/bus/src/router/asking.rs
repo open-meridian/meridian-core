@@ -56,6 +56,7 @@ impl Bus {
             .map(|(topic, handler)| (topic.clone(), Arc::clone(handler)))
             .collect();
         for (topic, handler) in handlers {
+            let handler = routing::asked::addressed(owner, handler);
             self.backend_for(&topic)
                 .serve_owner(&topic, &self.instance_id, owner, handler);
         }

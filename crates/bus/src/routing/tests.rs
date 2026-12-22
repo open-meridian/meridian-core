@@ -469,3 +469,48 @@ fn fenced_is_known_in_one_place_by_its_value_or_its_prefix_and_not_the_owner_by_
     // Contract 32's value, once a member sends it.
     assert!(is_ownership_refusal(&crate::refusal(59, "fenced")));
 }
+
+/// M5 5.3: a store reads the route of a request addressed to an owner value
+/// and of no other, and what it says of the owner reaches the asker, on
+/// "not the owner" and on "fenced" alike.
+#[test]
+fn an_addressed_requests_route_and_facts_are_its_own() {
+    use super::asked::{self, Asked};
+    assert_eq!(asked::now(), None);
+    let facts = OwnershipFacts {
+        item: "P1".into(),
+        owner_segment: "g1".into(),
+        owner_generation: 1,
+        owner_epoch: 9,
+        ..Default::default()
+    };
+    let asked = Asked::new("g0", &[Token::new(1, 7).routed("P1")]);
+    let (missed, fenced) = asked::within(asked, || {
+        let now = asked::now().unwrap();
+        assert_eq!(now.owner, "g0");
+        assert_eq!(now.routed("P1"), Some(Token::new(1, 7)));
+        assert_eq!(now.routed("P2"), None);
+        asked::note(facts.clone());
+        (
+            asked::not_the_owner("P1 is writer group 1's"),
+            crate::refusal_status_with_facts(
+                crate::RefusalStatus::Unavailable,
+                1,
+                &asked::noted().unwrap(),
+                "fenced: a newer writer",
+            ),
+        )
+    });
+    for said in [&missed, &fenced] {
+        assert!(is_ownership_refusal(said), "{said}");
+        assert_eq!(
+            crate::backend::refusal_facts(said).and_then(|facts| facts.kind),
+            Some(meridian_pb::v1::refusal_facts::Kind::Ownership(
+                facts.clone()
+            ))
+        );
+    }
+    assert_eq!(crate::backend::refusal_retry_after(&fenced), Some(1));
+    assert_eq!(asked::now(), None);
+    assert_eq!(asked::noted(), None);
+}

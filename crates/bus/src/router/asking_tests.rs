@@ -550,3 +550,29 @@ fn a_routed_token_replaces_the_one_its_item_held_and_keeps_the_others() {
         .collect();
     assert_eq!(tokens, vec![("b".into(), 1, 1), ("a".into(), 2, 7)]);
 }
+
+/// M5 5.3, "Never: a member passing the request to another": a write
+/// addressed to this member's own owner value is answered by its handler,
+/// though the request names another group's item; the same write addressed
+/// `any` is still handed on until the hand-on is deleted.
+#[test]
+fn a_write_addressed_to_an_owner_value_is_never_handed_on() {
+    let bus = bus_over(Owners {
+        heard: Heard::default(),
+        answer: Box::new(|_, _, _| None),
+    });
+    let write = "platform.lake.command.record-prices";
+    bus.hand_writes_on("platform.lake.internal.record", 0, move |topic| {
+        topic == write
+    });
+    bus.route_writes_by(|_, _| Some(1));
+    bus.serve(write, |_| {
+        assert_eq!(routing::asked::now().unwrap().owner, "g0");
+        crate::owners::hand_to(1);
+        Err(routing::asked::not_the_owner("its range is another's"))
+    });
+    let handler = Arc::clone(&bus.handlers.read().unwrap()[write]);
+    let answered = routing::asked::addressed("g0", handler)(Envelope::default());
+    assert!(routing::is_ownership_refusal(&answered.unwrap_err()));
+    assert_eq!(crate::owners::take_hand_to(), None);
+}

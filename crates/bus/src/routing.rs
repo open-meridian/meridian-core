@@ -23,6 +23,8 @@ use meridian_pb::v1::{OwnershipFacts, RoutedToken};
 
 use crate::bus_tables::REQUESTS;
 
+pub mod asked;
+
 /// The owner value every member of a component serves: a request about no
 /// owned item (4.2).
 pub const ANY: &str = "any";

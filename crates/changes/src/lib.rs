@@ -52,6 +52,7 @@ pub mod held;
 pub mod integrity;
 pub mod members;
 pub mod moves;
+pub mod owning;
 pub mod records;
 #[cfg(feature = "scratch")]
 pub mod scratch;
@@ -1069,6 +1070,15 @@ impl Fenced {
     /// (review-c5n5 F1): in plain words the sidecar said it ABORTED, with
     /// no retry-after.
     pub fn on_the_bus(&self) -> String {
+        // The facts "not the owner" carries, the same here (M5 5.3).
+        if let Some(facts) = meridian_bus::routing::asked::noted() {
+            return meridian_bus::refusal_status_with_facts(
+                meridian_bus::RefusalStatus::Unavailable,
+                FENCED_RETRY_SECONDS,
+                &facts,
+                self,
+            );
+        }
         meridian_bus::refusal_status_retrying(
             meridian_bus::RefusalStatus::Unavailable,
             FENCED_RETRY_SECONDS,
