@@ -276,9 +276,9 @@ fn taken_at(after: &Now, read: &Now, holder: &str) -> Option<Token> {
 /// epoch past the one `read`: it took it since. A seat a raise cleared
 /// keeps its epoch and names no holder, and is no other's. Nor is a seat
 /// whose epoch only the seed raised, its holder the one `read` kept (M2
-/// 2.5): decided by the seat's change row, read on `client` where the
-/// holder is the one read, a take's cause and not the seed's (M2 I5 as
-/// ruled 2026-12-20; review rows PR 1 R4 F6 a).
+/// 2.5): decided by the seat's change rows since `read`, read on `client`
+/// where the holder is the one read, a take among them and not the seed's
+/// alone (M2 I5 as ruled 2026-12-20; review rows PR 1 R4 F6 a, R5 F7).
 fn moved_to_another(
     client: &mut postgres::Client,
     seat: &Seat,
@@ -295,26 +295,29 @@ fn moved_to_another(
     if read.holder.as_deref() != Some(held) {
         return Ok(true);
     }
-    cause(client, seat, after).map(|cause| cause.as_deref() != Some(SEED))
+    cause(client, seat, after, read).map(|cause| cause.as_deref() != Some(SEED))
 }
 
 /// The cause the seed's change rows carry (0039, 0042).
 const SEED: &str = "seed";
 
-/// The cause of the change row that set the seat to `after`, through
-/// `ownership_seat_cause` (0044): a take's why, or [`SEED`].
+/// The cause that brought the seat from `read` to `after`, through
+/// `ownership_seat_cause` (0044): the why of the newest take between them,
+/// or [`SEED`] where the seed alone raised it.
 fn cause(
     client: &mut postgres::Client,
     seat: &Seat,
     after: &Now,
+    read: &Now,
 ) -> Result<Option<String>, String> {
     const READ: &str = "the read of the seat's cause (SELECT ownership_seat_cause)";
     let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
     let epoch = i64::try_from(after.epoch).unwrap_or(i64::MAX);
+    let since = i64::try_from(read.epoch).unwrap_or(i64::MAX);
     client
         .query_one(
             "SELECT ownership_seat_cause($1, $2, $3, $4)",
-            &[&seat.store, &group, &after.holder, &epoch],
+            &[&seat.store, &group, &since, &epoch],
         )
         .and_then(|row| row.try_get(0))
         .map_err(|failed| format!("{READ}: {}", said(&failed)))

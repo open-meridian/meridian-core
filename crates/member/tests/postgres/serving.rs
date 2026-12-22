@@ -544,3 +544,51 @@ fn a_writer_refused_not_yet_takes_the_seat_from_another_under_a_new_grant_of_its
         .expect("the seat, under a new grant");
     assert_eq!(holder_of_the_seat(&url).as_deref(), Some("street-0_1"));
 }
+
+/// Review rows PR 1 R5 F7 (M2 I5): a seat its holder's newer start took
+/// again since a writer read it is another's take, whatever the seed raised
+/// after it. The writer is refused, final for its process. Before, the
+/// seat's newest change row alone was read, the seed's: the writer was told
+/// to wait, and its next try deposed the newer start.
+#[test]
+fn a_seat_taken_and_then_raised_by_the_seed_is_another_took_it() {
+    let url = super::floor::record_at("retaken_seeded");
+    let at = url.to_string();
+    let connect =
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string());
+    let seat = the_streets_seat();
+    let mut record = connect().unwrap();
+    meridian_changes::seat::seed(&mut record, &seat, 0).unwrap();
+    meridian_changes::seat::pass_seed(&mut record, "street").unwrap();
+    meridian_changes::seat::take(&connect, &seat, "street-0_0", "a start").unwrap();
+    let read = meridian_changes::seat::now(&mut record, &seat).unwrap();
+    let mut first = Some(read);
+    let refused = meridian_changes::seat::take_items_since(
+        &|| {
+            // The holder's newer start, and the seed after it.
+            let taken =
+                meridian_changes::seat::take(&connect, &seat, "street-0_0", "a newer start")
+                    .map_err(|not| not.to_string())?;
+            let past = i64::try_from(taken.epoch).unwrap() + 5;
+            meridian_changes::seat::seed(&mut connect()?, &seat, past)?;
+            connect()
+        },
+        &seat,
+        "street-0_1",
+        "an older start",
+        &mut first,
+    );
+    assert_eq!(
+        holder_of_the_seat(&url).as_deref(),
+        Some("street-0_0"),
+        "the newer start keeps the seat: {refused:?}"
+    );
+    let refused = refused.expect_err("refused");
+    assert!(refused.another_took(), "{refused}");
+    // Raised by the seed alone since the read: the seat is taken.
+    let mut first = Some(meridian_changes::seat::now(&mut record, &seat).unwrap());
+    let past = i64::try_from(first.as_ref().unwrap().epoch).unwrap() + 5;
+    meridian_changes::seat::seed(&mut record, &seat, past).unwrap();
+    meridian_changes::seat::take_items_since(&connect, &seat, "street-0_1", "a start", &mut first)
+        .expect("the seed's raise alone is no other's take");
+}
