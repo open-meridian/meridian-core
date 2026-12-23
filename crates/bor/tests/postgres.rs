@@ -14135,3 +14135,6 @@ mod moved_in;
 
 #[path = "postgres/let_go.rs"]
 mod let_go;
+
+#[path = "postgres/copies.rs"]
+mod copies;

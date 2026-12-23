@@ -53,6 +53,7 @@ pub use meridian_changes::moves::{
 pub const MOVED: &str = "meridian.v1.PartitionMoved";
 pub const ABORTED: &str = "meridian.v1.PartitionMoveAborted";
 
+mod copies;
 mod opens;
 pub use opens::{opens_handed_on, serve_opens};
 
@@ -459,9 +460,6 @@ impl Mover {
             }
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
-            if across {
-                self.let_go_aborted(source, to, partition);
-            }
             tracing::info!(
                 partition,
                 from = read.writer_group,
@@ -477,6 +475,9 @@ impl Mover {
             };
             self.reopen(partition, &undone)?;
             to.serve([partition]);
+            if across {
+                self.let_go_aborted(source, to, partition);
+            }
             return Ok(None);
         }
         if across {
@@ -760,35 +761,6 @@ impl Mover {
             .map(|_| home))
     }
 
-    /// `partition`'s accounts let go in each database whose head of it is
-    /// a move's pointer, once its owner's home has opened it: what a move
-    /// copied there before an abort (the review's M4), or left behind
-    /// before its source forgot them (C5). Says how many accounts.
-    fn let_go_copies(&self, partition: &str) -> Result<usize> {
-        let owner = self.owner_now(partition)?;
-        let home = meridian_changes::databases::of_group(owner, self.stores.len() as u32) as usize;
-        let opened = self.stores[home]
-            .tip(partition)?
-            .filter(|tip| !tip.let_go)
-            .map(|tip| tip.head);
-        let Some(opened) = opened else {
-            return Ok(0);
-        };
-        let mut gone = 0;
-        for (d, store) in self.stores.iter().enumerate() {
-            if d == home {
-                continue;
-            }
-            let pointer = store
-                .tip(partition)?
-                .is_some_and(|tip| tip.let_go && tip.head <= opened);
-            if pointer {
-                gone += store.forget_partition(partition, &self.stores[home])?;
-            }
-        }
-        Ok(gone)
-    }
-
     /// The group that owns `partition` now, as its source database's head
     /// names it.
     fn owner_now(&self, partition: &str) -> Result<u32> {
@@ -943,6 +915,10 @@ impl Mover {
                 _ => {}
             }
         }
+        // Once the record says where the partition is, never before.
+        if !Arc::ptr_eq(source, to) && !matches!(ended, Ok(Ended::Moved(..))) {
+            self.let_go_aborted(source, to, partition);
+        }
         ended
     }
 
@@ -1047,16 +1023,8 @@ impl Mover {
                 *self.switched.lock().expect("moves poisoned") = Some(times);
                 switched
             }
-            Err(failed) => {
-                if across {
-                    self.let_go_aborted(source, to, partition);
-                }
-                return Err(failed);
-            }
+            Err(failed) => return Err(failed),
         };
-        if across && !matches!(switched, Switched::Moved { .. } | Switched::LetGo { .. }) {
-            self.let_go_aborted(source, to, partition);
-        }
         match switched {
             Switched::Moved { closing, epoch } | Switched::LetGo { closing, epoch } => {
                 if across && matches!(switched, Switched::Moved { .. }) {
@@ -1129,22 +1097,6 @@ impl Mover {
                 finding.check = meridian_domain::v1::IntegrityCheck::MemberDigest as i32;
                 Ok(aborted(MoveAbortCause::Digest, Some(finding)))
             }
-        }
-    }
-}
-
-impl Mover {
-    /// What an aborted move copied into `to` of `partition`'s accounts let
-    /// go there, where its head is not written (the review's M4, C5).
-    fn let_go_aborted(&self, source: &PostgresStore, to: &PostgresStore, partition: &str) {
-        let written = to.tip(partition).ok().flatten().is_some_and(|tip| {
-            !tip.let_go && tip.writer_group == Some(self.owner_now(partition).unwrap_or(u32::MAX))
-        });
-        if written {
-            return;
-        }
-        if let Err(failed) = to.forget_partition(partition, source) {
-            tracing::warn!(partition, %failed, "an aborted move's copies are let go on the sweep");
         }
     }
 }
