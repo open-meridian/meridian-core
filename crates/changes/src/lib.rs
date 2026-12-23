@@ -1216,7 +1216,16 @@ pub const STARTED: &str = "the writer started, holding no lease";
 /// section 3, "A frozen writer").
 static FENCED_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a commit of this process was refused by a newer epoch.
+/// The ownership record answered that another member took this process's
+/// seat since: seen as a commit refused by its epoch is ([`fenced_seen`]).
+/// A writer whose database is on another timeline too commits nothing there
+/// and reads no newer epoch, so nothing else says it is deposed (M2 4.6).
+pub fn seat_taken_seen() {
+    FENCED_SEEN.store(true, Ordering::SeqCst);
+}
+
+/// Whether a commit of this process was refused by a newer epoch, or its
+/// seat's re-take since another member took it ([`seat_taken_seen`]).
 pub fn fenced_seen() -> bool {
     FENCED_SEEN.load(Ordering::SeqCst)
 }

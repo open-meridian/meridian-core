@@ -399,3 +399,47 @@ fn a_raise_whose_sessions_are_on_another_identity_answers_nothing() {
     );
     assert_eq!(generation_and_cause(&url).0, 1, "nothing raised");
 }
+
+/// M2 4.6 and 4.1 step 4: a writer with no lease, its database on a new
+/// timeline and its seat another member's since, is told so by the record
+/// at its re-take, and its member sees it as it sees a commit fenced: it
+/// steps down. Its own re-take before is not one. Before, the refusal was
+/// words alone, logged at every look, and the writer refused every commit
+/// for good.
+#[test]
+fn a_re_take_refused_since_another_member_took_the_seat_is_seen_as_fenced() {
+    let url = record_at("retake_deposed");
+    seeded(&url, "street", 1);
+    let seat = Seat {
+        store: "street".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    // The URL's text: the process keeps the re-take, and a clone would keep
+    // the schema.
+    let at = url.to_string();
+    let connect =
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string());
+    let seats = Seats::through(seat.clone(), connect.clone(), Look::waiting());
+    let (_never, told) = tokio::sync::watch::channel(false);
+    meridian_member::member::Holding::started("street", seats, "street-0_1")
+        .epoch(
+            &told,
+            || panic!("a record is named: nothing adopted"),
+            || panic!("a record is named: nothing adopted"),
+            || Ok(()),
+            |by| Ok(by.token.map_or(0, |token| token.epoch)),
+        )
+        .expect("taken at its start");
+    let retake = meridian_changes::seat::retake_of("street").expect("its re-take");
+    let by = meridian_changes::TookOver::unnamed(meridian_changes::timeline::DATABASE_TIMELINE);
+    retake(&by, 0).expect("its own seat, taken again");
+    assert!(!meridian_changes::fenced_seen(), "nobody deposed it");
+    meridian_changes::seat::take_items(&connect, &seat, "street-0_2", "another start").unwrap();
+    let refused = retake(&by, 0).expect_err("another member's seat");
+    assert!(refused.contains("another took it"), "{refused}");
+    assert!(
+        meridian_changes::fenced_seen(),
+        "its member never steps down"
+    );
+}
