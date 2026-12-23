@@ -1016,7 +1016,7 @@ fn a_miss_with_the_record_silent_is_refused_naming_the_control_database() {
     book.spread.database(0).learn_placement(&account, &to);
     match decided_in(&book, &account, "silent-miss") {
         Err(refused) => assert!(
-            refused.starts_with("Unavailable(") && refused.contains(CONTROL_SILENT),
+            refused.starts_with("RecordUnread(") && refused.contains(CONTROL_SILENT),
             "refused, naming the control database: {refused}"
         ),
         Ok(partition) => panic!("decided in {partition} with the record silent"),
@@ -1033,7 +1033,7 @@ fn a_miss_with_the_record_silent_is_refused_naming_the_control_database() {
         )
         .unwrap();
     match Store::placement_needed(book.spread.as_ref(), &unseen) {
-        Err(meridian_bor::store::StoreError::Unavailable(words)) => assert!(
+        Err(meridian_bor::store::StoreError::RecordUnread(words)) => assert!(
             words.contains(CONTROL_SILENT),
             "refused, naming the control database: {words}"
         ),
@@ -1198,7 +1198,7 @@ fn an_account_whose_row_names_another_databases_partition_is_the_records_and_no_
     let account = left(&silent);
     match decided_in(&silent, &account, "f3-silent") {
         Err(refused) => assert!(
-            refused.starts_with("Unavailable(") && refused.contains(CONTROL_SILENT),
+            refused.starts_with("RecordUnread(") && refused.contains(CONTROL_SILENT),
             "refused, naming the control database: {refused}"
         ),
         Ok(partition) => panic!("decided in {partition} with the record silent"),

@@ -659,6 +659,230 @@ async fn a_routed_command_whose_hold_ran_out_while_its_caller_waits_is_told_to_a
     blocking(move || drop(h));
 }
 
+/// The functions the record is read by here: an item's row, its seat, and
+/// an account's row.
+const READS: [&str; 3] = [
+    "ownership_item_now",
+    "ownership_seat_now",
+    "ownership_account_now",
+];
+
+/// `reads`, functions the record is read by, unanswered while `ask` runs: a
+/// control database that cannot be read (M2 6.1).
+fn unread<R>(record: &str, reads: &[&str], ask: impl FnOnce() -> R) -> R {
+    let mut control = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    let mut renamed = |from: &str, to: &str| {
+        control
+            .batch_execute(&format!("ALTER FUNCTION {from} RENAME TO {to}"))
+            .unwrap()
+    };
+    for read in reads {
+        renamed(read, &format!("{read}_gone"));
+    }
+    let asked = ask();
+    for read in reads {
+        renamed(&format!("{read}_gone"), read);
+    }
+    asked
+}
+
+/// `refused` is "not the owner" naming no owner, and answers the token held
+/// (M5 5.3, "the owner where known").
+fn names_no_owner(refused: &str) -> (u32, u64) {
+    let facts = facts_of(refused);
+    assert_eq!(facts.owner_segment, "", "names no owner: {refused}");
+    assert_eq!((facts.owner_generation, facts.owner_epoch), (0, 0));
+    assert!(!refused.contains("writer group"), "nor in words: {refused}");
+    assert!(
+        refused.contains("control database"),
+        "names what is unread: {refused}"
+    );
+    (facts.held_generation, facts.held_epoch)
+}
+
+/// Review b2-part2b-2 N7 (M5 5.3; DL 2026-12-22, round 3): a command routed
+/// by a token above its writer's own, the partition's row unread, is "not
+/// the owner" and names no owner. Before, the member named itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_token_above_the_writers_with_the_record_unread_names_no_owner() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in("ACC-2B-UNREAD", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let own = token_of(&h, &partition);
+        let above = Token::new(own.generation, own.epoch + 100);
+        let ask = || asked_of(&h.zero.1, "g0", (&partition, &account), above).unwrap_err();
+        for reads in [&READS[..1], &READS[..]] {
+            let held = names_no_owner(&unread(&h.record, reads, ask));
+            assert_eq!(held, (own.generation, own.epoch));
+        }
+        assert_eq!(facts_of(&ask()).owner_segment, "g0", "the record answers");
+    });
+    blocking(move || drop(h));
+}
+
+/// Review b2-part2b-2 N7: the same of a member that holds no token for the
+/// partition, whatever its view says of whose it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_member_holding_no_token_with_the_record_unread_names_no_owner() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in("ACC-2B-NONE", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let own = token_of(&h, &partition);
+        let ask = || asked_of(&h.one.1, "g1", (&partition, &account), own).unwrap_err();
+        assert_eq!(facts_of(&ask()).owner_segment, "g0", "found once");
+        for reads in [&READS[..1], &READS[..]] {
+            assert_eq!(
+                names_no_owner(&unread(&h.record, reads, ask)),
+                (0, 0),
+                "holds none"
+            );
+        }
+    });
+    blocking(move || drop(h));
+}
+
+/// Review b2-part2b-2 N7 (M2 6.1): an account its member never found, the
+/// record unread, is no partition's to answer for: to be asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_never_found_with_the_record_unread_is_told_to_ask_again() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in("ACC-2B-UNSEEN", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let own = token_of(&h, &partition);
+        let ask = || asked_of(&h.one.1, "g1", (&partition, &account), own).unwrap_err();
+        let refused = unread(&h.record, &READS, ask);
+        hold_ended(&refused);
+        assert!(refused.contains(&account), "names it: {refused}");
+    });
+    blocking(move || drop(h));
+}
+
+/// A partition moved into group 1 and opened there by its seat in another
+/// process, so `h`'s member of group 1 holds its seat's token for it alone;
+/// an account in it, and what `ask` answers of it with `reads` unread,
+/// routed by the token above that member's own or by its own.
+async fn at_a_target(tag: &str, reads: &'static [&'static str], above: bool) -> String {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let account = accounts_in(tag, &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    let refused = blocking(|| {
+        let (ended, _) = moved_in::moved_counting_opens(&h, &partition, 1);
+        assert!(
+            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+            "{ended:?}"
+        );
+        let urls: Vec<&str> = h.urls.iter().map(|url| &**url).collect();
+        moved_in::opened_by_its_writer(&urls, &h.record, &partition);
+        let opened = token_of(&h, &partition);
+        // Below the head the move opened, as its seat's token is; the
+        // member's view its own group's, by the heads.
+        let own = Token::new(opened.generation, 1);
+        if !above {
+            let groups = h.one.1.database(1).groups();
+            groups.assign(&partition, Some(1));
+        }
+        let ask = || {
+            let routed = if above { opened } else { own };
+            asked_of(&h.one.1, "g1", (&partition, &account), routed)
+        };
+        let refused = unread(&h.record, reads, ask).unwrap_err();
+        ask().expect("served once the record answers");
+        refused
+    });
+    blocking(move || drop(h));
+    refused
+}
+
+/// Review b2-part2b-2 N7, a move's target: its row unread, no owner is
+/// named, though its view names the group it left or its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_moves_target_with_its_row_unread_names_no_owner() {
+    let refused = at_a_target("ACC-2B-ROW", &["ownership_item_now"], true).await;
+    names_no_owner(&refused);
+}
+
+/// Review b2-part2b-2 N7 (M2 6.1; DL 2026-12-22, round 3): the partition's
+/// row read and naming this member, its seat unread: to be asked again,
+/// naming the control database, never in words with no retry-after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_moves_target_with_its_seat_unread_is_told_to_ask_again() {
+    let refused = at_a_target("ACC-2B-SEAT", &["ownership_seat_now"], true).await;
+    hold_ended(&refused);
+    assert!(refused.contains("control database"), "{refused}");
+}
+
+/// Review b2-part2b-2 N7's nearby case (DL 2026-12-22, round 3): a command
+/// routed by a token not above the member's own, its partition's head above
+/// it and the record unread, is to be asked again, naming the control
+/// database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_head_above_the_writers_token_with_the_record_unread_is_told_to_ask_again() {
+    let refused = at_a_target("ACC-2B-ABOVE", &["ownership_item_now"], false).await;
+    hold_ended(&refused);
+    assert!(refused.contains("control database"), "{refused}");
+}
+
+/// The same of a head its move let go: the routed command is told to ask
+/// again, and one not routed is answered as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_head_let_go_with_the_record_unread_is_told_to_ask_again() {
+    use meridian_changes::moves::points;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-2B-LETGO", &partition, 2, &h.zero.0, h.zero.1.as_ref()).await;
+    blocking(|| {
+        let token = token_of(&h, &partition);
+        let said: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        points::arm("book.switch.committed", &partition, {
+            let (zero, said) = (h.zero.1.clone(), Arc::clone(&said));
+            let (record, partition) = (h.record.to_string(), partition.clone());
+            let accounts = accounts.clone();
+            Arc::new(move |_| {
+                let (zero, record) = (zero.clone(), record.clone());
+                let (partition, accounts) = (partition.clone(), accounts.clone());
+                // On a thread of its own, as a request is.
+                let answered = std::thread::spawn(move || {
+                    unread(&record, &["ownership_item_now"], || {
+                        [
+                            asked_of(&zero, "g0", (&partition, &accounts[0]), token).unwrap_err(),
+                            acted(&zero, &accounts[1]).unwrap_err(),
+                        ]
+                    })
+                });
+                said.lock().unwrap().extend(answered.join().unwrap());
+                Ok(())
+            })
+        });
+        let (ended, _) = moved_in::moved_counting_opens(&h, &partition, 1);
+        points::disarm("book.switch.committed", &partition);
+        assert!(
+            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+            "{ended:?}"
+        );
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said.iter().all(|s| s.contains("control database")),
+            "{said:?}"
+        );
+        assert_eq!(meridian_bus::refusal_retry_after(&said[1]), None);
+        assert_eq!(meridian_bus::read_refusal_status(&said[1]), None);
+        hold_ended(&said[0]);
+    });
+    blocking(move || drop(h));
+}
+
 /// The writer whose group's seat another member took: a command routed at
 /// the new token is "not the owner", one routed at its own is refused at
 /// the head as fenced, and both carry its token and the owner's.

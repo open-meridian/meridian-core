@@ -158,6 +158,13 @@ pub enum StoreError {
     #[error("{0}")]
     Held(String),
 
+    /// Refused since the ownership record did not answer for the act's item,
+    /// its seat or its account: nothing said of whose it is, and
+    /// nothing recorded (M2 6.1). In words, and UNAVAILABLE with a
+    /// retry-after where it was addressed to an owner value (M5 5.3).
+    #[error("the book is unavailable: {0}")]
+    RecordUnread(String),
+
     /// An act refused for load or for a rollout, no hold of its own ended:
     /// an account's move aborted for its target's lag or its switch's
     /// bound, or waiting for the book's rollout. OVERLOADED, with a
@@ -402,6 +409,15 @@ impl StoreError {
                     meridian_bus::RefusalStatus::Unavailable,
                     crate::moves::HELD_RETRY_SECONDS,
                     words,
+                )
+            }
+            // Addressed to an owner value, and the ownership record unread
+            // (M2 6.1): UNAVAILABLE, its retry-after.
+            StoreError::RecordUnread(_) if meridian_bus::routing::asked::now().is_some() => {
+                meridian_bus::refusal_status_retrying(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    crate::moves::HELD_RETRY_SECONDS,
+                    self,
                 )
             }
             // Any other held past the hold (section 6.8), and every act

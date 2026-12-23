@@ -91,7 +91,11 @@ impl PostgresStore {
     /// write was told the range is, its own where the range was held: the
     /// record's row is read then, so a hold ends at its move's switch with
     /// the target named, and one here for a range the record gives this
-    /// writer goes on until its head opens (M2 4.2 step 5).
+    /// writer goes on until its head opens (M2 4.2 step 5). A row that is not
+    /// read says nothing of the owner: a range not held here is "not the
+    /// owner" naming none, or the group a try was told, never this member's
+    /// own view; the row read and the seat not, the write is to be asked
+    /// again (M2 6.1).
     pub(crate) fn routed_here(&self, range: &str, tried: Option<u32>) -> Result<Routed> {
         let Some(asked) = asked::now() else {
             return Ok(Routed::Served);
@@ -114,10 +118,20 @@ impl PostgresStore {
         if found == Finds::Holds && (tried.is_none() || !self.groups.several()) {
             return Ok(Routed::Served);
         }
-        let row = self.line_in_record(range).unwrap_or_else(|failed| {
-            tracing::debug!(range, %failed, "the range's owner was not read again");
-            None
-        });
+        let row = match self.line_in_record(range) {
+            Ok(row) => row,
+            Err(unread) => {
+                if found != Finds::Holds && tried.is_none_or(|tried| tried == mine) {
+                    asked::note(facts(item, held, None, None));
+                    return Err(StoreError::OwnerUnread {
+                        partition: range.to_string(),
+                        unread: unread.to_string(),
+                    });
+                }
+                tracing::debug!(range, %unread, "the range's owner was not read again");
+                None
+            }
+        };
         let answer = answers(
             &Look {
                 finds: found,
@@ -303,7 +317,7 @@ mod tests {
             ..above
         };
         assert_eq!(answers(&unknown, 0, 0), Answers::NotThisWriter);
-        // The record silent: the asker knows a newer owner than this one.
+        // The record holding no row: the asker knows a newer owner than this one.
         assert_eq!(
             answers(&look(Finds::RoutedAbove, 0), 0, 0),
             Answers::NotThisWriter

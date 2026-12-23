@@ -51,12 +51,28 @@ pub enum StoreError {
     )]
     NotThisWriters { partition: String, group: u32 },
 
+    /// A write routed here by an owner value (M5 5.3), of a range this
+    /// writer holds no token for, or one below the asker's, the record
+    /// unread: "not the owner", naming none.
+    #[error(
+        "range {partition} is not held here under the token asked by, and its owner is not known: \
+         {unread}"
+    )]
+    OwnerUnread { partition: String, unread: String },
+
     /// A write to a range a move is switching (step 3d; section 6.8, the
     /// hold): tried again until the switch ends, at most
     /// `moves.holdSeconds`, then refused with a retry-after: UNAVAILABLE
     /// where it was addressed to an owner value (M5 5.5), else OVERLOADED.
     #[error("{0}")]
     Held(String),
+
+    /// Refused since the ownership record did not answer for the write's item,
+    /// its seat: nothing said of whose it is, and
+    /// nothing recorded (M2 6.1). In words, and UNAVAILABLE with a
+    /// retry-after where it was addressed to an owner value (M5 5.3).
+    #[error("the lake's store is unavailable: {0}")]
+    RecordUnread(String),
 
     /// Refused for load, OVERLOADED with a retry-after whatever it was
     /// addressed to: a batch refused twice for more month tables than its
@@ -120,6 +136,15 @@ impl StoreError {
                     words,
                 )
             }
+            // Addressed to an owner value, and the ownership record unread
+            // (M2 6.1): UNAVAILABLE, its retry-after.
+            StoreError::RecordUnread(_) if meridian_bus::routing::asked::now().is_some() => {
+                meridian_bus::refusal_status_retrying(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    meridian_changes::moves::HELD_RETRY_SECONDS,
+                    self,
+                )
+            }
             // An item its move let go and has not opened, past the hold:
             // refused naming it and why (M2 4.2 step 5; DL 2026-12-19).
             StoreError::Held(words) if meridian_changes::is_not_served(&words) => words,
@@ -135,7 +160,9 @@ impl StoreError {
             }
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
             // Routed here and not this writer's (M5 5.3): never handed on.
-            StoreError::NotThisWriters { .. } => meridian_bus::routing::asked::not_the_owner(self),
+            StoreError::NotThisWriters { .. } | StoreError::OwnerUnread { .. } => {
+                meridian_bus::routing::asked::not_the_owner(self)
+            }
             StoreError::NotOwned { .. } if meridian_bus::routing::asked::now().is_some() => {
                 meridian_bus::routing::asked::not_the_owner(self)
             }

@@ -2325,6 +2325,7 @@ fn again(failed: &StoreError) -> StoreError {
         StoreError::Fenced(fenced) => StoreError::Fenced(*fenced),
         StoreError::Unavailable(words) => StoreError::Unavailable(words.clone()),
         StoreError::Held(words) => StoreError::Held(words.clone()),
+        StoreError::RecordUnread(words) => StoreError::RecordUnread(words.clone()),
         StoreError::ShardFenced(fenced) => StoreError::ShardFenced(fenced.clone()),
         StoreError::NotOwned { partition, group } => StoreError::NotOwned {
             partition: partition.clone(),
@@ -3471,20 +3472,28 @@ impl PostgresStore {
             let asks = !self.looks_up_in_record()
                 || self.groups.assigned(&partition).is_none()
                 || meridian_bus::owners::handed();
+            // Routed here by its asker's map: M5 5.3's table, before any
+            // work. This member's view only says where to look: the
+            // record's row decides whose the partition is, and one unread
+            // leaves an account found there before to the table's answer.
+            let addressed = meridian_bus::routing::asked::now().is_some();
+            let to_the_table = addressed && self.placement_cached(account_id).is_some();
             if asks && !self.groups.owns(&partition) {
                 // Its owner read again (step 3d; ruled 2026-11-14): a move
                 // may have brought it to this group since this member last
                 // looked.
-                self.read_owner(&partition)?;
+                match self.read_owner(&partition) {
+                    Err(StoreError::RecordUnread(_)) if to_the_table => {}
+                    read => drop(read?),
+                }
             }
-            // Routed here by its asker's map: M5 5.3's table, before any
-            // work. This member's view only says where to look: the
-            // record's row decides whose the partition is.
-            let addressed = meridian_bus::routing::asked::now().is_some();
             if !self.groups.owns(&partition) {
                 // The guess read again from the record before the act is
                 // handed on: the account may have moved to this group's.
-                let found = self.found_for(&mut command)?;
+                let found = match self.found_for(&mut command) {
+                    Err(StoreError::RecordUnread(_)) if to_the_table => partition.clone(),
+                    found => found?,
+                };
                 if found != partition {
                     self.place(account_id, &found);
                     partition = found;

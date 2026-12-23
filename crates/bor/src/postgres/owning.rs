@@ -15,6 +15,17 @@ pub(super) fn moving_away(partition: &str) -> StoreError {
     ))
 }
 
+/// "Not the owner" with its facts, in this store's own words.
+fn not_the_owner(said: asked::OwnershipFacts, words: String) -> StoreError {
+    StoreError::RefusedWithFacts {
+        reason: meridian_pb::v1::RefusalReason::NotTheOwner,
+        facts: Box::new(meridian_pb::v1::RefusalFacts {
+            kind: Some(meridian_pb::v1::refusal_facts::Kind::Ownership(said)),
+        }),
+        words: format!("not the owner: {words}"),
+    }
+}
+
 impl PostgresStore {
     /// M5 5.3's table for `partition`, which the command's account was
     /// found in, before any work on a command addressed to an owner value:
@@ -27,7 +38,9 @@ impl PostgresStore {
     /// learnt and the command served, or held until its head opens, by the
     /// head under the lock ([`Self::try_batch`]); naming it until a move's
     /// switch, held; anything else is "not the owner", with the facts said
-    /// for its refusal.
+    /// for its refusal. A row that is not read says nothing of the owner, so
+    /// "not the owner" names none, never this member's own view; the row
+    /// read and the seat not, the command is to be asked again (M2 6.1).
     ///
     /// The routed token compared is `partition`'s own, never that of the
     /// partition its asker's map held the account in: tokens compare within
@@ -49,10 +62,16 @@ impl PostgresStore {
         if finds(&asked, self.groups.mine(), held, routed) == Finds::Holds {
             return Ok(());
         }
-        let row = self.row_in_record(partition).unwrap_or_else(|failed| {
-            tracing::debug!(partition, %failed, "the partition's owner was not read again");
-            None
-        });
+        let row = match self.row_in_record(partition) {
+            Ok(row) => row,
+            Err(unread) => {
+                let words = format!(
+                    "partition {partition} is not held here under the token asked by, and its \
+                     owner is not known: {unread}"
+                );
+                return Err(not_the_owner(facts(partition, held, None, None), words));
+            }
+        };
         if let Some(row) = &row {
             self.groups.assign(partition, Some(row.writer_group));
             let known = routed.is_none_or(|routed| {
@@ -84,16 +103,11 @@ impl PostgresStore {
             // or a token it was never answered. Refused here, never as
             // `NotOwned` naming its own group, which its book would route
             // to this database again until the hold ran out.
-            return Err(StoreError::RefusedWithFacts {
-                reason: meridian_pb::v1::RefusalReason::NotTheOwner,
-                facts: Box::new(meridian_pb::v1::RefusalFacts {
-                    kind: Some(meridian_pb::v1::refusal_facts::Kind::Ownership(said)),
-                }),
-                words: format!(
-                    "not the owner: partition {partition} is writer group {group}'s, under a \
-                     token this member does not hold"
-                ),
-            });
+            let words = format!(
+                "partition {partition} is writer group {group}'s, under a token this member does \
+                 not hold"
+            );
+            return Err(not_the_owner(said, words));
         }
         if group != self.groups.mine() {
             asked::note(said);

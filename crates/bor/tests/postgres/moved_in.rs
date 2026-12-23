@@ -211,7 +211,7 @@ async fn a_partition_moved_into_a_group_written_while_the_record_does_not_answer
     let (decided, acted) = act("r4-silent-1");
     assert!(!decided, "never decided while its token is not learnt");
     match &acted {
-        Err(StoreError::Unavailable(words)) => assert!(
+        Err(StoreError::RecordUnread(words)) => assert!(
             words.contains("control database") && words.contains(partition.as_str()),
             "refused naming the control database and the partition: {words}"
         ),

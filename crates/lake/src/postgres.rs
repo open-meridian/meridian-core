@@ -2408,7 +2408,12 @@ fn again(failed: &StoreError) -> StoreError {
             partition: partition.clone(),
             group: *group,
         },
+        StoreError::OwnerUnread { partition, unread } => StoreError::OwnerUnread {
+            partition: partition.clone(),
+            unread: unread.clone(),
+        },
         StoreError::Held(words) => StoreError::Held(words.clone()),
+        StoreError::RecordUnread(words) => StoreError::RecordUnread(words.clone()),
         StoreError::Overloaded(words) => StoreError::Overloaded(words.clone()),
         StoreError::KeyFixed {
             data_type,
@@ -3916,7 +3921,7 @@ impl Store for PostgresStore {
             // An unexpected database error: each part tried again alone
             // (section 6.5), so it is refused only for the part it was. A
             // part that did commit is decided unchanged the second time.
-            Err(StoreError::Unavailable(failed)) => {
+            Err(StoreError::Unavailable(failed) | StoreError::RecordUnread(failed)) => {
                 tracing::warn!(
                     dataset,
                     parts = each.len(),

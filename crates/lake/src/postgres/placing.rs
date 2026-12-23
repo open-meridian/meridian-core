@@ -29,7 +29,7 @@ pub(super) struct Placing {
 /// What refuses `item`'s write alone where the record does not answer for
 /// it: to be asked again, naming the control database and the item.
 fn unlearnt(item: &str, words: String) -> StoreError {
-    StoreError::Unavailable(format!(
+    StoreError::RecordUnread(format!(
         "{item}'s token is not learnt: the control database's row of it cannot be read \
          ({words}): ask again"
     ))

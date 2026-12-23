@@ -217,7 +217,7 @@ fn a_range_moved_into_a_group_written_while_the_record_does_not_answer_is_refuse
     silent.store(true, std::sync::atomic::Ordering::SeqCst);
     let refused = one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000);
     match &refused {
-        Err(meridian_lake::store::StoreError::Unavailable(words)) => assert!(
+        Err(meridian_lake::store::StoreError::RecordUnread(words)) => assert!(
             words.contains("control database") && words.contains(dataset.as_str()),
             "refused naming the control database and the range: {words}"
         ),

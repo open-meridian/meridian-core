@@ -212,6 +212,122 @@ fn a_source_that_has_not_learnt_its_token_holds_the_write_and_never_steps_down()
     assert_eq!(owner_of(&refused), ("g0", home));
 }
 
+/// The functions the record is read by here: an item's row and its
+/// seat.
+const READS: [&str; 2] = ["ownership_item_now", "ownership_seat_now"];
+
+/// `reads`, functions the record is read by, unanswered while `ask` runs: a
+/// control database that cannot be read (M2 6.1).
+fn unread<R>(record: &str, reads: &[&str], ask: impl FnOnce() -> R) -> R {
+    let mut control = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    let mut renamed = |from: &str, to: &str| {
+        control
+            .batch_execute(&format!("ALTER FUNCTION {from} RENAME TO {to}"))
+            .unwrap()
+    };
+    for read in reads {
+        renamed(read, &format!("{read}_gone"));
+    }
+    let asked = ask();
+    for read in reads {
+        renamed(&format!("{read}_gone"), read);
+    }
+    asked
+}
+
+/// `refused` is "not the owner" naming no owner, and answers the token held
+/// (M5 5.3, "the owner where known").
+fn names_no_owner(refused: &str) -> (u32, u64) {
+    let facts = missed(refused);
+    assert_eq!(facts.owner_segment, "", "names no owner: {refused}");
+    assert_eq!((facts.owner_generation, facts.owner_epoch), (0, 0));
+    assert!(!refused.contains("writer group"), "nor in words: {refused}");
+    assert!(
+        refused.contains("control database"),
+        "names what is unread: {refused}"
+    );
+    (facts.held_generation, facts.held_epoch)
+}
+
+/// Review b2-part2b-2 N7, the lake's (M5 5.3; DL 2026-12-22, round 3): a
+/// write of a range its member holds no token for, or one routed by a token
+/// above its writer's own, the range's row unread, is "not the owner" and
+/// names no owner. Before, the member named the group its view did, its own
+/// among them.
+#[test]
+fn a_write_not_its_members_with_the_record_unread_names_no_owner() {
+    let (_url, zero, one) = two_groups("lake-routed-unread");
+    let dataset = written_by(&zero, 0, "routedunread");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_routed_unread_record", &dataset, 2, (0, 0));
+    seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
+    let own = token_in(&record, &dataset);
+    let above = Token::new(own.generation, own.epoch + 100);
+    for reads in [&READS[..1], &READS[..]] {
+        let ask = || written_as(zero.as_ref(), "g0", &dataset, "u1", above).unwrap_err();
+        let held = names_no_owner(&unread(&record, reads, ask));
+        assert_eq!(held, (own.generation, own.epoch));
+        assert_eq!(missed(&ask()).owner_segment, "g0", "the record answers");
+        let ask = || written_as(one.as_ref(), "g1", &dataset, "u2", own).unwrap_err();
+        let held = names_no_owner(&unread(&record, reads, ask));
+        assert_eq!(held, (0, 0), "holds none");
+    }
+}
+
+/// A range moved into group 1, its token not learnt by group 1's writer:
+/// what that writer answers a write of it with `reads` unread, routed by
+/// the token above its own or by its own.
+fn at_a_target(tag: &str, reads: &[&str], above: bool) -> String {
+    let (_url, zero, one) = two_groups(&format!("lake-routed-{tag}"));
+    let dataset = written_by(&zero, 0, &format!("routed{tag}"));
+    zero.pin_owners().unwrap();
+    let record = record_of(&format!("lake_routed_{tag}_record"), &dataset, 2, (0, 0));
+    let mine = seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
+    let ended = mover(&zero, &record, mine)
+        .run(&dataset, 1, &Move::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    // Its view of the range's owner is the head's: its own group.
+    one.read_owners().unwrap();
+    let opened = token_in(&record, &dataset);
+    let routed = match above {
+        true => opened,
+        // Below the head the move opened, as its seat's token is.
+        false => Token::new(opened.generation, 1),
+    };
+    let ask = || written_as(one.as_ref(), "g1", &dataset, "t1", routed);
+    let refused = unread(&record, reads, ask).unwrap_err();
+    ask().expect("served once the record answers");
+    refused
+}
+
+/// Review b2-part2b-2 N7, a move's target: its row unread, no owner named.
+#[test]
+fn a_moves_target_with_its_row_unread_names_no_owner() {
+    names_no_owner(&at_a_target("row", &["ownership_item_now"], true));
+}
+
+/// Review b2-part2b-2 N7 (M2 6.1): the range's row read and naming this
+/// writer, its seat unread: to be asked again, naming the control database.
+#[test]
+fn a_moves_target_with_its_seat_unread_is_told_to_ask_again() {
+    let refused = at_a_target("seat", &["ownership_seat_now"], true);
+    hold_ended(&refused);
+    assert!(refused.contains("control database"), "{refused}");
+}
+
+/// Review b2-part2b-2 N7's nearby case (DL 2026-12-22, round 3): the token
+/// it was routed by not above the writer's own, the range's head above it
+/// and the record unread: to be asked again, naming the control database.
+#[test]
+fn a_head_above_the_writers_token_with_the_record_unread_is_told_to_ask_again() {
+    let refused = at_a_target("above", &["ownership_item_now"], false);
+    hold_ended(&refused);
+    assert!(refused.contains("control database"), "{refused}");
+}
+
 /// The writer whose seat another took: routed at the new token, "not the
 /// owner"; routed at its own, refused at the head as fenced. The facts of
 /// both name its token and the owner's.

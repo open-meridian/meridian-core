@@ -289,7 +289,7 @@ impl PostgresStore {
             return Ok(None);
         };
         let unread = |words: String| {
-            StoreError::Unavailable(format!(
+            StoreError::RecordUnread(format!(
                 "account {account_id}'s partition cannot be read: {words}: ask again"
             ))
         };
@@ -358,7 +358,7 @@ impl PostgresStore {
             return Ok(None);
         };
         let unread = |words: String| {
-            StoreError::Unavailable(format!(
+            StoreError::RecordUnread(format!(
                 "partition {partition}'s {what} cannot be read: {words}: ask again"
             ))
         };
@@ -662,7 +662,7 @@ impl PostgresStore {
 /// read (`words`): refused to be asked again, naming the control database
 /// and the partition (M2 6.1; section 5 rule 8).
 fn unlearnt(partition: &str, words: String) -> StoreError {
-    StoreError::Unavailable(format!(
+    StoreError::RecordUnread(format!(
         "partition {partition}'s token is not learnt: the control database's row of it cannot \
          be read ({words}): ask again"
     ))
