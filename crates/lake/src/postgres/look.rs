@@ -132,9 +132,10 @@ impl PostgresStore {
         &self,
         tx: &mut Transaction<'_>,
         by: &TookOver,
+        away: &Away,
         numbered: &Numbered,
     ) -> Raised {
-        let (token, identity) = raise(tx, by, self.groups, self.retakes_as, self.database)?;
+        let (token, identity) = raise(tx, by, away, self.groups, self.retakes_as, self.database)?;
         // A group past the first leading its database writes that
         // database's control partition under its own epoch: raised with its
         // own row, never down, so its deposed leader is fenced there at
@@ -246,6 +247,17 @@ impl PostgresStore {
             NotMine(u64),
             Raised(Token, String),
         }
+        // Read from the record before the raise. The record silent: nothing
+        // raised here and nothing committed, and the next connection looks
+        // again.
+        let away = match self.placed_away(&mut **conn, &by) {
+            Ok(away) => away,
+            Err(StoreError::Unavailable(why)) => {
+                self.watch.unsettled();
+                return Ok(Timeline::NotRetaken(why));
+            }
+            Err(other) => return Err(other),
+        };
         let first = held.is_none();
         // A seat taken again for a new timeline whose raise a look before
         // this one could not commit is that timeline's raise still.
@@ -271,7 +283,9 @@ impl PostgresStore {
                         return Ok(Looked::NotMine(above.epoch));
                     }
                 }
-                let (token, identity) = self.raise_here(tx, &by, &numbered).map_err(unavailable)?;
+                let (token, identity) = self
+                    .raise_here(tx, &by, &away, &numbered)
+                    .map_err(unavailable)?;
                 Ok(Looked::Raised(token, identity))
             },
             |looked, commit| match looked {
@@ -302,6 +316,7 @@ impl PostgresStore {
             },
         )?;
         if matches!(looked, Timeline::First | Timeline::Moved(_)) {
+            self.hold_away(&away);
             self.hold_short(&mut **conn, &by)?;
         }
         Ok(looked)

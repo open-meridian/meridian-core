@@ -3738,6 +3738,7 @@ impl Store for PostgresStore {
         // Not looked at first (`conn`): this raise is what a look would do,
         // and only it ends the deposed writer's session it may wait for.
         let mut conn = self.pool.get().map_err(unavailable)?;
+        let away = self.placed_away(&mut *conn, by)?;
         let (token, identity) = transaction::write(&mut conn, unavailable, |tx| {
             // A deposed writer stopped mid-entry holds the head row it took.
             if self.groups.several() {
@@ -3748,7 +3749,8 @@ impl Store for PostgresStore {
                 meridian_changes::end_deposed_writers(&mut **tx, &["book_partition_head"])
                     .map_err(unavailable)?;
             }
-            raise(tx, by, self.groups, self.retakes_as, self.database_number()).map_err(unavailable)
+            let here = self.database_number();
+            raise(tx, by, &away, self.groups, self.retakes_as, here).map_err(unavailable)
         })?;
         // With the identity it was made good on, and a token per item, as
         // the record answered them (M2 2.3, 4.6).
@@ -4874,6 +4876,7 @@ fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
 fn raise(
     tx: &mut postgres::Transaction<'_>,
     by: &meridian_changes::TookOver,
+    away: &std::collections::BTreeSet<String>,
     groups: Groups,
     retakes_as: &str,
     here: u32,
@@ -4931,6 +4934,9 @@ fn raise(
         // control head is group 0's own row in every database, whichever
         // one the item is placed in (3.3).
         .filter(|partition| partition == CONTROL_PARTITION || !by.lives_elsewhere(partition, here))
+        // Nor one the take did not answer and the record places in another
+        // group or database, as read before this transaction (`placed_away`).
+        .filter(|partition| !away.contains(partition))
         .collect();
     let (generation, epoch): (i32, i64) = match by.token {
         // The record's token (M2 2.3, 4.1 step 2): this group's heads and

@@ -100,6 +100,15 @@ impl Assigned {
             .filter(|closed| holds < *closed)
             .map(|closed| not_the_close(item, place, closed, holds))
     }
+
+    /// Whether the record places the item in another writer group than
+    /// `group`, of the store's `count`, or in another database than
+    /// `here`: an open head of it there naming `group` is one a failover
+    /// brought back, and no raise of `group`'s reaches it (M2 2.2; 4.6).
+    pub fn placed_away(&self, group: u32, count: u32, here: u32) -> bool {
+        (self.writer_group != group && self.writer_group < count)
+            || self.database.is_some_and(|there| there != here)
+    }
 }
 
 /// The words `item` is held unserved with where `place` does not hold

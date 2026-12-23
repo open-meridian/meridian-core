@@ -32,6 +32,7 @@ mod seed;
 pub use moves::{RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
 
+use self::placing::Away;
 use crate::memory::{as_of, number, number_parts, served_of};
 use crate::migrations;
 use crate::row::{DataType, Observation};
@@ -5819,7 +5820,8 @@ impl Store for PostgresStore {
             // do, and only it ends the deposed writer's session it may wait
             // for.
             let mut conn = self.pool.get().map_err(unavailable)?;
-            match self.take_over_once(&mut conn, by, &numbered) {
+            let away = self.placed_away(&mut *conn, by)?;
+            match self.take_over_once(&mut conn, by, &away, &numbered) {
                 Err(failed)
                     if attempt < TAKE_OVER_DEADLOCKS_AT_MOST
                         && failed.code()
@@ -5837,6 +5839,7 @@ impl Store for PostgresStore {
                     // With the identity it was made good on, and a token per
                     // item, as the record answered them (M2 2.3, 4.6).
                     self.fence.adopt_raised(by, token, identity);
+                    self.hold_away(&away);
                     self.hold_short(&mut *conn, by)?;
                     return Ok(token.epoch);
                 }
@@ -6040,6 +6043,7 @@ const LAKE_HEADS: &[&str] = &["lake_partition", "lake_change_head", "lake_writer
 fn raise(
     tx: &mut Transaction<'_>,
     by: &meridian_changes::TookOver,
+    away: &Away,
     groups: meridian_changes::groups::Groups,
     retakes_as: &str,
     here: u32,
@@ -6089,6 +6093,9 @@ fn raise(
         // An item the record names in another database is raised there,
         // where its data lives, not here (M2 2.2, A11; 4.1 step 2).
         .filter(|(dataset, _)| !by.lives_elsewhere(dataset, here))
+        // Nor one the take did not answer and the record places in another
+        // group or database, as read before this transaction (`placed_away`).
+        .filter(|(dataset, _)| !away.contains_key(dataset))
         .collect();
     let holds_control = groups.holds_control();
     let own_row = look::own_row(groups, here);
@@ -6256,7 +6263,7 @@ fn raise(
         .filter(|row| !short(row.get(0), row.get(2), row.get(3)))
         .map(|row| row.get::<_, String>(0))
         // Never one the record names in another database (above).
-        .filter(|dataset| !by.lives_elsewhere(dataset, here))
+        .filter(|dataset| !by.lives_elsewhere(dataset, here) && !away.contains_key(dataset))
         .collect();
     if !begun.is_empty() {
         tx.execute(
@@ -6619,6 +6626,7 @@ impl PostgresStore {
         &self,
         conn: &mut postgres::Client,
         by: &meridian_changes::TookOver,
+        away: &Away,
         numbered: &look::Numbered,
     ) -> std::result::Result<(meridian_changes::token::Token, String), postgres::Error> {
         let mut tx = conn.transaction()?;
@@ -6633,7 +6641,7 @@ impl PostgresStore {
                 &["lake_change_head", "lake_partition"],
             )?;
         }
-        let raised = self.raise_here(&mut tx, by, numbered)?;
+        let raised = self.raise_here(&mut tx, by, away, numbered)?;
         tx.commit()?;
         Ok(raised)
     }

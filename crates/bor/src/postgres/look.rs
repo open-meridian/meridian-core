@@ -167,6 +167,17 @@ impl PostgresStore {
             NotMine(u64),
             Raised(Token, String),
         }
+        // Read from the record before the raise. The record silent: nothing
+        // raised here and nothing committed, and the next connection looks
+        // again.
+        let away = match self.placed_away(&mut **conn, &by) {
+            Ok(away) => away,
+            Err(StoreError::Unavailable(why)) => {
+                self.watch.unsettled();
+                return Ok(Timeline::NotRetaken(why));
+            }
+            Err(other) => return Err(other),
+        };
         let first = held.is_none();
         // A seat taken again for a new timeline whose raise a look before
         // this one could not commit is that timeline's raise still.
@@ -194,6 +205,7 @@ impl PostgresStore {
                 let (token, identity) = raise(
                     tx,
                     &by,
+                    &away,
                     self.groups,
                     self.retakes_as,
                     self.database_number(),

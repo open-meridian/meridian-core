@@ -1114,6 +1114,11 @@ impl TookOver {
         })
     }
 
+    /// Whether the take answered `item`.
+    pub fn answers(&self, item: &str) -> bool {
+        self.items.iter().any(|held| held.item == item)
+    }
+
     /// [`assignment::Assigned::short_of_close`] of `item` as the take
     /// answered it: none where it did not.
     pub fn short_of_close(&self, item: &str, place: &str, holds: u64) -> Option<String> {

@@ -420,6 +420,53 @@ impl PostgresStore {
             .map_err(|failed| unlearnt(partition, failed))
     }
 
+    /// Each open head here naming this writer's group that the take `by`
+    /// did not answer and the record places in another group or database: a
+    /// failover lost the let-go of a move that took it there. Read in the
+    /// record, before a raise's transaction, so the raise leaves it alone
+    /// (M2 2.2; 4.6). One the record holds no row of is raised with the
+    /// rest. Where the record does not answer, refused: nothing is raised.
+    pub(super) fn placed_away(
+        &self,
+        client: &mut impl GenericClient,
+        by: &meridian_changes::TookOver,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let mut away = std::collections::BTreeSet::new();
+        if !self.looks_up_in_record() || by.token.is_none() {
+            return Ok(away);
+        }
+        for head in client
+            .query(
+                "SELECT partition, writer_group FROM book_partition_head
+                  WHERE state = 'open' ORDER BY partition",
+                &[],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .filter(|head| owned_in_row(self.groups, head))
+        {
+            let partition: String = head.get(0);
+            if partition == CONTROL_PARTITION || by.answers(&partition) {
+                continue;
+            }
+            let (mine, count) = (self.groups.mine(), self.groups.count());
+            if let Some(row) = self
+                .row_in_record(&partition)?
+                .filter(|row| row.placed_away(mine, count, self.database_number()))
+            {
+                tracing::warn!(
+                    partition,
+                    group = row.writer_group,
+                    database = row.database,
+                    "a head open here under this writer group is placed elsewhere by the record: \
+                     not raised"
+                );
+                away.insert(partition);
+            }
+        }
+        Ok(away)
+    }
+
     /// Whether `row`, read just before, is this writer's to learn: open,
     /// naming this member's group and this database, and this member
     /// still holding its group's seat at the token it took it under, read

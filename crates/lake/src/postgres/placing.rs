@@ -26,6 +26,10 @@ pub(super) struct Placing {
     seated: Arc<Seated>,
 }
 
+/// The open ranges here naming a writer's group that the record places in
+/// another group or database, each with its row there.
+pub(super) type Away = BTreeMap<String, Assigned>;
+
 /// The record's store name for the lake's items.
 const LAKE: &str = "lake";
 
@@ -137,6 +141,78 @@ impl PostgresStore {
     /// answers no more.
     pub(super) fn unplace(&self, dataset: &str) {
         self.placed.lock().expect("placed poisoned").remove(dataset);
+    }
+
+    /// Each open range here naming this writer's group that the take `by`
+    /// did not answer and the record places in another group or database,
+    /// with its row there: as the book's (`placed_away`). One the record
+    /// holds no row of is raised with the rest. Where the record does not
+    /// answer, refused: nothing is raised.
+    pub(super) fn placed_away(
+        &self,
+        client: &mut impl GenericClient,
+        by: &meridian_changes::TookOver,
+    ) -> Result<Away> {
+        let mut away = Away::new();
+        let Some(placing) = self.placing.get().filter(|_| by.token.is_some()) else {
+            return Ok(away);
+        };
+        let unanswered: Vec<String> = client
+            .query(
+                "SELECT dataset, writer_group FROM lake_partition
+                  WHERE state = 'open' ORDER BY dataset",
+                &[],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .filter(|head| owned_in_row(self.groups, head))
+            .map(|head| head.get::<_, String>(0))
+            .filter(|range| !by.answers(range))
+            .collect();
+        if unanswered.is_empty() {
+            return Ok(away);
+        }
+        let unread = |words: String| {
+            StoreError::Unavailable(format!(
+                "the ownership record's rows of the ranges this writer's take did not answer \
+                 cannot be read ({words}): nothing is raised"
+            ))
+        };
+        let mut record = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
+        let (mine, count) = (self.groups.mine(), self.groups.count());
+        for range in unanswered {
+            let item = Item {
+                store: LAKE.into(),
+                item: range,
+            };
+            if let Some(row) = assignment::now(&mut record, &item)
+                .map_err(|failed| unread(silent_where_cancelled(failed)))?
+                .filter(|row| row.placed_away(mine, count, self.database))
+            {
+                away.insert(item.item, row);
+            }
+        }
+        Ok(away)
+    }
+
+    /// Each range of `away` held unserved by this writer: its row here is
+    /// below the token this writer took, and a commit would raise it (M2
+    /// 3.3, higher). Until it is opened here again, or this writer's next
+    /// take.
+    pub(super) fn hold_away(&self, away: &Away) {
+        for (range, row) in away {
+            let words = meridian_changes::not_served(
+                range,
+                &format!(
+                    "the ownership record places it in writer group {}, database {}, not with this writer",
+                    row.writer_group,
+                    row.database
+                        .map_or_else(|| "none".to_string(), |d| d.to_string()),
+                ),
+            );
+            tracing::warn!(range, %words, "a range open here is placed elsewhere: not raised");
+            self.hold_one(range, words);
+        }
     }
 
     /// `item`'s token learnt from the record's row for it, where this
