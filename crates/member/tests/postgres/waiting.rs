@@ -164,8 +164,6 @@ fn forward_unless(port: u16, upstream: String, refuse: impl Fn() -> bool + Send 
     });
 }
 
-/// A component, started with only the environment it is given, and what it
-/// has said so far.
 /// A forwarder to `upstream` on `port` that ends the first session to send
 /// `needle`, before the server hears it, having run `first`: a session cut
 /// at a call it names, as a primary handed on under it is.
@@ -213,6 +211,8 @@ fn forward_cut_at(
     });
 }
 
+/// A component, started with only the environment it is given, and what it
+/// has said so far.
 struct Running {
     child: Child,
     said: Arc<Mutex<String>>,
@@ -727,6 +727,42 @@ fn a_book_seed_cut_after_its_read_reads_the_heads_again() {
         seat == 6 && sequence >= 6,
         "the seat is at {seat} and the sequence at {sequence}, below the heads' 6: the seed \
          made again was made from the read before the cut:\n{said}"
+    );
+}
+
+/// A seed's wait covers its store's database and the record's, and a login
+/// one of them refuses names which, with its SQLSTATE: where one role
+/// serves both, "the server refused the login" told nobody which URL to
+/// correct. The store's database here answers; the record's refuses.
+#[test]
+fn a_seeds_wait_names_the_database_that_refused_its_login() {
+    let schema = scratch_schema("seed_refused");
+    let answers = url_for(schema.name(), None);
+    let port = meridian_member::reach::fakes::refusing(
+        "28P01",
+        "password authentication failed for user \"meridian_app\"",
+    );
+    let refuses = format!("postgres://meridian_app:wrong@127.0.0.1:{port}/m?sslmode=disable");
+    let began = Instant::now();
+    let done: Result<(), String> = meridian_member::seed_once_it_answers(
+        "the databases of bor's seed",
+        &[
+            ("bor's database", answers.as_str()),
+            ("the ownership record's database", refuses.as_str()),
+        ],
+        || panic!("a seed was made on a login the server refuses"),
+    );
+    let failed = done.expect_err("a login refused was seeded");
+    assert!(
+        failed.starts_with("the ownership record's database refused the login: ")
+            && failed.contains("password authentication failed")
+            && failed.ends_with("[sqlstate 28P01]"),
+        "it does not name the record's database and the SQLSTATE: {failed}"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(30),
+        "a login refused was waited on for {:?}",
+        began.elapsed()
     );
 }
 

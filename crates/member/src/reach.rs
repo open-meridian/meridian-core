@@ -215,24 +215,29 @@ impl Attempt {
 /// an attempt is one a database restarting gives.
 pub(crate) struct Unanswered {
     pub(crate) said: String,
-    pub(crate) login_refused: bool,
+    /// The SQLSTATE of the server's refusal of the login, where it was one.
+    pub(crate) login_refused: Option<String>,
 }
 
 impl Unanswered {
     fn said(said: String) -> Self {
         Self {
             said,
-            login_refused: false,
+            login_refused: None,
         }
     }
 }
 
-/// Whether a connection failed of the server's refusal of its login.
-fn login_refused(failed: &tokio_postgres::Error) -> bool {
-    failed.code().is_some_and(|code| {
-        *code == tokio_postgres::error::SqlState::INVALID_PASSWORD
-            || *code == tokio_postgres::error::SqlState::INVALID_AUTHORIZATION_SPECIFICATION
-    })
+/// The SQLSTATE a connection failed with, where it is the server's refusal
+/// of its login.
+fn login_refused(failed: &tokio_postgres::Error) -> Option<String> {
+    failed
+        .code()
+        .filter(|code| {
+            **code == tokio_postgres::error::SqlState::INVALID_PASSWORD
+                || **code == tokio_postgres::error::SqlState::INVALID_AUTHORIZATION_SPECIFICATION
+        })
+        .map(|code| code.code().to_string())
 }
 
 fn gave_up(limit: Duration) -> String {

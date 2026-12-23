@@ -112,16 +112,28 @@ fn run() -> Result<(), String> {
             let generation = meridian_member::record::seed_groups(
                 "bor",
                 &url,
-                // Opened once, before the seed: the migration's own
-                // sessions on every read of it.
-                |url| PostgresStore::connect(url, 1).map_err(|failed| failed.to_string()),
-                |store, count, database, databases| {
-                    // One read of this database, made again with the seed:
-                    // its heads, epochs and journals as one snapshot
+                // Read before the seed: every session made of it is the
+                // migration's own, and each attempt makes one.
+                |url| {
+                    let config = meridian_changes::database_config(url)
+                        .map_err(|failed| format!("the store's database URL: {failed}"))?;
+                    let tls = meridian_changes::tls::database_tls()
+                        .map_err(|failed| format!("the store's database TLS: {failed}"))?;
+                    Ok((config, tls))
+                },
+                |(config, tls), count, database, databases| {
+                    // One read of this database, made again with the seed
+                    // on a session of its own: one snapshot
                     // (review-b1-rows-1-2 F2).
-                    let held = store
-                        .seed_held(count, database, databases)
-                        .map_err(|failed| failed.to_string())?;
+                    let mut session = config.connect(tls.clone()).map_err(|failed| {
+                        format!(
+                            "the connect to the store's database: {}",
+                            meridian_changes::serving::described(&failed)
+                        )
+                    })?;
+                    let held =
+                        PostgresStore::seed_held_on(&mut session, count, database, databases)
+                            .map_err(|failed| failed.to_string())?;
                     Ok(meridian_member::record::Found {
                         epochs: held.epochs,
                         heads: held.heads,
@@ -134,11 +146,15 @@ fn run() -> Result<(), String> {
             if let Some(generation) = generation {
                 // Waited for and made again as the seed is: the stamp
                 // writes only heads still at generation 0.
-                meridian_member::seed_once_it_answers("the book's database", &[&url], || {
-                    PostgresStore::connect(&url, 1)
-                        .and_then(|store| store.stamp_generation(generation))
-                        .map_err(|failed| failed.to_string())
-                })
+                meridian_member::seed_once_it_answers(
+                    "the book's database",
+                    &[("the book's database", url.as_str())],
+                    || {
+                        PostgresStore::connect(&url, 1)
+                            .and_then(|store| store.stamp_generation(generation))
+                            .map_err(|failed| failed.to_string())
+                    },
+                )
                 .map_err(|failed| {
                     format!("the heads could not be stamped with generation {generation}: {failed}")
                 })?;

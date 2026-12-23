@@ -1081,3 +1081,55 @@ fn the_seeds_read_refuses_a_server_in_recovery() {
         "not in words the migrate's wait makes again: {refused}"
     );
 }
+
+/// A read refused on a standby is made on another session at the next
+/// attempt, so it reaches the primary once the wait has found it. The
+/// store's pool kept the session that was refused: alive, it was handed
+/// out again to every attempt, and a migrate whose pool had reconnected to
+/// a primary just demoted was refused until its bound ran out, the primary
+/// answering beside it. The read now takes a session its caller makes for
+/// the attempt. The stand-in answers "in recovery" to the session a store's
+/// pool held when it was opened, and to no other.
+#[test]
+fn a_seeds_read_refused_on_a_standby_is_made_on_another_session() {
+    let (url, _primary) = isolated("seed-read-session");
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let schema: String = admin
+        .query_one("SELECT current_schema()::text", &[])
+        .unwrap()
+        .get(0);
+    admin
+        .batch_execute(
+            "CREATE TABLE seed_standby (pid integer NOT NULL);
+             CREATE FUNCTION pg_is_in_recovery() RETURNS boolean LANGUAGE sql STABLE AS
+               'SELECT EXISTS (SELECT 1 FROM seed_standby WHERE pid = pg_backend_pid())'",
+        )
+        .unwrap();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let standby = format!(
+        "{}{separator}application_name=seed-standby-read&options=-c%20search_path%3D{schema},pg_catalog",
+        &*url
+    );
+    let store = PostgresStore::connect(&standby, 1).unwrap();
+    let held = admin
+        .execute(
+            "INSERT INTO seed_standby
+             SELECT pid FROM pg_stat_activity
+              WHERE application_name = 'seed-standby-read' AND datname = current_database()",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(held, 1, "the store's one session");
+    assert!(
+        store.seed_held(1, 0, 1).is_err(),
+        "the session the pool held is not the standby's"
+    );
+    let read = (0..2).any(|_| {
+        let mut session = postgres::Client::connect(&standby, postgres::NoTls).unwrap();
+        PostgresStore::seed_held_on(&mut session, 1, 0, 1).is_ok()
+    });
+    assert!(
+        read,
+        "a read on a session of its own was refused as the pool's was"
+    );
+}

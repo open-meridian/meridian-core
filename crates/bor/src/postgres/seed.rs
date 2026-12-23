@@ -38,7 +38,23 @@ impl PostgresStore {
     /// nothing. Refused on a server in recovery, asked in the same snapshot
     /// ([`meridian_changes::timeline::read_on_the_primary`]).
     pub fn seed_held(&self, count: u32, database: u32, databases: u32) -> Result<SeedHeld> {
-        self.snapshot(|tx| {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        Self::seed_held_on(&mut conn, count, database, databases)
+    }
+
+    /// [`Self::seed_held`] on `session`, a session of the caller's own: a
+    /// migrate's seed makes one for every attempt and ends it with the
+    /// read. Made again after it was cut off or refused on a standby, a
+    /// read on a session a pool kept from the attempt before -- alive, on
+    /// a primary since demoted -- would be refused for as long as it lived.
+    pub fn seed_held_on(
+        session: &mut postgres::Client,
+        count: u32,
+        database: u32,
+        databases: u32,
+    ) -> Result<SeedHeld> {
+        transaction::read(session, unavailable, |tx| {
+            let tx: &mut postgres::Transaction<'_> = tx;
             meridian_changes::timeline::read_on_the_primary(tx).map_err(StoreError::Unavailable)?;
             let epochs = epochs_in(tx, count)?;
             meridian_changes::moves::points::reached("book.seed.read", "seed")

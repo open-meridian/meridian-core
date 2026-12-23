@@ -498,10 +498,16 @@ fn database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<()
 /// logins its URLs name were made before this release's schema was, so one
 /// the server refuses, for its name or its password (SQLSTATE 28000,
 /// 28P01), is the server's answer, said at once. Waited for, a wrong
-/// password spent what was left of the migration's bound first.
-fn seeds_database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<(), Wait> {
+/// password spent what was left of the migration's bound first. Said with
+/// `named`, the database that refused: a seed's wait covers its store's
+/// and the record's, and one role may serve both.
+fn seeds_database_as_released(
+    named: &str,
+    url: &str,
+    brought: Option<&(String, u32)>,
+) -> Result<(), Wait> {
     as_released_or(url, brought, |refused| {
-        Wait::Refused(format!("the server refused the login: {refused}"))
+        Wait::Refused(format!("{named} refused the login: {refused}"))
     })
 }
 
@@ -535,8 +541,8 @@ fn as_released_or(
             Ok((in_recovery, Some(allows)))
         })
         .map_err(|failed| match failed.login_refused {
-            true => login_refused(failed.said),
-            false => Wait::NotYet(failed.said),
+            Some(code) => login_refused(format!("{} [sqlstate {code}]", failed.said)),
+            None => Wait::NotYet(failed.said),
         })?;
     a_primary(in_recovery)?;
     match allows {
@@ -717,7 +723,7 @@ fn again_once_connected<T>(
 /// What a store's migrate container does last -- its seats, items and
 /// accounts seeded in the ownership record, its heads read for the seed and
 /// stamped after it ([`record`]) -- under the wait the migration and its
-/// grant have ([`grant_once_it_answers`]): each database at `urls` waited
+/// grant have ([`grant_once_it_answers`]): each database at `urls`, named, waited
 /// for until it answers as a primary, and a seed cut off by its database
 /// restarting or handing its primary on, or whose own connection was not
 /// made while it does, made again once they answer, within what is left of
@@ -735,7 +741,7 @@ fn again_once_connected<T>(
 /// failed a release whose members then waited on it.
 pub fn seed_once_it_answers<T>(
     what: &str,
-    urls: &[&str],
+    urls: &[(&str, &str)],
     seed: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
     let brought = brought_database();
@@ -752,7 +758,7 @@ pub fn seed_once_it_answers<T>(
 
 fn seed_once_connected<T>(
     what: &str,
-    urls: &[&str],
+    urls: &[(&str, &str)],
     brought: Option<&(String, u32)>,
     since: std::time::Instant,
     at_most: Duration,
@@ -767,7 +773,7 @@ fn seed_once_connected<T>(
         every,
         || {
             urls.iter()
-                .try_for_each(|url| seeds_database_as_released(url, brought))
+                .try_for_each(|(named, url)| seeds_database_as_released(named, url, brought))
         },
         seed,
     )
@@ -2546,8 +2552,8 @@ mod tests {
             let url = format!("postgres://meridian_app:wrong@127.0.0.1:{port}/m?sslmode=disable");
             let began = Instant::now();
             let done: Result<(), String> = super::seed_once_connected(
-                "the ownership record's database",
-                &[&url],
+                "the databases of bor's seed",
+                &[("the ownership record's database", url.as_str())],
                 None,
                 began,
                 Duration::from_secs(8),
@@ -2558,6 +2564,11 @@ mod tests {
             assert!(
                 failed.contains(said),
                 "it does not say the server's words: {failed}"
+            );
+            assert!(
+                failed.starts_with("the ownership record's database refused the login: ")
+                    && failed.ends_with(&format!("[sqlstate {code}]")),
+                "it does not name the database that refused, and the SQLSTATE: {failed}"
             );
             assert!(
                 began.elapsed() < Duration::from_secs(4),
