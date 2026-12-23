@@ -8,7 +8,7 @@ use super::ownership::{client, raise, seed, take};
 use super::*;
 use meridian_bus::sender::{Class, Sender, Verified};
 use meridian_changes::assignment::{self, Change, Moved, Mover};
-use meridian_changes::owner_map::{read, Asked, NotRead, Page, Position};
+use meridian_changes::owner_map::{read, Alone, Asked, NotRead, Page, Position};
 use meridian_changes::scratch::answered_here;
 use meridian_changes::token::Token;
 use meridian_config::owner_map::{answered, changed_subject, spawn_tail, Whose};
@@ -809,7 +809,7 @@ fn nothing_new_is_answered_before_the_scope_and_a_shapes_change_is_new() {
     let held = read(&mut record, None, &all()).unwrap();
     let whose = Whose {
         plugin: Some("signal-1"),
-        account: "",
+        ..Default::default()
     };
     let nothing = store
         .owner_map(whose, Some(held.position), BOUND, &|_| {
@@ -832,6 +832,95 @@ fn nothing_new_is_answered_before_the_scope_and_a_shapes_change_is_new() {
             .shape_number
     };
     assert_eq!(number(&after), number(&held) + 1);
+
+    // A change the asker is shown no entry of moved the position: nothing
+    // to show is not nothing new, and the shapes are answered.
+    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+    let lake = Asked {
+        stores: vec!["lake".into()],
+        ..all()
+    };
+    let unseen = store
+        .owner_map(whose, Some(after.position), BOUND, &|_| Ok(lake.clone()))
+        .unwrap();
+    assert!(unseen.position.sequence > after.position.sequence);
+    assert!(unseen.entries.is_empty());
+    assert_eq!(number(&unseen), number(&after));
+}
+
+/// Every answer but "nothing new" carries the shapes, a cut one too: a
+/// shape changed between two answers of one run is in the rest of that run,
+/// so the asker holds it when it is told that nothing changed.
+#[test]
+fn a_shape_changed_between_two_answers_is_in_the_rest_of_the_run() {
+    let (_url, store, mut record) = mapped("map_shape_between");
+    let two = Asked {
+        bytes_most: 2 * ONE_ENTRY,
+        ..all()
+    };
+    let next = |after| {
+        store
+            .owner_map(Default::default(), after, BOUND, &|_| Ok(two.clone()))
+            .unwrap()
+    };
+    let lake = |page: &Page| {
+        assert_eq!(page.shapes.len(), 2, "{page:?}");
+        page.shapes[1].shape_number
+    };
+    let first = next(None);
+    let was = lake(&first);
+    seed(&mut record, "lake", 2, 0, 2).unwrap();
+    let newest = read(&mut record, None, &all()).unwrap().position;
+    assert_ne!(first.position, newest, "the first answer is cut");
+    let (mut at, mut cut) = (first.position, 0);
+    while at != newest {
+        let page = next(Some(at));
+        assert_eq!(lake(&page), was + 1);
+        assert_ne!(page.position, at, "the run goes on");
+        at = page.position;
+        cut += usize::from(at != newest);
+    }
+    assert!(cut > 0, "another cut answer after the change");
+    let nothing = next(Some(at));
+    assert!(nothing.entries.is_empty() && nothing.shapes.is_empty());
+}
+
+/// An entry looked up alone is answered whenever it last changed, whatever
+/// position is named beside it: the record's own, which a listing is told
+/// "nothing new" at, or one before it.
+#[test]
+fn a_lookup_at_the_records_own_position_is_answered_its_entry() {
+    let (_url, store, mut record) = mapped("map_lookup_at");
+    meridian_changes::account::place(&mut record, "ACC-1", "P2").unwrap();
+    let first = read(&mut record, None, &all()).unwrap().position;
+    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+    let newest = read(&mut record, None, &all()).unwrap().position;
+    let item = Whose {
+        item: "P2",
+        ..Default::default()
+    };
+    let account = Whose {
+        account: "ACC-1",
+        ..Default::default()
+    };
+    for (whose, alone) in [
+        (item, Alone::Item("P2".into())),
+        (account, Alone::Account("ACC-1".into())),
+    ] {
+        for at in [newest, first] {
+            let page = store
+                .owner_map(whose, Some(at), BOUND, &|_| {
+                    Ok(Asked {
+                        stores: vec!["bor".into()],
+                        alone: Some(alone.clone()),
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            assert_eq!(items(&page), ["P2"], "{whose:?} at {at:?}");
+            assert_eq!(page.shapes.len(), 1);
+        }
+    }
 }
 
 /// The record's newest change shown is read from its end, however many

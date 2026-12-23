@@ -251,6 +251,7 @@ pub fn answered(
             _ => None,
         },
         account: &request.account_id,
+        item: &request.item,
     };
     let Page {
         entries,

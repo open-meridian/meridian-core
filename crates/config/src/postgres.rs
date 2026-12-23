@@ -1425,7 +1425,7 @@ impl Store for PostgresStore {
             .pool
             .get_timeout(within)
             .map_err(|failed| unread(NotRead::Silent(silent(&failed.to_string()))))?;
-        read_as(&mut conn, by, after, unread, |tx| {
+        read_as(&mut conn, by, whose.listed_after(after), unread, |tx| {
             asks(&whose.configuration(tx, by).map_err(unread)?)
         })
     }

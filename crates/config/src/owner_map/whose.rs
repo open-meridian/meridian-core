@@ -6,7 +6,7 @@
 //! alone, so that the rules it is judged by are the ones every other reader
 //! of the configuration uses.
 
-use meridian_changes::owner_map::{unread, Deadline, NotRead};
+use meridian_changes::owner_map::{unread, Deadline, NotRead, Position};
 use meridian_changes::transaction::Tx;
 use meridian_domain::v1::{
     AccessEntry, AccessGroup, AccountGroup, AccountRecord, DatasetEntitlement, ExternalAccountLink,
@@ -26,6 +26,17 @@ pub struct Whose<'a> {
     pub plugin: Option<&'a str>,
     /// The account it looks up, or empty.
     pub account: &'a str,
+    /// The item it looks up, or empty.
+    pub item: &'a str,
+}
+
+impl Whose<'_> {
+    /// The position the map is read after: the one named, by a listing. An
+    /// entry looked up alone is answered whenever it last changed, so a
+    /// lookup is read after none, and is never told that nothing changed.
+    pub(crate) fn listed_after(&self, named: Option<Position>) -> Option<Position> {
+        named.filter(|_| self.account.is_empty() && self.item.is_empty())
+    }
 }
 
 /// The plugin's roles and datasets: what each it is entitled to is declared

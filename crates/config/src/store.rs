@@ -863,7 +863,8 @@ pub trait Store: crate::install_jobs::InstallJobs + Send + Sync {
     /// position `after` or all of it, answered or refused `within` its
     /// bound: what `asks` makes of the configuration that says what
     /// `whose` asker may see, read with the map on one connection and in one
-    /// snapshot, and not read where the record stands at `after`. A store
+    /// snapshot, and not read where a listing's `after` is where the record
+    /// stands; an entry looked up alone is read whatever it says. A store
     /// that keeps no record is silent: never an empty map.
     fn owner_map(
         &self,
