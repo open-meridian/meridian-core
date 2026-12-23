@@ -5757,11 +5757,12 @@ def properties(s, after):
                    takeover_faults(its, None if seats is None else seats.get(RECORD_STORE.get(store, store), []),
                                    taken_at=taken_at.get(RECORD_STORE.get(store, store), {}))]
     broken += [f"the ownership record: {said}" for said in mint_faults(feed)]
+    broken += [f"the ownership record: {said}" for said in ([] if feed is None else seed_faults())]
     if broken:
         properties_broken(after)
     s.check(not broken, f"properties after {after}: each change log whole and in epoch order, "
             f"each token one recorded takeover, each takeover a seat taken in the ownership record, "
-            f"each seat taken above every epoch a seat held before it"
+            f"no held seat raised by a seed, each seat taken above every epoch a seat held before it"
             f"{': ' + '; '.join(broken[:12]) if broken else ''}")
 
 
@@ -6121,6 +6122,32 @@ def seat_takes_at_sql():
     return ("select coalesce(string_agg(substr(c.what, 6) || '|' || " + SEAT_GENERATION + " || '|' || "
             "substring(c.became from '@([0-9]+)$') || '|' || (extract(epoch from c.at) * 1000000)::bigint, "
             "';' order by c.sequence), '') from ownership_change c where c.what like 'seat:%' and c.cause <> 'seed'")
+
+
+def seeds_over_held_seats_sql():
+    """The read `seed_faults` makes: one line, each seat a migrate's seed
+    raised under a holder as `store/group was to became`, in the record's
+    order. A seed's own rows only, as this release writes them (0042 marks
+    every row its seed writes backfilled; a published release's did not)."""
+    return ("select coalesce(string_agg(substr(c.what, 6) || ' ' || c.was || ' to ' || c.became, "
+            "'; ' order by c.sequence), '') from ownership_change c where c.what like 'seat:%' "
+            "and c.cause = 'seed' and c.backfilled and c.was not like 'none@%'")
+
+
+def seed_faults():
+    """Each seat a migrate's seed raised while it named a holder, nothing
+    where none did; asked only of a database that holds a record. A held
+    seat keeps the epoch its holder's take minted (ownership-is-one-record
+    3.2; decisions log 2026-12-22): every upgrade runs a migrate beside
+    the members, and a seat raised under its holder is one its holder no
+    longer finds its own.
+
+    PR CI 51223450425, ha part 2, rebalance: an upgrade's seed raised the
+    lake's group 1 seat from 14 to the 16 of a range moved into the group,
+    and the book's group 0 to 25; the lake's writer learnt no token of the
+    next range moved in, was refused as fenced and started again."""
+    return [f"a migrate's seed raised the held seat {raised}"
+            for raised in filter(None, psql(seeds_over_held_seats_sql()).split("; "))]
 
 
 def seat_takes_at():
@@ -7990,9 +8017,20 @@ def keep_store_logs(when):
                        f"--tail={SAID_LINES}", bound, check=False)
         parts.append(f"== pod/{pod}, {container}, its run before (started again {count} time(s))")
         parts.append((said.stdout + said.stderr).decode(errors="replace"))
+    # And what every migrate Job still there said, its seed's lines among
+    # them (a Job is kept a day: migrate-job.yaml). PR CI 51223450425: the
+    # seat an upgrade's seed raised had to be inferred, the one migrate's
+    # log that said so in no artifact.
+    jobs = kubectl("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE},job-name", "-o",
+                   "jsonpath={.items[*].metadata.name}", bound, check=False)
+    for name in sorted(pod for pod in jobs.stdout.decode(errors="replace").split() if "-migrate-" in pod):
+        said = kubectl("logs", f"pod/{name}", "--all-containers", "--prefix", "--timestamps", f"--tail={SAID_LINES}",
+                       bound, check=False)
+        parts.append(f"== pod/{name}, a migrate Job's")
+        parts.append((said.stdout + said.stderr).decode(errors="replace"))
     with open(STORE_LOGS, "a", encoding="utf-8") as kept:
         kept.write("\n".join(parts) + "\n")
-    print(f"R: {when}: the lake's and the book's members' logs, kept in {STORE_LOGS}", flush=True)
+    print(f"R: {when}: the lake's and the book's members' logs, and the migrate Jobs', kept in {STORE_LOGS}", flush=True)
 
 
 def store_logs_at_first_refusal(failure, what):
