@@ -27,7 +27,7 @@
 //! target opens at N under it; a move that does not switch is aborted in
 //! the record.
 
-mod held;
+pub(crate) mod held;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};

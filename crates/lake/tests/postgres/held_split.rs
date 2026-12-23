@@ -384,6 +384,19 @@ fn a_raised_database_count_leaves_a_split_dataset_which_moves_by_hand_to_split_a
     split.right(&members, "raised, swept");
     split.stands_in(&urls, &record, (2, 0));
     let child = split.ranges[0].clone();
+    let again = members[2]
+        .lake
+        .split_partition(&child, "admin-1", "again", 50_000);
+    let Err(StoreError::FailedPrecondition { words, .. }) = again else {
+        panic!("{again:?}")
+    };
+    says(
+        &words,
+        &[
+            "is not split",
+            "move it by hand to writer group 0, of database 0, and split it there",
+        ],
+    );
     let home = asked(&mover, &child, 2).unwrap_err();
     says(
         &home.words,
@@ -399,6 +412,88 @@ fn a_raised_database_count_leaves_a_split_dataset_which_moves_by_hand_to_split_a
         .split_partition(&child, "admin-1", "again", 60_000)
         .unwrap();
     split.right(&members, "split again");
+}
+
+/// Groups lowered 3 to 2 before the going group's halves are moved: their
+/// writes are refused where their owner by the count holds an item of its
+/// own (`holds`), and their reads where it holds none, each naming why and
+/// the way back; the count raised to 3 again, both are written and read
+/// rightly, and moved and lowered as the words say.
+fn lowered(tag: &str, holds: bool) {
+    clocked();
+    let urls = databases(2);
+    let record = recorded(tag, &urls, 3);
+    let first = all(&urls, 3, &record);
+    let mut split = Halves::split(tag, owned("heldlow", &[(3, 2), (2, 1)]), &first[2].lake);
+    if holds {
+        let mine = owned("heldmine", &[(3, 1), (2, 1)]);
+        first[1]
+            .lake
+            .record(&mine, vec![trade(&mine, "o0", "BTC-USD", 10)], 1_000)
+            .unwrap();
+    }
+    drop(first);
+    migrated(&record, &urls, 2);
+    let way_back = [
+        "is writer group 2's in database 0, and the lake has 2 writer group(s)",
+        "the count was lowered while group 2 held it",
+        "set lake.writerGroups to 3 or more again",
+        "move the range by hand to writer group 0, of the same database, then lower the count",
+    ];
+    for start in 0..2 {
+        let members = all(&urls, 2, &record);
+        let mover = mover(&members, &record);
+        let said = Said::while_(|| {
+            assert!(mover.sweep().is_empty(), "start {start}");
+            assert!(mover.sweep().is_empty(), "start {start}");
+        });
+        for range in &split.ranges {
+            let lines: Vec<&String> = said.iter().filter(|line| line.contains(range)).collect();
+            assert_eq!(lines.len(), 1, "{said:?}");
+            says(lines[0], &way_back);
+            for target in 0..2 {
+                says(&asked(&mover, range, target).unwrap_err().words, &way_back);
+            }
+        }
+        for done in split.written(&members) {
+            match done {
+                Err(refused) if holds => says(&refused.to_string(), &way_back),
+                done => assert!(!holds && done.is_ok(), "{done:?}"),
+            }
+        }
+        for member in &members {
+            for (subject, keys) in split.subjects.iter().zip(&split.keys) {
+                match latest_keys(&member.lake, &split.dataset, subject) {
+                    Err(refused) if !holds => says(&refused.to_string(), &way_back),
+                    read => assert!(holds && read.as_ref().is_ok_and(|read| read == keys)),
+                }
+            }
+        }
+        split.stands_in(&urls, &record, (2, 0));
+    }
+    migrated(&record, &urls, 3);
+    let members = all(&urls, 3, &record);
+    split.right(&members, "three again");
+    let mover_ = mover(&members, &record);
+    assert!(mover_.sweep().is_empty());
+    split.right(&members, "three again, swept");
+    for range in split.ranges.clone() {
+        by_hand(&mover_, &range, 0);
+    }
+    split.right(&members, "three again, moved");
+    drop((mover_, members));
+    migrated(&record, &urls, 2);
+    split.right(&all(&urls, 2, &record), "lowered again");
+}
+
+#[test]
+fn a_half_whose_writes_a_lowered_count_refuses_says_the_way_back_which_recovers_it() {
+    lowered("lake-heldwrite", true);
+}
+
+#[test]
+fn a_half_whose_reads_a_lowered_count_refuses_says_the_way_back_which_recovers_it() {
+    lowered("lake-heldread", false);
 }
 
 /// Groups 3 to 2 as the words say to do it: each half moved by hand to a

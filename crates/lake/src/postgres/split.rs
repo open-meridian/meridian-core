@@ -24,7 +24,7 @@ use meridian_changes::seat::silent;
 
 use super::placing::{Placing, LAKE};
 use super::*;
-use crate::partition_moves::OpenRecord;
+use crate::partition_moves::{held, OpenRecord};
 
 /// How long an owed split tried and not made is left before a write tries
 /// it again: a record that does not answer costs one write in that long its
@@ -161,9 +161,16 @@ impl PostgresStore {
                     )));
                 }
                 if (row.writer_group, row.database) != (self.groups.mine(), Some(self.database)) {
+                    let databases = self.linked.get().map_or(1, Vec::len) as u32;
+                    let next = row
+                        .database
+                        .filter(|d| *d != self.database)
+                        .map_or_else(String::new, |d| {
+                            held::split_where_it_is(partition, d, self.groups.count(), databases)
+                        });
                     return Err(refused(format!(
                         "places it in writer group {} in database {}, not in group {} in \
-                         database {}",
+                         database {}{next}",
                         row.writer_group,
                         row.database
                             .map_or_else(|| "none".to_string(), |d| d.to_string()),

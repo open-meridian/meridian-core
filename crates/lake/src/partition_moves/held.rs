@@ -20,7 +20,7 @@ use super::Mover;
 use crate::store::Result;
 
 /// Whether `partition` came of a split.
-fn of_a_split(partition: &str) -> bool {
+pub(crate) fn of_a_split(partition: &str) -> bool {
     crate::range::dataset_of(partition) != partition
 }
 
@@ -57,6 +57,17 @@ pub(crate) fn past_the_count(
          database, then lower the count",
         group + 1
     )
+}
+
+/// The words after a split refused because `partition`, of a split itself,
+/// stands in database `d` and its writer group writes another.
+pub(crate) fn split_where_it_is(partition: &str, d: u32, groups: u32, databases: u32) -> String {
+    match let_through(d, groups, databases, None) {
+        Some(to) if of_a_split(partition) => {
+            format!(". Next: move it by hand to {to}, of database {d}, and split it there")
+        }
+        _ => String::new(),
+    }
 }
 
 impl Mover {

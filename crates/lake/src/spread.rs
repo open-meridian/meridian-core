@@ -33,6 +33,7 @@ use meridian_changes::groups::Groups;
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
+use crate::partition_moves::held;
 use crate::postgres::{PostgresStore, Standing};
 use crate::row::{DataType, Observation};
 use crate::store::{force_order, shard_at, ShardStamp};
@@ -103,6 +104,9 @@ const LAKE: &str = "lake";
 struct Routed {
     followed: BTreeMap<String, std::collections::BTreeSet<u32>>,
     items: BTreeMap<String, (u32, meridian_changes::token::Token)>,
+    /// Why a split dataset's range among them is refused, and the way back,
+    /// where its writer group is past the count.
+    past_the_count: Option<String>,
 }
 
 /// What the databases one read asked answered of its datasets' ranges,
@@ -480,8 +484,43 @@ impl Spread {
         }
         answers
             .into_iter()
-            .map(|answer| answer.unwrap_or_else(|| Ok(Recorded::default())))
+            .map(
+                |answer| match answer.unwrap_or_else(|| Ok(Recorded::default())) {
+                    Err(StoreError::Unavailable(failed)) => Err(self.refused(dataset, failed)),
+                    answer => answer,
+                },
+            )
             .collect()
+    }
+
+    /// A write of `dataset` not taken, `failed` its store's words: with why
+    /// and the way back where a range of it stands away from this member's
+    /// database under a writer group past the count.
+    fn refused(&self, dataset: &str, failed: String) -> StoreError {
+        let mine = self.groups.mine();
+        let own = meridian_changes::databases::of_group(mine, self.count());
+        for (range, _) in crate::range::leaves(&self.groups.ranges_of(dataset)) {
+            if self.groups.owner_by(&range.partition, dataset) != mine {
+                continue;
+            }
+            let Some(d) = self.of(&range.partition).ok().filter(|d| *d != own) else {
+                continue;
+            };
+            let tip = self.database(d).range_tip(&range.partition);
+            let named = tip.ok().flatten().and_then(|tip| tip.writer_group);
+            if let Some(words) = self.past_the_count(&range.partition, (named, d)) {
+                return StoreError::Unavailable(format!("{words} ({failed})"));
+            }
+        }
+        StoreError::Unavailable(failed)
+    }
+
+    /// Why `partition`, a split dataset's range that `group` holds in
+    /// database `d`, is refused: `group` is past the count.
+    fn past_the_count(&self, partition: &str, (group, d): (Option<u32>, u32)) -> Option<String> {
+        let group = group.filter(|group| *group >= self.groups.count())?;
+        held::of_a_split(partition)
+            .then(|| held::past_the_count(partition, (group, d), self.groups.count(), self.count()))
     }
 
     /// The take's databases that did not answer its raise, raised again
@@ -829,7 +868,11 @@ impl Spread {
                         // For the next ask: refused, it is not read again.
                         let _ = self.owner_map(open, datasets, true);
                     }
-                    return Err(crossed);
+                    // Lowered past its group, asking again does not help.
+                    return Err(match routed.past_the_count {
+                        Some(words) => StoreError::Unavailable(words),
+                        None => crossed,
+                    });
                 }
             }
         }
@@ -850,6 +893,7 @@ impl Spread {
         let mut routed = Routed {
             followed: BTreeMap::new(),
             items: BTreeMap::new(),
+            past_the_count: None,
         };
         for (dataset, items) in self.owner_map(open, datasets, fresh)? {
             let mut databases = std::collections::BTreeSet::new();
@@ -860,6 +904,10 @@ impl Spread {
                     )));
                 };
                 databases.insert(database);
+                if routed.past_the_count.is_none() {
+                    routed.past_the_count =
+                        self.past_the_count(&item, (Some(assigned.writer_group), database));
+                }
                 routed.items.insert(item, (database, assigned.token));
             }
             if databases.is_empty() {
