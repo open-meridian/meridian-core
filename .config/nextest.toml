@@ -90,12 +90,15 @@ threads-required = 'num-test-threads'
 # minutes are unchanged. A search is deterministic in what it finds, so no
 # retry.
 [profile.sim-ownership]
-slow-timeout = { period = "90s", terminate-after = 2 }
 junit = { path = "junit.xml", store-success-output = false, store-failure-output = true }
 failure-output = "immediate-final"
 fail-fast = false
 
+# The limit is set here, not on the profile: a default override that matches a
+# test (the lib tier's two minutes, above) comes before the profile's own
+# settings, and only the profile's overrides come before it.
 [[profile.sim-ownership.overrides]]
 filter = 'package(meridian-sim) & test(/^ownership::/)'
+slow-timeout = { period = "90s", terminate-after = 2 }
 threads-required = 'num-test-threads'
 success-output = 'immediate'
