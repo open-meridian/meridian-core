@@ -23,6 +23,7 @@ use meridian_domain::v1::{
     EntitlementsChangedEvent, InstrumentType, ObservationsWantedEvent, SourcePriority,
 };
 
+mod look;
 mod moves;
 mod placing;
 mod seed;
