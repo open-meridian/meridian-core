@@ -101,11 +101,15 @@ fn run() -> Result<(), String> {
             let generation = meridian_member::record::seed_groups(
                 "lake",
                 &url,
-                |count, database, databases| {
-                    // One read of this database: its heads and epochs as one
-                    // snapshot (review-b1-rows-1-2 F2).
-                    let held = PostgresStore::connect(&url, 1)
-                        .and_then(|store| store.seed_held(count, database, databases))
+                // Opened once, before the seed: the migration's own
+                // sessions on every read of it.
+                |url| PostgresStore::connect(url, 1).map_err(|failed| failed.to_string()),
+                |store, count, database, databases| {
+                    // One read of this database, made again with the seed:
+                    // its heads and epochs as one snapshot
+                    // (review-b1-rows-1-2 F2).
+                    let held = store
+                        .seed_held(count, database, databases)
                         .map_err(|failed| failed.to_string())?;
                     Ok(meridian_member::record::Found {
                         epochs: held.epochs,

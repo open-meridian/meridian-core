@@ -166,6 +166,53 @@ fn forward_unless(port: u16, upstream: String, refuse: impl Fn() -> bool + Send 
 
 /// A component, started with only the environment it is given, and what it
 /// has said so far.
+/// A forwarder to `upstream` on `port` that ends the first session to send
+/// `needle`, before the server hears it, having run `first`: a session cut
+/// at a call it names, as a primary handed on under it is.
+fn forward_cut_at(
+    port: u16,
+    upstream: String,
+    needle: &'static str,
+    first: impl FnOnce() + Send + 'static,
+) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("the forwarder's port");
+    let first = Arc::new(Mutex::new(Some(first)));
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = TcpStream::connect(&upstream) else {
+                continue;
+            };
+            let (mut back, mut to_client) =
+                (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut back, &mut to_client);
+                let _ = to_client.shutdown(Shutdown::Write);
+            });
+            let first = Arc::clone(&first);
+            let (mut from, mut to) = (client, server);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                while let Ok(read @ 1..) = from.read(&mut chunk) {
+                    let sent = &chunk[..read];
+                    let named = sent
+                        .windows(needle.len())
+                        .any(|window| window == needle.as_bytes());
+                    if let Some(first) = named.then(|| first.lock().unwrap().take()).flatten() {
+                        first();
+                        let _ = from.shutdown(Shutdown::Both);
+                        let _ = to.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    if to.write_all(sent).is_err() {
+                        break;
+                    }
+                }
+                let _ = to.shutdown(Shutdown::Write);
+            });
+        }
+    });
+}
+
 struct Running {
     child: Child,
     said: Arc<Mutex<String>>,
@@ -603,6 +650,83 @@ fn a_migrations_seed_whose_database_is_shutting_down_waits_for_it_and_seeds() {
         head.generation == generation
             && said.contains("the heads at no generation are stamped with the record's"),
         "its heads are not stamped with the record's generation {generation}:\n{said}"
+    );
+}
+
+/// A seed of the book cut after its read of the heads reads them again.
+/// The real binary's `migrate`, its heads at epoch 5: the record's session
+/// is ended at the seed's first call, and the heads are raised to 6
+/// meanwhile, as a writer of the release before raises itself when the
+/// primary is handed on -- the handover that cuts the seed. Made again
+/// from what it had read, the seed left the seat and the record's sequence
+/// at 5, an epoch below a live head's, and its pass stood on that.
+#[test]
+fn a_book_seed_cut_after_its_read_reads_the_heads_again() {
+    let record = scratch_schema("seed_again_record");
+    let record_direct = url_for(record.name(), None);
+    meridian_config::PostgresStore::connect(&record_direct, 1)
+        .and_then(|store| store.migrate(&meridian_clock::SystemClock))
+        .expect("could not migrate the record");
+    let schema = scratch_schema("seed_again_bor");
+    let url = url_for(schema.name(), None);
+    let binary = crate::binary("meridian-bor");
+    let store_var = meridian_changes::databases::url_var("bor", 0);
+    let mut applied = Running::start_with(&binary, &["migrate"], &[(&store_var, url.clone())]);
+    let exited = applied.exited(Duration::from_secs(120));
+    assert!(
+        exited.success(),
+        "the book's schema was not applied ({exited}):\n{}",
+        applied.said()
+    );
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .batch_execute("UPDATE book_partition_head SET epoch = 5")
+        .unwrap();
+
+    let through = free_port();
+    let raised = url.clone();
+    forward_cut_at(
+        through,
+        database_address(),
+        "ownership_seed_seat",
+        move || {
+            postgres::Client::connect(&raised, postgres::NoTls)
+                .unwrap()
+                .batch_execute("UPDATE book_partition_head SET epoch = 6")
+                .unwrap();
+        },
+    );
+    let mut migration = Running::start_with(
+        &binary,
+        &["migrate"],
+        &[
+            (&store_var, url.clone()),
+            (
+                meridian_member::record::URL_VAR,
+                url_for(record.name(), Some(&format!("127.0.0.1:{through}"))),
+            ),
+        ],
+    );
+    let exited = migration.exited(Duration::from_secs(120));
+    let said = migration.said();
+    assert!(
+        exited.success(),
+        "a seed cut after its read failed the migration ({exited}):\n{said}"
+    );
+    assert!(
+        said.contains("the ownership record's seed was cut off by its database restarting"),
+        "the seed was not cut and made again:\n{said}"
+    );
+    let mut record = postgres::Client::connect(&record_direct, postgres::NoTls).unwrap();
+    let (_, seat, _) = seat_held(&mut record, "bor");
+    let sequence: i64 = record
+        .query_one("SELECT last_value FROM ownership_epoch", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        seat == 6 && sequence >= 6,
+        "the seat is at {seat} and the sequence at {sequence}, below the heads' 6: the seed \
+         made again was made from the read before the cut:\n{said}"
     );
 }
 

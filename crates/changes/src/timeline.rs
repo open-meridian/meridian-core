@@ -279,6 +279,27 @@ pub fn moved_from(
     Ok(seen.get::<_, i64>(0) as u64 == mine && !kept.is_empty() && kept != identity)
 }
 
+/// What [`read_on_the_primary`] says of a server in recovery: in the
+/// server's own words for one, which a migrate's wait makes again.
+pub const READ_ON_A_STANDBY: &str = "the server read is a standby (the database system is in \
+    recovery mode), and its heads may be behind the primary's: the ownership record's seed is \
+    read on the primary";
+
+/// Refuse a read of a store's heads for the ownership record's seed on a
+/// server in recovery, asked on `client` in the read's own snapshot (M2
+/// 2.5): a standby that has not caught up answers epochs below the
+/// primary's, and a read-only snapshot is made there as on a primary.
+pub fn read_on_the_primary(client: &mut impl postgres::GenericClient) -> Result<(), String> {
+    let in_recovery: bool = client
+        .query_one("SELECT pg_is_in_recovery()", &[])
+        .map_err(|failed| crate::serving::described(&failed))?
+        .get(0);
+    if in_recovery {
+        return Err(READ_ON_A_STANDBY.to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

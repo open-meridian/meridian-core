@@ -347,8 +347,8 @@ fn seed_store_from_env(
     };
     // Waited for and made again as the migration and its grant are
     // ([`crate::seed_once_it_answers`]): the record's database restarts
-    // beside this Job in an upgrade that rolls it. Made again from what
-    // was read once: the record keeps the greater of it and what it holds.
+    // beside this Job in an upgrade that rolls it. Its caller read no
+    // store for it: `epochs` and `found` are as they were given.
     crate::seed_once_it_answers("the ownership record's database", &[&url], || {
         seed_store_once(component, &url, writer_groups, epochs, found, last)
     })
@@ -518,17 +518,25 @@ pub const SEED_DATABASE_VAR: &str = "MERIDIAN_SEED_DATABASE";
 /// keeps the greatest. Nothing read where the URL is unset. Answers the
 /// record's generation, as [`seed_from_env`] does.
 ///
-/// `read` reads the database at `store_url`, and is waited for and made
-/// again as the seed after it is ([`crate::seed_once_it_answers`]): before
-/// the seed, so every read of it is the migration's own session, never one
-/// bounded as the component's serving sessions are.
-pub fn seed_groups<F>(component: &str, store_url: &str, mut read: F) -> Result<Option<u32>, String>
-where
-    F: FnMut(u32, u32, u32) -> Result<Found, String>,
-{
-    if crate::var(URL_VAR).is_none() {
+/// `open` opens the store at `store_url` once, before the seed: this
+/// process serves as the component from its seed on ([`seed_store_once`]),
+/// and what was opened before keeps the migration's own sessions, never
+/// ones bounded as the component's serving sessions are. `read` reads it,
+/// and the read and the seed are waited for and made again together
+/// ([`crate::seed_once_it_answers`]): every attempt seeds what it read
+/// itself. A database handed on cuts the seed and lets a writer of the
+/// release before raise its heads in the same moment, and a seed made
+/// again from the read before it would stand below them (M2 2.5, "The
+/// seed", "Re-runnable").
+pub fn seed_groups<S>(
+    component: &str,
+    store_url: &str,
+    open: impl Fn(&str) -> Result<S, String>,
+    mut read: impl FnMut(&S, u32, u32, u32) -> Result<Found, String>,
+) -> Result<Option<u32>, String> {
+    let Some(record_url) = crate::var(URL_VAR) else {
         return seed_from_env(component, 1, &[]);
-    }
+    };
     let count = meridian_changes::groups::Groups::from_env()?.count();
     let databases = databases_of(component);
     let database = match crate::var(SEED_DATABASE_VAR) {
@@ -545,18 +553,32 @@ where
                 )
             })?,
     };
-    let mut found =
+    let unread = |failed: String| {
+        format!("{component}'s heads could not be read for the ownership record's seed: {failed}")
+    };
+    let store =
         crate::seed_once_it_answers(&format!("{component}'s database"), &[store_url], || {
-            read(count, database, databases)
+            open(store_url)
         })
-        .map_err(|failed| {
-            format!(
-                "{component}'s heads could not be read for the ownership record's seed: {failed}"
+        .map_err(unread)?;
+    crate::seed_once_it_answers(
+        &format!("the databases of {component}'s seed"),
+        &[store_url, &record_url],
+        || {
+            let mut found = read(&store, count, database, databases).map_err(unread)?;
+            found.database = database;
+            let epochs = std::mem::take(&mut found.epochs);
+            seed_store_once(
+                component,
+                &record_url,
+                count,
+                &epochs,
+                &found,
+                Last::ChecksWhereTold,
             )
-        })?;
-    found.database = database;
-    let epochs = std::mem::take(&mut found.epochs);
-    seed_store_from_env(component, count, &epochs, &found, Last::ChecksWhereTold)
+        },
+    )
+    .map(Some)
 }
 
 /// Seed a captured store's one seat (writer group 0 of 1) from the greatest

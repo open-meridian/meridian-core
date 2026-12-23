@@ -35,9 +35,11 @@ impl PostgresStore {
     /// read-only transaction: one snapshot of the database, so a writer
     /// committing meanwhile is read wholly or not at all (review-b1-rows-1-2
     /// F2). Read on a connection as the pool gives it: a look that raises
-    /// nothing.
+    /// nothing. Refused on a server in recovery, asked in the same snapshot
+    /// ([`meridian_changes::timeline::read_on_the_primary`]).
     pub fn seed_held(&self, count: u32, database: u32, databases: u32) -> Result<SeedHeld> {
         self.snapshot(|tx| {
+            meridian_changes::timeline::read_on_the_primary(tx).map_err(StoreError::Unavailable)?;
             let epochs = epochs_in(tx, count)?;
             meridian_changes::moves::points::reached("book.seed.read", "seed")
                 .map_err(StoreError::Invalid)?;

@@ -491,13 +491,34 @@ fn a_primary(in_recovery: bool) -> Result<(), Wait> {
 /// [`database_answers`], and on the database the chart brings, the server
 /// this release starts ([`as_released`]): one connection, made and closed.
 fn database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<(), Wait> {
+    as_released_or(url, brought, Wait::NotYet)
+}
+
+/// [`database_as_released`] for a migrate's seed, which is made last: the
+/// logins its URLs name were made before this release's schema was, so one
+/// the server refuses, for its name or its password (SQLSTATE 28000,
+/// 28P01), is the server's answer, said at once. Waited for, a wrong
+/// password spent what was left of the migration's bound first.
+fn seeds_database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<(), Wait> {
+    as_released_or(url, brought, |refused| {
+        Wait::Refused(format!("the server refused the login: {refused}"))
+    })
+}
+
+/// [`database_as_released`], a login the server refused answered as
+/// `login_refused` says.
+fn as_released_or(
+    url: &str,
+    brought: Option<&(String, u32)>,
+    login_refused: impl FnOnce(String) -> Wait,
+) -> Result<(), Wait> {
     let attempt = attempt_at(url)?;
     let hosts = attempt.hosts();
     // Asked inside the attempt's bound, with the connection: a server that
     // connects and then answers nothing is given up on as one that never
     // connected is.
     let (in_recovery, allows) = attempt
-        .asked(async |client| {
+        .asked_or_refused(async |client| {
             let in_recovery: bool = client
                 .query_one("select pg_is_in_recovery()", &[])
                 .await
@@ -513,7 +534,10 @@ fn database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<()
                 .get(0);
             Ok((in_recovery, Some(allows)))
         })
-        .map_err(Wait::NotYet)?;
+        .map_err(|failed| match failed.login_refused {
+            true => login_refused(failed.said),
+            false => Wait::NotYet(failed.said),
+        })?;
     a_primary(in_recovery)?;
     match allows {
         None => Ok(()),
@@ -701,7 +725,8 @@ fn again_once_connected<T>(
 /// container. The seed takes the greatest again on every run and keeps
 /// what the record holds, so one made twice leaves what one made once
 /// does. Anything else it fails of -- a seed the record refuses, a login
-/// holding no seat -- fails at once.
+/// holding no seat -- fails at once, and so does its wait on a login the
+/// server refuses ([`seeds_database_as_released`]).
 ///
 /// PR CI 51298530781's ha upgrade run: the second upgrade's roll stopped the
 /// database's primary as the conductor's container opened its seed's
@@ -714,15 +739,35 @@ pub fn seed_once_it_answers<T>(
     seed: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
     let brought = brought_database();
-    again_once_connected(
+    seed_once_connected(
         what,
-        "the ownership record's seed",
+        urls,
+        brought.as_ref(),
         migration_began(),
         MIGRATION_WAITS_AT_MOST,
         WAIT_AGAIN_AFTER,
+        seed,
+    )
+}
+
+fn seed_once_connected<T>(
+    what: &str,
+    urls: &[&str],
+    brought: Option<&(String, u32)>,
+    since: std::time::Instant,
+    at_most: Duration,
+    every: Duration,
+    seed: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    again_once_connected(
+        what,
+        "the ownership record's seed",
+        since,
+        at_most,
+        every,
         || {
             urls.iter()
-                .try_for_each(|url| database_as_released(url, brought.as_ref()))
+                .try_for_each(|url| seeds_database_as_released(url, brought))
         },
         seed,
     )
@@ -2451,6 +2496,74 @@ mod tests {
             );
             assert_eq!(done, Err(refused.to_string()));
             assert_eq!(seeded.get(), 1, "it was tried again: {refused}");
+        }
+    }
+
+    /// A read of a store's heads refused on a standby
+    /// (`meridian_changes::timeline::read_on_the_primary`) is made again
+    /// with its seed, as one cut off is: the wait before the next attempt
+    /// is for the primary.
+    #[test]
+    fn a_seeds_read_refused_on_a_standby_is_made_again() {
+        let read = Cell::new(0);
+        let done: Result<u32, String> = again_once_connected(
+            "the databases of bor's seed",
+            "the ownership record's seed",
+            Instant::now(),
+            AT_MOST,
+            EVERY,
+            || Ok(()),
+            || {
+                read.set(read.get() + 1);
+                match read.get() {
+                    1 => Err(format!(
+                        "bor's heads could not be read for the ownership record's seed: {}",
+                        meridian_changes::timeline::READ_ON_A_STANDBY
+                    )),
+                    _ => Ok(7),
+                }
+            },
+        );
+        assert_eq!(done, Ok(7));
+        assert_eq!(read.get(), 2, "the read was not made again");
+    }
+
+    /// A login the server refuses -- its password (28P01) or its name
+    /// (28000) -- is the server's answer to the seed's wait too, and fails
+    /// at once: waited for as a database restarting is, a wrong password on
+    /// the record's URL spent what was left of the migration's bound before
+    /// it was said.
+    #[test]
+    fn a_seeds_wait_fails_at_once_on_a_login_the_server_refuses() {
+        for (code, said) in [
+            (
+                "28P01",
+                "password authentication failed for user \"meridian_app\"",
+            ),
+            ("28000", "role \"meridian_app\" is not permitted to log in"),
+        ] {
+            let port = crate::reach::fakes::refusing(code, said);
+            let url = format!("postgres://meridian_app:wrong@127.0.0.1:{port}/m?sslmode=disable");
+            let began = Instant::now();
+            let done: Result<(), String> = super::seed_once_connected(
+                "the ownership record's database",
+                &[&url],
+                None,
+                began,
+                Duration::from_secs(8),
+                EVERY,
+                || panic!("a seed was made on a login the server refuses"),
+            );
+            let failed = done.expect_err("a login refused was seeded");
+            assert!(
+                failed.contains(said),
+                "it does not say the server's words: {failed}"
+            );
+            assert!(
+                began.elapsed() < Duration::from_secs(4),
+                "a login refused ({code}) was waited on for {:?}: {failed}",
+                began.elapsed()
+            );
         }
     }
 

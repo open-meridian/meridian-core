@@ -118,11 +118,24 @@ impl Attempt {
         &self,
         ask: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.asked_or_refused(ask).map_err(|failed| failed.said)
+    }
+
+    /// [`Attempt::asked`], its failure told apart where the server refused
+    /// the login ([`Unanswered::login_refused`]).
+    pub(crate) fn asked_or_refused<T>(
+        &self,
+        ask: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, String>,
+    ) -> Result<T, Unanswered> {
         let limit = self.bound();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|failed| format!("an attempt at a connection could not start: {failed}"))?;
+            .map_err(|failed| {
+                Unanswered::said(format!(
+                    "an attempt at a connection could not start: {failed}"
+                ))
+            })?;
         // The lookup of a name is the system's, on a thread the runtime
         // starts for it, and the runtime panics where the system refuses it
         // one: answered as not yet, like any other attempt that failed.
@@ -132,11 +145,11 @@ impl Attempt {
         // Not waited for: a lookup still out ends when the resolver gives up.
         runtime.shutdown_background();
         answer.unwrap_or_else(|_| {
-            Err(
+            Err(Unanswered::said(
                 "the attempt at a connection ended without an answer: it could not go on, as \
                  said above"
                     .into(),
-            )
+            ))
         })
     }
 
@@ -144,13 +157,18 @@ impl Attempt {
         &self,
         limit: Duration,
         ask: impl AsyncFnOnce(&tokio_postgres::Client) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<T, Unanswered> {
         let until = tokio::time::Instant::now() + limit;
         let connecting = self.config.connect(self.tls.clone());
         let (client, connection) = match tokio::time::timeout_at(until, connecting).await {
             Ok(Ok(made)) => made,
-            Ok(Err(failed)) => return Err(with_causes(&failed)),
-            Err(_) => return Err(gave_up(limit)),
+            Ok(Err(failed)) => {
+                return Err(Unanswered {
+                    said: with_causes(&failed),
+                    login_refused: login_refused(&failed),
+                })
+            }
+            Err(_) => return Err(Unanswered::said(gave_up(limit))),
         };
         let driven = tokio::spawn(connection);
         let answer = tokio::time::timeout_at(until, ask(&client))
@@ -165,7 +183,7 @@ impl Attempt {
         // listening for it.
         drop(client);
         let _ = tokio::time::timeout_at(until, driven).await;
-        answer
+        answer.map_err(Unanswered::said)
     }
 
     /// The blocking client, connected within [`Attempt::bound`], for a
@@ -189,6 +207,32 @@ impl Attempt {
         );
         within(self.bound(), move || config.connect(tls), said)
     }
+}
+
+/// Why an attempt had no answer, in words, and whether the server refused
+/// the login: its name or its password (SQLSTATE 28P01, 28000). That is
+/// the server's answer, and waiting changes nothing; any other failure of
+/// an attempt is one a database restarting gives.
+pub(crate) struct Unanswered {
+    pub(crate) said: String,
+    pub(crate) login_refused: bool,
+}
+
+impl Unanswered {
+    fn said(said: String) -> Self {
+        Self {
+            said,
+            login_refused: false,
+        }
+    }
+}
+
+/// Whether a connection failed of the server's refusal of its login.
+fn login_refused(failed: &tokio_postgres::Error) -> bool {
+    failed.code().is_some_and(|code| {
+        *code == tokio_postgres::error::SqlState::INVALID_PASSWORD
+            || *code == tokio_postgres::error::SqlState::INVALID_AUTHORIZATION_SPECIFICATION
+    })
 }
 
 fn gave_up(limit: Duration) -> String {
@@ -306,6 +350,13 @@ pub mod fakes {
     /// does: FATAL 57P03, "the database system is shutting down", and the
     /// connection closed.
     pub fn shutting_down() -> u16 {
+        refusing("57P03", "the database system is shutting down")
+    }
+
+    /// A server that refuses every session's start with FATAL `code`,
+    /// `said`, and the connection closed: 28P01 as one that refuses a
+    /// login's password does.
+    pub fn refusing(code: &'static str, said: &'static str) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -323,8 +374,8 @@ pub mod fakes {
                     if stream.read_exact(&mut rest).is_err() {
                         return;
                     }
-                    let fields = b"SFATAL\0VFATAL\0C57P03\0\
-                        Mthe database system is shutting down\0\0";
+                    let fields = format!("SFATAL\0VFATAL\0C{code}\0M{said}\0\0");
+                    let fields = fields.as_bytes();
                     let mut said = vec![b'E'];
                     said.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
                     said.extend_from_slice(fields);
