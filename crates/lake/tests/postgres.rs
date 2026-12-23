@@ -16786,6 +16786,9 @@ mod moves;
 #[path = "postgres/moved_in.rs"]
 mod moved_in;
 
+#[path = "postgres/moved_reads.rs"]
+mod moved_reads;
+
 #[path = "postgres/placing.rs"]
 mod placing;
 

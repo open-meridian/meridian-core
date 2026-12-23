@@ -35,7 +35,7 @@ use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
 use crate::postgres::{PostgresStore, Standing};
 use crate::row::{DataType, Observation};
-use crate::store::{shard_at, ShardStamp};
+use crate::store::{force_order, shard_at, ShardStamp};
 use crate::store::{
     Assessment, ClosedDayAmendment, Dropped, Query, Recorded, Removal, Result, Served, Stale,
     Store, StoreError, WantChange, WriteAheadBatch, WriteAheadPosition,
@@ -1155,7 +1155,7 @@ impl Spread {
         // A dataset read from several databases (step 3d): a key last
         // written before its range moved may be answered by the source's
         // database from the range's parent and by the target's once
-        // restated there -- the higher version is the latest.
+        // restated there -- the one in force is the latest.
         let spans = {
             let mut seen = std::collections::BTreeSet::new();
             runs.iter()
@@ -1174,7 +1174,7 @@ impl Spread {
                         row.meta().row_key.clone(),
                     );
                     match latest.get(&key) {
-                        Some(held) if held.meta().version >= row.meta().version => {}
+                        Some(held) if force_order(held) >= force_order(&row) => {}
                         _ => {
                             latest.insert(key, row);
                         }
