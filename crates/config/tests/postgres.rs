@@ -4120,6 +4120,8 @@ mod install_jobs;
 mod item_tokens;
 #[path = "postgres/owner_map.rs"]
 mod owner_map;
+#[path = "postgres/owner_map_scope.rs"]
+mod owner_map_scope;
 #[path = "postgres/ownership.rs"]
 mod ownership;
 #[path = "postgres/raise.rs"]

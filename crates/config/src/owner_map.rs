@@ -8,6 +8,11 @@
 //! What it may not see is refused before the record is read, so a refusal
 //! never says whether the item is there. Where the record does not answer,
 //! nor does this: UNAVAILABLE, to be asked again, never an empty map.
+//!
+//! What an asker may see and the map are read on one connection, in one
+//! snapshot, the whole inside [`ANSWERS_WITHIN`]. A position is of the scope
+//! it was answered in: what a dataset or a role gained since adds is before
+//! it, and is learned by a read from 0.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -15,13 +20,16 @@ use std::sync::Arc;
 use meridian_bus::bus_tables::Request;
 use meridian_bus::sender::{verified, Class, Verified};
 use meridian_bus::{refusal_status_retrying, refusal_with_status, Bus, RefusalStatus};
-use meridian_changes::owner_map::{self, Alone, Asked, NotRead, Page, BOOK, HEADROOM};
+use meridian_changes::owner_map::{self as record, Alone, Asked, NotRead, Page, BOOK, HEADROOM};
 use meridian_domain::v1::{
     OwnerMapChangedEvent, OwnerMapEntry, ReadOwnerMapReply, ReadOwnerMapRequest,
 };
 use prost::Message;
 
 use crate::store::{Snapshot, Store};
+
+mod whose;
+pub use whose::Whose;
 
 pub const READ_OWNER_MAP: &str = "platform.config.query.read-owner-map";
 
@@ -36,8 +44,9 @@ const EVERY_ASKERS: [&str; 2] = [meridian_changes::CONTROL, "kept-state"];
 /// How long an asker waits before it asks a silent record again.
 const ASK_AGAIN_SECONDS: u32 = 2;
 
-/// How long the record has to give a connection, inside the default deadline
-/// of the asker that waits ([`meridian_bus::constants`], 5 seconds).
+/// How long an answer has whole, its connection and every statement of it,
+/// inside the default deadline of the asker that waits
+/// ([`meridian_bus::constants`], 5 seconds).
 const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What a sender may see of the map.
@@ -60,11 +69,11 @@ fn routed_stores(sent: impl Fn(&Request) -> bool) -> BTreeSet<&'static str> {
         .collect()
 }
 
-/// What `sender` may see, as the configuration stands. One of the
+/// What `sender` may see, as `configuration` holds it. One of the
 /// deployment's own components sees each store its request rows name, every
 /// dataset of the lake, and any account it looks up; the conductor itself,
 /// the whole.
-fn scope(store: &dyn Store, sender: &Verified) -> Result<Scope, String> {
+fn scope(configuration: &Snapshot, sender: &Verified) -> Result<Scope, String> {
     let of = |stores| Scope {
         stores,
         datasets: None,
@@ -87,10 +96,7 @@ fn scope(store: &dyn Store, sender: &Verified) -> Result<Scope, String> {
             return Err(denied("the owner map is read by a sender the broker names"))
         }
     };
-    let snapshot = store
-        .snapshot_shared()
-        .map_err(|failed| silent(&failed.to_string()))?;
-    let Some(roles) = crate::archive::roles_of(&snapshot, instance) else {
+    let Some(roles) = crate::archive::roles_of(configuration, instance) else {
         return Err(denied(format!(
             "{instance} is no plugin of this deployment"
         )));
@@ -106,8 +112,8 @@ fn scope(store: &dyn Store, sender: &Verified) -> Result<Scope, String> {
                         .any(|who| *who == "sidecar" || roles.iter().any(|role| role == who))
             })
         }),
-        datasets: Some(datasets_of(&snapshot, instance)),
-        accounts: Some(accounts_of(&snapshot, instance)),
+        datasets: Some(datasets_of(configuration, instance)),
+        accounts: Some(accounts_of(configuration, instance)),
     })
 }
 
@@ -223,33 +229,40 @@ fn asked(
 }
 
 /// The answer to `request` from `sender`, inside `payload_most` bytes.
+// INTERIM(v32): a position says neither the generation nor the scope it was answered in, so an asker reads again from 0 where either may have changed, until bundle 32.1's cursor carries both
 pub fn answered(
     store: &dyn Store,
     sender: &Verified,
     request: &ReadOwnerMapRequest,
     payload_most: usize,
 ) -> Result<ReadOwnerMapReply, String> {
-    store
-        .answers_within(ANSWERS_WITHIN)
-        .map_err(|failed| silent(&meridian_changes::seat::silent(&failed.to_string())))?;
-    let asked = asked(request, scope(store, sender)?, payload_most)?;
+    let whose = Whose {
+        plugin: match sender {
+            Verified::Sender(sender) if sender.class != Class::Component => Some(&sender.name),
+            _ => None,
+        },
+        account: &request.account_id,
+    };
     let Page {
         entries,
         position,
         shapes,
-    } = store.owner_map(&asked).map_err(|failed| match failed {
-        NotRead::TooMany { .. } => {
-            refusal_with_status(RefusalStatus::FailedPrecondition, &[], failed)
-        }
-        NotRead::Silent(_) | NotRead::NotRaised | NotRead::NotSeeded(_) => {
-            silent(&failed.to_string())
-        }
+    } = store.owner_map(whose, ANSWERS_WITHIN, &|configuration| {
+        asked(request, scope(configuration, sender)?, payload_most)
     })?;
     Ok(ReadOwnerMapReply {
         entries,
         map_position: position,
         shapes,
     })
+}
+
+/// The refusal an asker is given where the map was not read.
+pub(crate) fn unread(why: NotRead) -> String {
+    match why {
+        NotRead::TooMany { .. } => refusal_with_status(RefusalStatus::FailedPrecondition, &[], why),
+        NotRead::Silent(_) | NotRead::NotRaised | NotRead::NotSeeded(_) => silent(&why.to_string()),
+    }
 }
 
 struct Serving {
@@ -311,7 +324,7 @@ pub fn spawn_tail(url: String, bus: Arc<Bus>) -> std::thread::JoinHandle<()> {
         .into_iter()
         .map(String::from)
         .collect();
-    owner_map::Tail::spawn(url, stores, move |entry| publish(&bus, entry))
+    record::Tail::spawn(url, stores, move |entry| publish(&bus, entry))
 }
 
 fn publish(bus: &Bus, entry: &OwnerMapEntry) -> Result<(), String> {

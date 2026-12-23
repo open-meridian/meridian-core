@@ -6,15 +6,18 @@
 use super::assignment::item;
 use super::ownership::{client, raise, seed, take};
 use super::*;
-use meridian_bus::sender::Verified;
+use meridian_bus::sender::{Class, Sender, Verified};
 use meridian_changes::assignment::{self, Change, Moved, Mover};
 use meridian_changes::owner_map::{read, Asked, NotRead, Page};
 use meridian_changes::scratch::answered_here;
 use meridian_changes::token::Token;
 use meridian_config::owner_map::{answered, changed_subject, spawn_tail};
+use meridian_config::shared::Shared;
 use meridian_domain::v1::{
-    OwnerMapChangedEvent, OwnerMapEntry, OwnerMapEntryState, ReadOwnerMapRequest, StoreShape,
+    DatasetEntitlement, OwnerMapChangedEvent, OwnerMapEntry, OwnerMapEntryState,
+    ReadOwnerMapRequest, StoreShape,
 };
+use meridian_pb::v1::{Catalogue, DatasetDeclaration};
 use prost::Message;
 use std::time::{Duration, Instant};
 
@@ -22,7 +25,7 @@ use std::time::{Duration, Instant};
 /// and the lake at one, with its control partition and two datasets, one
 /// split in two; every seed passed, on the control database the record's
 /// generation was raised for.
-fn mapped(tag: &str) -> (Scratch, PostgresStore, postgres::Client) {
+pub(super) fn mapped(tag: &str) -> (Scratch, PostgresStore, postgres::Client) {
     let (url, store) = store_at(tag);
     let mut record = client(&url);
     seed(&mut record, "bor", 2, 0, 4).unwrap();
@@ -606,6 +609,46 @@ fn one_listing_of_1608_ranges_is_one_answer_inside_the_deadline() {
     );
 }
 
+pub(super) fn plugin(name: &str) -> Verified {
+    Verified::Sender(Sender {
+        name: name.into(),
+        class: Class::Plugin,
+    })
+}
+
+/// `feed-1`, which declares the two datasets the record of [`mapped`] holds,
+/// and `signal-1`, entitled to neither.
+fn feed_and_signal(store: &dyn Store) {
+    for (instance, role) in [("feed-1", "data"), ("signal-1", "signal")] {
+        store
+            .record_plugin(&KnownPlugin {
+                plugin_instance_id: instance.into(),
+                roles: vec![role.into()],
+                last_reported_at_ns: 0,
+            })
+            .unwrap();
+    }
+    let declared = |key: &str| DatasetDeclaration {
+        key: key.into(),
+        ..Default::default()
+    };
+    let catalogue = Catalogue {
+        datasets: vec![declared("daily"), declared("minute")],
+    };
+    store.record_catalogue("feed-1", &catalogue, 0).unwrap();
+}
+
+fn entitled(store: &dyn Store, allowed: bool) {
+    store
+        .set_dataset_entitlement(&DatasetEntitlement {
+            dataset: "feed-1:minute".into(),
+            instance_id: "signal-1".into(),
+            allowed,
+            ..Default::default()
+        })
+        .unwrap();
+}
+
 /// Five changes more in the record, for [`gone_back_and_raised`] to lose
 /// some of.
 fn changed_five_times(record: &mut postgres::Client) {
@@ -708,4 +751,86 @@ fn a_timeline_the_generation_was_not_raised_for_is_answered_no_token() {
     assert_eq!(asks(&store, Default::default()).unwrap().len(), 8);
     let first = told(&mut heard, Duration::from_secs(10)).expect("told once it was raised");
     assert_eq!(first.generation, 5000);
+}
+
+/// What a plugin may see is read with the map, in its snapshot: an
+/// entitlement another member committed a moment before is in the next
+/// answer, though this member's shared configuration was read before it.
+#[test]
+fn a_plugins_scope_is_read_with_the_map_and_never_from_a_shared_snapshot() {
+    let (url, store, _record) = mapped("map_scope");
+    feed_and_signal(&store);
+    let member =
+        |size| Shared::new(Arc::new(PostgresStore::connect(&url, size).unwrap()) as Arc<dyn Store>);
+    let (standby, active) = (member(2), member(2));
+    let seen = |request: ReadOwnerMapRequest| {
+        standby.snapshot_shared().unwrap();
+        move |standby: &Shared| {
+            answered(standby, &plugin("signal-1"), &request, 1024 * 1024)
+                .map(|reply| reply.entries.len())
+        }
+    };
+    let listing = seen(Default::default());
+    assert_eq!(listing(&standby), Ok(1), "the control partition alone");
+    entitled(&active, true);
+    assert_eq!(listing(&standby), Ok(2), "entitled, and listed at once");
+    let alone = seen(ReadOwnerMapRequest {
+        store: "lake".into(),
+        item: "feed-1:minute".into(),
+        ..Default::default()
+    });
+    assert_eq!(alone(&standby), Ok(1));
+    entitled(&active, false);
+    let refused = alone(&standby).unwrap_err();
+    assert!(refused.contains("permission-denied"), "{refused}");
+}
+
+/// Nothing in an answer waits past its bound: not the configuration a
+/// plugin's scope is read from, and not the record. Each held locked, an
+/// asker is told the record is silent inside its own deadline.
+#[test]
+fn a_locked_table_is_unavailable_inside_the_askers_deadline() {
+    let (url, store, _record) = mapped("map_locked");
+    feed_and_signal(&store);
+    let store: Arc<dyn Store> = Arc::new(Shared::new(Arc::new(store)));
+    for table in [
+        "config_known_plugin",
+        "ownership_shape",
+        "ownership_assignment",
+    ] {
+        let mut holder = client(&url);
+        let mut held = holder.transaction().unwrap();
+        held.batch_execute(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+            .unwrap();
+        let (tell, answer) = std::sync::mpsc::channel();
+        let asker = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let asked_at = Instant::now();
+            let said = answered(
+                asker.as_ref(),
+                &plugin("signal-1"),
+                &ReadOwnerMapRequest::default(),
+                1024 * 1024,
+            );
+            let _ = tell.send((said, asked_at.elapsed()));
+        });
+        let said = answer.recv_timeout(meridian_bus::constants::REQUEST_DEADLINE_DEFAULT_SECONDS);
+        drop(held);
+        let (said, took) = said.unwrap_or_else(|_| panic!("{table} locked: no answer"));
+        let refused = said.unwrap_err();
+        assert!(refused.contains("unavailable"), "{table}: {refused}");
+        // The mark the bus answers a component's own load by, in its place.
+        assert!(
+            !refused.contains(meridian_bus::CANCELLED_QUERY),
+            "{table}: {refused}"
+        );
+        assert!(took < Duration::from_secs(3), "{table}: {took:?}");
+    }
+    let reply = answered(
+        store.as_ref(),
+        &plugin("signal-1"),
+        &ReadOwnerMapRequest::default(),
+        1024 * 1024,
+    );
+    assert_eq!(reply.unwrap().entries.len(), 1, "and answers after");
 }

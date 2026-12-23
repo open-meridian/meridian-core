@@ -72,7 +72,11 @@ fn one(store: &str, item: &str, account: &str) -> ReadOwnerMapRequest {
 
 /// What the record would be asked for `request`, or the refusal.
 fn put(store: &MemoryStore, who: &str, request: &ReadOwnerMapRequest) -> Result<Asked, String> {
-    asked(request, scope(store, &plugin(who))?, MIB)
+    asked(
+        request,
+        scope(&store.snapshot().unwrap(), &plugin(who))?,
+        MIB,
+    )
 }
 
 /// M5 5.1: "the read is limited to what the sender may see". A dataset a
@@ -140,7 +144,12 @@ fn a_component_sees_the_stores_its_request_rows_name() {
     let store = deployment();
     let listing = one("", "", "");
     let held = |sender: &Verified| {
-        let whole = asked(&listing, scope(&store, sender).unwrap(), MIB).unwrap();
+        let whole = asked(
+            &listing,
+            scope(&store.snapshot().unwrap(), sender).unwrap(),
+            MIB,
+        )
+        .unwrap();
         assert_eq!((whole.datasets, whole.alone), (None, None));
         whole.stores
     };
@@ -149,7 +158,13 @@ fn a_component_sees_the_stores_its_request_rows_name() {
     assert_eq!(held(&component("dashboard-1")), ["bor", "lake"]);
     assert_eq!(held(&Verified::Here), ["bor", "lake"]);
 
-    let ask = |who: &str, request| asked(&request, scope(&store, &component(who))?, MIB);
+    let ask = |who: &str, request| {
+        asked(
+            &request,
+            scope(&store.snapshot().unwrap(), &component(who))?,
+            MIB,
+        )
+    };
     let refused = ask("analytics", one("bor", "P0", "")).unwrap_err();
     assert!(refused.contains("permission-denied"), "{refused}");
     let refused = ask("analytics", one("bor", "", "ACC-1")).unwrap_err();
@@ -173,7 +188,7 @@ fn what_no_role_of_the_sender_names_is_refused() {
         let refused = refused.unwrap_err();
         assert!(refused.contains("permission-denied"), "{refused}");
     }
-    let unnamed = scope(&store, &Verified::Unnamed).unwrap_err();
+    let unnamed = scope(&store.snapshot().unwrap(), &Verified::Unnamed).unwrap_err();
     assert!(unnamed.contains("permission-denied"), "{unnamed}");
 }
 

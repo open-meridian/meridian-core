@@ -13,6 +13,8 @@
 //! since gone back, and is answered from the first. A control database the
 //! generation was not raised for answers nothing (M2 6.4).
 
+use std::time::{Duration, Instant};
+
 use meridian_bus::routing::{readers, writer};
 use meridian_domain::v1::{OwnerMapEntry, OwnerMapEntryState, StoreShape};
 use prost::Message;
@@ -136,10 +138,65 @@ impl std::fmt::Display for NotRead {
     }
 }
 
+/// When an answer is given up: each of its statements is given what is left
+/// until then. None for a reader nobody waits on, whose session's own
+/// timeout bounds each.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Deadline(Option<Instant>);
+
+impl Deadline {
+    pub fn within(bound: Duration) -> Self {
+        Self(Some(Instant::now() + bound))
+    }
+
+    /// Give `tx`'s next statement what is left, and refuse where nothing is.
+    pub fn bounds(self, tx: &mut crate::transaction::Tx<'_>) -> Result<(), NotRead> {
+        let Some(by) = self.0 else {
+            return Ok(());
+        };
+        let left = by.saturating_duration_since(Instant::now()).as_millis();
+        if left == 0 {
+            return Err(NotRead::Silent(crate::seat::silent(
+                "its answer took longer than its asker waits",
+            )));
+        }
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {left}"))
+            .map_err(silent)
+    }
+}
+
 /// The map's entries `asked` for, with the shapes and the position.
 pub fn read(client: &mut postgres::Client, asked: &Asked) -> Result<Page, NotRead> {
-    let (shapes, watermark, rows) =
-        crate::transaction::read(client, silent, |tx| read_in(tx, asked))?;
+    let by = Deadline::default();
+    read_as(client, by, |unread| unread, |_| Ok(asked.clone()))
+}
+
+/// As [`read`], `by` its deadline, for what `asks` says is asked: from what
+/// it reads in the same snapshot, each of its statements bounded by the same
+/// deadline, or a refusal of its own.
+pub fn read_as<E>(
+    client: &mut postgres::Client,
+    by: Deadline,
+    refused: impl Fn(NotRead) -> E,
+    asks: impl FnOnce(&mut crate::transaction::Tx<'_>) -> Result<Asked, E>,
+) -> Result<Page, E> {
+    let (read, bytes_most) = crate::transaction::read(
+        client,
+        |failed| refused(silent(failed)),
+        |tx| {
+            let asked = asks(tx)?;
+            let read = read_in(tx, &asked, by).map_err(&refused)?;
+            Ok((read, asked.bytes_most))
+        },
+    )?;
+    paged(read, bytes_most).map_err(refused)
+}
+
+/// What the two calls answered: each store's shape, the record's newest
+/// change, and the items' rows.
+type Read = (Vec<StoreShape>, u64, Vec<postgres::Row>);
+
+fn paged((shapes, watermark, rows): Read, bytes_most: usize) -> Result<Page, NotRead> {
     let (mut total, mut together) = (0, 0);
     let mut entries = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -149,7 +206,7 @@ pub fn read(client: &mut postgres::Client, asked: &Asked) -> Result<Page, NotRea
         }
         entries.push(entry(row).map_err(silent)?);
     }
-    let (entries, position) = cut(entries, total, together, watermark, asked.bytes_most)?;
+    let (entries, position) = cut(entries, total, together, watermark, bytes_most)?;
     Ok(Page {
         entries,
         position,
@@ -158,19 +215,31 @@ pub fn read(client: &mut postgres::Client, asked: &Asked) -> Result<Page, NotRea
 }
 
 fn silent(failed: postgres::Error) -> NotRead {
-    NotRead::Silent(crate::seat::silent_where_cancelled(format!(
-        "the read of the owner map (SELECT ownership_map_items): {}",
-        said(&failed)
-    )))
+    unread("SELECT ownership_map_items", &failed)
+}
+
+/// `statement`, of an answer's transaction, `failed`. One cancelled ran past
+/// what was left of the answer's bound: the record's silence, in words of
+/// its own, and never the mark the bus answers a component's load by.
+pub fn unread(statement: &str, failed: &postgres::Error) -> NotRead {
+    let said = said(failed);
+    NotRead::Silent(if said.contains(crate::serving::CANCELLED) {
+        crate::seat::silent(&format!(
+            "the read of the owner map ({statement}) did not end while its asker waits"
+        ))
+    } else {
+        format!("the read of the owner map ({statement}): {said}")
+    })
 }
 
 /// The two calls, in the one snapshot `tx` reads, on a control database the
-/// record's generation was raised for: each store's shape, the record's
-/// newest change, and the items' rows.
+/// record's generation was raised for.
 fn read_in(
     tx: &mut crate::transaction::Tx<'_>,
     asked: &Asked,
-) -> Result<(Vec<StoreShape>, u64, Vec<postgres::Row>), NotRead> {
+    by: Deadline,
+) -> Result<Read, NotRead> {
+    by.bounds(tx)?;
     let raised = tx
         .query_one("SELECT ownership_identity_answered()", &[])
         .and_then(|row| row.try_get::<_, Option<bool>>(0))
@@ -178,6 +247,7 @@ fn read_in(
     if raised != Some(true) {
         return Err(NotRead::NotRaised);
     }
+    by.bounds(tx)?;
     let mut shapes = Vec::new();
     let mut watermark = 0;
     for row in tx
@@ -202,6 +272,7 @@ fn read_in(
         Some(Alone::Item(item)) => (Some(item), None),
         Some(Alone::Account(account)) => (None, Some(account)),
     };
+    by.bounds(tx)?;
     let rows = tx
         .query(
             "SELECT store, item, writer_group, state, target_group, generation, epoch,

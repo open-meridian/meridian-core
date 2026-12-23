@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use meridian_changes::owner_map::{Asked, NotRead, Page};
 use meridian_domain::v1::DatasetEntitlement;
 use meridian_domain::v1::VenueCatalogue;
 use meridian_domain::v1::{
@@ -858,23 +859,23 @@ pub trait Store: crate::install_jobs::InstallJobs + Send + Sync {
         at_ns: i64,
     ) -> Result<bool>;
 
-    /// Whether the store answers within `bound`: asked before a read whose
-    /// asker waits only seconds, which a pool with no connection to give
-    /// would hold for longer than that. One in memory always does.
-    fn answers_within(&self, _bound: std::time::Duration) -> Result<()> {
-        Ok(())
-    }
-
-    /// The owner map from the record (M5 5.1), a store that keeps none
-    /// silent: never an empty map.
+    /// The owner map from the record (M5 5.1), answered or refused `within`
+    /// its bound whole: what `asks` makes of the configuration that says what
+    /// `whose` asker may see, read with the map on one connection and in one
+    /// snapshot. A store that keeps no record is silent: never an empty map.
     fn owner_map(
         &self,
-        _asked: &meridian_changes::owner_map::Asked,
-    ) -> std::result::Result<meridian_changes::owner_map::Page, meridian_changes::owner_map::NotRead>
-    {
-        Err(meridian_changes::owner_map::NotRead::Silent(
+        _whose: crate::owner_map::Whose<'_>,
+        _within: std::time::Duration,
+        asks: &dyn Fn(&Snapshot) -> std::result::Result<Asked, String>,
+    ) -> std::result::Result<Page, String> {
+        let snapshot = self
+            .snapshot_shared()
+            .map_err(|failed| crate::owner_map::unread(NotRead::Silent(failed.to_string())))?;
+        asks(&snapshot)?;
+        Err(crate::owner_map::unread(NotRead::Silent(
             "this store keeps no ownership record".into(),
-        ))
+        )))
     }
 
     /// Every change recorded for one access group and the permissions to it,

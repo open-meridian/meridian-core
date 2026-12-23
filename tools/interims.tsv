@@ -40,6 +40,7 @@ v32	crates/conductor-bin/src/parity.rs	QualityAssessment.assessed_by_instance_id
 v32	crates/conductor-bin/src/parity.rs	RecordRestoreResumed is the control group's, a closure the book gains at v32 item 11 (restore)
 v32	crates/conductor-bin/src/parity.rs	ReportEventGroupRequest.publisher_instance_id, security gap to v32.3
 v32	crates/conductor-bin/src/parity.rs	the kept-state requests route by the sender instance, a closure the lake gains at v32 item 7 (kept state)
+v32	crates/config/src/owner_map.rs	a position says neither the generation nor the scope it was answered in, so an asker reads again from 0 where either may have changed, until bundle 32.1's cursor carries both
 v32	crates/config/src/service.rs	replaced by v32.8's conductor check, with
 v32	crates/config/src/service.rs	v32.8's conductor check, with delegation, replaces it.
 v32	crates/config/tests/postgres/owner_map.rs	held out until bundle 32.1's cursor lets an answer be cut inside a change

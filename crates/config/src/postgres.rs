@@ -11,6 +11,8 @@
 //! concurrent pair cannot both pass the check. Permissions change rarely, and
 //! a queue of two is a small price for never having no administrator.
 
+use meridian_changes::owner_map::{read_as, Asked, Deadline, NotRead, Page};
+use meridian_changes::seat::silent;
 use meridian_changes::transaction;
 use r2d2_postgres::PostgresConnectionManager;
 
@@ -28,6 +30,7 @@ use crate::groups::{
     user_group_change, GroupChangeKind, GroupChangeRecord, GroupKind,
 };
 use crate::migrations;
+use crate::owner_map::unread;
 
 mod install_jobs;
 use crate::store::{
@@ -1407,27 +1410,23 @@ impl Store for PostgresStore {
             .collect()
     }
 
-    fn answers_within(&self, bound: std::time::Duration) -> Result<()> {
-        self.pool
-            .get_timeout(bound)
-            .map(|_| ())
-            .map_err(unavailable)
-    }
-
     /// On a connection of the pool's as it is: a read of the record, which a
     /// standby answers too, never the way a commit's connection is taken,
     /// which may raise this store's epoch on a new database timeline.
     fn owner_map(
         &self,
-        asked: &meridian_changes::owner_map::Asked,
-    ) -> std::result::Result<meridian_changes::owner_map::Page, meridian_changes::owner_map::NotRead>
-    {
-        let mut conn = self.pool.get().map_err(|failed| {
-            meridian_changes::owner_map::NotRead::Silent(meridian_changes::seat::silent(
-                &failed.to_string(),
-            ))
-        })?;
-        meridian_changes::owner_map::read(&mut conn, asked)
+        whose: crate::owner_map::Whose<'_>,
+        within: std::time::Duration,
+        asks: &dyn Fn(&Snapshot) -> std::result::Result<Asked, String>,
+    ) -> std::result::Result<Page, String> {
+        let by = Deadline::within(within);
+        let mut conn = self
+            .pool
+            .get_timeout(within)
+            .map_err(|failed| unread(NotRead::Silent(silent(&failed.to_string()))))?;
+        read_as(&mut conn, by, unread, |tx| {
+            asks(&whose.configuration(tx, by).map_err(unread)?)
+        })
     }
 
     fn access_changes(&self, access_group_id: &str) -> Result<Vec<AccessChangeRecord>> {
