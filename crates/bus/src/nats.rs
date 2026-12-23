@@ -559,6 +559,14 @@ async fn answered(
 }
 
 impl Backend for NatsBackend {
+    /// As the broker says it; its default where it states none.
+    fn payload_most(&self) -> usize {
+        match self.client.server_info().max_payload {
+            0 => 1024 * 1024,
+            most => most,
+        }
+    }
+
     /// Publish, without waiting for the broker.
     ///
     /// The sequence returned is this publisher's own count for the topic, not
