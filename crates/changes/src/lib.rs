@@ -724,11 +724,22 @@ impl Fence {
     /// database the record answered then.
     pub fn awaiting(&self, group: u32) -> TookOver {
         let held = self.held().clone();
-        let mut by = held.awaiting.unwrap_or_else(|| TookOver {
+        let by = held.awaiting.unwrap_or_else(|| TookOver {
             member: member().to_string(),
             token: Some(held.token),
             ..TookOver::unnamed(groups::ASSIGNED)
         });
+        self.with_learnt(by, group)
+    }
+
+    /// The take `by`, of `group`'s seat, with its items as this writer holds
+    /// them now: one learnt since the record answered it ([`Fence::learn`])
+    /// at the token and the database the record answered then. A takeover
+    /// with no token names no items, and none is added.
+    pub fn with_learnt(&self, mut by: TookOver, group: u32) -> TookOver {
+        if by.token.is_none() {
+            return by;
+        }
         let items = self.items().clone();
         let placed = self.placed();
         for (item, token) in items {

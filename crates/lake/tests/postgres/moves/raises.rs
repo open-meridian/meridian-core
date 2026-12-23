@@ -408,3 +408,45 @@ fn a_range_short_of_its_close_stays_held_once_every_database_is_taken() {
 fn a_range_short_of_its_close_stays_held_once_its_silent_database_is_raised() {
     short_of_its_close_stays_held("lake-raise-test-short-silent", true);
 }
+
+/// Group 1's seat taken in the record, then a range switched into its group
+/// above that take and opened there, before the take is raised.
+fn opened_above(tag: &str) -> (Across, String, meridian_changes::TookOver, Scratch) {
+    let (a, record, partition, _) = moved_across_then(tag, |_, _, _| {});
+    sweep(&a, &record);
+    let by = take_items_of(&record, 1, "lake-1");
+    let mover = a
+        .mover()
+        .through_record(opener(&record), taken_by(&record, "lake-0-later"));
+    for group in [0, 1] {
+        assert!(mover.begin(&partition));
+        let ran = mover.run(&partition, group, &Asked::default());
+        assert!(matches!(ran, Ok(Ended::Moved(_))), "to {group}: {ran:?}");
+    }
+    let (group, epoch, generation, state) = range_row(&a.urls[1], &partition);
+    assert_eq!((group, state.as_str()), (1, "open"));
+    assert!((generation, epoch) > stored(&by), "opened above the take");
+    let seated = assignment::Mover {
+        holder: by.member.clone(),
+        seat: by.token.expect("a token"),
+    };
+    for store in &a.ones {
+        let seated = seated.clone();
+        store.places_through_record(opener(&record), Arc::new(move || Some(seated.clone())));
+    }
+    (a, partition, by, record)
+}
+
+/// M2 7.1 beside 4.1 step 2: a range switched into a group and opened
+/// between that group's take in the record and its raise is learnt from the
+/// record before the raise, and keeps its token. Before, its row, above the
+/// take's, refused the raise as a newer writer's.
+#[test]
+fn a_range_opened_above_a_take_before_its_raise_is_learnt_and_raised_past() {
+    let (a, partition, by, _record) = opened_above("lake_raise_above");
+    let was = range_row(&a.urls[1], &partition);
+    a.ones[1].take_over(&by).expect("its own take raised");
+    assert_eq!(raised_by(&a.urls[1], "lake-1"), (stored(&by), 1));
+    assert_eq!(range_row(&a.urls[1], &partition), was, "as it was opened");
+    written(&*a.ones[1], &partition, "after").expect("written");
+}

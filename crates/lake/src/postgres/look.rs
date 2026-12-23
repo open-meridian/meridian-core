@@ -348,9 +348,10 @@ impl PostgresStore {
     /// Learn, from the record, each open head this group owns here above
     /// the token held for it (M2 7.1: the refreshed map is the learn): one
     /// a move opened in this database since the take, before the writer
-    /// raises its other heads here. One that is not this writer's to learn
-    /// stays unlearnt, and refuses the raise as another's.
-    fn learn_above(&self, conn: &mut Connection) -> Result<()> {
+    /// raises its other heads here, at a look or at the take itself. One
+    /// that is not this writer's to learn stays unlearnt, and refuses the
+    /// raise as another's.
+    pub(super) fn learn_above(&self, conn: &mut Connection) -> Result<()> {
         let heads = conn
             .query(
                 "SELECT dataset, writer_group, generation, epoch FROM lake_partition

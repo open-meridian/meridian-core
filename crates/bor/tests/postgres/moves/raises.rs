@@ -364,6 +364,44 @@ fn a_seat_taken_again_for_one_database_is_raised_in_the_other_before_a_commit_th
     );
 }
 
+/// M2 7.1 beside 4.1 step 2: a partition switched into a group and opened
+/// between that group's take in the record and its raise is learnt from the
+/// record before the raise, and keeps its token. Before, its head, above
+/// the take's, refused the raise as a newer writer's.
+#[test]
+fn a_partition_opened_above_a_take_before_its_raise_is_learnt_and_raised_past() {
+    let (url, stores, record) = seated_book("bor_raise_above");
+    let moved = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &moved, 8);
+    super::super::seats::act_once(stores[0].as_ref(), &account).expect("written");
+    let by = super::super::moved_in::take_of(&record, 1, "bor-1");
+    let ran = mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    )
+    .run(&moved, 1, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let store = |held| {
+        let store = PostgresStore::connect(&url, 4)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap())
+            .with_partitions(8);
+        store.places_through_record(super::super::placing::opener(&record), held);
+        store
+    };
+    let held = super::super::placing::held_now(&record, 1, 2);
+    store(Arc::clone(&held))
+        .open_from_record(&moved)
+        .expect("opened")
+        .expect("under the switch's token");
+    let store = store(held);
+    store.take_over(&by).expect("its own take raised");
+    assert_eq!(raised_by(&url, "bor-1"), (stored(&by), 1));
+    super::super::seats::act_once(&store, &account).expect("written");
+}
+
 /// M2 4.2 step 5 beside 4.1 step 2: a partition behind its last close is
 /// held unserved, and named so, by the take of its own database, and stays
 /// held once the take over every database ends -- `silent` first, where its
