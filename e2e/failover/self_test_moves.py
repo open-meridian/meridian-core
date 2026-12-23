@@ -1027,6 +1027,32 @@ class Moved:
         return [what for ok, what in self.said.said if not ok]
 
 
+class ALakeRangeIsNamedTheRecordsGroup(unittest.TestCase):
+    """PR CI 51017592445, ha-2: the lake's row named drive-data:drive group
+    1, by its members' count, while the ownership record placed it at group
+    0; nothing read the two against each other."""
+
+    RECORDED = {"drive-data:drive": 0, "drive-flood:drive": 0, "coinbase-1:trades": 1}
+
+    def test_rows_that_name_the_records_groups_differ_nowhere(self):
+        rows = [(0, "drive-data:drive", 0), (0, "drive-flood:drive", 0), (1, "coinbase-1:trades", 1)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows), [])
+
+    def test_a_row_naming_another_group_than_the_records_is_said_by_name(self):
+        rows = [(0, "drive-data:drive", 1), (0, "drive-flood:drive", 0)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows),
+                         ["drive-data:drive in database 0: its row names writer group 1, the record's 0"])
+
+    def test_a_splits_child_is_held_to_its_datasets_row(self):
+        rows = [(1, "drive-data:drive/8000-ffff", 1), (0, "drive-data:drive/0000-7fff", 0)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows),
+                         ["drive-data:drive/8000-ffff in database 1: its row names writer group 1, the record's 0"])
+
+    def test_a_row_not_named_yet_and_a_range_the_record_holds_no_row_of_are_left_out(self):
+        rows = [(0, "drive-data:drive", None), (0, "kraken-1:trades", 1)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows), [])
+
+
 class TheRebalanceClassMovesTheDriversDatasetWhole(unittest.TestCase):
     """A split's child has no row in the ownership record, so its move is
     refused by name (PR CI 50963125803, ha-2 and tolerant: "the ownership

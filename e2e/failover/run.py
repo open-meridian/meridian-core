@@ -8518,8 +8518,47 @@ def rebalance(s):
         moves(s, dash)
     finally:
         dash.close()
+    lake_named_as_recorded(s)
     print("R: rebalance held", flush=True)
     figure("rebalance: the class, start to end", took_s=round(time.time() - began))
+
+
+def lake_groups_differ(recorded, rows):
+    """Each open lake range whose row names another writer group than the
+    ownership record's row for it, said by name: `recorded` the record's
+    `{item: writer group}`, `rows` each open row as `(database, range, the
+    group it names)`. A split's child, which the record holds no row of, is
+    held to its dataset's row. Left out: a row that names no group yet (named
+    at group 0's next start, by the record's row) and a range the record
+    holds no row of."""
+    differ = []
+    for database, name, group in rows:
+        held = recorded.get(name, recorded.get(name.split("/")[0]))
+        if group is not None and held is not None and group != held:
+            differ.append(f"{name} in database {database}: its row names writer group {group}, the record's {held}")
+    return differ
+
+
+def lake_named_as_recorded(s):
+    """At the rebalance class's end, every open lake range's `writer_group`
+    is its ownership record row's, in each of the lake's databases (PR CI
+    51017592445, ha-2: the lake named drive-data:drive group 1 by its
+    members' count while the record placed it at group 0, and a move to
+    group 0 then went by no intent)."""
+    if psql("select to_regclass('ownership_assignment') is not null") != "t":
+        return
+    recorded = {item: int(group) for item, group in (
+        line.rsplit("|", 1) for line in psql(
+            "select item || '|' || writer_group from ownership_assignment where store = 'lake'").splitlines() if line)}
+    rows = []
+    for d, pod in store_databases("lake"):
+        said = psql("select dataset || '|' || coalesce(writer_group::text, '') from lake_partition "
+                    f"where closed_at is null and state <> '{LET_GO}'", pod=pod)
+        rows += [(d, name, int(group) if group else None) for name, group in (
+            line.rsplit("|", 1) for line in said.splitlines() if line)]
+    differ = lake_groups_differ(recorded, rows)
+    s.check(not differ, "rebalance: each open lake range's row names the ownership record's writer group for it "
+            f"({'; '.join(differ) or f'{len(rows)} rows, {len(recorded)} in the record'})")
 
 
 def moves(s, dash):
