@@ -48,6 +48,8 @@ type Assigned = std::sync::RwLock<View>;
 struct View {
     by_partition: std::collections::HashMap<String, u32>,
     ranges: std::collections::HashMap<String, std::collections::BTreeSet<String>>,
+    /// The token each partition was last read under, where one was read.
+    tokens: std::collections::HashMap<String, crate::token::Token>,
     /// How many times each lake dataset's ranges (or the dataset itself)
     /// changed group in this view: what a cache of its rows is kept by.
     changed: std::collections::HashMap<String, u64>,
@@ -195,6 +197,27 @@ impl Groups {
         let dataset = dataset_of_range(partition).unwrap_or(partition).to_string();
         let mut assigned = assigned.write().expect("assignments poisoned");
         *assigned.changed.entry(dataset).or_default() += 1;
+    }
+
+    /// The token `partition` was last read under: what a read is routed by
+    /// (M2 section 5, rule 2). None where this member has read none.
+    pub fn token(&self, partition: &str) -> Option<crate::token::Token> {
+        let assigned = self.assigned?.read().expect("assignments poisoned");
+        assigned.tokens.get(partition).copied()
+    }
+
+    /// `partition`'s token as just read, or none: held until the next look,
+    /// a writer group assigned meanwhile included, so a read routed by what
+    /// is held from before finds another at the head and reads again.
+    pub fn hold_token(&self, partition: &str, token: Option<crate::token::Token>) {
+        let Some(assigned) = self.assigned else {
+            return;
+        };
+        let mut assigned = assigned.write().expect("assignments poisoned");
+        match token {
+            Some(token) => assigned.tokens.insert(partition.to_string(), token),
+            None => assigned.tokens.remove(partition),
+        };
     }
 
     /// `partition`'s `writer_group` as just read: `group`, or none (the

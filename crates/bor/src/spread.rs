@@ -21,6 +21,8 @@
 //! With one database, the default, the book uses its one store as it always
 //! has, and none of this is built.
 
+mod shares;
+
 use std::sync::Arc;
 
 use meridian_changes::groups::Groups;
@@ -494,78 +496,6 @@ impl Spread {
             .find_map(|store| store.placement_held(account_id)))
     }
 
-    /// Each database's partitions, those it writes: each partition at the
-    /// database [`Self::of`] names, `control` at database 0.
-    fn written(&self) -> Vec<Vec<String>> {
-        let mut written: Vec<Vec<String>> = vec![Vec::new(); self.stores.len()];
-        let partitions = (0..self.partition_count())
-            .map(crate::store::partition_named)
-            .chain([crate::store::CONTROL_PARTITION.to_string()]);
-        for partition in partitions {
-            written[self.of(&partition) as usize].push(partition);
-        }
-        written
-    }
-
-    /// Each database's share of a read of every account: the accounts of
-    /// the partitions it writes (the review's C5), and an account between
-    /// its move's close and its open -- its source's row naming a partition
-    /// another database writes, which holds no row of it yet -- answered at
-    /// its source and left out at its target (m9): never missed while its
-    /// target holds nothing of it, and never read twice, an open made
-    /// between this look and the target's read included.
-    fn shares(&self) -> Result<Vec<crate::postgres::Share>> {
-        let written = self.written();
-        let mut shares: Vec<crate::postgres::Share> = written
-            .iter()
-            .map(|partitions| crate::postgres::Share {
-                partitions: partitions.clone(),
-                ..Default::default()
-            })
-            .collect();
-        if self.stores.len() == 1 {
-            return Ok(shares);
-        }
-        for (d, store) in self.stores.iter().enumerate() {
-            // By the database that writes each named partition.
-            let mut toward: Vec<Vec<String>> = vec![Vec::new(); self.stores.len()];
-            for (account, partition) in store.accounts_placed_outside(&written[d])? {
-                if let Some(e) = written.iter().position(|held| held.contains(&partition)) {
-                    if e != d {
-                        toward[e].push(account);
-                    }
-                }
-            }
-            for (e, accounts) in toward.into_iter().enumerate() {
-                if accounts.is_empty() {
-                    continue;
-                }
-                let opened = self.stores[e].accounts_held(&accounts)?;
-                for account in accounts {
-                    if !opened.contains(&account) {
-                        shares[e].not.push(account.clone());
-                        shares[d].also.push(account);
-                    }
-                }
-            }
-        }
-        Ok(shares)
-    }
-
-    /// `read` of each database in turn, each answering only its share of
-    /// the accounts ([`Self::shares`]; the review's C5): an account a move
-    /// copied into another database -- warming, switching, or let go and not
-    /// yet forgotten -- is read once, from the database writing it; one
-    /// between its close and its open, once, from its source.
-    fn each_written<T>(&self, mut read: impl FnMut(&PostgresStore) -> Result<T>) -> Result<Vec<T>> {
-        let shares = self.shares()?;
-        self.stores
-            .iter()
-            .zip(&shares)
-            .map(|(store, share)| crate::postgres::answering_for(share, || read(store)))
-            .collect()
-    }
-
     /// The store holding `account_id`'s partition: where it is placed, else
     /// the database its first partition is in. A record that does not answer
     /// refuses, never taken for "not placed" (M2 section 5 rule 8).
@@ -666,46 +596,6 @@ impl Spread {
             store = now;
         }
         read(store)
-    }
-
-    /// A read naming an account from its database; one of every account
-    /// from each database in turn, `limit` at most, its cursor naming the
-    /// database it reached.
-    fn fan<P: Filled>(
-        &self,
-        account_id: &str,
-        cursor: &str,
-        limit: usize,
-        read: impl Fn(&PostgresStore, &str, usize) -> Result<P>,
-    ) -> Result<P> {
-        if !account_id.is_empty() {
-            return self.read_held(account_id, |store| read(store, cursor, limit));
-        }
-        let (mut d, mut inner) = split_cursor(cursor)?;
-        // Each database answering its share of the accounts (the review's
-        // C5; m9): never one read twice, nor one between its close and its
-        // open missed.
-        let shares = self.shares()?;
-        let mut page = P::default();
-        while d < self.stores.len() {
-            let room = limit.saturating_sub(page.len()).max(1);
-            let part =
-                crate::postgres::answering_for(&shares[d], || read(&self.stores[d], &inner, room))?;
-            let next = part.cursor().to_string();
-            page.take(part);
-            if !next.is_empty() {
-                page.set_cursor(format!("{d}:{next}"));
-                return Ok(page);
-            }
-            d += 1;
-            inner = String::new();
-            if page.len() >= limit && d < self.stores.len() {
-                page.set_cursor(format!("{d}:"));
-                return Ok(page);
-            }
-        }
-        page.set_cursor(String::new());
-        Ok(page)
     }
 
     /// Each database's takeovers and findings owed to database 0's
@@ -1060,7 +950,7 @@ impl Store for Spread {
         // groups: by its heads, not the view, for this read alone.
         let partition = self.placed_or_first(account_id)?;
         let routed = self.follow_owner(&partition)? as usize;
-        let mut written = self.written();
+        let mut written = self.written(&shares::Found::new());
         for (d, partitions) in written.iter_mut().enumerate() {
             partitions.retain(|held| *held != partition);
             if d == routed {

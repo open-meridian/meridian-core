@@ -32,6 +32,10 @@ fn copy_lock_key(partition: &str) -> i64 {
     COPY_LOCKS | (partition_lock(partition) & 0xffff_ffff)
 }
 
+/// A partition, its writer group and its token by the record's feed, and
+/// whether that token is another than at the last look.
+type Owned = (String, u32, meridian_changes::token::Token, bool);
+
 /// The ownership record a writer places and looks up its accounts
 /// through, and its own seat in it as held at each ask.
 pub(super) struct Placing {
@@ -726,8 +730,8 @@ impl PostgresStore {
                 .is_some_and(|home| !std::ptr::eq(home.as_ref(), self))
     }
 
-    /// Each of the book's partitions with its writer group as the record's
-    /// feed holds them (M2 2.3, "the feed": list-then-watch), read where
+    /// Each of the book's partitions with its writer group and its token as
+    /// the record's feed holds them (M2 2.3, "the feed": list-then-watch), read where
     /// the record is wired: listed at the first ask, then the changes
     /// after the watermark followed, the items listed again only where
     /// one touches the book; and whether its token is another than at the
@@ -736,7 +740,7 @@ impl PostgresStore {
     /// before (M2 section 5, rule 5). None where no record is wired, for the
     /// heads to name them as before. A record that does not answer refuses,
     /// naming the control database, and the map stays as it was.
-    pub(crate) fn owners_in_record(&self) -> Result<Option<Vec<(String, u32, bool)>>> {
+    pub(crate) fn owners_in_record(&self) -> Result<Option<Vec<Owned>>> {
         let Some(placing) = self.placing.get() else {
             return Ok(None);
         };
@@ -770,8 +774,14 @@ impl PostgresStore {
                 .items()
                 .iter()
                 .map(|held| {
-                    let renewed = before.get(&held.item) != Some(&held.assigned.token);
-                    (held.item.clone(), held.assigned.writer_group, renewed)
+                    let token = held.assigned.token;
+                    let reassigned = before.get(&held.item) != Some(&token);
+                    (
+                        held.item.clone(),
+                        held.assigned.writer_group,
+                        token,
+                        reassigned,
+                    )
                 })
                 .collect()
         }))

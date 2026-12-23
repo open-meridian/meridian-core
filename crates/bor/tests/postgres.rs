@@ -10405,9 +10405,13 @@ async fn review_c5_a_warming_or_aborted_move_reads_each_position_once() {
 /// between databases -- its accounts copied into the target, the source let
 /// go, the target not yet opened, then opened with the source's copies not
 /// yet let go -- reads each account once, from the database writing it.
+/// Between the let-go and the open no database writes the partition: the
+/// read is refused to be asked again (M2 section 5, rule 4; T8), never
+/// answered from the copies let go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn review_c5_a_read_during_the_switch_reads_each_account_once() {
     use meridian_bor::partition_moves::{Asked, Ended};
+    use meridian_bor::store::StoreError;
     use meridian_changes::moves::points;
     let h = blocking(two_databases);
     let partition = partition_of(1, 2);
@@ -10424,11 +10428,8 @@ async fn review_c5_a_read_during_the_switch_reads_each_account_once() {
     let counted = {
         let reader = Arc::clone(&h.zero.1);
         let accounts = accounts.clone();
-        move |read: &PositionsRead| -> Result<Vec<usize>, String> {
-            let everyone = reader
-                .positions(read)
-                .map_err(|failed| failed.to_string())?
-                .records;
+        move |read: &PositionsRead| -> Result<Vec<usize>, StoreError> {
+            let everyone = reader.positions(read)?.records;
             Ok(accounts
                 .iter()
                 .map(|account| everyone.iter().filter(|p| p.account_id == *account).count())
@@ -10447,44 +10448,40 @@ async fn review_c5_a_read_during_the_switch_reads_each_account_once() {
             step,
             &partition,
             Arc::new(move |_| {
-                let counts = counted(&read)?;
-                seen.lock().unwrap().push((step, counts));
+                seen.lock().unwrap().push((step, counted(&read)));
                 Ok(())
             }),
         );
     }
-    let mover = meridian_bor::partition_moves::Mover::new(
-        vec![h.zero.1.database(0).clone(), h.zero.1.database(1).clone()],
-        h.zero.1.database(0).groups(),
-        meridian_bor::partition_moves::Settings {
-            switch: std::time::Duration::from_secs(10),
-            ..Default::default()
-        },
-        Arc::new(meridian_clock::SystemClock),
-    );
     let ended = blocking(|| {
-        mover.begin(&partition);
-        mover.run(&partition, 0, &Asked::default())
+        h.mover.begin(&partition);
+        h.mover.run(&partition, 0, &Asked::default())
     });
     for step in steps {
         points::disarm(step, &partition);
     }
     assert!(matches!(ended, Ok(Ended::Moved(..))), "{ended:?}");
     // Opened in the target, the source's copies not yet let go.
-    let opened = blocking(|| counted(&read)).unwrap();
-    let seen = seen.lock().unwrap().clone();
+    let opened = blocking(|| counted(&read));
+    let seen = std::mem::take(&mut *seen.lock().unwrap());
     assert_eq!(
         seen.iter().map(|(step, _)| *step).collect::<Vec<_>>(),
         steps,
         "every step of the switch read at"
     );
-    for (step, counts) in seen.iter().chain([&("opened", opened)]) {
-        assert!(
-            counts.iter().all(|n| *n == 1),
-            "{step}: the accounts read {counts:?} times"
-        );
+    for (step, read) in seen.iter().chain([&("opened", opened)]) {
+        match read {
+            Ok(counts) => assert!(
+                counts.iter().all(|n| *n == 1),
+                "{step}: the accounts read {counts:?} times"
+            ),
+            Err(StoreError::Unavailable(why)) if *step != "opened" => {
+                assert!(why.contains(&partition), "{step}: {why}")
+            }
+            Err(failed) => panic!("{step}: {failed}"),
+        }
     }
-    blocking(move || drop((h, mover)));
+    blocking(move || drop(h));
 }
 
 /// T1 (CI 43636763392): a partition made by a raise of `bor.partitions`
@@ -14151,3 +14148,6 @@ mod named;
 
 #[path = "postgres/sweep.rs"]
 mod sweep;
+
+#[path = "postgres/crossed.rs"]
+mod crossed;

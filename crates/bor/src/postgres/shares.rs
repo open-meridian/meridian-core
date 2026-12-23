@@ -1,0 +1,192 @@
+//! A database's share of a read of every account, over several databases
+//! (step 3d; section 6.4; M2 section 5, rules 3 and 4): which accounts it
+//! answers for, and whether what it answered for was still written there.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use meridian_changes::token::Token;
+use postgres::Transaction;
+
+use super::unavailable;
+use crate::store::Result;
+
+thread_local! {
+    /// This database's share of a read of every account that fans out over
+    /// several databases ([`answering_for`]), and the partitions of it found
+    /// crossed so far.
+    static WRITTEN_HERE: std::cell::RefCell<Option<(Share, BTreeSet<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A database's share of a read of every account over several databases
+/// (step 3d; the review's C5): the accounts placed in the partitions it
+/// writes, but those it is told to leave to another, and the accounts it
+/// is told to answer for besides -- an account between its move's close and
+/// its open, whose close here names a target that holds nothing of it yet,
+/// read here at its source and left out at its target (m9).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Share {
+    /// The partitions this database writes.
+    pub partitions: Vec<String>,
+    /// Accounts answered here besides: closed here toward a database that
+    /// has not opened them.
+    pub also: Vec<String>,
+    /// Accounts placed in a partition written here left out: another
+    /// database answers for them.
+    pub not: Vec<String>,
+    /// Each of those partitions with the token the member's map routed it
+    /// here by (M2 section 5, rule 2). Empty over one database.
+    pub routed: BTreeMap<String, Routed>,
+}
+
+/// What a partition's head must stand at, open, for a read routed to its
+/// database to have found all of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Routed {
+    /// The token the map holds.
+    At(Token),
+    /// That token or a later one: found here by the heads, the map's read
+    /// before. One behind it is a replica's that has not reached the map.
+    From(Token),
+    /// Any: the map holds no token of it.
+    Open,
+}
+
+impl Routed {
+    fn stands(self, open: bool, at: Token) -> bool {
+        open && match self {
+            Routed::At(token) => at == token,
+            Routed::From(token) => at >= token,
+            Routed::Open => true,
+        }
+    }
+}
+
+/// What a database answered of its share.
+pub enum Answered<T> {
+    /// Every partition of the share was written there, under the token it
+    /// was routed by, in each snapshot the answer was read from.
+    Whole(T),
+    /// These were not: the answer is no answer (M2 section 5, rule 4).
+    Crossed(Vec<String>),
+}
+
+/// `read` on this thread answering only the accounts of `share` -- those
+/// placed in the partitions this database writes -- in a read of every
+/// account over several databases (step 3d; the review's C5): each
+/// partition's accounts from the database writing it, so none is read
+/// twice, a move's copy in another database included, even for the moment
+/// of a switch; and an account between its close and its open from its
+/// source, so none is missed (m9).
+///
+/// Each snapshot it reads from ends with a look at the share's heads in that
+/// snapshot ([`look`]): one let go here, or held under another token than it
+/// was routed by, was crossed by a move or a takeover, and its accounts may
+/// be missing from the answer.
+pub fn answering_for<T>(share: &Share, read: impl FnOnce() -> Result<T>) -> Result<Answered<T>> {
+    struct Restore(Option<(Share, BTreeSet<String>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            WRITTEN_HERE.with(|written| *written.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(
+        WRITTEN_HERE.with(|written| written.replace(Some((share.clone(), Default::default())))),
+    );
+    let answer = read()?;
+    let crossed = WRITTEN_HERE.with(|written| {
+        let written = written.borrow();
+        written
+            .iter()
+            .flat_map(|(_, crossed)| crossed.iter().cloned())
+            .collect::<Vec<_>>()
+    });
+    Ok(if crossed.is_empty() {
+        Answered::Whole(answer)
+    } else {
+        Answered::Crossed(crossed)
+    })
+}
+
+/// Whether this thread answers a database's share whose heads each snapshot
+/// is to be held against.
+pub(super) fn sharing() -> bool {
+    WRITTEN_HERE.with(|written| {
+        written
+            .borrow()
+            .as_ref()
+            .is_some_and(|(share, _)| !share.routed.is_empty())
+    })
+}
+
+/// In a read's repeatable-read transaction, under [`answering_for`]: each
+/// partition of the share whose head, in this snapshot, is not open under
+/// the token it was routed by, noted as crossed (M2 section 5, rules
+/// 3 and 4). A partition outside the share is another database's to answer
+/// for, and is not looked at.
+pub(super) fn look(tx: &mut Transaction<'_>) -> Result<()> {
+    if !sharing() {
+        return Ok(());
+    }
+    let mut heads: BTreeMap<String, (bool, Token)> = tx
+        .query(
+            "SELECT partition, state = 'open', generation, epoch FROM book_partition_head",
+            &[],
+        )
+        .map_err(unavailable)?
+        .iter()
+        .map(|row| {
+            let token = meridian_changes::captured::stored(row.get(2), row.get(3));
+            (row.get(0), (row.get(1), token))
+        })
+        .collect();
+    WRITTEN_HERE.with(|written| {
+        if let Some((share, crossed)) = written.borrow_mut().as_mut() {
+            for (partition, routed) in &share.routed {
+                let stands = match heads.remove(partition) {
+                    Some((open, token)) => routed.stands(open, token),
+                    None => matches!(routed, Routed::Open),
+                };
+                if !stands {
+                    crossed.insert(partition.clone());
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// `values` as a SQL text array's literal.
+pub(super) fn text_array(values: &[String]) -> String {
+    format!(
+        "ARRAY[{}]::text[]",
+        values
+            .iter()
+            .map(|value| format!("'{}'", value.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
+/// A read's condition on `column`, an account: in this database's share,
+/// under [`answering_for`]; nothing otherwise. In the read's own statement,
+/// so its rows and their placements are one snapshot.
+pub(super) fn written_here(column: &str) -> String {
+    WRITTEN_HERE.with(|written| match &*written.borrow() {
+        None => String::new(),
+        Some((share, _)) => {
+            let mut placed = format!(
+                "{column} IN (SELECT account_id FROM book_account WHERE partition = ANY({}))",
+                text_array(&share.partitions)
+            );
+            if !share.not.is_empty() {
+                placed = format!("({placed} AND {column} <> ALL({}))", text_array(&share.not));
+            }
+            if !share.also.is_empty() {
+                placed = format!("({placed} OR {column} = ANY({}))", text_array(&share.also));
+            }
+            format!("AND {placed}")
+        }
+    })
+}
