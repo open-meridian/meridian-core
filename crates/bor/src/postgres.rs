@@ -7158,7 +7158,7 @@ impl PostgresStore {
                     store.groups.assign(partition, Some(*group));
                     store.groups.hold_token(partition, Some(*token));
                     if *reassigned {
-                        store.groups.renewed(partition);
+                        store.groups.reassigned(partition);
                     }
                 }
             }

@@ -190,7 +190,7 @@ impl Groups {
     /// same: the record names it under another token than at the last look,
     /// so it left and came back between the two, and what is held of it is
     /// from before (M2 section 5, rule 5).
-    pub fn renewed(&self, partition: &str) {
+    pub fn reassigned(&self, partition: &str) {
         let Some(assigned) = self.assigned else {
             return;
         };
