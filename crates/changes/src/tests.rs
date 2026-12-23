@@ -615,3 +615,36 @@ fn a_token_is_held_with_the_identity_it_was_made_good_on() {
     fence.adopt_raised(&take(41), at(41), "1/00000001".into());
     assert_eq!(fence.token(), at(50));
 }
+
+/// M2 4.6: while the seat is asked for again nothing is presented, and what
+/// was held stays for the next look to compare, which asks again where the
+/// record did not answer; a take held, a raise and a look finding the pair
+/// good each end it.
+#[test]
+fn a_seat_asked_for_again_presents_nothing_and_keeps_its_pair() {
+    let at = |epoch| token::Token {
+        generation: 1,
+        epoch,
+    };
+    let take = |epoch| TookOver {
+        token: Some(at(epoch)),
+        ..TookOver::unnamed("a test's take")
+    };
+    let held = (at(41), Some("1/00000001".to_string()));
+    let fence = Fence::new();
+    fence.adopt_raised(&take(41), at(41), "1/00000001".into());
+    fence.retaking();
+    assert_eq!(fence.presented("P0"), (at(41), None));
+    assert_eq!(fence.presented_seat(), (at(41), None));
+    assert_eq!(fence.pair(), held);
+    fence.still_good();
+    assert_eq!(fence.presented_seat(), held);
+    fence.retaking();
+    fence.hold_taken(&take(50));
+    assert_eq!(fence.presented_seat(), (at(50), None));
+    fence.adopt_raised(&take(50), at(50), "2/00000001".into());
+    assert_eq!(
+        fence.presented_seat(),
+        (at(50), Some("2/00000001".to_string()))
+    );
+}

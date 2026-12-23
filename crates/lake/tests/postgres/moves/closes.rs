@@ -6,7 +6,7 @@
 use super::*;
 use meridian_changes::moves::points;
 
-fn session(url: &str) -> postgres::Client {
+pub(super) fn session(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()
 }
 
@@ -34,7 +34,7 @@ fn back_at(url: &str, partition: &str, head: i64, state: &str) {
     );
 }
 
-fn head_of(url: &str, partition: &str) -> i64 {
+pub(super) fn head_of(url: &str, partition: &str) -> i64 {
     session(url)
         .query_one(
             "SELECT head FROM lake_partition WHERE dataset = $1",
@@ -180,7 +180,11 @@ fn a_range_back_open_at_an_older_sequence_than_the_records_close_is_not_raised()
     );
 }
 
-fn take_items_of(record: &Scratch, group: u32, holder: &str) -> meridian_changes::TookOver {
+pub(super) fn take_items_of(
+    record: &Scratch,
+    group: u32,
+    holder: &str,
+) -> meridian_changes::TookOver {
     let seat = Seat {
         store: "lake".into(),
         writer_group: group,
@@ -305,7 +309,7 @@ fn a_raise_with_the_record_silent_raises_nothing_and_is_looked_at_again() {
 
 /// A range of two commits moved from database 0 to group 1 in database 1,
 /// `lost` done to it between the record's switch and its open there.
-fn moved_across_then(
+pub(super) fn moved_across_then(
     tag: &str,
     lost: impl Fn(&str, &str, i64) + Send + Sync + 'static,
 ) -> (Across, Scratch, String, i64) {
@@ -350,7 +354,7 @@ fn moved_across_then(
     (a, record, partition, closed)
 }
 
-fn sweep(a: &Across, record: &Scratch) {
+pub(super) fn sweep(a: &Across, record: &Scratch) {
     a.mover()
         .through_record(opener(record), taken_by(record, "lake-0-next"))
         .finish_or_undo();

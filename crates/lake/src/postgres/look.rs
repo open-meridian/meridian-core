@@ -196,8 +196,12 @@ impl PostgresStore {
             look(mine, held.as_deref(), now, row.map(|row| row.token), seated)
         };
         let (now, row) = group_row(&mut **conn, self.groups, self.database).map_err(unavailable)?;
-        let by = match decide(&now, row, retake.is_some()) {
+        let decided = decide(&now, row, retake.is_some());
+        let by = match decided {
             Look::Same | Look::InRecovery => {
+                if decided == Look::Same {
+                    self.fence.still_good();
+                }
                 self.watch.settled(&now);
                 return Ok(Timeline::Same);
             }
@@ -220,12 +224,14 @@ impl PostgresStore {
                 self.fence.awaiting(self.groups.mine())
             }
             // The seat taken again through the record under a fresh epoch,
-            // with no lock and no transaction held across its call. Not
-            // taken again: nothing raised, nothing settled. Taken again, no
-            // commit passes here until the raise below commits.
+            // with no lock and no transaction held across its call. From
+            // before it is asked, no commit passes here until the raise
+            // below commits. Not taken again: nothing raised, nothing
+            // settled.
             Look::Retake => {
                 let mut by = by_this_member(DATABASE_TIMELINE);
                 if let Some(retake) = &retake {
+                    self.fence.retaking();
                     match retake(&by, mine.epoch) {
                         Ok(taken) => {
                             by.token = Some(taken.token);

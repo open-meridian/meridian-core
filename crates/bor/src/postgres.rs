@@ -4941,8 +4941,8 @@ fn raise(
     let (generation, epoch): (i32, i64) = match by.token {
         // The record's token (M2 2.3, 4.1 step 2): this group's heads and
         // its own row raised to it, generation then epoch (3.1), none
-        // minted here. Where they hold it already they are raised; above
-        // it, refused, nothing written (3.3, lower).
+        // minted here. Where its own row holds it already they are raised;
+        // above it, refused, nothing written (3.3, lower).
         Some(token) => {
             // Each item the record answered above the seat's token -- one a
             // move raised past it (M2 2.3) -- is raised to its own below,
@@ -4972,6 +4972,8 @@ fn raise(
                 .map_or_else(meridian_changes::token::Token::default, |row| {
                     meridian_changes::captured::stored(row.get(0), row.get(1))
                 });
+            let (_, own) = look::group_row(tx, groups.mine())?;
+            let own = own.map_or_else(Default::default, |row| row.token);
             meridian_changes::captured::raise_items_above(
                 tx,
                 "book_partition_head",
@@ -4997,7 +4999,7 @@ fn raise(
             let Some(to) = meridian_changes::captured::raise_to_token(
                 tx,
                 token,
-                held,
+                (held, own),
                 "book_writer_took_over",
                 &by.member,
             )?

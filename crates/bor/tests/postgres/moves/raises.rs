@@ -1,0 +1,300 @@
+//! M2 4.1 step 2 and 4.6 beside 4.2 step 5: an item a move switched into a
+//! group is opened under the token the record answers for it, which from
+//! that group's next take is the take's own, before the take is raised in
+//! the item's database. The raise goes by the group's own row, never by an
+//! item's head.
+
+use super::*;
+use meridian_changes::timeline::Timeline;
+
+/// What a test does between the record's answer to a re-take and the look
+/// that asked holding it.
+type Between = Arc<dyn Fn(&Arc<PostgresStore>) + Send + Sync>;
+
+/// One database: group 1's member, its take raised, and a partition moved
+/// into its group after that, not opened.
+struct Serving {
+    url: Scratch,
+    record: Scratch,
+    store: Arc<PostgresStore>,
+    first: meridian_changes::TookOver,
+    moved: String,
+    account: String,
+    /// An account in a partition group 1 held already.
+    own: String,
+}
+
+fn serving(tag: &str, component: &'static str) -> Serving {
+    let (url, stores, record) = seated_book(tag);
+    let moved = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &moved, 8);
+    super::super::seats::act_once(stores[0].as_ref(), &account).expect("written");
+    let held = (0..8)
+        .map(meridian_bor::store::partition_named)
+        .find(|partition| meridian_changes::groups::owner(partition, 2) == 1)
+        .expect("group 1 owns partitions");
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    assignment::seed(&mut client, &item(&held), 1, 0, 1).unwrap();
+    let store = Arc::new(
+        PostgresStore::connect(&url, 4)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap())
+            .with_partitions(8)
+            .retaking_as(component),
+    );
+    store.places_through_record(
+        super::super::placing::opener(&record),
+        super::super::placing::held_now(&record, 1, 2),
+    );
+    let first = super::super::moved_in::take_of(&record, 1, "bor-1");
+    store.take_over(&first).expect("raised at its start");
+    let own = placed_in(store.as_ref(), &held, 8);
+    super::super::seats::act_once(store.as_ref(), &own).expect("written");
+    let ran = mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    )
+    .run(&moved, 1, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    Serving {
+        url,
+        record,
+        store,
+        first,
+        moved,
+        account,
+        own,
+    }
+}
+
+impl Serving {
+    /// The seat taken again by this member for a look of its store's, and
+    /// `between` done before the look holds the answer.
+    fn retaking(&self, component: &'static str, between: Between) {
+        let record = self.record.to_string();
+        let store = Arc::downgrade(&self.store);
+        meridian_changes::seat::retake_through(
+            component,
+            Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+                let by = super::super::moved_in::take_of(&record, 1, "bor-1");
+                between(&store.upgrade().expect("the store"));
+                Ok(meridian_changes::seat::Taken {
+                    token: by.token.expect("a token"),
+                    items: by.items,
+                })
+            }),
+        );
+    }
+
+    /// Group 1's own row back below its take, its raise lost, the
+    /// database's identity the same.
+    fn row_lowered(&self) {
+        let lowered = postgres::Client::connect(&self.url, postgres::NoTls)
+            .unwrap()
+            .execute(
+                "UPDATE book_writer_group SET epoch = epoch - 1 WHERE writer_group = 1",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(lowered, 1);
+    }
+
+    /// `account` written between the record's answer to this member's
+    /// re-take, on the same identity, and the look holding it, `opening`
+    /// the partition moved in first; and written again after the look.
+    fn written_between(&self, component: &'static str, account: &str, opening: bool) {
+        let said = Arc::new(std::sync::Mutex::new(None));
+        self.row_lowered();
+        self.retaking(component, {
+            let (said, account) = (Arc::clone(&said), account.to_string());
+            let moved = self.moved.clone();
+            Arc::new(move |store| {
+                if opening {
+                    let opened = store.open_from_record(&moved);
+                    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+                }
+                *said.lock().unwrap() =
+                    Some(super::super::seats::act_once(store.as_ref(), &account));
+            })
+        });
+        let looked = self.store.follow_timeline();
+        let written = said.lock().unwrap().take().expect("asked again");
+        let refused = written
+            .expect_err("committed under the take before the re-take")
+            .to_string();
+        assert!(
+            refused.contains(meridian_changes::timeline::NOT_GOOD_HERE),
+            "{refused}"
+        );
+        assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
+        super::super::seats::act_once(self.store.as_ref(), account).expect("written after");
+    }
+}
+
+/// Group `group`'s own row in `url`, and how many takeover rows `member`
+/// has at its token.
+fn raised_by(url: &str, member: &str) -> ((i32, i64), i64) {
+    let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    let row = client
+        .query_one(
+            "SELECT generation, epoch FROM book_writer_group WHERE writer_group = 1",
+            &[],
+        )
+        .unwrap();
+    let (generation, epoch): (i32, i64) = (row.get(0), row.get(1));
+    let own = client
+        .query_one(
+            "SELECT count(*) FROM book_writer_took_over
+              WHERE generation = $1 AND epoch = $2 AND member = $3",
+            &[&generation, &epoch, &member],
+        )
+        .unwrap()
+        .get(0);
+    ((generation, epoch), own)
+}
+
+fn stored(by: &meridian_changes::TookOver) -> (i32, i64) {
+    let token = by.token.expect("a token");
+    (token.generation as i32, token.epoch as i64)
+}
+
+/// A serving member's look takes its seat again, and an open handed on to
+/// the same member lands between that take and the look's raise. Before,
+/// the raise read the head it had opened as another writer's raise at its
+/// own token, and was refused at that look and every one after.
+#[test]
+fn an_open_between_the_looks_take_and_its_raise_leaves_the_raise_sound() {
+    let component = "bor-raise-test-look";
+    let s = serving("bor_raise_look", component);
+    s.retaking(component, {
+        let moved = s.moved.clone();
+        Arc::new(move |store| {
+            let (store, moved) = (Arc::clone(store), moved.clone());
+            let opened = std::thread::spawn(move || store.open_from_record(&moved))
+                .join()
+                .unwrap();
+            assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+        })
+    });
+    s.row_lowered();
+    let looked = s.store.follow_timeline();
+    assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
+    for account in [&s.account, &s.own] {
+        super::super::seats::act_once(s.store.as_ref(), account).expect("written");
+    }
+}
+
+/// The same at a start: the member's take answered, the partition opened at
+/// its token by the member's own store, and only then the take raised.
+#[test]
+fn an_open_between_a_starts_take_and_its_raise_leaves_the_raise_sound() {
+    let s = serving("bor_raise_start", "bor-raise-test-start");
+    let by = super::super::moved_in::take_of(&s.record, 1, "bor-1-next");
+    let opened = s.store.open_from_record(&s.moved);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let (_, epoch, generation, state) = head(&s.url, &s.moved);
+    assert_eq!(((generation, epoch), &*state), (stored(&by), "open"));
+    s.store.take_over(&by).expect("its own take raised");
+    assert_eq!(
+        raised_by(&s.url, "bor-1-next"),
+        (stored(&by), 1),
+        "the group's row at the take, and its takeover said"
+    );
+    assert_eq!(head(&s.url, &s.moved).1, epoch, "left as it stood");
+    s.store.take_over(&by).expect("raised already");
+    assert_eq!(raised_by(&s.url, "bor-1-next").1, 1, "said once");
+    for account in [&s.account, &s.own] {
+        super::super::seats::act_once(s.store.as_ref(), account).expect("written");
+    }
+}
+
+/// One token minted twice (review-b1-pr2 A-F1, B-3): the group's own row at
+/// it under another member's takeover is that member's, whatever a
+/// partition's head holds.
+#[test]
+fn a_token_another_member_raised_is_refused_with_a_partition_open_at_it() {
+    let s = serving("bor_raise_twice", "bor-raise-test-twice");
+    let by = super::super::moved_in::take_of(&s.record, 1, "bor-1-next");
+    s.store.take_over(&by).expect("raised");
+    let opened = s.store.open_from_record(&s.moved);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let refused = s
+        .store
+        .take_over(&meridian_changes::TookOver {
+            member: "bor-1-other".into(),
+            ..by.clone()
+        })
+        .expect_err("another member's token")
+        .to_string();
+    assert!(refused.contains(meridian_changes::FENCED), "{refused}");
+    assert_eq!(raised_by(&s.url, "bor-1-other"), (stored(&by), 0));
+}
+
+/// One member opens a partition at its token and does not raise; another
+/// raises at the same token, and it is that one's from then on.
+#[test]
+fn the_first_raise_at_a_token_wins_over_an_open_at_it() {
+    let s = serving("bor_raise_first", "bor-raise-test-first");
+    let by = super::super::moved_in::take_of(&s.record, 1, "bor-1-next");
+    let opened = s.store.open_from_record(&s.moved);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    s.store
+        .take_over(&meridian_changes::TookOver {
+            member: "bor-1-other".into(),
+            ..by.clone()
+        })
+        .expect("the first raise at it");
+    let refused = s
+        .store
+        .take_over(&by)
+        .expect_err("raised by another")
+        .to_string();
+    assert!(refused.contains(meridian_changes::FENCED), "{refused}");
+    assert_eq!(raised_by(&s.url, "bor-1-next"), (stored(&by), 0));
+    assert_ne!(s.first.token, by.token);
+}
+
+/// M2 4.6: a writer whose raise was lost commits nothing there from before
+/// its seat is asked for again. Before, until the answer was held, a commit
+/// on the partition just opened under the new take passed with the identity
+/// the old one was made good on.
+#[test]
+fn a_partition_opened_while_the_seat_is_asked_for_again_is_not_written_before_the_raise() {
+    let component = "bor-raise-test-between";
+    let s = serving("bor_raise_between", component);
+    s.written_between(component, &s.account, true);
+}
+
+/// And so for a partition it held before.
+#[test]
+fn a_partition_held_while_the_seat_is_asked_for_again_is_not_written_before_the_raise() {
+    let component = "bor-raise-test-between-own";
+    let s = serving("bor_raise_between_own", component);
+    s.written_between(component, &s.own, false);
+}
+
+/// A seat not taken again: nothing commits, and each look after asks again,
+/// never raising under the take before. Once taken, it is raised.
+#[test]
+fn a_seat_not_taken_again_commits_nothing_and_is_asked_for_at_the_next_look() {
+    let component = "bor-raise-test-refused";
+    let s = serving("bor_raise_refused", component);
+    s.row_lowered();
+    let was = raised_by(&s.url, "bor-1");
+    meridian_changes::seat::retake_through(
+        component,
+        Arc::new(|_: &meridian_changes::TookOver, _: u64| Err("the record is silent".into())),
+    );
+    for _ in 0..2 {
+        let looked = s.store.follow_timeline();
+        assert!(matches!(looked, Ok(Timeline::NotRetaken(_))), "{looked:?}");
+        super::super::seats::act_once(s.store.as_ref(), &s.own).expect_err("not taken again");
+        assert_eq!(raised_by(&s.url, "bor-1"), was, "nothing raised");
+    }
+    s.retaking(component, Arc::new(|_| {}));
+    let looked = s.store.follow_timeline();
+    assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
+    super::super::seats::act_once(s.store.as_ref(), &s.own).expect("written");
+}

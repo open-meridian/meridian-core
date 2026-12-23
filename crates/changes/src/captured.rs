@@ -563,7 +563,8 @@ impl Spec {
                     )
                     .map(|row| stored(row.get(0), row.get(1)))?;
                 let took_over = format!("{}_writer_took_over", self.prefix);
-                let Some(to) = raise_to_token(tx, token, held, &took_over, &by.member)? else {
+                let Some(to) = raise_to_token(tx, token, (held, held), &took_over, &by.member)?
+                else {
                     return Ok((token, self.kept_identity(tx, token)?));
                 };
                 tx.execute(
@@ -674,18 +675,22 @@ pub fn stored(generation: i32, epoch: i64) -> crate::token::Token {
 }
 
 /// A raise to the record's token `to` against `held`, the greatest token
-/// the heads it raises hold, compared generation then epoch (M2 3.1, 3.3),
-/// in `tx`: the token to raise them to, as stored, where `to` is above;
-/// none where they hold it already and the store's takeover row at that
-/// epoch, in `took_over`, is `member`'s own (raised); and below -- or equal
-/// with no row of its own there, the token minted twice for another writer
-/// (review-b1-pr2 A-F1, B-3) -- refused as a fenced commit is, nothing
-/// written. The raise of every store that takes its seat through the
-/// record: none mints here.
+/// the heads it raises and the writer's own row hold, and `own`, that row's
+/// (M2 4.6: a group's own row, never an item's head), compared generation
+/// then epoch (M2 3.1, 3.3), in `tx`: refused as a fenced commit is,
+/// nothing written, where `held` is above; none where the writer's own row
+/// holds it already and the store's takeover row at that epoch, in
+/// `took_over`, is `member`'s own (raised); refused where that takeover row
+/// is not there, the token minted twice for another writer (review-b1-pr2
+/// A-F1, B-3); and else the token to raise them to, as stored. A head at it
+/// with the writer's own row below was opened from the record's answer
+/// before this raise (4.1 step 2; DL 2026-12-23), and is no raise. The
+/// raise of every store that takes its seat through the record: none mints
+/// here.
 pub fn raise_to_token(
     tx: &mut postgres::Transaction<'_>,
     to: crate::token::Token,
-    held: crate::token::Token,
+    (held, own): (crate::token::Token, crate::token::Token),
     took_over: &str,
     member: &str,
 ) -> Result<Option<(i32, i64)>, postgres::Error> {
@@ -714,8 +719,8 @@ pub fn raise_to_token(
             ),
         )?;
     }
-    if held == to {
-        let own = tx
+    if own == to {
+        let raised = tx
             .query_opt(
                 &format!(
                     "SELECT 1 FROM {took_over}
@@ -724,14 +729,14 @@ pub fn raise_to_token(
                 &[&stored.0, &stored.1, &member],
             )?
             .is_some();
-        if !own {
+        if !raised {
             refused(
                 tx,
                 "the partition's already, raised by another writer's takeover",
             )?;
         }
     }
-    Ok((held < to).then_some(stored))
+    Ok((own < to).then_some(stored))
 }
 
 /// Refuse a raise with no token in `tx`, by name ([`crate::seat::MINTS_NONE`]),

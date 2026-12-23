@@ -1493,3 +1493,6 @@ fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written
 
 #[path = "moves/closes.rs"]
 mod closes;
+
+#[path = "moves/raises.rs"]
+mod raises;

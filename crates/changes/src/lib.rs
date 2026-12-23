@@ -634,6 +634,9 @@ struct Held {
     /// That take, while its raise here is still to commit: what a look
     /// raises, under the member and the reason it was taken with.
     awaiting: Option<TookOver>,
+    /// The seat is asked for again for this database ([`Fence::retaking`]):
+    /// the pair is kept for the look to compare, and not presented.
+    retaking: bool,
 }
 
 impl Fence {
@@ -646,6 +649,7 @@ impl Fence {
                 },
                 good_on: None,
                 awaiting: None,
+                retaking: false,
             }),
             items: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             unserved: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -708,6 +712,7 @@ impl Fence {
                 token,
                 good_on: None,
                 awaiting: Some(by.clone()),
+                retaking: false,
             };
         }
         self.name_items(by);
@@ -760,6 +765,7 @@ impl Fence {
                 token,
                 good_on: Some(identity),
                 awaiting: None,
+                retaking: false,
             };
         }
         // A take whose raise committed here serves every item it raised.
@@ -775,8 +781,31 @@ impl Fence {
     /// and no other read of it: a take answered meanwhile is not raised here
     /// yet.
     pub fn presented(&self, item: &str) -> (token::Token, Option<String>) {
+        let (seat, good_on) = self.presented_seat();
+        (self.at_least(seat, item), good_on)
+    }
+
+    /// [`Fence::presented`] of the seat itself: what a commit under the
+    /// group's own row presents.
+    pub fn presented_seat(&self) -> (token::Token, Option<String>) {
         let held = self.held().clone();
-        (self.at_least(held.token, item), held.good_on)
+        (held.token, held.good_on.filter(|_| !held.retaking))
+    }
+
+    /// Present nothing in this database from here: its look asks the record
+    /// for the seat again (M2 4.6), and between the record's answer and
+    /// [`Fence::hold_taken`] an item can be opened here at the new take's
+    /// token, which the pair held before is not good for. Until a take is
+    /// held or raised here, or a look finds the pair good after all
+    /// ([`Fence::still_good`]): a seat not taken again commits nothing
+    /// ([`timeline::NOT_RETAKEN`]).
+    pub fn retaking(&self) {
+        self.held().retaking = true;
+    }
+
+    /// The pair held is this database's, as its look has just found.
+    pub fn still_good(&self) {
+        self.held().retaking = false;
     }
 
     /// The seat's token and the identity it was made good on here, for a
@@ -951,6 +980,7 @@ impl Fence {
             token,
             good_on: Some(identity),
             awaiting: None,
+            retaking: false,
         };
         let before = std::mem::replace(&mut *self.held(), raised.clone());
         let committed = commit();
@@ -986,6 +1016,7 @@ impl Fence {
                 token,
                 good_on,
                 awaiting: None,
+                retaking: false,
             };
         }
         held.token

@@ -862,7 +862,7 @@ impl PostgresStore {
         now: &str,
         (generation, held): (i32, i64),
     ) -> Result<()> {
-        let (mine, good_on) = self.fence.pair();
+        let (mine, good_on) = self.fence.presented_seat();
         self.good_here(tx, good_on.as_deref(), now)?;
         match self
             .fence
@@ -6102,9 +6102,9 @@ fn raise(
     let (generation, epoch): (i32, i64) = match by.token {
         // The record's token (M2 2.3, 4.1 step 2): what this raise reaches
         // -- the control head where it holds it, the group's ranges and its
-        // own row -- raised to its epoch, none minted here. Where they hold
-        // it already they are raised; above it, refused, nothing written
-        // (3.3, lower).
+        // own row -- raised to its epoch, none minted here. Where its own
+        // row holds it already they are raised; above it, refused, nothing
+        // written (3.3, lower).
         Some(token) => {
             let own: Option<meridian_changes::token::Token> = match own_row {
                 Some(group) => tx
@@ -6161,17 +6161,18 @@ fn raise(
                 .chain(own)
                 .max()
                 .unwrap_or_default();
+            let (_, row) = look::group_row(tx, groups, here)?;
+            let raised = row.as_ref().map_or_else(Default::default, |row| row.token);
             match meridian_changes::captured::raise_to_token(
                 tx,
                 token,
-                held,
+                (held, raised),
                 "lake_writer_took_over",
                 &by.member,
             )? {
                 Some(to) => to,
                 // Raised already: what its own row says of the identity.
                 None => {
-                    let (_, row) = look::group_row(tx, groups, here)?;
                     let good_on = row
                         .filter(|row| row.token == token)
                         .map_or_else(String::new, |row| row.good_on);
