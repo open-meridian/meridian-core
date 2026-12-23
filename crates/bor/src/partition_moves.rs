@@ -448,7 +448,13 @@ impl Mover {
         let at = if across {
             let copied = to.tip(partition)?.map_or(0, |held| held.held);
             to.copy_partition_from(source, partition, copied)?;
-            to.chain_of(partition, 0, &[], closing)?.ok()
+            // Its head let go at the close as the copy's last commit left
+            // it, or its accounts are not known to be there (4.2 step 3).
+            to.tip(partition)?
+                .filter(|held| held.let_go && held.head == closing)
+                .map(|_| to.chain_of(partition, 0, &[], closing))
+                .transpose()?
+                .and_then(std::result::Result::ok)
         } else {
             (tip.held == closing).then(|| tip.held_digest.clone())
         };

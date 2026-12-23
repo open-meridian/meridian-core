@@ -535,37 +535,50 @@ impl PostgresStore {
     /// never opens at another group's partition. The record names the
     /// target only after the mover's copy was compared with the source's
     /// close (steps 3-4), and says the sequence it closed at: the head is
-    /// opened there, and only where this database holds exactly that, its
-    /// own chain compared with its last entry's digest, no other database
-    /// asked: a silent one holds no open. A head let go further on than the
-    /// record's close is this database's own, of a move undone since (4.2,
-    /// Abort): opened where it let go. A head open here already under the
-    /// row's token is answered as it is. Anything else holds the item
-    /// unserved, named. Answers the epoch.
+    /// opened there, and only where it is let go here exactly there, as the
+    /// copy's last commit left it, its own chain compared with its last
+    /// entry's digest, no other database asked: a silent one holds no open.
+    /// A head let go further on than the record's close is this database's
+    /// own, of a move undone since (4.2, Abort): opened where it let go. A
+    /// head open here already under the row's token is answered as it is.
+    /// Anything else holds the item unserved, named. Answers the epoch.
     pub(crate) fn open_moved_in(&self, partition: &str, row: &Assigned) -> Result<u64> {
         let here = self.database_number();
         let mine = self.groups.mine();
-        let tip = self.tip(partition)?.ok_or_else(|| {
-            StoreError::Held(format!(
-                "partition {partition} is moving between databases: ask again in a moment"
-            ))
-        })?;
+        let tip = match (self.tip(partition)?, row.closed_sequence) {
+            (Some(tip), _) => tip,
+            // The head the copy made here, lost with the rest of it.
+            (None, Some(_)) => Tip::default(),
+            (None, None) => {
+                return Err(StoreError::Held(format!(
+                    "partition {partition} is moving between databases: ask again in a moment"
+                )))
+            }
+        };
         if !tip.let_go && row.short_of_close(partition, "", tip.head).is_none() {
             // Opened already: the open below finds it so, never opened
-            // twice.
-            return self.open_under(partition, tip.head, mine, &tip.head_digest, Some(row.token));
+            // twice. Or its let-go alone lost, its head open under an older
+            // token: opened only exactly at the close.
+            let closing = row.closed_sequence.unwrap_or(tip.head);
+            return self.open_under(partition, closing, mine, &tip.head_digest, Some(row.token));
         }
         let closing = match row.closed_sequence {
             Some(closed) => closed.max(tip.head),
             // No switch wrote one: at the last entry held here.
             None => tip.held,
         };
-        if tip.held != closing {
+        // By the head, the copy's last commit here: the entries alone may be
+        // whole, and the accounts copied after them lost.
+        let holds = match row.closed_sequence {
+            Some(_) => tip.held.min(tip.head),
+            None => tip.held,
+        };
+        if holds != closing {
             let words = meridian_changes::assignment::not_the_close(
                 partition,
                 &self.named_here(),
                 closing,
-                tip.held,
+                holds,
             );
             self.hold_one(partition, words.clone());
             return Err(StoreError::Unavailable(words));

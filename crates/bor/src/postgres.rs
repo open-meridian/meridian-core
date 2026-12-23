@@ -6133,6 +6133,20 @@ impl PostgresStore {
                         },
                     )?;
                     drop(reading);
+                    let from = source.writer_group.unwrap_or_else(|| {
+                        meridian_changes::groups::owner(partition, self.groups.count())
+                    });
+                    if switching.is_some() || from != target {
+                        // The copy's last commit here, with its accounts: the
+                        // head let go at N naming the target, so with it this
+                        // database holds everything before it, a write that
+                        // finds it waits, and the open goes by it (M2 4.2
+                        // steps 3 and 5).
+                        let bounded = left(began).as_millis().max(1).to_string();
+                        warm.execute("SELECT set_config('lock_timeout', $1, true)", &[&bounded])
+                            .map_err(unavailable)?;
+                        to.point_to(warm, partition, target, closing, &source.head_digest)?;
+                    }
                     Ok(Ok((source, part, stale, placed)))
                 })?;
                 // The target's transaction committed: its accounts are there.
@@ -6156,11 +6170,9 @@ impl PostgresStore {
                     return Ok(Ending::Answered(Switched::TimedOut));
                 }
                 if switching.is_some() {
-                    // Through the record (4.2 steps 2, 4, 5): the target's
-                    // head let go naming the target, so a write that finds
-                    // it there waits; the source let go at N; the record's
-                    // switch, and only then the target's open.
-                    to.point_to(partition, target)?;
+                    // Through the record (4.2 steps 2, 4, 5): the source let
+                    // go at N; the record's switch, and only then the
+                    // target's open.
                     tx.execute(
                         "UPDATE book_partition_head SET writer_group = $2, state = 'let-go'
                           WHERE partition = $1",
@@ -6185,11 +6197,10 @@ impl PostgresStore {
                     .map_err(unavailable)?;
                     return Ok(Ending::Home { closing, epoch });
                 }
-                // Another group's: the target's head let go naming it first,
-                // so a write that finds it there waits, never committed or
-                // fenced; then the source lets go.
+                // Another group's: the target's head was let go naming it
+                // with the copy, so a write that finds it there waits, never
+                // committed or fenced; now the source lets go.
                 let epoch = group_epoch(&mut *to.conn()?, target)?;
-                to.point_to(partition, target)?;
                 tx.execute(
                     "UPDATE book_partition_head SET writer_group = $2, state = 'let-go' WHERE partition = $1",
                     &[&partition, &(target as i32)],
@@ -6427,21 +6438,47 @@ impl PostgresStore {
             .map_or(0, |row| row.get(0)))
     }
 
-    /// `partition`'s head here let go, naming writer group `group` (its
-    /// state `let-go`; M2 3.3): nothing commits under it, and a write that
-    /// finds it waits. A head held here keeps its token; one made here is
-    /// made at epoch 0, let go.
-    fn point_to(&self, partition: &str, group: u32) -> Result<()> {
-        self.conn()?
+    /// `partition`'s head here let go at `closing`, its digest `digest`,
+    /// naming writer group `group` (its state `let-go`; M2 3.3), in the
+    /// copy's own last transaction `tx`: nothing commits under it, and a
+    /// write that finds it waits. A head held here keeps its token; one
+    /// made here is made at epoch 0, let go. One open here past `closing`
+    /// was opened and written since the copy was asked for: refused,
+    /// nothing of the copy kept.
+    fn point_to(
+        &self,
+        tx: &mut Transaction<'_>,
+        partition: &str,
+        group: u32,
+        closing: u64,
+        digest: &[u8],
+    ) -> Result<()> {
+        let pointed = tx
             .execute(
                 "INSERT INTO book_partition_head (partition, sequence, epoch, origin, writer_group,
-                                                  state)
-                 VALUES ($1, 0, 0, $3, $2, 'let-go')
+                                                  state, last_digest)
+                 VALUES ($1, $4, 0, $3, $2, 'let-go', $5)
                  ON CONFLICT (partition) DO UPDATE
-                    SET writer_group = EXCLUDED.writer_group, state = 'let-go'",
-                &[&partition, &(group as i32), &meridian_changes::origin()],
+                    SET writer_group = EXCLUDED.writer_group, state = 'let-go',
+                        sequence = EXCLUDED.sequence, last_digest = EXCLUDED.last_digest
+                  WHERE book_partition_head.state = 'let-go'
+                     OR book_partition_head.sequence <= EXCLUDED.sequence",
+                &[
+                    &partition,
+                    &(group as i32),
+                    &meridian_changes::origin(),
+                    &(closing as i64),
+                    &digest,
+                ],
             )
             .map_err(unavailable)?;
+        if pointed == 0 {
+            return Err(StoreError::Unavailable(format!(
+                "{partition}'s head in book database {} is open past sequence {closing}: not \
+                 copied over",
+                self.database_number()
+            )));
+        }
         Ok(())
     }
 
@@ -6462,11 +6499,13 @@ impl PostgresStore {
     /// one (M2 4.2 step 5: the target opens under the new token), else
     /// under the group's token held in this database. Under the record's
     /// token, a head held above it is refused as fenced, nothing changed
-    /// (3.3, lower), and one whose entries here do not end exactly at
-    /// `closing`, the sequence the source closed at, is not opened: the
-    /// partition is held unserved, naming both (4.2 step 5). A head open
-    /// below the token and no further on than `closing`, a let-go a
-    /// failover lost, is opened as one let go is.
+    /// (3.3, lower), and only a head let go exactly at `closing`, the
+    /// sequence the source closed at, is opened: it is the copy's last
+    /// commit, so with it this database holds the accounts and every entry
+    /// before it. The entries alone do not say so. Any other, or none, and
+    /// the partition is held unserved, naming both sequences (4.2 step 5).
+    /// A head open below the token exactly at `closing`, its let-go alone
+    /// lost in a failover, is opened as one let go is.
     pub fn open_under(
         &self,
         partition: &str,
@@ -6508,7 +6547,7 @@ impl PostgresStore {
                                                           last_digest, writer_group, generation)
                          SELECT $1::text, $2::bigint, $3::bigint, $4::text, $5::bytea,
                                 $6::integer, $7::integer
-                          WHERE $7::integer >= {}
+                          WHERE ($7::integer >= {} AND NOT $8::boolean)
                              OR EXISTS (SELECT 1 FROM book_partition_head WHERE partition = $1)
                          ON CONFLICT (partition) DO UPDATE
                             SET sequence = EXCLUDED.sequence, epoch = EXCLUDED.epoch,
@@ -6516,10 +6555,11 @@ impl PostgresStore {
                                 writer_group = EXCLUDED.writer_group,
                                 generation = EXCLUDED.generation, state = 'open'
                           WHERE NOT $8::boolean
-                             OR ((book_partition_head.state = 'let-go'
-                                  OR ((book_partition_head.generation, book_partition_head.epoch)
-                                          < (EXCLUDED.generation, EXCLUDED.epoch)
-                                      AND book_partition_head.sequence <= EXCLUDED.sequence))
+                             OR (book_partition_head.sequence = EXCLUDED.sequence
+                                 AND (book_partition_head.state = 'let-go'
+                                      OR (book_partition_head.generation,
+                                          book_partition_head.epoch)
+                                          < (EXCLUDED.generation, EXCLUDED.epoch))
                                  AND (book_partition_head.generation, book_partition_head.epoch)
                                      <= (EXCLUDED.generation, EXCLUDED.epoch))",
                         meridian_changes::captured::greatest_generation_of(BOOK_HEADS)
@@ -6549,7 +6589,9 @@ impl PostgresStore {
                         &[&partition],
                     )
                     .map_err(unavailable)?;
+                let mut holds = 0;
                 if let Some(held) = held {
+                    holds = held.get::<_, i64>(4).max(0) as u64;
                     let head = meridian_changes::token::Token {
                         generation: u32::try_from(held.get::<_, i32>(0)).unwrap_or_default(),
                         epoch: held.get::<_, i64>(1) as u64,
@@ -6569,16 +6611,23 @@ impl PostgresStore {
                     {
                         return Ok(epoch);
                     }
-                    if head < token {
+                    if holds > closing {
                         return Err(StoreError::Unavailable(format!(
-                            "{partition}'s head in book database {} is open under {head} at \
-                             sequence {}, past its last move's close at {closing}: not opened \
-                             under {token}",
+                            "{partition}'s head in book database {} is held under {head} at \
+                             sequence {holds}, past its last move's close at {closing}: not \
+                             opened under {token}",
                             self.database_number(),
-                            held.get::<_, i64>(4)
                         )));
                     }
                 }
+                let words = meridian_changes::assignment::not_the_close(
+                    partition,
+                    &self.named_here(),
+                    closing,
+                    holds,
+                );
+                short = Some(words.clone());
+                return Err(StoreError::Unavailable(words));
             }
             if opened == 1 && compared {
                 let holds: i64 = tx
