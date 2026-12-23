@@ -217,6 +217,7 @@ fn asked(
         } else {
             request.after_map_position
         },
+        generation: None,
         stores: if store.is_empty() {
             scope.stores.iter().map(|store| store.to_string()).collect()
         } else {
@@ -247,6 +248,7 @@ pub fn answered(
         entries,
         position,
         shapes,
+        ..
     } = store.owner_map(whose, ANSWERS_WITHIN, &|configuration| {
         asked(request, scope(configuration, sender)?, payload_most)
     })?;

@@ -221,7 +221,7 @@ fn a_page_is_cut_between_two_changes_and_the_next_read_goes_on() {
         record
             .query(
                 "SELECT item, changed_at, items
-                   FROM ownership_map_items($1, ARRAY['bor'], NULL, NULL, NULL, $2, 100)",
+                   FROM ownership_map_items($1, NULL, ARRAY['bor'], NULL, NULL, NULL, $2, 100)",
                 &[&after, &most],
             )
             .unwrap()
@@ -262,7 +262,7 @@ fn a_take_of_a_group_is_one_change_for_all_its_items() {
     }
     let together = record
         .query(
-            "SELECT item FROM ownership_map_items($1, ARRAY['bor'], NULL, NULL, NULL, 1, 100)",
+            "SELECT item FROM ownership_map_items($1, NULL, ARRAY['bor'], NULL, NULL, NULL, 1, 100)",
             &[&from],
         )
         .unwrap();
@@ -694,25 +694,62 @@ fn a_position_past_the_records_newest_change_is_answered_the_whole_map() {
     assert!(next.entries.is_empty(), "read on as from any listing");
 }
 
-/// The tail likewise: past the record's newest change once it went back, it
-/// tells the raise, every entry of it.
+/// A record that went back and has caught up to the position asked after,
+/// by its raise alone or by what followed it: the generation the position
+/// was answered in says so, and the map is answered whole.
 #[test]
-fn a_tail_past_the_records_newest_change_tells_the_raise() {
-    let (url, _store, mut record) = mapped("map_tail_back");
-    let bus = bus();
-    let mut heard = following(&url, &bus, &mut record);
-    changed_five_times(&mut record);
-    while told(&mut heard, Duration::from_millis(1000)).is_some() {}
-    gone_back_and_raised(&mut record, 4);
-    let mut items: Vec<String> = (0..3)
-        .map(|_| {
-            let entry = told(&mut heard, Duration::from_secs(10)).expect("the raise is told");
-            assert!(entry.generation > 1000, "{entry:?}");
-            entry.item
-        })
-        .collect();
-    items.sort();
-    assert_eq!(items, ["P0", "P1", "P2"]);
+fn a_position_of_another_generation_is_answered_the_whole_map() {
+    for lost in [1, 2] {
+        let (_url, _store, mut record) = mapped(&format!("map_caught_up_{lost}"));
+        changed_five_times(&mut record);
+        let held = read(&mut record, &all(0)).unwrap();
+        gone_back_and_raised(&mut record, lost);
+        if lost > 1 {
+            take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+        }
+        assert_eq!(
+            super::assignment::last_change(&mut record) as u64,
+            held.position,
+            "caught up"
+        );
+        let after = |page: &Page| Asked {
+            generation: Some(page.generation),
+            ..all(page.position)
+        };
+        let page = read(&mut record, &after(&held)).unwrap();
+        assert_eq!(page, read(&mut record, &all(0)).unwrap(), "{lost} lost");
+        assert!(page.generation > held.generation);
+        assert!(page.entries.iter().all(|e| e.generation == page.generation));
+        let next = read(&mut record, &after(&page)).unwrap();
+        assert!(next.entries.is_empty(), "read on as from any listing");
+    }
+}
+
+/// The tail likewise, whether the record is still behind the position it
+/// holds or its raise took the number of the one change lost: it tells the
+/// raise, every entry of it.
+#[test]
+fn a_tail_whose_record_went_back_tells_the_raise() {
+    for lost in [4, 1] {
+        let (url, _store, mut record) = mapped(&format!("map_tail_back_{lost}"));
+        let bus = bus();
+        let mut heard = following(&url, &bus, &mut record);
+        changed_five_times(&mut record);
+        while told(&mut heard, Duration::from_millis(1000)).is_some() {}
+        let head = super::assignment::last_change(&mut record);
+        gone_back_and_raised(&mut record, lost);
+        assert_eq!(super::assignment::last_change(&mut record), head - lost + 1);
+        let mut items: Vec<String> = (0..3)
+            .map(|_| {
+                let entry = told(&mut heard, Duration::from_secs(10))
+                    .unwrap_or_else(|| panic!("{lost} lost: the raise is not told"));
+                assert!(entry.generation > 1000, "{entry:?}");
+                entry.item
+            })
+            .collect();
+        items.sort();
+        assert_eq!(items, ["P0", "P1", "P2"]);
+    }
 }
 
 /// M2 6.4: a control database on a timeline the record's generation was not

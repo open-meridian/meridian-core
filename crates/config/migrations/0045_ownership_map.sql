@@ -5,15 +5,16 @@
 -- - `ownership_map_shapes(stores)`: each store named, its shape number, none
 --   where the record holds no shape for it or its seed has not passed (M2
 --   2.5): a store whose items are not all here yet has no map to answer.
---   With the feed's watermark.
--- - `ownership_map_items(after, stores, datasets, item, account, most,
---   read_most)`: the items of the stores named that changed after the
---   sequence `after`, each with its owner, its state, the move's target, its
---   token `(generation, greatest(item epoch, its group's seat epoch))` (M2
---   2.3: computed here, never in a store), and `changed_at`, the sequence of
---   the last change that touched it: its own row's, its group's seat's, or
---   the generation's. In that order, `most` of them, with how many there are
---   and how many its change touched together.
+--   With the feed's watermark and the record's generation, the position an
+--   answer is complete to.
+-- - `ownership_map_items(after, after_generation, stores, datasets, item,
+--   account, most, read_most)`: the items of the stores named that changed
+--   after the sequence `after`, each with its owner, its state, the move's
+--   target, its token `(generation, greatest(item epoch, its group's seat
+--   epoch))` (M2 2.3: computed here, never in a store), and `changed_at`,
+--   the sequence of the last change that touched it: its own row's, its
+--   group's seat's, or the generation's. In that order, `most` of them, with
+--   how many there are and how many its change touched together.
 --
 --   A page is cut only between two sequences, since an asker reads on after
 --   the last one it was answered: items one change touched together (a take
@@ -23,10 +24,14 @@
 --
 --   Asked after the feed's newest change, it reads that one row alone: an
 --   asker that reads on a timer costs the record next to nothing while
---   nothing changes. Asked after a sequence the feed has not reached, it
---   answers from the first: the asker was answered by a record that has
---   since gone back (a restore, a failover that lost its last changes), and
---   its position says nothing of this one.
+--   nothing changes. Asked after a sequence the feed has not reached, or
+--   one answered in another generation, it answers from the first: the
+--   asker was answered by a record that has since gone back (a restore, a
+--   failover that lost its last changes), and its position says nothing of
+--   this one. The sequence alone does not show it once the record has
+--   caught up: the raise takes the number of the first change lost. The
+--   generation always does, since no record is read again before its raise.
+--   `after_generation` null is an asker that cannot say it.
 --
 --   `datasets` narrows the lake's items to those of the datasets named; none
 --   given is every one. `item` and `account` each look one entry up alone.
@@ -53,7 +58,8 @@ DO $do$
 BEGIN
     EXECUTE
         'CREATE FUNCTION ownership_map_shapes(stores text[])
-         RETURNS TABLE (store text, shape_number bigint, watermark bigint)
+         RETURNS TABLE (store text, shape_number bigint, watermark bigint,
+                        generation integer)
          LANGUAGE sql
          STABLE
          SECURITY DEFINER
@@ -61,14 +67,16 @@ BEGIN
          AS ' || quote_literal($body$
     SELECT asked.store,
            CASE WHEN s.seed_passed IS NOT NULL THEN s.shape_number END,
-           h.last_sequence
+           h.last_sequence, g.generation
       FROM ownership_change_head h
+     CROSS JOIN ownership_generation g
      CROSS JOIN unnest($1) AS asked(store)
       LEFT JOIN ownership_shape s ON s.store = asked.store
      ORDER BY asked.store
 $body$);
     EXECUTE
-        'CREATE FUNCTION ownership_map_items(after bigint, stores text[], datasets text[],
+        'CREATE FUNCTION ownership_map_items(after bigint, after_generation integer,
+                                             stores text[], datasets text[],
                                              item text, account text,
                                              most integer, read_most integer)
          RETURNS TABLE (store text, item text, writer_group integer, state text,
@@ -80,9 +88,11 @@ $body$);
          SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
          AS ' || quote_literal($body$
     WITH asked AS (
-        SELECT CASE WHEN $1 > h.last_sequence THEN 0 ELSE $1 END AS after,
+        SELECT CASE WHEN $1 > h.last_sequence OR $2 <> g.generation THEN 0
+                    ELSE $1 END AS after,
                h.last_sequence AS newest
           FROM ownership_change_head h
+         CROSS JOIN ownership_generation g
     ), raised AS (
         SELECT max(c.sequence) AS at FROM ownership_change c WHERE c.what = 'generation'
     ), seats AS MATERIALIZED (
@@ -90,7 +100,7 @@ $body$);
                (SELECT max(c.sequence) FROM ownership_change c
                  WHERE c.what = 'seat:' || s.store || '/' || s.writer_group) AS at
           FROM ownership_seat s
-         WHERE s.store = ANY ($2)
+         WHERE s.store = ANY ($3)
     ), entries AS MATERIALIZED (
         SELECT i.store, i.item, i.writer_group, i.state, i.target_group, g.generation,
                greatest(i.epoch, coalesce(s.epoch, 0)) AS epoch,
@@ -103,13 +113,13 @@ $body$);
          CROSS JOIN raised r
           LEFT JOIN seats s ON s.store = i.store AND s.writer_group = i.writer_group
          WHERE (SELECT q.after < q.newest FROM asked q)
-           AND i.store = ANY ($2)
-           AND ($3 IS NULL OR i.store <> 'lake'
-                OR regexp_replace(i.item, '/[0-9a-f]{4}-[0-9a-f]{4}$', '') = ANY ($3))
-           AND ($4 IS NULL OR i.item = $4)
-           AND ($5 IS NULL OR (i.store = 'bor'
+           AND i.store = ANY ($3)
+           AND ($4 IS NULL OR i.store <> 'lake'
+                OR regexp_replace(i.item, '/[0-9a-f]{4}-[0-9a-f]{4}$', '') = ANY ($4))
+           AND ($5 IS NULL OR i.item = $5)
+           AND ($6 IS NULL OR (i.store = 'bor'
                 AND i.item = (SELECT a.partition FROM ownership_account a
-                               WHERE a.account_id = $5)))
+                               WHERE a.account_id = $6)))
     ), ranked AS (
         SELECT e.*, count(*) OVER () AS items,
                count(*) OVER (PARTITION BY e.changed_at) AS together,
@@ -121,9 +131,9 @@ $body$);
     SELECT k.store, k.item, k.writer_group, k.state, k.target_group, k.generation, k.epoch,
            k.changed_at, k.items, k.together
       FROM ranked k
-     WHERE k.through <= $6 OR k.changed_at = k.first_at
+     WHERE k.through <= $7 OR k.changed_at = k.first_at
      ORDER BY k.changed_at, k.store, k.item
-     LIMIT greatest($6::bigint, $7::bigint)
+     LIMIT greatest($7::bigint, $8::bigint)
 $body$);
     EXECUTE
         'CREATE FUNCTION ownership_change_told()
@@ -141,8 +151,8 @@ END
 $do$;
 
 REVOKE ALL ON FUNCTION ownership_map_shapes(text[]) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ownership_map_items(bigint, text[], text[], text, text, integer, integer)
-    FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_map_items(bigint, integer, text[], text[], text, text, integer,
+                                           integer) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_change_told() FROM PUBLIC;
 
 CREATE TRIGGER ownership_change_told AFTER INSERT ON ownership_change

@@ -9,8 +9,9 @@
 //! between two of the record's changes. The position answered is how far the answer is
 //! complete, so an asker reads on after it until an answer holds no entry.
 //!
-//! A position the record has not reached was answered by a record that has
-//! since gone back, and is answered from the first. A control database the
+//! A position the record has not reached, or answered in another generation,
+//! was answered by a record that has since gone back, and is answered from
+//! the first. A control database the
 //! generation was not raised for answers nothing (M2 6.4).
 
 use std::time::{Duration, Instant};
@@ -44,6 +45,10 @@ pub const BOOK: &str = "bor";
 pub struct Asked {
     /// The entries changed after this sequence; 0 from the first.
     pub after: u64,
+    /// The generation that sequence was answered in; none where the asker
+    /// can't say it, and a record that went back and has caught up to the
+    /// sequence is then not seen.
+    pub generation: Option<u32>,
     /// The stores whose entries are answered.
     pub stores: Vec<String>,
     /// The lake's datasets whose entries are answered; every one where none.
@@ -59,6 +64,7 @@ impl Default for Asked {
     fn default() -> Self {
         Self {
             after: 0,
+            generation: None,
             stores: Vec::new(),
             datasets: None,
             alone: None,
@@ -77,11 +83,13 @@ pub enum Alone {
 }
 
 /// The map as answered: what changed after the position asked, in the
-/// record's order, and how far that is complete.
+/// record's order, and how far that is complete: a sequence, in a
+/// generation.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Page {
     pub entries: Vec<OwnerMapEntry>,
     pub position: u64,
+    pub generation: u32,
     pub shapes: Vec<StoreShape>,
 }
 
@@ -192,11 +200,18 @@ pub fn read_as<E>(
     paged(read, bytes_most).map_err(refused)
 }
 
-/// What the two calls answered: each store's shape, the record's newest
-/// change, and the items' rows.
-type Read = (Vec<StoreShape>, u64, Vec<postgres::Row>);
+/// Where the record stood: its newest change, and its generation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Newest {
+    sequence: u64,
+    generation: u32,
+}
 
-fn paged((shapes, watermark, rows): Read, bytes_most: usize) -> Result<Page, NotRead> {
+/// What the two calls answered: each store's shape, where the record stood,
+/// and the items' rows.
+type Read = (Vec<StoreShape>, Newest, Vec<postgres::Row>);
+
+fn paged((shapes, newest, rows): Read, bytes_most: usize) -> Result<Page, NotRead> {
     let (mut total, mut together) = (0, 0);
     let mut entries = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -206,10 +221,11 @@ fn paged((shapes, watermark, rows): Read, bytes_most: usize) -> Result<Page, Not
         }
         entries.push(entry(row).map_err(silent)?);
     }
-    let (entries, position) = cut(entries, total, together, watermark, bytes_most)?;
+    let (entries, position) = cut(entries, total, together, newest.sequence, bytes_most)?;
     Ok(Page {
         entries,
         position,
+        generation: newest.generation,
         shapes,
     })
 }
@@ -249,10 +265,10 @@ fn read_in(
     }
     by.bounds(tx)?;
     let mut shapes = Vec::new();
-    let mut watermark = 0;
+    let mut newest = Newest::default();
     for row in tx
         .query(
-            "SELECT store, shape_number, watermark FROM ownership_map_shapes($1)",
+            "SELECT store, shape_number, watermark, generation FROM ownership_map_shapes($1)",
             &[&asked.stores],
         )
         .map_err(silent)?
@@ -261,7 +277,10 @@ fn read_in(
         let Some(number) = row.try_get::<_, Option<i64>>(1).map_err(silent)? else {
             return Err(NotRead::NotSeeded(store));
         };
-        watermark = unsigned(row.try_get(2).map_err(silent)?);
+        newest = Newest {
+            sequence: unsigned(row.try_get(2).map_err(silent)?),
+            generation: counted(row.try_get(3).map_err(silent)?),
+        };
         shapes.push(StoreShape {
             store,
             shape_number: unsigned(number),
@@ -277,9 +296,12 @@ fn read_in(
         .query(
             "SELECT store, item, writer_group, state, target_group, generation, epoch,
                     changed_at, items, together
-               FROM ownership_map_items($1, $2, $3, $4, $5, $6, $7)",
+               FROM ownership_map_items($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
                 &i64::try_from(asked.after).unwrap_or(i64::MAX),
+                &asked
+                    .generation
+                    .map(|held| i32::try_from(held).unwrap_or(i32::MAX)),
                 &asked.stores,
                 &asked.datasets,
                 &item,
@@ -289,7 +311,7 @@ fn read_in(
             ],
         )
         .map_err(silent)?;
-    Ok((shapes, watermark, rows))
+    Ok((shapes, newest, rows))
 }
 
 /// The entries one answer holds, and how far it is complete: `watermark`
@@ -341,15 +363,14 @@ fn cut(
 }
 
 fn entry(row: &postgres::Row) -> Result<OwnerMapEntry, postgres::Error> {
-    let group = |value: i32| u32::try_from(value).unwrap_or_default();
-    let owner = group(row.try_get(2)?);
+    let owner = counted(row.try_get(2)?);
     let moving = row.try_get::<_, String>(3)? == "moving";
     let target: Option<i32> = row.try_get(4)?;
     Ok(OwnerMapEntry {
         store: row.try_get(0)?,
         item: row.try_get(1)?,
         owner_segment: writer(owner),
-        generation: group(row.try_get(5)?),
+        generation: counted(row.try_get(5)?),
         epoch: unsigned(row.try_get(6)?),
         state: if moving {
             OwnerMapEntryState::Moving
@@ -358,7 +379,7 @@ fn entry(row: &postgres::Row) -> Result<OwnerMapEntry, postgres::Error> {
         } as i32,
         target_owner_segment: target
             .filter(|_| moving)
-            .map(|target| writer(group(target)))
+            .map(|target| writer(counted(target)))
             .unwrap_or_default(),
         map_position: unsigned(row.try_get(7)?),
         read_segment: readers(owner),
@@ -370,21 +391,31 @@ fn unsigned(value: i64) -> u64 {
     u64::try_from(value).unwrap_or_default()
 }
 
-/// The record's newest change: where the tail starts.
-fn watermark(client: &mut postgres::Client) -> Result<u64, String> {
+fn counted(value: i32) -> u32 {
+    u32::try_from(value).unwrap_or_default()
+}
+
+/// Where the record stands: where the tail starts.
+fn newest(client: &mut postgres::Client) -> Result<Newest, String> {
     client
         .query_one(
-            "SELECT watermark FROM ownership_map_shapes(ARRAY[$1])",
+            "SELECT watermark, generation FROM ownership_map_shapes(ARRAY[$1])",
             &[&BOOK],
         )
-        .and_then(|row| row.try_get(0))
-        .map(unsigned)
+        .and_then(|row| {
+            Ok(Newest {
+                sequence: unsigned(row.try_get(0)?),
+                generation: counted(row.try_get(1)?),
+            })
+        })
         .map_err(|failed| said(&failed))
 }
 
 /// The tail of the owner map: each entry a committed change touched, told
 /// once, in the record's order. It starts at the record's newest change; an
-/// asker that wants what came before, or missed one, reads.
+/// asker that wants what came before, or missed one, reads. The generation is
+/// kept beside the position, so a record that went back is told from the
+/// first, one that has caught up to the position too.
 pub struct Tail;
 
 impl Tail {
@@ -420,7 +451,7 @@ impl Tail {
         url: &str,
         stores: &[String],
         tell: &impl Fn(&OwnerMapEntry) -> Result<(), String>,
-        held: &mut Option<u64>,
+        held: &mut Option<Newest>,
     ) -> Result<(), String> {
         use postgres::fallible_iterator::FallibleIterator;
         let config = crate::database_config(url).map_err(|e| e.to_string())?;
@@ -429,13 +460,14 @@ impl Tail {
         client
             .batch_execute(&format!("LISTEN {CHANGES_CHANNEL}"))
             .map_err(|e| e.to_string())?;
-        let after = match *held {
-            Some(after) => after,
-            None => watermark(&mut client)?,
+        let from = match *held {
+            Some(from) => from,
+            None => newest(&mut client)?,
         };
-        *held = Some(after);
+        *held = Some(from);
         let mut asked = Asked {
-            after,
+            after: from.sequence,
+            generation: Some(from.generation),
             stores: stores.to_vec(),
             // Told one by one: no answer's size bounds a page of it.
             bytes_most: usize::MAX,
@@ -450,7 +482,11 @@ impl Tail {
                     tell(entry)?;
                 }
                 asked.after = page.position;
-                *held = Some(page.position);
+                asked.generation = Some(page.generation);
+                *held = Some(Newest {
+                    sequence: page.position,
+                    generation: page.generation,
+                });
                 if page.entries.is_empty() {
                     break;
                 }
