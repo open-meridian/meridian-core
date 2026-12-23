@@ -1,0 +1,603 @@
+//! The owner map read from the record and its tail (M5 5.1; M2 2.3; v32
+//! item 3): every item with the record's token, a page cut only between two
+//! changes, an account looked up and never listed, and a change published
+//! once it commits.
+
+use super::assignment::item;
+use super::ownership::{client, raise, seed, take};
+use super::*;
+use meridian_bus::sender::Verified;
+use meridian_changes::assignment::{self, Change, Moved, Mover};
+use meridian_changes::owner_map::{read, Asked, NotRead, Page};
+use meridian_changes::token::Token;
+use meridian_config::owner_map::{answered, changed_subject, spawn_tail};
+use meridian_domain::v1::{
+    OwnerMapChangedEvent, OwnerMapEntry, OwnerMapEntryState, ReadOwnerMapRequest, StoreShape,
+};
+use prost::Message;
+use std::time::{Duration, Instant};
+
+/// The book at two writer groups, P0 and P1 in group 0 and P2 in group 1,
+/// and the lake at one, with its control partition and two datasets, one
+/// split in two; every seed passed.
+fn mapped(tag: &str) -> (Scratch, PostgresStore, postgres::Client) {
+    let (url, store) = store_at(tag);
+    let mut record = client(&url);
+    seed(&mut record, "bor", 2, 0, 4).unwrap();
+    seed(&mut record, "bor", 2, 1, 9).unwrap();
+    seed(&mut record, "lake", 1, 0, 2).unwrap();
+    for (name, group, epoch) in [("P0", 0, 3), ("P1", 0, 6), ("P2", 1, 5)] {
+        assignment::seed(&mut record, &item("bor", name), group, group, epoch).unwrap();
+    }
+    for name in [
+        "control",
+        "feed-1:daily/0000-7fff",
+        "feed-1:daily/8000-ffff",
+        "feed-1:minute",
+    ] {
+        assignment::seed(&mut record, &item("lake", name), 0, 0, 1).unwrap();
+    }
+    for store in ["bor", "lake"] {
+        meridian_changes::seat::pass_seed(&mut record, store).unwrap();
+    }
+    (url, store, record)
+}
+
+fn all(after: u64) -> Asked {
+    Asked {
+        after,
+        stores: vec!["bor".into(), "lake".into()],
+        ..Default::default()
+    }
+}
+
+fn items(page: &Page) -> Vec<&str> {
+    let mut names: Vec<&str> = page.entries.iter().map(|e| e.item.as_str()).collect();
+    names.sort();
+    names
+}
+
+/// A read as one of the deployment's own components asks it.
+fn asks(store: &PostgresStore, request: ReadOwnerMapRequest) -> Result<Vec<OwnerMapEntry>, String> {
+    answered(store, &Verified::Here, &request, 1024 * 1024).map(|reply| reply.entries)
+}
+
+fn intent(record: &mut postgres::Client, name: &str, to: (u32, u32)) -> Change {
+    Change::Intent {
+        read: assignment::now(record, &item("bor", name))
+            .unwrap()
+            .unwrap(),
+        to,
+        why: "moved by the operator".into(),
+    }
+}
+
+/// Group 0's seat of the book taken by `holder` from the epoch it read.
+fn mover(record: &mut postgres::Client, holder: &str, held: (Option<&str>, i64)) -> Mover {
+    let (generation, epoch) = take(record, "bor", 0, 2, held, holder).unwrap();
+    Mover {
+        holder: holder.into(),
+        seat: Token {
+            generation: generation as u32,
+            epoch: epoch as u64,
+        },
+    }
+}
+
+/// M5 5.1, M2 2.3: every item, its owner and its readers' segment, its state
+/// and the token the record computes, the greater of the item's epoch and
+/// its group's seat's; with each store's shape.
+#[test]
+fn the_map_lists_every_item_with_the_records_token_and_its_shape() {
+    let (_url, store, mut record) = mapped("map_lists");
+    let page = read(&mut record, &all(0)).unwrap();
+    assert_eq!(page.entries.len(), 7);
+    assert_eq!(
+        page.shapes,
+        vec![
+            StoreShape {
+                store: "bor".into(),
+                shape_number: 1
+            },
+            StoreShape {
+                store: "lake".into(),
+                shape_number: 1
+            },
+        ]
+    );
+    for entry in &page.entries {
+        let held = assignment::now(&mut record, &item(&entry.store, &entry.item))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (entry.generation, entry.epoch),
+            (held.token.generation, held.token.epoch),
+            "{entry:?}"
+        );
+        assert_eq!(entry.owner_segment, format!("g{}", held.writer_group));
+        assert_eq!(entry.read_segment, format!("r{}", held.writer_group));
+        assert_eq!(entry.state, OwnerMapEntryState::Open as i32);
+        assert!(entry.target_owner_segment.is_empty());
+    }
+    let epoch = |name: &str| page.entries.iter().find(|e| e.item == name).unwrap().epoch;
+    assert_eq!((epoch("P0"), epoch("P1"), epoch("P2")), (4, 6, 9));
+    // One item alone, whenever it last changed.
+    let alone = asks(
+        &store,
+        ReadOwnerMapRequest {
+            after_map_position: page.position,
+            store: "bor".into(),
+            item: "P2".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(alone.len(), 1);
+    assert_eq!((alone[0].item.as_str(), alone[0].epoch), ("P2", 9));
+}
+
+/// The lake's items narrowed to the datasets asked, their ranges with them,
+/// before the page is counted.
+#[test]
+fn a_listing_holds_only_the_stores_and_datasets_asked() {
+    let (_url, _store, mut record) = mapped("map_narrowed");
+    let narrowed = Asked {
+        stores: vec!["lake".into()],
+        datasets: Some(vec!["control".into(), "feed-1:daily".into()]),
+        ..Default::default()
+    };
+    let page = read(&mut record, &narrowed).unwrap();
+    assert_eq!(
+        items(&page),
+        [
+            "control",
+            "feed-1:daily/0000-7fff",
+            "feed-1:daily/8000-ffff"
+        ]
+    );
+    assert_eq!(page.shapes.len(), 1);
+}
+
+/// Read after a position, the map answers what a take, a move and a raise
+/// touched since, and nothing else; with nothing new, no entry.
+#[test]
+fn changes_after_a_position_are_the_items_a_take_a_move_and_a_raise_touched() {
+    let (url, _store, mut record) = mapped("map_after");
+    let from = read(&mut record, &all(0)).unwrap().position;
+    let none = read(&mut record, &all(from)).unwrap();
+    assert_eq!((none.entries.len(), none.position), (0, from));
+
+    let mover = mover(&mut record, "bor-0", (None, 4));
+    let taken = read(&mut record, &all(from)).unwrap();
+    assert_eq!(
+        items(&taken),
+        ["P0", "P1"],
+        "a take moves its group's tokens"
+    );
+    assert!(taken.entries.iter().all(|e| e.epoch == mover.seat.epoch));
+
+    let open = || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+    let p1 = item("bor", "P1");
+    let intended = intent(&mut record, "P1", (1, 1));
+    assignment::set(&open, &p1, &intended, &mover).unwrap();
+    let moving = read(&mut record, &all(taken.position)).unwrap();
+    assert_eq!(items(&moving), ["P1"]);
+    assert_eq!(moving.entries[0].state, OwnerMapEntryState::Moving as i32);
+    assert_eq!(moving.entries[0].owner_segment, "g0");
+    assert_eq!(moving.entries[0].target_owner_segment, "g1");
+
+    let switch = Change::Switch {
+        read: assignment::now(&mut record, &p1).unwrap().unwrap(),
+        kind: Moved::Partition,
+    };
+    assignment::set(&open, &p1, &switch, &mover).unwrap();
+    let moved = read(&mut record, &all(moving.position)).unwrap();
+    assert_eq!(items(&moved), ["P1"]);
+    assert_eq!(moved.entries[0].owner_segment, "g1");
+    assert_eq!(moved.entries[0].state, OwnerMapEntryState::Open as i32);
+    assert!(moved.entries[0].target_owner_segment.is_empty());
+
+    let generation = raise(&mut record, "restore", Some("r-1"), 100).unwrap();
+    let raised = read(&mut record, &all(moved.position)).unwrap();
+    assert_eq!(raised.entries.len(), 7, "a raise moves every token");
+    assert!(raised
+        .entries
+        .iter()
+        .all(|e| e.generation == generation as u32));
+}
+
+/// A page is cut between two changes and never inside one, and the next
+/// read goes on after it: read to the end, every item once.
+#[test]
+fn a_page_is_cut_between_two_changes_and_the_next_read_goes_on() {
+    let (_url, _store, mut record) = mapped("map_paged");
+    let mut page = |after: i64, most: i32| -> Vec<(String, i64, i64)> {
+        record
+            .query(
+                "SELECT item, changed_at, items
+                   FROM ownership_map_items($1, ARRAY['bor'], NULL, NULL, NULL, $2, 100)",
+                &[&after, &most],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect()
+    };
+    let first = page(0, 1);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].2, 3, "how many there are, beside the page");
+    let mut seen = Vec::new();
+    let mut after = 0;
+    loop {
+        let held = page(after, 2);
+        let Some(last) = held.last() else { break };
+        after = last.1;
+        seen.extend(held.into_iter().map(|(name, _, _)| name));
+    }
+    seen.sort();
+    assert_eq!(seen, ["P0", "P1", "P2"]);
+}
+
+/// The fact the CTO's ruling of 2026-12-23 inferred: a take of a group is
+/// one change of the record for all its items, so they share one position
+/// and are answered together, whatever the page.
+#[test]
+fn a_take_of_a_group_is_one_change_for_all_its_items() {
+    let (_url, _store, mut record) = mapped("map_together");
+    let from = super::assignment::last_change(&mut record);
+    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+    let changes = super::assignment::changed_after(&mut record, from);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0].0, "seat:bor/0");
+    let page = read(&mut record, &all(from as u64)).unwrap();
+    assert_eq!(items(&page), ["P0", "P1"]);
+    for entry in &page.entries {
+        assert_eq!(entry.map_position, from as u64 + 1);
+    }
+    let together = record
+        .query(
+            "SELECT item FROM ownership_map_items($1, ARRAY['bor'], NULL, NULL, NULL, 1, 100)",
+            &[&from],
+        )
+        .unwrap();
+    assert_eq!(together.len(), 2, "past a page of one, and never cut");
+}
+
+/// The bytes one entry of the book takes in an answer, and some: not two.
+const ONE_ENTRY: usize = 45;
+
+/// A take that touched more than an answer carries is refused by name: its
+/// store, its owner, its position and how many, never a cut list and never
+/// an empty one.
+#[test]
+fn a_take_past_the_payload_is_refused_by_name() {
+    let (_url, store, mut record) = mapped("map_past");
+    let from = read(&mut record, &all(0)).unwrap().position;
+    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+    let refused = answered(
+        &store,
+        &Verified::Here,
+        &ReadOwnerMapRequest {
+            after_map_position: from,
+            ..Default::default()
+        },
+        meridian_changes::owner_map::HEADROOM + ONE_ENTRY,
+    )
+    .unwrap_err();
+    assert!(refused.contains("failed-precondition"), "{refused}");
+    let position = format!("position {}", from + 1);
+    for named in ["bor's in g0", position.as_str(), "2 entries"] {
+        assert!(refused.contains(named), "{named}: {refused}");
+    }
+}
+
+/// The same take, read across answers with bundle 32.1's cursor inside a
+/// position: each item once, and the read ends. Red until core pins it.
+// INTERIM(v32): held out until bundle 32.1's cursor lets an answer be cut inside a change
+#[test]
+#[ignore = "not built yet: bundle 32.1's cursor inside a position"]
+fn a_take_past_the_payload_is_read_across_answers() {
+    let (_url, _store, mut record) = mapped("map_across");
+    let mut after = read(&mut record, &all(0)).unwrap().position;
+    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let small = Asked {
+            bytes_most: ONE_ENTRY,
+            ..all(after)
+        };
+        let page = read(&mut record, &small).expect("a change past one answer is read across two");
+        after = page.position;
+        seen.extend(page.entries.into_iter().map(|entry| entry.item));
+    }
+    seen.sort();
+    assert_eq!(seen, ["P0", "P1"]);
+}
+
+/// M5 5.1 (2026-12-21): an account's row is looked up only when it is asked
+/// for, answered as its partition's entry; no listing names an account, and
+/// one never placed has no entry.
+#[test]
+fn an_account_is_looked_up_and_never_listed() {
+    let (_url, store, mut record) = mapped("map_account");
+    let from = read(&mut record, &all(0)).unwrap().position;
+    meridian_changes::account::place(&mut record, "ACC-1", "P2").unwrap();
+    let of = |account: &str| {
+        asks(
+            &store,
+            ReadOwnerMapRequest {
+                store: "bor".into(),
+                account_id: account.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let held = of("ACC-1");
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (held[0].item.as_str(), held[0].owner_segment.as_str()),
+        ("P2", "g1")
+    );
+    assert!(
+        !format!("{held:?}").contains("ACC-1"),
+        "the partition alone"
+    );
+    assert!(of("ACC-2").is_empty());
+    let after = read(&mut record, &all(from)).unwrap();
+    assert!(after.entries.is_empty(), "a placement is on no listing");
+}
+
+/// A store whose seed has not passed has not every item in the record: it
+/// is unavailable, never listed short.
+#[test]
+fn a_store_whose_seed_has_not_passed_is_unavailable() {
+    let (url, store) = store_at("map_unseeded");
+    let mut record = client(&url);
+    let nothing = read(&mut record, &all(0)).unwrap_err();
+    assert_eq!(nothing, NotRead::NotSeeded("bor".into()));
+    // Seeded, and its seed not passed: `seed` passes it, so its own call.
+    record
+        .execute("SELECT ownership_seed_seat('lake', 1, 0, 2::bigint)", &[])
+        .unwrap();
+    assignment::seed(&mut record, &item("lake", "control"), 0, 0, 2).unwrap();
+    let refused = asks(
+        &store,
+        ReadOwnerMapRequest {
+            store: "lake".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(refused.contains("unavailable"), "{refused}");
+    assert!(
+        refused.contains("seed for lake has not passed"),
+        "{refused}"
+    );
+}
+
+/// A member that stands by answers from the record each time: once its
+/// connections are lost it is UNAVAILABLE inside its asker's deadline,
+/// though it answered a moment before, and answers again when they are back.
+#[test]
+fn a_standby_whose_database_is_lost_answers_unavailable_and_never_what_it_remembers() {
+    let (url, _writer, mut record) = mapped("map_standby");
+    let role = super::ownership::ExecuteOnly::on(&url, &schema_of(&mut record));
+    let login = role.name.clone();
+    record
+        .batch_execute(&format!("ALTER ROLE {login} PASSWORD 'standby-test'"))
+        .unwrap();
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let (_, place) = rest.split_once('@').unwrap();
+    let standby =
+        PostgresStore::connect(&format!("{scheme}://{login}:standby-test@{place}"), 2).unwrap();
+    let listing = ReadOwnerMapRequest::default;
+    assert_eq!(asks(&standby, listing()).unwrap().len(), 7);
+
+    record
+        .batch_execute(&format!("ALTER ROLE {login} NOLOGIN"))
+        .unwrap();
+    record
+        .query(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = $1",
+            &[&login],
+        )
+        .unwrap();
+    let asked_at = Instant::now();
+    let refused = asks(&standby, listing()).unwrap_err();
+    assert!(asked_at.elapsed() < Duration::from_secs(5), "{refused}");
+    assert!(refused.contains("unavailable"), "{refused}");
+    assert!(
+        refused.contains(meridian_changes::seat::CONTROL_SILENT),
+        "{refused}"
+    );
+
+    record
+        .batch_execute(&format!("ALTER ROLE {login} LOGIN"))
+        .unwrap();
+    let started = Instant::now();
+    while asks(&standby, listing()).is_err() {
+        assert!(started.elapsed() < Duration::from_secs(20), "never back");
+    }
+}
+
+fn schema_of(record: &mut postgres::Client) -> String {
+    record
+        .query_one("SELECT current_schema()::text", &[])
+        .unwrap()
+        .get(0)
+}
+
+fn bus() -> Arc<meridian_bus::Bus> {
+    Arc::new(meridian_bus::Bus::single(
+        "conductor-1",
+        Arc::new(meridian_bus::MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ))
+}
+
+fn told(subscription: &mut meridian_bus::Subscription, bound: Duration) -> Option<OwnerMapEntry> {
+    let deadline = Instant::now() + bound;
+    loop {
+        if let Some(delivery) = subscription.try_recv() {
+            return OwnerMapChangedEvent::decode(delivery.envelope.payload.as_slice())
+                .expect("an OwnerMapChangedEvent")
+                .entry;
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The tail of `url`'s map on `bus`, once it is known to follow: raises are
+/// made until one is heard.
+fn following(
+    url: &Scratch,
+    bus: &Arc<meridian_bus::Bus>,
+    record: &mut postgres::Client,
+) -> meridian_bus::Subscription {
+    let subject = changed_subject(&OwnerMapEntry {
+        store: "bor".into(),
+        item: "P0".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut heard = bus.subscribe_every(&subject);
+    spawn_tail(url.to_string(), Arc::clone(bus));
+    let started = Instant::now();
+    for restore in 100.. {
+        raise(
+            record,
+            "restore",
+            Some(&format!("start-{restore}")),
+            restore,
+        )
+        .unwrap();
+        if told(&mut heard, Duration::from_millis(500)).is_some() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "nothing was told"
+        );
+    }
+    while told(&mut heard, Duration::from_millis(500)).is_some() {}
+    heard
+}
+
+/// M5 5.1: an entry is published after its change commits, never before,
+/// and once.
+#[test]
+fn a_change_is_published_after_its_commit_and_never_before() {
+    let (url, _store, mut record) = mapped("map_tail");
+    let bus = bus();
+    let mut heard = following(&url, &bus, &mut record);
+    let mut tx = record.transaction().unwrap();
+    let taken: i64 = tx
+        .query_one(
+            "SELECT epoch FROM ownership_take_seat('bor', 0, 2, NULL, 4, 'bor-0', 'a lapse')",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        told(&mut heard, Duration::from_millis(1500)),
+        None,
+        "told before it committed"
+    );
+    tx.commit().unwrap();
+    let mut entries: Vec<OwnerMapEntry> = (0..2)
+        .map(|_| told(&mut heard, Duration::from_secs(10)).expect("told once it committed"))
+        .collect();
+    entries.sort_by(|a, b| a.item.cmp(&b.item));
+    assert_eq!(
+        (entries[0].item.as_str(), entries[1].item.as_str()),
+        ("P0", "P1")
+    );
+    assert!(entries.iter().all(|e| e.epoch == taken as u64));
+    assert_eq!(told(&mut heard, Duration::from_millis(500)), None, "once");
+}
+
+/// A gap in the tail: an asker that missed an event reads after the position
+/// its last read was complete to, and is given what it missed. What it heard
+/// since does not move that position: it says nothing of what came between.
+#[test]
+fn a_gap_in_the_tail_is_caught_up_by_the_read() {
+    let (url, _store, mut record) = mapped("map_gap");
+    let bus = bus();
+    let mut heard = following(&url, &bus, &mut record);
+    let complete_to = read(&mut record, &all(0)).unwrap().position;
+    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+    // Missed: heard by nobody.
+    while told(&mut heard, Duration::from_millis(1000)).is_some() {}
+    take(&mut record, "bor", 1, 2, (None, 9), "bor-1").unwrap();
+    let next = told(&mut heard, Duration::from_secs(10)).unwrap();
+    assert_eq!(next.item, "P2");
+    let after_it = read(&mut record, &all(next.map_position)).unwrap();
+    assert!(
+        after_it.entries.is_empty(),
+        "past the gap, nothing shows it"
+    );
+    let caught_up = read(&mut record, &all(complete_to)).unwrap();
+    assert_eq!(items(&caught_up), ["P0", "P1", "P2"]);
+}
+
+/// A publisher that dies between a change's commit and its event: the next
+/// one starts at the record's newest change and never tells it, and the
+/// read holds it.
+#[test]
+fn a_change_whose_publisher_died_is_never_told_and_is_read() {
+    let (url, _store, mut record) = mapped("map_died");
+    let complete_to = read(&mut record, &all(0)).unwrap().position;
+    // Committed with no publisher left to tell it.
+    take(&mut record, "bor", 1, 2, (None, 9), "bor-1").unwrap();
+    let bus = bus();
+    let mut heard = bus.subscribe_every("platform.config.bor.event.owner-map-changed");
+    spawn_tail(url.to_string(), Arc::clone(&bus));
+    assert_eq!(told(&mut heard, Duration::from_secs(3)), None);
+    let page = read(&mut record, &all(complete_to)).unwrap();
+    assert_eq!(items(&page), ["P2"]);
+}
+
+/// One listing at the size v32's target names, 1,608 ranges: one page, and
+/// its bytes and time printed for the record. The bound asserted is the
+/// default request deadline, never the figure.
+#[test]
+fn one_listing_of_1608_ranges_is_one_answer_inside_the_deadline() {
+    let (_url, store, mut record) = mapped("map_size");
+    for at in 0..1601 {
+        let name = format!("vendor-feed-{:02}:minute-bars-{:03}", at % 16, at);
+        assignment::seed(&mut record, &item("lake", &name), 0, 0, 1).unwrap();
+    }
+    let timed = |after: u64| {
+        let mut took: Vec<Duration> = Vec::new();
+        let mut reply = None;
+        for _ in 0..20 {
+            let started = Instant::now();
+            let request = ReadOwnerMapRequest {
+                after_map_position: after,
+                ..Default::default()
+            };
+            reply = Some(answered(&store, &Verified::Here, &request, 1024 * 1024).unwrap());
+            took.push(started.elapsed());
+        }
+        took.sort();
+        (reply.unwrap(), took[10], took[19])
+    };
+    let (reply, median, most) = timed(0);
+    assert_eq!(reply.entries.len(), 1608);
+    eprintln!(
+        "owner map: {} entries, {} bytes, median {median:?}, most {most:?}",
+        reply.entries.len(),
+        reply.encoded_len()
+    );
+    assert!(most < meridian_bus::constants::REQUEST_DEADLINE_DEFAULT_SECONDS);
+    let (nothing, median, most) = timed(reply.map_position);
+    assert!(nothing.entries.is_empty());
+    eprintln!(
+        "owner map, nothing new: {} bytes, median {median:?}, most {most:?}",
+        nothing.encoded_len()
+    );
+}

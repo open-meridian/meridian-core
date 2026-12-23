@@ -858,6 +858,25 @@ pub trait Store: crate::install_jobs::InstallJobs + Send + Sync {
         at_ns: i64,
     ) -> Result<bool>;
 
+    /// Whether the store answers within `bound`: asked before a read whose
+    /// asker waits only seconds, which a pool with no connection to give
+    /// would hold for longer than that. One in memory always does.
+    fn answers_within(&self, _bound: std::time::Duration) -> Result<()> {
+        Ok(())
+    }
+
+    /// The owner map from the record (M5 5.1), a store that keeps none
+    /// silent: never an empty map.
+    fn owner_map(
+        &self,
+        _asked: &meridian_changes::owner_map::Asked,
+    ) -> std::result::Result<meridian_changes::owner_map::Page, meridian_changes::owner_map::NotRead>
+    {
+        Err(meridian_changes::owner_map::NotRead::Silent(
+            "this store keeps no ownership record".into(),
+        ))
+    }
+
     /// Every change recorded for one access group and the permissions to it,
     /// gap and rewrite records included, in the order recorded.
     fn access_changes(&self, access_group_id: &str) -> Result<Vec<AccessChangeRecord>>;

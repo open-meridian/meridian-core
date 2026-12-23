@@ -198,6 +198,18 @@ impl Store for Shared {
         self.inner.group_changes(group, group_id)
     }
 
+    fn answers_within(&self, bound: Duration) -> Result<()> {
+        self.inner.answers_within(bound)
+    }
+
+    fn owner_map(
+        &self,
+        asked: &meridian_changes::owner_map::Asked,
+    ) -> std::result::Result<meridian_changes::owner_map::Page, meridian_changes::owner_map::NotRead>
+    {
+        self.inner.owner_map(asked)
+    }
+
     fn access_changes(&self, access_group_id: &str) -> Result<Vec<AccessChangeRecord>> {
         self.inner.access_changes(access_group_id)
     }

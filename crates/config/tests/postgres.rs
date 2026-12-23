@@ -4118,6 +4118,8 @@ mod conformance;
 mod install_jobs;
 #[path = "postgres/item_tokens.rs"]
 mod item_tokens;
+#[path = "postgres/owner_map.rs"]
+mod owner_map;
 #[path = "postgres/ownership.rs"]
 mod ownership;
 #[path = "postgres/raise.rs"]

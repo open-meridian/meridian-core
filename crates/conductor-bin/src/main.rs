@@ -265,6 +265,10 @@ fn run() -> Result<(), String> {
         // Its requests' sender segment is its component's name: the runtime's
         // credential is shared by four (M5 4.1; Q2, condition 1).
         bus.send_as("conductor")?;
+        // The owner map's read, answered by every member, one that stands by
+        // too: from the record each time, and no Lease is needed to read it
+        // (M5 5.1).
+        meridian_config::owner_map::serve(&bus, Arc::clone(&store));
         // Told to stop, heard from here on: while it stands by, while it
         // takes its seat at its start, and while it serves. Before, a
         // signal in either wait killed it where it stood (review-245-r6
@@ -416,6 +420,7 @@ fn run() -> Result<(), String> {
         // schemes to it (contract v25, W3.28); read below as before.
         let licence: meridian_conductor::reference::Licence = Arc::default();
 
+        // INTERIM(v32): the owner map's tail (meridian_config::owner_map::spawn_tail) is not started until bundle 32.1 carries its scoped subject; until then askers read on a timer
         // The config domain: registered and subscribed before the loop
         // starts, so nothing the dashboard or a sidecar asks is missed.
         meridian_config::serve_with(

@@ -1407,6 +1407,29 @@ impl Store for PostgresStore {
             .collect()
     }
 
+    fn answers_within(&self, bound: std::time::Duration) -> Result<()> {
+        self.pool
+            .get_timeout(bound)
+            .map(|_| ())
+            .map_err(unavailable)
+    }
+
+    /// On a connection of the pool's as it is: a read of the record, which a
+    /// standby answers too, never the way a commit's connection is taken,
+    /// which may raise this store's epoch on a new database timeline.
+    fn owner_map(
+        &self,
+        asked: &meridian_changes::owner_map::Asked,
+    ) -> std::result::Result<meridian_changes::owner_map::Page, meridian_changes::owner_map::NotRead>
+    {
+        let mut conn = self.pool.get().map_err(|failed| {
+            meridian_changes::owner_map::NotRead::Silent(meridian_changes::seat::silent(
+                &failed.to_string(),
+            ))
+        })?;
+        meridian_changes::owner_map::read(&mut conn, asked)
+    }
+
     fn access_changes(&self, access_group_id: &str) -> Result<Vec<AccessChangeRecord>> {
         let rows = self
             .conn()?

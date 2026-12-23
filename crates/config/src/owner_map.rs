@@ -1,0 +1,331 @@
+//! The owner map, served (M5 5.1; v32 item 3): `ReadOwnerMap`, which every
+//! member of the conductor answers from the record, a standby among them,
+//! and the tail that publishes each entry a change touched, once the change
+//! commits.
+//!
+//! An asker is answered inside what it may see: the stores its roles send a
+//! routed request to, and, of the lake's, the datasets it is entitled to.
+//! What it may not see is refused before the record is read, so a refusal
+//! never says whether the item is there. Where the record does not answer,
+//! nor does this: UNAVAILABLE, to be asked again, never an empty map.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use meridian_bus::bus_tables::Request;
+use meridian_bus::sender::{verified, Class, Verified};
+use meridian_bus::{refusal_status_retrying, refusal_with_status, Bus, RefusalStatus};
+use meridian_changes::owner_map::{self, Alone, Asked, NotRead, Page, BOOK, HEADROOM};
+use meridian_domain::v1::{
+    OwnerMapChangedEvent, OwnerMapEntry, ReadOwnerMapReply, ReadOwnerMapRequest,
+};
+use prost::Message;
+
+use crate::store::{Snapshot, Store};
+
+pub const READ_OWNER_MAP: &str = "platform.config.query.read-owner-map";
+
+/// The lake's store name.
+const LAKE: &str = "lake";
+
+/// The lake's items every asker of the lake may see, beside its datasets:
+/// its control partition, and the reserved dataset's ranges its kept state
+/// is in (M5 4.4). Neither names anyone's data.
+const EVERY_ASKERS: [&str; 2] = [meridian_changes::CONTROL, "kept-state"];
+
+/// How long an asker waits before it asks a silent record again.
+const ASK_AGAIN_SECONDS: u32 = 2;
+
+/// How long the record has to give a connection, inside the default deadline
+/// of the asker that waits ([`meridian_bus::constants`], 5 seconds).
+const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a sender may see of the map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Scope {
+    stores: BTreeSet<&'static str>,
+    /// The lake's datasets, or every one.
+    datasets: Option<BTreeSet<String>>,
+    /// The book's accounts, or every one.
+    accounts: Option<BTreeSet<String>>,
+}
+
+/// The stores a request is routed to by an item of theirs, of those `sent`
+/// admits.
+fn routed_stores(sent: impl Fn(&Request) -> bool) -> BTreeSet<&'static str> {
+    meridian_bus::bus_tables::REQUESTS
+        .iter()
+        .filter(|request| request.routing_key != "none" && sent(request))
+        .filter_map(|request| request.queue_group)
+        .collect()
+}
+
+/// What `sender` may see, as the configuration stands. One of the
+/// deployment's own components sees each store its request rows name, every
+/// dataset of the lake, and any account it looks up; the conductor itself,
+/// the whole.
+fn scope(store: &dyn Store, sender: &Verified) -> Result<Scope, String> {
+    let of = |stores| Scope {
+        stores,
+        datasets: None,
+        accounts: None,
+    };
+    let instance = match sender {
+        Verified::Here => return Ok(of(routed_stores(|_| true))),
+        Verified::Sender(sender) if sender.class == Class::Component => {
+            // `dashboard-1` is the dashboard's credential.
+            let component = sender
+                .name
+                .trim_end_matches(|c: char| c.is_ascii_digit())
+                .trim_end_matches('-');
+            return Ok(of(routed_stores(|request| {
+                request.sender.contains(&component)
+            })));
+        }
+        Verified::Sender(sender) => &sender.name,
+        Verified::Unnamed => {
+            return Err(denied("the owner map is read by a sender the broker names"))
+        }
+    };
+    let snapshot = store
+        .snapshot_shared()
+        .map_err(|failed| silent(&failed.to_string()))?;
+    let Some(roles) = crate::archive::roles_of(&snapshot, instance) else {
+        return Err(denied(format!(
+            "{instance} is no plugin of this deployment"
+        )));
+    };
+    let grants = &meridian_grants::broker_tables::TOPICS;
+    Ok(Scope {
+        stores: routed_stores(|request| {
+            grants.iter().any(|row| {
+                row.topic == request.topic
+                    && row
+                        .publisher
+                        .iter()
+                        .any(|who| *who == "sidecar" || roles.iter().any(|role| role == who))
+            })
+        }),
+        datasets: Some(datasets_of(&snapshot, instance)),
+        accounts: Some(accounts_of(&snapshot, instance)),
+    })
+}
+
+/// The datasets `instance` may read, as the launcher grants them, and those
+/// it declares itself, which it writes.
+fn datasets_of(snapshot: &Snapshot, instance: &str) -> BTreeSet<String> {
+    crate::data::datasets(snapshot)
+        .into_iter()
+        .filter(|held| {
+            held.instance_id == instance
+                || snapshot.entitlements.iter().any(|entitled| {
+                    entitled.allowed
+                        && entitled.instance_id == instance
+                        && entitled.dataset == held.dataset
+                })
+        })
+        .map(|held| held.dataset)
+        .collect()
+}
+
+/// The accounts `instance` reads, as its sidecar is told them.
+fn accounts_of(snapshot: &Snapshot, instance: &str) -> BTreeSet<String> {
+    let mut read: BTreeSet<String> =
+        meridian_access::plugin_scope(&snapshot.records, &snapshot.links, instance)
+            .read
+            .into_iter()
+            .collect();
+    read.extend(crate::connectivity::told(snapshot, instance).mapped_accounts);
+    read
+}
+
+fn denied(words: impl std::fmt::Display) -> String {
+    refusal_with_status(RefusalStatus::PermissionDenied, &[], words)
+}
+
+fn invalid(field: &str, words: &str) -> String {
+    refusal_with_status(RefusalStatus::InvalidArgument, &[field.to_string()], words)
+}
+
+fn silent(why: &str) -> String {
+    refusal_status_retrying(RefusalStatus::Unavailable, ASK_AGAIN_SECONDS, why)
+}
+
+/// `request` as the record is asked it, inside `scope`; refused where it
+/// asks for what the sender may not see. Its answer fits `payload_most`, the
+/// broker's largest message.
+fn asked(
+    request: &ReadOwnerMapRequest,
+    scope: Scope,
+    payload_most: usize,
+) -> Result<Asked, String> {
+    let (store, item, account) = (
+        request.store.as_str(),
+        request.item.as_str(),
+        request.account_id.as_str(),
+    );
+    if store.is_empty() && !(item.is_empty() && account.is_empty()) {
+        return Err(invalid("store", "an entry looked up alone names its store"));
+    }
+    if !item.is_empty() && !account.is_empty() {
+        return Err(invalid("account_id", "an item or an account, never both"));
+    }
+    if !account.is_empty() && store != BOOK {
+        return Err(invalid("store", "an account is the book's"));
+    }
+    if !store.is_empty() && !scope.stores.contains(store) {
+        return Err(denied(format!(
+            "{store}'s owner map is not this sender's to read"
+        )));
+    }
+    let datasets = scope.datasets.map(|mut datasets| {
+        datasets.extend(EVERY_ASKERS.map(String::from));
+        datasets
+    });
+    let alone = if !account.is_empty() {
+        if scope.accounts.is_some_and(|held| !held.contains(account)) {
+            return Err(denied("that account is not this sender's to read"));
+        }
+        Some(Alone::Account(account.to_string()))
+    } else if !item.is_empty() {
+        let dataset = meridian_changes::groups::dataset_of(item);
+        if store == LAKE
+            && datasets
+                .as_ref()
+                .is_some_and(|held| !held.contains(dataset))
+        {
+            return Err(denied("that dataset is not this sender's to read"));
+        }
+        Some(Alone::Item(item.to_string()))
+    } else {
+        None
+    };
+    Ok(Asked {
+        // An entry looked up alone is answered whenever it last changed.
+        after: if alone.is_some() {
+            0
+        } else {
+            request.after_map_position
+        },
+        stores: if store.is_empty() {
+            scope.stores.iter().map(|store| store.to_string()).collect()
+        } else {
+            vec![store.to_string()]
+        },
+        datasets: datasets.map(|held| held.into_iter().collect()),
+        alone,
+        bytes_most: payload_most.saturating_sub(HEADROOM),
+    })
+}
+
+/// The answer to `request` from `sender`, inside `payload_most` bytes.
+pub fn answered(
+    store: &dyn Store,
+    sender: &Verified,
+    request: &ReadOwnerMapRequest,
+    payload_most: usize,
+) -> Result<ReadOwnerMapReply, String> {
+    store
+        .answers_within(ANSWERS_WITHIN)
+        .map_err(|failed| silent(&meridian_changes::seat::silent(&failed.to_string())))?;
+    let asked = asked(request, scope(store, sender)?, payload_most)?;
+    let Page {
+        entries,
+        position,
+        shapes,
+    } = store.owner_map(&asked).map_err(|failed| match failed {
+        NotRead::TooMany { .. } => {
+            refusal_with_status(RefusalStatus::FailedPrecondition, &[], failed)
+        }
+        NotRead::Silent(_) | NotRead::NotSeeded(_) => silent(&failed.to_string()),
+    })?;
+    Ok(ReadOwnerMapReply {
+        entries,
+        map_position: position,
+        shapes,
+    })
+}
+
+struct Serving {
+    bus: Arc<Bus>,
+    store: Arc<dyn Store>,
+}
+
+/// Serve the owner map's read. Every member of the conductor does, from its
+/// start and once: it is a read of the record and needs no Lease (M5 5.1:
+/// "any member serving reads").
+pub fn serve(bus: &Arc<Bus>, store: Arc<dyn Store>) {
+    crate::service::answer_on(
+        bus,
+        &Arc::new(Serving {
+            bus: Arc::clone(bus),
+            store,
+        }),
+        READ_OWNER_MAP,
+        (
+            "meridian.v1.ReadOwnerMapRequest",
+            "meridian.v1.ReadOwnerMapReply",
+        ),
+        |cx: &Serving, request: ReadOwnerMapRequest, _| {
+            answered(
+                cx.store.as_ref(),
+                &verified(),
+                &request,
+                cx.bus.payload_most(READ_OWNER_MAP),
+            )
+        },
+    );
+}
+
+/// The subject an entry's change is published on: the one place that says
+/// (the CTO's ruling of 2026-12-23). Its scope, the third place, is the
+/// entry's dataset as the lake's own events carry it, or its store where it
+/// is of no dataset: the control partition's and kept state's go under the
+/// lake. None for a dataset whose ID can't stand in a subject: it is
+/// published nowhere, and learned by the read.
+pub fn changed_subject(entry: &OwnerMapEntry) -> Option<String> {
+    let dataset = meridian_changes::groups::dataset_of(&entry.item);
+    let scope = if entry.store == LAKE && !EVERY_ASKERS.contains(&dataset) {
+        dataset
+    } else {
+        entry.store.as_str()
+    };
+    let subject = format!("platform.config.{scope}.event.owner-map-changed");
+    let stands = scope
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !matches!(b, b'.' | b'*' | b'>'));
+    (stands && !scope.is_empty()).then_some(subject)
+}
+
+/// Start the owner map's tail: each entry a committed change touched,
+/// published on its own subject ([`meridian_changes::owner_map::Tail`]).
+/// Those subjects are bundle 32.1's: nothing in the runtime starts it before.
+pub fn spawn_tail(url: String, bus: Arc<Bus>) -> std::thread::JoinHandle<()> {
+    let stores = routed_stores(|_| true)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    owner_map::Tail::spawn(url, stores, move |entry| publish(&bus, entry))
+}
+
+fn publish(bus: &Bus, entry: &OwnerMapEntry) -> Result<(), String> {
+    let Some(subject) = changed_subject(entry) else {
+        return Ok(());
+    };
+    let event = OwnerMapChangedEvent {
+        entry: Some(entry.clone()),
+    };
+    bus.publish(
+        &subject,
+        "meridian.v1.OwnerMapChangedEvent",
+        event.encode_to_vec(),
+        None,
+        None,
+    )
+    .map(|_| ())
+    .map_err(|failed| failed.to_string())
+}
+
+#[cfg(test)]
+#[path = "owner_map/tests.rs"]
+mod tests;
