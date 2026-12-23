@@ -235,8 +235,9 @@ impl Seats {
                 self.took(taken.token);
             })
             .inspect_err(|not| {
-                // Deposed: this member steps down (M2 4.1 step 4).
-                if not.another_took() {
+                // Deposed, or as good as: this member steps down (M2 4.1
+                // step 4; 4.6).
+                if not.steps_down() {
                     meridian_changes::seat_taken_seen();
                 }
             })

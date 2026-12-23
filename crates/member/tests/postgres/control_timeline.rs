@@ -537,3 +537,54 @@ fn a_seat_another_member_took_since_its_read_back_is_the_others() {
     assert!(refused.another_took(), "{refused}");
     assert!(meridian_changes::fenced_seen(), "deposed");
 }
+
+/// M2 4.6 beside 6.4: a take again whose answer was lost after its commit,
+/// then a raise of the generation: nobody holds the seat, last taken at an
+/// epoch this member does not know. It steps down at its next take again,
+/// and a start takes the seat from no holder. Before, each was refused alike,
+/// for good: its lease renewed, its database neither read nor written.
+#[test]
+fn a_member_whose_lost_take_a_raise_cleared_steps_down() {
+    let url = record_at("lost_cleared");
+    seeded(&url, "street", 1);
+    let seat = Seat {
+        store: "street".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let connect = {
+        let at = url.to_string();
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string())
+    };
+    let seats = |member: &str| {
+        let look = Look::at(&url, empty_floor(), member.into()).unwrap();
+        Seats::through(seat.clone(), connect.clone(), look)
+    };
+    let running = seats("street-0");
+    let first = as_a_member(|| running.take("street-0_1", "a test's start"))
+        .expect("taken")
+        .token;
+    // Its own, landed, and its answer never read.
+    let lost = meridian_changes::seat::take(&connect, &seat, "street-0_1", "a look").unwrap();
+    assert!(lost.epoch > first.epoch);
+    connect()
+        .unwrap()
+        .execute(
+            "SELECT ownership_raise_generation('control-timeline', NULL, $1, $2)",
+            &[
+                &i64::from(first.generation),
+                &i64::from(first.generation + 1),
+            ],
+        )
+        .expect("the generation raised");
+    let refused = as_a_member(|| running.take_again("street-0_1", "a new timeline", first.epoch))
+        .expect_err("last taken at an epoch it does not know");
+    assert!(refused.refused() && !refused.another_took(), "{refused}");
+    assert!(refused.steps_down(), "{refused}");
+    assert!(meridian_changes::fenced_seen(), "asked again for good");
+    let started = as_a_member(|| seats("street-0").take("street-0_2", "a start"))
+        .expect("nobody holds it")
+        .token;
+    assert!(started.generation > first.generation);
+    assert!(started.epoch > lost.epoch);
+}

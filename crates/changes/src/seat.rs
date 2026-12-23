@@ -121,6 +121,13 @@ pub enum NotTaken {
     /// with no lease that meets it does not take that seat again in the
     /// same process (M2 I5, as ruled 2026-12-20).
     AnotherTook(String),
+    /// The record answered a take again: nobody holds the seat, a raise of
+    /// the generation having cleared it, and it was last taken at an epoch
+    /// this member did not take it at ([`REFUSED`] before its words).
+    /// Another's take, or its own whose answer was lost, and nothing here
+    /// tells which: asked again, it is refused alike for good. The member
+    /// steps down, and a start takes the seat from no holder (M2 4.6).
+    LastTakenSince(String),
     /// Nothing the record said of the seat: the record not reached, a
     /// session not to be used, a read that failed, a right the login
     /// lacks, a read-back that failed.
@@ -132,7 +139,7 @@ impl NotTaken {
     pub fn refused(&self) -> bool {
         matches!(
             self,
-            Self::Refused(_) | Self::NotYet(_) | Self::AnotherTook(_)
+            Self::Refused(_) | Self::NotYet(_) | Self::AnotherTook(_) | Self::LastTakenSince(_)
         )
     }
 
@@ -145,6 +152,13 @@ impl NotTaken {
     pub fn another_took(&self) -> bool {
         matches!(self, Self::AnotherTook(_))
     }
+
+    /// Whether a member refused so gives its seat up, and never asks for it
+    /// again in this process: another took it, or nobody holds it and its
+    /// last take is none this member knows.
+    pub fn steps_down(&self) -> bool {
+        self.another_took() || matches!(self, Self::LastTakenSince(_))
+    }
 }
 
 impl std::fmt::Display for NotTaken {
@@ -153,6 +167,7 @@ impl std::fmt::Display for NotTaken {
             Self::Refused(words)
             | Self::NotYet(words)
             | Self::AnotherTook(words)
+            | Self::LastTakenSince(words)
             | Self::Failed(words) => f.write_str(words),
         }
     }
@@ -350,7 +365,8 @@ pub fn take_items_since(
 /// more than one database (verify-b1-pr2-r3 N1). A raise clears the holder
 /// and keeps the epoch, so the epoch names
 /// the seat's last holder; a member deposed before the raise holds an
-/// earlier one, and is refused, nothing taken (review-b1-pr2-r2 R5; 3.2).
+/// earlier one, and is refused, nothing taken (review-b1-pr2-r2 R5; 3.2):
+/// [`NotTaken::LastTakenSince`].
 pub fn take_again(
     open: &dyn Fn() -> Result<postgres::Client, String>,
     seat: &Seat,
@@ -415,7 +431,7 @@ fn taking_on(
             )));
         }
         (Some(held), None) if read.epoch != held => {
-            return Err(NotTaken::Refused(format!(
+            return Err(NotTaken::LastTakenSince(format!(
                 "{REFUSED} the seat {}/{} nobody holds was last taken at epoch {}, not this \
                  writer's {held}; its last holder re-takes it, or a takeover takes it",
                 seat.store, seat.writer_group, read.epoch
