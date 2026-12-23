@@ -586,12 +586,58 @@ fn a_range_the_record_does_not_place_is_not_split_with_several_groups() {
         .unwrap();
     match lake.split(&absent) {
         Err(StoreError::FailedPrecondition { field, words }) => assert!(
-            field == "partition" && words.contains("holds no row"),
+            field == "partition"
+                && words.contains("holds no row")
+                && words.contains("run the lake's migrate again"),
             "{words}"
         ),
         other => panic!("split though the record places it nowhere: {other:?}"),
     }
     assert_eq!(range_row(&lake.url, &absent).3, "open");
+    // The step it names: the seed the lake's migrate runs, run again.
+    let mut client = postgres::Client::connect(&lake.record, postgres::NoTls).unwrap();
+    for head in lake.zero.seed_heads(2, 0, 1).unwrap() {
+        assignment::seed_head(&mut client, "lake", 0, &head).unwrap();
+    }
+    lake.split(&absent).expect("split once it is seeded");
+}
+
+/// Ruling 4 of rows PR 1b session 3's traces (DL 2026-12-22): a write that
+/// finds a split owed asks the record within its own deadline alone. The
+/// record's row held by another session throughout, the write is answered
+/// before its caller stops waiting, and the split stays owed. Before, each
+/// call was bounded by its session's own statement timeout, longer than the
+/// caller waited, or by nothing.
+#[test]
+fn a_write_asks_the_record_for_an_owed_split_within_its_own_deadline() {
+    let lake = lake("deadline");
+    lake.split_and_stopped();
+    let (locked, is_locked) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let url = lake.record.to_string();
+    let locker = std::thread::spawn(move || {
+        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        admin
+            .batch_execute("BEGIN; LOCK TABLE ownership_assignment IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        locked.send(()).unwrap();
+        let _ = released.recv_timeout(std::time::Duration::from_secs(8));
+        admin.batch_execute("ROLLBACK").unwrap();
+    });
+    is_locked.recv().unwrap();
+    let waits = std::time::Duration::from_secs(3);
+    let asked = std::time::Instant::now();
+    meridian_bus::read_after::within_deadline(Some(asked + waits), || lake.write("bounded"));
+    let took = asked.elapsed();
+    drop(release);
+    locker.join().unwrap();
+    assert!(took < waits, "answered after its caller stopped: {took:?}");
+    assert_eq!(
+        names(&lake.record, &lake.dataset),
+        std::slice::from_ref(&lake.dataset),
+        "owed still"
+    );
+    lake.written_until_recorded();
 }
 
 impl Lake {

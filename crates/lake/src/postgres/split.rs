@@ -24,6 +24,7 @@ use meridian_changes::seat::silent;
 
 use super::placing::{Placing, LAKE};
 use super::*;
+use crate::partition_moves::OpenRecord;
 
 /// How long an owed split tried and not made is left before a write tries
 /// it again: a record that does not answer costs one write in that long its
@@ -52,6 +53,29 @@ impl OwedSplits {
             );
         }
     }
+}
+
+/// A session `open` makes on the record, its statements bounded by what is
+/// left of the write's deadline ([`meridian_changes::moves::hold_now`]),
+/// never past the bound the session has; none once nothing is left. Its
+/// connect is bounded by its own timeout.
+fn within_the_write(open: &OpenRecord) -> std::result::Result<postgres::Client, String> {
+    let left = || match meridian_changes::moves::hold_now().as_millis() as i64 {
+        0 => Err("the write's deadline is too near to ask it".to_string()),
+        left => Ok(left),
+    };
+    left()?;
+    let mut client = open()?;
+    client
+        .execute(
+            "SELECT set_config('statement_timeout',
+                    CASE WHEN setting::bigint = 0 THEN $1::bigint
+                         ELSE least(setting::bigint, $1::bigint) END::text, false)
+               FROM pg_settings WHERE name = 'statement_timeout'",
+            &[&left()?],
+        )
+        .map_err(|failed| format!("the session's statement_timeout: {failed}"))?;
+    Ok(client)
 }
 
 fn item(name: &str) -> Item {
@@ -122,7 +146,10 @@ impl PostgresStore {
         match &read {
             None if self.groups.several() => {
                 return Err(refused(
-                    "holds no row for it, and only a range it places is split".into(),
+                    "holds no row for it, and only a range it places is split. Next: run the \
+                     lake's migrate again, as an upgrade does, which seeds a row for each range \
+                     the lake holds, then split it"
+                        .into(),
                 ))
             }
             None => {}
@@ -180,7 +207,7 @@ impl PostgresStore {
     /// record under this writer's seat; one not made stays owed, and its
     /// caller goes on.
     pub(super) fn finish_owed_splits(&self, datasets: &[&str]) {
-        // Within the write's own deadline, as a placing is.
+        // Within the write's own deadline ([`within_the_write`]).
         if self.owed_splits.held().is_empty() || meridian_changes::moves::hold_now().is_zero() {
             return;
         }
@@ -307,7 +334,8 @@ impl PostgresStore {
         parent: &str,
         by: &Mover,
     ) -> std::result::Result<(), NotSet> {
-        let mut client = (placing.open)().map_err(|failed| NotSet::Failed(silent(&failed)))?;
+        let open = || within_the_write(&*placing.open);
+        let mut client = open().map_err(|failed| NotSet::Failed(silent(&failed)))?;
         let read = assignment::now(&mut client, &item(parent)).map_err(NotSet::Failed)?;
         drop(client);
         let (Some(read), Some(children)) = (read, children_of(parent)) else {
@@ -325,12 +353,7 @@ impl PostgresStore {
             database: Some(self.database),
             ..read
         };
-        assignment::set(
-            &*placing.open,
-            &item(parent),
-            &Change::Split { read, children },
-            by,
-        )
-        .map(|_| ())
+        let split = Change::Split { read, children };
+        assignment::set(&open, &item(parent), &split, by).map(|_| ())
     }
 }
