@@ -327,3 +327,141 @@ fn a_count_over_several_databases_joins_the_versions_in_force_once() {
         assert!(!subplan, "{statement}: {plan:#?}");
     }
 }
+
+/// A row escalated to invalid in the parent of a child that moves is
+/// answered as escalated, the older valid row beside it, and counted so,
+/// before and after: a move copies no assessment, so the parent's rows are
+/// read where they stay (6.4).
+#[test]
+fn an_escalated_row_in_the_parent_of_a_moved_child_stays_escalated() {
+    let a = written_on("lake-moved-escalated");
+    a.zero
+        .split_partition(&a.dataset, "admin-1", "two halves", 5_000)
+        .unwrap();
+    let latest = rates(&a, true, When::Latest { at_ns: 0 });
+    let meta = a.zero.read(&latest).unwrap()[0].meta().clone();
+    assert_eq!(meta.row_key, "r1");
+    a.zero
+        .assess(&[meridian_lake::store::Assessment {
+            dataset: a.dataset.clone(),
+            sequence: meta.sequence,
+            row_key: meta.row_key.clone(),
+            state: QualityState::Invalid as i32,
+            version: meta.version,
+            reasons: vec![],
+            by_instance: "rule".into(),
+            at_ns: 6_100,
+        }])
+        .unwrap();
+    let read = || {
+        let mut rows: Vec<(String, i32)> = a
+            .zero
+            .read(&latest)
+            .unwrap()
+            .iter()
+            .map(|row| (row.meta().row_key.clone(), row.meta().quality))
+            .collect();
+        rows.sort();
+        let counted = a.zero.quality_counts().unwrap();
+        (rows, counted.get(&a.dataset).copied())
+    };
+    let states = [QualityState::Valid, QualityState::Invalid].map(|state| state as i32);
+    let expected = vec![("r0".to_string(), states[0]), ("r1".to_string(), states[1])];
+    assert_eq!(read(), (expected.clone(), Some((3, 0, 1))));
+    moved(&a, &a.lower(), 1);
+    assert_eq!(read(), (expected, Some((3, 0, 1))), "moved");
+}
+
+// Known gaps of a lake of several databases, each with a test held out until
+// v32 item 2's stage 2 mends it (DL 2026-12-23, the amended ruling, test 8).
+//
+// INTERIM(v32): a range read and a business-date read answer a version of a key from each database holding one, a flagged row in a moved child's parent is counted once its key is restated, and a copy not yet opened hides a served key of its key group, until v32 item 2's stage 2.
+
+/// A read of a range of valid time, and of a business date, answers one
+/// version of a key whose versions are in the parent and in the child that
+/// moved.
+#[test]
+#[ignore = "a known gap: two versions of a key across a moved child"]
+fn a_range_and_a_business_date_answer_one_version_of_a_key_across_a_moved_child() {
+    let a = split_on("lake-moved-range");
+    let range = When::Range {
+        from_ns: 0,
+        until_ns: 1_000,
+    };
+    let date = When::BusinessDate(Date::parse("2026-10-07").unwrap());
+    let reads = [
+        rates(&a, false, range.clone()),
+        rates(&a, false, date),
+        Query {
+            when: range,
+            ..latest_query(&a.dataset, &a.low, false)
+        },
+    ];
+    let restated = priced(&a.dataset, "l0", &a.low, 9);
+    a.zero.record(&a.dataset, vec![restated], 6_500).unwrap();
+    let before = reads.each_ref().map(|query| answered(&a, query));
+    assert_eq!(before[0], keyed(&[("r0", 1), ("r1", 1)]));
+    assert_eq!(before[2], keyed(&[("l0", 4), ("l1", 1)]));
+    moved(&a, &a.lower(), 1);
+    assert_eq!(reads.each_ref().map(|query| answered(&a, query)), before);
+}
+
+/// A flagged row in the parent of a moved child is counted by nothing once
+/// its key is restated unflagged where the child went.
+fn a_flagged_row_restated_where_its_child_went_is_not_counted(a: &Across) {
+    moved(a, &a.lower(), 1);
+    a.one
+        .record(&a.dataset, vec![counted_row(a, false)], 7_000)
+        .unwrap();
+    assert_eq!(counts(a), (0, 0, 0), "restated where it went");
+}
+
+#[test]
+#[ignore = "a known gap: a flagged row counted once its key is restated elsewhere"]
+fn a_flagged_row_is_not_counted_once_restated_where_its_child_went() {
+    let a = counted_in_the_parent("lake-moved-restated");
+    a_flagged_row_restated_where_its_child_went_is_not_counted(&a);
+}
+
+#[test]
+#[ignore = "a known gap: a flagged row counted once its key is restated elsewhere"]
+fn a_flagged_row_is_not_counted_once_restated_elsewhere_before_the_conversion_ends() {
+    let a = counted_in_the_parent("lake-moved-restated-rows");
+    a_flagged_row_restated_where_its_child_went_is_not_counted(&unconverted_lake(a));
+}
+
+/// A copy made before a move's switch hides no key its database serves: two
+/// keys of one subject under two anchors, one by an alias, its range copied
+/// beside the other's and its key then restated invalid at the source. The
+/// latest valid key is the other, whose database chose the copy and dropped
+/// it.
+#[test]
+#[ignore = "a known gap: a copy not yet opened hides a served key of its key group"]
+fn a_copy_not_yet_opened_hides_no_key_its_database_serves() {
+    let a = across("lake-warm-copy", true);
+    let (dataset, low) = (a.dataset.clone(), a.low.clone());
+    let (_, high) = halves_of("lake-warm-copy");
+    let at = |key: &str, subject: &str, from: i64, value: u64, state: QualityState| {
+        let mut row = rate_row(&dataset, key, subject, value, value as i64, state);
+        row.meta_mut().valid_from_ns = from;
+        row
+    };
+    let under_low = at("ka", &low, 200, 10, QualityState::Valid);
+    a.zero.record(&dataset, vec![under_low], 2_000).unwrap();
+    moved(&a, &format!("{dataset}/8000-ffff"), 1);
+    a.zero.keep_alias(&low, &high, 2_500).unwrap();
+    let other = at("kb", &high, 100, 10, QualityState::Valid);
+    a.one.record(&dataset, vec![other], 3_000).unwrap();
+    let restated = at("ka", &high, 200, 20, QualityState::Valid);
+    a.zero.record(&dataset, vec![restated], 4_000).unwrap();
+    let latest = Query {
+        subjects: vec![high.clone()],
+        ..rates(&a, true, When::Latest { at_ns: 0 })
+    };
+    a.zeros[1]
+        .copy_range_from(&a.zeros[0], &a.lower(), 0)
+        .unwrap();
+    let invalid = at("ka", &high, 200, 30, QualityState::Invalid);
+    a.zero.record(&dataset, vec![invalid], 5_000).unwrap();
+    assert_eq!(answered(&a, &latest), keyed(&[("ka", 3), ("kb", 1)]));
+}
