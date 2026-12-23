@@ -6,6 +6,8 @@
 use super::*;
 use meridian_changes::moves::points;
 
+#[path = "closes/begun.rs"]
+mod begun;
 #[path = "closes/deposed.rs"]
 mod deposed;
 #[path = "closes/lower.rs"]

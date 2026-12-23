@@ -423,7 +423,9 @@ impl PostgresStore {
     /// The row the record holds of `dataset`, answered for this writer: its
     /// token where it names this group in this database; another group's,
     /// "not the owner" naming it; another database's, or one under a move,
-    /// refused naming where.
+    /// refused naming where. One a move closed was held here and its row is
+    /// lost: held unserved and named, copied again and never begun again at
+    /// 1 over the rows it had (M2 4.2 step 5).
     fn placed_here(&self, dataset: &str, assigned: &Assigned) -> Result<Token> {
         let mine = self.groups.mine();
         if assigned.writer_group != mine {
@@ -450,6 +452,9 @@ impl PostgresStore {
             )));
         }
         self.groups.assign(dataset, Some(mine));
+        if let Some(closed) = assigned.closed_sequence {
+            return Err(self.not_at_the_close(dataset, closed, 0));
+        }
         Ok(assigned.token)
     }
 }
