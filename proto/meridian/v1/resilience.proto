@@ -414,7 +414,10 @@ message ReadOwnerMapReply {
   repeated OwnerMapEntry entries = 1;
   // The ownership record's change sequence the reply was read at.
   uint64 map_position = 2;
-  // Each store's shape number the reply was read under.
+  // Each store's shape number the reply was read under. On an answer to an
+  // asker already at the record's newest position and generation, `shapes` is
+  // empty and means unchanged: a shape change moves the position. Every other
+  // answer carries them, one that stops inside a position included.
   repeated StoreShape shapes = 3;
   // The generation `map_position` was read under, set on every answer, one
   // with no entry too. An asker holding another replaces its map with the
