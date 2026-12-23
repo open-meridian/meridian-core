@@ -601,3 +601,69 @@ fn one_listing_of_1608_ranges_is_one_answer_inside_the_deadline() {
         nothing.encoded_len()
     );
 }
+
+/// Five changes more in the record, for [`gone_back_and_raised`] to lose
+/// some of.
+fn changed_five_times(record: &mut postgres::Client) {
+    for floor in 201..206 {
+        raise(record, "restore", Some(&format!("r-{floor}")), floor).unwrap();
+    }
+}
+
+/// The record gone back: its newest changes lost with a tail a failover did
+/// not keep, or restored from before them, and its generation raised for
+/// it, all in one commit, so that no reader sees the one without the other.
+fn gone_back_and_raised(record: &mut postgres::Client, lost: i64) {
+    let mut tx = record.transaction().unwrap();
+    tx.batch_execute(&format!(
+        "SET LOCAL session_replication_role = replica;
+         UPDATE ownership_change_head SET last_sequence = last_sequence - {lost};
+         DELETE FROM ownership_change c USING ownership_change_head h
+          WHERE c.sequence > h.last_sequence;
+         SET LOCAL session_replication_role = origin;
+         SELECT ownership_raise_generation('restore', 'gone-back', g.generation, g.generation + 1000)
+           FROM ownership_generation g;"
+    ))
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+/// A position past the record's newest change was answered by a record that
+/// has since gone back: what it says of this one is nothing, so the map is
+/// answered whole, never "nothing new" over a raise.
+#[test]
+fn a_position_past_the_records_newest_change_is_answered_the_whole_map() {
+    let (_url, _store, mut record) = mapped("map_back");
+    changed_five_times(&mut record);
+    let held = read(&mut record, &all(0)).unwrap().position;
+    gone_back_and_raised(&mut record, 4);
+    let page = read(&mut record, &all(held)).unwrap();
+    assert!(page.position < held, "the record went back");
+    assert_eq!(page.entries.len(), 7, "every entry, the raise with it");
+    assert!(page.entries.iter().all(|e| e.generation > 1000));
+    let whole = read(&mut record, &all(0)).unwrap();
+    assert_eq!(page, whole);
+    let next = read(&mut record, &all(page.position)).unwrap();
+    assert!(next.entries.is_empty(), "read on as from any listing");
+}
+
+/// The tail likewise: past the record's newest change once it went back, it
+/// tells the raise, every entry of it.
+#[test]
+fn a_tail_past_the_records_newest_change_tells_the_raise() {
+    let (url, _store, mut record) = mapped("map_tail_back");
+    let bus = bus();
+    let mut heard = following(&url, &bus, &mut record);
+    changed_five_times(&mut record);
+    while told(&mut heard, Duration::from_millis(1000)).is_some() {}
+    gone_back_and_raised(&mut record, 4);
+    let mut items: Vec<String> = (0..3)
+        .map(|_| {
+            let entry = told(&mut heard, Duration::from_secs(10)).expect("the raise is told");
+            assert!(entry.generation > 1000, "{entry:?}");
+            entry.item
+        })
+        .collect();
+    items.sort();
+    assert_eq!(items, ["P0", "P1", "P2"]);
+}

@@ -23,7 +23,10 @@
 --
 --   Asked after the feed's newest change, it reads that one row alone: an
 --   asker that reads on a timer costs the record next to nothing while
---   nothing changes.
+--   nothing changes. Asked after a sequence the feed has not reached, it
+--   answers from the first: the asker was answered by a record that has
+--   since gone back (a restore, a failover that lost its last changes), and
+--   its position says nothing of this one.
 --
 --   `datasets` narrows the lake's items to those of the datasets named; none
 --   given is every one. `item` and `account` each look one entry up alone.
@@ -73,7 +76,11 @@ $body$);
          SECURITY DEFINER
          SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
          AS ' || quote_literal($body$
-    WITH raised AS (
+    WITH asked AS (
+        SELECT CASE WHEN $1 > h.last_sequence THEN 0 ELSE $1 END AS after,
+               h.last_sequence AS newest
+          FROM ownership_change_head h
+    ), raised AS (
         SELECT max(c.sequence) AS at FROM ownership_change c WHERE c.what = 'generation'
     ), seats AS MATERIALIZED (
         SELECT s.store, s.writer_group, s.epoch,
@@ -92,7 +99,7 @@ $body$);
          CROSS JOIN ownership_generation g
          CROSS JOIN raised r
           LEFT JOIN seats s ON s.store = i.store AND s.writer_group = i.writer_group
-         WHERE $1 < (SELECT h.last_sequence FROM ownership_change_head h)
+         WHERE (SELECT q.after < q.newest FROM asked q)
            AND i.store = ANY ($2)
            AND ($3 IS NULL OR i.store <> 'lake'
                 OR regexp_replace(i.item, '/[0-9a-f]{4}-[0-9a-f]{4}$', '') = ANY ($3))
@@ -106,7 +113,7 @@ $body$);
                count(*) OVER (ORDER BY e.changed_at) AS through,
                min(e.changed_at) OVER () AS first_at
           FROM entries e
-         WHERE e.changed_at > $1
+         WHERE e.changed_at > (SELECT q.after FROM asked q)
     )
     SELECT k.store, k.item, k.writer_group, k.state, k.target_group, k.generation, k.epoch,
            k.changed_at, k.items, k.together

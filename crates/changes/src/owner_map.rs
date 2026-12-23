@@ -8,6 +8,9 @@
 //! [`ENTRIES_MOST`] entries, inside the bytes the broker carries, cut only
 //! between two of the record's changes. The position answered is how far the answer is
 //! complete, so an asker reads on after it until an answer holds no entry.
+//!
+//! A position the record has not reached was answered by a record that has
+//! since gone back, and is answered from the first.
 
 use meridian_bus::routing::{readers, writer};
 use meridian_domain::v1::{OwnerMapEntry, OwnerMapEntryState, StoreShape};
