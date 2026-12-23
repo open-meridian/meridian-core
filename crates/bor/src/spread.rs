@@ -1242,12 +1242,18 @@ impl Store for Spread {
     }
 
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
+        // Refused only where no database holds it: one that does not answer,
+        // or holds no such record while an account is out of reach, says
+        // nothing of the others'.
+        let mut refused = Ok(None);
         for store in &self.stores {
-            if let Some(owner) = store.owner(record, id)? {
-                return Ok(Some(owner));
+            match store.owner(record, id) {
+                Ok(None) => {}
+                Ok(owner) => return Ok(owner),
+                Err(why) => refused = Err(why),
             }
         }
-        Ok(None)
+        refused
     }
 
     fn orders(&self, read: &OrdersRead) -> Result<OrdersPage> {

@@ -220,9 +220,9 @@ pub fn member_views(
             _ => vec![account.clone()],
         };
         let in_block = store
-            .blocks_naming(member)
-            .ok()
-            .and_then(|blocks| blocks.into_iter().next())
+            .blocks_naming(member)?
+            .into_iter()
+            .next()
             .map(|(_, block)| block)
             .unwrap_or_default();
         let value_key = if held.order.value_date.is_empty() {
@@ -258,9 +258,13 @@ pub fn local_record_orders(store: &dyn Store) -> Option<bool> {
 
 /// The setting with its count (W11.37): the live orders across the
 /// deployment whose instrument's record is provisional, naming no account
-/// and no order.
-pub fn local_record_orders_setting(bus: &Bus, store: &dyn Store) -> LocalRecordOrdersSetting {
-    let instruments = store.live_order_instruments().unwrap_or_default();
+/// and no order. Refused where the orders are not read, never counted as
+/// none.
+pub fn local_record_orders_setting(
+    bus: &Bus,
+    store: &dyn Store,
+) -> crate::store::Result<LocalRecordOrdersSetting> {
+    let instruments = store.live_order_instruments()?;
     let mut distinct: Vec<String> = instruments.clone();
     distinct.sort();
     distinct.dedup();
@@ -269,10 +273,10 @@ pub fn local_record_orders_setting(bus: &Bus, store: &dyn Store) -> LocalRecordO
         .iter()
         .filter(|id| found.records.get(*id).is_some_and(|says| says.provisional))
         .count();
-    LocalRecordOrdersSetting {
+    Ok(LocalRecordOrdersSetting {
         allows_local_record_orders: local_record_orders(store).unwrap_or(true),
         open_order_count: count as i64,
-    }
+    })
 }
 
 const NOTHING_OWED: &str = "the child entry was made already";
@@ -1299,12 +1303,11 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                     Ok((made, reply))
                 },
             )
-            .map(|(kind, _)| {
-                // The count as of the answer, read after the entry commits.
-                (
-                    kind,
-                    local_record_orders_setting(&bus2, store.as_ref()).encode_to_vec(),
-                )
+            .map(|(kind, made)| {
+                // The count as of the answer, read after the entry commits:
+                // where it is not read, the act's own answer, which stands.
+                let setting = local_record_orders_setting(&bus2, store.as_ref());
+                (kind, setting.map_or(made, |now| now.encode_to_vec()))
             })
         });
     }
@@ -1356,7 +1359,9 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             decode(&envelope, "meridian.v1.ReadLocalRecordOrdersRequest")?;
         Ok((
             "meridian.v1.LocalRecordOrdersSetting".to_string(),
-            local_record_orders_setting(&asking, reading.as_ref()).encode_to_vec(),
+            local_record_orders_setting(&asking, reading.as_ref())
+                .map_err(|failed| failed.on_the_bus())?
+                .encode_to_vec(),
         ))
     });
 

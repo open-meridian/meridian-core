@@ -590,6 +590,7 @@ fn run() -> Result<(), String> {
         // The conservation check across partitions where the scrub runs (M8 4.3).
         if groups.holds_control() && meridian_bor::postgres::conservation_is_on() {
             let (urls, at) = (databases.urls().to_vec(), clock());
+            let member = Arc::clone(&every_database[0]);
             let every =
                 std::time::Duration::from_nanos(meridian_bor::conservation::CHECK_EVERY_NS as u64);
             // The fold kept between runs, in memory (review F5).
@@ -601,6 +602,7 @@ fn run() -> Result<(), String> {
                 every,
                 move || {
                     meridian_bor::postgres::conservation_once(
+                        Arc::clone(&member),
                         urls.clone(),
                         Arc::clone(&at),
                         Arc::clone(&running),

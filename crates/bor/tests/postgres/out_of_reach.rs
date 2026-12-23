@@ -5,7 +5,7 @@
 
 use super::going::the_one_left;
 use super::*;
-use meridian_bor::store::{AttributesRead, FiguresRead, OrdersRead};
+use meridian_bor::store::{AttributesRead, FiguresRead, InstructionsRead, OrdersRead};
 use meridian_bor::StoreError;
 
 /// Refused, to be asked again, naming `named`, the database it is in and
@@ -110,6 +110,21 @@ fn every_read_names_it(book: &dyn Store, account: &str) {
         book.instruments_held().map_err(said),
         partition,
     );
+    let instructions = book.instructions(&InstructionsRead {
+        since: None,
+        limit: 10,
+        cursor: String::new(),
+    });
+    names_it(
+        "the instructions",
+        instructions.map(|_| ()).map_err(said),
+        partition,
+    );
+    names_it(
+        "the live orders' instruments",
+        book.live_order_instruments().map_err(said),
+        partition,
+    );
     let health = book.book_health(None, "", 10);
     names_it("the health", health.map(|_| ()).map_err(said), partition);
 }
@@ -196,4 +211,111 @@ async fn an_account_an_older_binary_began_again_is_not_read_as_the_account() {
         &account[0],
     );
     blocking(move || drop((h, left, spread, store)));
+}
+
+/// An order proposed in `account` for `instrument` through `bus`.
+async fn proposed(bus: &Bus, account: &str) -> String {
+    let proposal = ProposeOrderRequest {
+        account_id: account.to_string(),
+        instrument_id: "INS-AAPL".into(),
+        sleeve: "core".into(),
+        side: Side::Buy as i32,
+        quantity: d("10"),
+        order_type: OrderType::Limit as i32,
+        limit_price: usd("227.50"),
+        time_in_force: TimeInForce::GoodTillCancelled as i32,
+        idempotency_key: unique("propose"),
+        ..Default::default()
+    };
+    let made = send_order(
+        bus,
+        meridian_bor::order_service::PROPOSE_ORDER,
+        &proposal,
+        Some(PERSON),
+        None,
+    );
+    OrderReply::decode(&made.await.unwrap()[..])
+        .unwrap()
+        .order
+        .unwrap()
+        .order_id
+}
+
+/// The count of live orders on provisional records is of every account's:
+/// refused by name while one is out of reach, never a number short; and so
+/// is whether an order is in a block already, never taken for no. A record
+/// in a database it does run is found, though those before it hold none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_total_is_refused_and_a_record_found_while_an_account_is_out_of_reach() {
+    use meridian_bor::booking_service::{member_views, READ_LOCAL_RECORD_ORDERS};
+    use meridian_bor::store::Record;
+    let past = partition_of(0, 1);
+    let placed = [(past.clone(), 2)];
+    let h = blocking(|| databases_placing(3, None, &placed));
+    let account = accounts_in("ACC-past", &past, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    let ours = partition_of(1, 1);
+    let beside = accounts_in("ACC-ours", &ours, 1, &h.one.0, h.one.1.as_ref()).await;
+    let order = proposed(&h.one.0, &beside[0]).await;
+    let (left, spread) = blocking(|| the_one_left(&h.urls[..2], &h.record));
+    let said = |failed: StoreError| failed.to_string();
+    assert_eq!(
+        blocking(|| spread.owner(Record::Order, &order)).map_err(said),
+        Ok(Some(beside[0].clone())),
+        "an order in database 1, which it runs"
+    );
+    let nowhere = blocking(|| spread.owner(Record::Order, "ORD-nowhere")).map_err(said);
+    let setting = send(
+        &left,
+        READ_LOCAL_RECORD_ORDERS,
+        &ReadLocalRecordOrdersRequest::default(),
+        Some(PERSON),
+    )
+    .await
+    .map(|_| ());
+    let members = [order];
+    let member = blocking(|| member_views(spread.as_ref(), &members)).map_err(said);
+    for (what, answered) in [
+        ("an order not found", nowhere.map(|_| ())),
+        ("the blocks a member may be in", member.map(|_| ())),
+        ("the setting's count", setting),
+        (
+            "the book",
+            blocking(|| spread.book(&account[0]))
+                .map(|_| ())
+                .map_err(said),
+        ),
+    ] {
+        match answered {
+            Err(words) => assert!(
+                words.contains(&past) && words.contains("database 2"),
+                "{what}: {words}"
+            ),
+            other => panic!("{what}: {other:?}"),
+        }
+    }
+    blocking(move || drop((h, left, spread)));
+}
+
+/// The conservation check compares accounts with each other: it is not made
+/// while one is out of reach, whose half of a booking it would call lost,
+/// in a finding kept for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_conservation_check_waits_while_an_account_is_out_of_reach() {
+    let h = blocking(|| databases(2, None));
+    let partition = partition_of(1, 1);
+    accounts_in("ACC-half", &partition, 1, &h.one.0, h.one.1.as_ref()).await;
+    let (left, spread) = blocking(|| the_one_left(&h.urls[..1], &h.record));
+    let check = |member: &Arc<PostgresStore>, urls: &[Scratch]| {
+        meridian_bor::postgres::conservation_once(
+            Arc::clone(member),
+            urls.iter().map(|url| url.to_string()).collect(),
+            Arc::new(meridian_clock::SystemClock),
+            Arc::new(std::sync::Mutex::new(Running::default())),
+        )
+    };
+    let checked = check(spread.database(0), &h.urls[..1]).await;
+    names_it("the check", checked, "out of reach too");
+    let whole = check(h.one.1.database(0), &h.urls).await;
+    assert_eq!(whole, Ok(()), "every account in reach");
+    blocking(move || drop((h, left, spread)));
 }

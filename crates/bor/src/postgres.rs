@@ -4652,6 +4652,7 @@ impl Store for PostgresStore {
         &self,
         read: &InstructionsRead,
     ) -> Result<Page<meridian_domain::v1::TradingInstruction>> {
+        self.reaches_every_account()?;
         let (partitions, sequences) = mark_params(&read.since.clone().unwrap_or_default());
         let filter = if read.since.is_some() {
             ABOVE.replace("$3", "$1").replace("$4", "$2")
@@ -4855,6 +4856,7 @@ impl Store for PostgresStore {
     }
 
     fn live_order_instruments(&self) -> Result<Vec<String>> {
+        self.reaches_every_account()?;
         self.reading(|tx| {
             Ok(tx
                 .query(
