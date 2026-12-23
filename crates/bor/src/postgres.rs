@@ -6926,9 +6926,19 @@ impl PostgresStore {
     /// What this database projected of the accounts `partition` places let
     /// go, their entries kept: the partition moved to another database,
     /// which holds them whole (as [`Self::forget_moved_out`] for an
-    /// account). Says how many accounts.
+    /// account). Its head let go here keeps the close it let go at and
+    /// loses its digest first: a copy made again is made only from a head
+    /// whose digest its entries chain to, and this database no longer holds
+    /// the partition's accounts (M2 4.2 step 5). Says how many accounts.
     pub fn forget_partition(&self, partition: &str) -> Result<usize> {
         let accounts = self.accounts_in(partition)?;
+        self.conn()?
+            .execute(
+                "UPDATE book_partition_head SET last_digest = NULL
+                  WHERE partition = $1 AND state = 'let-go'",
+                &[&partition],
+            )
+            .map_err(unavailable)?;
         for account in &accounts {
             self.forget_moved_out(account)?;
         }
