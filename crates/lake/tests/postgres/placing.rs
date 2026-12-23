@@ -449,3 +449,94 @@ fn a_dataset_whose_head_was_not_made_under_its_placing_is_placed_again_at_its_ne
         "its head at the new generation"
     );
 }
+
+/// M2 4.6, 7.1: a head a move opens for this group after a look learnt what
+/// the record gives it, and before that look's raise has the heads' locks,
+/// refuses that raise as another's. A sound writer loses that one look and
+/// no more: nothing is raised, its member is not stepped down, and the next
+/// look learns the head and raises the rest.
+#[test]
+fn a_head_opened_between_a_looks_learn_and_its_raise_costs_one_look() {
+    use meridian_changes::timeline::Timeline;
+    let Placing {
+        url,
+        record,
+        one,
+        seat,
+    } = placing("lake_opened_meanwhile");
+    let moved = owned_by(1, "MOVED");
+    write(&one, &moved, "before").unwrap();
+    let above = |by: u64| Token {
+        epoch: seat.epoch + by,
+        ..seat
+    };
+    // A take whose raise here has not committed: the look will raise it.
+    one.hold_taken(&meridian_changes::TookOver {
+        member: "lake-1".into(),
+        token: Some(above(100)),
+        ..meridian_changes::TookOver::unnamed("a test's takeover")
+    });
+    let mut session = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut opening = session.transaction().unwrap();
+    let me: i32 = opening
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+    opening
+        .execute(
+            "SELECT 1 FROM lake_change_head WHERE partition = 'control' FOR UPDATE",
+            &[],
+        )
+        .unwrap();
+    let looking = Arc::clone(&one);
+    let look = std::thread::spawn(move || looking.follow_timeline());
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while admin
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+            &[&me],
+        )
+        .unwrap()
+        .get::<_, i64>(0)
+        == 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the look never reached its raise"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // It has learnt; the move's switch, then its open, land now.
+    let opened = above(200).epoch as i64;
+    postgres::Client::connect(&record, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE ownership_assignment SET epoch = $1 WHERE store = 'lake' AND item = $2",
+            &[&opened, &moved],
+        )
+        .unwrap();
+    opening
+        .execute(
+            "UPDATE lake_partition SET epoch = $1 WHERE dataset = $2",
+            &[&opened, &moved],
+        )
+        .unwrap();
+    opening.commit().unwrap();
+    let refused = look
+        .join()
+        .unwrap()
+        .expect_err("a head above every token the raise names");
+    assert!(
+        refused.to_string().contains(meridian_changes::FENCED),
+        "{refused}"
+    );
+    assert!(!meridian_changes::fenced_seen(), "its member stays");
+    assert_eq!(
+        one.follow_timeline().unwrap(),
+        Timeline::First,
+        "the next look learns it, and raises the rest"
+    );
+    write(&one, &moved, "after").expect("and the writer commits there");
+    assert_eq!(head_row(&url, &moved).unwrap().1, opened);
+}
