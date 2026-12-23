@@ -6993,17 +6993,51 @@ impl PostgresStore {
     /// ([`placing::ACCOUNTS_LET_GO`]): it is neither copied from nor opened after,
     /// a stop between the two included (M2 4.2 step 5). Says how many
     /// accounts.
+    ///
+    /// Each account goes in its own transaction, under the head's lock and
+    /// only while the head is still let go and says so: a partition moved
+    /// back meanwhile keeps the rest, and one open here keeps them all.
     pub fn forget_partition(&self, partition: &str) -> Result<usize> {
         let accounts = self.accounts_in(partition)?;
-        self.conn()?
+        let mut conn = self.conn()?;
+        let marked = conn
             .execute(
                 "UPDATE book_partition_head SET last_digest = $2
                   WHERE partition = $1 AND state = 'let-go'",
                 &[&partition, &placing::ACCOUNTS_LET_GO],
             )
             .map_err(unavailable)?;
-        for account in &accounts {
-            self.forget_moved_out(account)?;
+        if marked == 0 {
+            return Ok(0);
+        }
+        meridian_changes::moves::points::reached("book.forget.marked", partition)
+            .map_err(StoreError::Unavailable)?;
+        for (gone, account) in accounts.iter().enumerate() {
+            let still = transaction::write(&mut conn, unavailable, |tx| {
+                let still = tx
+                    .query_opt(
+                        "SELECT 1 FROM book_partition_head
+                          WHERE partition = $1 AND state = 'let-go' AND last_digest = $2
+                            FOR UPDATE",
+                        &[&partition, &placing::ACCOUNTS_LET_GO],
+                    )
+                    .map_err(unavailable)?
+                    .is_some();
+                if still {
+                    Self::forget_account(tx, account)?;
+                }
+                Ok(still)
+            })?;
+            if !still {
+                tracing::info!(
+                    partition,
+                    gone,
+                    kept = accounts.len() - gone,
+                    "a partition moved back while its accounts were let go here: the rest are kept"
+                );
+                return Ok(gone);
+            }
+            self.unplace(account);
         }
         Ok(accounts.len())
     }
@@ -7480,24 +7514,33 @@ impl PostgresStore {
     pub fn forget_moved_out(&self, account_id: &str) -> Result<u64> {
         let mut conn = self.conn()?;
         let gone = transaction::write(&mut conn, unavailable, |tx| {
-            let mut gone = 0;
-            for table in ACCOUNT_TABLES
-                .iter()
-                .filter(|table| **table != "book_entry")
-            {
-                gone += tx
-                    .execute(
-                        &format!("DELETE FROM {table} WHERE account_id = $1"),
-                        &[&account_id],
-                    )
-                    .map_err(unavailable)?;
-            }
-            Ok(gone)
+            Self::forget_account(tx, account_id)
         })?;
+        self.unplace(account_id);
+        Ok(gone)
+    }
+
+    fn unplace(&self, account_id: &str) {
         self.placed
             .lock()
             .expect("placements poisoned")
             .remove(account_id);
+    }
+
+    /// [`Self::forget_moved_out`]'s deletes, in `tx`.
+    fn forget_account(tx: &mut Transaction<'_>, account_id: &str) -> Result<u64> {
+        let mut gone = 0;
+        for table in ACCOUNT_TABLES
+            .iter()
+            .filter(|table| **table != "book_entry")
+        {
+            gone += tx
+                .execute(
+                    &format!("DELETE FROM {table} WHERE account_id = $1"),
+                    &[&account_id],
+                )
+                .map_err(unavailable)?;
+        }
         Ok(gone)
     }
 

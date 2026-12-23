@@ -5,6 +5,8 @@
 
 use super::*;
 
+#[path = "closes/forgets.rs"]
+mod forgets;
 #[path = "closes/lower.rs"]
 mod lower;
 

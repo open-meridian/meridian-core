@@ -1395,10 +1395,10 @@ impl Mover {
 
 impl Mover {
     /// What an aborted move copied into `to` of `partition`'s accounts let
-    /// go there, where its head is not written (the review's M4, C5).
-    /// Kept where `source` is not known to hold the partition through its
-    /// last move's close, `closed`, or as far as `to` does: `to`'s may be
-    /// the one whole copy.
+    /// go there, where its head is let go (the review's M4, C5). Kept where
+    /// `source` is not known to hold the partition through its last move's
+    /// close, `closed`, or as far as `to` does: `to`'s may be the one whole
+    /// copy. Kept too where either head was not read.
     fn let_go_aborted(
         &self,
         source: &PostgresStore,
@@ -1406,9 +1406,17 @@ impl Mover {
         partition: &str,
         closed: Option<u64>,
     ) {
-        let holds = source.tip(partition).ok().flatten().map(|tip| tip.head);
-        let there = to.tip(partition).ok().flatten().map_or(0, |tip| tip.head);
-        if holds.is_none_or(|holds| holds < closed.unwrap_or(0).max(there)) {
+        let holds = |store: &PostgresStore| match store.tip(partition) {
+            Ok(tip) => tip.map(|tip| tip.head),
+            Err(failed) => {
+                tracing::warn!(partition, %failed, "an aborted move's head was not read");
+                None
+            }
+        };
+        let (Some(holds), Some(there)) = (holds(source), holds(to)) else {
+            return;
+        };
+        if holds < closed.unwrap_or(0).max(there) {
             tracing::warn!(
                 partition,
                 holds,
@@ -1417,12 +1425,6 @@ impl Mover {
                 "an aborted move's source holds less than its last move closed at, or than its \
                  target: the target's accounts are kept"
             );
-            return;
-        }
-        let written = to.tip(partition).ok().flatten().is_some_and(|tip| {
-            !tip.let_go && tip.writer_group == Some(self.owner_now(partition).unwrap_or(u32::MAX))
-        });
-        if written {
             return;
         }
         if let Err(failed) = to.forget_partition(partition) {
