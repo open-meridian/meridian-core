@@ -40,6 +40,8 @@ fn deployment(store: &PostgresStore) {
         ("custody-1", vec!["custody"]),
         ("fix-1", vec!["connectivity"]),
         ("unlinked-1", vec!["connectivity"]),
+        ("withdrawn-1", vec!["connectivity"]),
+        ("moved-1", vec!["connectivity"]),
     ] {
         store
             .record_plugin(&KnownPlugin {
@@ -63,7 +65,7 @@ fn deployment(store: &PostgresStore) {
         .unwrap()
         .catalogue = Some(catalogue(&["daily", "a:b"]));
     assert!(store.record_plugin_version(&feed).unwrap());
-    for instance in ["launched-1", "stopped-1"] {
+    for instance in ["launched-1", "stopped-1", "relaunched-1"] {
         let feeding = PluginLaunch {
             name: "feed".into(),
             version: "1.0.0".into(),
@@ -72,22 +74,37 @@ fn deployment(store: &PostgresStore) {
         };
         assert!(store.begin_launch(&feeding, "").unwrap());
     }
-    store
-        .end_launch(
-            "stopped-1",
-            &Ending {
-                prepared_call_id: Default::default(),
-                state: PluginLaunchState::Stopped,
-                by: "local|ada".into(),
-                delegation: String::new(),
-                client: String::new(),
-                note: String::new(),
-                at_ns: 3,
-                failure: String::new(),
-            },
-        )
+    let stopped = |instance: &str| {
+        let ending = Ending {
+            prepared_call_id: Default::default(),
+            state: PluginLaunchState::Stopped,
+            by: "local|ada".into(),
+            delegation: String::new(),
+            client: String::new(),
+            note: String::new(),
+            at_ns: 3,
+            failure: String::new(),
+        };
+        store.end_launch(instance, &ending).unwrap().unwrap();
+    };
+    stopped("stopped-1");
+    // Launched again, at a version of another catalogue and with fewer
+    // roles: the first launch says nothing of it any more.
+    stopped("relaunched-1");
+    let mut next = version("feed", "2.0.0");
+    next.metadata
+        .as_mut()
+        .and_then(|held| held.declaration.as_mut())
         .unwrap()
-        .unwrap();
+        .catalogue = Some(catalogue(&["hourly"]));
+    assert!(store.record_plugin_version(&next).unwrap());
+    let again = PluginLaunch {
+        name: "feed".into(),
+        version: "2.0.0".into(),
+        roles: vec!["data".into()],
+        ..launch("relaunched-1")
+    };
+    assert!(store.begin_launch(&again, "").unwrap());
     for (dataset, instance, allowed) in [
         ("reported-1:daily", "signal-1", true),
         ("reported-1:minute", "signal-1", true),
@@ -97,6 +114,8 @@ fn deployment(store: &PostgresStore) {
         ("launched-1:a:b", "oms-1", true),
         ("launched-1:none", "oms-1", true),
         ("stopped-1:daily", "oms-1", true),
+        ("relaunched-1:daily", "oms-1", true),
+        ("relaunched-1:hourly", "oms-1", true),
     ] {
         store
             .set_dataset_entitlement(&DatasetEntitlement {
@@ -151,6 +170,9 @@ fn deployment(store: &PostgresStore) {
                 entry("custody-1", AccessLevel::Admin, "custody"),
                 entry("portfolio-1", AccessLevel::Write, "oms"),
                 entry("fix-1", AccessLevel::Write, "connectivity"),
+                // Launched, and no sidecar of it has reported its roles: an
+                // entry on it is read as written.
+                entry("launched-1", AccessLevel::Write, "oms"),
             ],
         ),
         (
@@ -181,12 +203,26 @@ fn deployment(store: &PostgresStore) {
             account_id: "ACC-3".into(),
         })
         .unwrap();
-    for (connectivity, ems, account) in [("fix-1", "ems-1", "ACC-2"), ("unlinked-1", "", "ACC-1")] {
+    // A plugin's link, whether it stands, and the mappings on it: its
+    // `ems`'s, one where no `ems` is linked, one on a link withdrawn that
+    // still names its `ems`, and one a previous `ems` left beside the
+    // present one's.
+    for (connectivity, available, ems, mappings) in [
+        ("fix-1", true, "ems-1", vec![("ems-1", "ACC-2")]),
+        ("unlinked-1", true, "", vec![("ems-1", "ACC-1")]),
+        ("withdrawn-1", false, "ems-1", vec![("ems-1", "ACC-1")]),
+        (
+            "moved-1",
+            true,
+            "ems-2",
+            vec![("ems-1", "ACC-1"), ("ems-2", "ACC-4")],
+        ),
+    ] {
         store
             .set_connectivity_link(
                 &ConnectivityLink {
                     connectivity_instance_id: connectivity.into(),
-                    available: true,
+                    available,
                     ems_instance_id: ems.into(),
                     ..Default::default()
                 },
@@ -194,19 +230,16 @@ fn deployment(store: &PostgresStore) {
                 1,
             )
             .unwrap();
-        store
-            .map_venue_account(
-                "ems-1",
-                None,
-                Some(&VenueAccountMapping {
-                    connectivity_instance_id: connectivity.into(),
-                    venue_account_code: "ACCT-7".into(),
-                    account_id: account.into(),
-                }),
-                &author(),
-                1,
-            )
-            .unwrap();
+        for (mapped_by, account) in mappings {
+            let mapping = VenueAccountMapping {
+                connectivity_instance_id: connectivity.into(),
+                venue_account_code: format!("CODE-{account}"),
+                account_id: account.into(),
+            };
+            store
+                .map_venue_account(mapped_by, None, Some(&mapping), &author(), 1)
+                .unwrap();
+        }
     }
 }
 
@@ -234,6 +267,9 @@ fn a_scope_read_with_the_map_is_the_one_the_whole_configuration_says() {
         "custody-1",
         "fix-1",
         "unlinked-1",
+        "relaunched-1",
+        "withdrawn-1",
+        "moved-1",
     ] {
         let answers = |request: ReadOwnerMapRequest| {
             let said = answered(&store, &plugin(instance), &request, 1024 * 1024);
@@ -290,6 +326,8 @@ fn a_scope_read_with_the_map_is_the_one_the_whole_configuration_says() {
             "launched-1 launched-1:a:b",
             "launched-1 launched-1:daily",
             "oms-1 launched-1:a:b",
+            "oms-1 relaunched-1:hourly",
+            "relaunched-1 relaunched-1:hourly",
             "reported-1 reported-1:daily",
             "reported-1 reported-1:minute",
             "signal-1 launched-1:daily",
@@ -300,6 +338,9 @@ fn a_scope_read_with_the_map_is_the_one_the_whole_configuration_says() {
         seen.1,
         [
             "fix-1 ACC-2",
+            "launched-1 ACC-1",
+            "launched-1 ACC-2",
+            "moved-1 ACC-4",
             "oms-1 ACC-1",
             "oms-1 ACC-2",
             "oms-1 ACC-3",

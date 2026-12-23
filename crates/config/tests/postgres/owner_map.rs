@@ -790,6 +790,24 @@ fn a_timeline_the_generation_was_not_raised_for_is_answered_no_token() {
     assert_eq!(first.generation, 5000);
 }
 
+/// A server in recovery has no identity a raise could have answered: its
+/// tokens are answered to nobody. Planted by the record's own identity read
+/// answering as a server in recovery does, as the takes' test plants it.
+#[test]
+fn a_server_in_recovery_is_answered_no_token() {
+    let (_url, store, mut record) = mapped("map_recovery");
+    assert_eq!(asks(&store, Default::default()).unwrap().len(), 7);
+    record
+        .batch_execute(
+            "CREATE OR REPLACE FUNCTION ownership_database_identity() RETURNS text
+             LANGUAGE sql STABLE AS $$ SELECT ''::text $$",
+        )
+        .unwrap();
+    let refused = asks(&store, Default::default()).unwrap_err();
+    assert!(refused.contains("unavailable"), "{refused}");
+    assert!(refused.contains("not been raised"), "{refused}");
+}
+
 /// What a plugin may see is read with the map, in its snapshot: an
 /// entitlement another member committed a moment before is in the next
 /// answer, though this member's shared configuration was read before it.
@@ -867,6 +885,112 @@ fn a_locked_table_is_unavailable_inside_the_askers_deadline() {
         store.as_ref(),
         &plugin("signal-1"),
         &ReadOwnerMapRequest::default(),
+        1024 * 1024,
+    );
+    assert_eq!(reply.unwrap().entries.len(), 1, "and answers after");
+}
+
+/// The bound an answer is held to, and the slack a loaded machine is given
+/// around it: under an asker's deadline of 5 seconds.
+const BOUND: Duration = Duration::from_secs(2);
+const SLACK: Duration = Duration::from_millis(1500);
+
+/// `signal-1`'s listing asked of `store`: refused UNAVAILABLE, at the bound
+/// and not before or long after.
+fn unavailable_at_the_bound(store: &dyn Store) {
+    let asked_at = Instant::now();
+    let refused = answered(
+        store,
+        &plugin("signal-1"),
+        &ReadOwnerMapRequest::default(),
+        1024 * 1024,
+    )
+    .unwrap_err();
+    let took = asked_at.elapsed();
+    assert!(refused.contains("unavailable"), "{refused}");
+    assert!(
+        refused.contains(meridian_changes::seat::CONTROL_SILENT),
+        "{refused}"
+    );
+    assert!(
+        !refused.contains(meridian_bus::CANCELLED_QUERY),
+        "{refused}"
+    );
+    assert!(took >= BOUND - Duration::from_millis(100), "{took:?}");
+    assert!(took < BOUND + SLACK, "{took:?}");
+}
+
+/// Every connection of the pool's held by other answers: the wait for one
+/// is the answer's own bound, never the pool's, which is longer than any
+/// asker waits.
+#[test]
+fn an_exhausted_pool_is_unavailable_at_the_bound() {
+    let (url, _store, _record) = mapped("map_pool");
+    let store = PostgresStore::connect(&url, 1).unwrap();
+    feed_and_signal(&store);
+    std::thread::scope(|scope| {
+        let (taken, is_taken) = std::sync::mpsc::channel();
+        // Dropped where this fails, which frees the holder too.
+        let (free, freed) = std::sync::mpsc::channel::<()>();
+        let store = &store;
+        let holder = scope.spawn(move || {
+            // Held inside an answer, which has the pool's one connection.
+            store.owner_map(Default::default(), Duration::from_secs(60), &|_| {
+                taken.send(()).unwrap();
+                let _ = freed.recv();
+                Err("held".into())
+            })
+        });
+        is_taken.recv().unwrap();
+        unavailable_at_the_bound(store);
+        free.send(()).unwrap();
+        assert_eq!(holder.join().unwrap().unwrap_err(), "held");
+    });
+    assert_eq!(
+        answered(
+            &store,
+            &plugin("signal-1"),
+            &Default::default(),
+            1024 * 1024
+        )
+        .unwrap()
+        .entries
+        .len(),
+        1,
+        "and answers once one is free"
+    );
+}
+
+/// The bound is one for the whole answer: two locks waited for in turn, each
+/// let go inside it, the second past it, and the answer is not given a new
+/// bound for each.
+#[test]
+fn two_waits_in_turn_share_the_one_bound() {
+    let (url, store, _record) = mapped("map_shared_bound");
+    feed_and_signal(&store);
+    let mut holders = [client(&url), client(&url)];
+    let [first, second] = &mut holders;
+    let mut first = first.transaction().unwrap();
+    let mut second = second.transaction().unwrap();
+    first
+        .batch_execute("LOCK TABLE config_known_plugin IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    second
+        .batch_execute("LOCK TABLE ownership_shape IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    std::thread::scope(|scope| {
+        let asker = scope.spawn(|| unavailable_at_the_bound(&store));
+        std::thread::sleep(Duration::from_millis(1200));
+        drop(first);
+        // 1.8 s after the first: inside a bound of its own, past the one.
+        std::thread::sleep(Duration::from_millis(1800));
+        drop(second);
+        asker.join().unwrap();
+    });
+    let reply = answered(
+        &store,
+        &plugin("signal-1"),
+        &Default::default(),
         1024 * 1024,
     );
     assert_eq!(reply.unwrap().entries.len(), 1, "and answers after");

@@ -13,6 +13,7 @@ use meridian_domain::v1::{
     Permission, PluginLaunch, PluginMetadata, PluginVersion,
 };
 use meridian_pb::v1::{Catalogue, ConnectivityLink, PluginDeclaration, VenueAccountMapping};
+use postgres::types::Type;
 use prost::Message;
 
 use crate::store::{known_plugins, HeldMapping, KnownPlugin, Snapshot};
@@ -29,7 +30,11 @@ pub struct Whose<'a> {
 
 /// The plugin's roles and datasets: what each it is entitled to is declared
 /// by, its own catalogue among them, as [`crate::data::datasets`] and
-/// [`crate::archive::roles_of`] read them.
+/// [`crate::archive::roles_of`] read them. The instance that declares a
+/// dataset is its ID's text before the first colon
+/// ([`meridian_domain::lake::instance_of`]): no instance's name holds one,
+/// a launched one's by [`crate::plugins::is_name`], the chart's as part of
+/// a Kubernetes name.
 const PLUGIN: &str = "
 WITH entitled AS MATERIALIZED (
     SELECT DISTINCT ON (c.dataset) c.dataset, c.entitlement
@@ -109,7 +114,10 @@ impl Whose<'_> {
             return Ok(held);
         };
         by.bounds(tx)?;
-        for row in tx.query(PLUGIN, &[&plugin]).map_err(failed)? {
+        for row in tx
+            .query_typed(PLUGIN, &[(&plugin, Type::TEXT)])
+            .map_err(failed)?
+        {
             Row::of(&row)?.kept(plugin, &mut held)?;
         }
         held.records.known_plugins = known_plugins(&held.plugins);
@@ -118,7 +126,10 @@ impl Whose<'_> {
         }
         by.bounds(tx)?;
         for row in tx
-            .query(ACCOUNT, &[&plugin, &self.account])
+            .query_typed(
+                ACCOUNT,
+                &[(&plugin, Type::TEXT), (&self.account, Type::TEXT)],
+            )
             .map_err(failed)?
         {
             Row::of(&row)?.kept(plugin, &mut held)?;

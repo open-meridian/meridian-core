@@ -10,7 +10,8 @@
 //! nor does this: UNAVAILABLE, to be asked again, never an empty map.
 //!
 //! What an asker may see and the map are read on one connection, in one
-//! snapshot, the whole inside [`ANSWERS_WITHIN`]. A position is of the scope
+//! snapshot. What the pool and the database take is held to
+//! [`ANSWERS_WITHIN`], a database that has gone silent is not. A position is of the scope
 //! it was answered in: what a dataset or a role gained since adds is before
 //! it, and is learned by a read from 0.
 
@@ -44,9 +45,23 @@ const EVERY_ASKERS: [&str; 2] = [meridian_changes::CONTROL, "kept-state"];
 /// How long an asker waits before it asks a silent record again.
 const ASK_AGAIN_SECONDS: u32 = 2;
 
-/// How long an answer has whole, its connection and every statement of it,
-/// inside the default deadline of the asker that waits
-/// ([`meridian_bus::constants`], 5 seconds).
+/// How long an answer waits for a connection of the pool's to be free and
+/// for its statements, together: for a lock, a slow read, a busy pool. Inside
+/// the default deadline of the asker that waits
+/// ([`meridian_bus::constants`], 5 seconds), so it is told UNAVAILABLE.
+///
+/// Not held to it: a database that has gone silent, its machine or the
+/// network to it lost without a reset. The pool tries each idle connection
+/// before it gives it out, outside its own wait, and a statement already
+/// sent waits on the server. Each such wait ends by the client's own limit,
+/// [`meridian_changes::DATABASE_GIVE_UP`] of 5 seconds, one after the other
+/// for each idle connection tried, and holds the answer's thread meanwhile.
+/// Where the server's process is stopped and its machine still
+/// acknowledges, no limit of the client's ends it.
+///
+/// The asker is right all the same: its own deadline passes, it was told
+/// nothing, so it keeps the map it holds and asks again, of any member of
+/// the conductor. An answer that comes later is heard by nobody.
 const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What a sender may see of the map.

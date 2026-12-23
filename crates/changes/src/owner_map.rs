@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use meridian_bus::routing::{readers, writer};
 use meridian_domain::v1::{OwnerMapEntry, OwnerMapEntryState, StoreShape};
+use postgres::types::Type;
 use prost::Message;
 
 use crate::generation::said;
@@ -149,6 +150,13 @@ impl std::fmt::Display for NotRead {
 /// When an answer is given up: each of its statements is given what is left
 /// until then. None for a reader nobody waits on, whose session's own
 /// timeout bounds each.
+///
+/// The server keeps this bound, so it holds a lock waited for and a slow
+/// statement, and not a server that has stopped answering: there the
+/// connection's own limits do ([`crate::DATABASE_GIVE_UP`]), or, where the
+/// server's machine still acknowledges what it is sent, none does. Each
+/// statement is sent whole, in one round trip (`query_typed`), and spends
+/// the bound once: prepared first, it would be given it twice.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Deadline(Option<Instant>);
 
@@ -257,7 +265,7 @@ fn read_in(
 ) -> Result<Read, NotRead> {
     by.bounds(tx)?;
     let raised = tx
-        .query_one("SELECT ownership_identity_answered()", &[])
+        .query_typed_one("SELECT ownership_identity_answered()", &[])
         .and_then(|row| row.try_get::<_, Option<bool>>(0))
         .map_err(silent)?;
     if raised != Some(true) {
@@ -267,9 +275,9 @@ fn read_in(
     let mut shapes = Vec::new();
     let mut newest = Newest::default();
     for row in tx
-        .query(
+        .query_typed(
             "SELECT store, shape_number, watermark, generation FROM ownership_map_shapes($1)",
-            &[&asked.stores],
+            &[(&asked.stores, Type::TEXT_ARRAY)],
         )
         .map_err(silent)?
     {
@@ -293,21 +301,27 @@ fn read_in(
     };
     by.bounds(tx)?;
     let rows = tx
-        .query(
+        .query_typed(
             "SELECT store, item, writer_group, state, target_group, generation, epoch,
                     changed_at, items, together
                FROM ownership_map_items($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
-                &i64::try_from(asked.after).unwrap_or(i64::MAX),
-                &asked
-                    .generation
-                    .map(|held| i32::try_from(held).unwrap_or(i32::MAX)),
-                &asked.stores,
-                &asked.datasets,
-                &item,
-                &account,
-                &(ENTRIES_MOST as i32),
-                &i32::try_from(asked.bytes_most / ENTRY_LEAST).unwrap_or(i32::MAX),
+                (&i64::try_from(asked.after).unwrap_or(i64::MAX), Type::INT8),
+                (
+                    &asked
+                        .generation
+                        .map(|held| i32::try_from(held).unwrap_or(i32::MAX)),
+                    Type::INT4,
+                ),
+                (&asked.stores, Type::TEXT_ARRAY),
+                (&asked.datasets, Type::TEXT_ARRAY),
+                (&item, Type::TEXT),
+                (&account, Type::TEXT),
+                (&(ENTRIES_MOST as i32), Type::INT4),
+                (
+                    &i32::try_from(asked.bytes_most / ENTRY_LEAST).unwrap_or(i32::MAX),
+                    Type::INT4,
+                ),
             ],
         )
         .map_err(silent)?;
