@@ -7,6 +7,7 @@
 use super::*;
 use meridian_domain::v1::QualityState;
 use meridian_lake::partition_moves::{Asked, Ended};
+use std::collections::BTreeMap;
 
 /// A trade whose price is `price`, so a row key's next version.
 pub(super) fn priced(dataset: &str, key: &str, subject: &str, price: u64) -> Observation {
@@ -134,4 +135,195 @@ fn a_rate_whose_later_version_was_published_earlier_keeps_its_version_in_force_a
     assert_eq!(before.1, keyed(&[("r0", 1), ("r1", 1)]));
     moved(&a, &a.lower(), 1);
     assert_eq!((answered(&a, &windowed), answered(&a, &every)), before);
+}
+
+/// A row counted by each of the counts of rows in force: suspicious, a
+/// value as reported, and flagged on a closed day. `flagged` false, the
+/// same key's next version, counted by none.
+fn counted_row(a: &Across, flagged: bool) -> Observation {
+    use meridian_domain::v1::{DateCheck, DateCheckReason};
+    let state = if flagged {
+        QualityState::Suspicious
+    } else {
+        QualityState::Valid
+    };
+    let published = if flagged { 50 } else { 60 };
+    let mut row = rate_row(&a.dataset, "s0", &a.low, 5, published, state);
+    if flagged {
+        row.meta_mut().unconverted = vec![meridian_pb::v1::AsReported {
+            scheme: "coinbase".into(),
+            code: "X".into(),
+            text: "a value as reported".into(),
+        }];
+        row.meta_mut().closed_day = Some(DateCheck {
+            date: "2026-10-10".into(),
+            reason: DateCheckReason::Weekend as i32,
+            ..Default::default()
+        });
+    }
+    row
+}
+
+/// The dataset's suspicious rows, its rows as reported and its rows on a
+/// closed day, as the listing counts them.
+fn counts(a: &Across) -> (u64, u64, u64) {
+    let of = |counted: BTreeMap<String, u64>| counted.get(&a.dataset).copied().unwrap_or(0);
+    let quality = a.zero.quality_counts().unwrap();
+    let closed = a.zero.closed_day_counts().unwrap();
+    (
+        quality.get(&a.dataset).map_or(0, |counted| counted.1),
+        of(a.zero.unconverted_counts().unwrap()),
+        closed.get(&a.dataset).map_or(0, |counted| counted.0),
+    )
+}
+
+/// `a` read by its rows alone, as before `lake_latest` holds every key:
+/// said so in each database, and its stores made again, as each keeps what
+/// it read.
+fn unconverted_lake(a: Across) -> Across {
+    for url in &a.urls {
+        postgres::Client::connect(url, postgres::NoTls)
+            .unwrap()
+            .execute("UPDATE lake_conversion SET latest_all = false", &[])
+            .unwrap();
+    }
+    let [(zeros, zero), (ones, one)] = members_over(&a.urls);
+    for store in zeros.iter().chain(&ones) {
+        store.read_owners().unwrap();
+    }
+    Across {
+        zeros,
+        ones,
+        zero,
+        one,
+        ..a
+    }
+}
+
+/// A row in the parent of a child that moves, counted by each count, its
+/// key's latest version the parent's too.
+fn counted_in_the_parent(tag: &str) -> Across {
+    let a = written_on(tag);
+    a.zero
+        .record(&a.dataset, vec![counted_row(&a, true)], 4_500)
+        .unwrap();
+    a.zero
+        .split_partition(&a.dataset, "admin-1", "two halves", 5_000)
+        .unwrap();
+    a
+}
+
+/// A row in force in the parent of a child that moved is counted once, by
+/// the database its range is read in. Before, both counted it: the move
+/// copies the lineage's rows beside the child's.
+fn a_moved_childs_rows_are_counted_once(a: &Across) {
+    assert_eq!(counts(a), (1, 1, 1), "before the move");
+    moved(a, &a.lower(), 1);
+    assert_eq!(counts(a), (1, 1, 1), "moved");
+}
+
+#[test]
+fn a_row_in_the_parent_of_a_moved_child_is_counted_once() {
+    a_moved_childs_rows_are_counted_once(&counted_in_the_parent("lake-moved-counts"));
+}
+
+#[test]
+fn a_row_in_the_parent_of_a_moved_child_is_counted_once_before_the_conversion_ends() {
+    let a = counted_in_the_parent("lake-moved-counts-rows");
+    a_moved_childs_rows_are_counted_once(&unconverted_lake(a));
+}
+
+/// A closed day's re-check of a row recorded unflagged is counted once
+/// where the row was copied beside a moved child, the re-check with it.
+fn a_re_checked_row_is_counted_once(tag: &str, as_kept: fn(Across) -> Across) {
+    use meridian_domain::v1::{DateCheck, DateCheckReason};
+    let a = written_on(tag);
+    let held = a
+        .zero
+        .read(&latest_query(&a.dataset, &a.low, true))
+        .unwrap();
+    let meta = held[0].meta().clone();
+    let amendment = meridian_lake::store::ClosedDayAmendment {
+        dataset: a.dataset.clone(),
+        sequence: meta.sequence,
+        row_key: meta.row_key.clone(),
+        closed_day: Some(DateCheck {
+            date: "2026-10-10".into(),
+            reason: DateCheckReason::Weekend as i32,
+            ..Default::default()
+        }),
+        why: "the calendar was corrected".into(),
+        at_ns: 4_600,
+    };
+    a.zero.amend_closed_day(&[amendment]).unwrap();
+    a.zero
+        .split_partition(&a.dataset, "admin-1", "two halves", 5_000)
+        .unwrap();
+    let a = as_kept(a);
+    assert_eq!(counts(&a), (0, 0, 1), "before the move");
+    moved(&a, &a.lower(), 1);
+    // Put beside the copied row, as `reconcile` would once it copies them
+    // to every database holding a range of the dataset.
+    let kept = a.zero.closed_day_amendments().unwrap();
+    assert_eq!(a.zeros[1].copy_amendments(&kept).unwrap(), 1);
+    assert_eq!(counts(&a), (0, 0, 1), "moved");
+}
+
+#[test]
+fn a_re_checked_row_in_the_parent_of_a_moved_child_is_counted_once() {
+    a_re_checked_row_is_counted_once("lake-moved-recheck", |a| a);
+}
+
+#[test]
+fn a_re_checked_row_in_the_parent_of_a_moved_child_is_counted_once_before_the_conversion_ends() {
+    a_re_checked_row_is_counted_once("lake-moved-recheck-rows", unconverted_lake);
+}
+
+/// A copy beside its source, made before the move's switch, counts for
+/// nothing: the range is read at its source. Before, its rows were counted
+/// in both databases.
+fn a_copy_beside_its_source_counts_for_nothing(tag: &str, as_kept: fn(Across) -> Across) {
+    let a = written_on(tag);
+    a.zero
+        .record(&a.dataset, vec![counted_row(&a, true)], 4_500)
+        .unwrap();
+    let a = as_kept(a);
+    assert_eq!(counts(&a), (1, 1, 1), "no copy yet");
+    a.zeros[1]
+        .copy_range_from(&a.zeros[0], &a.dataset, 0)
+        .unwrap();
+    assert_eq!(counts(&a), (1, 1, 1), "a copy beside its source");
+}
+
+#[test]
+fn a_copy_beside_its_source_is_not_counted() {
+    a_copy_beside_its_source_counts_for_nothing("lake-copy-counts", |a| a);
+}
+
+#[test]
+fn a_copy_beside_its_source_is_not_counted_before_the_conversion_ends() {
+    a_copy_beside_its_source_counts_for_nothing("lake-copy-counts-rows", unconverted_lake);
+}
+
+/// Over several databases a count still tests the version in force by one
+/// join, never a subquery a row (M4 section 7, point 5), and tells its rows
+/// by their ranges; with one database it names none, its statement as it
+/// was.
+#[test]
+fn a_count_over_several_databases_joins_the_versions_in_force_once() {
+    let a = across("lake-counts-plan", true);
+    let one = PostgresStore::connect(&a.urls[0], 1).unwrap();
+    let planned = |store: &PostgresStore| {
+        [
+            store.unconverted_counts_planned().unwrap(),
+            store.closed_day_counts_planned().unwrap(),
+        ]
+    };
+    for ((alone, _), (statement, plan)) in planned(&one).into_iter().zip(planned(&a.zeros[0])) {
+        let by_range = "coalesce(r.partition, r.dataset)";
+        assert!(statement.contains(by_range), "{statement}");
+        assert!(!alone.contains(by_range), "{alone}");
+        let subplan = plan.iter().any(|line| line.contains("SubPlan"));
+        assert!(!subplan, "{statement}: {plan:#?}");
+    }
 }

@@ -23,6 +23,7 @@ use meridian_domain::v1::{
     EntitlementsChangedEvent, InstrumentType, ObservationsWantedEvent, SourcePriority,
 };
 
+mod counted;
 mod moves;
 mod placing;
 mod seed;
@@ -1057,7 +1058,8 @@ impl PostgresStore {
     #[doc(hidden)]
     pub fn unconverted_counts_planned(&self) -> Result<(String, Vec<String>)> {
         let mut conn = self.conn()?;
-        let statement = unconverted_counts_statement(self.superseded(&mut *conn)?);
+        let superseded = self.superseded(&mut *conn)?;
+        let statement = unconverted_counts_statement(superseded, self.databases > 1);
         let plan = conn
             .query(&format!("EXPLAIN {statement}"), &[])
             .map_err(unavailable)?
@@ -1073,7 +1075,8 @@ impl PostgresStore {
     #[doc(hidden)]
     pub fn closed_day_counts_planned(&self) -> Result<(String, Vec<String>)> {
         let mut conn = self.conn()?;
-        let statement = closed_day_counts_statement(self.superseded(&mut *conn)?);
+        let superseded = self.superseded(&mut *conn)?;
+        let statement = closed_day_counts_statement(superseded, self.databases > 1);
         let plan = conn
             .query(&format!("EXPLAIN {statement}"), &[])
             .map_err(unavailable)?
@@ -2012,17 +2015,20 @@ fn in_force_rows(columns: &str, filter: &str, superseded: &str) -> (String, Stri
 /// ([`in_force_rows`]). It names no range and no month, so its plan holds
 /// every month table the lake keeps, and it reads every unconverted version
 /// kept: a join costs less, and bounds nothing (the catalogue's figures do,
-/// M4 section 6).
-fn unconverted_counts_statement(superseded: &str) -> String {
-    let (rows, in_force) = in_force_rows(
-        "dataset, data_type, row_key, version",
-        "unconverted",
-        superseded,
-    );
+/// M4 section 6). Over `several` databases, the count of each range's
+/// ([`counted`]).
+fn unconverted_counts_statement(superseded: &str, several: bool) -> String {
+    let columns = "dataset, data_type, row_key, version";
+    let (rows, in_force) = if several {
+        in_force_rows(&format!("{columns}, partition"), "unconverted", superseded)
+    } else {
+        in_force_rows(columns, "unconverted", superseded)
+    };
+    let of = counted::of_row(several);
     format!(
-        "SELECT r.dataset, count(*) FROM {rows}
+        "SELECT {of}, count(*) FROM {rows}
           WHERE {in_force}
-          GROUP BY r.dataset"
+          GROUP BY {of}"
     )
 }
 
@@ -2032,18 +2038,29 @@ fn unconverted_counts_statement(superseded: &str) -> String {
 /// else the reason it was recorded with. Only a row recorded flagged
 /// (lake_row_closed, migration 6) or re-checked since (lake_closed_day) can
 /// count, so only those are read, never every row kept (ruling 816); each
-/// while it is its row key's version in force (ruling 1006 (c)).
-fn closed_day_counts_statement(superseded: &str) -> String {
-    let (flagged, in_force) = in_force_rows(
-        "dataset, data_type, row_key, version, sequence, closed_reason",
-        "closed_reason <> 0",
-        superseded,
-    );
+/// while it is its row key's version in force (ruling 1006 (c)). Over
+/// `several` databases, the count of each range's ([`counted`]).
+fn closed_day_counts_statement(superseded: &str, several: bool) -> String {
+    let columns = "dataset, data_type, row_key, version, sequence, closed_reason";
+    let (flagged, in_force) = if several {
+        let columns = format!("{columns}, partition");
+        in_force_rows(&columns, "closed_reason <> 0", superseded)
+    } else {
+        in_force_rows(columns, "closed_reason <> 0", superseded)
+    };
+    let of = counted::of_row(several);
+    let named = if several { " AS dataset" } else { "" };
     // The re-checks of rows recorded unflagged and in force: once
     // `lake_latest` holds every key (step 3d), each found by its key's
     // row there, and its row read in its own range's month alone.
     let rechecked = if superseded == SUPERSEDED_NOW {
-        "(SELECT DISTINCT ON (c.dataset, c.sequence, c.row_key) c.dataset, c.reason
+        let of = if several {
+            counted::of_latest(several)
+        } else {
+            "c.dataset"
+        };
+        format!(
+            "(SELECT DISTINCT ON (c.dataset, c.sequence, c.row_key) {of}, c.reason
             FROM lake_closed_day c
             JOIN lake_latest l ON l.dataset = c.dataset AND l.force_sequence = c.sequence
                               AND l.row_key = coalesce(c.row_key, l.row_key)
@@ -2055,10 +2072,11 @@ fn closed_day_counts_statement(superseded: &str) -> String {
                     AND r.row_key = l.row_key AND r.closed_reason = 0
                   LIMIT 1) r
            ORDER BY c.dataset, c.sequence, c.row_key, c.amendment_id DESC)"
-            .to_string()
+        )
     } else {
+        let of = if several { of } else { "c.dataset" };
         format!(
-            "(SELECT DISTINCT ON (r.dataset, r.sequence, r.row_key) c.dataset, c.reason
+            "(SELECT DISTINCT ON (r.dataset, r.sequence, r.row_key) {of}, c.reason
                 FROM lake_closed_day c
                 JOIN lake_row r ON r.dataset = c.dataset AND r.sequence = c.sequence
                                AND coalesce(c.row_key, r.row_key) = r.row_key
@@ -2071,7 +2089,7 @@ fn closed_day_counts_statement(superseded: &str) -> String {
             count(*) FILTER (WHERE reason IN (1, 2)),
             count(*) FILTER (WHERE reason = 3)
        FROM (
-            SELECT r.dataset, coalesce(a.reason, r.closed_reason) AS reason
+            SELECT {of}{named}, coalesce(a.reason, r.closed_reason) AS reason
               FROM {flagged}
               LEFT JOIN LATERAL (
                    SELECT c.reason FROM lake_closed_day c
@@ -4944,13 +4962,10 @@ impl Store for PostgresStore {
         // Read from lake_row_unconverted, which holds only these rows
         // (migration 6), each counted while it is its row key's version in
         // force (ruling 1006 (c)).
-        let mut conn = self.conn()?;
-        let superseded = self.superseded(&mut *conn)?;
-        Ok(conn
-            .query(&unconverted_counts_statement(superseded), &[])
-            .map_err(unavailable)?
-            .iter()
-            .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1) as u64))
+        Ok(self
+            .counted(unconverted_counts_statement)?
+            .into_iter()
+            .map(|(dataset, [count])| (dataset, count))
             .collect())
     }
 
@@ -5756,8 +5771,13 @@ impl Store for PostgresStore {
             // Once `lake_latest` holds every key (step 3d), a flagged row or an
             // escalation counts where its version is its key's in force there:
             // no row's every month read to find it.
+            // Each by the range it is in where there are several databases,
+            // as the rows in force are (`counted`).
+            let several = served.is_some();
             let flagged = if superseded == SUPERSEDED_NOW {
-                "SELECT l.dataset,
+                let of = counted::of_latest(several);
+                format!(
+                    "SELECT {of},
                     count(*) FILTER (WHERE e.state = 2),
                     count(*) FILTER (WHERE e.state = 3)
                FROM (SELECT dataset, row_key, version, max(state) AS state
@@ -5769,11 +5789,12 @@ impl Store for PostgresStore {
                       GROUP BY dataset, row_key, version) e
                JOIN lake_latest l ON l.dataset = e.dataset AND l.row_key = e.row_key
                                  AND l.force_version = e.version
-              GROUP BY l.dataset"
-                    .to_string()
+              GROUP BY {of}"
+                )
             } else {
+                let of = counted::of_row(several);
                 format!(
-                    "SELECT r.dataset,
+                    "SELECT {of},
                     count(*) FILTER (WHERE e.state = 2),
                     count(*) FILTER (WHERE e.state = 3)
                FROM (SELECT dataset, sequence, row_key, max(state) AS state
@@ -5786,13 +5807,11 @@ impl Store for PostgresStore {
                JOIN lake_row r ON r.dataset = e.dataset AND r.sequence = e.sequence
                               AND r.row_key = e.row_key
               WHERE NOT {superseded}
-              GROUP BY r.dataset"
+              GROUP BY {of}"
                 )
             };
-            for row in tx.query(&flagged, &[]).map_err(unavailable)? {
-                let dataset = row.get::<_, String>(0);
-                let (suspicious, invalid) =
-                    (row.get::<_, i64>(1) as u64, row.get::<_, i64>(2) as u64);
+            let flagged = tx.query(&flagged, &[]).map_err(unavailable)?;
+            for (dataset, [suspicious, invalid]) in counted::by_dataset(&flagged, served) {
                 let count = counts.entry(dataset).or_default();
                 count.0 = count.0.saturating_sub(suspicious + invalid);
                 count.1 = suspicious;
@@ -5803,18 +5822,10 @@ impl Store for PostgresStore {
     }
 
     fn closed_day_counts(&self) -> Result<BTreeMap<String, (u64, u64)>> {
-        let mut conn = self.conn()?;
-        let statement = closed_day_counts_statement(self.superseded(&mut *conn)?);
-        Ok(conn
-            .query(&statement, &[])
-            .map_err(unavailable)?
-            .iter()
-            .map(|r| {
-                (
-                    r.get::<_, String>(0),
-                    (r.get::<_, i64>(1) as u64, r.get::<_, i64>(2) as u64),
-                )
-            })
+        Ok(self
+            .counted(closed_day_counts_statement)?
+            .into_iter()
+            .map(|(dataset, [closed, early])| (dataset, (closed, early)))
             .collect())
     }
 

@@ -12,6 +12,7 @@ use meridian_domain::v1::{
 };
 use meridian_lake::postgres::SCHEMA_LOCK;
 use meridian_lake::row::{DataType, Observation};
+use meridian_lake::spread::Spread;
 use meridian_lake::store::{Query, Store, When};
 use meridian_lake::PostgresStore;
 
@@ -12567,8 +12568,8 @@ fn a_groups_stream_position_is_carried_home_when_the_database_count_is_raised() 
 struct Across {
     zeros: Vec<Arc<PostgresStore>>,
     ones: Vec<Arc<PostgresStore>>,
-    zero: Arc<meridian_lake::spread::Spread>,
-    one: Arc<meridian_lake::spread::Spread>,
+    zero: Arc<Spread>,
+    one: Arc<Spread>,
     dataset: String,
     low: String,
     // Last, so its databases are dropped after the stores over them.
@@ -12579,14 +12580,14 @@ fn across(tag: &str, split: bool) -> Across {
     across_owned(tag, split, 0)
 }
 
-/// [`across`], its dataset writer group `owner`'s by rendezvous, in that
-/// group's own database.
-fn across_owned(tag: &str, split: bool, owner: u32) -> Across {
+/// A member of each of two writer groups: its stores over `urls`' two
+/// databases, and the lake it reads them as.
+fn members_over(urls: &[Scratch]) -> [(Vec<Arc<PostgresStore>>, Arc<Spread>); 2] {
     use meridian_changes::groups::Groups;
-    let urls = two_databases();
-    let stores = |group: u32| -> Vec<Arc<PostgresStore>> {
+    [0, 1].map(|group| {
         let groups = Groups::new(group, 2).unwrap();
-        urls.iter()
+        let stores: Vec<Arc<PostgresStore>> = urls
+            .iter()
             .enumerate()
             .map(|(d, url)| {
                 Arc::new(
@@ -12597,17 +12598,17 @@ fn across_owned(tag: &str, split: bool, owner: u32) -> Across {
                         .in_database(d as u32),
                 )
             })
-            .collect()
-    };
-    let (zeros, ones) = (stores(0), stores(1));
-    let zero = Arc::new(meridian_lake::spread::Spread::new(
-        zeros.clone(),
-        zeros[0].groups(),
-    ));
-    let one = Arc::new(meridian_lake::spread::Spread::new(
-        ones.clone(),
-        ones[0].groups(),
-    ));
+            .collect();
+        let spread = Arc::new(Spread::new(stores.clone(), stores[0].groups()));
+        (stores, spread)
+    })
+}
+
+/// [`across`], its dataset writer group `owner`'s by rendezvous, in that
+/// group's own database.
+fn across_owned(tag: &str, split: bool, owner: u32) -> Across {
+    let urls = two_databases();
+    let [(zeros, zero), (ones, one)] = members_over(&urls);
     zero.adopt().unwrap();
     one.adopt().unwrap();
     let dataset = (0..)
