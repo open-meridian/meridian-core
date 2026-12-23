@@ -1074,6 +1074,61 @@ async fn a_routed_move_that_fails_after_its_own_close_says_its_open_is_owed() {
     blocking(move || drop(h));
 }
 
+/// Review b2-part2b-2 N6 (M5 5.5): a routed account move that finds its
+/// account's partition moving is held at its first look as at its acts,
+/// until the switch, and then told the target: never refused at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_account_move_is_held_at_its_first_look_until_the_switch() {
+    use meridian_changes::moves::points;
+    let h = blocking(two_databases);
+    let (partition, to) = (partition_of(0, 0), partition_of(1, 0));
+    let account = accounts_in("ACC-2B-LOOK", &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    let h = Arc::new(h);
+    blocking(|| {
+        let moved = |group: u32| {
+            let (ended, _) = moved_in::moved_counting_opens(&h, &partition, group);
+            assert!(
+                matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+                "{ended:?}"
+            );
+        };
+        moved(1);
+        // Opened by group 1's seat in another process: this member holds
+        // its seat's token for it alone.
+        let urls: Vec<&str> = h.urls.iter().map(|url| &**url).collect();
+        moved_in::opened_by_its_writer(&urls, &h.record, &partition);
+        let moved_in_at = token_of(&h, &partition);
+        type Asking = std::thread::JoinHandle<Result<meridian_domain::v1::AccountMoved, String>>;
+        let asking: Arc<std::sync::Mutex<Option<Asking>>> = Default::default();
+        points::arm("book.move.intended", &partition, {
+            let (h, asking) = (Arc::downgrade(&h), Arc::clone(&asking));
+            let (partition, account, to) = (partition.clone(), account.clone(), to.clone());
+            Arc::new(move |_| {
+                let h = h.upgrade().expect("the test runs");
+                let (partition, account, to) = (partition.clone(), account.clone(), to.clone());
+                let asked = std::thread::spawn(move || {
+                    let routed = [moved_in_at.routed(&partition)];
+                    asked::within(Asked::new("g1", &routed), || {
+                        moved_at(&h, "g1", &account, &to)
+                    })
+                });
+                // Time for its first look, before the let-go.
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                *asking.lock().unwrap() = Some(asked);
+                Ok(())
+            })
+        });
+        moved(0);
+        points::disarm("book.move.intended", &partition);
+        let asked = asking.lock().unwrap().take().expect("asked at the intent");
+        let refused = facts_of(&asked.join().unwrap().unwrap_err());
+        assert_eq!(refused.owner_segment, "g0", "the target, switched");
+    });
+    blocking(move || drop(h));
+}
+
 /// The writer whose group's seat another member took: a command routed at
 /// the new token is "not the owner", one routed at its own is refused at
 /// the head as fenced, and both carry its token and the owner's.

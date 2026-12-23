@@ -428,10 +428,11 @@ fn moved_by(
         .unwrap_or_else(|| crate::store::FIRST_PARTITION.to_string());
     let standing = standing(&journal, &placed);
     // Addressed to the owner of the account it names (M5 5.2): checked
-    // before its copy, its gate or an abort. One closed and not opened is
-    // its new partition's writer's, which its open's act checks.
+    // before its copy, its gate or an abort, and held as its acts are where
+    // its partition is moving (5.5). One closed and not opened is its new
+    // partition's writer's, which its open's act checks.
     if let Standing::In(partition) = &standing {
-        store.answers_as_routed(partition)?;
+        holding(hold_now(), || store.answers_as_routed(partition))?;
     }
     let closed = match standing {
         Standing::Between(moved) if moved.to_partition != target => {
