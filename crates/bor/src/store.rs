@@ -515,6 +515,31 @@ pub enum Record {
     Alert,
 }
 
+/// The accounts a member reaches, where the ownership record may place
+/// others in a database it does not run (M2 section 5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InReach {
+    pub accounts: Vec<String>,
+    /// How many partitions are out of its reach, their accounts left: the
+    /// record answers for a partition, never listing its accounts.
+    pub left: usize,
+}
+
+impl InReach {
+    /// Says in the log how many partitions `work` leaves, where it leaves
+    /// any.
+    pub fn say(&self, work: &str) {
+        if self.left > 0 {
+            tracing::warn!(
+                work,
+                partitions = self.left,
+                "the accounts of the partitions in a database this member does not run are left: \
+                 they are done once the store's databases are raised again"
+            );
+        }
+    }
+}
+
 /// Whose accounts a read answers for (W4.11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -1104,6 +1129,16 @@ pub trait Store: Send + Sync {
 
     /// Every account the book holds an entry for.
     fn accounts(&self) -> Result<Vec<String>>;
+
+    /// The accounts this member reaches ([`InReach`]): what work is made
+    /// over that is decided from each account alone, and marks nothing done
+    /// for the whole book.
+    fn accounts_in_reach(&self) -> Result<InReach> {
+        Ok(InReach {
+            accounts: self.accounts()?,
+            left: 0,
+        })
+    }
 
     /// The head of every partition, as one read sees them.
     fn heads(&self) -> Result<Mark>;

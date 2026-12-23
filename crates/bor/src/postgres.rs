@@ -4064,10 +4064,11 @@ impl Store for PostgresStore {
 
     fn accounts(&self) -> Result<Vec<String>> {
         self.reaches_every_account()?;
-        if stamping() || sharing() {
-            return self.reading(|tx| accounts_of(tx));
-        }
-        accounts_of(&mut *self.conn()?)
+        self.accounts_here()
+    }
+
+    fn accounts_in_reach(&self) -> Result<crate::store::InReach> {
+        self.reached_accounts()
     }
 
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {

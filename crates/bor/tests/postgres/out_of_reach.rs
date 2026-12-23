@@ -319,3 +319,130 @@ async fn the_conservation_check_waits_while_an_account_is_out_of_reach() {
     assert_eq!(whole, Ok(()), "every account in reach");
     blocking(move || drop((h, left, spread)));
 }
+
+/// An account whose one entry states nothing of whether it waits for
+/// compliance, as one the book held before contract v22.
+fn stated_nothing(store: &dyn Store, account: &str) {
+    use meridian_bor::decide::{set_attribute, Context};
+    let request = SetAccountAttributeRequest {
+        account_id: account.to_string(),
+        attribute: Some(set_account_attribute_request::Attribute::WaitsForCompliance(false)),
+        reason: "before v22".into(),
+        idempotency_key: String::new(),
+    };
+    let ctx = Context {
+        acting_for: PERSON.into(),
+        ..Default::default()
+    };
+    store
+        .act(account, "", "", &[], &mut |book, head| {
+            let mut made = set_attribute(book, head, &ctx, &request)?;
+            made.entry.body.states_waits = false;
+            made.book.waits_stated = false;
+            Ok(meridian_bor::store::Decided {
+                entry: made.entry,
+                book: made.book,
+                changes: made.changes,
+                reply: Vec::new(),
+            })
+        })
+        .unwrap();
+}
+
+/// Work decided from each account alone, marking nothing done for the whole
+/// book, goes on over the accounts in reach, and what it left is done once
+/// the count is raised again. Work that compares accounts, or says the
+/// whole book done, is refused by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn work_of_each_account_alone_goes_on_over_those_in_reach_and_the_rest_waits() {
+    use meridian_bor::order_service::backfill_waits;
+    let h = blocking(|| databases(2, None));
+    let mut held = Vec::new();
+    for (tag, partition) in [
+        ("OLD-far", partition_of(1, 1)),
+        ("OLD-near", partition_of(0, 0)),
+    ] {
+        let account = (0..)
+            .map(|n| unique(&format!("{tag}-{n}")))
+            .find(|a| meridian_bor::store::placement_of(a, 8) == partition)
+            .unwrap();
+        let (_, member) = if tag == "OLD-far" { &h.one } else { &h.zero };
+        blocking(|| {
+            member.place_first(&account, &account).unwrap();
+            stated_nothing(member.as_ref(), &account);
+        });
+        held.push(account);
+    }
+    let [far, near] = [held[0].clone(), held[1].clone()];
+    let (left, spread) = blocking(|| the_one_left(&h.urls[..1], &h.record));
+    let backfilled = |store: &dyn Store, account: &str| {
+        let journal = blocking(|| store.journal(account)).unwrap();
+        let kind = "waits-for-compliance-backfilled";
+        journal
+            .iter()
+            .filter(|entry| entry.meta.kind == kind)
+            .count()
+    };
+    let reach = blocking(|| spread.accounts_in_reach()).unwrap();
+    assert_eq!(reach.accounts, vec![near.clone()]);
+    assert!(reach.left > 0, "the partitions it leaves are counted");
+    // One begun again here by an older binary is left too.
+    blocking(|| {
+        postgres::Client::connect(&h.urls[0], postgres::NoTls)
+            .unwrap()
+            .execute(
+                "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)",
+                &[&far, &partition_of(0, 0)],
+            )
+            .unwrap()
+    });
+    assert_eq!(blocking(|| spread.accounts_in_reach()).unwrap(), reach);
+    blocking(|| {
+        postgres::Client::connect(&h.urls[0], postgres::NoTls)
+            .unwrap()
+            .execute("DELETE FROM book_account WHERE account_id = $1", &[&far])
+            .unwrap()
+    });
+    assert_eq!(blocking(|| backfill_waits(&left, spread.as_ref())), Ok(1));
+    assert_eq!(backfilled(spread.as_ref(), &near), 1);
+    assert_eq!(
+        blocking(|| meridian_bor::factors::sweep(&left, spread.as_ref())),
+        Ok(0)
+    );
+    // Work over accounts together, or that says the whole book done.
+    let children =
+        blocking(|| meridian_bor::booking_service::sweep_children(&left, spread.as_ref()));
+    names_it("the child entries", children, "out of reach too");
+    let income = blocking(|| meridian_bor::fixed_income_backfill::backfill(&left, spread.as_ref()));
+    names_it("the fixed-income backfill", income, "out of reach too");
+    let done = blocking(|| spread.book(meridian_bor::store::CONTROL_ACCOUNT)).unwrap();
+    assert!(
+        done.ledger
+            .fixed_income_backfill
+            .is_none_or(|(_, done)| !done),
+        "never said done"
+    );
+    let released = send(
+        &left,
+        RELEASE_LIFECYCLE_EVENT,
+        &ReleaseLifecycleEventRequest {
+            event_id: "LCE-nowhere".into(),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    names_it(
+        "a lifecycle release",
+        released.map(|_| ()),
+        "out of reach too",
+    );
+    // Raised again: the account left is done, the other not again.
+    assert_eq!(
+        blocking(|| backfill_waits(&h.one.0, h.one.1.as_ref())),
+        Ok(1)
+    );
+    assert_eq!(backfilled(h.one.1.as_ref(), &far), 1);
+    assert_eq!(backfilled(h.zero.1.as_ref(), &near), 1);
+    blocking(move || drop((h, left, spread)));
+}

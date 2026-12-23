@@ -1660,10 +1660,15 @@ pub async fn expire_forever(bus: Arc<Bus>, store: Arc<dyn Store>, every: Duratio
 /// The upgrade's backfill (W9.13, decisions/031): every account the book
 /// held before contract v22 waits for compliance, recorded so, each its own
 /// entry, the book's own act, at the moment it ran -- never back-dated. An
-/// account whose entries state it already is left. Says how many.
+/// account whose entries state it already is left, and one out of this
+/// member's reach is left to a start that reaches it. Says how many.
 pub fn backfill_waits(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
     let mut recorded = 0;
-    for account in store.accounts().map_err(|failed| failed.to_string())? {
+    let reach = store
+        .accounts_in_reach()
+        .map_err(|failed| failed.to_string())?;
+    reach.say("the backfill of accounts waiting for compliance");
+    for account in reach.accounts {
         let now = bus.clock().now_ns();
         let ctx = Context {
             instance_id: bus.instance_id().to_string(),

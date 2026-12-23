@@ -110,6 +110,11 @@ impl Out {
         self.items.is_empty()
     }
 
+    /// How many are out of reach.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
     /// Why `item` is refused, where it is out of reach.
     pub fn refuses(&self, item: &str) -> Option<String> {
         self.items

@@ -527,6 +527,10 @@ impl Store for Writer {
         self.inner.accounts()
     }
 
+    fn accounts_in_reach(&self) -> Result<crate::store::InReach> {
+        self.inner.accounts_in_reach()
+    }
+
     fn heads(&self) -> Result<Mark> {
         self.inner.heads()
     }

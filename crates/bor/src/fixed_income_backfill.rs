@@ -151,6 +151,8 @@ fn record_control(bus: &Bus, store: &dyn Store, cutoff_ns: i64, done: bool) -> R
 
 /// The backfill, run at start until done. Says how many accounts it wrote
 /// to; an instrument store that does not answer leaves it to the next start.
+/// So does an account out of this member's reach: the record of it done is
+/// the whole book's, so it is never made over the accounts in reach alone.
 pub fn backfill(bus: &Bus, store: &dyn Store) -> Result<usize, String> {
     let control = store
         .book(CONTROL_ACCOUNT)

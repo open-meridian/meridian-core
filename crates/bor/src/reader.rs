@@ -283,6 +283,10 @@ impl Store for ReaderStore {
         self.now().accounts()
     }
 
+    fn accounts_in_reach(&self) -> Result<crate::store::InReach> {
+        self.now().accounts_in_reach()
+    }
+
     /// The position a read was answered at, where the read says its own
     /// (an account's lifecycle events, read from the books it holds): what
     /// this member has applied -- each book it holds at or past it -- and

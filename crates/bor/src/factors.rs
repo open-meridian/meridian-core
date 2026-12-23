@@ -442,13 +442,25 @@ pub fn claim_settled(
     )
 }
 
-/// Every account's due revisions, each account its own entry, the book's own
-/// act at the moment it ran. Says how many entries it made.
+/// The due revisions of every account this member reaches, each account its
+/// own entry, the book's own act at the moment it ran. Says how many entries
+/// it made.
 pub fn sweep(bus: &Bus, store: &dyn Store) -> std::result::Result<usize, String> {
+    let reach = store
+        .accounts_in_reach()
+        .map_err(|failed| failed.to_string())?;
+    sweep_over(bus, store, reach.accounts)
+}
+
+fn sweep_over(
+    bus: &Bus,
+    store: &dyn Store,
+    accounts: Vec<String>,
+) -> std::result::Result<usize, String> {
     let today = crate::dates::date_of(bus.clock().now_ns());
     let mut rows: BTreeMap<String, Option<Vec<Factor>>> = BTreeMap::new();
     let mut made_entries = 0;
-    for account in store.accounts().map_err(|failed| failed.to_string())? {
+    for account in accounts {
         let book = store.book(&account).map_err(|failed| failed.to_string())?;
         let instruments = watched_instruments(&book, &today);
         drop(book);
@@ -496,11 +508,22 @@ pub fn sweep(bus: &Bus, store: &dyn Store) -> std::result::Result<usize, String>
     Ok(made_entries)
 }
 
-/// Sweep now, and then every `every`, for as long as the process runs.
+/// Sweep now, and then every `every`, for as long as the process runs. What
+/// it leaves for being out of reach is said when that changes, not at each.
 pub async fn sweep_forever(bus: Arc<Bus>, store: Arc<dyn Store>, every: Duration) {
+    let left = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
-        let (sweeping, holding) = (bus.clone(), store.clone());
-        match tokio::task::spawn_blocking(move || sweep(&sweeping, holding.as_ref())).await {
+        let (sweeping, holding, left) = (bus.clone(), store.clone(), left.clone());
+        let swept = move || {
+            let reach = holding
+                .accounts_in_reach()
+                .map_err(|failed| failed.to_string())?;
+            if left.swap(reach.left, std::sync::atomic::Ordering::Relaxed) != reach.left {
+                reach.say("the sweep for factor revisions");
+            }
+            sweep_over(&sweeping, holding.as_ref(), reach.accounts)
+        };
+        match tokio::task::spawn_blocking(swept).await {
             Ok(Ok(made)) if made > 0 => tracing::info!(made, "factor revisions were written"),
             Ok(Ok(_)) => {}
             Ok(Err(why)) => tracing::warn!(why, "could not sweep for the factors awaited"),

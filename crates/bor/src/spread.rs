@@ -1135,6 +1135,18 @@ impl Store for Spread {
         Ok(out)
     }
 
+    fn accounts_in_reach(&self) -> Result<crate::store::InReach> {
+        let mut out = crate::store::InReach::default();
+        for part in self.each_written(|store| store.accounts_in_reach())? {
+            out.accounts.extend(part.accounts);
+            // The same partitions, whichever database's store says them.
+            out.left = out.left.max(part.left);
+        }
+        out.accounts.sort();
+        out.accounts.dedup();
+        Ok(out)
+    }
+
     fn heads(&self) -> Result<Mark> {
         let mut out = Mark::new();
         for store in &self.stores {

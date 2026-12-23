@@ -167,6 +167,41 @@ impl PostgresStore {
         }
     }
 
+    /// Every account with a row in this database.
+    pub(super) fn accounts_here(&self) -> Result<Vec<String>> {
+        if stamping() || sharing() {
+            return self.reading(|tx| accounts_of(tx));
+        }
+        accounts_of(&mut *self.conn()?)
+    }
+
+    /// The accounts here that this member reaches, and how many partitions
+    /// it does not. One the record places in a partition out of reach is
+    /// left, though an older binary began it again here.
+    pub(super) fn reached_accounts(&self) -> Result<crate::store::InReach> {
+        let mut accounts = self.accounts_here()?;
+        let Some((placing, out)) = self.placing.get().zip(self.out_of_reach()?) else {
+            return Ok(crate::store::InReach { accounts, left: 0 });
+        };
+        let placed = (placing.open)()
+            .and_then(|mut client| meridian_changes::account::among(&mut client, &accounts))
+            .map_err(|failed| {
+                StoreError::Unavailable(format!(
+                    "where the book's accounts are could not be read: {}: ask again",
+                    silent(&failed)
+                ))
+            })?;
+        accounts.retain(|account| {
+            placed
+                .get(account)
+                .is_none_or(|partition| out.refuses(partition).is_none())
+        });
+        Ok(crate::store::InReach {
+            accounts,
+            left: out.len(),
+        })
+    }
+
     /// `scope` admits `account_id`, and every account the read answers for
     /// is in this member's reach: the one it names, else its scope's.
     pub(super) fn admits(&self, scope: &crate::store::Scope, account_id: &str) -> Result<()> {
