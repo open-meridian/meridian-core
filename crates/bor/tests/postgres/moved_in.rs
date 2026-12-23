@@ -37,6 +37,20 @@ pub(super) fn group_ones_taken(record: &str) {
     meridian_changes::seat::take(&*opener(record), &seat(1), "bor-1", "group 1's member").unwrap();
 }
 
+/// Writer group `group`'s seat taken in `record` by `holder`, as its member
+/// hands it to its store: the token, and the items the take answered.
+pub(super) fn take_of(record: &str, group: u32, holder: &str) -> meridian_changes::TookOver {
+    let taken =
+        meridian_changes::seat::take_items(&*opener(record), &seat(group), holder, "a next member")
+            .unwrap();
+    meridian_changes::TookOver {
+        member: holder.into(),
+        token: Some(taken.token),
+        items: taken.items,
+        ..meridian_changes::TookOver::unnamed("a next member")
+    }
+}
+
 /// `partition`, moved into another writer group, opened by that group's
 /// writer from the record (M2 4.2 step 5; DL 2026-12-20, ruling A: the
 /// mover never opens at another group's partition): that group's member's
@@ -44,6 +58,19 @@ pub(super) fn group_ones_taken(record: &str) {
 /// one at the database the record's row names opening it -- the handed-on
 /// open. Its epoch.
 pub(super) fn opened_by_its_writer(urls: &[&str], record: &str, partition: &str) -> u64 {
+    open_asked_of_its_writer(urls, record, partition)
+        .1
+        .expect("opened by its writer")
+        .expect("its writer's to open")
+}
+
+/// [`opened_by_its_writer`]'s open, as it ended, and the store it was
+/// asked of.
+pub(super) fn open_asked_of_its_writer(
+    urls: &[&str],
+    record: &str,
+    partition: &str,
+) -> (Arc<PostgresStore>, meridian_bor::store::Result<Option<u64>>) {
     let open = opener(record);
     let row = assignment::now(&mut open().unwrap(), &item(partition))
         .unwrap()
@@ -73,10 +100,9 @@ pub(super) fn opened_by_its_writer(urls: &[&str], record: &str, partition: &str)
     for store in &stores {
         store.link_databases(&stores);
     }
-    stores[row.database.expect("a database") as usize]
-        .open_from_record(partition)
-        .expect("opened by its writer")
-        .expect("its writer's to open")
+    let store = Arc::clone(&stores[row.database.expect("a database") as usize]);
+    let opened = store.open_from_record(partition);
+    (store, opened)
 }
 
 fn item(partition: &str) -> Item {
