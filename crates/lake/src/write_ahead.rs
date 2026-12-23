@@ -1664,10 +1664,10 @@ async fn written_until_gone(
             let held = writer.held_refusals(&batch);
             let took = taken_past_a_switch(&mut writer, batch).await;
             let took = match (took, each) {
-                // An unexpected database error: each write tried alone, in
-                // the stream's order, so the batch is held up only by the
-                // write it was. One that fails alone too stops here, and the
+                // An unexpected database error: each write tried alone, in the
+                // stream's order. One that fails alone too stops here, and the
                 // writer goes on from the position the lake holds, as ever.
+                // INTERIM(v32): a write to a range this writer holds and does not serve is refused here each time it is taken, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
                 (Err(StoreError::Unavailable(failed)), Some(each)) => {
                     tracing::warn!(
                         failed,
