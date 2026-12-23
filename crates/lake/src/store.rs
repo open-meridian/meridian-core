@@ -451,9 +451,31 @@ pub struct Recorded {
     /// were written apart (step 3d; spec 6.7): what a write's part counts
     /// by the range ([`Counted::did`]).
     pub unchanged_in: Vec<(String, u32)>,
+    /// The epoch each range's rows were committed under, by its partition:
+    /// the token its head was admitted under, as its commit's own
+    /// transaction read it (M2 3.3; 7.1 I1). What its rows say in the
+    /// store, so what its changes are told under: carried out of the
+    /// commit, never read from the store again after it.
+    pub epochs: Vec<(String, u64)>,
 }
 
 impl Recorded {
+    /// The epoch `partition`'s rows of this batch were committed under;
+    /// none where the store that recorded them said none.
+    pub fn epoch_of(&self, partition: &str) -> Option<u64> {
+        self.epochs
+            .iter()
+            .find(|(range, _)| range == partition)
+            .map(|(_, epoch)| *epoch)
+    }
+
+    /// `partition`'s rows of this batch were committed under `epoch`.
+    pub fn committed_under(&mut self, partition: &str, epoch: u64) {
+        if self.epoch_of(partition).is_none() {
+            self.epochs.push((partition.to_string(), epoch));
+        }
+    }
+
     /// The partition `rows[at]` was recorded in.
     pub fn partition_of<'a>(&'a self, dataset: &'a str, at: usize) -> &'a str {
         self.partitions.get(at).map_or(dataset, String::as_str)
@@ -473,6 +495,9 @@ impl Recorded {
                 .push((partition.to_string(), more.unchanged));
         }
         self.unchanged_in.extend(more.unchanged_in);
+        for (range, epoch) in more.epochs {
+            self.committed_under(&range, epoch);
+        }
         self.rows.extend(more.rows);
         self.recorded += more.recorded;
         self.restated += more.restated;

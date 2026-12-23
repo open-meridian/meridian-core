@@ -919,12 +919,14 @@ impl Spec {
     /// partition's sequences, and a log small enough that Postgres would
     /// scan it whole once analysed (a few pages) otherwise reads every page
     /// to answer one -- so a page damaged anywhere in it failed every read,
-    /// the `control` partition's too, which holds no rows here and is what a
-    /// member's probe and followers ask (the tolerant bit-rot class: failover-
-    /// repeat 42977259116, the configuration store's log, its first page
-    /// flipped, refused the probe's read of `control` with "invalid page in
-    /// block 0" until the class gave up). A damaged page still fails the
-    /// reads that reach its rows, and the scrub records it.
+    /// of either partition (the tolerant bit-rot class: failover-repeat
+    /// 42977259116, the configuration store's log, its first page flipped,
+    /// refused the probe's read of `control` with "invalid page in block 0"
+    /// until the class gave up). `control` holds rows too, a takeover's
+    /// among them ([`Spec::log_control`]), so a read past the head, which a
+    /// member's probe asks, is answered from the head row and reads none of
+    /// the log. A damaged page still fails the reads that reach its rows,
+    /// and the scrub records it.
     pub fn read(
         &self,
         client: &mut postgres::Client,
@@ -964,6 +966,17 @@ impl Spec {
         let epoch = head_row.get::<_, i64>(1) as u64;
         let own_origin: String = head_row.get(2);
         let kept_from = head_row.get::<_, i64>(3) as u64;
+        // Past the head no change can follow: the head row answers alone,
+        // whatever state the log's own pages are in.
+        if after > head {
+            return Ok(ReadChangesReply {
+                changes: Vec::new(),
+                head,
+                lowest_kept: if head >= kept_from { kept_from } else { 0 },
+                epoch,
+                after_sequence: 0,
+            });
+        }
 
         let lowest: Option<i64> = client
             .query_one(

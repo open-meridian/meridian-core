@@ -49,6 +49,9 @@ pub struct MemoryStore {
     /// with when each was found: `book_integrity_finding`, as Postgres keeps
     /// it, owed to `~control` until journalled.
     findings: Mutex<Vec<(meridian_changes::integrity::Finding, i64)>>,
+    /// Who is told of each commit, with the epoch its entry was kept under
+    /// ([`Store::on_commit`]).
+    committed: Mutex<Option<crate::store::Committed>>,
     /// A test's crash (step 3d's property test): an act it names, by its
     /// account and idempotency key, fails as a writer gone mid-way would.
     #[cfg(test)]
@@ -139,6 +142,7 @@ impl MemoryStore {
             shards: Default::default(),
             partitions: 1,
             findings: Mutex::new(Vec::new()),
+            committed: Mutex::new(None),
             #[cfg(test)]
             crash: Mutex::new(None),
             #[cfg(test)]
@@ -407,7 +411,7 @@ impl Store for MemoryStore {
         }
         // Held while its move is between its close and its open (step 3d;
         // section 6.8): tried again for at most the hold.
-        crate::moves::holding(crate::moves::hold(), || {
+        let acted = crate::moves::holding(crate::moves::hold(), || {
             self.act_once(
                 account_id,
                 message_id,
@@ -416,7 +420,22 @@ impl Store for MemoryStore {
                 caller,
                 decide,
             )
-        })
+        })?;
+        // Told with the epoch its entry was kept under, as the commit kept
+        // it: never the fence's, read again after it.
+        if let Acted::Committed(decided) = &acted {
+            let epoch = self.state().epochs.get(&decided.entry.entry_id).copied();
+            let observer = self.committed.lock().expect("unpoisoned");
+            if let (Some(epoch), Some(observer)) = (epoch, observer.as_ref()) {
+                observer(epoch, &[decided.as_ref()]);
+            }
+        }
+        Ok(acted)
+    }
+
+    fn on_commit(&self, observer: crate::store::Committed) -> bool {
+        *self.committed.lock().expect("unpoisoned") = Some(observer);
+        true
     }
 
     fn raise_shard(&self, instance: &str, shard: u32, epoch: u64) -> Result<u64> {

@@ -150,6 +150,193 @@ async fn the_targets_next_write_after_a_move_between_writer_groups_is_accepted_n
     blocking(move || drop(h));
 }
 
+/// What a migrate seeds from each of `h`'s book databases, run again beside
+/// its seated members, as every `helm upgrade` runs it
+/// ([`seed::seed_database`]).
+fn seeded_again(h: &TwoDatabases) {
+    let mut record = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+    let databases = h.urls.len() as u32;
+    for d in 0..databases {
+        seed::seed_database(&mut record, h.one.1.database(d), 2, d, databases);
+    }
+}
+
+/// PR CI 51223450425 (failover ha part 2, rebalance; the book's own line
+/// there, "bor writer_group=0 from=25 seat_epoch=25", a seat at an epoch no
+/// take minted; M2 3.2; DL 2026-12-22, the seat seed and a held seat): a
+/// migrate's seed run beside the seated members leaves each seat as its
+/// holder took it, though a partition moved between the groups stands
+/// above their seats. The partition is moved away and back, and group 1's
+/// writer learns the new token from the record and writes it, never
+/// fenced. Before, the seed raised a held seat to the moved partition's
+/// epoch under its holder -- here group 0's, the mover's -- and the move
+/// away was refused: "item move refused: the mover's seat bor/0 is
+/// bor-0@10 under generation 1 now, not bor-0@2 under generation 1 as
+/// this move holds it".
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_in_again_after_a_migrates_seed_is_written_by_its_seated_writer() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-SEED-IN", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    write_once(&h.one.0, &accounts[0], 2).await.unwrap();
+    let took = blocking(|| {
+        let mut record = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+        meridian_changes::seat::now(&mut record, &seat(1)).unwrap()
+    });
+    let above = blocking(|| row_of(&h, &partition)).token.epoch;
+    assert!(above > took.epoch, "the partition stands above the seat");
+    blocking(|| seeded_again(&h));
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 0));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    write_once(&h.zero.0, &accounts[0], 3).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    write_once(&h.one.0, &accounts[0], 4)
+        .await
+        .expect("group 1's writer writes the partition moved in again, after the seed");
+    assert!(!meridian_changes::fenced_seen(), "no writer fenced");
+    let after = blocking(|| {
+        let mut record = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+        meridian_changes::seat::now(&mut record, &seat(1)).unwrap()
+    });
+    assert_eq!(
+        (after.holder, after.generation, after.epoch),
+        (took.holder, took.generation, took.epoch),
+        "the seat is as its holder took it"
+    );
+    blocking(move || drop(h));
+}
+
+/// The mover's half of the same (M2 4.2: every compare-and-set of a move
+/// reads the mover's seat as it took it): a partition moved into group 0
+/// stands above group 0's seat; a migrate's seed runs; group 0's writer,
+/// the mover, makes its next move, and its intent wins. Before, the seed
+/// raised group 0's seat under its holder and the mover's every
+/// compare-and-set was refused by name ("item move refused: the mover's
+/// seat ..."): no move was made until the writer took its seat again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_mover_makes_its_next_move_after_a_migrates_seed_ran_over_its_seat() {
+    let h = blocking(two_databases);
+    let partition = partition_of(1, 0);
+    let accounts = accounts_in("ACC-SEED-MOVER", &partition, 1, &h.one.0, h.one.1.as_ref()).await;
+    write_once(&h.one.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 0));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    write_once(&h.zero.0, &accounts[0], 2).await.unwrap();
+    let took = blocking(|| {
+        let mut record = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+        meridian_changes::seat::now(&mut record, &seat(0)).unwrap()
+    });
+    let above = blocking(|| row_of(&h, &partition)).token.epoch;
+    assert!(
+        above > took.epoch,
+        "the partition stands above the mover's seat"
+    );
+    blocking(|| seeded_again(&h));
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    write_once(&h.one.0, &accounts[0], 3).await.unwrap();
+    assert!(!meridian_changes::fenced_seen(), "no writer fenced");
+    blocking(move || drop(h));
+}
+
+/// PR CI 50963125803 (failover ha-2 and tolerant, scaled, reconfigure: "the
+/// store's epoch is 34, another writer's"): a partition moved into group 1
+/// is opened by its writer under the record's token for it, the item's own
+/// (M2 2.3: a token per item; 4.2 step 5), above its seat's. Where that
+/// partition is the one its look reads -- the first its group owns in its
+/// database -- the look compares the head with the token this writer holds
+/// for that item, as its commits do (3.3), and finds it its own: never
+/// "another writer's", which steps its member down. Before, the look
+/// compared it with the seat's epoch alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_into_a_group_is_its_writers_own_at_the_look_never_another_writers() {
+    use meridian_changes::timeline::Timeline;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-CI1-LOOK", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Written by group 1's member, which learns the item's token from the
+    // record and opens it under that.
+    write_once(&h.one.0, &accounts[0], 2).await.unwrap();
+    let row = blocking(|| row_of(&h, &partition));
+    let database = row.database.expect("the record names its database");
+    let own = h.one.1.database(database).clone();
+    let seat = Store::epoch(own.as_ref());
+    assert!(
+        row.token.epoch > seat,
+        "the move's switch gave the item its own token, above the seat's: {row:?}, seat {seat}"
+    );
+    let looks = blocking(|| {
+        [
+            own.follow_timeline_from(&partition).unwrap(),
+            own.follow_timeline_from(&partition).unwrap(),
+        ]
+    });
+    assert!(
+        !matches!(looks[0], Timeline::NotMine(_)) && looks[1] == Timeline::Same,
+        "the head a move opened under the item's token is this writer's own at its look: {looks:?}"
+    );
+    assert_eq!(Store::epoch(own.as_ref()), seat, "no epoch raised");
+    blocking(move || drop((own, h)));
+}
+
+/// M2 7.1 I1, the tail (PR CI 51017592445's review, finding 2): a commit
+/// to a partition held above its writer's seat -- moved into its group
+/// through the record, so under its move's token -- is told under the
+/// epoch its entry says in the store, the head's as the commit read it:
+/// carried out of the commit. Before, the commit's observer was told the
+/// writer's seat's epoch, read again after the commit: below the entry's,
+/// so a follower comparing the change with the store's dropped the
+/// partition and read it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_commit_to_a_partition_held_above_its_writers_seat_is_told_under_its_entrys_epoch() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-CI2-TOLD", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    let row = blocking(|| row_of(&h, &partition));
+    let own = h
+        .one
+        .1
+        .database(row.database.expect("the record names its database"))
+        .clone();
+    // Each commit's epoch as its store tells it, in place of the writer's
+    // own observer.
+    let told = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    {
+        let told = Arc::clone(&told);
+        assert!(own.on_commit(Box::new(move |epoch, decided| {
+            told.lock().unwrap().extend(decided.iter().map(|_| epoch));
+        })));
+    }
+    write_once(&h.one.0, &accounts[0], 2).await.unwrap();
+    let seat = Store::epoch(own.as_ref());
+    assert!(
+        row.token.epoch > seat,
+        "held above its seat: {row:?}, seat {seat}"
+    );
+    let kept = blocking(|| {
+        own.read_changes(&partition, 0, meridian_changes::PAGE_MOST)
+            .expect("the partition's log is read")
+    });
+    let entry = kept.changes.last().expect("the entry committed").epoch;
+    assert_eq!(entry, row.token.epoch, "the entry says the record's token");
+    assert_eq!(
+        told.lock().unwrap().as_slice(),
+        [entry],
+        "told under its entry's epoch (the seat's is {seat})"
+    );
+    blocking(move || drop((own, h)));
+}
+
 /// `h`'s record's item reads made to fail, or to answer again: what a
 /// control database out of reach leaves a member reading an item's row.
 fn item_reads_fail(h: &TwoDatabases, fail: bool) {
@@ -1264,3 +1451,6 @@ async fn a_write_of_an_account_closed_toward_a_partition_that_left_its_group_is_
     );
     blocking(move || drop(h));
 }
+
+#[path = "look.rs"]
+mod look;

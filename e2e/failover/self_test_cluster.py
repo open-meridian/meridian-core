@@ -3,6 +3,7 @@ upgrades, no cluster. Run with the rest by self_test.py (`make e2e-harness-check
 
 import json
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -925,3 +926,60 @@ class HandedOnCounts(unittest.TestCase):
                                ("platform.book.internal.command.*.any.more", "bor.group-1", 3),
                                ("platform.book.internal.read-changes.*.any", "bor.group-1", 3)])
         self.assertEqual(counts, {})
+
+
+class Heads:
+    """Each store's heads over two databases as the moves-home checks read
+    them, in SQLite in memory, `psql` answering by the database's pod (none
+    is the first): group 1's P1 and its lake range moved home to database
+    1, the first's head of each let go there at the sequence it moved at,
+    its epoch kept; group 1's P2 not moved, where `left` says so."""
+
+    def __init__(self, left=False):
+        self.dbs = {None: sqlite3.connect(":memory:"), 1: sqlite3.connect(":memory:")}
+        for db in self.dbs.values():
+            db.executescript(
+                "create table book_partition_head (partition text, sequence integer, epoch integer,"
+                " writer_group integer, state text);"
+                "create table lake_partition (dataset text, head integer, epoch integer, writer_group integer,"
+                " closed_at integer, state text);")
+        self.dbs[None].executescript(
+            "insert into book_partition_head values ('P1', 760, 27, 1, 'let-go'), ('P3', 12, 26, 0, 'open');"
+            "insert into lake_partition values ('drive', 40, 27, 1, null, 'let-go');")
+        self.dbs[1].executescript(
+            "insert into book_partition_head values ('P1', 771, 29, 1, 'open');"
+            "insert into lake_partition values ('drive', 44, 30, 1, null, 'open');")
+        if left:
+            self.dbs[None].execute("insert into book_partition_head values ('P2', 9, 27, 1, 'open')")
+
+    def psql(self, sql, database="meridian", quiet=False, pod=None):
+        return "\n".join("|".join("" if value is None else str(value) for value in row)
+                         for row in self.dbs[pod].execute(sql).fetchall())
+
+
+class MovedHomeReadsLetGo(unittest.TestCase):
+    """A head a move between databases let go is read by its state (M2 11:
+    "a moved-away head is `let-go`"), its epoch kept: read by the pointer
+    epoch -1 the heads no longer carry, every partition moved home was
+    still counted in the first database, and none as let go (PR CI
+    50963125803, scaled: "still in the first: 5 of the book's, 5 of the
+    lake's"; reconfigure: "1 still in the first")."""
+
+    def read(self, heads, read):
+        with mock.patch.object(run, "psql", heads.psql), \
+                mock.patch.object(run, "database_pod", lambda component, d: d or None):
+            return read()
+
+    def test_a_partition_let_go_in_the_first_database_is_home(self):
+        for component in ("bor", "lake"):
+            self.assertEqual(self.read(Heads(), lambda: run.away_from_home(component)), 0, component)
+            self.assertTrue(self.read(Heads(), lambda: run.moved_home(component)), component)
+
+    def test_a_partition_still_open_in_the_first_database_is_away(self):
+        self.assertEqual(self.read(Heads(left=True), lambda: run.away_from_home("bor")), 1)
+        self.assertFalse(self.read(Heads(left=True), lambda: run.moved_home("bor")))
+
+    def test_what_a_database_let_go_is_read_at_its_sequence(self):
+        self.assertEqual(self.read(Heads(), lambda: run.let_go_at("bor", 0)), {"P1": 760})
+        self.assertEqual(self.read(Heads(), lambda: run.let_go_at("lake", 0)), {"drive": 40})
+        self.assertEqual(self.read(Heads(), lambda: run.let_go_at("bor", 1)), {})

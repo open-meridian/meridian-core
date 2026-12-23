@@ -61,7 +61,10 @@ impl PostgresStore {
     /// no row: reported, not refused here, since the store's last migrate
     /// container decides across its databases (`ownership_check_seed`). A
     /// group holding nothing here is left out: another of the lake's
-    /// databases seeds it, and the record keeps the greatest.
+    /// databases seeds it, and the record keeps the greatest. The record
+    /// raises a seat to it only where the seat names no holder, and moves
+    /// its sequence past it either way: a range moved into a group stands
+    /// above that group's seat, which its holder keeps as it took it.
     pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
         self.snapshot(|tx| epochs_in(tx, count))
     }

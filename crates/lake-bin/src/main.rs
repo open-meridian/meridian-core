@@ -466,20 +466,55 @@ fn run() -> Result<(), String> {
             tracing::info!("stopping");
             return Ok(());
         };
+        // With several groups, each new dataset this writer is asked to
+        // write is placed first in the ownership record, under its own seat
+        // there, where it took one: only its own group's, over the record's
+        // count (M2 10.7; DL 2026-12-20, L9). Wired before the ranges are
+        // named: an unnamed one is named by the record's row.
+        if groups.several() {
+            if let Some((open, seated)) = holding.mover() {
+                for store in &every_database {
+                    store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+                }
+            }
+        }
         // Each range's writer group (step 3d; `writer_group` ruled
         // 2026-11-14): the control partition's group names every one not
-        // named yet, by its dataset's owner at the count now, so a later
-        // change of the count moves nothing until a move moves it; every
-        // member reads them at start and every few seconds, and again
-        // wherever a write found them changed. Read before the epoch is
-        // adopted, which goes by them.
+        // named yet, by the ownership record's row for it where one is
+        // wired, else by its dataset's owner at the count now (CTO
+        // 2026-12-22; M2 4.3 steps 4 and 5), so a later change of the count
+        // moves nothing until a move moves it; every member reads them at
+        // start and every few seconds, and again wherever a write found
+        // them changed. Read before the epoch is adopted, which goes by
+        // them, and before this writer's seat is taken: the pin reads the
+        // record's rows, which no seat take changes. The record silent,
+        // nothing is pinned and the start waits as for its seat: in place
+        // where it holds no lease, heard if told to stop; ended, keeping
+        // its lease, where it holds one.
         if groups.several() {
-            tokio::task::block_in_place(|| -> Result<(), String> {
-                for store in &every_database {
-                    if groups.holds_control() {
-                        let pinned = store.pin_owners().map_err(|failed| failed.to_string())?;
-                        if pinned > 0 {
-                            tracing::info!(pinned, "each range named its writer group");
+            let named = tokio::task::block_in_place(|| -> Result<Option<()>, String> {
+                if groups.holds_control() {
+                    let pin = || -> Result<u64, String> {
+                        let mut pinned = 0;
+                        for store in &every_database {
+                            pinned += store.pin_owners().map_err(|failed| failed.to_string())?;
+                        }
+                        Ok(pinned)
+                    };
+                    let pinned = if member.leased() {
+                        Some(pin()?)
+                    } else {
+                        meridian_member::wait_until_unless(
+                            "the lake's ranges to be named their writer groups",
+                            &told,
+                            || pin().map_err(Wait::NotYet),
+                        )?
+                    };
+                    match pinned {
+                        None => return Ok(None),
+                        Some(0) => {}
+                        Some(pinned) => {
+                            tracing::info!(pinned, "each range named its writer group")
                         }
                     }
                 }
@@ -488,18 +523,11 @@ fn run() -> Result<(), String> {
                 record
                     .read_owners_again()
                     .map_err(|failed| failed.to_string())?;
-                Ok(())
+                Ok(Some(()))
             })?;
-        }
-        // With several groups, each new dataset this writer is asked to
-        // write is placed first in the ownership record, under its own seat
-        // there, where it took one: only its own group's, over the record's
-        // count (M2 10.7; DL 2026-12-20, L9).
-        if groups.several() {
-            if let Some((open, seated)) = holding.mover() {
-                for store in &every_database {
-                    store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
-                }
+            if named.is_none() {
+                tracing::info!("stopping");
+                return Ok(());
             }
         }
         // A writer with no lease a record is named to takes its seat here

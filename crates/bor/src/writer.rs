@@ -403,14 +403,16 @@ impl Store for Writer {
                 self.books()
                     .put_decided(decided.book.clone(), from, self.bound);
             }
-            if self.batched {
-                return Ok(acted);
+            // Told by the store's own commit, with the epoch it committed
+            // under ([`Store::on_commit`]): never here, where only the
+            // writer's epoch could be read again after the commit.
+            if !self.batched {
+                tracing::error!(
+                    account_id,
+                    "an entry was committed by a store that tells no commits: its change is not \
+                     told, and is read from the store"
+                );
             }
-            let change = decided
-                .entry
-                .to_change(self.inner.epoch(), meridian_changes::origin());
-            let after = decided.entry.first_sequence.saturating_sub(1);
-            meridian_changes::publish(&self.bus, DOMAIN, after, &[change]);
         }
         Ok(acted)
     }

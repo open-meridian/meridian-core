@@ -90,6 +90,7 @@ v32	crates/lake/src/write_ahead/guard/tests.rs
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
 v32	crates/member/src/broker.rs	the runtime's shared credential may send a request under any of its four components' sender segments (lake, bor, conductor, street), so a store's sender check does not hold between those four, and it may name any client and scope on the analytics relay, until v32.8 splits the credential (M5 3.2)
 v32	crates/member/src/broker/rows_32.rs	the generator grants the broker's own credential its inbox, though it serves with none (P-1 amendment 2), and the runtime's publish into it (its answer-inboxes rule, every other credential), until the registry-only bundle 32.1 removes both
+v32	crates/member/src/floor.rs	said in the member's log alone, while `meridian status` shows ready counts, until the CLI's next release prints it for each pod that waits
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
@@ -102,6 +103,7 @@ v32	deploy/contract/components.json
 v32	deploy/contract/components.json	
 v32	deploy/contract/components.json	
 v32	deploy/contract/topics.json	
+v32	e2e/failover/run.py	the rebalance class splits no range and moves the driver's dataset whole, as the ownership record holds no row of a split's child and refuses its move by name, and split_faults reads no split range here, until rows PR 1b has the split write its children's rows and the class halves the dataset and moves the driver's half again
 v32	e2e/failover/run.py	where JetStream runs, the ha rollback arm excuses the broker's set while it is rolled back from NATS 2.14.10 onto a published chart whose broker is NATS 2.10, a downgrade NATS does not support (2.12 and later downgrade only to 2.11.9 or later); what the servers did is printed, and everything is asserted again after the second upgrade; gone in the first core change after the chart that carries 2.14.10 is the published one
 v32	tools/check_kubernetes_rights.py	the generation floor's cells (the restore orchestrator 5.2), in
 v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does not carry; v32.8's L carries them and this list goes.
