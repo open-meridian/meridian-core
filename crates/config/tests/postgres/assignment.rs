@@ -626,7 +626,7 @@ fn a_move_is_intended_switched_or_aborted_by_the_movers_compare_and_sets() {
             row(
                 "P1",
                 "0/0@3 moving to 1/1",
-                &format!("1/1@{}", switched.epoch),
+                &format!("1/1@{} closed at 7", switched.epoch),
                 "PartitionMoved"
             ),
             row(

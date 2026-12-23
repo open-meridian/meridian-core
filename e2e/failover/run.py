@@ -5586,7 +5586,7 @@ def moved_between():
         store, _, item = what.removeprefix("assignment:").partition("/")
         here = re.match(r"\d+/(\d+)@", became)
         homes[store, item] = int(here[1]) if here else None
-        left, to = re.match(r"\d+/(\d+)@", was), re.fullmatch(r"\d+/(\d+)@(\d+)", became)
+        left, to = re.match(r"\d+/(\d+)@", was), re.fullmatch(r"\d+/(\d+)@(\d+)(?: closed at \d+)?", became)
         if cause != "PartitionMoved" or not left or not to or left[1] == to[1]:
             continue
         again = any(left[1] in re.findall(r"(?:^| to )\d+/(\d+)", said) for later in rows[at + 1:] if later[0] == what
@@ -5785,7 +5785,7 @@ def items_moved():
     given = {}
     for row in filter(None, said.splitlines()):
         what, became = row.rsplit("|", 1)
-        opened = re.fullmatch(r"\d+/\d+@(\d+)", became)
+        opened = re.fullmatch(r"\d+/\d+@(\d+)(?: closed at \d+)?", became)
         if opened:
             store, _, item = what.removeprefix("assignment:").partition("/")
             given.setdefault(int(opened[1]), []).append((store, item))
@@ -5884,7 +5884,7 @@ def movers_running(moves):
     below the token the switch minted; its container began before the
     switch, by the record's `at`."""
     at = {}
-    for row in psql("select substring(became from '@([0-9]+)$') || '|' || extract(epoch from at) || '|' || substr(what, 12) "
+    for row in psql("select substring(became from '@([0-9]+)') || '|' || extract(epoch from at) || '|' || substr(what, 12) "
                     "from ownership_change where cause = 'PartitionMoved' and what like 'assignment:%'").splitlines():
         token, when, what = row.split("|", 2)
         store, _, item = what.partition("/")

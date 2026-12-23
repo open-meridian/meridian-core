@@ -8,11 +8,11 @@
 --   switch in its own transaction. The target opens at the next sequence,
 --   and only where it holds exactly this one: a store database's failover
 --   can lose a copy's end, and a head kept beside the copy with it. Null
---   where no switch has written one: an item never moved, or one switched
---   by a caller that names none.
+--   where no switch has moved the item; a switch always names it.
 -- - `ownership_move_switch`, as 0043's, with `closed_sequence` its last
---   argument. A call without it, an older binary's, is still answered, and
---   writes null: never an earlier move's sequence left standing.
+--   argument, required: a call without it, or with null, is refused and
+--   writes nothing, since a target would then open at whatever its
+--   database holds. The switch's change row says it too (`closed at`).
 -- - `ownership_item_now` (0041) and `ownership_list_items` (0042), each
 --   answering it as their last column, so an older binary's read by name
 --   is unchanged.
@@ -52,7 +52,7 @@ BEGIN
                                                from_database integer, from_epoch bigint,
                                                to_group integer, to_database integer, kind text,
                                                mover text, mover_generation integer,
-                                               mover_epoch bigint, closed_sequence bigint DEFAULT NULL,
+                                               mover_epoch bigint, closed_sequence bigint,
                                                OUT generation integer, OUT epoch bigint)
          LANGUAGE plpgsql
          SECURITY DEFINER
@@ -77,6 +77,10 @@ BEGIN
     IF kind IS NULL OR kind <> 'PartitionMoved' THEN
         RAISE EXCEPTION 'item move refused: a switch of %''s item % records PartitionMoved, not % (an account''s move is ownership_move_account''s)',
             store, item, coalesce(kind, 'none');
+    END IF;
+    IF closed_sequence IS NULL THEN
+        RAISE EXCEPTION 'item move refused: a switch of %''s item % names no close: it says the sequence its source closed at, or its target could open short of it. Nothing is written',
+            store, item;
     END IF;
     IF closed_sequence < 0 THEN
         RAISE EXCEPTION 'item move refused: %''s item % closed at no sequence below 0, not %',
@@ -145,7 +149,8 @@ BEGIN
     VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
             held_group || '/' || held_in || '@' || held_at
                 || ' moving to ' || to_group || '/' || to_database,
-            to_group || '/' || to_database || '@' || epoch, session_user, kind);
+            to_group || '/' || to_database || '@' || epoch || ' closed at ' || closed_sequence,
+            session_user, kind);
 END
 $body$);
     EXECUTE

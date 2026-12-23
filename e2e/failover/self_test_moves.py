@@ -162,9 +162,10 @@ class Recorded:
 
     def moved(self, item, was, to, epoch):
         """`item`'s move as the record keeps it: its intent, which mints
-        nothing, and its switch at `epoch` (0043)."""
+        nothing, and its switch at `epoch`, with the sequence its source
+        closed at (0043, 0045)."""
         self.changed(item, was, f"{was} moving to {to}", "count-changed")
-        self.changed(item, f"{was} moving to {to}", f"{to}@{epoch}", "PartitionMoved")
+        self.changed(item, f"{was} moving to {to}", f"{to}@{epoch} closed at 7", "PartitionMoved")
 
     def wrote(self, partition, epoch, many):
         """`many` entries of the book's `partition`, on from its last."""

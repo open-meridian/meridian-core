@@ -47,39 +47,75 @@ fn a_switch_writes_the_sequence_its_source_closed_at() {
     );
 }
 
-/// An older binary's switch names no sequence: still answered, and the row
-/// keeps none, never the one an earlier move closed at.
+/// A switch that names no close is refused, by a call without one, as an
+/// older binary's, and by one that gives null: nothing is written, so no
+/// target is ever opened at whatever its database holds.
 #[test]
-fn a_switch_that_names_no_sequence_leaves_none() {
+fn a_switch_that_names_no_close_is_refused_and_writes_nothing() {
     let (url, _store, mover) = movable("own_closed_none", "bor");
     let open = opener(&url);
     let mut record = client(&url);
     let p1 = item("bor", "P1");
     let read = assignment::now(&mut record, &p1).unwrap().unwrap();
     assignment::set(&open, &p1, &intent(&read, (1, 1), "moved"), &mover).unwrap();
-    record
-        .execute(
-            "UPDATE ownership_assignment SET closed_sequence = 5 WHERE store = 'bor' AND item = 'P1'",
+    let moving = assignment::now(&mut record, &p1).unwrap();
+    let changes = |record: &mut postgres::Client| -> i64 {
+        record
+            .query_one("SELECT count(*) FROM ownership_change", &[])
+            .unwrap()
+            .get(0)
+    };
+    let before = changes(&mut record);
+    for (last, says) in [("", "does not exist"), (", NULL", "names no close")] {
+        let words = record
+            .query_one(
+                &format!(
+                    "SELECT generation, epoch
+                       FROM ownership_move_switch('bor', 'P1', $1, $2, $3, 1, 1, 'PartitionMoved',
+                                                  $4, $5, $6{last})"
+                ),
+                &[
+                    &(read.writer_group as i32),
+                    &(read.database.unwrap() as i32),
+                    &(read.token.epoch as i64),
+                    &mover.holder,
+                    &(mover.seat.generation as i32),
+                    &(mover.seat.epoch as i64),
+                ],
+            )
+            .err()
+            .and_then(|failed| failed.as_db_error().map(|db| db.message().to_string()))
+            .unwrap_or_else(|| "switched".into());
+        assert!(words.contains(says), "{words}");
+    }
+    assert_eq!(assignment::now(&mut record, &p1).unwrap(), moving);
+    assert_eq!(changes(&mut record), before, "nothing written");
+}
+
+/// The switch's own change row says the close too (decisions/031).
+#[test]
+fn a_switchs_change_row_says_the_sequence_its_source_closed_at() {
+    let (url, _store, mover) = movable("own_closed_change", "bor");
+    let open = opener(&url);
+    let mut record = client(&url);
+    let p1 = item("bor", "P1");
+    let read = assignment::now(&mut record, &p1).unwrap().unwrap();
+    assignment::set(&open, &p1, &intent(&read, (1, 1), "moved"), &mover).unwrap();
+    let switch = Change::Switch {
+        read: assignment::now(&mut record, &p1).unwrap().unwrap(),
+        kind: Moved::Partition,
+        closed_sequence: 412,
+    };
+    let token = assignment::set(&open, &p1, &switch, &mover).unwrap();
+    let became: String = record
+        .query_one(
+            "SELECT became FROM ownership_change WHERE cause = 'PartitionMoved'
+              ORDER BY sequence DESC LIMIT 1",
             &[],
         )
-        .unwrap();
-    record
-        .query_one(
-            "SELECT generation, epoch
-               FROM ownership_move_switch('bor', 'P1', $1, $2, $3, 1, 1, 'PartitionMoved', $4, $5,
-                                          $6)",
-            &[
-                &(read.writer_group as i32),
-                &(read.database.unwrap() as i32),
-                &(read.token.epoch as i64),
-                &mover.holder,
-                &(mover.seat.generation as i32),
-                &(mover.seat.epoch as i64),
-            ],
-        )
-        .expect("an older binary's call, by its eleven arguments");
-    let row = assignment::now(&mut record, &p1).unwrap().unwrap();
-    assert_eq!((row.writer_group, row.closed_sequence), (1, None));
+        .unwrap()
+        .get(0);
+    assert_eq!(became, format!("1/1@{} closed at 412", token.epoch));
 }
 
 /// The functions made again keep who may call them: a member of the
