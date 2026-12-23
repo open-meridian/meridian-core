@@ -118,6 +118,10 @@ fn merged(dataset: &str, into: &mut Recorded, more: Recorded) {
         into.partitions.extend(named);
     }
     into.unchanged_in.extend(more.unchanged_in);
+    // A range is written in one database: its epoch is that part's.
+    for (range, epoch) in more.epochs {
+        into.committed_under(&range, epoch);
+    }
     into.rows.extend(more.rows);
     into.recorded += more.recorded;
     into.restated += more.restated;

@@ -45,6 +45,7 @@ use crate::store::{
 };
 
 mod conservation;
+mod look;
 mod placing;
 mod seed;
 pub use conservation::{conservation_is_on, conservation_once};
@@ -576,21 +577,17 @@ impl PostgresStore {
         // heads are raised to it (M2 4.6): read with no lock, before the
         // store's transaction, none held across the record's call. Not
         // taken again: nothing raised, nothing settled, and the next look
-        // tries again.
+        // tries again. Taken again, this look raises, whatever moves before
+        // its transaction: `left` stands there.
+        let mut left = None;
         if let Some(retake) = meridian_changes::seat::retake_of(self.retakes_as) {
             let anchor = match seen {
                 Some(seen) => Some(seen.to_string()),
-                None => anchor_of(&mut **conn, self.groups, Some(mine))?,
+                None => anchor_of(&mut **conn, self.groups, Some(&self.fence))?,
             };
             if let Some(anchor) = anchor {
-                let moved = meridian_changes::timeline::moved_from(
-                    &mut **conn,
-                    "book_partition_head",
-                    &anchor,
-                    mine,
-                )
-                .map_err(unavailable)?;
-                if moved {
+                left = self.timeline_left(&mut **conn, &anchor)?;
+                if left.is_some() {
                     match retake(&by, mine) {
                         Ok(token) => by.token = Some(token),
                         Err(why) => {
@@ -604,6 +601,7 @@ impl PostgresStore {
         // How a look ends: nothing kept, or committed, an epoch adopted
         // around the commit where the look raised it.
         enum Looked {
+            NoneOwned,
             Left,
             Same(String),
             Found(Timeline, String, Option<meridian_changes::token::Token>),
@@ -614,10 +612,10 @@ impl PostgresStore {
             |tx| {
                 let anchor = match seen {
                     Some(seen) => Some(seen.to_string()),
-                    None => anchor_of(&mut **tx, self.groups, Some(mine))?,
+                    None => anchor_of(&mut **tx, self.groups, Some(&self.fence))?,
                 };
                 let Some(anchor) = anchor else {
-                    return Ok(Looked::Left);
+                    return Ok(Looked::NoneOwned);
                 };
                 // A group past the first anchors on a partition it writes: held
                 // here against a move's switch while it is followed, and read again
@@ -643,8 +641,9 @@ impl PostgresStore {
                     let Some(as_it_is) = as_it_is else {
                         return Ok(Looked::Left);
                     };
-                    if !identity.is_empty()
-                        && as_it_is.get::<_, i64>(2) as u64 == mine
+                    if left.is_none()
+                        && !identity.is_empty()
+                        && as_it_is.get::<_, i64>(2) as u64 == self.looks_at(&anchor)
                         && as_it_is.get::<_, String>(3) == identity
                     {
                         return Ok(Looked::Same(identity));
@@ -677,18 +676,34 @@ impl PostgresStore {
                         return Ok(Looked::Left);
                     }
                 }
+                let left = match &left {
+                    Some(left) => Some(left.clone()),
+                    None => self.timeline_left(&mut **tx, &anchor)?,
+                };
+                if let Some(left) = left {
+                    self.follow_from_left(tx, &anchor, &left)?;
+                }
                 let (groups, here) = (self.groups, self.database_number());
                 let (found, identity, raised) = meridian_changes::timeline::follow(
                     tx,
                     "book_partition_head",
                     &anchor,
-                    mine,
+                    self.looks_at(&anchor),
                     |tx| raise(tx, &by, groups, self.retakes_as, here),
                 )
                 .map_err(unavailable)?;
                 Ok(Looked::Found(found, identity, raised))
             },
             |looked, commit| match looked {
+                Looked::NoneOwned => Ok(Timeline::Same),
+                // Its partition moved away while it looked: on a timeline
+                // met and not settled, no connection is handed out to write
+                // the group's others at their old token.
+                Looked::Left if self.watch.moved() => Err(StoreError::Unavailable(
+                    "the database is on a new timeline, and the partition this writer's look \
+                     read moved away while it looked: ask again"
+                        .into(),
+                )),
                 Looked::Left => Ok(Timeline::Same),
                 Looked::Same(identity) => {
                     commit.commit().map_err(unavailable)?;
@@ -2677,55 +2692,73 @@ impl PostgresStore {
             },
             tried => tried,
         };
-        let outcomes = match tried.map_err(Unbatched::settled) {
-            Ok(outcomes) => outcomes,
-            Err(Unbatched::Broken(failed)) if batch.len() > 1 => {
-                tracing::warn!(
-                    partition,
-                    commands = batch.len(),
-                    %failed,
-                    "a batch's transaction failed: each of its commands is tried alone"
-                );
-                batch
-                    .iter()
-                    .map(|pending| {
-                        match self
-                            .try_batch(partition, std::slice::from_ref(pending), decider)
-                            .map_err(Unbatched::settled)
-                        {
-                            Ok(mut alone) => alone.pop().unwrap_or_else(|| Err(again(&failed))),
-                            Err(unbatched) => Err(unbatched.refusal()),
-                        }
-                    })
-                    .collect()
-            }
-            Err(unbatched) => {
-                let failed = unbatched.refusal();
-                return batch.iter().map(|_| Err(again(&failed))).collect();
-            }
-        };
-        // Its commits told in their order, the batch's whole page at once.
+        // Each outcome with the epoch its transaction committed under: the
+        // head row's, as its commit read it under the row's lock, carried
+        // out with the batch (M2 3.3; 7.1 I1). What its entries say in the
+        // store, so what its changes are told under: never the seat's, read
+        // after the commit, which a partition moved into this group is held
+        // above (2.3).
+        let (epochs, outcomes): (Vec<u64>, Vec<Result<Acted>>) =
+            match tried.map_err(Unbatched::settled) {
+                Ok((epoch, outcomes)) => (vec![epoch; outcomes.len()], outcomes),
+                Err(Unbatched::Broken(failed)) if batch.len() > 1 => {
+                    tracing::warn!(
+                        partition,
+                        commands = batch.len(),
+                        %failed,
+                        "a batch's transaction failed: each of its commands is tried alone"
+                    );
+                    batch
+                        .iter()
+                        .map(|pending| {
+                            match self
+                                .try_batch(partition, std::slice::from_ref(pending), decider)
+                                .map_err(Unbatched::settled)
+                            {
+                                Ok((epoch, mut alone)) => {
+                                    (epoch, alone.pop().unwrap_or_else(|| Err(again(&failed))))
+                                }
+                                Err(unbatched) => (0, Err(unbatched.refusal())),
+                            }
+                        })
+                        .unzip()
+                }
+                Err(unbatched) => {
+                    let failed = unbatched.refusal();
+                    return batch.iter().map(|_| Err(again(&failed))).collect();
+                }
+            };
+        // Its commits told in their order, the batch's whole page at once:
+        // a page for each run of them committed under one epoch (commands
+        // tried alone each have their own transaction).
         if let Some(observer) = self.committed.lock().expect("observer poisoned").as_ref() {
-            let committed: Vec<&Decided> = outcomes
-                .iter()
-                .filter_map(|outcome| match outcome {
-                    Ok(Acted::Committed(decided)) => Some(decided.as_ref()),
-                    _ => None,
-                })
-                .collect();
-            if !committed.is_empty() {
-                observer(self.fence.epoch(), &committed);
+            let mut run: Vec<&Decided> = Vec::new();
+            let mut under = 0;
+            for (outcome, epoch) in outcomes.iter().zip(&epochs) {
+                if let Ok(Acted::Committed(decided)) = outcome {
+                    if !run.is_empty() && *epoch != under {
+                        observer(under, &run);
+                        run.clear();
+                    }
+                    under = *epoch;
+                    run.push(decided.as_ref());
+                }
+            }
+            if !run.is_empty() {
+                observer(under, &run);
             }
         }
         outcomes
     }
 
+    /// Answers, with the outcomes, the epoch the batch's entries were
+    /// committed under: the head row's, read under its lock.
     fn try_batch(
         &self,
         partition: &str,
         batch: &[Pending],
         decider: &mut Decider<'_, '_>,
-    ) -> std::result::Result<Vec<Result<Acted>>, Unbatched> {
+    ) -> std::result::Result<(u64, Vec<Result<Acted>>), Unbatched> {
         let whole = |failed: postgres::Error| Unbatched::Whole(unavailable(failed));
         let mut conn = self.conn().map_err(Unbatched::Whole)?;
         transaction::write_ending(
@@ -3028,7 +3061,7 @@ impl PostgresStore {
             )
             .map_err(|failed| Unbatched::Broken(unavailable(failed)))?;
                 }
-                Ok(outcomes)
+                Ok((epoch, outcomes))
             },
             // The batch's COMMIT, its outcome its own: what C2a maps (the
             // record-store spec's 3.5, "the sync helper maps a COMMIT error to
@@ -5279,8 +5312,9 @@ fn record_adopted(
 /// group or for group 0, else the first partition it owns; none where it
 /// owns none.
 ///
-/// For a writer at epoch `mine`, never a head never written at another
-/// epoch while its group's own epoch is `mine`: made at the control
+/// For a writer holding `fence`, never a head never written at another
+/// epoch than its token for it while its group's own epoch is its seat's
+/// (one a move opened at its item's own is its own): made at the control
 /// partition's for a partition this group owns (`make_partitions`, a raised
 /// `bor.partitions`), it is taken at the group's epoch by its first batch,
 /// by this same rule under its head's lock (`try_batch`), and names no
@@ -5299,7 +5333,7 @@ fn record_adopted(
 fn anchor_of(
     client: &mut impl GenericClient,
     groups: meridian_changes::groups::Groups,
-    mine: Option<u64>,
+    fence: Option<&meridian_changes::Fence>,
 ) -> Result<Option<String>> {
     if groups.holds_control() {
         return Ok(Some(CONTROL_PARTITION.to_string()));
@@ -5317,7 +5351,10 @@ fn anchor_of(
         .filter(|head| owned_in_row(groups, head))
         .collect();
     let unwritten_at_another = |head: &Row| {
-        head.get::<_, i64>(2) == 0 && mine.is_some_and(|mine| head.get::<_, i64>(3) as u64 != mine)
+        head.get::<_, i64>(2) == 0
+            && fence.is_some_and(|fence| {
+                head.get::<_, i64>(3) as u64 != fence.token_of(head.get(0)).epoch
+            })
     };
     // The first head it owns decides, unless it was never written and is
     // at another epoch while the group's own is the writer's: only then
@@ -5325,7 +5362,9 @@ fn anchor_of(
     let Some(first) = owned.first() else {
         return Ok(None);
     };
-    if !unwritten_at_another(first) || own_epoch(client, groups.mine())? != mine {
+    if !unwritten_at_another(first)
+        || own_epoch(client, groups.mine())? != fence.map(|fence| fence.epoch())
+    {
         return Ok(Some(first.get(0)));
     }
     let tokens: Vec<(i32, i64)> = owned

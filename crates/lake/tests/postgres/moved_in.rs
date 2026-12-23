@@ -384,3 +384,133 @@ fn a_range_moved_into_a_group_and_split_is_written_by_its_writer_never_fenced() 
         );
     }
 }
+
+/// The epoch of each of `dataset`'s changes, kept and served, in sequence
+/// order, as `store` reads its log.
+fn log_epochs(store: &PostgresStore, dataset: &str) -> Vec<(u64, u64)> {
+    Store::read_changes(store, dataset, 0, meridian_changes::PAGE_MOST)
+        .expect("the range's log is read")
+        .changes
+        .iter()
+        .map(|change| (change.sequence, change.epoch))
+        .collect()
+}
+
+/// PR CI 51017592445 (failover ha-2 and tolerant, rebalance: "lake: 2
+/// commit(s) at an epoch below one before it"; M2 2.3, a token per item;
+/// 3.3, the compare; 7.1 I1): each row of a range, kept and served, says
+/// the epoch of the token its head was admitted under -- the record's for
+/// the range, its move's switch's -- and never its writer's seat's, so the
+/// epochs along the range's log never fall. Group 0's seat is above group
+/// 1's; the range is written, moved 0 to 1, written, moved home, written.
+/// Before, each row was stamped with its writer's seat's epoch, read
+/// apart from the compare: group 1's rows after the move in said its
+/// seat's, below the rows before them, and a follower holding the
+/// record's epoch dropped the range.
+#[test]
+fn a_ranges_rows_say_the_token_their_head_was_admitted_under_never_their_writers_seats() {
+    let (_url, zero, one) = two_groups("lake-row-epochs");
+    let dataset = written_by(&zero, 0, "rowepochs");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_row_epochs_record", &dataset, 2, (0, 0));
+    seated(&one, &record, 1, "lake-1");
+    let seat = seated(&zero, &record, 0, "lake-0");
+    let seats = (Store::epoch(zero.as_ref()), Store::epoch(one.as_ref()));
+    assert!(seats.0 > seats.1, "group 0's seat is above group 1's");
+    let mover = mover(&zero, &record, seat);
+    let write = |store: &PostgresStore, n: i64| {
+        store.read_owners().unwrap();
+        store
+            .record(
+                &dataset,
+                vec![trade(&dataset, &format!("k{n}"), "BTC-USD", 10 + n)],
+                1_000 + n,
+            )
+            .expect("kept by the range's writer");
+        store
+            .serve_unkept(
+                &dataset,
+                vec![trade(&dataset, &format!("s{n}"), "BTC-USD", 20 + n)],
+                &["reporting-1".to_string()],
+                None,
+                1_500 + n,
+            )
+            .expect("served by the range's writer");
+    };
+    let mut tokens = Vec::new();
+    let mut heads = Vec::new();
+    let mut step = |writer: &PostgresStore, n: i64| {
+        write(writer, n);
+        tokens.push(now(&record, &dataset).token.epoch);
+        heads.push(log_epochs(writer, &dataset).len());
+    };
+    step(&zero, 1);
+    for (target, writer, n) in [(1, &one, 2), (0, &zero, 3)] {
+        let ended = mover
+            .run(&dataset, target, &Asked::default())
+            .expect("the move ran");
+        assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+        step(writer, n);
+    }
+    assert!(tokens[0] < tokens[1] && tokens[1] < tokens[2], "{tokens:?}");
+    let log = log_epochs(&zero, &dataset);
+    assert!(
+        log.windows(2).all(|pair| pair[0].1 <= pair[1].1),
+        "an epoch fell along the range's log (seats {seats:?}, tokens {tokens:?}): {log:?}"
+    );
+    // The kept row and the served one of each step, at the record's token
+    // for the range then.
+    for (at, token) in tokens.iter().enumerate() {
+        let written = &log[heads[at] - 2..heads[at]];
+        assert!(
+            written.iter().all(|(_, epoch)| epoch == token),
+            "step {at}'s rows say the record's token {token} (seats {seats:?}): {written:?} of {log:?}"
+        );
+    }
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "a writer was told a newer writer holds the range"
+    );
+}
+
+/// M2 7.1 I1, the tail: what a batch's answer says its range's rows were
+/// committed under is what its rows say in the store -- carried out of the
+/// commit, for its changes to be told under -- where the range is held
+/// above its writer's seat, kept and served. Before, the answer said none,
+/// and the tail read the store's epoch again after the commit: the seat's,
+/// which a follower comparing a change with the store's row dropped.
+#[test]
+fn a_batchs_answer_says_the_epoch_its_rows_were_committed_under_above_its_writers_seat() {
+    let (_url, zero, one) = two_groups("lake-told-epochs");
+    let dataset = written_by(&zero, 0, "toldepochs");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_told_epochs_record", &dataset, 2, (0, 0));
+    seated(&one, &record, 1, "lake-1");
+    let ended = mover(&zero, &record, mover_of(&record))
+        .run(&dataset, 1, &Asked::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    let token = now(&record, &dataset).token.epoch;
+    assert!(token > Store::epoch(one.as_ref()), "held above its seat");
+    one.read_owners().unwrap();
+    let kept = one
+        .record(&dataset, vec![trade(&dataset, "k1", "BTC-USD", 20)], 2_000)
+        .unwrap();
+    let served = one
+        .serve_unkept(
+            &dataset,
+            vec![trade(&dataset, "s1", "BTC-USD", 30)],
+            &["reporting-1".to_string()],
+            None,
+            2_500,
+        )
+        .unwrap();
+    let log = log_epochs(&one, &dataset);
+    for (answer, row) in [(&kept, log[log.len() - 2]), (&served, log[log.len() - 1])] {
+        assert_eq!(
+            (answer.epoch_of(&dataset), row.1),
+            (Some(token), token),
+            "the answer and the row say the record's token: {log:?}"
+        );
+    }
+}

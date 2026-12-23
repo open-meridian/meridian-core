@@ -479,6 +479,8 @@ impl Store for MemoryStore {
                 .insert((dataset.to_string(), row.meta().sequence), epoch);
         }
         held.rows.extend(done.rows.iter().cloned());
+        let mut done = done;
+        done.committed_under(dataset, epoch);
         Ok(done)
     }
 
@@ -689,6 +691,8 @@ impl Store for MemoryStore {
                         .insert((dataset.clone(), row.meta().sequence), epoch);
                 }
                 held.rows.extend(done.rows.iter().cloned());
+                let mut done = done;
+                done.committed_under(&dataset, epoch);
                 answered[place] = Ok(done);
             }
         }
@@ -799,6 +803,8 @@ impl Store for MemoryStore {
             let served = served_of(dataset, &done.rows, first, head, readers, now_ns);
             held.served.push(served);
         }
+        let mut done = done;
+        done.committed_under(dataset, epoch);
         Ok(done)
     }
 

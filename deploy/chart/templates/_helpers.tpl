@@ -702,7 +702,10 @@ its writer and its standby. Takes a dict: component, values.
 A member set's rollout. With a standby, a new member may start beside the
 writer: it waits as a standby, the writer hands its lease over as it stops,
 and the epoch fences anything it began. With none, the one writer stops
-before the new one starts, as ever. Takes a dict: component, values.
+before the new one starts: the book's and the lake's. The instrument, street
+and launcher templates take this only where leased, so without a lease theirs
+is Kubernetes' default: the old writer goes on until the new one is ready.
+Takes a dict: component, values.
 */}}
 {{- define "meridian-runtime.memberStrategy" -}}
 strategy:

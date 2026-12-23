@@ -150,6 +150,100 @@ async fn the_targets_next_write_after_a_move_between_writer_groups_is_accepted_n
     blocking(move || drop(h));
 }
 
+/// PR CI 50963125803 (failover ha-2 and tolerant, scaled, reconfigure: "the
+/// store's epoch is 34, another writer's"): a partition moved into group 1
+/// is opened by its writer under the record's token for it, the item's own
+/// (M2 2.3: a token per item; 4.2 step 5), above its seat's. Where that
+/// partition is the one its look reads -- the first its group owns in its
+/// database -- the look compares the head with the token this writer holds
+/// for that item, as its commits do (3.3), and finds it its own: never
+/// "another writer's", which steps its member down. Before, the look
+/// compared it with the seat's epoch alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_into_a_group_is_its_writers_own_at_the_look_never_another_writers() {
+    use meridian_changes::timeline::Timeline;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-CI1-LOOK", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Written by group 1's member, which learns the item's token from the
+    // record and opens it under that.
+    write_once(&h.one.0, &accounts[0], 2).await.unwrap();
+    let row = blocking(|| row_of(&h, &partition));
+    let database = row.database.expect("the record names its database");
+    let own = h.one.1.database(database).clone();
+    let seat = Store::epoch(own.as_ref());
+    assert!(
+        row.token.epoch > seat,
+        "the move's switch gave the item its own token, above the seat's: {row:?}, seat {seat}"
+    );
+    let looks = blocking(|| {
+        [
+            own.follow_timeline_from(&partition).unwrap(),
+            own.follow_timeline_from(&partition).unwrap(),
+        ]
+    });
+    assert!(
+        !matches!(looks[0], Timeline::NotMine(_)) && looks[1] == Timeline::Same,
+        "the head a move opened under the item's token is this writer's own at its look: {looks:?}"
+    );
+    assert_eq!(Store::epoch(own.as_ref()), seat, "no epoch raised");
+    blocking(move || drop((own, h)));
+}
+
+/// M2 7.1 I1, the tail (PR CI 51017592445's review, finding 2): a commit
+/// to a partition held above its writer's seat -- moved into its group
+/// through the record, so under its move's token -- is told under the
+/// epoch its entry says in the store, the head's as the commit read it:
+/// carried out of the commit. Before, the commit's observer was told the
+/// writer's seat's epoch, read again after the commit: below the entry's,
+/// so a follower comparing the change with the store's dropped the
+/// partition and read it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_commit_to_a_partition_held_above_its_writers_seat_is_told_under_its_entrys_epoch() {
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in("ACC-CI2-TOLD", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    let row = blocking(|| row_of(&h, &partition));
+    let own = h
+        .one
+        .1
+        .database(row.database.expect("the record names its database"))
+        .clone();
+    // Each commit's epoch as its store tells it, in place of the writer's
+    // own observer.
+    let told = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    {
+        let told = Arc::clone(&told);
+        assert!(own.on_commit(Box::new(move |epoch, decided| {
+            told.lock().unwrap().extend(decided.iter().map(|_| epoch));
+        })));
+    }
+    write_once(&h.one.0, &accounts[0], 2).await.unwrap();
+    let seat = Store::epoch(own.as_ref());
+    assert!(
+        row.token.epoch > seat,
+        "held above its seat: {row:?}, seat {seat}"
+    );
+    let kept = blocking(|| {
+        own.read_changes(&partition, 0, meridian_changes::PAGE_MOST)
+            .expect("the partition's log is read")
+    });
+    let entry = kept.changes.last().expect("the entry committed").epoch;
+    assert_eq!(entry, row.token.epoch, "the entry says the record's token");
+    assert_eq!(
+        told.lock().unwrap().as_slice(),
+        [entry],
+        "told under its entry's epoch (the seat's is {seat})"
+    );
+    blocking(move || drop((own, h)));
+}
+
 /// `h`'s record's item reads made to fail, or to answer again: what a
 /// control database out of reach leaves a member reading an item's row.
 fn item_reads_fail(h: &TwoDatabases, fail: bool) {
@@ -1265,84 +1359,6 @@ async fn a_write_of_an_account_closed_toward_a_partition_that_left_its_group_is_
     blocking(move || drop(h));
 }
 
-// ---- Rows PR 1b, review R5 F5: a row never let go, its partition arriving
-
-/// What database `d` of `h` holds of `account`: the partition its row
-/// names, and each row the book projects it into, word for word.
-pub(super) fn held_whole(
-    h: &TwoDatabases,
-    d: usize,
-    account: &str,
-) -> (Option<String>, Vec<String>) {
-    let mut client = postgres::Client::connect(&h.urls[d], postgres::NoTls).unwrap();
-    let placed = client
-        .query_opt(
-            "SELECT partition FROM book_account WHERE account_id = $1",
-            &[&account],
-        )
-        .unwrap()
-        .map(|row| row.get(0));
-    let projected = [
-        "book_position",
-        "book_lot",
-        "book_figures",
-        "book_attributes",
-    ]
-    .into_iter()
-    .map(|table| {
-        let rows: String = client
-            .query_one(
-                &format!(
-                    "SELECT coalesce(string_agg(t::text, E'\\n' ORDER BY t::text), '')
-                       FROM {table} t WHERE account_id = $1"
-                ),
-                &[&account],
-            )
-            .unwrap()
-            .get(0);
-        format!("{table}: {rows}")
-    })
-    .collect();
-    (placed, projected)
-}
-
-/// `account` moved from database 0 to `to` in database 1 and written there
-/// once, database 0 failing to let it go once it opened (M2 4.2: the let-go
-/// follows the open): database 0 keeps its row, naming `to`, and what it
-/// projected before the move.
-pub(super) async fn moved_and_never_let_go(h: &TwoDatabases, account: &str, to: &str) {
-    let admin = |statements: String| {
-        blocking(|| {
-            postgres::Client::connect(&h.urls[0], postgres::NoTls)
-                .unwrap()
-                .batch_execute(&statements)
-                .unwrap()
-        })
-    };
-    admin(format!(
-        "CREATE OR REPLACE FUNCTION not_let_go() RETURNS trigger LANGUAGE plpgsql AS
-             $$ BEGIN RAISE EXCEPTION 'the database went out of reach'; END $$;
-         CREATE TRIGGER not_let_go BEFORE DELETE ON book_account FOR EACH ROW
-             WHEN (OLD.account_id = '{account}') EXECUTE FUNCTION not_let_go()"
-    ));
-    let answered = super::placing::moved_by_request(h, 0, account, to).await;
-    admin("DROP TRIGGER not_let_go ON book_account".into());
-    assert!(answered.is_err(), "its let-go failed after its open");
-    write_once(&h.one.0, account, 2).await.unwrap();
-    let (stale, now) = blocking(|| (held_whole(h, 0, account), held_whole(h, 1, account)));
-    assert_eq!(stale.0.as_deref(), Some(to), "a row never let go");
-    assert_eq!(now.0.as_deref(), Some(to), "opened in {to}");
-    assert_ne!(stale.1, now.1, "written since where it opened");
-}
-
-/// `partition` moved to writer group `to`, and opened there by a write of
-/// `account`, which is placed in it.
-pub(super) async fn moved_and_written(h: &TwoDatabases, partition: &str, to: u32, account: &str) {
-    let (ended, _) = blocking(|| moved_counting_opens(h, partition, to));
-    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
-    write_once(&member_of(h, to).0, account, 1).await.unwrap();
-}
-
 /// R5 F5 (M2 4.2 step 3: the copy carries what the source holds of the
 /// item; 4.5: the source's close is the commit-time check): an account
 /// moved to a partition of group 1's, database 0 never letting it go, and
@@ -1383,95 +1399,8 @@ async fn a_partition_moved_out_and_back_leaves_an_account_that_left_it_as_it_is(
     blocking(move || drop(h));
 }
 
-/// The same between the two moves, with the account closed toward a
-/// partition of group 0's (M2 4.2 step 3; 4.5): its old partition arrives
-/// in database 0, which holds the row it never let go, naming that very
-/// partition. No write of the account is made over it there, and its move's
-/// open, whose close came from database 1, is refused naming the partition
-/// it left, until that is back beside what the account holds. Before, a
-/// write at group 0 was taken in the partition the account had left, and
-/// the open was made over what database 0 projected before its first move.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_partition_that_arrives_never_takes_back_an_account_that_left_it() {
-    let h = blocking(two_databases);
-    let (first, left, to) = (partition_of(0, 3), partition_of(1, 0), partition_of(0, 1));
-    assert_ne!(first, to);
-    let account = accounts_in("ACC-F5-ARRIVES", &first, 1, &h.zero.0, h.zero.1.as_ref())
-        .await
-        .remove(0);
-    let there = accounts_in("ACC-F5-BESIDE", &left, 1, &h.one.0, h.one.1.as_ref())
-        .await
-        .remove(0);
-    moved_and_never_let_go(&h, &account, &left).await;
-    super::placing::stopped_after_its_close(&h, 1, &account, &left, &to).await;
-    let held = blocking(|| held_whole(&h, 1, &account));
-    moved_and_written(&h, &left, 0, &there).await;
-    let within = std::time::Duration::from_secs(3);
-    let written = write_within(&h.zero.0, &account, "between its moves", within).await;
-    assert!(
-        written.is_err(),
-        "never written in {left}, which it left: {written:?}"
-    );
-    let opened = super::placing::moved_by_request(&h, 0, &account, &to).await;
-    let refused = opened.expect_err("never opened without what it holds");
-    assert!(
-        refused.contains(left.as_str()) && refused.contains("holds no row"),
-        "refused naming where it comes from: {refused}"
-    );
-    moved_and_written(&h, &left, 1, &there).await;
-    assert_eq!(
-        blocking(|| held_whole(&h, 1, &account)),
-        held,
-        "kept where it closed"
-    );
-    assert!(
-        blocking(|| super::placing::swept_until_opened(&h, &account, &to)),
-        "opened in {to} once the partition it left is back"
-    );
-    assert_eq!(
-        blocking(|| held_whole(&h, 0, &account)).1.last(),
-        held.1.last(),
-        "opened with its attributes as written last"
-    );
-    blocking(move || drop(h));
-}
-
-/// The same over a row an earlier release left where the partition is
-/// written now, put back in database 0 once the partition is there: the
-/// open of the account's move is not made over it, and the partition's move
-/// back does not copy it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_stale_row_beside_its_partition_is_neither_opened_over_nor_copied() {
-    let h = blocking(two_databases);
-    let (left, to) = (partition_of(1, 0), partition_of(0, 1));
-    let mut theirs = accounts_in("ACC-F5-STALE", &left, 2, &h.one.0, h.one.1.as_ref()).await;
-    let (account, there) = (theirs.remove(0), theirs.remove(0));
-    write_once(&h.one.0, &account, 2).await.unwrap();
-    super::placing::stopped_after_its_close(&h, 1, &account, &left, &to).await;
-    let held = blocking(|| held_whole(&h, 1, &account));
-    moved_and_written(&h, &left, 0, &there).await;
-    blocking(|| {
-        postgres::Client::connect(&h.urls[0], postgres::NoTls)
-            .unwrap()
-            .execute(
-                "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)
-                 ON CONFLICT (account_id) DO UPDATE SET partition = EXCLUDED.partition",
-                &[&account, &left],
-            )
-            .unwrap()
-    });
-    let opened = super::placing::moved_by_request(&h, 0, &account, &to).await;
-    let refused = opened.expect_err("never opened over a stale row");
-    assert!(refused.contains("holds no row"), "{refused}");
-    moved_and_written(&h, &left, 1, &there).await;
-    assert_eq!(
-        blocking(|| held_whole(&h, 1, &account)),
-        held,
-        "kept where it closed"
-    );
-    assert!(
-        blocking(|| super::placing::swept_until_opened(&h, &account, &to)),
-        "opened in {to} once the partition it left is back"
-    );
-    blocking(move || drop(h));
-}
+#[path = "left.rs"]
+pub(super) mod left;
+use left::{held_whole, moved_and_never_let_go, moved_and_written};
+#[path = "look.rs"]
+mod look;

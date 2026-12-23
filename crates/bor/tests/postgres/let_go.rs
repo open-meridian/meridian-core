@@ -3,7 +3,8 @@
 //! partition, its open not made yet, is not one of them: the open copies it
 //! from there (M2 4.2 step 3, and its last paragraph).
 
-use super::moved_in::{held_whole, moved_and_never_let_go, moved_and_written, projected, swept};
+use super::moved_in::left::{held_whole, moved_and_never_let_go, moved_and_written};
+use super::moved_in::{projected, swept};
 use super::placing::{stopped_after_its_close, swept_until_opened};
 use super::*;
 use meridian_bor::partition_moves::Asked;

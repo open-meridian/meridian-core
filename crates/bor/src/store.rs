@@ -833,8 +833,11 @@ pub trait Store: Send + Sync {
     }
 
     /// Have `observer` told of each batch's commits, in order, once they
-    /// commit (step 3d, group commit), and answer whether this store tells
-    /// it. One that does not leaves its wrapper to tell each act's own.
+    /// commit (step 3d, group commit), with the epoch they were committed
+    /// under -- the head's, as the commit itself read it, never the
+    /// writer's read again after it (M2 7.1 I1) -- and answer whether this
+    /// store tells it. A store that commits tells; one that answers false
+    /// commits nothing (a reader), and nothing of it is told.
     fn on_commit(&self, observer: Committed) -> bool {
         let _ = observer;
         false
