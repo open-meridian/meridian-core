@@ -283,51 +283,13 @@ fn taken_at(after: &Now, read: &Now, holder: &str) -> Option<Token> {
 }
 
 /// Whether another member than `holder` holds the seat `after`, at an
-/// epoch past the one `read`: it took it since. A seat a raise cleared
-/// keeps its epoch and names no holder, and is no other's. Nor is a seat
-/// whose epoch only the seed raised, its holder the one `read` kept (M2
-/// 2.5): decided by the seat's change row, read on `client` where the
-/// holder is the one read, a take's cause and not the seed's (M2 I5 as
-/// ruled 2026-12-20; review rows PR 1 R4 F6 a).
-fn moved_to_another(
-    client: &mut postgres::Client,
-    seat: &Seat,
-    after: &Now,
-    read: &Now,
-    holder: &str,
-) -> Result<bool, String> {
-    let Some(held) = after.holder.as_deref() else {
-        return Ok(false);
-    };
-    if after.epoch <= read.epoch || held == holder {
-        return Ok(false);
-    }
-    if read.holder.as_deref() != Some(held) {
-        return Ok(true);
-    }
-    cause(client, seat, after).map(|cause| cause.as_deref() != Some(SEED))
-}
-
-/// The cause the seed's change rows carry (0039, 0042).
-const SEED: &str = "seed";
-
-/// The cause of the change row that set the seat to `after`, through
-/// `ownership_seat_cause` (0044): a take's why, or [`SEED`].
-fn cause(
-    client: &mut postgres::Client,
-    seat: &Seat,
-    after: &Now,
-) -> Result<Option<String>, String> {
-    const READ: &str = "the read of the seat's cause (SELECT ownership_seat_cause)";
-    let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
-    let epoch = i64::try_from(after.epoch).unwrap_or(i64::MAX);
-    client
-        .query_one(
-            "SELECT ownership_seat_cause($1, $2, $3, $4)",
-            &[&seat.store, &group, &after.holder, &epoch],
-        )
-        .and_then(|row| row.try_get(0))
-        .map_err(|failed| format!("{READ}: {}", said(&failed)))
+/// epoch past the one `read`: it took it since, the holder `read` included
+/// (M2 I5 as ruled 2026-12-20). Only a take sets the epoch of a seat that
+/// was ever taken: the seed never raises one (M2 2.5; DL 2026-12-23). A
+/// seat a raise cleared keeps its epoch and names no holder, and is no
+/// other's.
+fn moved_to_another(after: &Now, read: &Now, holder: &str) -> bool {
+    after.epoch > read.epoch && after.holder.as_deref().is_some_and(|held| held != holder)
 }
 
 /// Take `seat` for `holder`, saying `why` (4.1 step 1): read it, take it
@@ -433,7 +395,7 @@ fn taking_on(
     let mut client = open().map_err(NotTaken::Failed)?;
     let read = now(&mut client, seat).map_err(NotTaken::Failed)?;
     if let Some(before) = first.as_ref() {
-        if moved_to_another(&mut client, seat, &read, before, holder).map_err(NotTaken::Failed)? {
+        if moved_to_another(&read, before, holder) {
             return Err(NotTaken::AnotherTook(format!(
                 "{REFUSED} the seat {}/{} is {}@{} now; this member's take read it at epoch {} \
                  and could not read it after: another took it since",
@@ -496,9 +458,8 @@ fn taking_on(
         // the take's session, its transaction over, never the words (L1).
         // Not read: the read kept, and no other holder taken from on it.
         Err(Take::Refused(words)) => {
-            let after = now(&mut client, seat)
-                .and_then(|after| moved_to_another(&mut client, seat, &after, &read, holder));
-            return Err(match after {
+            let moved = now(&mut client, seat).map(|after| moved_to_another(&after, &read, holder));
+            return Err(match moved {
                 Ok(true) => NotTaken::AnotherTook(words),
                 Ok(false) => NotTaken::Refused(words),
                 Err(failed) => {
@@ -523,9 +484,11 @@ fn taking_on(
             "{words}; the read-back could not connect: {failed}"
         ))
     })?;
-    match read_back(&mut again, seat, Some(&sent_on)).and_then(|after| {
-        let moved = moved_to_another(&mut again, seat, &after, &read, holder)?;
-        Ok((taken_at(&after, &read, holder), moved))
+    match read_back(&mut again, seat, Some(&sent_on)).map(|after| {
+        (
+            taken_at(&after, &read, holder),
+            moved_to_another(&after, &read, holder),
+        )
     }) {
         Ok((Some(token), _)) => {
             // Its items read back in one snapshot with the seat's epoch:
@@ -597,10 +560,12 @@ pub fn silent_where_cancelled(failed: String) -> String {
 
 /// Seed `seat`'s epoch from `epoch`, the greatest head epoch its store
 /// found for that writer group in any of its databases (M2 2.5): the count
-/// recorded, the seat's epoch raised to it where below and the seat names
-/// no holder, the record's sequence moved past it. A seat that names a
-/// holder keeps its holder and the epoch its holder's take minted (M2 3.2;
-/// DL 2026-12-22): a migrate runs beside the members on every upgrade.
+/// recorded, the seat's epoch raised to it where below and no take has ever
+/// set it, the record's sequence moved past it. A seat a take set keeps its
+/// holder and its epoch, a raise of the generation having cleared it or not
+/// (M2 3.2, 4.7 step 3; DL 2026-12-23): the epoch names its last holder,
+/// which re-takes it by that, and a migrate runs beside the members on
+/// every upgrade.
 /// Answers the seat's epoch after.
 /// `epoch` -1 -- a pointer head in that database and no open head there --
 /// is not refused there and raises nothing: [`check_seed`] decides across

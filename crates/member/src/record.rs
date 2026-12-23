@@ -270,7 +270,7 @@ pub fn raises(component: &str, floor: bool) -> Result<bool, String> {
 /// each writer group's greatest head epoch its migrate found, at
 /// `writer_groups` (M2 2.5; `ownership_seed_seat`): what a store's `migrate`
 /// does last, after its own schema and grants, as the component's own
-/// login. A seat that names a holder is left at the epoch its holder took
+/// login. A seat a take has set is left at the epoch its last holder took
 /// it at, whatever is found ([`meridian_changes::seat::seed`]): its line
 /// here then says a `seat_epoch` below its `from`. Nothing where the URL is
 /// unset, said once. A seed refused -- a

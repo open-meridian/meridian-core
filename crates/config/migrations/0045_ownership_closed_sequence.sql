@@ -16,6 +16,13 @@
 -- - `ownership_item_now` (0041) and `ownership_list_items` (0042), each
 --   answering it as their last column, so an older binary's read by name
 --   is unchanged.
+-- - `ownership_seed_seat`, as 0042's, raising a seat's epoch only where no
+--   take has ever set it (M2 2.5; DL 2026-12-23): 0042's raised one a raise
+--   of the generation had cleared, and its last holder, which re-takes it
+--   by the epoch it took it at (4.6), was refused from then on. With it no
+--   seat a take set is ever raised but by a take, so the record's members
+--   no longer ask `ownership_seat_cause` (0044): it stays, for a member of
+--   the version before.
 --
 -- An answer's columns can't be added in place, so the three are dropped and
 -- made again, in this one transaction, and each login that could call one
@@ -217,6 +224,146 @@ $body$);
     FOREACH grants IN ARRAY kept LOOP
         EXECUTE grants;
     END LOOP;
+END
+$do$;
+
+DO $do$
+BEGIN
+    EXECUTE
+        'CREATE OR REPLACE FUNCTION ownership_seed_seat(store text, writer_groups integer, writer_group integer,
+                                        epoch bigint)
+         RETURNS bigint
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    counted  integer;
+    numbered bigint;
+    held_by  text;
+    held_at  bigint;
+    raised      bigint;
+    minted_last bigint;
+    called      boolean;
+    sequence    bigint;
+BEGIN
+    IF store IS NULL OR store = '' THEN
+        RAISE EXCEPTION 'seat seed refused: a seed names its store';
+    END IF;
+    IF session_user::text IN ('meridian_lake', 'meridian_bor', 'meridian_instrument',
+                              'meridian_street', 'meridian_conductor')
+       AND session_user::text <> 'meridian_' || store THEN
+        RAISE EXCEPTION 'seat seed refused: % seeds % seats only, not %''s',
+            session_user, substr(session_user::text, 10), store;
+    END IF;
+    IF writer_groups IS NULL OR writer_groups < 1 THEN
+        RAISE EXCEPTION 'seat seed refused: % runs at % writer groups; a store has one at least',
+            store, coalesce(writer_groups::text, 'no count of');
+    END IF;
+    IF writer_group IS NULL OR writer_group < 0 OR writer_group >= writer_groups THEN
+        RAISE EXCEPTION 'seat seed refused: % has no writer group % at % writer groups',
+            store, coalesce(writer_group::text, 'none'), writer_groups;
+    END IF;
+    IF epoch IS NULL OR epoch < -1 THEN
+        RAISE EXCEPTION 'seat seed refused: %''s writer group % has no epoch to seed from (read %)',
+            store, writer_group, coalesce(epoch::text, 'none');
+    END IF;
+    -- M2 3.1: never at the ceiling, so the sequence is never left with no
+    -- next value (a take at the ceiling would fail in every store).
+    IF epoch >= 9223372036854775807 THEN
+        RAISE EXCEPTION 'seat seed refused: %''s writer group % would put the record''s epoch at %, at the ceiling 9223372036854775807; an epoch never wraps',
+            store, writer_group, epoch;
+    END IF;
+
+    -- The generation's row held first, as a raise holds it and before the
+    -- shape and the seat as a take does: no take, of any store, mints
+    -- between the sequence's read and its setval below, and no other seed
+    -- sets it between them, so neither moves it back.
+    PERFORM 1 FROM ownership_generation g FOR UPDATE;
+
+    -- The count, numbered again where it changed.
+    SELECT s.writer_groups, s.shape_number INTO counted, numbered
+      FROM ownership_shape s WHERE s.store = store FOR UPDATE;
+    IF NOT FOUND THEN
+        INSERT INTO ownership_shape (store, writer_groups, shape_number)
+        VALUES (store, writer_groups, 1);
+        UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+         RETURNING h.last_sequence INTO STRICT sequence;
+        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause, backfilled)
+        VALUES (sequence, clock_timestamp(), 'shape:' || store, NULL,
+                writer_groups || '@1', session_user, 'seed', true);
+    ELSIF counted <> writer_groups THEN
+        UPDATE ownership_shape s SET writer_groups = writer_groups, shape_number = numbered + 1
+         WHERE s.store = store;
+        UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+         RETURNING h.last_sequence INTO STRICT sequence;
+        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause, backfilled)
+        VALUES (sequence, clock_timestamp(), 'shape:' || store, counted || '@' || numbered,
+                writer_groups || '@' || (numbered + 1), session_user, 'seed', true);
+    END IF;
+
+    -- The seat: its holder kept; its epoch the greater where no take has
+    -- set it, and kept where one has.
+    INSERT INTO ownership_seat (store, writer_group) VALUES (store, writer_group)
+        ON CONFLICT DO NOTHING;
+    SELECT s.holder, s.epoch INTO STRICT held_by, held_at
+      FROM ownership_seat s WHERE s.store = store AND s.writer_group = writer_group FOR UPDATE;
+    -- -1: a pointer head in this database and no open head here. Not
+    -- refused here -- its open head can be in another of the store's
+    -- databases, seeded by a later container -- and nothing raised: the
+    -- seat is kept, at 0 where nothing seeded or took it, for
+    -- ownership_check_seed to decide across databases (M2 2.5).
+    IF epoch = -1 THEN
+        RETURN held_at;
+    END IF;
+    -- Raised only where no take has ever set the seat's epoch: it names no
+    -- holder, and it is at 0 or its change rows are the seed's alone. An
+    -- epoch a take minted names the seat's last holder, whether it holds the
+    -- seat still or a raise of the generation cleared it (0044; M2 4.7 step
+    -- 3): that holder re-takes the seat by that epoch alone (4.6), and
+    -- raised under it, held or cleared, its compare-and-sets are refused.
+    -- A migrate runs beside the members on every upgrade, and the epoch
+    -- given can be above such a seat's: an item moved into the group stands
+    -- at its switch's token (0043). Nothing is minted at or below the epoch
+    -- given either way: the sequence below is moved past it on every run.
+    raised := held_at;
+    IF held_by IS NULL
+       AND (held_at = 0
+            OR NOT EXISTS (SELECT 1 FROM ownership_change c
+                            WHERE c.what = 'seat:' || store || '/' || writer_group
+                              AND c.cause <> 'seed')) THEN
+        raised := greatest(held_at, epoch);
+    END IF;
+    IF raised > held_at THEN
+        UPDATE ownership_seat s SET epoch = raised
+         WHERE s.store = store AND s.writer_group = writer_group;
+        UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+         RETURNING h.last_sequence INTO STRICT sequence;
+        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause, backfilled)
+        VALUES (sequence, clock_timestamp(), 'seat:' || store || '/' || writer_group,
+                'none@' || held_at, 'none@' || raised, session_user, 'seed', true);
+    END IF;
+
+    -- The sequence past the epoch given: the next minted is above it.
+    -- Never moved back. Where it was called, its value is set again even
+    -- where the epoch given is below it, so the value is in the WAL: the
+    -- value read here can be ahead of the one a standby holds (a server
+    -- that replayed the sequence reads what was logged, up to 32 past the
+    -- last minted; a former primary following again keeps its own, lower),
+    -- and that standby, promoted, would mint at or below this head (PR CI
+    -- 49152927795). Numbers passed over stay unminted: gaps are allowed
+    -- (M2 2.3).
+    SELECT e.last_value, e.is_called INTO STRICT minted_last, called FROM ownership_epoch e;
+    IF called THEN
+        PERFORM setval('ownership_epoch', greatest(epoch, minted_last), true);
+    ELSIF epoch >= minted_last THEN
+        PERFORM setval('ownership_epoch', epoch, true);
+    END IF;
+
+    RETURN raised;
+END
+$body$);
 END
 $do$;
 

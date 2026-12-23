@@ -623,6 +623,33 @@ fn a_taker_that_read_a_dead_holders_seat_wins_across_a_seed_given_a_greater_epoc
     assert_eq!((now.0.as_deref(), now.1), (Some("lake-b_2"), taken));
 }
 
+/// M2 2.5 (DL 2026-12-23, F2): a seat no take has ever set follows its
+/// store's heads, raised by every seed given a greater epoch; one a take
+/// set, cleared by a raise of the generation since, keeps its epoch.
+#[test]
+fn a_seat_only_ever_seeded_is_raised_again_and_one_a_take_set_never_is() {
+    let (url, _store) = store_at("own_seed_cleared");
+    let mut client = client(&url);
+    for given in [3, 9] {
+        assert_eq!(seed(&mut client, "lake", 2, 0, given), Ok(given));
+    }
+    assert_eq!(seed(&mut client, "lake", 2, 1, 3), Ok(3));
+    let (_, taken) = take(&mut client, "lake", 1, 2, (None, 3), "lake-a_1").unwrap();
+    raise(&mut client, "control-timeline", None, 2).unwrap();
+    assert_eq!(
+        seed(&mut client, "lake", 2, 1, taken + 4),
+        Ok(taken),
+        "the epoch its last holder took it at"
+    );
+    let now = seat_now(&mut client, "lake", 1);
+    assert_eq!((now.0, now.1), (None, taken));
+    assert_eq!(
+        seed(&mut client, "lake", 2, 0, taken + 4),
+        Ok(taken + 4),
+        "never taken: raised"
+    );
+}
+
 /// The seed reads the sequence and sets it: no take mints between the two,
 /// or the seed would set the sequence back below that take's epoch. A seed
 /// waits for a take in flight, another store's too (they share the one

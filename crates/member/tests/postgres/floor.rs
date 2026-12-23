@@ -915,6 +915,65 @@ fn a_writer_starting_before_its_stores_seed_has_passed_waits_and_nothing_is_plac
     );
 }
 
+/// M2 4.7 step 3, 6.4, 2.5 (DL 2026-12-23, F2): a raise of the generation
+/// clears every seat and keeps its epoch, which names its last holder. A
+/// seed after it -- the next upgrade's migrate -- keeps it too, whatever
+/// epoch it is given, and that holder takes its seat again, above the epoch
+/// given. Before, the seed raised the cleared seat, and its holder's
+/// re-take was refused at every look from then on.
+#[test]
+fn a_seat_a_raise_cleared_is_its_last_holders_to_take_again_after_a_seed() {
+    let url = record_at("seed_cleared");
+    seeded(&url, "bor", 1);
+    let seat = Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let connect = {
+        let url = url.to_string();
+        move || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string())
+    };
+    let seats = Seats::through(
+        seat.clone(),
+        connect.clone(),
+        Look::at(&url, empty_floor(), "bor-0".into()).unwrap(),
+    );
+    let first = as_a_member(|| seats.take("bor-0", "a test's take"))
+        .expect("taken")
+        .token;
+    let mut client = connect().unwrap();
+    client
+        .execute(
+            "SELECT ownership_raise_generation('control-timeline', NULL, $1, $2)",
+            &[
+                &i64::from(first.generation),
+                &i64::from(first.generation + 1),
+            ],
+        )
+        .expect("the generation raised");
+    let given = first.epoch + 4;
+    meridian_changes::seat::seed(&mut client, &seat, given as i64).expect("seeded");
+    let cleared = meridian_changes::seat::now(&mut client, &seat).unwrap();
+    assert_eq!(
+        (cleared.holder, cleared.epoch),
+        (None, first.epoch),
+        "cleared, at the epoch its last holder took it at"
+    );
+    let again = as_a_member(|| seats.take_again("bor-0", "a new database timeline", 0))
+        .expect("its last holder takes it again")
+        .token;
+    assert!(
+        again.epoch > given,
+        "minted above the epoch given: {again:?}"
+    );
+    let now = meridian_changes::seat::now(&mut client, &seat).unwrap();
+    assert_eq!(
+        (now.holder.as_deref(), now.epoch, now.generation),
+        (Some("bor-0"), again.epoch, first.generation + 1)
+    );
+}
+
 /// How another member took a writer's seat while the writer's own take was
 /// in flight.
 #[derive(Clone, Copy)]
@@ -928,8 +987,8 @@ pub(super) enum TookMeanwhile {
     /// Between the writer's read and its compare-and-set, and the writer's
     /// read of the seat after the refusal fails (R4 F6 b).
     BeforeTheCompareUnread,
-    /// No other: the seed raised the seat's epoch, its holder kept, between
-    /// the writer's read and its compare-and-set (R4 F6 a).
+    /// No other: the seed ran between the writer's read and its
+    /// compare-and-set, given an epoch above the held seat's (R4 F6 a).
     SeededBeforeTheCompare,
 }
 
@@ -1082,7 +1141,21 @@ pub(super) fn deposed_at_its_start_stops_and_never_takes_the_seat_again(
         assert_eq!(
             holder.as_deref(),
             Some("street-0_1"),
-            "a seed's raise is no take: the writer waits and takes; it ended {ended:?}"
+            "a seed leaves a held seat: the writer's take wins; it ended {ended:?}"
+        );
+        let causes: Vec<String> = setup
+            .query(
+                "SELECT cause FROM ownership_change WHERE what = 'seat:street/0' \
+                 ORDER BY sequence",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(
+            causes.len() == 2 && causes.iter().all(|cause| cause != "seed"),
+            "the two takes, and no seed's raise: {causes:?}"
         );
         return;
     }
