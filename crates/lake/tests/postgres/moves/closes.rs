@@ -196,3 +196,392 @@ fn take_items_of(record: &Scratch, group: u32, holder: &str) -> meridian_changes
         ..meridian_changes::TookOver::unnamed("a next member")
     }
 }
+
+/// A range moved within one database to group 1, its let-go and its open
+/// then lost and nothing else: the row reads open at the record's close,
+/// naming the group it left.
+fn let_go_lost(tag: &str) -> (Scratch, Arc<PostgresStore>, String, Scratch) {
+    let (url, zero, dataset, record) = seated_lake(tag);
+    let mover =
+        mover(&zero, Settings::default()).through_record(opener(&record), mover_of(&record));
+    assert!(mover.begin(&dataset));
+    let ran = mover.run(&dataset, 1, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    session(&url)
+        .execute(
+            "UPDATE lake_partition SET writer_group = 0, epoch = 1 WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap();
+    (url, zero, dataset, record)
+}
+
+/// Review 2's point 7(a), as the book's test of the same name.
+#[test]
+fn a_range_the_record_places_in_another_group_is_not_raised_by_the_group_it_left() {
+    let (url, zero, dataset, record) = let_go_lost("lake_close_let_go_lost");
+    zero.places_through_record(opener(&record), Arc::new(|| None));
+    let was = range_row(&url, &dataset);
+    zero.take_over(&take_items_of(&record, 0, "lake-0-again"))
+        .expect("group 0's take raised");
+    assert_eq!(
+        range_row(&url, &dataset),
+        was,
+        "raised by the group the record moved it out of"
+    );
+}
+
+/// Case C1: the let-go alone lost, the next mover's sweep opens the range
+/// at the close for its group.
+#[test]
+fn a_range_whose_let_go_alone_was_lost_is_opened_for_its_group_by_the_sweep() {
+    let (url, zero, dataset, record) = let_go_lost("lake_close_let_go_alone");
+    mover(&zero, Settings::default())
+        .through_record(opener(&record), taken_by(&record, "lake-0-next"))
+        .finish_or_undo();
+    let row = now(&record, &dataset);
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "opened for its group, under the record's token"
+    );
+}
+
+/// The same row with the record silent: nothing raised at a take, nor at a
+/// look on a new timeline, which answers that the seat is not retaken.
+#[test]
+fn a_raise_with_the_record_silent_raises_nothing_and_is_looked_at_again() {
+    use meridian_changes::timeline::Timeline;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let component = "lake-close-test-silent";
+    let (url, _zero, dataset, record) = let_go_lost("lake_close_record_silent");
+    let store = PostgresStore::connect(&url, 4)
+        .unwrap()
+        .with_groups(Groups::new(0, 2).unwrap())
+        .retaking_as(component);
+    let silent = Arc::new(AtomicBool::new(false));
+    store.places_through_record(
+        {
+            let (open, silent) = (opener(&record), Arc::clone(&silent));
+            Arc::new(move || match silent.load(Ordering::SeqCst) {
+                true => Err("connection refused".to_string()),
+                false => open(),
+            })
+        },
+        Arc::new(|| None),
+    );
+    store
+        .take_over(&take_items_of(&record, 0, "lake-0-again"))
+        .expect("the record answers");
+    let was = range_row(&url, &dataset);
+    silent.store(true, Ordering::SeqCst);
+    let took = store.take_over(&take_items_of(&record, 0, "lake-0-third"));
+    assert!(took.is_err(), "raised, the record not read: {took:?}");
+    assert_eq!(range_row(&url, &dataset), was, "nothing raised by the take");
+    meridian_changes::seat::retake_through(component, {
+        let record = record.clone();
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let by = take_items_of(&record, 0, "lake-0-fourth");
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    store.known_by("another/00000001");
+    let look = store.follow_timeline().unwrap();
+    assert!(matches!(look, Timeline::NotRetaken(_)), "{look:?}");
+    assert_eq!(range_row(&url, &dataset), was, "nothing raised by the look");
+    silent.store(false, Ordering::SeqCst);
+    let look = store.follow_timeline().unwrap();
+    assert!(matches!(look, Timeline::Moved(_)), "{look:?}");
+    assert_eq!(
+        range_row(&url, &dataset),
+        was,
+        "raised by the group the record moved it out of"
+    );
+}
+
+/// A range of two commits moved from database 0 to group 1 in database 1,
+/// `lost` done to it between the record's switch and its open there.
+fn moved_across_then(
+    tag: &str,
+    lost: impl Fn(&str, &str, i64) + Send + Sync + 'static,
+) -> (Across, Scratch, String, i64) {
+    let a = across(tag, false);
+    let partition = a.dataset.clone();
+    a.zeros[0]
+        .record(
+            &partition,
+            vec![trade(&partition, "again", "BTC-USD", 21)],
+            3_000,
+        )
+        .unwrap();
+    let record = Scratch::ownership_record(
+        &test_database(),
+        &unique(&format!("{tag}_record")).replace(['-', ':'], "_"),
+    );
+    {
+        let mut client = session(&record);
+        for group in 0..2 {
+            client
+                .execute("SELECT ownership_seed_seat('lake', 2, $1, 1)", &[&group])
+                .unwrap();
+        }
+        meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
+        assignment::seed(&mut client, &item(&partition), 0, 0, 1).unwrap();
+    }
+    let mover = a.mover().through_record(opener(&record), mover_of(&record));
+    let (at, of) = (a.urls[1].to_string(), partition.clone());
+    points::arm(
+        "lake.switch.between",
+        &partition,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            lost(&at, &of, head_of(&at, &of));
+            Err("the target's database failed over".into())
+        }),
+    );
+    assert!(mover.begin(&partition));
+    let ran = mover.run(&partition, 1, &Asked::default());
+    points::disarm("lake.switch.between", &partition);
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "switched: {ran:?}");
+    let closed = head_of(&a.urls[0], &partition);
+    (a, record, partition, closed)
+}
+
+fn sweep(a: &Across, record: &Scratch) {
+    a.mover()
+        .through_record(opener(record), taken_by(record, "lake-0-next"))
+        .finish_or_undo();
+}
+
+fn row_gone(url: &str, partition: &str) {
+    back_at(url, partition, 0, "let-go");
+    session(url)
+        .execute(
+            "DELETE FROM lake_partition WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap();
+}
+
+/// Copied again by one sweep and opened under the record's token, with the
+/// source's digest at its close; its group writes to it.
+fn served_again(a: &Across, record: &Scratch, partition: &str, closed: i64) {
+    sweep(a, record);
+    let source = a.zeros[0].range_tip(partition).unwrap().expect("a row");
+    let target = a.zeros[1].range_tip(partition).unwrap().expect("a row");
+    assert_eq!(
+        (target.head, target.held, &target.held_digest),
+        (closed as u64, closed as u64, &source.held_digest),
+        "the source's rows, at its close"
+    );
+    let row = now(record, partition);
+    let (group, epoch, generation, state) = range_row(&a.urls[1], partition);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open")
+    );
+    assert_eq!(range_row(&a.urls[0], partition).3, "let-go");
+    let one = &a.ones[1];
+    one.places_through_record(opener(record), Arc::new(|| None));
+    one.take_over(&take_items_of(record, 1, "lake-1"))
+        .expect("group 1's take raised");
+    one.record(
+        partition,
+        vec![trade(partition, "after", "BTC-USD", 31)],
+        4_000,
+    )
+    .expect("written");
+    assert_eq!(head_of(&a.urls[1], partition), closed + 1);
+}
+
+/// Case A, the target's row gone back below the close.
+#[test]
+fn a_copy_that_lost_its_end_is_made_again_by_the_sweep_and_served() {
+    let (a, record, partition, closed) = moved_across_then("lake-again", |url, of, whole| {
+        back_at(url, of, whole - 1, "let-go")
+    });
+    served_again(&a, &record, &partition, closed);
+}
+
+/// Case A, the target with no row of it at all.
+#[test]
+fn a_copy_whose_row_was_lost_is_made_again_by_the_sweep_and_served() {
+    let (a, record, partition, closed) =
+        moved_across_then("lake-again-none", |url, of, _| row_gone(url, of));
+    served_again(&a, &record, &partition, closed);
+}
+
+/// Case B1: the source's let-go lost too, its row back open at the close
+/// under its older token.
+#[test]
+fn a_copy_is_made_again_from_a_source_whose_let_go_was_lost_too() {
+    let (a, record, partition, closed) = moved_across_then("lake-again-open", |url, of, whole| {
+        back_at(url, of, whole - 1, "let-go")
+    });
+    session(&a.urls[0])
+        .execute(
+            "UPDATE lake_partition SET writer_group = 0, state = 'open' WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap();
+    served_again(&a, &record, &partition, closed);
+}
+
+/// Case B2: the source went back below the close too. Unserved, with both
+/// sequences, each database read, and that none holds the close.
+#[test]
+fn a_close_no_database_holds_is_named_with_every_database_read() {
+    let (a, record, partition, closed) = moved_across_then("lake-nowhere", |url, of, whole| {
+        back_at(url, of, whole - 1, "let-go")
+    });
+    back_at(&a.urls[0], &partition, closed - 1, "open");
+    sweep(&a, &record);
+    let words = a.zeros[1]
+        .item_served(&partition)
+        .expect_err("held unserved");
+    both_said(&words, closed, closed - 1);
+    for said in [
+        partition.as_str(),
+        "no database holds the close",
+        "lake database 0 holds it",
+        "lake database 1 holds it",
+    ] {
+        assert!(words.contains(said), "{said} not said: {words}");
+    }
+    assert_eq!(head_of(&a.urls[1], &partition), closed - 1, "not copied");
+}
+
+/// Case C2: one database, its tail lost. Named the same.
+#[test]
+fn a_close_the_one_database_lost_is_named() {
+    let (url, zero, dataset, record, closed) =
+        moved_within_one_database_then_lost("lake_close_one_named", "open");
+    mover(&zero, Settings::default())
+        .through_record(opener(&record), taken_by(&record, "lake-0-next"))
+        .finish_or_undo();
+    let words = zero.item_served(&dataset).expect_err("held unserved");
+    both_said(&words, closed, closed - 1);
+    assert!(words.contains("no database holds the close"), "{words}");
+    assert_eq!(range_row(&url, &dataset).3, "open", "nothing written");
+}
+
+/// Two databases hold it whole and let go at the close: nothing is copied,
+/// and both are named.
+#[test]
+fn a_copy_with_two_databases_at_its_close_is_not_made_again_and_both_are_named() {
+    let (urls, zeros, dataset, record) = three_databases("lake-two-sources");
+    let mover = |holder: &str| {
+        Mover::new(
+            zeros.clone(),
+            zeros[0].groups(),
+            Settings {
+                switch: std::time::Duration::from_secs(5),
+                ..Default::default()
+            },
+            Arc::new(SystemClock),
+        )
+        .through_record(opener(&record), taken_of(&record, holder, 3))
+    };
+    let (at, of) = (urls[0].to_string(), dataset.clone());
+    points::arm(
+        "lake.switch.between",
+        &dataset,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            row_gone(&at, &of);
+            Err("the target's database failed over".into())
+        }),
+    );
+    let ran = mover("lake-0").run(&dataset, 0, &Asked::default());
+    points::disarm("lake.switch.between", &dataset);
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let source = zeros[2].range_tip(&dataset).unwrap().expect("a row");
+    zeros[1].copy_range_from(&zeros[2], &dataset, 0).unwrap();
+    zeros[1]
+        .point_moved_in(&zeros[2], &dataset, source.head, 0)
+        .unwrap();
+    mover("lake-0-next").finish_or_undo();
+    assert_eq!(
+        zeros[0].range_tip(&dataset).unwrap(),
+        None,
+        "copied from one of two"
+    );
+    let words = zeros[0].item_served(&dataset).expect_err("held unserved");
+    for said in [
+        format!("closed at sequence {}", source.head),
+        "2 other databases hold the close".to_string(),
+        "lake database 1 holds it".to_string(),
+        "lake database 2 holds it".to_string(),
+    ] {
+        assert!(words.contains(&said), "{said} not said: {words}");
+    }
+}
+
+/// A row let go past its last move's close, in the one database: written
+/// after its open, and let go by a move undone since (M2 4.2, Abort).
+fn let_go_past_its_close(tag: &str) -> (Scratch, Arc<PostgresStore>, String, Scratch, i64) {
+    let (url, zero, dataset, record) = seated_lake(tag);
+    let mover =
+        mover(&zero, Settings::default()).through_record(opener(&record), mover_of(&record));
+    assert!(mover.begin(&dataset));
+    let ran = mover.run(&dataset, 1, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let one = PostgresStore::connect(&url, 4)
+        .unwrap()
+        .with_groups(Groups::new(1, 2).unwrap());
+    one.places_through_record(opener(&record), Arc::new(|| None));
+    one.take_over(&take_items_of(&record, 1, "lake-1"))
+        .expect("group 1's take raised");
+    one.record(&dataset, vec![trade(&dataset, "r1", "BTC-USD", 11)], 2_000)
+        .expect("written");
+    let past = head_of(&url, &dataset);
+    let closed = now(&record, &dataset).closed_sequence;
+    assert!(closed.is_some_and(|closed| (closed as i64) < past));
+    session(&url)
+        .execute(
+            "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap();
+    (url, zero, dataset, record, past)
+}
+
+/// Its rows whole, it is this database's own history: opened where it let
+/// go, as the book's.
+#[test]
+fn a_range_let_go_past_its_close_opens_where_it_let_go() {
+    let (url, zero, dataset, record, past) = let_go_past_its_close("lake_close_past");
+    mover(&zero, Settings::default())
+        .through_record(opener(&record), taken_by(&record, "lake-0-next"))
+        .finish_or_undo();
+    assert_eq!(
+        (
+            head_of(&url, &dataset),
+            range_row(&url, &dataset).3.as_str()
+        ),
+        (past, "open")
+    );
+}
+
+/// Its rows not whole, it is not.
+#[test]
+fn a_range_let_go_past_its_close_with_a_row_missing_opens_nothing() {
+    let (url, zero, dataset, record, past) = let_go_past_its_close("lake_close_past_broken");
+    let mut client = session(&url);
+    client
+        .batch_execute("SET session_replication_role = replica")
+        .unwrap();
+    client
+        .execute(
+            "DELETE FROM lake_row WHERE partition = $1 AND sequence = $2",
+            &[&dataset, &past],
+        )
+        .unwrap();
+    mover(&zero, Settings::default())
+        .through_record(opener(&record), taken_by(&record, "lake-0-next"))
+        .finish_or_undo();
+    assert_eq!(range_row(&url, &dataset).3, "let-go");
+    assert!(zero.item_served(&dataset).is_err(), "held unserved");
+}

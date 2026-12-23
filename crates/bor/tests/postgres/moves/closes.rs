@@ -170,3 +170,542 @@ fn a_head_back_open_at_an_older_sequence_than_the_records_close_is_neither_opene
         "{unserved}"
     );
 }
+
+/// Group 0's store moved within one database to group 1, its let-go then
+/// lost and nothing else: the head reads open at the record's close, naming
+/// the group it left.
+fn let_go_lost(tag: &str) -> (Scratch, Arc<PostgresStore>, Scratch, String) {
+    let (url, stores, record) = seated_book(tag);
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::super::seats::act_once(stores[0].as_ref(), &account).expect("written");
+    let mover = mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    let ran = mover.run(&partition, 1, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    losing(&url)
+        .execute(
+            "UPDATE book_partition_head SET state = 'open' WHERE partition = $1",
+            &[&partition],
+        )
+        .unwrap();
+    let was = head(&url, &partition);
+    assert_eq!((was.0, was.3.as_str()), (0, "open"), "back at its source");
+    let store = Arc::new(
+        PostgresStore::connect(&url, 4)
+            .unwrap()
+            .with_groups(Groups::new(0, 2).unwrap())
+            .with_partitions(8),
+    );
+    (url, store, record, partition)
+}
+
+/// Review 2's point 7(a): a failover loses a move's let-go and nothing
+/// else, so the source's head reads open, naming the source's group, at the
+/// record's own close. The source's group takes its seat again: the record
+/// places the partition in another group, so its head is not raised (M2
+/// 4.6; 2.2), and the target's writer opens it at the close (case C1).
+#[test]
+fn a_head_the_record_places_in_another_group_is_not_raised_by_the_group_it_left() {
+    let (url, store, record, partition) = let_go_lost("bor_close_let_go_lost");
+    store.places_through_record(
+        super::super::placing::opener(&record),
+        super::super::placing::held_now(&record, 0, 2),
+    );
+    let was = head(&url, &partition);
+    let by = super::super::moved_in::take_of(&record, 0, "bor-0-again");
+    store.take_over(&by).expect("group 0's take raised");
+    assert_eq!(
+        head(&url, &partition),
+        was,
+        "raised by the group the record moved it out of"
+    );
+    let (_, opened) =
+        super::super::moved_in::open_asked_of_its_writer(&[&url], &record, &partition);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let now = head(&url, &partition);
+    assert_eq!((now.0, now.3.as_str()), (1, "open"), "its target's");
+}
+
+/// The same head with the record silent, at a take and at a look on a new
+/// timeline: nothing is raised, and the look answers that the seat is not
+/// retaken, to be looked at again (M2 4.6).
+#[test]
+fn a_raise_with_the_record_silent_raises_nothing_and_is_looked_at_again() {
+    use meridian_changes::timeline::Timeline;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let component = "bor-close-test-silent";
+    let (url, store, record, partition) = let_go_lost("bor_close_record_silent");
+    let store = Arc::into_inner(store).unwrap().retaking_as(component);
+    let silent = Arc::new(AtomicBool::new(false));
+    store.places_through_record(
+        {
+            let (open, silent) = (super::super::placing::opener(&record), Arc::clone(&silent));
+            Arc::new(move || match silent.load(Ordering::SeqCst) {
+                true => Err("connection refused".to_string()),
+                false => open(),
+            })
+        },
+        super::super::placing::held_now(&record, 0, 2),
+    );
+    store
+        .take_over(&super::super::moved_in::take_of(&record, 0, "bor-0-again"))
+        .expect("the record answers");
+    let heads = || -> Vec<(String, i64, i32)> {
+        losing(&url)
+            .query(
+                "SELECT partition, epoch, generation FROM book_partition_head ORDER BY partition",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1), row.get(2)))
+            .collect()
+    };
+    let was = heads();
+    silent.store(true, Ordering::SeqCst);
+    let by = super::super::moved_in::take_of(&record, 0, "bor-0-third");
+    let took = store.take_over(&by);
+    assert!(took.is_err(), "raised, the record not read: {took:?}");
+    assert_eq!(heads(), was, "nothing raised by the take");
+    // The seat taken again on a new timeline, and the record silent after.
+    meridian_changes::seat::retake_through(component, {
+        let record = record.to_string();
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let by = super::super::moved_in::take_of(&record, 0, "bor-0-fourth");
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    store.known_by("another/00000001");
+    let look = store.follow_timeline().unwrap();
+    assert!(matches!(look, Timeline::NotRetaken(_)), "{look:?}");
+    assert_eq!(heads(), was, "nothing raised by the look");
+    assert_eq!(head(&url, &partition).0, 0);
+    // The record answers again: the next look raises, that head left out.
+    silent.store(false, Ordering::SeqCst);
+    let look = store.follow_timeline().unwrap();
+    assert!(matches!(look, Timeline::Moved(_)), "{look:?}");
+    let left = was.iter().find(|(named, ..)| *named == partition);
+    assert_eq!(
+        heads().iter().find(|(named, ..)| *named == partition),
+        left,
+        "raised by the group the record moved it out of"
+    );
+}
+
+/// A partition written twice in database 0 and moved to group 1 in
+/// database 1, not opened there yet.
+struct MovedAcross {
+    urls: Vec<Scratch>,
+    stores: Vec<Arc<PostgresStore>>,
+    record: Scratch,
+    partition: String,
+    account: String,
+    closed: u64,
+}
+
+fn moved_across(tag: &str, databases: usize) -> MovedAcross {
+    let (urls, stores, record) = seated_databases(tag, databases);
+    for store in &stores {
+        store.link_databases(&stores);
+    }
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    for _ in 0..2 {
+        super::super::seats::act_once(stores[0].as_ref(), &account).expect("written");
+    }
+    let mover = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    let ran = mover.run(&partition, 1, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let closed = stores[0].tip(&partition).unwrap().expect("a head").head;
+    MovedAcross {
+        urls,
+        stores,
+        record,
+        partition,
+        account,
+        closed,
+    }
+}
+
+impl MovedAcross {
+    fn open_asked(&self) -> (Arc<PostgresStore>, meridian_bor::store::Result<Option<u64>>) {
+        let urls: Vec<&str> = self.urls.iter().map(|url| &**url).collect();
+        super::super::moved_in::open_asked_of_its_writer(&urls, &self.record, &self.partition)
+    }
+
+    /// Group 1's store of database 1, as its member starts it: not raised.
+    fn targets_store(&self) -> Arc<PostgresStore> {
+        let urls: Vec<&str> = self.urls.iter().map(|url| &**url).collect();
+        super::super::moved_in::members_stores(&urls, &self.record, 1).swap_remove(1)
+    }
+
+    fn sweep(&self, holder: &str) {
+        mover_over(
+            self.stores.clone(),
+            self.stores[0].groups(),
+            &self.record,
+            taken_by(&self.record, holder),
+        )
+        .finish_or_undo();
+    }
+
+    /// The accounts database `d` holds in the partition.
+    fn accounts(&self, d: usize) -> Vec<String> {
+        losing(&self.urls[d])
+            .query(
+                "SELECT account_id FROM book_account WHERE partition = $1 ORDER BY account_id",
+                &[&self.partition],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    /// Database 1's failover lost what the copy committed after its
+    /// entries: the accounts, and the head, open again and empty.
+    fn accounts_lost(&self) {
+        let mut client = losing(&self.urls[1]);
+        client
+            .execute(
+                "DELETE FROM book_account WHERE partition = $1",
+                &[&self.partition],
+            )
+            .unwrap();
+        client
+            .execute(
+                "UPDATE book_partition_head SET sequence = 0, last_digest = NULL, state = 'open'
+                  WHERE partition = $1",
+                &[&self.partition],
+            )
+            .unwrap();
+    }
+
+    /// Copied again by one sweep and opened by the target's writer: the
+    /// source's digest at the close, its accounts, and an act on one lands.
+    fn served_again(&self) {
+        let source = self.stores[0].tip(&self.partition).unwrap().expect("one");
+        self.sweep("bor-0-next");
+        let by = super::super::moved_in::take_of(&self.record, 1, "bor-1-next");
+        let urls: Vec<&str> = self.urls.iter().map(|url| &**url).collect();
+        let (store, opened) = super::super::moved_in::open_asked_once_raised(
+            &urls,
+            &self.record,
+            &self.partition,
+            &by,
+        );
+        assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+        let target = store.tip(&self.partition).unwrap().expect("a head");
+        assert_eq!(
+            (target.head, target.held, &target.head_digest),
+            (self.closed, self.closed, &source.held_digest),
+            "the source's chain, at its close"
+        );
+        assert!(self.accounts(1).contains(&self.account), "its accounts");
+        super::super::seats::act_once(store.as_ref(), &self.account).expect("written");
+    }
+}
+
+/// The CTO's case (DL 2026-12-23): the copy's entries whole in the target,
+/// the accounts committed after them lost, its head open and empty. Before,
+/// the entries alone were compared, and it opened without its accounts.
+#[test]
+fn a_target_that_lost_its_accounts_and_not_its_entries_opens_nothing() {
+    let moved = moved_across("bor_close_accounts", 2);
+    moved.accounts_lost();
+    let opened = moved.open_asked();
+    opens_nothing(&opened, &moved.partition, moved.closed, 0);
+}
+
+/// M2 4.2 step 5: a move to another group's partition is not open when its
+/// mover is done, so its source keeps the accounts, whole, until the sweep
+/// sees the target open under the row's token.
+#[test]
+fn a_moves_source_keeps_its_accounts_until_its_target_is_open() {
+    let moved = moved_across("bor_close_kept", 2);
+    assert!(
+        moved.accounts(0).contains(&moved.account),
+        "let go before its target opened"
+    );
+    moved.sweep("bor-0-next");
+    assert!(moved.accounts(0).contains(&moved.account), "not open yet");
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+}
+
+/// Case A, the target short of the close.
+#[test]
+fn a_copy_that_lost_its_end_is_made_again_by_the_sweep_and_served() {
+    let moved = moved_across("bor_close_again", 2);
+    let (left, digest) = tail_lost(&moved.urls[1], &moved.partition);
+    losing(&moved.urls[1])
+        .execute(
+            "UPDATE book_partition_head SET sequence = $2, last_digest = $3 WHERE partition = $1",
+            &[&moved.partition, &left, &digest],
+        )
+        .unwrap();
+    moved.served_again();
+}
+
+/// Case A, the target without its accounts.
+#[test]
+fn a_copy_that_lost_its_accounts_is_made_again_by_the_sweep_and_served() {
+    let moved = moved_across("bor_close_again_accounts", 2);
+    moved.accounts_lost();
+    moved.served_again();
+}
+
+/// Case B1: the source's let-go lost too, its head back open at the close
+/// under its older token.
+#[test]
+fn a_copy_is_made_again_from_a_source_whose_let_go_was_lost_too() {
+    let moved = moved_across("bor_close_again_open", 2);
+    moved.accounts_lost();
+    losing(&moved.urls[0])
+        .execute(
+            "UPDATE book_partition_head SET writer_group = 0, state = 'open' WHERE partition = $1",
+            &[&moved.partition],
+        )
+        .unwrap();
+    moved.served_again();
+    assert_eq!(head(&moved.urls[0], &moved.partition).3, "let-go");
+}
+
+/// Two databases hold it let go at the close: which is the source is not
+/// known, so nothing is copied and both are named.
+#[test]
+fn a_copy_with_two_databases_at_its_close_is_not_made_again_and_both_are_named() {
+    let moved = moved_across("bor_close_two_sources", 3);
+    moved.stores[2]
+        .copy_partition_from(&moved.stores[0], &moved.partition, 0)
+        .unwrap();
+    let source = moved.stores[0].tip(&moved.partition).unwrap().expect("one");
+    losing(&moved.urls[2])
+        .execute(
+            "INSERT INTO book_partition_head (partition, sequence, epoch, origin, writer_group,
+                                              state, last_digest)
+             VALUES ($1, $2, 0, 'a test', 1, 'let-go', $3)
+             ON CONFLICT (partition) DO UPDATE SET sequence = EXCLUDED.sequence,
+                state = EXCLUDED.state, last_digest = EXCLUDED.last_digest,
+                writer_group = EXCLUDED.writer_group",
+            &[
+                &moved.partition,
+                &(moved.closed as i64),
+                &source.head_digest,
+            ],
+        )
+        .unwrap();
+    moved.accounts_lost();
+    moved.sweep("bor-0-next");
+    assert!(moved.accounts(1).is_empty(), "copied from one of two");
+    let words = moved.stores[1]
+        .serves(&moved.partition)
+        .expect_err("held unserved");
+    for said in [
+        format!("closed at sequence {}", moved.closed),
+        "2 other databases hold the close".to_string(),
+        "book database 0".to_string(),
+        "book database 2".to_string(),
+    ] {
+        assert!(words.contains(&said), "{said} not said: {words}");
+    }
+}
+
+/// Case B2: the source went back below the close too. Unserved, with both
+/// sequences, each database read, and that none holds the close.
+#[test]
+fn a_close_no_database_holds_is_named_with_every_database_read() {
+    let moved = moved_across("bor_close_nowhere", 2);
+    moved.accounts_lost();
+    let (left, digest) = tail_lost(&moved.urls[0], &moved.partition);
+    losing(&moved.urls[0])
+        .execute(
+            "UPDATE book_partition_head
+                SET sequence = $2, last_digest = $3, writer_group = 0, state = 'open'
+              WHERE partition = $1",
+            &[&moved.partition, &left, &digest],
+        )
+        .unwrap();
+    moved.sweep("bor-0-next");
+    let words = moved.stores[1]
+        .serves(&moved.partition)
+        .expect_err("held unserved");
+    for said in [
+        moved.partition.clone(),
+        format!("closed at sequence {}", moved.closed),
+        "no database holds the close".to_string(),
+        format!("book database 0 holds it through {left}"),
+        "book database 1 holds it through 0".to_string(),
+    ] {
+        assert!(words.contains(&said), "{said} not said: {words}");
+    }
+}
+
+/// Case C2: one database, its tail lost. Named the same.
+#[test]
+fn a_close_the_one_database_lost_is_named() {
+    let (url, stores, record, partition, closed, left) =
+        moved_within_one_database_then_lost("bor_close_one_named", "open");
+    mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        taken_by(&record, "bor-0-next"),
+    )
+    .finish_or_undo();
+    let words = stores[0].serves(&partition).expect_err("held unserved");
+    for said in [
+        partition.clone(),
+        format!("closed at sequence {closed}"),
+        "no database holds the close".to_string(),
+        format!("holds it through {left}"),
+    ] {
+        assert!(words.contains(&said), "{said} not said: {words}");
+    }
+    assert_eq!(head(&url, &partition).3, "open", "nothing written");
+}
+
+/// A head let go past its last move's close: written there after the open,
+/// and let go by a move undone since (M2 4.2, Abort).
+fn let_go_past_its_close(tag: &str) -> (Scratch, Scratch, String, i64) {
+    let (url, stores, record) = seated_book(tag);
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::super::seats::act_once(stores[0].as_ref(), &account).expect("written");
+    let ran = mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    )
+    .run(&partition, 1, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let by = super::super::moved_in::take_of(&record, 1, "bor-1-next");
+    let (store, opened) =
+        super::super::moved_in::open_asked_once_raised(&[&url], &record, &partition, &by);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    super::super::seats::act_once(store.as_ref(), &account).expect("written");
+    let past = store.tip(&partition).unwrap().expect("a head").head as i64;
+    let closed = now(&record, &partition).closed_sequence;
+    assert!(closed.is_some_and(|closed| (closed as i64) < past));
+    losing(&url)
+        .execute(
+            "UPDATE book_partition_head SET state = 'let-go' WHERE partition = $1",
+            &[&partition],
+        )
+        .unwrap();
+    (url, record, partition, past)
+}
+
+/// Its chain whole from 0, it is this database's own history: opened where
+/// it let go, at no earlier sequence.
+#[test]
+fn a_head_let_go_past_its_close_opens_where_it_let_go() {
+    let (url, record, partition, past) = let_go_past_its_close("bor_close_past");
+    let (store, opened) =
+        super::super::moved_in::open_asked_of_its_writer(&[&url], &record, &partition);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let tip = store.tip(&partition).unwrap().expect("a head");
+    assert!(!tip.let_go && tip.head as i64 == past, "{tip:?}");
+}
+
+/// Its chain broken, it is not.
+#[test]
+fn a_head_let_go_past_its_close_with_a_broken_chain_opens_nothing() {
+    let (url, record, partition, _) = let_go_past_its_close("bor_close_past_broken");
+    let broken = losing(&url)
+        .execute(
+            "UPDATE book_entry SET digest = '\\x00' WHERE partition = $1
+                AND last_sequence = (SELECT min(last_sequence) FROM book_entry WHERE partition = $1)",
+            &[&partition],
+        )
+        .unwrap();
+    assert!(broken > 0);
+    let (store, opened) =
+        super::super::moved_in::open_asked_of_its_writer(&[&url], &record, &partition);
+    assert!(opened.is_err(), "{opened:?}");
+    assert!(store.serves(&partition).is_err(), "held unserved");
+    assert_eq!(head(&url, &partition).3, "let-go");
+}
+
+/// M2 3.3: between its take and its raise in a database a writer has
+/// nothing to present there, so a commit is refused with nothing written. A
+/// partition moved into its group, let go there, is not opened by that
+/// commit either: the look it brings forward raises first, and the next
+/// commit opens and writes. Before, the refused commit opened it at the
+/// take's own token, and the raise then read that as another writer's.
+#[test]
+fn a_commit_between_a_take_and_its_raise_opens_no_moved_partition() {
+    let moved = moved_across("bor_close_no_pair", 2);
+    let by = super::super::moved_in::take_of(&moved.record, 1, "bor-1-next");
+    let store = moved.targets_store();
+    store.hold_taken(&by);
+    let was = head(&moved.urls[1], &moved.partition);
+    let written = super::super::seats::act_once(store.as_ref(), &moved.account);
+    assert_eq!(
+        head(&moved.urls[1], &moved.partition),
+        was,
+        "opened by a commit with nothing to present: {written:?}"
+    );
+    let refused = written.expect_err("refused, to be asked again").to_string();
+    assert!(
+        refused.contains(meridian_changes::timeline::NOT_GOOD_HERE),
+        "{refused}"
+    );
+    super::super::seats::act_once(store.as_ref(), &moved.account).expect("raised, opened, written");
+    assert_eq!(head(&moved.urls[1], &moved.partition).3, "open");
+}
+
+/// Its own raise is its pair: the first commit after it is not refused.
+#[test]
+fn a_commit_straight_after_the_writers_own_raise_opens_and_writes() {
+    let moved = moved_across("bor_close_own_raise", 2);
+    let by = super::super::moved_in::take_of(&moved.record, 1, "bor-1-next");
+    let store = moved.targets_store();
+    store.take_over(&by).expect("raised");
+    super::super::seats::act_once(store.as_ref(), &moved.account).expect("written");
+}
+
+/// One database and no record wired: a store that takes no seat adopts its
+/// pair at its first act, and that act is not refused.
+#[test]
+fn a_store_with_no_record_and_one_database_writes_at_its_first_act() {
+    let (url, _) = isolated();
+    let store = PostgresStore::connect(&url, 2).unwrap().with_partitions(8);
+    store.make_partitions(8).unwrap();
+    super::super::seats::act_once(&store, &unique("ACC-sole")).expect("written");
+}
+
+/// A source whose accounts were let go once its target opened still says
+/// the close on its head, and is no source to copy from: the target, its
+/// copy lost by a later failover, is not served without them.
+#[test]
+fn a_source_that_let_its_accounts_go_is_not_copied_from() {
+    let moved = moved_across("bor_close_forgotten", 2);
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    let source = moved.stores[0].tip(&moved.partition).unwrap().expect("one");
+    assert_eq!((source.head, source.let_go), (moved.closed, true));
+    moved.accounts_lost();
+    moved.sweep("bor-0-next");
+    assert!(moved.accounts(1).is_empty(), "copied without its accounts");
+    assert_eq!(head(&moved.urls[1], &moved.partition).3, "open", "as lost");
+    let words = moved.stores[1]
+        .serves(&moved.partition)
+        .expect_err("held unserved");
+    assert!(words.contains("no database holds the close"), "{words}");
+}

@@ -71,11 +71,43 @@ pub(super) fn open_asked_of_its_writer(
     record: &str,
     partition: &str,
 ) -> (Arc<PostgresStore>, meridian_bor::store::Result<Option<u64>>) {
-    let open = opener(record);
-    let row = assignment::now(&mut open().unwrap(), &item(partition))
+    let row = record_row(record, partition);
+    let stores = members_stores(urls, record, row.writer_group);
+    let store = Arc::clone(&stores[row.database.expect("a database") as usize]);
+    let opened = store.open_from_record(partition);
+    (store, opened)
+}
+
+/// [`open_asked_of_its_writer`], in the order a member starts in: its take
+/// `by` of its group's seat raised in each of its databases first (M2 4.1
+/// step 2), and only then the open handed on to it.
+pub(super) fn open_asked_once_raised(
+    urls: &[&str],
+    record: &str,
+    partition: &str,
+    by: &meridian_changes::TookOver,
+) -> (Arc<PostgresStore>, meridian_bor::store::Result<Option<u64>>) {
+    let row = record_row(record, partition);
+    let stores = members_stores(urls, record, row.writer_group);
+    meridian_bor::spread::Spread::new(stores.clone(), stores[0].groups())
+        .take_over(by)
+        .expect("its take raised");
+    let store = Arc::clone(&stores[row.database.expect("a database") as usize]);
+    let opened = store.open_from_record(partition);
+    (store, opened)
+}
+
+fn record_row(record: &str, partition: &str) -> Assigned {
+    assignment::now(&mut opener(record)().unwrap(), &item(partition))
         .unwrap()
-        .expect("the record holds the partition");
-    let now = meridian_changes::seat::now(&mut open().unwrap(), &seat(row.writer_group)).unwrap();
+        .expect("the record holds the partition")
+}
+
+/// Writer group `group`'s member's stores over `urls`, each wired to
+/// `record` at the group's seat as held now.
+pub(super) fn members_stores(urls: &[&str], record: &str, group: u32) -> Vec<Arc<PostgresStore>> {
+    let open = opener(record);
+    let now = meridian_changes::seat::now(&mut open().unwrap(), &seat(group)).unwrap();
     let held = assignment::Mover {
         holder: now.holder.expect("its seat taken"),
         seat: meridian_changes::token::Token {
@@ -89,7 +121,7 @@ pub(super) fn open_asked_of_its_writer(
             let store = Arc::new(
                 PostgresStore::connect(url, 2)
                     .unwrap()
-                    .with_groups(Groups::new(row.writer_group, 2).unwrap())
+                    .with_groups(Groups::new(group, 2).unwrap())
                     .with_partitions(8),
             );
             let held = held.clone();
@@ -100,9 +132,7 @@ pub(super) fn open_asked_of_its_writer(
     for store in &stores {
         store.link_databases(&stores);
     }
-    let store = Arc::clone(&stores[row.database.expect("a database") as usize]);
-    let opened = store.open_from_record(partition);
-    (store, opened)
+    stores
 }
 
 fn item(partition: &str) -> Item {
