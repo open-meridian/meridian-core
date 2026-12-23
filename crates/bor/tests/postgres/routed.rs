@@ -883,6 +883,114 @@ async fn a_head_let_go_with_the_record_unread_is_told_to_ask_again() {
     blocking(move || drop(h));
 }
 
+/// Review b2-part2b-2 N1 (M5 5.3, 5.5): commands of one batch are each
+/// answered by their own route, never their leader's. At a head its move
+/// let go and has not switched, the routed one is held and the unrouted one
+/// answered as before, whichever leads.
+async fn answered_by_their_own_routes(tag: &str, routed_leads: bool) {
+    use meridian_changes::moves::points;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 0);
+    let accounts = accounts_in(tag, &partition, 3, &h.zero.0, h.zero.1.as_ref()).await;
+    blocking(|| {
+        let token = token_of(&h, &partition);
+        let said: Arc<std::sync::Mutex<Vec<(bool, String)>>> = Default::default();
+        points::arm("book.switch.committed", &partition, {
+            let (zero, said, url) = (h.zero.1.clone(), Arc::clone(&said), h.urls[0].to_string());
+            let (partition, accounts) = (partition.clone(), accounts.clone());
+            Arc::new(move |_| {
+                // Its lane busy with a first command, alone, waiting for the
+                // partition's lock.
+                let mut other = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+                let key = meridian_bor::postgres::partition_lock_key(&partition);
+                other
+                    .execute("SELECT pg_advisory_lock($1)", &[&key])
+                    .unwrap();
+                let first = {
+                    let (zero, account) = (zero.clone(), accounts[0].clone());
+                    std::thread::spawn(move || acted(&zero, &account))
+                };
+                until("the lane's first command waits for the lock", || {
+                    let waits = "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+                                  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                                  AND ((classid::bigint << 32) | objid::bigint) = $1";
+                    other.query_opt(waits, &[&key]).unwrap().is_some()
+                });
+                let (lane, at) = (zero.database(0).clone(), partition.clone());
+                // The next batch, in this order; each caller's hold is over
+                // by the time it runs, so none is tried again after it.
+                let mut next = Vec::new();
+                for (n, routed) in [routed_leads, !routed_leads].into_iter().enumerate() {
+                    let (zero, partition) = (zero.clone(), partition.clone());
+                    let account = accounts[n + 1].clone();
+                    let asked = std::thread::spawn(move || {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(1);
+                        meridian_bus::read_after::within_deadline(Some(deadline), || match routed {
+                            true => asked_of(&zero, "g0", (&partition, &account), token),
+                            false => acted(&zero, &account),
+                        })
+                    });
+                    next.push((routed, asked));
+                    until("it waits in the lane", || lane.waiting(&at) == n + 1);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                other
+                    .execute("SELECT pg_advisory_unlock($1)", &[&key])
+                    .unwrap();
+                let _ = first.join().unwrap();
+                for (routed, asked) in next {
+                    let refused = asked.join().unwrap().unwrap_err();
+                    said.lock().unwrap().push((routed, refused));
+                }
+                Ok(())
+            })
+        });
+        let (ended, _) = moved_in::moved_counting_opens(&h, &partition, 1);
+        points::disarm("book.switch.committed", &partition);
+        assert!(
+            matches!(ended, meridian_bor::partition_moves::Ended::Moved(..)),
+            "{ended:?}"
+        );
+        let said = said.lock().unwrap();
+        assert_eq!(said.len(), 2, "{said:?}");
+        for (routed, refused) in said.iter() {
+            if *routed {
+                hold_ended(refused);
+            } else {
+                assert!(
+                    refused.contains("is writer group 1's to write"),
+                    "{refused}"
+                );
+                assert_eq!(meridian_bus::refusal_retry_after(refused), None);
+            }
+        }
+    });
+    blocking(move || drop(h));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_command_in_an_unrouted_leaders_batch_is_held() {
+    answered_by_their_own_routes("ACC-2B-FOLLOWS", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_unrouted_command_in_a_routed_leaders_batch_is_answered_as_before() {
+    answered_by_their_own_routes("ACC-2B-LEADS", true).await;
+}
+
+/// Waits for `done`, at most ten seconds.
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let began = std::time::Instant::now();
+    while !done() {
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(10),
+            "{what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// The writer whose group's seat another member took: a command routed at
 /// the new token is "not the owner", one routed at its own is refused at
 /// the head as fenced, and both carry its token and the owner's.

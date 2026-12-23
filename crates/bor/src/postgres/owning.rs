@@ -4,8 +4,9 @@ use meridian_bus::routing::asked;
 use meridian_changes::assignment::Assigned;
 use meridian_changes::owning::{facts, finds, Finds};
 
-use super::PostgresStore;
-use crate::store::{Result, StoreError};
+use super::{again, PostgresStore, Unbatched};
+use crate::group_commit::Pending;
+use crate::store::{Acted, Result, StoreError};
 
 /// What a routed command's source answers of a partition its move has let
 /// go and not switched yet (M5 5.3, 5.5).
@@ -13,6 +14,26 @@ pub(super) fn moving_away(partition: &str) -> StoreError {
     StoreError::Held(format!(
         "partition {partition} is moving to another writer: ask again in a moment"
     ))
+}
+
+/// A batch refused whole at a head let go here, each of its commands
+/// answered by its own route (M5 5.3): the routed ones `held`, where
+/// [`PostgresStore::holds_routed`] said it, the rest that refusal.
+pub(super) fn each_by_its_route(
+    batch: &[Pending],
+    held: Option<StoreError>,
+    tried: std::result::Result<Vec<Result<Acted>>, Unbatched>,
+) -> std::result::Result<Vec<Result<Acted>>, Unbatched> {
+    match (tried, held) {
+        (Err(Unbatched::Whole(refused)), Some(held)) => Ok(batch
+            .iter()
+            .map(|pending| match pending.command.routed {
+                true => Err(again(&held)),
+                false => Err(again(&refused)),
+            })
+            .collect()),
+        (tried, _) => tried,
+    }
 }
 
 /// "Not the owner" with its facts, in this store's own words.
@@ -118,11 +139,29 @@ impl PostgresStore {
         })
     }
 
-    /// Whether a command, its partition's head let go here, was routed to an
-    /// owner value and `row` still names this writer until the switch: held
-    /// then, whatever group the head names (M5 5.3).
-    pub(super) fn holds_routed(&self, partition: &str, row: &Assigned) -> Result<bool> {
-        Ok(asked::now().is_some() && self.moving_from_here(partition, row)?)
+    /// What the commands of `batch` routed to an owner value are answered,
+    /// its partition's head let go here, while `row` still names this writer
+    /// until the switch: held, whatever group the head names (M5 5.3), or
+    /// asked again where its seat is not read. None where the row does not,
+    /// or none was routed. Refuses the batch itself where every one was.
+    pub(super) fn holds_routed(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        batch: &[Pending],
+    ) -> std::result::Result<Option<StoreError>, Unbatched> {
+        if !batch.iter().any(|pending| pending.command.routed) {
+            return Ok(None);
+        }
+        let held = match self.moving_from_here(partition, row) {
+            Ok(false) => return Ok(None),
+            Ok(true) => moving_away(partition),
+            Err(unread) => unread,
+        };
+        match batch.iter().all(|pending| pending.command.routed) {
+            true => Err(Unbatched::Whole(held)),
+            false => Ok(Some(held)),
+        }
     }
 
     /// The facts of `failed`, a routed command's refusal about ownership,

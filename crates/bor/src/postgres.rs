@@ -2730,7 +2730,8 @@ impl PostgresStore {
     ) -> std::result::Result<Vec<Result<Acted>>, Unbatched> {
         let whole = |failed: postgres::Error| Unbatched::Whole(unavailable(failed));
         let mut conn = self.conn().map_err(Unbatched::Whole)?;
-        transaction::write_ending(
+        let mut routed_held = None;
+        let tried = transaction::write_ending(
             &mut conn,
             whole,
             |tx| {
@@ -2831,12 +2832,10 @@ impl PostgresStore {
                                 partition: partition.to_string(),
                                 group: row.writer_group,
                             }));
-                        } else if let_go
-                            && self
-                                .holds_routed(partition, &row)
-                                .map_err(Unbatched::Whole)?
-                        {
-                            return Err(Unbatched::Whole(owning::moving_away(partition)));
+                        } else if let_go {
+                            // What its routed commands are answered; the
+                            // rest are left to the head, as before.
+                            routed_held = self.holds_routed(partition, &row, batch)?;
                         }
                     }
                 }
@@ -3047,7 +3046,8 @@ impl PostgresStore {
                 commit.commit().map_err(whole)?;
                 Ok(outcomes)
             },
-        )
+        );
+        owning::each_by_its_route(batch, routed_held, tried)
     }
 
     /// One command of a batch, in its transaction: its outcome, or the
@@ -3445,6 +3445,7 @@ impl PostgresStore {
             caller: caller.clone(),
             shard: shard.cloned(),
             nowhere_else: false,
+            routed: meridian_bus::routing::asked::now().is_some(),
         };
         // An account never placed, with several partitions: placed by its
         // owner label first, never by its ID instead (step 3d; ruled

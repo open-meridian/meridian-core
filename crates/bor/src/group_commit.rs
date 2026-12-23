@@ -53,6 +53,10 @@ pub struct Command {
     /// Q1): with no row where it is acted on either, it is in that
     /// partition, and its act makes its row there.
     pub nowhere_else: bool,
+    /// Its request was addressed to an owner value (M5 5.3), read on its
+    /// caller's own thread: a batch's leader answers it by its route, never
+    /// by the leader's.
+    pub routed: bool,
 }
 
 /// What the leader asks a waiting caller.
@@ -305,6 +309,7 @@ mod tests {
             caller: crate::store::Caller::book(),
             shard: None,
             nowhere_else: false,
+            routed: false,
         }
     }
 
