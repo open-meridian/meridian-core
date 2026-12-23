@@ -10106,6 +10106,94 @@ def handed_on_counts():
     return counts
 
 
+# The lake's control group's sweep, as lake-bin runs it (main.rs, "At start
+# and each minute after"): the pause after each sweep ends; and the chart's
+# moves.switchSeconds (values.yaml; meridian_changes::moves::Settings: "the
+# gate's and the switch's bound each").
+SWEEP_EVERY_S = 60
+SWITCH_SECONDS = 30
+
+
+def sweep_moves_within(in_turn):
+    """How long the lake's sweep may take to have moved a range to its group
+    by a raised count, from both groups' writers ready, `in_turn` the open
+    ranges it takes up to and with that one. Derived from the product, not
+    measured (lake's partition_moves.rs):
+    - what it waits for: the sweep runs as group 0's writer starts and
+      SWEEP_EVERY_S after each sweep ends, and leaves a range whose target
+      group's writer has not taken over (`target_ready`) to its next. So the
+      sweep that moves it begins within one pause of that takeover;
+    - the move's own bounds: it takes the ranges one at a time, in name
+      order (`rebalance`), each move's gate and its switch bounded by
+      moves.switchSeconds apiece (`warm_and_switch`).
+    A move the sweep's first try aborted is not in it: its next try is a
+    pause later, and the class says so."""
+    return SWEEP_EVERY_S + 2 * SWITCH_SECONDS * max(1, in_turn)
+
+
+def lake_names_open(said, group):
+    """Whether a lake range's row, read as `writer_group|state`, names
+    `group` and is open. A row that names none is not its group's yet: the
+    rendezvous owner is never read into it here (`lake_owner` does)."""
+    named, _, state = said.partition("|")
+    return named == str(group) and state == "open"
+
+
+def lake_moved_by_the_count(s, dataset, group=1):
+    """The lake's sweep has `dataset` at writer group `group`, its own by
+    the count, before the class reads it (PR 253: the range is named by the
+    ownership record's row at the raise -- group 0 where an upgrade at one
+    group seeded it, as in ha-2 -- and group 0's sweep then moves it under a
+    minted token, M2 4.3 step 6). Where the record named `group` at the
+    raise, as in tolerant, nothing moves and this passes at its first read.
+    Its limit is `sweep_moves_within`'s, its own: no other wait is longer
+    for it."""
+    said = [""]
+
+    def moved():
+        said[0] = psql("select coalesce(writer_group::text, '') || '|' || state from lake_partition "
+                       f"where dataset = '{dataset}'")
+        return lake_names_open(said[0], group)
+    try:
+        in_turn = psql(f"select count(*) from lake_partition where closed_at is null and dataset <= '{dataset}'")
+    except SystemExit:
+        in_turn = ""
+    within = sweep_moves_within(int(in_turn) if in_turn.isdigit() else 1)
+    began = time.time()
+    there = happens(moved, within)
+    s.check(there, f"writer groups: the lake's sweep has {dataset} open at writer group {group}, its own by the "
+            f"count, before it is read (its row: {said[0] or 'none'}; {round(time.time() - began)} s of {within})")
+    return there
+
+
+def lake_one_token(lake_one, recorded):
+    """The token group 1 holds a range under (M2 2.3: `greatest` of the
+    item's assignment epoch and its group's seat epoch): the greater of
+    group 1's own epoch and the epoch the record's assignment row holds for
+    the range where that row names group 1 (`recorded`, empty where it does
+    not, or the database holds no record). None where group 1 has none."""
+    if not lake_one.isdigit():
+        return None
+    return max(int(lake_one), int(recorded)) if recorded.isdigit() else int(lake_one)
+
+
+def lake_one_holds(said):
+    """Whether `lake_groups`' read shows group 1 holding the driver's
+    dataset: its row names writer group 1, at exactly `lake_one_token`'s
+    epoch -- group 1's own where nothing moved it and after a takeover past
+    a move, the move's minted token until then (M2 2.3: "a group's items may
+    carry different epochs") -- and control stands under another."""
+    lake_one, control, drive, _, _, named, recorded = said
+    token = lake_one_token(lake_one, recorded)
+    return token is not None and named == "1" and drive == str(token) and control != lake_one
+
+
+def lake_one_settled(said):
+    """`lake_one_holds`, and rows of the dataset committed since at that
+    same epoch, more than none."""
+    return lake_one_holds(said) and said[4].isdigit() and int(said[4]) > 0
+
+
 def writer_groups(s):
     """The lake and the book at two writer groups (step 3d, stage G; the
     resilience spec's sections 6.1, 6.3 and 6.7), last, under the driver's
@@ -10113,7 +10201,8 @@ def writer_groups(s):
     as `meridian upgrade-deployment --set` sets them; each group's writer
     serving; the driver's prices and orders acknowledged again and kept; the
     driver's dataset (`drive-data:drive`, group 1's) and its accounts' P0
-    (group 1's) written by group 1, under group 1's own epoch, the flood's
+    (group 1's) written by group 1, under its token for each (group 1's own
+    epoch, or a move's minted token above it), the flood's
     dataset (group 0's) and each store's `control` under group 0's; the
     lake's assignment recorded in its control partition; and writes handed
     to their owners on the internal topics, as the broker counts them."""
@@ -10133,6 +10222,9 @@ def writer_groups(s):
     groups_ok = happens(lambda: all(any(ready(p) for p in pods(c)) for c in
                                     ("lake", "lake-group-1", "bor", "bor-group-1")), 300)
     s.check(groups_ok, "writer groups: each store's group 0 and group 1 writer ready")
+    # The driver's dataset at group 1 before "since" begins: where the record
+    # named it group 0 at the raise, group 0's sweep moves it there.
+    lake_moved_by_the_count(s, "drive-data:drive")
     since_ms = int(time.time() * 1000)
     writing = happens(lambda: all(sum(1 for at in driver_acked().get(kind, {}).values() if at > since_ms) >= 20
                                   for kind in ("price", "order")), 300, every=3)
@@ -10146,6 +10238,16 @@ def writer_groups(s):
     # under, and three reads apart straddled that takeover's commit (PR CI
     # 43684440785: "group 1 19, the dataset 20, control 19", 0 rows under
     # 19, six seconds after the roll's third timeline).
+    # A range a move gave group 1 stands under the move's token, above group
+    # 1's own, until group 1 next takes over (M2 2.3): the record's row for
+    # it is read in the same statement -- the record's tables and the lake's
+    # first database's are one database's here, before the class that adds
+    # a second -- so no read of the three straddles a takeover or a move.
+    recorded = "null::bigint"
+    if psql("select to_regclass('ownership_assignment') is not null") == "t":
+        recorded = ("(select epoch from ownership_assignment where store = 'lake' "
+                    "and item = 'drive-data:drive' and writer_group = 1)")
+
     def lake_groups():
         own = "(select epoch from lake_writer_group where writer_group = 1)"
         said = psql(
@@ -10154,25 +10256,26 @@ def writer_groups(s):
             "coalesce((select epoch from lake_partition where dataset = 'drive-data:drive')::text, ''), "
             "coalesce((select epoch from lake_partition where dataset = 'drive-flood:drive')::text, ''), "
             "(select count(*) from lake_row where dataset = 'drive-data:drive' "
-            f"and recorded_at_ns >= {since_ns} and epoch = {own})")
-        return (said.strip().split("|") + [""] * 5)[:5]
-
-    def lake_settled(said):
-        lake_one, control, drive, _, by_one = said
-        return bool(lake_one) and drive == lake_one and control != lake_one and by_one.isdigit() and int(by_one) > 0
+            f"and recorded_at_ns >= {since_ns} and epoch = greatest({own}, {recorded})), "
+            "coalesce((select writer_group from lake_partition where dataset = 'drive-data:drive')::text, ''), "
+            f"coalesce({recorded}::text, '')")
+        return (said.strip().split("|") + [""] * 7)[:7]
 
     # The read that settled is the one checked, never a read after it: a
     # new timeline between the two raised every epoch again (PR CI
     # 43810170103: the book's P0 settled, then read under its next epoch,
     # 0 entries, after the database's timeline moved at 05:54:20).
-    lake_one, control, drive, flood, by_one = settled_read(lake_groups, lake_settled, 60)
-    s.check(lake_one and drive == lake_one and control != lake_one,
-            f"writer groups: the lake's group 1 owns drive-data:drive under its own epoch "
-            f"(group 1 {lake_one or 'none'}, the dataset {drive}, control {control})")
+    said = settled_read(lake_groups, lake_one_settled, 60)
+    lake_one, control, drive, flood, by_one, named, recorded_at = said
+    s.check(lake_one_holds(said),
+            f"writer groups: the lake's group 1 owns drive-data:drive under its token for it "
+            f"(group 1 {lake_one or 'none'}, the record's row for group 1 {recorded_at or 'none'}; the dataset "
+            f"{drive or 'none'}, named group {named or 'none'}; control {control})")
     s.check(flood == control, f"writer groups: the lake's group 0 keeps drive-flood:drive under control's epoch "
             f"({flood} and {control})")
     s.check(by_one.isdigit() and int(by_one) > 0,
-            f"writer groups: the driver's prices committed by the lake's group 1 since ({by_one} rows)")
+            f"writer groups: the driver's prices committed by the lake's group 1 since, at that epoch "
+            f"({by_one} rows)")
     owners = psql("select count(*) from lake_control_change where kind = 'meridian.v1.PartitionOwner'").strip()
     s.check(owners.isdigit() and int(owners) > 0,
             f"writer groups: the lake's datasets' groups recorded in its control partition ({owners} records)")
