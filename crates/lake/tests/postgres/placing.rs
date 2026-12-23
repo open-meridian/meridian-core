@@ -450,16 +450,11 @@ fn a_dataset_whose_head_was_not_made_under_its_placing_is_placed_again_at_its_ne
     );
 }
 
-/// DL 2026-12-22, "three follow-ups to the split ruling", 1 (test 3): two
-/// databases, a dataset of group 1's held in database 0 and split there, its
-/// children's rows in the record and its own gone, as a seed after the split
-/// leaves them. A member of group 1, whose home is database 1, that has read
-/// none of its ranges is asked to write it: no head is made in database 1
-/// and the write is refused to be asked again; asked again, it is recorded
-/// in a child. Before, the record placed the dataset again and its whole
-/// range was begun in database 1, beside its open ranges.
-#[test]
-fn a_dataset_split_in_another_database_is_not_begun_again_by_a_member_that_never_read_it() {
+/// Two databases, a dataset of group 1's held in database 0 and split there,
+/// its children's rows in the record and its own gone, as a seed after the
+/// split leaves them; and a member of group 1, whose home is database 1,
+/// that has read none of its ranges.
+fn split_elsewhere() -> (Vec<Scratch>, meridian_lake::spread::Spread, String, Scratch) {
     clocked();
     let urls = two_databases();
     let dataset = owned_by(1, "again");
@@ -515,23 +510,21 @@ fn a_dataset_split_in_another_database_is_not_begun_again_by_a_member_that_never
             }),
         );
     }
-    let asked = || {
-        meridian_bus::read_after::within_deadline(
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(20)),
-            || one.record(&dataset, vec![trade(&dataset, "s1", "BTC-USD", 20)], 2_000),
-        )
-    };
-    match asked() {
-        Err(StoreError::Unavailable(words)) => assert!(
-            words.contains("was split") && words.contains("ask again"),
-            "{words}"
-        ),
-        other => panic!("a split dataset is begun again: {other:?}"),
-    }
-    assert_eq!(head_row(&urls[1], &dataset), None, "no head in database 1");
-    assert_eq!(held(&record, &dataset), None, "no row of it again");
-    asked().expect("recorded in a range of it, asked again");
-    assert_eq!(head_row(&urls[1], &dataset), None, "none after it either");
+    (urls, one, dataset, record)
+}
+
+/// The dataset's second row, asked of `write` within a write's deadline.
+fn asked_second<T>(dataset: &str, write: impl FnOnce(Vec<Observation>) -> T) -> T {
+    meridian_bus::read_after::within_deadline(
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(20)),
+        || write(vec![trade(dataset, "s1", "BTC-USD", 20)]),
+    )
+}
+
+/// The second row held once, in a child in database 0, and nothing of the
+/// dataset begun in database 1.
+fn held_in_a_child(urls: &[Scratch], dataset: &str) {
+    assert_eq!(head_row(&urls[1], dataset), None, "no head in database 1");
     let heads: i64 = postgres::Client::connect(&urls[0], postgres::NoTls)
         .unwrap()
         .query_one(
@@ -544,4 +537,42 @@ fn a_dataset_split_in_another_database_is_not_begun_again_by_a_member_that_never
         heads, 1,
         "one child holds the second row, past the parent's"
     );
+}
+
+/// DL 2026-12-22, "three follow-ups to the split ruling", 1 (test 3): the
+/// dataset asked of its owner's home, database 1, itself: no head is made
+/// there and the write is refused to be asked again; asked again of the
+/// member, it is recorded in a child. Before, the record placed the dataset
+/// again and its whole range was begun in database 1, beside its open
+/// ranges.
+#[test]
+fn a_dataset_split_in_another_database_is_not_begun_again_by_a_member_that_never_read_it() {
+    let (urls, one, dataset, record) = split_elsewhere();
+    match asked_second(&dataset, |rows| {
+        one.database(1).record(&dataset, rows, 2_000)
+    }) {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains("was split") && words.contains("ask again"),
+            "{words}"
+        ),
+        other => panic!("a split dataset is begun again: {other:?}"),
+    }
+    assert_eq!(head_row(&urls[1], &dataset), None, "no head in database 1");
+    assert_eq!(held(&record, &dataset), None, "no row of it again");
+    asked_second(&dataset, |rows| one.record(&dataset, rows, 2_000))
+        .expect("recorded in a range of it, asked again");
+    held_in_a_child(&urls, &dataset);
+}
+
+/// The same, asked of the member: its look at every database finds the
+/// dataset's closed head in database 0 and the write goes there, to the
+/// range that holds it, refused once at no database (DL 2026-12-22, rows PR
+/// 1b session 3's traces, ruling 1(a)).
+#[test]
+fn a_dataset_split_in_another_database_is_written_there_by_a_member_that_never_read_it() {
+    let (urls, one, dataset, record) = split_elsewhere();
+    asked_second(&dataset, |rows| one.record(&dataset, rows, 2_000))
+        .expect("recorded in a range of it");
+    held_in_a_child(&urls, &dataset);
+    assert_eq!(held(&record, &dataset), None, "no row of it again");
 }

@@ -714,6 +714,13 @@ impl Fence {
         self.placed().get(item).copied()
     }
 
+    /// Hold `database` as the one the record names for `item` (A11), beside
+    /// the items the take answered: one placed in the record since, by this
+    /// writer. Its token is the seat's, as every item's not in the take is.
+    pub fn place(&self, item: &str, database: u32) {
+        self.placed().insert(item.to_string(), database);
+    }
+
     /// Find `item` by its heads from here: a move between databases let it
     /// go where the take named it (step 3d's pointer, until a move's switch
     /// updates the record: rows part 4). Whether one was named.

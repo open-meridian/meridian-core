@@ -121,6 +121,13 @@ impl PostgresStore {
         self.placed.lock().expect("placed poisoned").remove(dataset);
     }
 
+    /// The database the record names for `item`, as this writer's take, or
+    /// what it placed or learnt since, answered it
+    /// ([`meridian_changes::Fence::placed_in`]).
+    pub fn placed_in(&self, item: &str) -> Option<u32> {
+        self.fence.placed_in(item)
+    }
+
     /// `item`'s token learnt from the record's row for it, where this
     /// writer finds its head held above the token it holds for it (M2 2.3:
     /// a token per item, from the record; 4.2 step 5; 7.1: the refreshed
@@ -201,10 +208,10 @@ impl PostgresStore {
     }
 
     /// The `children` of `parent`'s split held as it is: named to its group
-    /// `named` (section 6.1), and at the token learnt for it where that is
-    /// above the seat's, which each child's head was made at: the record
-    /// answers the same token for a child once it holds the split, so none
-    /// is asked for.
+    /// `named` (section 6.1), in its database, and at the token learnt for it
+    /// where that is above the seat's, which each child's head was made at:
+    /// the record answers the same for a child once it holds the split, so
+    /// none is asked for.
     pub(super) fn held_as_their_parent(
         &self,
         parent: &str,
@@ -212,11 +219,13 @@ impl PostgresStore {
         named: Option<u32>,
     ) {
         let token = self.fence.token_of(parent);
+        let database = self.fence.placed_in(parent);
         for child in children {
             self.groups.assign(child, named);
             if token > self.fence.token() {
-                let database = self.fence.placed_in(parent);
                 self.fence.learn(child, token, database);
+            } else if let Some(database) = database {
+                self.fence.place(child, database);
             }
         }
     }
@@ -355,6 +364,10 @@ impl PostgresStore {
                 partition: dataset.to_string(),
                 group: assigned.writer_group,
             });
+        }
+        // Routed there from now on ([`crate::spread::Spread::of`]).
+        if let (Some(database), None) = (assigned.database, assigned.moving_to) {
+            self.fence.place(dataset, database);
         }
         if assigned.database != Some(self.database) || assigned.moving_to.is_some() {
             return Err(StoreError::Unavailable(format!(

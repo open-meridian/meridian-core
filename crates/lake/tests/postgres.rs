@@ -8160,7 +8160,7 @@ fn a_read_follows_a_range_past_a_stale_view_of_its_owner() {
     // The reader's one look at the writer groups, and a read by it.
     reader.read_owners_again().unwrap();
     assert_eq!(keys(&reader), ["l0", "l1"]);
-    assert_eq!(reader.of(&lower), 0);
+    assert_eq!(reader.of(&lower).unwrap(), 0);
     let mover = Mover::new(
         zeros.clone(),
         zeros[0].groups(),
@@ -8191,7 +8191,7 @@ fn a_read_follows_a_range_past_a_stale_view_of_its_owner() {
     );
     // For that read alone: a read writes no view of the owners (the review
     // of 2026-11-23, finding 3).
-    assert_eq!(reader.of(&lower), 0);
+    assert_eq!(reader.of(&lower).unwrap(), 0);
 }
 
 /// Both writer groups' members over two databases, each with its own view
@@ -16770,6 +16770,9 @@ fn months_made_before_a_write_ahead_batch_wait_as_long_as_it_does() {
         "{done:?}"
     );
 }
+
+#[path = "postgres/begun.rs"]
+mod begun;
 
 #[path = "postgres/conformance.rs"]
 mod conformance;

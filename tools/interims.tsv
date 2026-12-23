@@ -72,6 +72,7 @@ v32	crates/lake/src/service.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/spread.rs	a read where no ownership record is wired -- a writer with no Lease takes no seat, and a reader is wired none -- is routed by every database's rows and refused, never read again, until every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1) and the record alone routes it
 v32	crates/lake/src/spread.rs	a stop-gap for a view of the owners read on a timer, where no ownership record is wired; gone when every member is wired the record (DL 2026-12-20, CTO batch 2026-12-20b, P1)
 v32	crates/lake/src/spread.rs	closed-day re-checks and quality assessments go to the database of their dataset, not of the row's range, and a move copies neither, so a split child range moved to another database reads its rows with the old flag, until v32 item 2's stage 2 copies each to every database holding a range of its dataset, through `reconcile`
+v32	crates/lake/src/spread.rs	every lake database is asked for a dataset's head before it is begun, and an item the ownership record does not name is refused while one is silent, until a missing row in the record proves the dataset begun nowhere (DL 2026-12-22, rows PR 1b session 3's traces, ruling 1)
 v32	crates/lake/src/tests/shards.rs	deleted with the reply-inbox check.
 v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path.

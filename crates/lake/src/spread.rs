@@ -49,6 +49,11 @@ pub struct Spread {
     /// read there from then on, as only a move takes it away -- to another
     /// group, so another owner (step 3d; ruled 2026-11-14).
     settled: std::sync::Mutex<std::collections::BTreeSet<(String, u32)>>,
+    /// Each dataset a read found begun in no database, by owner: its
+    /// owner's home answers its reads, empty, until it begins it
+    /// ([`Self::follow_owners`]). A read's alone: a write begins a dataset
+    /// only from a look of its own ([`Self::of`]).
+    nowhere: std::sync::Mutex<std::collections::BTreeSet<(String, u32)>>,
     /// The take's databases that did not answer its raise (M2 E3): their
     /// datasets unserved, each raised again when a write is refused for one.
     unraised: meridian_changes::databases::Unraised,
@@ -249,6 +254,7 @@ impl Spread {
             stores,
             groups,
             settled: Default::default(),
+            nowhere: Default::default(),
             unraised: Default::default(),
             owners: Default::default(),
         }
@@ -337,8 +343,9 @@ impl Spread {
     /// The database each of `rows` of `dataset` is written in: its range's
     /// head's, for a range this member's group writes; this member's own
     /// for another group's, which its store hands on. One for every row
-    /// where the dataset's ranges are in one database.
-    fn write_dbs(&self, dataset: &str, rows: &[Observation]) -> Vec<u32> {
+    /// where the dataset's ranges are in one database. Refused where one of
+    /// them cannot be told ([`Self::of`]).
+    fn write_dbs(&self, dataset: &str, rows: &[Observation]) -> Result<Vec<u32>> {
         let mine = self.groups.mine();
         let own = meridian_changes::databases::of_group(mine, self.count());
         let leaves = crate::range::leaves(&self.groups.ranges_of(dataset));
@@ -354,21 +361,23 @@ impl Spread {
             .into_iter()
             .map(|range| {
                 let d = if self.groups.owner_by(&range, dataset) == mine {
-                    self.of(&range)
+                    self.of(&range)?
                 } else {
                     own
                 };
-                (range, d)
+                Ok((range, d))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let distinct: std::collections::BTreeSet<u32> = dbs.values().copied().collect();
         if distinct.len() <= 1 {
-            return vec![distinct.first().copied().unwrap_or(own); rows.len()];
+            return Ok(vec![distinct.first().copied().unwrap_or(own); rows.len()]);
         }
-        crate::service::ranges_of_rows(self.groups, self, dataset, rows)
-            .into_iter()
-            .map(|range| dbs.get(&range).copied().unwrap_or(own))
-            .collect()
+        Ok(
+            crate::service::ranges_of_rows(self.groups, self, dataset, rows)
+                .into_iter()
+                .map(|range| dbs.get(&range).copied().unwrap_or(own))
+                .collect(),
+        )
     }
 
     /// `parts` of `dataset` written where each row's range's head is, by
@@ -402,7 +411,13 @@ impl Spread {
             }
             let mut by_db: BTreeMap<u32, Vec<(usize, Vec<Observation>)>> = BTreeMap::new();
             for (at, rows) in pending.drain(..) {
-                let dbs = self.write_dbs(dataset, &rows);
+                let dbs = match self.write_dbs(dataset, &rows) {
+                    Ok(dbs) => dbs,
+                    Err(untold) => {
+                        answers[at] = Some(Err(untold));
+                        continue;
+                    }
+                };
                 let mut split: BTreeMap<u32, Vec<Observation>> = BTreeMap::new();
                 for (row, d) in rows.into_iter().zip(dbs) {
                     split.entry(d).or_default().push(row);
@@ -502,12 +517,25 @@ impl Spread {
     /// The database holding `partition`'s head (a dataset or one of its
     /// ranges; `control` is database 0's; step 3d, ruled 2026-11-14): among
     /// the databases whose open row of it names its owner, the one furthest
-    /// on, its owner's home where two stand level -- a move home switched
-    /// -- or none has begun it. Once there, it is there until its owner
-    /// changes.
-    pub fn of(&self, partition: &str) -> u32 {
+    /// on, its owner's home where two stand level -- a move home switched.
+    /// Once home, it is there until its owner changes.
+    ///
+    /// - **The record's database first** (M2 2.2, A11), for an item of this
+    ///   member's group whose row it has read: where its head is open there,
+    ///   or it has none yet, no other database is asked, as the book's
+    ///   routing asks none. A head let go there is a move this member has
+    ///   not read, and is followed by the heads.
+    /// - **Begun nowhere only where every database said so**, in this look:
+    ///   then its owner's home, and nothing is settled by it. One that did
+    ///   not answer may hold the head, and is never one that holds none
+    ///   (section 5 rule 8; DL 2026-12-22, "rows PR 1b session 3's traces",
+    ///   ruling 1): refused, to be asked again, naming the item and that
+    ///   database. A row that is not written -- let go, closed by a split,
+    ///   or another group's -- is a head too: its database refuses the write
+    ///   by what the row says, and the item is not begun beside it.
+    pub fn of(&self, partition: &str) -> Result<u32> {
         if partition == meridian_changes::CONTROL {
-            return 0;
+            return Ok(0);
         }
         let dataset = crate::range::dataset_of(partition);
         let owner = self.groups.owner_by(partition, dataset);
@@ -520,42 +548,67 @@ impl Spread {
                 .expect("settled poisoned")
                 .contains(&key)
         {
-            return home;
+            return Ok(home);
         }
         let count = self.groups.count();
-        let mut best = (0u64, home);
-        for (d, store) in self.stores.iter().enumerate() {
-            let Ok(Some(tip)) = store.range_tip(partition) else {
-                continue;
-            };
-            // A row a move let go is where it let go, never where it is
-            // written (the review's C3).
-            if tip.let_go {
-                continue;
-            }
+        let looked = |d: u32| {
+            self.database(d)
+                .range_tip(partition)
+                .map_err(|failed| match failed {
+                    StoreError::Unavailable(words) => StoreError::Unavailable(format!(
+                        "where {partition} is written cannot be told: lake database {d}, which \
+                         may hold its head, did not answer ({words}): ask again"
+                    )),
+                    other => other,
+                })
+        };
+        let written = |tip: &crate::postgres::RangeTip| {
             let named = tip
                 .writer_group
                 .filter(|group| *group < count)
                 .unwrap_or_else(|| meridian_changes::groups::owner(dataset, count));
-            if named == owner && !tip.closed && tip.head > best.0 {
-                best = (tip.head, d as u32);
+            named == owner && !tip.closed && !tip.let_go
+        };
+        let settled = |d: u32| {
+            if d == home {
+                self.settled
+                    .lock()
+                    .expect("settled poisoned")
+                    .insert(key.clone());
+            }
+            Ok(d)
+        };
+        if let Some(named) = self
+            .own()
+            .placed_in(partition)
+            .filter(|named| *named < self.count() && owner == self.groups.mine())
+        {
+            match looked(named)? {
+                Some(tip) if written(&tip) => return settled(named),
+                Some(_) => {}
+                None => return Ok(named),
             }
         }
-        if best.1 != home
-            && self
-                .database(home)
-                .range_tip(partition)
-                .ok()
-                .flatten()
-                .map(|tip| tip.head)
-                == Some(best.0)
-        {
-            best.1 = home;
+        // INTERIM(v32): every lake database is asked for a dataset's head before it is begun, and an item the ownership record does not name is refused while one is silent, until a missing row in the record proves the dataset begun nowhere (DL 2026-12-22, rows PR 1b session 3's traces, ruling 1)
+        let mut tips = Vec::new();
+        for d in 0..self.count() {
+            if let Some(tip) = looked(d)? {
+                tips.push((d, tip));
+            }
         }
-        if best.1 == home {
-            self.settled.lock().expect("settled poisoned").insert(key);
+        // The furthest on, home where two stand level.
+        let furthest = |among: &mut dyn Iterator<Item = &(u32, crate::postgres::RangeTip)>| {
+            among
+                .max_by_key(|(d, tip)| (tip.head, *d == home))
+                .map(|(d, _)| *d)
+        };
+        if let Some(d) = furthest(&mut tips.iter().filter(|(_, tip)| written(tip))) {
+            return settled(d);
         }
-        best.1
+        if tips.iter().any(|(d, _)| *d == home) {
+            return Ok(home);
+        }
+        Ok(furthest(&mut tips.iter()).unwrap_or(home))
     }
 
     /// The databases a read of `dataset` asks first: its owner's home and
@@ -596,9 +649,8 @@ impl Spread {
     ///   of 2026-11-23 of this routing, finding 1).
     /// - **A dataset no database has begun** is its home's to answer,
     ///   empty: asked of every other once, none holding a row of it, the
-    ///   member keeps that as a write's routing does ([`Self::of`]), and
-    ///   asks its home alone until its home begins it or its owner
-    ///   changes. Main answered so once it had looked (the same review,
+    ///   member keeps that for its reads, and asks its home alone until
+    ///   its home begins it or its owner changes. Main answered so once it had looked (the same review,
     ///   finding 6).
     /// - **Every other's for 1 s at most** only where a home holds a
     ///   move's pointer of a range none of them holds: each holding a
@@ -651,13 +703,13 @@ impl Spread {
                     .is_none_or(|at| *at < row.head)
         });
         // Begun nowhere when every database was last asked: its home's
-        // answer is the read's, as a write's routing has it (`of`).
+        // answer is the read's.
         let key = (dataset.to_string(), self.groups.owner_by(dataset, dataset));
         let nowhere = rows.is_empty()
             && self
-                .settled
+                .nowhere
                 .lock()
-                .expect("settled poisoned")
+                .expect("nowhere poisoned")
                 .contains(&key);
         if (!begun && !nowhere) || astray {
             let others: Vec<u32> = (0..self.count())
@@ -677,7 +729,7 @@ impl Spread {
             }
         }
         if rows.is_empty() {
-            self.settled.lock().expect("settled poisoned").insert(key);
+            self.nowhere.lock().expect("nowhere poisoned").insert(key);
         }
         Ok(databases)
     }
@@ -914,8 +966,8 @@ impl Spread {
         answer
     }
 
-    fn holding(&self, partition: &str) -> &Arc<PostgresStore> {
-        self.database(self.of(partition))
+    fn holding(&self, partition: &str) -> Result<&Arc<PostgresStore>> {
+        Ok(self.database(self.of(partition)?))
     }
 
     /// Database 0's own writes: refused on a member whose group writes
@@ -981,7 +1033,7 @@ impl Spread {
         }
         let amendments = self.home().closed_day_amendments()?;
         for chunk in amendments.chunks(RECONCILE_PAGE) {
-            for (d, part) in self.by_database(chunk, |a| &a.dataset) {
+            for (d, part) in self.by_database(chunk, |a| &a.dataset)? {
                 if d != 0 {
                     repaired[d as usize].amendments += self.database(d).copy_amendments(&part)?;
                 }
@@ -989,7 +1041,7 @@ impl Spread {
         }
         let assessments = self.home().assessments()?;
         for chunk in assessments.chunks(RECONCILE_PAGE) {
-            for (d, part) in self.by_database(chunk, |a| &a.dataset) {
+            for (d, part) in self.by_database(chunk, |a| &a.dataset)? {
                 if d != 0 {
                     repaired[d as usize].assessments += self.database(d).copy_assessments(&part)?;
                 }
@@ -1037,14 +1089,43 @@ impl Spread {
         &self,
         items: &[T],
         dataset: impl Fn(&T) -> &String,
-    ) -> BTreeMap<u32, Vec<T>> {
+    ) -> Result<BTreeMap<u32, Vec<T>>> {
         let mut out: BTreeMap<u32, Vec<T>> = BTreeMap::new();
         for item in items {
-            out.entry(self.of(dataset(item)))
+            out.entry(self.of(dataset(item))?)
                 .or_default()
                 .push(item.clone());
         }
-        out
+        Ok(out)
+    }
+
+    /// `items`, recorded in database 0, copied by `copy` into each one's
+    /// dataset's own database. One not copied is said, as `what`, and the
+    /// next reconcile copies it: one whose database cannot be told keeps no
+    /// other from its own.
+    fn copied_out<T: Clone>(
+        &self,
+        items: &[T],
+        dataset: impl Fn(&T) -> &String,
+        what: &str,
+        copy: impl Fn(&PostgresStore, &[T]) -> Result<u64>,
+    ) {
+        let mut told: BTreeMap<u32, Vec<T>> = BTreeMap::new();
+        for item in items {
+            match self.of(dataset(item)) {
+                Ok(d) => told.entry(d).or_default().push(item.clone()),
+                Err(failed) => {
+                    tracing::warn!(dataset = dataset(item), %failed, "{what} were not copied into their dataset's lake database; the next reconcile copies them")
+                }
+            }
+        }
+        for (d, part) in told {
+            if d != 0 {
+                if let Err(failed) = copy(self.database(d), &part) {
+                    tracing::warn!(database = d, %failed, "{what} were not copied into a lake database; the next reconcile copies them");
+                }
+            }
+        }
     }
 
     /// A read's rows from each run's database in turn, merged in the order
@@ -1372,7 +1453,15 @@ impl Store for Spread {
         let mut here_shards = Vec::new();
         for (at, (dataset, rows)) in std::mem::take(&mut batch.parts).into_iter().enumerate() {
             let shard = shard_at(&shards, at).cloned();
-            if self.write_dbs(&dataset, &rows).iter().all(|d| *d == own) {
+            let dbs = match self.write_dbs(&dataset, &rows) {
+                Ok(dbs) => dbs,
+                // Refused alone, as a part whose database is silent is.
+                Err(untold) => {
+                    answers[at] = Some(Err(untold));
+                    continue;
+                }
+            };
+            if dbs.iter().all(|d| *d == own) {
                 places.push(at);
                 here.push((dataset, rows));
                 here_shards.push(shard);
@@ -1561,7 +1650,9 @@ impl Store for Spread {
     ) -> Result<Vec<Observation>> {
         let mut by: BTreeMap<u32, Vec<(String, u64, u32)>> = BTreeMap::new();
         for place in places {
-            by.entry(self.of(&place.0)).or_default().push(place.clone());
+            by.entry(self.of(&place.0)?)
+                .or_default()
+                .push(place.clone());
         }
         if by.len() <= 1 {
             let d = by.keys().next().copied().unwrap_or(0);
@@ -1623,7 +1714,7 @@ impl Store for Spread {
     }
 
     fn lowest_kept(&self, dataset: &str) -> Result<Option<u64>> {
-        self.holding(dataset).lowest_kept(dataset)
+        self.holding(dataset)?.lowest_kept(dataset)
     }
 
     fn set_priority(
@@ -1733,7 +1824,7 @@ impl Store for Spread {
     }
 
     fn dated_range(&self, dataset: &str) -> Result<Option<(String, String)>> {
-        self.holding(dataset).dated_range(dataset)
+        self.holding(dataset)?.dated_range(dataset)
     }
 
     fn dated_on(
@@ -1762,13 +1853,12 @@ impl Store for Spread {
         // Recorded and logged in database 0, its outbox; copied into each
         // row's own database.
         self.home_writes()?.amend_closed_day(amendments)?;
-        for (d, part) in self.by_database(amendments, |a| &a.dataset) {
-            if d != 0 {
-                if let Err(failed) = self.database(d).copy_amendments(&part) {
-                    tracing::warn!(database = d, %failed, "closed-day re-checks were not copied into a lake database; the next reconcile copies them");
-                }
-            }
-        }
+        self.copied_out(
+            amendments,
+            |a| &a.dataset,
+            "closed-day re-checks",
+            |store, part| store.copy_amendments(part),
+        );
         Ok(())
     }
 
@@ -1873,13 +1963,12 @@ impl Store for Spread {
 
     fn assess(&self, assessments: &[Assessment]) -> Result<()> {
         self.home_writes()?.assess(assessments)?;
-        for (d, part) in self.by_database(assessments, |a| &a.dataset) {
-            if d != 0 {
-                if let Err(failed) = self.database(d).copy_assessments(&part) {
-                    tracing::warn!(database = d, %failed, "assessments were not copied into a lake database; the next reconcile copies them");
-                }
-            }
-        }
+        self.copied_out(
+            assessments,
+            |a| &a.dataset,
+            "assessments",
+            |store, part| store.copy_assessments(part),
+        );
         Ok(())
     }
 
@@ -1982,6 +2071,7 @@ impl Store for Spread {
         most_bytes: usize,
     ) -> std::result::Result<ReadChangesReply, ReadError> {
         self.holding(partition)
+            .map_err(|failed| ReadError::Unavailable(failed.to_string()))?
             .read_changes(partition, after, most_bytes)
     }
 }
