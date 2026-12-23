@@ -348,31 +348,31 @@ fn a_silent_control_database_refuses_a_new_dataset_naming_it() {
     write(&silent, &begun, "b1").expect("a begun dataset written as ever");
 }
 
-/// L9 (CTO condition 6, last case): a one-group lake places nothing in the
-/// record, wired or not: its new dataset is begun as before.
+/// A one-group lake wired no record begins a new dataset as before. Wired
+/// one that does not answer, it begins none, refused to be asked again (M2
+/// 6.1; DL 2026-12-22, rows PR 1b session 3's traces, ruling 1(b), which
+/// L9's last case gave way to), and what it had begun is written on.
 #[test]
-fn a_one_group_lake_begins_a_new_dataset_as_before_placing_nothing() {
+fn a_one_group_lake_begins_a_new_dataset_with_no_record_wired_and_none_where_it_is_silent() {
     let (url, store) = isolated("place_one");
-    let record = Scratch::ownership_record(
-        &test_database(),
-        &unique("place_one_record").replace(['-', ':'], "_"),
-    );
-    store.places_through_record(
-        opener(&record),
-        Arc::new(|| {
-            Some(assignment::Mover {
-                holder: "lake-0".into(),
-                seat: Token {
-                    generation: 1,
-                    epoch: 1,
-                },
-            })
-        }),
-    );
     let dataset = unique("coinbase-1:one");
     write(&store, &dataset, "o0").expect("begun as before");
     assert!(head_row(&url, &dataset).is_some());
-    assert_eq!(held(&record, &dataset), None, "nothing placed");
+    store.places_through_record(
+        Arc::new(|| -> Result<postgres::Client, String> { Err("connection refused".to_string()) }),
+        Arc::new(|| None),
+    );
+    let new = unique("coinbase-1:two");
+    match write(&store, &new, "n0") {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains(&format!("dataset {new} cannot be begun"))
+                && words.contains(CONTROL_SILENT),
+            "{words}"
+        ),
+        other => panic!("refused naming the dataset and the silence: {other:?}"),
+    }
+    assert_eq!(head_row(&url, &new), None, "nothing begun");
+    write(&store, &dataset, "o1").expect("a begun dataset written as ever");
 }
 
 /// R3 F3 (M2 3.3 N1, the token the record answered for that act; liveness):

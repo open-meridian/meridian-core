@@ -7,8 +7,8 @@
 //! generation the insert answered (3.3, N1) by the write's own
 //! transaction: a crash between the two is finished by the next write,
 //! which finds the row naming its group. No lake transaction is held
-//! across the record's calls (pooler-safe). With one writer group, nothing
-//! is placed here.
+//! across the record's calls (pooler-safe). With one writer group it is
+//! placed the same way (2.1, 6.1; DL 2026-12-22, ruling 1(b)).
 
 use std::sync::Arc;
 
@@ -33,8 +33,7 @@ impl PostgresStore {
     /// Each new dataset this writer is asked to write placed first in the
     /// ownership record `open` makes sessions on, under this writer's seat
     /// as `seated` answers it at each ask (M2 10.7; L9), and each range it
-    /// splits split there ([`super::split`]). Set once; with one writer
-    /// group, nothing is placed.
+    /// splits split there ([`super::split`]). Set once.
     pub fn places_through_record(&self, open: Arc<OpenRecord>, seated: Arc<Seated>) {
         let _ = self.placing.set(Placing { open, seated });
     }
@@ -54,9 +53,6 @@ impl PostgresStore {
             return Ok(());
         };
         self.finish_owed_splits(datasets);
-        if !self.groups.several() {
-            return Ok(());
-        }
         for dataset in datasets {
             if self
                 .placed
@@ -91,15 +87,11 @@ impl PostgresStore {
     /// The token a dataset with no head here was placed under, where the
     /// writer places through the record: its head is made at its
     /// generation, epoch 0 (N1), and raised by the commit's compare. None
-    /// where nothing is placed here: one writer group, no record, or a
-    /// split's child. A child's head is made by its split beside its
+    /// where nothing is placed here: no record, or a split's child. A child's head is made by its split beside its
     /// parent's, under the parent's token, and its row in the record by that
     /// split too ([`super::split`]): it is never placed here.
     pub(super) fn placed_at(&self, partition: &str) -> Result<Option<Token>> {
-        if self.placing.get().is_none()
-            || !self.groups.several()
-            || crate::range::dataset_of(partition) != partition
-        {
+        if self.placing.get().is_none() || crate::range::dataset_of(partition) != partition {
             return Ok(None);
         }
         let mut placed = self.placed.lock().expect("placed poisoned");

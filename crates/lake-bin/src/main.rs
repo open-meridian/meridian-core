@@ -459,11 +459,11 @@ fn run() -> Result<(), String> {
                 Ok(())
             })?;
         }
-        // Where this writer takes a seat in the ownership record: with
-        // several groups, each new dataset it is asked to write is placed
-        // there first, under its own seat, only its own group's, over the
-        // record's count (M2 10.7; DL 2026-12-20, L9); and at any count, a
-        // range it splits is split there (DL 2026-12-22).
+        // Where this writer takes a seat in the ownership record: each new
+        // dataset it is asked to write is placed there first, under its own
+        // seat, only its own group's, over the record's count (M2 10.7; DL
+        // 2026-12-20, L9), and a range it splits is split there, with one
+        // writer group too (DL 2026-12-22).
         if let Some((open, seated)) = holding.mover() {
             for store in &every_database {
                 store.places_through_record(Arc::clone(&open), Arc::clone(&seated));

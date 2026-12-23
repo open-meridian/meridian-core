@@ -89,7 +89,8 @@ pub(crate) fn owed_above(
 impl PostgresStore {
     /// `partition`'s row in the record, read before its split; none where
     /// there is nothing to record: no record wired, or a lake of one writer
-    /// group whose dataset was begun since the seed, which places none.
+    /// group whose dataset a release that placed none there began since the
+    /// seed.
     /// Refused, nothing split, where the record holds no row of it, or one
     /// under a move or naming another group or database; to be asked again
     /// where the record does not answer, or still owes the split that made

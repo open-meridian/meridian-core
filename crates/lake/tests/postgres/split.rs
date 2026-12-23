@@ -636,12 +636,54 @@ fn one_group(tag: &str, seeds: bool) -> (Scratch, Arc<PostgresStore>, String, Sc
     (url, store, dataset, record)
 }
 
-/// Follow-ups 2, its first: with one writer group, a dataset begun after
-/// the seed has no row in the record, so its split records nothing, and is
-/// made.
+/// Ruling 1(b) of rows PR 1b session 3's traces (DL 2026-12-22; M2 2.1,
+/// 6.1, 10.7): with one writer group too, a dataset begun after the seed is
+/// placed in the record by its writer, its head made under the token it was
+/// placed under, its row and head at one token; written on; and its split
+/// is split there. Before, it was given no row, so at two groups nothing
+/// but every database's own answer said where it was begun.
+#[test]
+fn a_one_group_lakes_new_dataset_is_placed_in_the_record_and_split_there() {
+    let (url, store, dataset, record) = one_group("onenew", false);
+    assert_eq!(
+        names(&record, &dataset),
+        std::slice::from_ref(&dataset),
+        "no row of it"
+    );
+    let row = now(&record, &dataset);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (0, Some(0), None)
+    );
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, state.as_str(), generation as u32, epoch as u64),
+        (0, "open", row.token.generation, row.token.epoch)
+    );
+    store
+        .record(&dataset, vec![trade(&dataset, "g1", "BTC-USD", 20)], 2_000)
+        .expect("written on");
+    let children = store
+        .split_partition(&dataset, "tests", "one group", 2_500)
+        .expect("split")
+        .children;
+    assert_eq!(names(&record, &dataset), children);
+    store
+        .record(&dataset, vec![trade(&dataset, "g2", "BTC-USD", 30)], 3_000)
+        .expect("written on in its ranges");
+}
+
+/// Follow-ups 2, its first: with one writer group, a dataset begun after the
+/// seed by a writer that placed none -- a release before this one's -- has
+/// no row in the record, so its split records nothing, and is made.
 #[test]
 fn a_one_group_lake_splits_a_dataset_the_record_never_held_and_records_nothing() {
-    let (_url, store, dataset, record) = one_group("onenew", false);
+    let (url, store, _, record) = one_group("onenever", false);
+    let dataset = unique("coinbase-1:onenever");
+    PostgresStore::connect(&url, 2)
+        .unwrap()
+        .record(&dataset, vec![trade(&dataset, "g0", "BTC-USD", 10)], 1_000)
+        .unwrap();
     store
         .split_partition(&dataset, "tests", "one group", 1_500)
         .expect("split as before");
@@ -650,6 +692,33 @@ fn a_one_group_lake_splits_a_dataset_the_record_never_held_and_records_nothing()
     store
         .record(&dataset, vec![trade(&dataset, "g1", "BTC-USD", 20)], 2_000)
         .expect("written on");
+}
+
+/// The same writer started again: its new dataset is one its take answers,
+/// and is written on, its head at the control partition's epoch as each of
+/// a one-group lake's is.
+#[test]
+fn a_one_group_lakes_new_dataset_is_written_on_by_the_writer_started_again() {
+    let (url, store, dataset, record) = one_group("oneagain", false);
+    drop(store);
+    let again = Arc::new(PostgresStore::connect(&url, 4).unwrap());
+    let held = Held::default();
+    wired(&again, opener(&record), &held);
+    taken_over(&again, &record, (0, 1), "lake-0_a2", Some(&held));
+    again
+        .record(&dataset, vec![trade(&dataset, "g1", "BTC-USD", 20)], 2_000)
+        .expect("written on");
+    let control: i64 = postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT epoch FROM lake_change_head WHERE partition = 'control'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let row = now(&record, &dataset);
+    assert_eq!(range_row(&url, &dataset).1, control);
+    assert_eq!(row.token.epoch as i64, control);
 }
 
 /// Follow-ups 2, its second and third: with one writer group, a dataset the
