@@ -39,7 +39,7 @@ use meridian_domain::v1::{
 };
 use prost::Message;
 
-use crate::postgres::{Head, PostgresStore, Switched, Switching};
+use crate::postgres::{Head, PostgresStore, Switched, Switching, Tip};
 use crate::store::{Result, Store, StoreError};
 
 /// The act's topic (W6.39; approved 2026-11-09).
@@ -675,6 +675,8 @@ impl Mover {
     /// older token naming another group, its let-go alone lost. Nothing
     /// where it is open.
     fn owed(&self, partition: &str, row: &Assigned, head: Option<&Head>) -> Result<()> {
+        meridian_changes::moves::points::reached("book.owed.listed", partition)
+            .map_err(StoreError::Unavailable)?;
         let here = row.database.unwrap_or(0) as usize;
         let Some(head) = head else {
             return match row.closed_sequence {
@@ -837,7 +839,8 @@ impl Mover {
     /// `partition`'s head let go in the database its `row` names, opened
     /// again there from that database's own chain under the row's token,
     /// named its group (4.2, Abort: the source's head reopened under A's
-    /// unchanged token). Refused as fenced where the head is held at a
+    /// unchanged token). One its writer opened since it was listed is left
+    /// as it is, and never held. Refused as fenced where the head is held at a
     /// token above the row's.
     fn reopen(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = row.database.unwrap_or(0) as usize;
@@ -846,14 +849,27 @@ impl Mover {
                 "the record names database {here} for {partition}, which this book does not reach"
             ))
         })?;
+        let open = |tip: &Option<Tip>| tip.as_ref().is_some_and(|tip| !tip.let_go);
+        let tip = source.tip(partition)?;
+        if open(&tip) {
+            return Ok(());
+        }
         // Unserved until it opens again (M2 4.2, Abort).
         source.hold_moving(partition);
-        let holds = source.tip(partition)?.map_or(0, |tip| tip.head);
+        let holds = tip.map_or(0, |tip| tip.head);
         if let Some(words) = row.short_of_close(partition, &source.named_here(), holds) {
             source.hold_one(partition, words.clone());
             return Err(StoreError::Unavailable(words));
         }
-        let epoch = source.reopen_let_go(partition, row.writer_group, row.token)?;
+        let epoch = match source.reopen_let_go(partition, row.writer_group, row.token) {
+            Ok(epoch) => epoch,
+            // Opened by its writer between the read and the hold.
+            Err(_) if open(&source.tip(partition)?) => {
+                source.serve([partition]);
+                return Ok(());
+            }
+            Err(failed) => return Err(failed),
+        };
         source.serve([partition]);
         self.groups.assign(partition, Some(row.writer_group));
         tracing::info!(

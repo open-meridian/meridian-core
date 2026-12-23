@@ -9,6 +9,8 @@ use super::*;
 mod forgets;
 #[path = "closes/lower.rs"]
 mod lower;
+#[path = "closes/reopens.rs"]
+mod reopens;
 #[path = "closes/unheld.rs"]
 mod unheld;
 
