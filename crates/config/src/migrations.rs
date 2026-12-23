@@ -305,6 +305,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0045_ownership_map.sql"),
         then: None,
     },
+    Migration {
+        version: 46,
+        name: "entitlements_by_instance",
+        sql: include_str!("../migrations/0046_entitlements_by_instance.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account
