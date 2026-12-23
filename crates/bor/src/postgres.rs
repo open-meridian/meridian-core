@@ -2639,11 +2639,11 @@ impl PostgresStore {
                 // head (M2 3.3): on another than the one this writer's token
                 // was made good on, nothing here is decided from it.
                 let identity: String = held.get(6);
+                // None made good here yet -- between a take and its raise --
+                // is refused the same: a head let go is not opened either.
                 let (_, good_on) = self.fence.presented(partition);
-                if good_on.is_some() {
-                    self.good_here(tx, good_on.as_deref(), &identity)
-                        .map_err(Unbatched::Whole)?;
-                }
+                self.good_here(tx, good_on.as_deref(), &identity)
+                    .map_err(Unbatched::Whole)?;
                 // A head let go here, or held above this writer's token for
                 // it: the record's row decides, where the record is wired
                 // (M2 4.2 step 5; 7.1: the refreshed map is the learn; DL
