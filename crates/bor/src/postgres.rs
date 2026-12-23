@@ -2510,55 +2510,73 @@ impl PostgresStore {
             },
             tried => tried,
         };
-        let outcomes = match tried.map_err(Unbatched::settled) {
-            Ok(outcomes) => outcomes,
-            Err(Unbatched::Broken(failed)) if batch.len() > 1 => {
-                tracing::warn!(
-                    partition,
-                    commands = batch.len(),
-                    %failed,
-                    "a batch's transaction failed: each of its commands is tried alone"
-                );
-                batch
-                    .iter()
-                    .map(|pending| {
-                        match self
-                            .try_batch(partition, std::slice::from_ref(pending), decider)
-                            .map_err(Unbatched::settled)
-                        {
-                            Ok(mut alone) => alone.pop().unwrap_or_else(|| Err(again(&failed))),
-                            Err(unbatched) => Err(unbatched.refusal()),
-                        }
-                    })
-                    .collect()
-            }
-            Err(unbatched) => {
-                let failed = unbatched.refusal();
-                return batch.iter().map(|_| Err(again(&failed))).collect();
-            }
-        };
-        // Its commits told in their order, the batch's whole page at once.
+        // Each outcome with the epoch its transaction committed under: the
+        // head row's, as its commit read it under the row's lock, carried
+        // out with the batch (M2 3.3; 7.1 I1). What its entries say in the
+        // store, so what its changes are told under: never the seat's, read
+        // after the commit, which a partition moved into this group is held
+        // above (2.3).
+        let (epochs, outcomes): (Vec<u64>, Vec<Result<Acted>>) =
+            match tried.map_err(Unbatched::settled) {
+                Ok((epoch, outcomes)) => (vec![epoch; outcomes.len()], outcomes),
+                Err(Unbatched::Broken(failed)) if batch.len() > 1 => {
+                    tracing::warn!(
+                        partition,
+                        commands = batch.len(),
+                        %failed,
+                        "a batch's transaction failed: each of its commands is tried alone"
+                    );
+                    batch
+                        .iter()
+                        .map(|pending| {
+                            match self
+                                .try_batch(partition, std::slice::from_ref(pending), decider)
+                                .map_err(Unbatched::settled)
+                            {
+                                Ok((epoch, mut alone)) => {
+                                    (epoch, alone.pop().unwrap_or_else(|| Err(again(&failed))))
+                                }
+                                Err(unbatched) => (0, Err(unbatched.refusal())),
+                            }
+                        })
+                        .unzip()
+                }
+                Err(unbatched) => {
+                    let failed = unbatched.refusal();
+                    return batch.iter().map(|_| Err(again(&failed))).collect();
+                }
+            };
+        // Its commits told in their order, the batch's whole page at once:
+        // a page for each run of them committed under one epoch (commands
+        // tried alone each have their own transaction).
         if let Some(observer) = self.committed.lock().expect("observer poisoned").as_ref() {
-            let committed: Vec<&Decided> = outcomes
-                .iter()
-                .filter_map(|outcome| match outcome {
-                    Ok(Acted::Committed(decided)) => Some(decided.as_ref()),
-                    _ => None,
-                })
-                .collect();
-            if !committed.is_empty() {
-                observer(self.fence.epoch(), &committed);
+            let mut run: Vec<&Decided> = Vec::new();
+            let mut under = 0;
+            for (outcome, epoch) in outcomes.iter().zip(&epochs) {
+                if let Ok(Acted::Committed(decided)) = outcome {
+                    if !run.is_empty() && *epoch != under {
+                        observer(under, &run);
+                        run.clear();
+                    }
+                    under = *epoch;
+                    run.push(decided.as_ref());
+                }
+            }
+            if !run.is_empty() {
+                observer(under, &run);
             }
         }
         outcomes
     }
 
+    /// Answers, with the outcomes, the epoch the batch's entries were
+    /// committed under: the head row's, read under its lock.
     fn try_batch(
         &self,
         partition: &str,
         batch: &[Pending],
         decider: &mut Decider<'_, '_>,
-    ) -> std::result::Result<Vec<Result<Acted>>, Unbatched> {
+    ) -> std::result::Result<(u64, Vec<Result<Acted>>), Unbatched> {
         let whole = |failed: postgres::Error| Unbatched::Whole(unavailable(failed));
         let mut conn = self.conn().map_err(Unbatched::Whole)?;
         transaction::write_ending(
@@ -2878,7 +2896,7 @@ impl PostgresStore {
             )
             .map_err(|failed| Unbatched::Broken(unavailable(failed)))?;
                 }
-                Ok(outcomes)
+                Ok((epoch, outcomes))
             },
             // The batch's COMMIT, its outcome its own: what C2a maps (the
             // record-store spec's 3.5, "the sync helper maps a COMMIT error to

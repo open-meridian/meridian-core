@@ -1087,7 +1087,7 @@ impl PostgresStore {
     pub fn head_taken(&self, partition: &str) -> Result<u64> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            let head = self.head(tx, partition)?;
+            let (head, _) = self.head(tx, partition)?;
             tx.undo();
             Ok(head)
         })
@@ -1101,7 +1101,13 @@ impl PostgresStore {
     /// holds the dataset's lock ([`lock_dataset`]), which its writes and its
     /// splits take, so its ranges stand still while a batch places its rows
     /// (step 3d).
-    fn head(&self, tx: &mut Transaction<'_>, dataset: &str) -> Result<u64> {
+    ///
+    /// Answers the head and the epoch of the token it was admitted under,
+    /// as the compare answered it under the row's lock (M2 3.3; 7.1 I1):
+    /// the epoch the batch's rows are stamped with and its changes are told
+    /// under. Never the seat's read apart: a range moved into this group is
+    /// held above it, at its move's token (2.3).
+    fn head(&self, tx: &mut Transaction<'_>, dataset: &str) -> Result<(u64, u64)> {
         self.owned(dataset)?;
         self.epoch_now()?;
         let held = |tx: &mut Transaction<'_>| {
@@ -1217,7 +1223,7 @@ impl PostgresStore {
         if row.get::<_, &str>(5) == meridian_changes::moves::LET_GO {
             return Err(self.let_go_held(dataset));
         }
-        self.compared(
+        let (_, admitted) = self.compared(
             tx,
             (row.get(4), row.get(1)),
             "UPDATE lake_partition SET epoch = $2, generation = $3 WHERE dataset = $1",
@@ -1230,7 +1236,7 @@ impl PostgresStore {
                 "range {dataset} was split; its rows go to its children: ask again"
             )));
         }
-        Ok(row.get::<_, i64>(0) as u64)
+        Ok((row.get::<_, i64>(0) as u64, admitted.max(0) as u64))
     }
 
     /// Each gap's state kept, one row a change (W10.14; decisions/031).
@@ -2789,8 +2795,7 @@ impl PostgresStore {
             self.refuse_not_ours(dataset, &states, &mut by_range, &mut answered);
         }
         for (partition, parts) in by_range {
-            let mut head = self.head(tx, &partition)?;
-            let epoch = self.fence.epoch();
+            let (mut head, epoch) = self.head(tx, &partition)?;
             let lineage = lineage(tx, &partition)?;
             let previous = previous_of_each(
                 tx,
@@ -2829,6 +2834,7 @@ impl PostgresStore {
             for (at, part) in places.into_iter().zip(done) {
                 if let Ok(answer) = &mut answered[at] {
                     answer.joined(dataset, part, &partition);
+                    answer.committed_under(&partition, epoch);
                 }
             }
         }
@@ -4438,8 +4444,7 @@ impl Store for PostgresStore {
             }
             let mut answer = Recorded::default();
             for (partition, rows) in by_range {
-                let mut head = self.head(tx, &partition)?;
-                let epoch = self.fence.epoch();
+                let (mut head, epoch) = self.head(tx, &partition)?;
                 let first = head + 1;
                 let done = number(rows, &mut head, now_ns, |_| None, |_| 0);
                 if !done.rows.is_empty() {
@@ -4465,6 +4470,7 @@ impl Store for PostgresStore {
                 }
                 Self::move_head(tx, &partition, head, 0)?;
                 answer.joined(dataset, done, &partition);
+                answer.committed_under(&partition, epoch);
             }
             Ok(answer)
         })
