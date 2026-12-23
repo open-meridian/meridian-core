@@ -665,8 +665,13 @@ impl Mover {
             here.hold_one(partition, words.clone());
             return Err(StoreError::Unavailable(words));
         }
-        // Unserved until it opens (M2 4.2 step 5).
+        // Unserved until it opens (M2 4.2 step 5), and not opened short of
+        // its source's close: named with both sequences.
         here.hold_moving(partition);
+        if let Some(words) = row.short_of_close(partition, &here.named_here(), tip.head) {
+            here.hold_one(partition, words.clone());
+            return Err(StoreError::Unavailable(words));
+        }
         let group = row.writer_group;
         let source = match tip.writer_group {
             Some(named) if named != group && Arc::ptr_eq(self.database_of(named), here) => {

@@ -6059,6 +6059,14 @@ fn raise(
             &[],
         )?
         .get(0);
+    // An open row behind the sequence its range's last move closed at: a
+    // failover lost the end of what was compared before the record named it
+    // here. Not raised, so never served short (M2 4.2 step 5; 4.6);
+    // `hold_short` names it.
+    let short = |dataset: &str, state: &str, head: i64| {
+        state != meridian_changes::moves::LET_GO
+            && by.short_of_close(dataset, "", head.max(0) as u64).is_some()
+    };
     let owned: Vec<(String, meridian_changes::token::Token)> = tx
         .query(
             "SELECT dataset, writer_group, epoch, generation, state, head FROM lake_partition
@@ -6067,16 +6075,7 @@ fn raise(
         )?
         .iter()
         .filter(|row| owned_in_row(groups, row))
-        // An open row behind the sequence its range's last move closed at:
-        // a failover lost the end of what was compared before the record
-        // named it here. Not raised, so never served short (M2 4.2 step 5;
-        // 4.6); `hold_short` names it.
-        .filter(|row| {
-            row.get::<_, &str>(4) == meridian_changes::moves::LET_GO
-                || by
-                    .short_of_close(row.get(0), "", row.get::<_, i64>(5).max(0) as u64)
-                    .is_none()
-        })
+        .filter(|row| !short(row.get(0), row.get(4), row.get(5)))
         .map(|row| {
             // A range let go by a move is under no writer's epoch, whatever
             // a take stamped it to: compared at its generation's lowest.
@@ -6247,12 +6246,14 @@ fn raise(
     // and is serialised before the first statement.
     let begun: Vec<String> = tx
         .query(
-            "SELECT dataset, writer_group FROM lake_partition
+            "SELECT dataset, writer_group, state, head FROM lake_partition
               WHERE NOT (dataset = ANY($1)) ORDER BY dataset FOR UPDATE",
             &[&datasets],
         )?
         .iter()
         .filter(|row| owned_in_row(groups, row))
+        // Nor one left out above, short of its last move's close.
+        .filter(|row| !short(row.get(0), row.get(2), row.get(3)))
         .map(|row| row.get::<_, String>(0))
         // Never one the record names in another database (above).
         .filter(|dataset| !by.lives_elsewhere(dataset, here))
