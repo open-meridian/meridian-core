@@ -80,6 +80,7 @@ fn an_items_token_is_the_greater_of_its_epoch_and_its_seats_under_the_generation
             database: Some(0),
             moving_to: None,
             token: token(9),
+            closed_sequence: None,
         }),
         "the seat's epoch is the greater"
     );
@@ -462,7 +463,7 @@ fn every_seed_refusal_says_what_the_operator_does_next() {
 /// A record of `store` at two writer groups, seat 0 seeded at epoch 4 and
 /// seat 1 at 9, seat 0 taken by `<store>-0`: the mover. The book's P1 in
 /// group 0, database 0, at epoch 3, and P2 there at 5.
-fn movable(tag: &str, store: &str) -> (Scratch, PostgresStore, Mover) {
+pub(super) fn movable(tag: &str, store: &str) -> (Scratch, PostgresStore, Mover) {
     let (url, kept) = store_at(tag);
     let mut record = client(&url);
     seed(&mut record, store, 2, 0, 4).unwrap();
@@ -516,11 +517,11 @@ fn holder_of_seat(
     }
 }
 
-fn opener(url: &Scratch) -> impl Fn() -> Result<postgres::Client, String> + '_ {
+pub(super) fn opener(url: &Scratch) -> impl Fn() -> Result<postgres::Client, String> + '_ {
     move || postgres::Client::connect(url, postgres::NoTls).map_err(|failed| failed.to_string())
 }
 
-fn intent(read: &Assigned, to: (u32, u32), why: &str) -> Change {
+pub(super) fn intent(read: &Assigned, to: (u32, u32), why: &str) -> Change {
     Change::Intent {
         read: read.clone(),
         to,
@@ -571,6 +572,7 @@ fn a_move_is_intended_switched_or_aborted_by_the_movers_compare_and_sets() {
         &Change::Switch {
             read: moving,
             kind: Moved::Partition,
+            closed_sequence: 7,
         },
         &mover,
     )
@@ -586,6 +588,7 @@ fn a_move_is_intended_switched_or_aborted_by_the_movers_compare_and_sets() {
             database: Some(1),
             moving_to: None,
             token: switched,
+            closed_sequence: Some(7),
         })
     );
 
@@ -652,6 +655,7 @@ fn a_switch_from_open_and_an_intent_on_a_moving_row_are_refused_by_name() {
         Change::Switch {
             read: read.clone(),
             kind: Moved::Partition,
+            closed_sequence: 7,
         },
         Change::Abort { read: read.clone() },
     ] {
@@ -737,6 +741,7 @@ fn a_stale_expectation_of_the_row_is_refused_by_name() {
         &Change::Switch {
             read: elsewhere,
             kind: Moved::Partition,
+            closed_sequence: 7,
         },
         &mover,
     ));
@@ -918,6 +923,7 @@ fn an_item_is_assigned_once_and_a_second_assignment_is_refused() {
             database: Some(1),
             moving_to: None,
             token,
+            closed_sequence: None,
         })
     );
     for (writer_group, database, by) in [(1, 1, &one), (0, 0, &mover)] {
@@ -1005,6 +1011,7 @@ fn a_move_whose_answer_was_lost_is_read_back() {
     let switch = Change::Switch {
         read: moving,
         kind: Moved::Partition,
+        closed_sequence: 7,
     };
     assert_eq!(
         assignment::landed(&mut client(&url), &p1, &switch, None),
@@ -1047,6 +1054,7 @@ fn a_record_without_the_moves_answers_each_call_not_made_by_name() {
             Change::Switch {
                 read: read.clone(),
                 kind: Moved::Partition,
+                closed_sequence: 7,
             },
             "ownership_move_switch",
         ),

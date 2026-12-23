@@ -217,6 +217,13 @@ impl Mover {
         drop(client);
         let to = (target, to_database);
         if (read.writer_group, read.database, read.moving_to) == (target, Some(to_database), None) {
+            // Held nowhere as far as its last move closed: a failover lost
+            // the end, and a move closing short of it would serve it short
+            // (M2 4.2 step 5).
+            let holds = self.owner_now(partition)?.map_or(0, |(_, tip)| tip.head);
+            if let Some(words) = read.short_of_close(partition, "the lake", holds) {
+                return Err(StoreError::Unavailable(words));
+            }
             return Ok(Some(Through::Named(read.token)));
         }
         let why = if asked.reason.trim().is_empty() {
@@ -239,16 +246,18 @@ impl Mover {
         })))
     }
 
-    /// The record's switch of an intended move (M2 4.2 step 4): the item's
-    /// new token.
+    /// The record's switch of an intended move (M2 4.2 step 4), its source
+    /// closed at `closed_sequence`: the item's new token.
     fn switch_record(
         &self,
         intended: &Intended,
+        closed_sequence: u64,
     ) -> std::result::Result<meridian_changes::token::Token, String> {
         let (open, seated) = self.record.as_ref().expect("intended through the record");
         let switch = Change::Switch {
             read: intended.moving.clone(),
             kind: assignment::Moved::Partition,
+            closed_sequence,
         };
         assignment::set(&**open, &intended.item, &switch, &Self::seated(seated)?)
             .map_err(|failed| failed.to_string())
@@ -456,12 +465,12 @@ impl Mover {
             item: item.clone(),
             moving: read.clone(),
         };
-        let switch = || {
+        let switch = |closing: u64| {
             if across {
                 self.fence_other(partition, source, read.writer_group, to, generation)
                     .map_err(|failed| failed.to_string())?;
             }
-            self.switch_record(&intended)
+            self.switch_record(&intended, closing)
         };
         let ended = self.warm_and_switch(
             partition,
@@ -575,6 +584,10 @@ impl Mover {
         let closing = here.range_tip(partition)?.map_or(0, |tip| tip.head);
         // Unserved until it opens again (M2 4.2, Abort).
         here.hold_moving(partition);
+        if let Some(words) = row.short_of_close(partition, &here.named_here(), closing) {
+            here.hold_one(partition, words.clone());
+            return Err(StoreError::Unavailable(words));
+        }
         let epoch = here.reopen_let_go(partition, row.writer_group, row.token)?;
         self.groups.assign(partition, Some(row.writer_group));
         for there in self.stores.iter().filter(|there| !Arc::ptr_eq(there, here)) {
@@ -696,7 +709,16 @@ impl Mover {
             .seat
             .generation;
         let token = row.token;
-        let switch = move || -> std::result::Result<_, String> {
+        let closed = row.closed_sequence;
+        let switch = move |closing: u64| -> std::result::Result<_, String> {
+            if let Some(closed) = closed.filter(|closed| closing < *closed) {
+                return Err(assignment::not_the_close(
+                    partition,
+                    &source.named_here(),
+                    closed,
+                    closing,
+                ));
+            }
             if !Arc::ptr_eq(source, here) {
                 self.fence_other(partition, source, from, here, generation)
                     .map_err(|failed| failed.to_string())?;
@@ -1027,10 +1049,10 @@ impl Mover {
         meridian_changes::moves::points::reached("lake.move.intended", partition)
             .map_err(StoreError::Unavailable)?;
         let switch_asked = std::cell::Cell::new(false);
-        let switch = |through: &Through| {
+        let switch = |through: &Through, closing: u64| {
             switch_asked.set(true);
             match through {
-                Through::Intended(intended) => self.switch_record(intended),
+                Through::Intended(intended) => self.switch_record(intended, closing),
                 Through::Named(token) => Ok(*token),
             }
         };
@@ -1040,7 +1062,9 @@ impl Mover {
             Some(Through::Named(token)) => Some(*token),
             _ => None,
         };
-        let switching = through.as_ref().map(|through| move || switch(through));
+        let switching = through
+            .as_ref()
+            .map(|through| move |closing: u64| switch(through, closing));
         let switching = switching.as_ref().map(|switch| Switching { switch, named });
         let ended = self.warm_and_switch(
             partition,

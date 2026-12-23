@@ -487,11 +487,14 @@ impl PostgresStore {
     /// finishes step 5 from the record; DL 2026-12-20, ruling A). The mover
     /// never opens at another group's partition. The record names the
     /// target only after the mover's copy was compared with the source's
-    /// close (steps 3-4), so the head is opened at the last entry this
-    /// database holds, its own chain compared with that entry's digest, no
-    /// other database asked: a silent one holds no open. A head open here
-    /// already under the row's token is answered as it is. Anything else
-    /// holds the item unserved, named. Answers the epoch.
+    /// close (steps 3-4), and says the sequence it closed at: the head is
+    /// opened there, and only where this database holds exactly that, its
+    /// own chain compared with its last entry's digest, no other database
+    /// asked: a silent one holds no open. A head let go further on than the
+    /// record's close is this database's own, of a move undone since (4.2,
+    /// Abort): opened where it let go. A head open here already under the
+    /// row's token is answered as it is. Anything else holds the item
+    /// unserved, named. Answers the epoch.
     pub(crate) fn open_moved_in(&self, partition: &str, row: &Assigned) -> Result<u64> {
         let here = self.database_number();
         let mine = self.groups.mine();
@@ -500,10 +503,25 @@ impl PostgresStore {
                 "partition {partition} is moving between databases: ask again in a moment"
             ))
         })?;
-        if !tip.let_go {
+        if !tip.let_go && row.short_of_close(partition, "", tip.head).is_none() {
             // Opened already: the open below finds it so, never opened
             // twice.
             return self.open_under(partition, tip.head, mine, &tip.head_digest, Some(row.token));
+        }
+        let closing = match row.closed_sequence {
+            Some(closed) => closed.max(tip.head),
+            // No switch wrote one: at the last entry held here.
+            None => tip.held,
+        };
+        if tip.held != closing {
+            let words = meridian_changes::assignment::not_the_close(
+                partition,
+                &self.named_here(),
+                closing,
+                tip.held,
+            );
+            self.hold_one(partition, words.clone());
+            return Err(StoreError::Unavailable(words));
         }
         let chained = tip.held >= tip.head
             && self.chain_of(partition, 0, &[], tip.held)?.ok().as_ref() == Some(&tip.held_digest);
@@ -532,6 +550,48 @@ impl PostgresStore {
             "a partition moved into this writer group is opened by its writer from the record"
         );
         Ok(epoch)
+    }
+
+    /// This database, as this store's messages name it.
+    pub(crate) fn named_here(&self) -> String {
+        format!("book database {}", self.database_number())
+    }
+
+    /// Each item of the take `by` whose open head here is behind the
+    /// sequence its last move closed at, which this writer's raise passed
+    /// by, held unserved and named with both (M2 4.2 step 5).
+    pub(super) fn hold_short(
+        &self,
+        client: &mut impl GenericClient,
+        by: &meridian_changes::TookOver,
+    ) -> Result<()> {
+        let here = self.database_number();
+        let moved: Vec<&str> = by
+            .items
+            .iter()
+            .filter(|held| held.assigned.closed_sequence.is_some())
+            .map(|held| held.item.as_str())
+            .filter(|item| !by.lives_elsewhere(item, here))
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        for row in client
+            .query(
+                "SELECT partition, sequence FROM book_partition_head
+                  WHERE partition = ANY($1) AND state = 'open'",
+                &[&moved],
+            )
+            .map_err(unavailable)?
+        {
+            let partition: &str = row.get(0);
+            let holds = row.get::<_, i64>(1).max(0) as u64;
+            if let Some(words) = by.short_of_close(partition, &self.named_here(), holds) {
+                tracing::warn!(partition, %words, "a partition is behind its last move's close");
+                self.hold_one(partition, words);
+            }
+        }
+        Ok(())
     }
 
     /// `partition` opened by this writer from the record's row for it --

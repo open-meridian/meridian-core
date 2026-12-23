@@ -82,6 +82,36 @@ pub struct Assigned {
     pub moving_to: Option<(u32, u32)>,
     /// Its token.
     pub token: Token,
+    /// The sequence its last move closed at, as the record's switch wrote
+    /// it (M2 2.2; 4.2 step 4): its database holds it whole only from there
+    /// on. None where no switch wrote one.
+    pub closed_sequence: Option<u64>,
+}
+
+impl Assigned {
+    /// Why `item` is not served from `place` (a store's database, as its
+    /// messages name one), which holds it through sequence `holds`, where
+    /// its last move closed further on: what was compared before the
+    /// record's switch is not there (M2 4.2 step 5; a failover since can
+    /// lose its end, 4.6). None where the database holds that much, or the
+    /// record has no close for the item.
+    pub fn short_of_close(&self, item: &str, place: &str, holds: u64) -> Option<String> {
+        self.closed_sequence
+            .filter(|closed| holds < *closed)
+            .map(|closed| not_the_close(item, place, closed, holds))
+    }
+}
+
+/// The words `item` is held unserved with where `place` does not hold
+/// exactly what its last move closed at (M2 4.2 step 5).
+pub fn not_the_close(item: &str, place: &str, closed: u64, holds: u64) -> String {
+    crate::not_served(
+        item,
+        &format!(
+            "its last move closed at sequence {closed}, and {place} holds it through {holds}: \
+             unserved until it is copied again"
+        ),
+    )
 }
 
 /// The item now, from its function, in one call: none where the record
@@ -90,7 +120,8 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
     const READ: &str = "the read of the item (SELECT ownership_item_now)";
     let row = client
         .query_one(
-            "SELECT writer_group, database, state, target_group, target_database, generation, epoch
+            "SELECT writer_group, database, state, target_group, target_database, generation, epoch,
+                    closed_sequence
                FROM ownership_item_now($1, $2)",
             &[&item.store, &item.item],
         )
@@ -107,6 +138,7 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
         let target_database: Option<i32> = row.try_get(4)?;
         let generation: i32 = row.try_get(5)?;
         let epoch: i64 = row.try_get(6)?;
+        let closed: Option<i64> = row.try_get(7)?;
         // The columns' CHECKs hold every number at 0 or more.
         let unsigned = |value: i32| u32::try_from(value).unwrap_or_default();
         Ok(Some(Assigned {
@@ -122,6 +154,7 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
                 generation: u32::try_from(generation).unwrap_or_default(),
                 epoch: u64::try_from(epoch).unwrap_or_default(),
             },
+            closed_sequence: closed.map(|closed| u64::try_from(closed).unwrap_or_default()),
         }))
     };
     read().map_err(|failed| format!("{READ}: {}", said(&failed)))
@@ -254,7 +287,7 @@ pub fn list(
     let rows = client
         .query(
             "SELECT watermark, seat_epoch, item, writer_group, database, state, target_group,
-                    target_database, generation, epoch
+                    target_database, generation, epoch, closed_sequence
                FROM ownership_list_items($1, $2)",
             &[&store, &group],
         )
@@ -292,6 +325,9 @@ pub fn list(
                         generation: unsigned(row.try_get(8)?),
                         epoch: u64::try_from(row.try_get::<_, i64>(9)?).unwrap_or_default(),
                     },
+                    closed_sequence: row
+                        .try_get::<_, Option<i64>>(10)?
+                        .map(|closed| u64::try_from(closed).unwrap_or_default()),
                 },
             });
         }
@@ -350,8 +386,13 @@ pub enum Change {
         to: (u32, u32),
         why: String,
     },
-    /// 4.2 step 4: `moving` -> `open` under the target, with a new epoch.
-    Switch { read: Assigned, kind: Moved },
+    /// 4.2 step 4: `moving` -> `open` under the target, with a new epoch,
+    /// and the sequence the source closed at.
+    Switch {
+        read: Assigned,
+        kind: Moved,
+        closed_sequence: u64,
+    },
     /// 4.2, Abort: `moving` -> `open` under its group, its token unchanged.
     Abort { read: Assigned },
     /// 10.7: the item's row inserted, refused where it exists; won only by
@@ -464,11 +505,16 @@ pub fn call(
                 ],
             )
         }
-        Change::Switch { read, kind } => {
+        Change::Switch {
+            read,
+            kind,
+            closed_sequence,
+        } => {
             let (group, database, epoch, to_group, to_database) = expected(read);
             client.query_one(
                 "SELECT generation, epoch
-                   FROM ownership_move_switch($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                   FROM ownership_move_switch($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                                              $12)",
                 &[
                     &item.store,
                     &item.item,
@@ -481,6 +527,7 @@ pub fn call(
                     &mover.holder,
                     &mover_generation,
                     &mover_epoch,
+                    &i64::try_from(*closed_sequence).unwrap_or(i64::MAX),
                 ],
             )
         }

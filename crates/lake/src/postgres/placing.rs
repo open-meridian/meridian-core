@@ -289,6 +289,7 @@ impl PostgresStore {
                     database: Some(self.database),
                     moving_to: None,
                     token,
+                    closed_sequence: None,
                 })
             }
             Err(NotSet::Failed(words)) => Err(begun_not(words)),

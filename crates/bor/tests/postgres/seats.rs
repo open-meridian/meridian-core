@@ -560,6 +560,7 @@ fn with_items(epoch: u64, items: &[(&str, u64)]) -> meridian_changes::TookOver {
                         generation: 1,
                         epoch: *epoch,
                     },
+                    closed_sequence: None,
                 },
             })
             .collect(),

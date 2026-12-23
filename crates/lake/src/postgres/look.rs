@@ -251,7 +251,7 @@ impl PostgresStore {
         // this one could not commit is that timeline's raise still.
         let moved = by.why == DATABASE_TIMELINE;
         let numbered = self.numbered_for(&by)?;
-        transaction::write_ending(
+        let looked = transaction::write_ending(
             conn,
             unavailable,
             |tx| {
@@ -300,7 +300,11 @@ impl PostgresStore {
                     Ok(Timeline::Moved(token.epoch))
                 }
             },
-        )
+        )?;
+        if matches!(looked, Timeline::First | Timeline::Moved(_)) {
+            self.hold_short(&mut **conn, &by)?;
+        }
+        Ok(looked)
     }
 
     /// Learn, from the record, each open head this group owns here above

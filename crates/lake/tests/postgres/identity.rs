@@ -284,6 +284,7 @@ fn a_head_the_record_places_in_another_database_is_not_raised() {
                 moving_to: None,
                 token: at(60),
                 database: Some(database),
+                closed_sequence: None,
             },
         })
         .collect();

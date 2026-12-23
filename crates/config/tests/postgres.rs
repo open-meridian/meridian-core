@@ -4106,6 +4106,8 @@ mod install_jobs;
 #[path = "postgres/identity.rs"]
 mod identity;
 
+#[path = "postgres/closed_sequence.rs"]
+mod closed_sequence;
 #[path = "postgres/item_tokens.rs"]
 mod item_tokens;
 #[path = "postgres/ownership.rs"]

@@ -2663,7 +2663,16 @@ impl PostgresStore {
                     generation: u32::try_from(held.get::<_, i32>(4)).unwrap_or_default(),
                     epoch: held.get::<_, i64>(1) as u64,
                 } > self.fence.token_of(partition);
-                if (let_go || above) && self.looks_up_in_record() {
+                // Open below it: this writer's raise passed it by, or a
+                // failover brought it back. The record says whether it holds
+                // what its last move closed at (M2 4.2 step 5).
+                let below = !let_go
+                    && !above
+                    && meridian_changes::token::Token {
+                        generation: u32::try_from(held.get::<_, i32>(4)).unwrap_or_default(),
+                        epoch: held.get::<_, i64>(1) as u64,
+                    } < self.fence.token_of(partition);
+                if (let_go || above || below) && self.looks_up_in_record() {
                     if let Some(row) = self.row_in_record(partition).map_err(Unbatched::Whole)? {
                         if self
                             .mine_to_learn(partition, &row)
@@ -2671,10 +2680,11 @@ impl PostgresStore {
                         {
                             self.fence.learn(partition, row.token, row.database);
                             self.groups.assign(partition, Some(row.writer_group));
-                            if let_go {
+                            let sequence = held.get::<_, i64>(0).max(0) as u64;
+                            if let_go || row.short_of_close(partition, "", sequence).is_some() {
                                 return Err(Unbatched::Opens(row));
                             }
-                        } else if let_go
+                        } else if (let_go || below)
                             && self
                                 .learnt_elsewhere(partition, &row)
                                 .map_err(Unbatched::Whole)?
@@ -2683,7 +2693,7 @@ impl PostgresStore {
                                 partition: partition.to_string(),
                                 group: row.writer_group,
                             }));
-                        } else if let_go
+                        } else if (let_go || below)
                             && row.moving_to.is_none()
                             && row.writer_group != self.groups.mine()
                             && row.writer_group < self.groups.count()
@@ -3743,6 +3753,7 @@ impl Store for PostgresStore {
         // With the identity it was made good on, and a token per item, as
         // the record answered them (M2 2.3, 4.6).
         self.fence.adopt_raised(by, token, identity);
+        self.hold_short(&mut *conn, by)?;
         Ok(token.epoch)
     }
 
@@ -4898,11 +4909,22 @@ fn raise(
     // them wherever the database sorts it, and is held already.
     let owned: Vec<String> = tx
         .query(
-            "SELECT partition, writer_group FROM book_partition_head ORDER BY partition FOR UPDATE",
+            "SELECT partition, writer_group, sequence, state FROM book_partition_head
+              ORDER BY partition FOR UPDATE",
             &[],
         )?
         .iter()
         .filter(|row| owned_in_row(groups, row))
+        // An open head behind the sequence its item's last move closed at:
+        // a failover lost the end of what was compared before the record
+        // named it here. Not raised, so never served short (M2 4.2 step 5;
+        // 4.6); `hold_short` names it.
+        .filter(|row| {
+            row.get::<_, &str>(3) == meridian_changes::moves::LET_GO
+                || by
+                    .short_of_close(row.get(0), "", row.get::<_, i64>(2).max(0) as u64)
+                    .is_none()
+        })
         .map(|row| row.get::<_, String>(0))
         // An item the record names in another database is raised there,
         // where its data lives, not here (M2 2.2, A11; 4.1 step 2). The
@@ -5414,9 +5436,10 @@ fn epoch_row(client: &mut impl GenericClient, group: u32, held: &str) -> Result<
 }
 
 /// The ownership record's switch of a move (M2 4.2 step 4), as the mover
-/// asks it: the item's new token, or why not.
+/// asks it with the sequence its source closed at: the item's new token, or
+/// why not.
 pub type Switching<'a> =
-    dyn Fn() -> std::result::Result<meridian_changes::token::Token, String> + 'a;
+    dyn Fn(u64) -> std::result::Result<meridian_changes::token::Token, String> + 'a;
 
 /// How a move's switch ended (step 3d; section 6.8).
 #[derive(Debug, Clone, PartialEq)]
@@ -6199,7 +6222,7 @@ impl PostgresStore {
                     meridian_changes::moves::points::reached("book.switch.let-go", partition)
                         .map_err(StoreError::Unavailable)?;
                     let switch = switching.expect("let go here only through the record");
-                    let token = switch().map_err(StoreError::Unavailable)?;
+                    let token = switch(closing).map_err(StoreError::Unavailable)?;
                     self.groups.assign(partition, Some(target));
                     // Another group's: its writer opens it from the record
                     // (M2 4.2 step 5; DL 2026-12-20, ruling A). The mover
@@ -6261,7 +6284,7 @@ impl PostgresStore {
                     // Through the record: its switch before the target opens,
                     // and the open under the token it answers (4.2 steps 4-5).
                     let token = match switching {
-                        Some(switch) => Some(switch().map_err(StoreError::Unavailable)?),
+                        Some(switch) => Some(switch(closing).map_err(StoreError::Unavailable)?),
                         None => None,
                     };
                     let epoch = token.map_or(epoch, |token| token.epoch);
@@ -6433,7 +6456,11 @@ impl PostgresStore {
     /// one (M2 4.2 step 5: the target opens under the new token), else
     /// under the group's token held in this database. Under the record's
     /// token, a head held above it is refused as fenced, nothing changed
-    /// (3.3, lower).
+    /// (3.3, lower), and one whose entries here do not end exactly at
+    /// `closing`, the sequence the source closed at, is not opened: the
+    /// partition is held unserved, naming both (4.2 step 5). A head open
+    /// below the token and no further on than `closing`, a let-go a
+    /// failover lost, is opened as one let go is.
     pub fn open_under(
         &self,
         partition: &str,
@@ -6443,6 +6470,7 @@ impl PostgresStore {
         token: Option<meridian_changes::token::Token>,
     ) -> Result<u64> {
         let mut conn = self.conn()?;
+        let mut short = None;
         let opened = transaction::write(&mut conn, unavailable, |tx| {
             tx.batch_execute(&format!(
                 "SET LOCAL lock_timeout = {bound};
@@ -6482,7 +6510,10 @@ impl PostgresStore {
                                 writer_group = EXCLUDED.writer_group,
                                 generation = EXCLUDED.generation, state = 'open'
                           WHERE NOT $8::boolean
-                             OR (book_partition_head.state = 'let-go'
+                             OR ((book_partition_head.state = 'let-go'
+                                  OR ((book_partition_head.generation, book_partition_head.epoch)
+                                          < (EXCLUDED.generation, EXCLUDED.epoch)
+                                      AND book_partition_head.sequence <= EXCLUDED.sequence))
                                  AND (book_partition_head.generation, book_partition_head.epoch)
                                      <= (EXCLUDED.generation, EXCLUDED.epoch))",
                         meridian_changes::captured::greatest_generation_of(BOOK_HEADS)
@@ -6532,6 +6563,35 @@ impl PostgresStore {
                     {
                         return Ok(epoch);
                     }
+                    if head < token {
+                        return Err(StoreError::Unavailable(format!(
+                            "{partition}'s head in book database {} is open under {head} at \
+                             sequence {}, past its last move's close at {closing}: not opened \
+                             under {token}",
+                            self.database_number(),
+                            held.get::<_, i64>(4)
+                        )));
+                    }
+                }
+            }
+            if opened == 1 && compared {
+                let holds: i64 = tx
+                    .query_one(
+                        "SELECT coalesce(max(last_sequence), 0) FROM book_entry
+                          WHERE partition = $1",
+                        &[&partition],
+                    )
+                    .map_err(unavailable)?
+                    .get(0);
+                if holds != closing as i64 {
+                    let words = meridian_changes::assignment::not_the_close(
+                        partition,
+                        &self.named_here(),
+                        closing,
+                        holds.max(0) as u64,
+                    );
+                    short = Some(words.clone());
+                    return Err(StoreError::Unavailable(words));
                 }
             }
             if opened == 0 {
@@ -6542,7 +6602,11 @@ impl PostgresStore {
                 );
             }
             Ok(epoch)
-        })?;
+        });
+        if let Some(words) = short {
+            self.hold_one(partition, words);
+        }
+        let opened = opened?;
         // Opened here: served by this writer (M2 4.2 step 5), which holds
         // the item's token where it is its own group's (2.3: a token per
         // item; DL 2026-12-20, ruling A).

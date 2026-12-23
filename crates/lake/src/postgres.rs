@@ -5837,6 +5837,7 @@ impl Store for PostgresStore {
                     // With the identity it was made good on, and a token per
                     // item, as the record answered them (M2 2.3, 4.6).
                     self.fence.adopt_raised(by, token, identity);
+                    self.hold_short(&mut *conn, by)?;
                     return Ok(token.epoch);
                 }
             }
@@ -6060,12 +6061,22 @@ fn raise(
         .get(0);
     let owned: Vec<(String, meridian_changes::token::Token)> = tx
         .query(
-            "SELECT dataset, writer_group, epoch, generation, state FROM lake_partition
+            "SELECT dataset, writer_group, epoch, generation, state, head FROM lake_partition
               ORDER BY dataset FOR UPDATE",
             &[],
         )?
         .iter()
         .filter(|row| owned_in_row(groups, row))
+        // An open row behind the sequence its range's last move closed at:
+        // a failover lost the end of what was compared before the record
+        // named it here. Not raised, so never served short (M2 4.2 step 5;
+        // 4.6); `hold_short` names it.
+        .filter(|row| {
+            row.get::<_, &str>(4) == meridian_changes::moves::LET_GO
+                || by
+                    .short_of_close(row.get(0), "", row.get::<_, i64>(5).max(0) as u64)
+                    .is_none()
+        })
         .map(|row| {
             // A range let go by a move is under no writer's epoch, whatever
             // a take stamped it to: compared at its generation's lowest.

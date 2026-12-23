@@ -727,14 +727,18 @@ impl Fence {
         let items = self.items().clone();
         let placed = self.placed();
         for (item, token) in items {
-            let assigned = assignment::Assigned {
+            let mut assigned = assignment::Assigned {
                 writer_group: group,
                 database: placed.get(&item).copied(),
                 moving_to: None,
                 token,
+                closed_sequence: None,
             };
             match by.items.iter_mut().find(|held| held.item == item) {
-                Some(held) => held.assigned = assigned,
+                Some(held) => {
+                    assigned.closed_sequence = held.assigned.closed_sequence;
+                    held.assigned = assigned;
+                }
                 None => by.items.push(assignment::ItemToken { item, assigned }),
             }
         }
@@ -1108,6 +1112,15 @@ impl TookOver {
         self.items.iter().any(|held| {
             held.item == item && held.assigned.database.is_some_and(|there| there != here)
         })
+    }
+
+    /// [`assignment::Assigned::short_of_close`] of `item` as the take
+    /// answered it: none where it did not.
+    pub fn short_of_close(&self, item: &str, place: &str, holds: u64) -> Option<String> {
+        self.items
+            .iter()
+            .find(|held| held.item == item)
+            .and_then(|held| held.assigned.short_of_close(item, place, holds))
     }
 
     /// The databases the record names for the take's items, ascending,

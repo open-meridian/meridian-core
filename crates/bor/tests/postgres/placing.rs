@@ -399,6 +399,7 @@ pub(super) fn member_of_three_on(
                         database: Some(group),
                         moving_to: None,
                         token,
+                        closed_sequence: None,
                     },
                 })
                 .collect(),

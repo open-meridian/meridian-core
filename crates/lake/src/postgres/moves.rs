@@ -52,7 +52,8 @@ pub struct SwitchTimes {
 /// names the target's group and database already: the token its row holds,
 /// which `switch` answers with nothing changed there.
 pub struct Switching<'a> {
-    pub switch: &'a (dyn Fn() -> std::result::Result<meridian_changes::token::Token, String> + 'a),
+    pub switch:
+        &'a (dyn Fn(u64) -> std::result::Result<meridian_changes::token::Token, String> + 'a),
     pub named: Option<meridian_changes::token::Token>,
 }
 
@@ -615,7 +616,7 @@ impl PostgresStore {
                 // a test stops it here.
                 meridian_changes::moves::points::reached("lake.switch.let-go", partition)
                     .map_err(StoreError::Unavailable)?;
-                let token = (switch.switch)().map_err(StoreError::Unavailable)?;
+                let token = (switch.switch)(closing).map_err(StoreError::Unavailable)?;
                 self.groups.assign(partition, Some(target));
                 let taken_back = ours_key
                     .as_deref()
@@ -797,7 +798,7 @@ impl PostgresStore {
         // Through the record: its switch before the target opens, and the
         // open under the token it answers (4.2 steps 4-5).
         let token = match switching {
-            Some(switch) => Some((switch.switch)().map_err(StoreError::Unavailable)?),
+            Some(switch) => Some((switch.switch)(closing).map_err(StoreError::Unavailable)?),
             None => None,
         };
         let epoch = token.map_or(epoch, |token| token.epoch);
@@ -1401,12 +1402,16 @@ impl PostgresStore {
             .as_ref()
             .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1)));
         if let (Some(mine), false) = (token, let_go) {
-            if let opened::Stands::Opened =
-                opened::stands(row.as_ref(), partition, closing, group, mine)?
-            {
-                drop(tx);
-                self.opened_here(partition, group, token);
-                return Ok(mine.epoch);
+            match opened::stands(row.as_ref(), partition, closing, group, mine)? {
+                opened::Stands::Opens => {}
+                opened::Stands::Opened => {
+                    drop(tx);
+                    self.opened_here(partition, group, token);
+                    return Ok(mine.epoch);
+                }
+                opened::Stands::Short(holds) => {
+                    return Err(self.not_at_the_close(partition, closing, holds));
+                }
             }
         }
         tx.batch_execute(

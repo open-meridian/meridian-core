@@ -532,6 +532,7 @@ fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
                 generation: 1,
                 epoch: 45,
             },
+            closed_sequence: None,
         },
     };
     let seat = crate::token::Token {

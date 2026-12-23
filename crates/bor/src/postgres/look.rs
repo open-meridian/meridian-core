@@ -171,7 +171,7 @@ impl PostgresStore {
         // A seat taken again for a new timeline whose raise a look before
         // this one could not commit is that timeline's raise still.
         let moved = by.why == meridian_changes::timeline::DATABASE_TIMELINE;
-        transaction::write_ending(
+        let looked = transaction::write_ending(
             conn,
             unavailable,
             |tx| {
@@ -227,7 +227,11 @@ impl PostgresStore {
                     Ok(Timeline::Moved(token.epoch))
                 }
             },
-        )
+        )?;
+        if matches!(looked, Timeline::First | Timeline::Moved(_)) {
+            self.hold_short(&mut **conn, &by)?;
+        }
+        Ok(looked)
     }
 
     /// Learn, from the record, each open head this group owns here above

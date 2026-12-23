@@ -233,6 +233,7 @@ fn a_head_the_record_places_in_another_database_is_not_raised() {
                 moving_to: None,
                 token: at(60),
                 database: Some(if *item == elsewhere { 1 } else { 0 }),
+                closed_sequence: None,
             },
         })
         .collect();
@@ -396,6 +397,7 @@ fn group_zeros_row_is_raised_where_the_record_places_control_elsewhere() {
             database: Some(1),
             moving_to: None,
             token: at(41),
+            closed_sequence: None,
         },
     }];
     assert_eq!(store.take_over(&by).unwrap(), 41);

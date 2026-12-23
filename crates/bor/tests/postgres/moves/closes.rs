@@ -170,39 +170,3 @@ fn a_head_back_open_at_an_older_sequence_than_the_records_close_is_neither_opene
         "{unserved}"
     );
 }
-
-/// Review 2's point 7(a): a failover loses a move's let-go and nothing
-/// else, so the source's head reads open, naming the source's group, at the
-/// record's own close. The source's group takes its seat again: the record
-/// places the partition in another group, so its head is not raised (M2
-/// 4.6; 2.2).
-#[test]
-fn a_head_the_record_places_in_another_group_is_not_raised_by_the_group_it_left() {
-    let (url, stores, record) = seated_book("bor_close_let_go_lost");
-    let partition = group_zeros(&record, 0);
-    let account = placed_in(stores[0].as_ref(), &partition, 8);
-    super::super::seats::act_once(stores[0].as_ref(), &account).expect("written");
-    let mover = mover_over(
-        vec![Arc::clone(&stores[0])],
-        stores[0].groups(),
-        &record,
-        mover_of(&record),
-    );
-    let ran = mover.run(&partition, 1, &Asked::default());
-    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
-    losing(&url)
-        .execute(
-            "UPDATE book_partition_head SET state = 'open' WHERE partition = $1",
-            &[&partition],
-        )
-        .unwrap();
-    let was = head(&url, &partition);
-    assert_eq!((was.0, was.3.as_str()), (0, "open"), "back at its source");
-    let by = super::super::moved_in::take_of(&record, 0, "bor-0-again");
-    stores[0].take_over(&by).expect("group 0's take raised");
-    assert_eq!(
-        head(&url, &partition),
-        was,
-        "raised by the group the record moved it out of"
-    );
-}

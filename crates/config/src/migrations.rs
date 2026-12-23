@@ -299,6 +299,14 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0044_ownership_answered_identity.sql"),
         then: None,
     },
+    // The sequence an item's last move closed at, on its row, written by
+    // the record's switch (M2 2.2, 4.2 step 4).
+    Migration {
+        version: 45,
+        name: "ownership_closed_sequence",
+        sql: include_str!("../migrations/0045_ownership_closed_sequence.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account

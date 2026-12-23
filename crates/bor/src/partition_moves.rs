@@ -253,16 +253,18 @@ impl Mover {
         }))
     }
 
-    /// The record's switch of an intended move (M2 4.2 step 4): the item's
-    /// new token.
+    /// The record's switch of an intended move (M2 4.2 step 4), its source
+    /// closed at `closed_sequence`: the item's new token.
     fn switch_record(
         &self,
         intended: &Intended,
+        closed_sequence: u64,
     ) -> std::result::Result<meridian_changes::token::Token, String> {
         let (open, seated) = self.record.as_ref().expect("intended through the record");
         let switch = Change::Switch {
             read: intended.moving.clone(),
             kind: assignment::Moved::Partition,
+            closed_sequence,
         };
         assignment::set(&**open, &intended.item, &switch, &Self::seated(seated)?)
             .map_err(|failed| failed.to_string())
@@ -491,6 +493,7 @@ impl Mover {
         let switch = Change::Switch {
             read: read.clone(),
             kind: assignment::Moved::Partition,
+            closed_sequence: closing,
         };
         let token = assignment::set(&**open, &item, &switch, &mover).map_err(not_set)?;
         self.groups.assign(partition, Some(target));
@@ -616,6 +619,11 @@ impl Mover {
         })?;
         // Unserved until it opens again (M2 4.2, Abort).
         source.hold_moving(partition);
+        let holds = source.tip(partition)?.map_or(0, |tip| tip.head);
+        if let Some(words) = row.short_of_close(partition, &source.named_here(), holds) {
+            source.hold_one(partition, words.clone());
+            return Err(StoreError::Unavailable(words));
+        }
         let epoch = source.reopen_let_go(partition, row.writer_group, row.token)?;
         source.serve([partition]);
         self.groups.assign(partition, Some(row.writer_group));
@@ -916,11 +924,13 @@ impl Mover {
         meridian_changes::moves::points::reached("book.move.intended", partition)
             .map_err(StoreError::Unavailable)?;
         let switch_asked = std::cell::Cell::new(false);
-        let switch = |intended: &Intended| {
+        let switch = |intended: &Intended, closing: u64| {
             switch_asked.set(true);
-            self.switch_record(intended)
+            self.switch_record(intended, closing)
         };
-        let switching = intended.as_ref().map(|intended| move || switch(intended));
+        let switching = intended
+            .as_ref()
+            .map(|intended| move |closing: u64| switch(intended, closing));
         let ended = self.warm_and_switch(
             partition,
             target,

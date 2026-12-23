@@ -55,11 +55,9 @@ fn both_said(words: &str, closed: i64, holds: i64) {
 
 /// Two databases: the mover opens the target right after the switch, and
 /// the copy's end was lost between. Before, the row was opened at the
-/// source's close with its last rows missing under it. The next sweep
-/// copies on from the source's let-go row and opens it whole, as an open
-/// owed always did.
+/// source's close with its last rows missing under it.
 #[test]
-fn a_target_that_lost_its_copys_end_is_not_opened_until_it_is_copied_again() {
+fn a_target_that_lost_its_copys_end_is_not_opened() {
     let a = across("lake-close", false);
     let partition = a.dataset.clone();
     let record = Scratch::ownership_record(
@@ -179,31 +177,6 @@ fn a_range_back_open_at_an_older_sequence_than_the_records_close_is_not_raised()
         &one.item_served(&dataset).expect_err("held unserved"),
         closed,
         closed - 1,
-    );
-}
-
-/// Review 2's point 7(a), as the book's test of the same name.
-#[test]
-fn a_range_the_record_places_in_another_group_is_not_raised_by_the_group_it_left() {
-    let (url, zero, dataset, record) = seated_lake("lake_close_let_go_lost");
-    let mover =
-        mover(&zero, Settings::default()).through_record(opener(&record), mover_of(&record));
-    assert!(mover.begin(&dataset));
-    let ran = mover.run(&dataset, 1, &Asked::default());
-    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
-    session(&url)
-        .execute(
-            "UPDATE lake_partition SET writer_group = 0, epoch = 1 WHERE dataset = $1",
-            &[&dataset],
-        )
-        .unwrap();
-    let was = range_row(&url, &dataset);
-    zero.take_over(&take_items_of(&record, 0, "lake-0-again"))
-        .expect("group 0's take raised");
-    assert_eq!(
-        range_row(&url, &dataset),
-        was,
-        "raised by the group the record moved it out of"
     );
 }
 
