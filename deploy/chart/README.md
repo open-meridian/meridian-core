@@ -204,6 +204,12 @@ each still overridable by its own value:
 | `dashboard.replicaCount` | 1 | 2 |
 | `analytics.coordinator.replicaCount`, `analytics.worker.replicaCount` | 1 | 2 |
 
+A store with no standby stops its one writer before the new one starts, at an
+upgrade and at any other rollout: the store does not serve for one pod start,
+and where the new pod can't become ready it does not serve until it can. With
+a standby (`ha`, or `<store>.standby: 1`) the writer hands over to the pod
+started beside it.
+
 Reader members are a value of their own, in either profile:
 `<store>.readers` (lake, bor, instrument; 0 by default) runs that many of the
 store's own image in a reads-only mode, as a Deployment `<store>-reader`
