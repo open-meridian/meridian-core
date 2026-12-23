@@ -480,3 +480,48 @@ fn a_newer_holder_of_group_zero_steps_the_old_one_down_in_another_database() {
     ));
     write(&newer, &dataset, "newer").unwrap();
 }
+
+/// A guard, no fault shown: the seed counts group 0's own row in a database
+/// past the first (M2 2.5). A sole member minted it there, its range there
+/// was let go since, and the group count went up. Its raise brings the
+/// control head there up with it, which the seed reads for group 0 too, so
+/// that head is set below the row by hand here, as no code leaves it.
+#[test]
+fn the_seed_counts_group_zeros_own_row_in_a_database_past_the_first() {
+    let urls = two_databases();
+    let member = |count: u32| {
+        PostgresStore::connect(&urls[1], 2)
+            .unwrap()
+            .with_groups(Groups::new(0, count).unwrap())
+            .with_databases(2)
+            .in_database(1)
+    };
+    let sole = member(2);
+    let minted = sole
+        .take_over(&meridian_changes::TookOver::unnamed("a sole member's"))
+        .unwrap();
+    let dataset = dataset_of(0, 2);
+    write(&sole, &dataset, "before").unwrap();
+    let mut admin = session(&urls[1]);
+    let row = "SELECT epoch FROM lake_writer_group WHERE writer_group = 0";
+    assert_eq!(number(&mut admin, row), minted as i64, "row 0 is minted");
+    admin
+        .batch_execute(
+            "UPDATE lake_partition SET state = 'let-go';
+             UPDATE lake_change_head SET epoch = 1 WHERE partition = 'control'",
+        )
+        .unwrap();
+    let seeded = sole
+        .seed_epochs(4)
+        .unwrap()
+        .into_iter()
+        .find_map(|(group, epoch)| (group == 0).then_some(epoch));
+    assert_eq!(seeded, Some(minted as i64), "seeded at what it held here");
+    let zero = member(4);
+    assert_eq!(
+        zero.take_over(&token(minted + 1)).unwrap(),
+        minted + 1,
+        "the record's first take after the seed"
+    );
+    assert_eq!(zero.follow_timeline().unwrap(), Timeline::Same);
+}
