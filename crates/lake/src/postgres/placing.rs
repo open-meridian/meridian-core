@@ -127,15 +127,18 @@ impl PostgresStore {
     /// writer's group, its head opened under the switch's token. Three
     /// ways:
     ///
-    /// - **Learnt** where the row is open naming this writer's group and
-    ///   this database, and this member still holds its group's seat at the
+    /// - **Learnt** where the row names this writer's group and this
+    ///   database -- open, or moving from here: its source's under its
+    ///   unchanged token until the let-go (4.2 steps 1 and 2), which every
+    ///   caller reads under the head's lock before it compares -- and this
+    ///   member still holds its group's seat at the
     ///   token it took it under, read after the row: read before a later
     ///   take of the seat, the row's token is this seat's or a move's; read
     ///   after one, the seat names the later take, and a writer deposed
     ///   never learns its successor's token.
     /// - **Refused** -- nothing learnt, and the head decides as before --
     ///   where the record is not wired, holds no row of it, or its row
-    ///   names another group or database, a move, or a seat taken since.
+    ///   names another group or database, or a seat taken since.
     /// - **Not read** where the record does not answer: that item's write
     ///   alone is refused, to be asked again, naming the control database
     ///   and the item -- never compared, so never fenced, and its writer
@@ -174,10 +177,7 @@ impl PostgresStore {
         let Some(row) = row else {
             return Ok(());
         };
-        if row.moving_to.is_some()
-            || row.writer_group != mine
-            || row.database != Some(self.database)
-        {
+        if row.writer_group != mine || row.database != Some(self.database) {
             return Ok(());
         }
         let Some(seated) = (placing.seated)() else {

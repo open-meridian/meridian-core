@@ -258,6 +258,50 @@ fn item_reads_fail(h: &TwoDatabases, fail: bool) {
         .unwrap();
 }
 
+/// B2 part 2b, F8 (M2 4.2: the source owns the item until its let-go, "under
+/// A's unchanged token"; 2.3): a partition moved into group 1, its writer
+/// not having learnt its token, and a move away from group 1 intended since
+/// and not let go: its writer learns the token from the row, moving, and
+/// decides the act. Before, a moving row taught nothing, and a sound writer
+/// was refused as fenced and told to step down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_partition_moved_in_and_intended_away_is_written_by_its_source_until_its_let_go() {
+    use meridian_changes::moves::points;
+    let h = blocking(two_databases);
+    let partition = partition_of(0, 7);
+    let accounts = accounts_in("ACC-F8-MOVING", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &accounts[0], 1).await.unwrap();
+    let (ended, _) = blocking(|| moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+    // Opened by group 1's seat in another process: this member holds its
+    // seat's token for it alone.
+    let urls = [h.urls[0].to_string(), h.urls[1].to_string()];
+    let record = h.record.to_string();
+    blocking(|| opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition));
+    blocking(|| h.one.1.database(1).read_owner(&partition)).unwrap();
+    points::arm(
+        "book.move.intended",
+        &partition,
+        Arc::new(|_| Err("the mover stopped here".into())),
+    );
+    let away = blocking(|| {
+        h.mover.begin(&partition);
+        h.mover.run(&partition, 0, &Asked::default())
+    });
+    points::disarm("book.move.intended", &partition);
+    assert!(away.is_err(), "stopped once intended: {away:?}");
+    let row = blocking(|| row_of(&h, &partition));
+    assert_eq!((row.writer_group, row.moving_to), (1, Some((0, 0))));
+    write_once(&h.one.0, &accounts[0], 2)
+        .await
+        .expect("decided by the source's writer until its let-go");
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "the source's writer was told a newer writer holds the partition"
+    );
+    blocking(move || drop(h));
+}
+
 /// R4 F1 (M2 6.1: "commits and reads go on under the tokens members hold";
 /// 4.1, a refusal per item; section 5 rule 8; T12): a partition moved into
 /// group 1 and opened there by its writer's seat in another process, written

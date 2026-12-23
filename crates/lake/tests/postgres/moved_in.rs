@@ -212,6 +212,51 @@ fn a_range_moved_into_a_group_written_while_the_record_does_not_answer_is_refuse
     );
 }
 
+/// B2 part 2b, F8 (M2 4.2: the source owns the item until its let-go, "under
+/// A's unchanged token"; 2.3): a range moved into group 1, its writer not
+/// having learnt its token, and a move away from group 1 intended since and
+/// not let go. It is group 1's still: its writer learns the token from the
+/// row, moving, and writes it. Before, a moving row taught nothing, the
+/// head stood above the seat's token, and a sound writer was refused as
+/// fenced and told to step down.
+#[test]
+fn a_range_moved_in_and_intended_away_is_written_by_its_source_until_its_let_go_never_fenced() {
+    use meridian_changes::moves::points;
+    let (url, zero, one) = two_groups("lake-learn-moving");
+    let dataset = written_by(&zero, 0, "learnmoving");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_learn_moving_record", &dataset, 2, (0, 0));
+    seated(&one, &record, 1, "lake-1");
+    let mover = mover(&zero, &record, mover_of(&record));
+    let ended = mover
+        .run(&dataset, 1, &Asked::default())
+        .expect("the move ran");
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    points::arm(
+        "lake.move.intended",
+        &dataset,
+        Arc::new(|_: &str| -> Result<(), String> { Err("the mover stopped here".into()) }),
+    );
+    let away = mover.run(&dataset, 0, &Asked::default());
+    points::disarm("lake.move.intended", &dataset);
+    assert!(away.is_err(), "stopped once intended: {away:?}");
+    let row = now(&record, &dataset);
+    assert_eq!((row.writer_group, row.moving_to), (1, Some((0, 0))));
+    one.read_owners().unwrap();
+    one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
+        .expect("written by the source's writer until its let-go");
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "the source's writer was told a newer writer holds the range"
+    );
+    let (group, epoch, generation, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, generation as u32, state.as_str()),
+        (1, row.token.epoch, row.token.generation, "open"),
+        "under its unchanged token"
+    );
+}
+
 /// R3 F1, the move home to group 0: a range of group 1's moved into group
 /// 0 through the record by group 0's mover is written by group 0's writer,
 /// the mover's own process, under the record's token -- learnt where its

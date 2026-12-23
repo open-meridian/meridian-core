@@ -2822,7 +2822,9 @@ impl PostgresStore {
                 // record before the batch. Open naming another group, the
                 // head let go: not the owner, naming the row's group. Open
                 // naming this group in another database, the head let go:
-                // learnt, and routed there by its book (R5 F3). Any
+                // learnt, and routed there by its book (R5 F3). Moving from
+                // here, the head not let go: still its source's, its token
+                // learnt (4.2 step 2). Any
                 // other row -- moving, or none -- leaves the head to decide
                 // as before. Not read, this partition's batch alone is
                 // refused, to be asked again, naming the control database:
@@ -2843,6 +2845,12 @@ impl PostgresStore {
                             if let_go {
                                 return Err(Unbatched::Opens(row));
                             }
+                        } else if !let_go
+                            && self
+                                .moving_from_here(partition, &row)
+                                .map_err(Unbatched::Whole)?
+                        {
+                            self.fence.learn(partition, row.token, row.database);
                         } else if let_go
                             && self
                                 .learnt_elsewhere(partition, &row)
