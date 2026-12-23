@@ -651,20 +651,36 @@ fn grant_once_connected(
     since: std::time::Instant,
     at_most: Duration,
     every: Duration,
-    mut answers: impl FnMut() -> Result<(), Wait>,
-    mut grant: impl FnMut() -> Result<(), String>,
+    answers: impl FnMut() -> Result<(), Wait>,
+    grant: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
+    again_once_connected(what, "the grant", since, at_most, every, answers, grant)
+}
+
+/// `step`, `doing` in words, once `answers` says its database answers; cut
+/// off or its own connection not made ([`cut_off`], [`not_connected`]),
+/// waited for and made again, within what is left of `at_most` since
+/// `since`. Anything else it fails of fails at once.
+fn again_once_connected<T>(
+    what: &str,
+    doing: &str,
+    since: std::time::Instant,
+    at_most: Duration,
+    every: Duration,
+    mut answers: impl FnMut() -> Result<(), Wait>,
+    mut step: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
     loop {
         let left = at_most.saturating_sub(since.elapsed());
         wait_within(what, Some(left), every, &mut answers)?;
-        match grant() {
-            Ok(()) => return Ok(()),
+        match step() {
+            Ok(done) => return Ok(done),
             Err(failed)
                 if (cut_off(&failed) || not_connected(&failed)) && since.elapsed() < at_most =>
             {
                 tracing::warn!(
                     %failed,
-                    "{what}: the grant was cut off by its database restarting; made again once \
+                    "{what}: {doing} was cut off by its database restarting; made again once \
                      it answers"
                 );
                 std::thread::sleep(every);
@@ -672,6 +688,44 @@ fn grant_once_connected(
             Err(failed) => return Err(failed),
         }
     }
+}
+
+/// What a store's migrate container does last -- its seats, items and
+/// accounts seeded in the ownership record, its heads read for the seed and
+/// stamped after it ([`record`]) -- under the wait the migration and its
+/// grant have ([`grant_once_it_answers`]): each database at `urls` waited
+/// for until it answers as a primary, and a seed cut off by its database
+/// restarting or handing its primary on, or whose own connection was not
+/// made while it does, made again once they answer, within what is left of
+/// the migration's own [`MIGRATION_WAITS_AT_MOST`]: one bound for the
+/// container. The seed takes the greatest again on every run and keeps
+/// what the record holds, so one made twice leaves what one made once
+/// does. Anything else it fails of -- a seed the record refuses, a login
+/// holding no seat -- fails at once.
+///
+/// PR CI 51298530781's ha upgrade run: the second upgrade's roll stopped the
+/// database's primary as the conductor's container opened its seed's
+/// session, under a second after its grant. That connect had one attempt
+/// ("the connect to the record: db error"), and the Job, with no retries,
+/// failed a release whose members then waited on it.
+pub fn seed_once_it_answers<T>(
+    what: &str,
+    urls: &[&str],
+    seed: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let brought = brought_database();
+    again_once_connected(
+        what,
+        "the ownership record's seed",
+        migration_began(),
+        MIGRATION_WAITS_AT_MOST,
+        WAIT_AGAIN_AFTER,
+        || {
+            urls.iter()
+                .try_for_each(|url| database_as_released(url, brought.as_ref()))
+        },
+        seed,
+    )
 }
 
 /// Whether a grant's failure is its own connection not made -- refused,
@@ -682,10 +736,13 @@ fn grant_once_connected(
 /// logins. A login the server refused is its answer, a `db error`, and is
 /// not one of these.
 fn not_connected(failed: &str) -> bool {
-    const SAID: [&str; 3] = [
+    const SAID: [&str; 4] = [
         "error connecting to server",
         "no connection within",
         "not yet accepting connections",
+        // A store's pool that opened no connection within its own bound,
+        // whatever each attempt met: a seed's read of its store.
+        "timed out waiting for connection",
     ];
     SAID.iter().any(|said| failed.contains(said)) || handshake_cut(failed)
 }
@@ -1970,7 +2027,10 @@ mod tests {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
-    use super::{grant_once_connected, migrate_once_connected, provision_once_connected, Wait};
+    use super::{
+        again_once_connected, grant_once_connected, migrate_once_connected,
+        provision_once_connected, Wait,
+    };
 
     const EVERY: Duration = Duration::from_millis(1);
     const AT_MOST: Duration = Duration::from_secs(5);
@@ -2312,6 +2372,114 @@ mod tests {
             (asked.get(), granted.get()),
             (2, 2),
             "not asked again and granted again once the database answered"
+        );
+    }
+
+    /// PR CI 51298530781, the ha upgrade's second migration: the step after
+    /// the grant, the ownership record's seed, whose session's connect met
+    /// the primary stopping under the roll, is made again once the database
+    /// answers, and answers what the seed made again answered.
+    #[test]
+    fn a_seed_whose_connect_met_its_database_shutting_down_is_made_again_once_it_answers() {
+        for cut in [
+            "the connect to the record: db error: FATAL: the database system is shutting down \
+             [sqlstate 57P03]",
+            "the connect to the store's database: db error: FATAL: the database system is \
+             starting up [sqlstate 57P03]",
+            "the connect to the record: error connecting to server: Connection refused (os \
+             error 111)",
+            "the seed of conductor's writer group 0 (SELECT ownership_seed_seat): db error: \
+             FATAL: terminating connection due to administrator command",
+            "the seed of bor's writer group 1 (SELECT ownership_seed_seat): db error: ERROR: \
+             cannot execute INSERT in a read-only transaction",
+            "the book is unavailable: timed out waiting for connection: db error",
+        ] {
+            let (asked, seeded) = (Cell::new(0), Cell::new(0));
+            let done = again_once_connected(
+                "the ownership record's database",
+                "the ownership record's seed",
+                Instant::now(),
+                AT_MOST,
+                EVERY,
+                || {
+                    asked.set(asked.get() + 1);
+                    Ok(())
+                },
+                || {
+                    seeded.set(seeded.get() + 1);
+                    if seeded.get() == 1 {
+                        Err(cut.to_string())
+                    } else {
+                        Ok(7u32)
+                    }
+                },
+            );
+            assert_eq!(done, Ok(7), "a seed cut off failed the migration: {cut}");
+            assert_eq!(
+                (asked.get(), seeded.get()),
+                (2, 2),
+                "not asked again and seeded again once the database answered: {cut}"
+            );
+        }
+    }
+
+    /// And a seed the record refuses, or a login the server refuses, fails
+    /// at once: nothing is seeded again into a record that answered no. So
+    /// does a failure that says only the client's "db error": a session's
+    /// connect says the server's words under it
+    /// (floor::tests::a_session_refused_by_a_database_shutting_down_says_the_servers_words_and_sqlstate).
+    #[test]
+    fn a_seed_the_record_refuses_fails_at_once() {
+        for refused in [
+            "seat seed refused: writer group 3 is past bor's count of 2",
+            "the connect to the record: db error: FATAL: password authentication failed for \
+             user \"meridian_conductor\" [sqlstate 28P01]",
+            "the connect to the record: db error",
+        ] {
+            let seeded = Cell::new(0);
+            let done: Result<u32, String> = again_once_connected(
+                "the ownership record's database",
+                "the ownership record's seed",
+                Instant::now(),
+                AT_MOST,
+                EVERY,
+                || Ok(()),
+                || {
+                    seeded.set(seeded.get() + 1);
+                    Err(refused.into())
+                },
+            );
+            assert_eq!(done, Err(refused.to_string()));
+            assert_eq!(seeded.get(), 1, "it was tried again: {refused}");
+        }
+    }
+
+    /// And one cut off again and again is given up on within the
+    /// migration's one bound, counted from the container's start.
+    #[test]
+    fn a_seed_cut_off_again_and_again_is_given_up_on_within_the_migrations_bound() {
+        let at_most = Duration::from_millis(300);
+        let since = Instant::now();
+        let done: Result<u32, String> = again_once_connected(
+            "the ownership record's database",
+            "the ownership record's seed",
+            since,
+            at_most,
+            EVERY,
+            || Ok(()),
+            || {
+                Err(
+                    "the connect to the record: db error: FATAL: the database system is \
+                    shutting down [sqlstate 57P03]"
+                        .into(),
+                )
+            },
+        );
+        assert!(done.unwrap_err().contains("shutting down"));
+        assert!(
+            since.elapsed() < at_most + Duration::from_millis(500),
+            "the seed took {:?}, past the bound of {at_most:?}",
+            since.elapsed()
         );
     }
 

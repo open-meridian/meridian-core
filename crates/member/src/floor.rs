@@ -202,15 +202,36 @@ pub(crate) fn opened(
     config: &postgres::Config,
     tls: meridian_changes::tls::DatabaseTls,
 ) -> Result<postgres::Client, String> {
-    let mut client = config
-        .connect(tls)
-        .map_err(|failed| format!("the connect to the record: {failed}"))?;
+    session("the record", config, tls)
+}
+
+/// A session on `on`, its statements bounded. One not made says the
+/// server's own words and its SQLSTATE where it answered
+/// ([`meridian_changes::serving::described`]): the client's word for every
+/// refusal is "db error", and a server shutting down, one still starting
+/// and a login refused are told apart only underneath it.
+pub(crate) fn session(
+    on: &str,
+    config: &postgres::Config,
+    tls: meridian_changes::tls::DatabaseTls,
+) -> Result<postgres::Client, String> {
+    let mut client = config.connect(tls).map_err(|failed| {
+        format!(
+            "the connect to {on}: {}",
+            meridian_changes::serving::described(&failed)
+        )
+    })?;
     client
         .batch_execute(&format!(
             "SET statement_timeout = {}",
             meridian_changes::serving::STATEMENT_TIMEOUT.as_millis()
         ))
-        .map_err(|failed| format!("the session's SET statement_timeout: {failed}"))?;
+        .map_err(|failed| {
+            format!(
+                "the session's SET statement_timeout: {}",
+                meridian_changes::serving::described(&failed)
+            )
+        })?;
     Ok(client)
 }
 

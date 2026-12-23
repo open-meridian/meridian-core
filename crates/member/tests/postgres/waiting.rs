@@ -98,6 +98,72 @@ fn forward(port: u16, upstream: String) {
     });
 }
 
+/// [`forward`], but a session whose start `refuse` says yes to is answered
+/// as a Postgres stopping answers one -- FATAL 57P03, "the database system
+/// is shutting down" -- and closed, carried nowhere.
+fn forward_unless(port: u16, upstream: String, refuse: impl Fn() -> bool + Send + 'static) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("the forwarder's port");
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            // The startup message: its length, itself included, then the
+            // rest. A request for TLS before it is answered no.
+            let mut startup = Vec::new();
+            loop {
+                let mut length = [0u8; 4];
+                if client.read_exact(&mut length).is_err() {
+                    break;
+                }
+                let mut rest = vec![0u8; (u32::from_be_bytes(length) as usize).saturating_sub(4)];
+                if client.read_exact(&mut rest).is_err() {
+                    break;
+                }
+                if rest.len() == 4 && rest[..2] == [0x04, 0xd2] {
+                    if client.write_all(b"N").is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                startup.extend_from_slice(&length);
+                startup.extend_from_slice(&rest);
+                break;
+            }
+            if startup.is_empty() {
+                continue;
+            }
+            if refuse() {
+                let fields = b"SFATAL\0VFATAL\0C57P03\0Mthe database system is shutting down\0\0";
+                let mut said = vec![b'E'];
+                said.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+                said.extend_from_slice(fields);
+                std::thread::spawn(move || {
+                    // Heard to its end, so the close does not reset what
+                    // was just said.
+                    if client.write_all(&said).is_ok() {
+                        let mut heard = [0u8; 512];
+                        while matches!(client.read(&mut heard), Ok(1..)) {}
+                    }
+                });
+                continue;
+            }
+            let Ok(mut server) = TcpStream::connect(&upstream) else {
+                continue;
+            };
+            if server.write_all(&startup).is_err() {
+                continue;
+            }
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+}
+
 /// A component, started with only the environment it is given, and what it
 /// has said so far.
 struct Running {
@@ -464,6 +530,80 @@ fn a_migration_that_fails_once_connected_fails_at_once() {
         "it waited on a failed migration:\n{said}"
     );
     assert!(!said.contains("panicked"), "it panicked:\n{said}");
+}
+
+/// PR CI 51298530781's ha upgrade: the second upgrade's roll stopped the
+/// database's primary as the conductor's migrate container, its schema
+/// applied and its grant made, opened the session its seed of the ownership
+/// record reads its heads on. That connect had one attempt -- "the connect
+/// to the record: db error" -- and the Job, which runs with no retries,
+/// failed. The real binary's `migrate`, its store's database refusing the
+/// first session after its schema is applied and the third as one shutting
+/// down does (57P03): the seed is waited for and made again, as the
+/// migration and its grant are, the refusal said with the server's words
+/// and its SQLSTATE, and the seat is seeded and the heads stamped.
+#[test]
+fn a_migrations_seed_whose_database_is_shutting_down_waits_for_it_and_seeds() {
+    let schema = scratch_schema("seed_cut");
+    let direct = url_for(schema.name(), None);
+    let database = free_port();
+    let through = url_for(schema.name(), Some(&format!("127.0.0.1:{database}")));
+
+    // Whether the schema is applied, asked beside the migration, never
+    // through the forwarder.
+    let applied = meridian_config::PostgresStore::connect(&direct, 1).expect("connects");
+    let after = AtomicU64::new(0);
+    forward_unless(database, database_address(), move || {
+        if applied.verify().is_err() {
+            return false;
+        }
+        matches!(after.fetch_add(1, Ordering::SeqCst), 0 | 2)
+    });
+
+    let mut migration = Running::start_with(
+        &crate::binary("meridian-conductor"),
+        &["migrate"],
+        &[
+            ("MERIDIAN_CONFIG_DATABASE_URL", through),
+            (meridian_member::record::URL_VAR, direct.clone()),
+        ],
+    );
+    let exited = migration.exited(Duration::from_secs(90));
+    let said = migration.said();
+    assert!(
+        exited.success(),
+        "a seed whose database was shutting down failed the migration ({exited}):\n{said}"
+    );
+    assert!(!said.contains("panicked"), "it panicked:\n{said}");
+    assert!(
+        said.contains("the database system is shutting down") && said.contains("[sqlstate 57P03]"),
+        "it did not say why it waited, in the server's words and its SQLSTATE:\n{said}"
+    );
+    assert!(
+        said.contains("the ownership record's seed was cut off by its database restarting"),
+        "a session refused after the wait's answer was not made again:\n{said}"
+    );
+    let mut record = postgres::Client::connect(&direct, postgres::NoTls).unwrap();
+    let passed: bool = record
+        .query_one(
+            "SELECT count(*) = 1 FROM ownership_change WHERE what = 'seed:conductor'",
+            &[],
+        )
+        .map(|row| row.get(0))
+        .unwrap_or(false);
+    let (holder, _, generation) = seat_held(&mut record, "conductor");
+    assert!(
+        passed && holder.is_none(),
+        "the conductor's seed has not passed once, its seat seeded and untaken:\n{said}"
+    );
+    let head = meridian_config::postgres::CHANGES
+        .head_token(&mut record)
+        .unwrap();
+    assert!(
+        head.generation == generation
+            && said.contains("the heads at no generation are stamped with the record's"),
+        "its heads are not stamped with the record's generation {generation}:\n{said}"
+    );
 }
 
 /// DL 2026-12-21, condition 4 (the CTO's reds 1, 2 and 8): a store with no

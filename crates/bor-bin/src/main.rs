@@ -110,7 +110,7 @@ fn run() -> Result<(), String> {
             // Then its heads still at generation 0 stamped with the
             // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
             let generation =
-                meridian_member::record::seed_groups("bor", |count, database, databases| {
+                meridian_member::record::seed_groups("bor", &url, |count, database, databases| {
                     // One read of this database: its heads, epochs and
                     // journals as one snapshot (review-b1-rows-1-2 F2).
                     let held = PostgresStore::connect(&url, 1)
@@ -125,13 +125,16 @@ fn run() -> Result<(), String> {
                     })
                 })?;
             if let Some(generation) = generation {
-                PostgresStore::connect(&url, 1)
-                    .and_then(|store| store.stamp_generation(generation))
-                    .map_err(|failed| {
-                        format!(
-                            "the heads could not be stamped with generation {generation}: {failed}"
-                        )
-                    })?;
+                // Waited for and made again as the seed is: the stamp
+                // writes only heads still at generation 0.
+                meridian_member::seed_once_it_answers("the book's database", &[&url], || {
+                    PostgresStore::connect(&url, 1)
+                        .and_then(|store| store.stamp_generation(generation))
+                        .map_err(|failed| failed.to_string())
+                })
+                .map_err(|failed| {
+                    format!("the heads could not be stamped with generation {generation}: {failed}")
+                })?;
             }
             return Ok(());
         }

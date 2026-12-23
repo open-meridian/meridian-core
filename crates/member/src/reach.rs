@@ -302,6 +302,44 @@ pub mod fakes {
         port
     }
 
+    /// A server that refuses every session's start as a Postgres stopping
+    /// does: FATAL 57P03, "the database system is shutting down", and the
+    /// connection closed.
+    pub fn shutting_down() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for accepted in listener.incoming() {
+                std::thread::spawn(move || {
+                    let mut stream = accepted.unwrap();
+                    // The startup message: its length, itself included,
+                    // then the rest.
+                    let mut length = [0u8; 4];
+                    if stream.read_exact(&mut length).is_err() {
+                        return;
+                    }
+                    let mut rest =
+                        vec![0u8; (u32::from_be_bytes(length) as usize).saturating_sub(4)];
+                    if stream.read_exact(&mut rest).is_err() {
+                        return;
+                    }
+                    let fields = b"SFATAL\0VFATAL\0C57P03\0\
+                        Mthe database system is shutting down\0\0";
+                    let mut said = vec![b'E'];
+                    said.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+                    said.extend_from_slice(fields);
+                    // Heard to its end, so the close does not reset what
+                    // was just said.
+                    if stream.write_all(&said).is_ok() {
+                        let mut heard = [0u8; 512];
+                        while matches!(stream.read(&mut heard), Ok(1..)) {}
+                    }
+                });
+            }
+        });
+        port
+    }
+
     fn started(mut stream: TcpStream) {
         if !start(&mut stream) {
             return;
