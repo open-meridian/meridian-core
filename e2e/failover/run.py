@@ -5713,7 +5713,8 @@ def properties(s, after):
     for said in gone:
         print(f"      properties after {after}: not judged: the moves' closes: {said}", flush=True)
     closes = {**let_go_closes(moved, {RECORD_STORE.get(store, store): pods for store, pods in several.items()}), **closes}
-    broken += [f"{'book' if store == 'bor' else store}: {said}" for store, said in opened_below(closes, opens)]
+    broken += [f"{'book' if store == 'bor' else store}: {said}" for store, said in
+               (*closes_differ(MOVES_SAID), *opened_below(closes, opens))]
     moves = {(store, item, token) for token, items in given.items() for store, item in items}
     if moves and not moves & set(closes):
         # Not one close known: said of each below, and a fault where a mover
@@ -5816,9 +5817,10 @@ def closes_said():
     run (MOVES_SAID): no row keeps a
     close once the item is open again. The mover's line alone is the close:
     a target that lost the source's last says a lower one, and would be
-    judged by it (the review of 2026-12-22, B). The least said at a token is
-    its move's: a later move that was undone lets the item go again, further
-    on, and leaves its token.
+    judged by it (the review of 2026-12-22, B). The least open said at a
+    token is its move's: a later move that was undone opens the item again,
+    further on, at that token. A token has one close: another said at it is
+    a fault (`closes_differ`).
 
     `unread` names each pod that runs, ready and not going, whose log was
     not answered, nor when asked again for as long as a call for one may
@@ -5841,7 +5843,7 @@ def closes_said():
                 for previous in ((), ("--previous",)) if container.get("restartCount") else ((),):
                     said = kubectl("logs", name, "-c", container["name"], "--tail=-1", *previous,
                                    check=False, quiet=True)
-                    closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID["closes"], MOVES_SAID["opens"])
+                    closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID)
                     if said.returncode == 0 and not said.stdout.strip() and not previous:
                         gone.append(f"{name}'s log: read, and empty")
                     if said.returncode != 0:
@@ -5863,7 +5865,7 @@ def closes_said():
                 continue
             said = kubectl("logs", name, "-c", container, "--tail=-1", check=False, quiet=True)
             if said.returncode == 0:
-                closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID["closes"], MOVES_SAID["opens"])
+                closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID)
                 missed.remove(each)
         return not missed
     if missed:
@@ -5907,14 +5909,27 @@ def movers_running(moves):
     return running, unnamed
 
 
-def closes_in(store, said, closes, opens):
+def closes_in(store, said, kept):
     """What `said`, a log of `store`'s member, says of its moves, added to
-    `closes` and `opens` (`closes_said`)."""
+    `kept`: its `closes` and `opens` (`closes_said`), the least at each
+    token, and every close said, `each` (`closes_differ`)."""
+    closes, opens, each = kept["closes"], kept["opens"], kept.setdefault("each", {})
     for line in re.sub(r"\x1b\[[0-9;]*m", "", said).splitlines():
         of = opens if OPENED_WORDS in line else closes if any(words in line for words in CLOSED_WORDS) else None
         for item, sequence, epoch in CLOSE_SAID.findall(line) if of is not None else ():
             key = (store, item, int(epoch))
+            if of is closes:
+                each.setdefault(key, set()).add(int(sequence))
             of[key] = min(of.get(key, int(sequence)), int(sequence))
+
+
+def closes_differ(kept):
+    """Each move whose movers said more than one close at its token, `(store,
+    what)`: a switch gives one token at one close (M2 4.2 step 4), so the
+    source committed past the one it was switched at, or its end was lost."""
+    return [(store, f"{item}'s move at epoch {epoch} closed at {' and at '.join(map(str, sorted(said)))}, as its movers "
+                    f"said it: a token has one close")
+            for (store, item, epoch), said in sorted(kept.get("each", {}).items()) if len(said) > 1]
 
 
 def opened_below(closes, opens):

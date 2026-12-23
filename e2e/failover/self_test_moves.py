@@ -293,6 +293,15 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
                                              "      properties after two groups rolled: book's commits at a move's token: "
                                              "12 on P0 at epoch 96, given to bor's P0"])
 
+    def test_two_closes_said_at_its_token_are_a_fault(self):
+        """The lower one said replaced the other, unseen."""
+        self.kept.wrote("P0", 96, 12)
+        line = 'a partition moved to another writer group partition="P0" from=0 target=1 closing={} epoch=96'
+        with mock.patch.object(run, "MOVES_SAID", {"closes": {}, "opens": {}}):
+            run.closes_in("bor", "\n".join(map(line.format, (5, 3))), run.MOVES_SAID)
+            self.assertEqual(self.kept.broken(), "book: P0's move at epoch 96 closed at 3 and at 5, as its movers said "
+                                                 "it: a token has one close")
+
     def test_a_commit_at_it_at_or_below_the_moves_close_is_a_fault(self):
         """P0 closed at 5: the source's last entry, its place taken at the
         move's token, leaves a log whole and in epoch order."""
@@ -723,6 +732,20 @@ class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
                                  ({("bor", "P0", 58): 12102}, {("bor", "P0", 58): opened}))
         self.assertEqual(self.said({("bor", False): [self.OPENED.format(13000)], ("bor-group-1", False): [
             self.OPENED.format(12102)]}), ({}, {("bor", "P0", 58): 12102}))
+
+    def test_two_closes_at_one_token_are_a_fault(self):
+        """One switch gives one token, at one close: a second said at it, by
+        this log or another's, is a fault and never replaces the first."""
+        other = self.MOVED.replace("12102", "12090")
+        for logs in ({("bor", False): [self.MOVED, other]}, {("bor", False): [other], ("bor-group-1", False): [self.MOVED]}):
+            kept = {"closes": {}, "opens": {}}
+            self.read(logs, kept=kept)
+            self.assertEqual(run.closes_differ(kept), [("bor", "P0's move at epoch 58 closed at 12090 and at 12102, "
+                                                               "as its movers said it: a token has one close")])
+        kept = {"closes": {}, "opens": {}}
+        self.read({("bor", False): [self.MOVED, self.MOVED, self.OPENED.format(13000), self.OPENED.format(12102)],
+                   ("bor-group-1", False): [self.MOVED]}, kept=kept)
+        self.assertEqual(run.closes_differ(kept), [], "one close said again, and opens, are none")
 
     def test_the_words_are_the_products_own(self):
         source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates")
