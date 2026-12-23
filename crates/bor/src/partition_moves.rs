@@ -419,7 +419,6 @@ impl Mover {
                     continue;
                 };
                 if let Err(failed) = self.owed(&partition, &held.assigned, heads.get(&partition)) {
-                    eprintln!("DEBUGOWED {failed}");
                     tracing::warn!(
                         partition,
                         %failed,
