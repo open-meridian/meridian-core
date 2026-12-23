@@ -719,7 +719,7 @@ fn two_lake_databases(
 }
 
 /// [`two_lake_databases`], its seat re-taken as `component`.
-fn two_lake_databases_as(
+pub(super) fn two_lake_databases_as(
     component: &'static str,
     bound: Option<u32>,
 ) -> (

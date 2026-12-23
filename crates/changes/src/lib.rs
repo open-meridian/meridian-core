@@ -941,6 +941,15 @@ impl Fence {
         }
     }
 
+    /// Serve each of `items` still held for the words beside it: its silent
+    /// database's raise has committed (4.1 step 2). One held since for
+    /// another reason -- behind its last move's close, placed elsewhere,
+    /// under a move -- stays held.
+    pub fn serve_held_for(&self, items: &std::collections::BTreeMap<String, String>) {
+        self.unserved()
+            .retain(|item, why| items.get(item) != Some(why));
+    }
+
     /// Whether this writer serves `item` (M2 4.1, the new owner's side, per
     /// item): refused where it holds it unserved, with the words naming the
     /// item and why, the database where the database is the cause. Never

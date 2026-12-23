@@ -201,15 +201,7 @@ impl PostgresStore {
     /// take.
     pub(super) fn hold_away(&self, away: &Away) {
         for (range, row) in away {
-            let words = meridian_changes::not_served(
-                range,
-                &format!(
-                    "the ownership record places it in writer group {}, database {}, not with this writer",
-                    row.writer_group,
-                    row.database
-                        .map_or_else(|| "none".to_string(), |d| d.to_string()),
-                ),
-            );
+            let words = elsewhere(range, row);
             tracing::warn!(range, %words, "a range open here is placed elsewhere: not raised");
             self.hold_one(range, words);
         }
@@ -280,6 +272,56 @@ impl PostgresStore {
             self.groups.assign(item, Some(mine));
         }
         Ok(())
+    }
+
+    /// Refused, with nothing raised, where the record places the open range
+    /// `item`, its head below this writer's token for it, elsewhere, or where
+    /// it is behind the sequence its last move closed at: this writer's
+    /// raise passed it by, or a failover brought it back (M2 2.2; 4.2 step
+    /// 5; 4.6). A record that does not answer refuses that write alone, to
+    /// be asked again. One the record holds no row of is raised, as a take
+    /// raises it. Read under the row's lock in `tx`, at the first write to a
+    /// head below its writer's token alone -- a dataset's first, made below
+    /// it (3.3 N1), and one its writer's raise did not reach: every write
+    /// after finds it at the token.
+    pub(super) fn admitted_below(&self, tx: &mut Transaction<'_>, item: &str) -> Result<()> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(());
+        };
+        let unread = |words: String| {
+            StoreError::Unavailable(format!(
+                "{item}'s row in the control database cannot be read ({words}): not raised, ask \
+                 again"
+            ))
+        };
+        let mut record = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
+        let named = Item {
+            store: LAKE.into(),
+            item: item.to_string(),
+        };
+        let Some(row) = assignment::now(&mut record, &named)
+            .map_err(|failed| unread(silent_where_cancelled(failed)))?
+        else {
+            return Ok(());
+        };
+        let (mine, count) = (self.groups.mine(), self.groups.count());
+        if row.placed_away(mine, count, self.database) {
+            return Err(StoreError::Unavailable(elsewhere(item, &row)));
+        }
+        if row.closed_sequence.is_none() {
+            return Ok(());
+        }
+        let head: i64 = tx
+            .query_one(
+                "SELECT head FROM lake_partition WHERE dataset = $1",
+                &[&item],
+            )
+            .map_err(unavailable)?
+            .get(0);
+        match row.short_of_close(item, &self.named_here(), head.max(0) as u64) {
+            Some(words) => Err(StoreError::Unavailable(words)),
+            None => Ok(()),
+        }
     }
 
     /// `dataset` placed: its row as the record holds it where there is one,
@@ -410,4 +452,18 @@ impl PostgresStore {
         self.groups.assign(dataset, Some(mine));
         Ok(assigned.token)
     }
+}
+
+/// Why `range`, open here, is not served by this writer: `row` places it
+/// elsewhere.
+fn elsewhere(range: &str, row: &Assigned) -> String {
+    meridian_changes::not_served(
+        range,
+        &format!(
+            "the ownership record places it in writer group {}, database {}, not with this writer",
+            row.writer_group,
+            row.database
+                .map_or_else(|| "none".to_string(), |d| d.to_string()),
+        ),
+    )
 }

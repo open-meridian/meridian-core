@@ -7170,6 +7170,12 @@ impl PostgresStore {
             .set(stores.iter().map(Arc::downgrade).collect());
     }
 
+    /// Serve each of `items` still held for the words beside it
+    /// ([`meridian_changes::Fence::serve_held_for`]).
+    pub fn serve_held_for(&self, items: &std::collections::BTreeMap<String, String>) {
+        self.fence.serve_held_for(items);
+    }
+
     /// Hold `items` unserved by this store's writer, each with why
     /// ([`meridian_changes::Fence::hold_unserved`]).
     pub fn hold_unserved(&self, items: std::collections::BTreeMap<String, String>) {

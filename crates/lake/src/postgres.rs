@@ -838,6 +838,12 @@ impl PostgresStore {
         match self.fence.compare_presented(mine, head)? {
             meridian_changes::Admitted::Held => Ok((generation, held)),
             meridian_changes::Admitted::Raises(mine) => {
+                // Asked of the record first, as the book's batch does: no
+                // hold in memory alone keeps one placed elsewhere, or short
+                // of its close, from being raised.
+                if key != meridian_changes::CONTROL {
+                    self.admitted_below(tx, key)?;
+                }
                 let to = mine.epoch as i64;
                 let to_generation = i32::try_from(mine.generation).unwrap_or(i32::MAX);
                 match tx
@@ -6651,6 +6657,12 @@ impl PostgresStore {
 /// Where a range's head is, over the lake's several databases (step 3d;
 /// ruled 2026-11-14: each range is written and read where its head is).
 impl PostgresStore {
+    /// Serve each of `items` still held for the words beside it
+    /// ([`meridian_changes::Fence::serve_held_for`]).
+    pub fn serve_held_for(&self, items: &std::collections::BTreeMap<String, String>) {
+        self.fence.serve_held_for(items);
+    }
+
     /// Hold `items` unserved by this store's writer, each with why
     /// ([`meridian_changes::Fence::hold_unserved`]).
     pub fn hold_unserved(&self, items: std::collections::BTreeMap<String, String>) {

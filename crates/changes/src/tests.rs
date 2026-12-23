@@ -577,11 +577,17 @@ fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
         "{refused}"
     );
     assert_eq!(unraised.take().map(|(_, silent)| silent), Some(vec![1]));
-    assert_eq!(unraised.answered(&by, 1), vec!["P1", "P2"]);
+    fence.hold_one("P2", "behind its close".into());
+    let answered = unraised.answered(&by, 1);
+    assert_eq!(answered.keys().collect::<Vec<_>>(), vec!["P1", "P2"]);
     assert!(unraised.take().is_none(), "nothing left to raise");
-    fence.serve(["P1"]);
+    fence.serve_held_for(&answered);
     assert_eq!(fence.serves("P1"), Ok(()));
-    assert!(fence.serves("P2").is_err(), "served only as named");
+    assert_eq!(
+        fence.serves("P2"),
+        Err("behind its close".into()),
+        "held for another reason: held still"
+    );
     fence.adopt_raised(&by, seat, "1/00000001".into());
     assert_eq!(
         fence.serves("P2"),

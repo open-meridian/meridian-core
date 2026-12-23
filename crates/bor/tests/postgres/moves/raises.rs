@@ -363,3 +363,62 @@ fn a_seat_taken_again_for_one_database_is_raised_in_the_other_before_a_commit_th
         "the same take, raised once"
     );
 }
+
+/// M2 4.2 step 5 beside 4.1 step 2: a partition behind its last close is
+/// held unserved, and named so, by the take of its own database, and stays
+/// held once the take over every database ends -- `silent` first, where its
+/// database did not answer that take, and does at the next act. Before, the
+/// take's last step dropped the hold.
+fn short_of_its_close_stays_held(component: &'static str, silent: bool) {
+    use super::super::seats::{act_once, two_book_databases_as, with_items_in};
+    use meridian_bor::store::placement_of;
+    let (urls, spread, _record) = two_book_databases_as(component, 2, Some(1000));
+    assert!(Store::adopt(&spread).unwrap() > 0);
+    let acted = || loop {
+        let account = unique("ACC-short");
+        if placement_of(&account, 2) == "P1" {
+            break Store::place_first(&spread, &account, &account)
+                .and_then(|_| act_once(&spread, &account));
+        }
+    };
+    let head = || -> i64 {
+        postgres::Client::connect(&urls[1], postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT sequence FROM book_partition_head WHERE partition = 'P1'",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    let was = head();
+    if silent {
+        admin
+            .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+    }
+    let mut by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 45)]);
+    by.items[1].assigned.closed_sequence = Some(was as u64 + 1);
+    Store::take_over(&spread, &by).expect("home answers");
+    if silent {
+        acted().expect_err("its database is silent");
+        admin.batch_execute("ROLLBACK").unwrap();
+    }
+    for _ in 0..2 {
+        let refused = acted().expect_err("behind its close").to_string();
+        assert!(meridian_changes::is_not_served(&refused), "{refused}");
+        assert!(refused.contains("closed at sequence"), "{refused}");
+    }
+    assert_eq!(head(), was, "written short");
+}
+
+#[test]
+fn a_partition_short_of_its_close_stays_held_once_every_database_is_taken() {
+    short_of_its_close_stays_held("bor-raise-test-short", false);
+}
+
+#[test]
+fn a_partition_short_of_its_close_stays_held_once_its_silent_database_is_raised() {
+    short_of_its_close_stays_held("bor-raise-test-short-silent", true);
+}

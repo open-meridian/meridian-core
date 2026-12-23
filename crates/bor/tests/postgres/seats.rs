@@ -706,7 +706,7 @@ fn two_book_databases(
 }
 
 /// [`two_book_databases`], its seat re-taken as `component`.
-fn two_book_databases_as(
+pub(super) fn two_book_databases_as(
     component: &'static str,
     count: u32,
     bound: Option<u32>,
@@ -747,7 +747,7 @@ fn two_book_databases_as(
 }
 
 /// `with_items`, each item in the database the record names for it.
-fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
+pub(super) fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
     let mut by = with_items(
         epoch,
         &items
