@@ -7,6 +7,7 @@
 use super::*;
 
 mod held;
+mod named;
 mod opened;
 mod reopen;
 
@@ -47,9 +48,13 @@ pub struct SwitchTimes {
 }
 
 /// The ownership record's switch of a move (M2 4.2 step 4), as the mover
-/// asks it: the item's new token, or why not.
-pub type Switching<'a> =
-    dyn Fn() -> std::result::Result<meridian_changes::token::Token, String> + 'a;
+/// asks it: the item's new token, or why not. `named`, where the record
+/// names the target's group and database already: the token its row holds,
+/// which `switch` answers with nothing changed there.
+pub struct Switching<'a> {
+    pub switch: &'a (dyn Fn() -> std::result::Result<meridian_changes::token::Token, String> + 'a),
+    pub named: Option<meridian_changes::token::Token>,
+}
 
 /// How a range's switch ended (section 6.8).
 #[derive(Debug, Clone, PartialEq)]
@@ -542,6 +547,18 @@ impl PostgresStore {
         }
         times.waited = asked.elapsed();
         *locked = Some((std::time::Instant::now(), None));
+        // Named in the record already: the row the open is made over
+        // against the named token, before anything is let go. Here, under
+        // its lock; in another database, read with no lock of its own held
+        // with this one, so a raise between this read and the open is still
+        // refused by the open, as fenced, its source let go.
+        if let Some(token) = switching.and_then(|switch| switch.named) {
+            let d = to.database_number();
+            match same {
+                true => named::guard(&mut tx, partition, d, target, token)?,
+                false => named::guard(&mut *to.conn()?, partition, d, target, token)?,
+            }
+        }
         let source = range_tip_of(&mut tx, partition)?.unwrap_or_default();
         let closing = source.head;
         let from = source.writer_group.unwrap_or_else(|| {
@@ -598,7 +615,7 @@ impl PostgresStore {
                 // a test stops it here.
                 meridian_changes::moves::points::reached("lake.switch.let-go", partition)
                     .map_err(StoreError::Unavailable)?;
-                let token = switch().map_err(StoreError::Unavailable)?;
+                let token = (switch.switch)().map_err(StoreError::Unavailable)?;
                 self.groups.assign(partition, Some(target));
                 let taken_back = ours_key
                     .as_deref()
@@ -780,7 +797,7 @@ impl PostgresStore {
         // Through the record: its switch before the target opens, and the
         // open under the token it answers (4.2 steps 4-5).
         let token = match switching {
-            Some(switch) => Some(switch().map_err(StoreError::Unavailable)?),
+            Some(switch) => Some((switch.switch)().map_err(StoreError::Unavailable)?),
             None => None,
         };
         let epoch = token.map_or(epoch, |token| token.epoch);

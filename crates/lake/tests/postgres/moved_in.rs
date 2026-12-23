@@ -673,3 +673,164 @@ fn a_silent_record_pins_nothing_and_the_refusal_names_its_silence() {
     }
     assert_eq!(named_rows(&url, &dataset), (1, vec![]), "nothing named");
 }
+
+/// Whether `ended` is a move refused as a failed precondition whose words
+/// name `partition`, both groups and both tokens: never as fenced.
+fn refused_by_name(
+    ended: &Result<Ended, StoreError>,
+    partition: &str,
+    groups: (u32, u32),
+    tokens: (Token, Token),
+) -> bool {
+    match ended {
+        Err(StoreError::FailedPrecondition { field, words }) => {
+            *field == "partition"
+                && [
+                    partition.to_string(),
+                    format!("to writer group {}", groups.0),
+                    format!("names writer group {} at", groups.1),
+                    format!("under {}", tokens.0),
+                    format!("at {}", tokens.1),
+                ]
+                .iter()
+                .all(|said| words.contains(said.as_str()))
+        }
+        _ => false,
+    }
+}
+
+/// PR CI 51017592445, item 3 (CTO 2026-12-22, change 2; M2 4.2: a move
+/// ends served, by its target or, aborted, by its source): a range the
+/// record places at group 0 while the lake's row names group 1, held
+/// there at group 1's seat, above the record's token for it. A move of it
+/// to group 0 finds the record naming that group already: no intent, no
+/// switch, no new token. It is refused by name before anything is let go
+/// -- the range, both groups, both tokens -- and never as fenced: the row
+/// stays group 1's and open, the record is unchanged, group 1 writes on,
+/// and the sweep changes nothing. Before, the source was let go and the
+/// open under the record's token refused below the row's (`Fenced`):
+/// nothing aborted, the sweep's open was under the same token, and the
+/// range was written by nobody.
+#[test]
+fn a_move_to_the_group_the_record_names_already_is_refused_by_name_above_its_token_nothing_let_go()
+{
+    let (url, zero, one) = two_groups("lake-strand");
+    let dataset = written_by(&one, 1, "strand");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_strand_record", &dataset, 2, (0, 0));
+    let seat = seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
+    // Group 1 writes the range the record places at group 0: routed by
+    // the lake's row, at its own seat's epoch.
+    one.read_owners().unwrap();
+    one.record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
+        .expect("group 1 writes it by the lake's row");
+    let before = range_row(&url, &dataset);
+    let named = now(&record, &dataset);
+    let held = Token {
+        generation: before.2 as u32,
+        epoch: before.1 as u64,
+    };
+    assert!(
+        (before.0, before.3.as_str()) == (1, "open")
+            && (named.writer_group, named.database, named.moving_to) == (0, Some(0), None)
+            && held > named.token,
+        "group 1's row above the token the record names group 0 under: {before:?}, {named:?}"
+    );
+    let mover = mover(&zero, &record, seat);
+    let ended = mover.run(&dataset, 0, &Asked::default());
+    assert!(
+        refused_by_name(&ended, &dataset, (0, 1), (named.token, held)),
+        "refused by name, never as fenced: {ended:?}"
+    );
+    assert_eq!(
+        range_row(&url, &dataset),
+        before,
+        "nothing let go by the move"
+    );
+    let (finished, swept) = (mover.finish_or_undo(), mover.sweep());
+    assert!(
+        finished.is_empty() && swept.is_empty(),
+        "nothing for the sweep: {finished:?}, {swept:?}"
+    );
+    assert_eq!(
+        (range_row(&url, &dataset), now(&record, &dataset)),
+        (before, named),
+        "the row and the record as they were"
+    );
+    zero.read_owners().unwrap();
+    one.read_owners().unwrap();
+    let by_zero = zero
+        .record(&dataset, vec![trade(&dataset, "w2", "BTC-USD", 30)], 3_000)
+        .map(|done| done.head);
+    assert!(
+        matches!(by_zero, Err(StoreError::NotOwned { group: 1, .. })),
+        "group 0 is answered not the owner, naming group 1: {by_zero:?}"
+    );
+    one.record(&dataset, vec![trade(&dataset, "w3", "BTC-USD", 40)], 4_000)
+        .expect("group 1 writes on");
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "no writer was told a newer writer holds the range"
+    );
+}
+
+/// CTO 2026-12-22, change 2, between databases: the record names group 1
+/// in database 1 for a range written by group 0 in database 0, and
+/// database 1's row of it -- a pointer, let go -- is held above the
+/// record's token (raised here by hand: a fence the record has since
+/// lost). The move to group 1 is refused by name before the source lets
+/// go, the target database's row read first; nothing is written in either
+/// database, and group 0 writes on. Before, the target's row was written
+/// over as a pointer at the source's token and opened under the record's,
+/// below what it held.
+#[test]
+fn a_move_between_databases_to_the_group_the_record_names_already_is_refused_above_its_token() {
+    let a = across("lake-named-across", false);
+    let partition = a.dataset.clone();
+    let record = record_of("lake_named_across_record", &partition, 2, (1, 1));
+    let mover = a.mover().through_record(opener(&record), mover_of(&record));
+    let named = now(&record, &partition);
+    let source = range_row(&a.urls[0], &partition);
+    let head = a.zeros[0]
+        .range_tip(&partition)
+        .unwrap()
+        .expect("a row")
+        .head;
+    a.zeros[1]
+        .point_moved_in(&a.zeros[0], &partition, head, 1)
+        .unwrap();
+    let held = Token {
+        generation: named.token.generation,
+        epoch: named.token.epoch + 5,
+    };
+    postgres::Client::connect(&a.urls[1], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE lake_partition SET generation = $2, epoch = $3 WHERE dataset = $1",
+            &[&partition, &(held.generation as i32), &(held.epoch as i64)],
+        )
+        .unwrap();
+    let target = range_row(&a.urls[1], &partition);
+    let ended = mover.run(&partition, 1, &Asked::default());
+    assert!(
+        refused_by_name(&ended, &partition, (1, 1), (named.token, held)),
+        "refused by name, never as fenced: {ended:?}"
+    );
+    assert_eq!(
+        (
+            range_row(&a.urls[0], &partition),
+            range_row(&a.urls[1], &partition),
+            now(&record, &partition)
+        ),
+        (source, target, named),
+        "neither database's row nor the record changed"
+    );
+    a.zero
+        .record(
+            &partition,
+            vec![trade(&partition, "w1", "BTC-USD", 20)],
+            2_000,
+        )
+        .expect("group 0 writes on in database 0");
+}

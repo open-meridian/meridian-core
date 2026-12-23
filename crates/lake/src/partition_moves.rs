@@ -470,7 +470,10 @@ impl Mover {
             read.writer_group,
             source,
             to,
-            Some(&switch as &Switching<'_>),
+            Some(&Switching {
+                switch: &switch,
+                named: None,
+            }),
         )?;
         match ended {
             Ended::Moved(_) => {
@@ -707,7 +710,10 @@ impl Mover {
             from,
             source,
             here,
-            Some(&switch as &Switching<'_>),
+            Some(&Switching {
+                switch: &switch,
+                named: None,
+            }),
         )? {
             Ended::Moved(_) => {
                 tracing::info!(
@@ -1028,7 +1034,14 @@ impl Mover {
                 Through::Named(token) => Ok(*token),
             }
         };
+        // Named there already: guarded under the range's row before it is
+        // let go (no intent to abort, were its open refused after).
+        let named = match &through {
+            Some(Through::Named(token)) => Some(*token),
+            _ => None,
+        };
         let switching = through.as_ref().map(|through| move || switch(through));
+        let switching = switching.as_ref().map(|switch| Switching { switch, named });
         let ended = self.warm_and_switch(
             partition,
             target,
@@ -1036,9 +1049,7 @@ impl Mover {
             from,
             source,
             to,
-            switching
-                .as_ref()
-                .map(|switching| switching as &Switching<'_>),
+            switching.as_ref(),
         );
         if let Some(Through::Intended(intended)) = &through {
             // Not let go: aborted in the record too (M2 4.2, Abort). Let go
