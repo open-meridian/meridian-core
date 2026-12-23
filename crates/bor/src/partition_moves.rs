@@ -206,10 +206,12 @@ impl Mover {
     /// The move's intent (M2 4.2 step 1): `partition`'s row `open` under
     /// its group -> `moving` to `target` in database `to_database`. None
     /// where the moves are not run through the record. Refused by name
-    /// where the record holds no row for it, or refuses the intent.
+    /// where the record holds no row for it, or refuses the intent, or
+    /// where `source` holds it short of its last move's close.
     fn intend(
         &self,
         partition: &str,
+        source: &PostgresStore,
         target: u32,
         to_database: u32,
         asked: &Asked,
@@ -234,6 +236,9 @@ impl Mover {
                 ),
             })?;
         drop(client);
+        if let Some(refused) = self.short_of_close(partition, &read, source)? {
+            return Err(refused);
+        }
         let to = (target, to_database);
         let why = if asked.reason.trim().is_empty() {
             "moved by the changed count of writer groups".to_string()
@@ -253,6 +258,51 @@ impl Mover {
                 ..read
             },
         }))
+    }
+
+    /// Why `partition` is not moved from `source`, which holds it short of
+    /// the close on its `row`: closed there, the record would say no more
+    /// that anything is missing (M2 4.2 step 5; I7). None where it holds
+    /// that much, or no switch wrote a close.
+    fn short_of_close(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        source: &PostgresStore,
+    ) -> Result<Option<StoreError>> {
+        let holds = source.tip(partition)?.map_or(0, |tip| tip.head);
+        Ok(row
+            .closed_sequence
+            .filter(|closed| holds < *closed)
+            .map(|closed| self.not_moved_short(partition, closed, source, holds)))
+    }
+
+    /// The refusal of a move of `partition` from `source`, which holds it
+    /// through `holds`: how far each database read holds it, said.
+    fn not_moved_short(
+        &self,
+        partition: &str,
+        closed: u64,
+        source: &PostgresStore,
+        holds: u64,
+    ) -> StoreError {
+        let read: Vec<(String, u64)> = self
+            .stores
+            .iter()
+            .filter_map(|store| {
+                let tip = store.tip(partition).ok().flatten()?;
+                Some((store.named_here(), tip.head.min(tip.held)))
+            })
+            .collect();
+        StoreError::Precondition {
+            field: "partition",
+            words: assignment::not_moved_short(
+                partition,
+                closed,
+                &(source.named_here(), holds),
+                &read,
+            ),
+        }
     }
 
     /// The record's switch of an intended move (M2 4.2 step 4), its source
@@ -311,7 +361,8 @@ impl Mover {
     /// - its source let go, and its target past the count or not holding
     ///   the partition at the source's close: undone, the record's abort,
     ///   and the source opened again from its own chain under the row's
-    ///   token (4.2, Abort);
+    ///   token (4.2, Abort); so too where the source is short of its last
+    ///   move's close, but not opened: held unserved by name (step 5);
     /// - any other way: left `moving`, said.
     ///
     /// And each `open` row whose head in the database it names is let go
@@ -435,7 +486,7 @@ impl Mover {
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
             if across {
-                self.let_go_aborted(to, partition);
+                self.let_go_aborted(source, to, partition, read.closed_sequence);
             }
             tracing::info!(
                 partition,
@@ -450,7 +501,14 @@ impl Mover {
         source.hold_moving(partition);
         to.hold_moving(partition);
         let closing = tip.head;
-        let at = if across {
+        // Short of its last move's close: never finished there, and what
+        // its target holds is not copied over (4.2 step 5; I7).
+        let short = read
+            .short_of_close(partition, &source.named_here(), closing)
+            .is_some();
+        let at = if short {
+            None
+        } else if across {
             let copied = to.tip(partition)?.map_or(0, |held| held.held);
             to.copy_partition_from(source, partition, copied)?;
             // Its head let go at the close as the copy's last commit left
@@ -475,24 +533,27 @@ impl Mover {
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
             if across {
-                self.let_go_aborted(to, partition);
+                self.let_go_aborted(source, to, partition, read.closed_sequence);
             }
             tracing::info!(
                 partition,
                 from = read.writer_group,
                 target,
                 closing,
+                short,
                 "a move its mover stopped in after its source let go is undone from the record: its \
-                 target does not hold the partition at the source's close, or its group is past \
-                 the count"
+                 target does not hold the partition at the source's close, its source is short of \
+                 its last move's, or its group is past the count"
             );
             let undone = Assigned {
                 moving_to: None,
                 ..read.clone()
             };
-            self.reopen(partition, &undone)?;
-            to.serve([partition]);
-            return Ok(None);
+            let reopened = self.reopen(partition, &undone);
+            if across || reopened.is_ok() {
+                to.serve([partition]);
+            }
+            return reopened.map(|()| None);
         }
         if across {
             self.fence_other(
@@ -715,7 +776,10 @@ impl Mover {
             from,
             source,
             to,
-            Some(&switch),
+            Some(&Switching {
+                switch: &switch,
+                closed: Some(closed),
+            }),
         )? {
             Ended::Moved(_) => {
                 tracing::warn!(
@@ -1091,7 +1155,7 @@ impl Mover {
         let source = from_database.map_or_else(|| self.database_of(from), |d| &self.stores[d]);
         let to = self.database_of(target);
         let to_database = meridian_changes::databases::of_group(target, self.stores.len() as u32);
-        let intended = self.intend(partition, target, to_database, asked)?;
+        let intended = self.intend(partition, source, target, to_database, asked)?;
         // A mover stopped here leaves the record `moving` and its source
         // open, undone from the record (M2 4.2, Crashes): a test stops it
         // here.
@@ -1102,9 +1166,13 @@ impl Mover {
             switch_asked.set(true);
             self.switch_record(intended, closing)
         };
-        let switching = intended
+        let closed = intended
+            .as_ref()
+            .and_then(|intended| intended.moving.closed_sequence);
+        let switch = intended
             .as_ref()
             .map(|intended| move |closing: u64| switch(intended, closing));
+        let switching = switch.as_ref().map(|switch| Switching { switch, closed });
         let ended = self.warm_and_switch(
             partition,
             target,
@@ -1112,9 +1180,7 @@ impl Mover {
             from,
             source,
             to,
-            switching
-                .as_ref()
-                .map(|switching| switching as &Switching<'_>),
+            switching.as_ref(),
         );
         if let Some(intended) = &intended {
             // Not let go: aborted in the record too (M2 4.2, Abort). Let go
@@ -1144,6 +1210,7 @@ impl Mover {
         switching: Option<&Switching<'_>>,
     ) -> Result<Ended> {
         let across = !Arc::ptr_eq(source, to);
+        let closed = switching.and_then(|switching| switching.closed);
         let aborted = |cause: MoveAbortCause, finding: Option<IntegrityFinding>| {
             Ended::Aborted(
                 PartitionMoveAborted {
@@ -1236,13 +1303,13 @@ impl Mover {
                 // later, and the copy's accounts are what a finish opens
                 // (M2 4.2, Crashes).
                 if across && matches!(source.tip(partition), Ok(Some(tip)) if !tip.let_go) {
-                    self.let_go_aborted(to, partition);
+                    self.let_go_aborted(source, to, partition, closed);
                 }
                 return Err(failed);
             }
         };
         if across && !matches!(switched, Switched::Moved { .. } | Switched::LetGo { .. }) {
-            self.let_go_aborted(to, partition);
+            self.let_go_aborted(source, to, partition, closed);
         }
         match switched {
             Switched::Moved { closing, epoch } | Switched::LetGo { closing, epoch } => {
@@ -1293,6 +1360,9 @@ impl Mover {
                 }))
             }
             Switched::TimedOut => Ok(aborted(MoveAbortCause::Timeout, None)),
+            Switched::Short { holds } => {
+                Err(self.not_moved_short(partition, closed.unwrap_or(0), source, holds))
+            }
             Switched::DigestDiffers {
                 closing,
                 source: theirs,
@@ -1326,7 +1396,29 @@ impl Mover {
 impl Mover {
     /// What an aborted move copied into `to` of `partition`'s accounts let
     /// go there, where its head is not written (the review's M4, C5).
-    fn let_go_aborted(&self, to: &PostgresStore, partition: &str) {
+    /// Kept where `source` is not known to hold the partition through its
+    /// last move's close, `closed`, or as far as `to` does: `to`'s may be
+    /// the one whole copy.
+    fn let_go_aborted(
+        &self,
+        source: &PostgresStore,
+        to: &PostgresStore,
+        partition: &str,
+        closed: Option<u64>,
+    ) {
+        let holds = source.tip(partition).ok().flatten().map(|tip| tip.head);
+        let there = to.tip(partition).ok().flatten().map_or(0, |tip| tip.head);
+        if holds.is_none_or(|holds| holds < closed.unwrap_or(0).max(there)) {
+            tracing::warn!(
+                partition,
+                holds,
+                closed,
+                there,
+                "an aborted move's source holds less than its last move closed at, or than its \
+                 target: the target's accounts are kept"
+            );
+            return;
+        }
         let written = to.tip(partition).ok().flatten().is_some_and(|tip| {
             !tip.let_go && tip.writer_group == Some(self.owner_now(partition).unwrap_or(u32::MAX))
         });

@@ -6,6 +6,9 @@
 use super::*;
 use meridian_changes::moves::points;
 
+#[path = "closes/lower.rs"]
+mod lower;
+
 pub(super) fn session(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()
 }

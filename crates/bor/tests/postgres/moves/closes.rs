@@ -5,6 +5,9 @@
 
 use super::*;
 
+#[path = "closes/lower.rs"]
+mod lower;
+
 /// A session on `url` that may take entries out, as a failover that lost
 /// them would.
 fn losing(url: &str) -> postgres::Client {

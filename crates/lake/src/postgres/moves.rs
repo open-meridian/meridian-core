@@ -10,6 +10,9 @@ mod held;
 mod named;
 mod opened;
 mod reopen;
+mod switching;
+
+pub use switching::Switching;
 
 /// Where a range stands in one database, as a move reads it: its head, the
 /// last row of its own this database holds (its sequence, digest and
@@ -56,16 +59,6 @@ pub struct SwitchTimes {
     pub held: std::time::Duration,
 }
 
-/// The ownership record's switch of a move (M2 4.2 step 4), as the mover
-/// asks it: the item's new token, or why not. `named`, where the record
-/// names the target's group and database already: the token its row holds,
-/// which `switch` answers with nothing changed there.
-pub struct Switching<'a> {
-    pub switch:
-        &'a (dyn Fn(u64) -> std::result::Result<meridian_changes::token::Token, String> + 'a),
-    pub named: Option<meridian_changes::token::Token>,
-}
-
 /// How a range's switch ended (section 6.8).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Switched {
@@ -78,6 +71,9 @@ pub enum Switched {
         target: Vec<u8>,
         at_ns: i64,
     },
+    /// The source, held, holds the range through a sequence short of its
+    /// last move's close: nothing let go, the source as it was.
+    Short { holds: u64 },
     /// The switch did not finish within its bound: the source owns.
     TimedOut,
     /// The source let go at `closing`, its row naming the target, and the
@@ -571,6 +567,9 @@ impl PostgresStore {
         }
         let source = range_tip_of(&mut tx, partition)?.unwrap_or_default();
         let closing = source.head;
+        if switching.is_some_and(|switching| switching.short(closing)) {
+            return Ok(Switched::Short { holds: closing });
+        }
         let from = source.writer_group.unwrap_or_else(|| {
             self.groups
                 .owner_by(partition, crate::range::dataset_of(partition))
@@ -1410,19 +1409,8 @@ impl PostgresStore {
         let held = row
             .as_ref()
             .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1)));
-        // Open here past the close: opened and written since the copy was
-        // asked for, by a mover after this one. Never pointed over.
-        if let_go
-            && row.as_ref().is_some_and(|row| {
-                row.get::<_, &str>(2) != meridian_changes::moves::LET_GO
-                    && row.get::<_, i64>(4) > closing as i64
-            })
-        {
-            return Err(StoreError::Unavailable(format!(
-                "range {partition}'s row in lake database {} is open past sequence {closing}: not \
-                 copied over",
-                self.database
-            )));
+        if let_go {
+            self.not_past(row.as_ref(), partition, closing)?;
         }
         if let (Some(mine), false) = (token, let_go) {
             match opened::stands(row.as_ref(), partition, closing, group, mine)? {

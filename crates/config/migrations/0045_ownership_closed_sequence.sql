@@ -13,6 +13,8 @@
 --   argument, required: a call without it, or with null, is refused and
 --   writes nothing, since a target would then open at whatever its
 --   database holds. The switch's change row says it too (`closed at`).
+--   A close below the row's is refused by name: its source lost what its
+--   last move compared, and the row is what says so.
 -- - `ownership_item_now` (0041) and `ownership_list_items` (0042), each
 --   answering it as their last column, so an older binary's read by name
 --   is unchanged.
@@ -81,6 +83,7 @@ DECLARE
     held_state text;
     held_to    integer;
     held_to_in integer;
+    held_closed bigint;
     seat_by    text;
     seat_at    bigint;
     group_at   bigint;
@@ -109,12 +112,17 @@ BEGIN
     END IF;
 
     SELECT g.generation INTO STRICT generation FROM ownership_generation g FOR SHARE;
-    SELECT a.writer_group, a.database, a.epoch, a.state, a.target_group, a.target_database
-      INTO held_group, held_in, held_at, held_state, held_to, held_to_in
+    SELECT a.writer_group, a.database, a.epoch, a.state, a.target_group, a.target_database,
+           a.closed_sequence
+      INTO held_group, held_in, held_at, held_state, held_to, held_to_in, held_closed
       FROM ownership_assignment a WHERE a.store = store AND a.item = item FOR UPDATE;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'item move refused: the record holds no %''s item %: an item is assigned before it moves. Nothing is written',
             store, item;
+    END IF;
+    IF closed_sequence < held_closed THEN
+        RAISE EXCEPTION 'item move refused: %''s item % last closed at sequence %, and this move''s source closed at %: it lost what the last move compared. Nothing is written',
+            store, item, held_closed, closed_sequence;
     END IF;
     SELECT s.holder, s.epoch INTO seat_by, seat_at
       FROM ownership_seat s WHERE s.store = store AND s.writer_group = 0 FOR SHARE;

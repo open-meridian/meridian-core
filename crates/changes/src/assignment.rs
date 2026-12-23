@@ -123,6 +123,34 @@ pub fn not_the_close(item: &str, place: &str, closed: u64, holds: u64) -> String
     )
 }
 
+/// Why a move of `item` is refused (M2 4.2 steps 1 and 2): `source` holds
+/// it through a sequence short of `closed`, its last move's close, so a
+/// switch there would lose what that move compared. `read` is each
+/// database read with the sequence it holds the item through, `source`
+/// among them.
+pub fn not_moved_short(
+    item: &str,
+    closed: u64,
+    source: &(String, u64),
+    read: &[(String, u64)],
+) -> String {
+    let (place, holds) = source;
+    let mut words = format!(
+        "{item} is not moved: its last move closed at sequence {closed}, and {place}, which it \
+         would move from, holds it through {holds}. "
+    );
+    let furthest = read.iter().chain([source]).max_by_key(|(_, holds)| *holds);
+    let (furthest, through) = furthest.unwrap_or(source);
+    words += &format!(
+        "The furthest any database holds it is sequence {through}, in {furthest}. Nothing was \
+         changed."
+    );
+    if *through < closed {
+        words += &format!(" Next: restore a database that holds it through sequence {closed}.");
+    }
+    words
+}
+
 /// The words `item` is held unserved with where its database lost what its
 /// last move closed at `closed`, and it is not copied again: `whole` other
 /// databases hold it there, not one. Each database read is named with the

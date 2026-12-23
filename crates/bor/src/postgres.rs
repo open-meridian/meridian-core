@@ -5454,11 +5454,15 @@ fn epoch_row(client: &mut impl GenericClient, group: u32, held: &str) -> Result<
     Ok(row.map(|row| row.get::<_, i64>(0) as u64))
 }
 
-/// The ownership record's switch of a move (M2 4.2 step 4), as the mover
-/// asks it with the sequence its source closed at: the item's new token, or
-/// why not.
-pub type Switching<'a> =
-    dyn Fn(u64) -> std::result::Result<meridian_changes::token::Token, String> + 'a;
+/// A move's switch through the ownership record (M2 4.2 step 4).
+pub struct Switching<'a> {
+    /// The record's switch, asked with the sequence the source closed at:
+    /// the item's new token, or why not.
+    pub switch: &'a dyn Fn(u64) -> std::result::Result<meridian_changes::token::Token, String>,
+    /// The sequence the partition's last move closed at: a source that
+    /// holds less is not let go ([`Switched::Short`]).
+    pub closed: Option<u64>,
+}
 
 /// How a move's switch ended (step 3d; section 6.8).
 #[derive(Debug, Clone, PartialEq)]
@@ -5472,6 +5476,9 @@ pub enum Switched {
         target: Vec<u8>,
         at_ns: i64,
     },
+    /// The source, held, holds the partition through a sequence short of
+    /// its last move's close: nothing let go, the source as it was.
+    Short { holds: u64 },
     /// The switch did not finish within its bound: the source owns.
     TimedOut,
     /// The source let go at `closing`, its head naming the target, and the
@@ -5877,6 +5884,9 @@ impl PostgresStore {
         let began = std::time::Instant::now();
         let left = |began: std::time::Instant| bound.saturating_sub(began.elapsed());
         let same = std::ptr::eq(self, to);
+        let short = |closing: u64| {
+            switching.is_some_and(|switching| switching.closed.is_some_and(|c| closing < c))
+        };
         let mut conn = self.conn()?;
         let timed_out = |failed: &postgres::Error| {
             matches!(
@@ -5925,6 +5935,9 @@ impl PostgresStore {
                         return Ok(Ending::Answered(Switched::TimedOut));
                     };
                     let closing = source.head;
+                    if short(closing) {
+                        return Ok(Ending::Answered(Switched::Short { holds: closing }));
+                    }
                     let mut target_digest = source.held_digest.clone();
                     if differ {
                         target_digest.push(0xff);
@@ -6032,6 +6045,10 @@ impl PostgresStore {
                         return Ok(Err(Switched::TimedOut));
                     };
                     let closing = source.head;
+                    if short(closing) {
+                        warm.undo();
+                        return Ok(Err(Switched::Short { holds: closing }));
+                    }
                     // The target at N: the change log copied up to N while the
                     // source is held, its chain taken again from where it was
                     // before the hold.
@@ -6252,7 +6269,7 @@ impl PostgresStore {
                     meridian_changes::moves::points::reached("book.switch.let-go", partition)
                         .map_err(StoreError::Unavailable)?;
                     let switch = switching.expect("let go here only through the record");
-                    let token = switch(closing).map_err(StoreError::Unavailable)?;
+                    let token = (switch.switch)(closing).map_err(StoreError::Unavailable)?;
                     self.groups.assign(partition, Some(target));
                     // Another group's: its writer opens it from the record
                     // (M2 4.2 step 5; DL 2026-12-20, ruling A). The mover
@@ -6314,7 +6331,9 @@ impl PostgresStore {
                     // Through the record: its switch before the target opens,
                     // and the open under the token it answers (4.2 steps 4-5).
                     let token = match switching {
-                        Some(switch) => Some(switch(closing).map_err(StoreError::Unavailable)?),
+                        Some(switching) => {
+                            Some((switching.switch)(closing).map_err(StoreError::Unavailable)?)
+                        }
                         None => None,
                     };
                     let epoch = token.map_or(epoch, |token| token.epoch);
@@ -6455,9 +6474,10 @@ impl PostgresStore {
     /// naming writer group `group` (its state `let-go`; M2 3.3), in the
     /// copy's own last transaction `tx`: nothing commits under it, and a
     /// write that finds it waits. A head held here keeps its token; one
-    /// made here is made at epoch 0, let go. One open here past `closing`
-    /// was opened and written since the copy was asked for: refused,
-    /// nothing of the copy kept.
+    /// made here is made at epoch 0, let go. One here past `closing` holds
+    /// more than the copy -- opened and written since it was asked for, or
+    /// let go further on by an earlier move: refused, nothing of the copy
+    /// kept.
     fn point_to(
         &self,
         tx: &mut Transaction<'_>,
@@ -6474,8 +6494,7 @@ impl PostgresStore {
                  ON CONFLICT (partition) DO UPDATE
                     SET writer_group = EXCLUDED.writer_group, state = 'let-go',
                         sequence = EXCLUDED.sequence, last_digest = EXCLUDED.last_digest
-                  WHERE book_partition_head.state = 'let-go'
-                     OR book_partition_head.sequence <= EXCLUDED.sequence",
+                  WHERE book_partition_head.sequence <= EXCLUDED.sequence",
                 &[
                     &partition,
                     &(group as i32),
@@ -6487,8 +6506,8 @@ impl PostgresStore {
             .map_err(unavailable)?;
         if pointed == 0 {
             return Err(StoreError::Unavailable(format!(
-                "{partition}'s head in book database {} is open past sequence {closing}: not \
-                 copied over",
+                "{partition}'s head in book database {} is past sequence {closing}: not copied \
+                 over",
                 self.database_number()
             )));
         }
