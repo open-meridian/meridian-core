@@ -2361,7 +2361,8 @@ KEPT_SQL = {
     # it names none (kept before 3d).
     "price": ("lake", "select r.row_key || '|' || case when exists (select 1 from lake_partition p "
                       "where p.dataset = coalesce(nullif(r.partition, ''), r.dataset) and p.state = 'let-go') "
-                      "then 'left' else 'home' end from lake_row r where r.dataset = 'drive-data:drive'"),
+                      "then 'left' else 'home' end from lake_row r "
+                      "where r.dataset in ('drive-data:drive', 'drive-data:unsplit')"),
 }
 KEPT_KINDS = {"book": ("order", "placement"), "lake": ("price",)}
 
@@ -8497,6 +8498,43 @@ def an_abort(s, dash, store, name, target, cause):
 
 BOOK_PARTITIONS = 4
 
+# The driver's second dataset (driver.py, UNSPLIT_KEY), never split: writer
+# group 1's by rendezvous, as its first is. A split dataset's range is not
+# moved to another database (ruled 2026-12-23), so this one is.
+UNSPLIT = "drive-data:unsplit"
+UNSPLIT_FILE = "/tmp/unsplit"
+
+
+def unsplit_written(s, when):
+    """The driver told to write its second dataset too, and its rows there
+    since. Told again after an upgrade, which may have replaced its pod."""
+    since_ns = time.time_ns()
+    kubectl("exec", driver_pod("drive-data"), "-c", "plugin", "--", "touch", UNSPLIT_FILE)
+    sql = f"select count(*) from lake_row where dataset = '{UNSPLIT}' and recorded_at_ns >= {since_ns}"
+
+    def rows():
+        return sum(int(psql(sql, pod=database_pod("lake", d) if d else None) or 0)
+                   for d, _ in store_databases("lake"))
+    written = happens(lambda: rows() > 0, 120, every=3)
+    s.check(written, f"rebalance: the driver writes {UNSPLIT} too, {when}")
+
+
+def refused_another_database(s, dash, name, target):
+    """A split dataset's range asked to a writer group of another database:
+    refused by name, saying where it may go, with no move begun."""
+    since_ns = time.time_ns()
+    owner = lake_owner(name)
+    answer = dash.call("dashboard__move_partition", {
+        "partition": name, "target_group": target, "note": "rebalance: a half asked to another database"})
+    words = json.dumps(answer)
+    s.check(answer.get("outcome") == "refused" and name in words
+            and "is not moved to another database" in words,
+            f"rebalance: lake range {name} to group {target}, of another database: refused by name ({answer})")
+    began = lake_records("meridian.v1.PartitionMoved", name, since_ns) + \
+        lake_records("meridian.v1.PartitionMoveAborted", name, since_ns)
+    s.check(not began and lake_owner(name) == owner,
+            f"rebalance: lake range {name}: no move of it, and group {owner} owns it still ({lake_owner(name)})")
+
 
 def rebalance(s):
     """The rebalance class (step 3d; section 15), after writer_groups."""
@@ -8524,8 +8562,9 @@ def rebalance(s):
 
 def moves(s, dash):
     dataset = "drive-data:drive"
+    unsplit_written(s, "at one database")
     # The driver's dataset halved, its rows (one instrument's) in one half:
-    # that half is what moves under load.
+    # that half is what moves under load within one database.
     answer = dash.call("dashboard__split_partition", {"partition": dataset, "note": "rebalance: halves to move"})
     s.check(answer.get("outcome") == "made", f"rebalance: {dataset} split by dashboard__split_partition ({answer})")
     halves = [f"{dataset}/0000-7fff", f"{dataset}/8000-ffff"]
@@ -8561,8 +8600,9 @@ def moves(s, dash):
     none_restarted(s, "within one database", restarts_before)
     # Across two databases: each store's second database brought by an
     # upgrade, group 1 writing to it; its partitions moved there by the
-    # count's change; then the driver's half, P0 and an account moved from
-    # group 0's database to group 1's.
+    # count's change, the halves left where they are; then the dataset never
+    # split moved back from group 1's database to group 0's, and P0 and an
+    # account from group 0's to group 1's.
     upgraded = upgrade_kept("lake.databases=2", "bor.databases=2")
     s.check(upgraded.returncode == 0, "rebalance: the lake and the book at two databases")
     if upgraded.returncode != 0:
@@ -8597,6 +8637,7 @@ def moves(s, dash):
     # tool call, "Remote end closed connection without response"). Her
     # client's grant is the dashboard's record, not the pod's.
     s.check(dash.forwarded(), "rebalance: the dashboard, restarted with the chart's new values, answers her again")
+    unsplit_written(s, "at two databases")
     # The writers' restarts before the count's moves home, which begin as
     # the rollout ends: read before the wait for the driver's writes, in
     # which they already run (the review of 9c382a7f, finding 5).
@@ -8615,13 +8656,13 @@ def moves(s, dash):
     in_one = happens(lambda: int(psql("select count(*) from book_entry where account_id <> '~control'",
                                       pod=database_pod("bor", 1)) or 0) > 0, 300, every=5)
     s.check(in_one, "rebalance: group 1's book partitions moved to database 1 by the count's change")
-    # A range is home once its row is in database 1, named group 1's: the
-    # driver's rows are in a half group 0 holds by then, and group 1's
-    # other half holds none to count (CI 43626539705).
+    # A range is home once its row is in database 1, named group 1's and
+    # open there.
     lake_in_one = happens(lambda: int(psql(
-        "select count(*) from lake_partition where writer_group = 1 and closed_at is null",
+        f"select count(*) from lake_partition where dataset = '{UNSPLIT}' and writer_group = 1 "
+        "and closed_at is null and state = 'open'",
         pod=database_pod("lake", 1)) or 0) > 0, 300, every=5)
-    s.check(lake_in_one, "rebalance: group 1's lake ranges moved to database 1 by the count's change")
+    s.check(lake_in_one, f"rebalance: {UNSPLIT}, group 1's, moved to database 1 by the count's change")
     # Written where each head is until moved home (ruled 2026-11-14): from
     # the driver acknowledged again at two databases until the moves home
     # are done, the driver's writes within the hold, none refused.
@@ -8637,20 +8678,27 @@ def moves(s, dash):
         a_move(s, dash, "book", "account", held[0], ones[0], (0, 1))
     else:
         s.check(False, f"rebalance: an account in group 0's database to move ({held}, {ones})")
+    moved_back = lake_in_one and a_move(s, dash, "lake", "range", UNSPLIT, 0, (1, 0))
+    # Neither half left the first database: group 1's was not moved by the
+    # count's change, and the driver's, group 0's, is refused by hand.
+    in_one = psql(f"select dataset from lake_partition where dataset like '{dataset}/%'", pod=database_pod("lake", 1))
+    let_go = psql(f"select dataset from lake_partition where dataset like '{dataset}/%' and state = 'let-go'")
+    s.check(not in_one and not let_go,
+            f"rebalance: {dataset}'s halves stay in database 0 ({in_one or let_go or 'both'})")
     if lake_owner(loaded) == 0:
-        a_move(s, dash, "lake", "range", loaded, 1, (0, 1))
+        refused_another_database(s, dash, loaded, 1)
     else:
-        s.check(False, f"rebalance: the driver's half in group 0's database to move ({lake_owner(loaded)})")
+        s.check(False, f"rebalance: the driver's half group 0's, to be refused ({lake_owner(loaded)})")
     moved_p0 = "P0" in zeros and a_move(s, dash, "book", "partition", "P0", 1, (0, 1))
     if "P0" not in zeros:
         s.check(False, f"rebalance: P0 in group 0's database to move ({owners})")
     refused_between(s, "across two databases", WINDOWS[phase:])
     none_restarted(s, "across two databases", restarts_before)
-    # The aborts, from group 1's database back towards group 0's: the
-    # lake's range by an injected digest mismatch, the book's P0 by an
-    # injected lag (the gate held shut for moves.switchSeconds).
-    if lake_owner(loaded) == 1:
-        an_abort(s, dash, "lake", loaded, 0, "digest")
+    # The aborts, back towards the database each came from: the lake's
+    # range by an injected digest mismatch, the book's P0 by an injected
+    # lag (the gate held shut for moves.switchSeconds).
+    if moved_back:
+        an_abort(s, dash, "lake", UNSPLIT, 1, "digest")
     if moved_p0:
         an_abort(s, dash, "bor", "P0", 0, "lag")
 

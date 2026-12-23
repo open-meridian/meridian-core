@@ -8,8 +8,9 @@ and no image. Nothing here reaches a broker, a brokerage or a vendor.
 
 DRIVER_ROLE says which of its instances it is:
 
-- `data`: one dataset declared at registration (`<instance>:drive`), and a
-  price recorded into it every half second (RecordPrices, data -> lake),
+- `data`: two datasets declared at registration (`<instance>:drive`, and
+  `<instance>:unsplit`, written in turn with it while /tmp/unsplit is there),
+  and a price recorded every half second (RecordPrices, data -> lake),
   each named by its row key; and, holding reporting too, its latest read
   back every second as a live page reads it (a default read of the latest,
   ListPrices), each read kept in /tmp/page.log as `PAGE <unix ms> ok
@@ -88,6 +89,11 @@ INSTRUMENT = os.environ.get("DRIVER_INSTRUMENT", "")
 # and this run has no platform.
 USD = os.environ.get("DRIVER_CASH", "")
 DATASET_KEY = "drive"
+# The data instance's second dataset, written in turn with its first while
+# /tmp/unsplit is there: the rebalance class moves it between databases,
+# where a split dataset's range is not moved.
+UNSPLIT_KEY = "unsplit"
+UNSPLIT = "/tmp/unsplit"
 # The flood instance's dataset asked of it, served and not kept (the run
 # licenses it so): what a lake reader hands to its writer (contract v30).
 UNKEPT_KEY = "unkept"
@@ -367,7 +373,7 @@ async def serve_want(plugin, heard):
 
 async def drive_data(plugin, gen):
     stub = plugin._operations()
-    dataset = f"{plugin.identity.instance_id}:{DATASET_KEY}"
+    datasets = [f"{plugin.identity.instance_id}:{key}" for key in (DATASET_KEY, UNSPLIT_KEY)]
     # A row key fixes its valid time (the lake's rule 5, enforced from step
     # 3d): a pod rescheduled starts its generations again from 1 with an
     # empty /tmp, so each start's keys carry when it started, never another
@@ -377,6 +383,7 @@ async def drive_data(plugin, gen):
     while not stopped():
         n += 1
         key = f"drive-{gen}-{started}-{n}"
+        dataset = datasets[n % 2 if os.path.exists(UNSPLIT) else 0]
         now = time.time_ns()
         price = ops.Price(
             meta=ops.ObservationMeta(
@@ -1349,6 +1356,11 @@ def declaration():
                 key=UNKEPT_KEY, vendor="e2e failover driver", data_types=["meridian.v1.Price"],
                 modes=["pull"],
                 terms_and_pricing="A test-only driver's prices, served when asked and not kept.",
+                day_time_zone="Etc/UTC"))
+        else:
+            catalogue.append(DatasetDeclaration(
+                key=UNSPLIT_KEY, vendor="e2e failover driver", data_types=["meridian.v1.Price"], modes=["push"],
+                terms_and_pricing="A test-only driver's own prices, written for the run and kept by it.",
                 day_time_zone="Etc/UTC"))
         return Declaration(catalogue=catalogue)
     return Declaration()
