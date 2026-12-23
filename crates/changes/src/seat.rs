@@ -597,8 +597,11 @@ pub fn silent_where_cancelled(failed: String) -> String {
 
 /// Seed `seat`'s epoch from `epoch`, the greatest head epoch its store
 /// found for that writer group in any of its databases (M2 2.5): the count
-/// recorded, the seat's epoch raised to it where below, its holder kept,
-/// the record's sequence moved past it. Answers the seat's epoch after.
+/// recorded, the seat's epoch raised to it where below and the seat names
+/// no holder, the record's sequence moved past it. A seat that names a
+/// holder keeps its holder and the epoch its holder's take minted (M2 3.2;
+/// DL 2026-12-22): a migrate runs beside the members on every upgrade.
+/// Answers the seat's epoch after.
 /// `epoch` -1 -- a pointer head in that database and no open head there --
 /// is not refused there and raises nothing: [`check_seed`] decides across
 /// the store's databases. Below -1, one at the ceiling (M2 3.1) and a group

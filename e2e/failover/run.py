@@ -5750,15 +5750,20 @@ def properties(s, after):
                   f"this run corrupted that table on purpose (bit-rot); held to their stamps' order, as the book's are",
                   flush=True)
     seats = seat_changes(feed)
+    # The record's clock at each take, read after the takeovers and the
+    # feed: it holds every take they hold (`seat_takes_at`).
+    taken_at = {} if feed is None else seat_takes_at()
     for store, its in took.items():
         broken += [f"{store}: {said}" for said in
-                   takeover_faults(its, None if seats is None else seats.get(RECORD_STORE.get(store, store), []))]
+                   takeover_faults(its, None if seats is None else seats.get(RECORD_STORE.get(store, store), []),
+                                   taken_at=taken_at.get(RECORD_STORE.get(store, store), {}))]
     broken += [f"the ownership record: {said}" for said in mint_faults(feed)]
+    broken += [f"the ownership record: {said}" for said in ([] if feed is None else seed_faults())]
     if broken:
         properties_broken(after)
     s.check(not broken, f"properties after {after}: each change log whole and in epoch order, "
             f"each token one recorded takeover, each takeover a seat taken in the ownership record, "
-            f"each seat taken above every epoch a seat held before it"
+            f"no held seat raised by a seed, each seat taken above every epoch a seat held before it"
             f"{': ' + '; '.join(broken[:12]) if broken else ''}")
 
 
@@ -6116,6 +6121,67 @@ def takeovers_then_seats():
     return took, seat_feed()
 
 
+# The record's generation when it made the change `c` of its feed
+# (`seat_feed` says how it is read).
+SEAT_GENERATION = ("coalesce("
+                   "(select g.became from ownership_change g where g.what = 'generation' and g.sequence < c.sequence "
+                   "order by g.sequence desc limit 1), "
+                   "(select g.was from ownership_change g where g.what = 'generation' order by g.sequence limit 1), "
+                   "(select generation::text from ownership_generation))")
+
+
+def seat_takes_at_sql():
+    """The read `seat_takes_at` makes: one line, each take as
+    `store/group|generation|epoch|at_us`, the record's own clock at the
+    change in whole microseconds, as Postgres keeps it."""
+    return ("select coalesce(string_agg(substr(c.what, 6) || '|' || " + SEAT_GENERATION + " || '|' || "
+            "substring(c.became from '@([0-9]+)$') || '|' || (extract(epoch from c.at) * 1000000)::bigint, "
+            "';' order by c.sequence), '') from ownership_change c where c.what like 'seat:%' and c.cause <> 'seed'")
+
+
+def seeds_over_held_seats_sql():
+    """The read `seed_faults` makes: one line, each seat a migrate's seed
+    raised under a holder as `store/group was to became`, in the record's
+    order. A seed's own rows only, as this release writes them (0042 marks
+    every row its seed writes backfilled; a published release's did not)."""
+    return ("select coalesce(string_agg(substr(c.what, 6) || ' ' || c.was || ' to ' || c.became, "
+            "'; ' order by c.sequence), '') from ownership_change c where c.what like 'seat:%' "
+            "and c.cause = 'seed' and c.backfilled and c.was not like 'none@%'")
+
+
+def seed_faults():
+    """Each seat a migrate's seed raised while it named a holder, nothing
+    where none did; asked only of a database that holds a record. A held
+    seat keeps the epoch its holder's take minted (ownership-is-one-record
+    3.2; decisions log 2026-12-22): every upgrade runs a migrate beside
+    the members, and a seat raised under its holder is one its holder no
+    longer finds its own.
+
+    PR CI 51223450425, ha part 2, rebalance: an upgrade's seed raised the
+    lake's group 1 seat from 14 to the 16 of a range moved into the group,
+    and the book's group 0 to 25; the lake's writer learnt no token of the
+    next range moved in, was refused as fenced and started again."""
+    return [f"a migrate's seed raised the held seat {raised}"
+            for raised in filter(None, psql(seeds_over_held_seats_sql()).split("; "))]
+
+
+def seat_takes_at():
+    """When the ownership record made each seat take, by store:
+    `{store: {(generation, epoch): at_ns}}`, the control database's own
+    clock inside the take's transaction (`ownership_change.at`, written
+    `clock_timestamp()` beside the compare-and-set: M2 2.2, "taken at (the
+    database's clock)"), as the last nanosecond of the microsecond it
+    keeps. A seed is no take and holds none. Read after the stores'
+    takeovers, as the feed is (`takeovers_then_seats`), so it holds the
+    take of every takeover that read found. Empty where no member took a
+    seat; asked only of a database that holds a record."""
+    at = {}
+    for row in filter(None, psql(seat_takes_at_sql()).split(";")):
+        seat, generation, epoch, at_us = row.split("|")
+        at.setdefault(seat.rpartition("/")[0], {})[int(generation), int(epoch)] = int(at_us) * 1000 + 999
+    return at
+
+
 def seat_feed():
     """Every change of a seat the ownership record holds, in the record's
     order, all stores': `(store, writer group, generation, epoch, seeded)`,
@@ -6128,12 +6194,8 @@ def seat_feed():
     if psql("select to_regclass('ownership_change') is not null") != "t":
         return None
     said = psql("select coalesce(string_agg(substr(c.what, 6) || '|' || substring(c.became from '@([0-9]+)$') || '|' || "
-                "case when c.cause = 'seed' then 'seed' else 'take' end || '|' || coalesce("
-                "(select g.became from ownership_change g where g.what = 'generation' and g.sequence < c.sequence "
-                "order by g.sequence desc limit 1), "
-                "(select g.was from ownership_change g where g.what = 'generation' order by g.sequence limit 1), "
-                "(select generation::text from ownership_generation)), ';' order by c.sequence), '') "
-                "from ownership_change c where c.what like 'seat:%'")
+                f"case when c.cause = 'seed' then 'seed' else 'take' end || '|' || {SEAT_GENERATION}, "
+                "';' order by c.sequence), '') from ownership_change c where c.what like 'seat:%'")
     feed = []
     for row in filter(None, said.split(";")):
         seat, epoch, how, generation = row.split("|")
@@ -6261,13 +6323,15 @@ def token_said(generation, epoch):
     return f"epoch {epoch}" + (f" of generation {generation}" if generation else "")
 
 
-def takeover_faults(took, seats, lone=held_no_lease):
+def takeover_faults(took, seats, lone=held_no_lease, taken_at=None):
     """What a store's takeovers break, nothing where they hold. `took` is
     each of its databases' takeovers, `(generation, epoch, at_ns, member)`
     and, where its store logs them, `recorded` (`takeovers_recorded`);
     `seats` its seats' changes in the ownership record (`seat_changes`),
     None where the database holds no record; `lone(at_ns)` whether its
-    members may have held no lease then (`held_no_lease`).
+    members may have held no lease then (`held_no_lease`); `taken_at` the
+    record's own clock at each of its seats' takes, by token
+    (`seat_takes_at`), none where it was not read.
 
     The record's one sequence mints every epoch, deployment-wide, and gaps
     are allowed (ownership-is-one-record 2.3): a store's epochs are not one
@@ -6313,7 +6377,27 @@ def takeover_faults(took, seats, lone=held_no_lease):
     named here; what still holds of it is asked above, one past the
     takeover before it with no lease held, and of its commits by the change
     log's own order (`properties`). Rows with a `recorded` and rows with
-    none are not ordered against each other."""
+    none are not ordered against each other.
+
+    Two takes of one seat ordered by their stamps are held to what a stamp
+    can show. A take is stamped once, where it began, and made in the
+    record after: at once, or tries later under the same stamp (a writer
+    with no lease asks again every two seconds while the record refuses
+    for what time settles). So a take stamped after a higher one's stamp
+    is a fault where the record had made the higher take before this one
+    began, by the record's own clock at that take (`taken_at`): it began
+    under a token the record had already passed. Where the higher take was
+    made at or after this one's stamp, the two were in flight together,
+    and the order they were made in is the record's, asked above (each
+    seat's tokens rising in it). Where the record holds no time for the
+    higher take, the stamps decide, as before. Until PR CI 51223450425
+    (reconfigure, tolerant to ha) the stamps decided alone: there a member
+    with no lease stamped at its start and took the book's seat at its
+    second try, two seconds on, at 113; between the two the seat's holder
+    met its database's new timeline, stamped, and took the seat again at
+    112. The record made 112 and then 113, and the book holds no commit at
+    112: "takeover at epoch 112 of generation 7 after one at epoch 113".
+    The member's clock and the record's are one host's here (k3d)."""
     broken = []
     every = sorted({(row[0], row[1]) for rows in took.values() for row in rows})
     epochs = sorted({epoch for _, epoch in every})
@@ -6347,23 +6431,36 @@ def takeover_faults(took, seats, lone=held_no_lease):
     for d, rows in sorted(took.items()):
         logged = sorted((row for row in rows if len(row) > 4 and row[4] is not None), key=lambda row: row[4])
         stamped = [row for row in rows if len(row) < 5 or row[4] is None]
-        last = {}
+        last, before = {}, {}
         for at, row in enumerate(logged + stamped):
-            generation, epoch, member = row[0], row[1], row[3]
+            generation, epoch, began, member = row[:4]
             token = (generation, epoch)
             if at < len(logged):
                 # In the order the store recorded them: every takeover of a
                 # writer group, a sole member's raise with the first's.
                 among = ("recorded", group_of.get(token, 0))
-            else:
-                # By stamp: a seat's take by its writer group; a sole
-                # member's raise apart, with the takeovers of a database
-                # that holds no record.
-                among = ("stamped", group_of.get(token, "sole"))
-            if token < last.get(among, (0, 0)):
+                if token < last.get(among, (0, 0)):
+                    broken.append(f"database {d} records {member}'s takeover at {token_said(*token)} "
+                                  f"after one at {token_said(*last[among])}")
+                last[among] = max(token, last.get(among, (0, 0)))
+                continue
+            # By stamp: a seat's take by its writer group; a sole member's
+            # raise apart, with the takeovers of a database that holds no
+            # record. Every higher one stamped before it is asked: the
+            # greatest may have been made last and a lesser one first.
+            among = ("stamped", group_of.get(token, "sole"))
+            above = [higher for higher in before.get(among, []) if higher > token]
+            # A sole member's raise is no take: the record timed none.
+            timed = (taken_at or {}) if among[1] != "sole" else {}
+            untimed = [higher for higher in above if higher not in timed]
+            made = [higher for higher in above if higher in timed and timed[higher] < began]
+            if untimed:
                 broken.append(f"database {d} records {member}'s takeover at {token_said(*token)} "
-                              f"after one at {token_said(*last[among])}")
-            last[among] = max(token, last.get(among, (0, 0)))
+                              f"after one at {token_said(*max(untimed))}")
+            elif made:
+                broken.append(f"database {d} records {member}'s takeover at {token_said(*token)} "
+                              f"after one at {token_said(*max(made))}, which the record had made before this one began")
+            before.setdefault(among, []).append(token)
     return broken
 
 
@@ -6393,6 +6490,16 @@ def properties_broken(after):
              f"select coalesce(string_agg(coalesce(to_jsonb(t)->>'generation', '0') || '/' || epoch || ' ' || "
              f"member || ' ' || why || ' ' || at_ns, '; ' order by epoch, at_ns), 'none') "
              f"from {store}_writer_took_over t")
+    # And when the record made each seat's take, by its own clock: what a
+    # takeover's stamp is held to (`takeover_faults`). PR CI 51223450425
+    # kept the stamps and not these.
+    try:
+        takes = psql("select coalesce(string_agg(substr(c.what, 6) || ' ' || c.became || ' ' || c.cause || ' ' || "
+                     "(extract(epoch from c.at) * 1000000)::bigint || '000', '; ' order by c.sequence), 'none') "
+                     "from ownership_change c where c.what like 'seat:%'")
+    except (Exception, SystemExit) as failed:
+        takes = f"not read: {failed}"
+    print(f"      properties after {after}: the record's seat changes (seat, holder@epoch, why, at_ns): {takes}", flush=True)
     for store, table, partition, first, last, _ in CHANGE_LOGS:
         if table not in CORRUPTED:
             said(f"{store}'s commits at each epoch", store.split()[0],
@@ -7925,9 +8032,20 @@ def keep_store_logs(when):
                        f"--tail={SAID_LINES}", bound, check=False)
         parts.append(f"== pod/{pod}, {container}, its run before (started again {count} time(s))")
         parts.append((said.stdout + said.stderr).decode(errors="replace"))
+    # And what every migrate Job still there said, its seed's lines among
+    # them (a Job is kept a day: migrate-job.yaml). PR CI 51223450425: the
+    # seat an upgrade's seed raised had to be inferred, the one migrate's
+    # log that said so in no artifact.
+    jobs = kubectl("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE},job-name", "-o",
+                   "jsonpath={.items[*].metadata.name}", bound, check=False)
+    for name in sorted(pod for pod in jobs.stdout.decode(errors="replace").split() if "-migrate-" in pod):
+        said = kubectl("logs", f"pod/{name}", "--all-containers", "--prefix", "--timestamps", f"--tail={SAID_LINES}",
+                       bound, check=False)
+        parts.append(f"== pod/{name}, a migrate Job's")
+        parts.append((said.stdout + said.stderr).decode(errors="replace"))
     with open(STORE_LOGS, "a", encoding="utf-8") as kept:
         kept.write("\n".join(parts) + "\n")
-    print(f"R: {when}: the lake's and the book's members' logs, kept in {STORE_LOGS}", flush=True)
+    print(f"R: {when}: the lake's and the book's members' logs, and the migrate Jobs', kept in {STORE_LOGS}", flush=True)
 
 
 def store_logs_at_first_refusal(failure, what):

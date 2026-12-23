@@ -112,6 +112,106 @@ class TakeoversAreOrderedByWhatTheirStampsShow(unittest.TestCase):
                       run.takeover_faults(took, seats, lone=lambda at_ns: True))
 
 
+class ATakeBegunBeforeAnotherAndMadeAfterIt(unittest.TestCase):
+    """PR CI 51223450425, reconfigure, tolerant to ha: "book: database 0
+    records fo-meridian-runtime-bor-68c8974668-2qgtv's takeover at epoch 112
+    of generation 7 after one at epoch 113 of generation 7". Two members
+    with no lease, one seat. f4k8r started and stamped its takeover
+    (02:21:13.001); the record refused its take until the generation was
+    raised on the control database's new timeline (02:21:13.9), and a
+    writer with no lease asks again two seconds later, under the stamp it
+    began with. 2qgtv, the seat's holder, met the store database's new
+    timeline, stamped (02:21:14.989) and took the seat again at once, at
+    112; f4k8r's second try then took it at 113. The record made 112 and
+    then 113, the book holds no commit at 112, and by their stamps the two
+    read the other way round. A stamp is when a take began, never when it
+    was made; the record's own clock at each take says what a stamp can."""
+
+    BEFORE = (6, 102, 1797992409125696223, "fo-meridian-runtime-bor-68c8974668-2qgtv")
+    WAITED = (7, 113, 1797992473001166108, "fo-meridian-runtime-bor-68c8974668-f4k8r")
+    RETOOK = (7, 112, 1797992474989175298, "fo-meridian-runtime-bor-68c8974668-2qgtv")
+    FEED = [("bor", 0, 6, 102, False), ("bor", 0, 7, 112, False), ("bor", 0, 7, 113, False)]
+    # The record's clock at each take, in microseconds. That run kept none:
+    # these are where its stamps and the two-second wait put them.
+    AT = {102: 1797992409130000, 112: 1797992474995000, 113: 1797992475004000}
+    NAMED = ("book: database 0 records fo-meridian-runtime-bor-68c8974668-2qgtv's takeover at epoch 112 of generation 7 "
+             "after one at epoch 113 of generation 7")
+
+    def fault(self, rows, at=None):
+        """`properties` over the book's `rows` and the record's takes made
+        at `at`: its fault, "" where it holds."""
+        at, said = self.AT if at is None else at, Checks()
+
+        def psql(sql, **_):
+            if "'log|'" in sql:
+                return "log|0|0"
+            if "extract(epoch from c.at)" in sql:
+                return ";".join(f"{store}/{group}|{generation}|{epoch}|{at[epoch]}"
+                                for store, group, generation, epoch, _ in self.FEED if epoch in at)
+            if "from book_writer_took_over t" in sql and "string_agg(g ||" in sql:
+                return ";".join(f"{generation}|{epoch}|{at_ns}||{member}"
+                                for generation, epoch, at_ns, member in sorted(rows, key=lambda row: row[2]))
+            return ""
+        with mock.patch.object(run, "psql", psql), mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")]), \
+                mock.patch.object(run, "seat_feed", lambda: self.FEED), \
+                mock.patch.object(run, "held_no_lease", lambda at_ns: False), \
+                mock.patch.object(run, "properties_broken", lambda _: None), mock.patch("builtins.print"):
+            run.properties(said, "reconfigure to ha")
+        (ok, what), = said.said
+        return "" if ok else what.partition("held before it: ")[2]
+
+    def test_that_runs_pair_is_no_fault(self):
+        self.assertEqual(self.fault([self.BEFORE, self.WAITED, self.RETOOK]), "")
+
+    def test_a_take_begun_after_the_record_made_a_higher_one_is_named(self):
+        """Nothing a stamp can show is let through: the lower take stamped
+        after the record had made the higher one began under a token the
+        record had already passed."""
+        late = (*self.RETOOK[:2], self.AT[113] * 1000 + 1000, self.RETOOK[3])
+        self.assertEqual(self.fault([self.BEFORE, self.WAITED, late]),
+                         self.NAMED + ", which the record had made before this one began")
+        within = (*self.RETOOK[:2], self.AT[113] * 1000 + 999, self.RETOOK[3])
+        self.assertEqual(self.fault([self.BEFORE, self.WAITED, within]), "", "in the record's own microsecond")
+
+    def test_where_the_record_holds_no_time_for_the_higher_take_the_stamps_decide(self):
+        self.assertEqual(self.fault([self.BEFORE, self.WAITED, self.RETOOK], at={102: self.AT[102], 112: self.AT[112]}),
+                         self.NAMED)
+        self.assertEqual(self.fault([self.BEFORE, self.WAITED, self.RETOOK], at={}), self.NAMED)
+
+    def test_every_higher_take_stamped_before_it_is_asked_not_the_greatest_alone(self):
+        """115 began first and was made last; 113 was made before 112
+        began. The greatest stamped before it excuses nothing of 113."""
+        seats = [(0, 7, 112, False), (0, 7, 113, False), (0, 7, 115, False)]
+        took = {0: [(7, 115, 100, "b-c", None), (7, 113, 200, "b-b", None), (7, 112, 300, "b-a", None)]}
+        self.assertEqual(run.takeover_faults(took, seats, taken_at={(7, 112): 310, (7, 113): 250, (7, 115): 400}),
+                         ["database 0 records b-a's takeover at epoch 112 of generation 7 after one at epoch 113 of "
+                          "generation 7, which the record had made before this one began"])
+        self.assertEqual(run.takeover_faults(took, seats, taken_at={(7, 112): 310, (7, 113): 320, (7, 115): 400}), [])
+
+    def test_a_store_that_logs_its_takeovers_is_held_to_its_log_whatever_the_record_timed(self):
+        seats = [(0, 7, 112, False), (0, 7, 113, False)]
+        took = {0: [(7, 113, 100, "c-b", 7), (7, 112, 200, "c-a", 8)]}
+        self.assertEqual(run.takeover_faults(took, seats, taken_at={(7, 112): 210, (7, 113): 220}),
+                         ["database 0 records c-a's takeover at epoch 112 of generation 7 after one at epoch 113 of "
+                          "generation 7"])
+
+    def test_sole_raises_hold_no_take_and_keep_the_stamp_order(self):
+        seats = [(0, 3, 14, True)]
+        took = {0: [(3, 16, 100, "c-b"), (3, 15, 200, "c-a")]}
+        self.assertIn("database 0 records c-a's takeover at epoch 15 of generation 3 after one at epoch 16 of generation 3",
+                      run.takeover_faults(took, seats, lone=lambda at_ns: True, taken_at={(3, 16): 500}))
+
+    def test_the_records_clock_is_read_per_take_and_a_seed_holds_none(self):
+        sql = run.seat_takes_at_sql()
+        self.assertIn("(extract(epoch from c.at) * 1000000)::bigint", sql)
+        self.assertIn("from ownership_change c where c.what like 'seat:%' and c.cause <> 'seed'", sql)
+        self.assertIn(run.SEAT_GENERATION, sql)
+        with mock.patch.object(run, "psql", lambda sql, **_: "bor/0|7|112|1797992474995000;lake/1|7|114|5"):
+            self.assertEqual(run.seat_takes_at(), {"bor": {(7, 112): 1797992474995000999}, "lake": {(7, 114): 5999}})
+        with mock.patch.object(run, "psql", lambda sql, **_: ""):
+            self.assertEqual(run.seat_takes_at(), {})
+
+
 def no_split(after):
     """What `properties` prints where the lake holds no range split from another."""
     return (f"      properties after {after}: not judged: the lake's splits: no range split from another was read "
