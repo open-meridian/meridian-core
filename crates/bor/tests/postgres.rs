@@ -14138,3 +14138,6 @@ mod let_go;
 
 #[path = "postgres/copies.rs"]
 mod copies;
+
+#[path = "postgres/named.rs"]
+mod named;
