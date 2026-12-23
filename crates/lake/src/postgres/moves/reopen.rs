@@ -153,11 +153,15 @@ impl PostgresStore {
     /// words say what waits with it: the group's writer goes no further in
     /// its stream than the range's first write refused.
     pub fn hold_one(&self, item: &str, why: String) {
-        let why = match self.stream_identity() {
+        self.fence.hold_one(item, self.with_its_stream(why));
+    }
+
+    /// `why`, a hold's words, and in `ha` what waits with it.
+    pub(super) fn with_its_stream(&self, why: String) -> String {
+        match self.stream_identity() {
             Some(_) => format!("{why}; its writer group's write-ahead stream waits behind it"),
             None => why,
-        };
-        self.fence.hold_one(item, why);
+        }
     }
 
     /// The number of the lake database this store writes, of the

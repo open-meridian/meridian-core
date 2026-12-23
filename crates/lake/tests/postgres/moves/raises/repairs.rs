@@ -4,7 +4,7 @@
 //! step 5; 4.1 step 2). The writer asks the record again at its next write.
 
 use super::closes::{
-    back_at, head_of, moved_across_then, no_stream, session, sweep, take_items_of,
+    back_at, head_of, moved_across_then, no_stream, row_gone, session, sweep, take_items_of,
 };
 use super::*;
 
@@ -101,6 +101,29 @@ fn a_range_copied_again_by_the_mover_is_written_by_its_own_writer() {
     let r = repaired("lake_repair_short", "lake-repair-test-short");
     written(&spread_of(&r.stores), &r.partition, "after").expect("repaired, and written");
     assert_eq!(head_of(&r.a.urls[1], &r.partition), r.closed + 1);
+}
+
+/// A range whose row a failover lost under its writer, which found it so at
+/// a write and held it, no take since: written once the mover copied it
+/// again. Before, held until the writer's next raise, the record not asked.
+#[test]
+fn a_range_whose_row_was_lost_is_written_once_it_is_copied_again() {
+    let (a, record, partition, closed) = moved_across_then("lake_repair_lost", |_, _, _| {});
+    no_stream(&a);
+    sweep(&a, &record);
+    let by = take_items_of(&record, 1, "lake-1");
+    let seated = Arc::new(std::sync::Mutex::new(seat_of(&by)));
+    let stores = writer_of(&a, &record, 1, "lake-repair-test-lost", &seated);
+    let spread = spread_of(&stores);
+    meridian_lake::Store::take_over(&spread, &by).expect("raised");
+    row_gone(&a.urls[1], &partition);
+    let refused = written(&*stores[1], &partition, "lost").expect_err("never begun again");
+    assert!(refused.contains("closed at sequence"), "{refused}");
+    assert!(stores[1].item_served(&partition).is_err(), "held");
+    sweep(&a, &record);
+    assert_eq!(head_of(&a.urls[1], &partition), closed, "copied again");
+    written(&*stores[1], &partition, "after").expect("repaired, and written");
+    assert_eq!(head_of(&a.urls[1], &partition), closed + 1);
 }
 
 /// The same with the seat taken again by a look in between: what that take

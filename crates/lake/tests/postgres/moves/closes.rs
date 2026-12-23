@@ -387,7 +387,7 @@ pub(super) fn sweep(a: &Across, record: &Scratch) {
         .finish_or_undo();
 }
 
-fn row_gone(url: &str, partition: &str) {
+pub(super) fn row_gone(url: &str, partition: &str) {
     back_at(url, partition, 0, "let-go");
     session(url)
         .execute(

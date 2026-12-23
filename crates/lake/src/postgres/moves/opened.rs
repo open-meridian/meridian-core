@@ -72,8 +72,9 @@ impl PostgresStore {
     }
 
     /// Range `partition` held here at `holds`, not at the sequence `closed`
-    /// its move's source closed at: held unserved, naming both (M2 4.2 step
-    /// 5).
+    /// its move's source closed at: held unserved, naming both, until the
+    /// record is asked again before a write and the range is found at its
+    /// close (M2 4.2 step 5; [`PostgresStore::ask_held`]).
     pub(in crate::postgres) fn not_at_the_close(
         &self,
         partition: &str,
@@ -86,7 +87,8 @@ impl PostgresStore {
             closed,
             holds,
         );
-        self.hold_one(partition, words.clone());
+        self.fence
+            .hold_as_recorded(partition, self.with_its_stream(words.clone()));
         StoreError::Unavailable(words)
     }
 
@@ -134,7 +136,8 @@ impl PostgresStore {
             };
             if let Some(words) = words {
                 tracing::warn!(partition, %words, "a range is behind its last move's close");
-                self.fence.hold_as_recorded(partition, words);
+                self.fence
+                    .hold_as_recorded(partition, self.with_its_stream(words));
             }
         }
         Ok(())
