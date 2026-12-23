@@ -991,6 +991,89 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Review b2-part2b-2 N5 (M2 6.1): a routed account move whose own close
+/// has committed says its open is owed, whatever fails after it: the record
+/// silent at the account's switch, or its member stopped after it. Asked
+/// again, the move is finished. Before, each was said in plain words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_routed_move_that_fails_after_its_own_close_says_its_open_is_owed() {
+    use meridian_changes::moves::points;
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(0, 0), partition_of(1, 0));
+    let accounts = accounts_in("ACC-2B-OWED", &from, 3, &h.zero.0, h.zero.1.as_ref()).await;
+    blocking(|| {
+        let stopped = |point: &'static str, account: &String| {
+            points::arm(
+                point,
+                account,
+                Arc::new(|_| Err("its member stopped".into())),
+            );
+            let refused = asked_by(&mapped(&h, account, &from), account, |owner| {
+                moved_at(&h, owner, account, &to)
+            });
+            points::disarm(point, account);
+            refused
+        };
+        let silent = |account: &String| {
+            // The record's account rows unread from the close on.
+            let (gone, back) = ("gone_for_a_while", "ownership_account_now");
+            let rename = |from: &str, to: &str| {
+                postgres::Client::connect(&h.record, postgres::NoTls)
+                    .unwrap()
+                    .batch_execute(&format!("ALTER FUNCTION {from} RENAME TO {to}"))
+                    .unwrap()
+            };
+            let record = h.record.to_string();
+            points::arm(
+                "book.account.closed",
+                account,
+                Arc::new(move |_| {
+                    // On a thread of its own: a client blocks its runtime.
+                    let record = record.clone();
+                    std::thread::spawn(move || {
+                        postgres::Client::connect(&record, postgres::NoTls)
+                            .unwrap()
+                            .batch_execute(&format!("ALTER FUNCTION {back} RENAME TO {gone}"))
+                            .unwrap()
+                    })
+                    .join()
+                    .unwrap();
+                    Ok(())
+                }),
+            );
+            let refused = asked_by(&mapped(&h, account, &from), account, |owner| {
+                moved_at(&h, owner, account, &to)
+            });
+            points::disarm("book.account.closed", account);
+            rename(gone, back);
+            refused
+        };
+        let failed = [
+            silent(&accounts[0]),
+            stopped("book.account.closed", &accounts[1]),
+            stopped("book.account.switched", &accounts[2]),
+        ];
+        // Each said before any is judged, so one run shows every one.
+        let said: Vec<String> = failed
+            .iter()
+            .map(|(_, refused)| refused.as_ref().unwrap_err().clone())
+            .collect();
+        let owed = |refused: &String| {
+            meridian_bus::refusal_retry_after(refused) == Some(1) && refused.contains(&to)
+        };
+        assert!(said.iter().all(owed), "{said:#?}");
+        for ((owners, refused), account) in failed.into_iter().zip(&accounts) {
+            assert_eq!(owners, ["g0"], "{refused:?}");
+            hold_ended(&refused.unwrap_err());
+            let (_, opened) = asked_by(&mapped(&h, account, &from), account, |owner| {
+                moved_at(&h, owner, account, &to)
+            });
+            assert!(opened.expect("finished").opening_sequence > 0);
+        }
+    });
+    blocking(move || drop(h));
+}
+
 /// The writer whose group's seat another member took: a command routed at
 /// the new token is "not the owner", one routed at its own is refused at
 /// the head as fenced, and both carry its token and the owner's.
