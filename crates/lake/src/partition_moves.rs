@@ -27,6 +27,8 @@
 //! target opens at N under it; a move that does not switch is aborted in
 //! the record.
 
+mod held;
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -114,6 +116,9 @@ pub struct Mover {
     /// and abort are the record's compare-and-sets, won only by the holder
     /// of the lake's group-0 seat at its token.
     record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+    /// What was said of each range a changed count leaves where it is
+    /// ([`Self::left_where_it_is`]).
+    held_said: Mutex<BTreeSet<String>>,
 }
 
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
@@ -157,6 +162,7 @@ impl Mover {
             rollout: None,
             switched: Mutex::default(),
             record: None,
+            held_said: Mutex::default(),
         }
     }
 
@@ -920,19 +926,44 @@ impl Mover {
             field: "partition",
             words: failed.to_string(),
         };
-        let Some((from, tip)) = self.owner_now(partition).map_err(unavailable)? else {
-            return Err(invalid(
-                "partition",
-                format!(
-                    "the lake has no range {partition:?}: a dataset's ID, or one of its ranges"
-                ),
-            ));
+        let precondition = |words: String| Refused {
+            status: meridian_bus::RefusalStatus::FailedPrecondition,
+            field: "partition",
+            words,
         };
-        if tip.closed {
-            return Err(invalid(
-                "partition",
-                format!("{partition} was split: each of its ranges moves on its own"),
-            ));
+        // Left in a database its group does not write (the hold), it moves
+        // by hand to a group that does.
+        let (from, at) = match self.held_away(partition).map_err(unavailable)? {
+            Some((group, d)) if group >= self.groups.count() => {
+                return Err(precondition(held::past_the_count(
+                    partition,
+                    (group, d as u32),
+                    self.groups.count(),
+                    self.stores.len() as u32,
+                )));
+            }
+            Some((group, d)) => (group, d as u32),
+            None => {
+                let Some((from, tip)) = self.owner_now(partition).map_err(unavailable)? else {
+                    return Err(invalid(
+                        "partition",
+                        format!(
+                            "the lake has no range {partition:?}: a dataset's ID, or one of its \
+                             ranges"
+                        ),
+                    ));
+                };
+                if tip.closed {
+                    return Err(invalid(
+                        "partition",
+                        format!("{partition} was split: each of its ranges moves on its own"),
+                    ));
+                }
+                (from, self.place_of(self.database_of(from)))
+            }
+        };
+        if let Some(held) = self.not_to_another(partition, (from, at), request.target_group) {
+            return Err(precondition(held));
         }
         if from == request.target_group {
             return Err(invalid(
@@ -946,14 +977,10 @@ impl Mover {
             .expect("moves poisoned")
             .contains(crate::range::dataset_of(partition))
         {
-            return Err(Refused {
-                status: meridian_bus::RefusalStatus::FailedPrecondition,
-                field: "partition",
-                words: format!(
-                    "a move in dataset {} is under way: ask again once it ends",
-                    crate::range::dataset_of(partition)
-                ),
-            });
+            return Err(precondition(format!(
+                "a move in dataset {} is under way: ask again once it ends",
+                crate::range::dataset_of(partition)
+            )));
         }
         Ok(from)
     }
@@ -983,13 +1010,16 @@ impl Mover {
                 self.wait_for_rollout(partition);
             }
         }
-        self.run_from(partition, target, asked, None)
+        // Held in a database its group does not write, it moves from there.
+        let away = self
+            .held_away(partition)?
+            .filter(|(group, _)| *group < self.groups.count());
+        self.run_from(partition, target, asked, away)
     }
 
     /// [`Self::run`], from `away` -- the group and database whose rows hold
     /// the range where its owner's database holds none of it (a database
-    /// count raised: a move to the owner's own database, its group
-    /// unchanged).
+    /// count raised).
     fn run_from(
         &self,
         partition: &str,
@@ -1301,7 +1331,7 @@ impl Mover {
                 .ok()
                 .flatten()
                 .is_some_and(|tip| !tip.let_go);
-            if written_there && !self.rolled_out(partition) {
+            if written_there && (self.left_away(partition, away) || !self.rolled_out(partition)) {
                 return None;
             }
             if !self.target_ready(partition, away.0) {
@@ -1332,7 +1362,12 @@ impl Mover {
             .iter()
             .find_map(|range| by_hand.get(range))
             .is_some_and(|group| *group == now && *group < self.groups.count());
-        if now == wanted || placed || !self.target_ready(partition, wanted) {
+        let at = self.place_of(self.database_of(now));
+        if now == wanted
+            || placed
+            || self.left_where_it_is(partition, (now, at), wanted)
+            || !self.target_ready(partition, wanted)
+        {
             return None;
         }
         Some(self.run_alone(partition, wanted, &Asked::default(), None))

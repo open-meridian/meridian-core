@@ -16778,6 +16778,12 @@ mod begun;
 #[path = "postgres/conformance.rs"]
 mod conformance;
 
+#[path = "postgres/going.rs"]
+mod going;
+
+#[path = "postgres/held_split.rs"]
+mod held_split;
+
 #[path = "postgres/let_go.rs"]
 mod let_go;
 
