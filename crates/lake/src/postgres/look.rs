@@ -151,7 +151,8 @@ impl PostgresStore {
             )?;
         }
         // Every plugin shard this database holds no row of made from
-        // database 0's, in the raise's transaction (review c5a H1, L1). A
+        // database 0's, in the raise's transaction (review c5a H1, L1),
+        // where this database is on a new timeline (`numbered_for`). A
         // row it holds is never raised: every raise commits on the
         // synchronous standby (c5a2 N1), so one below database 0's is a
         // take still being raised, and an honest write's replay before that
@@ -173,13 +174,26 @@ impl PostgresStore {
     }
 
     /// What [`Self::raise_here`] makes shard rows from, read before its
-    /// transaction: none is held across another database's answer.
-    pub(super) fn numbered_for(&self, by: &TookOver) -> Result<Numbered> {
-        if by.why == DATABASE_TIMELINE {
-            self.numbered_shards()
-        } else {
-            Ok(Numbered::new())
+    /// transaction: none is held across another database's answer. Database
+    /// 0 is asked only where this database is itself on a new timeline, its
+    /// group's own row good on another identity than its server's, or not
+    /// there: a take made for another database's leaves this one's shard
+    /// rows as they were, and database 0 may be silent (M2 4.6; 6.2, E3). A
+    /// session's server changes its identity only out of recovery, where it
+    /// answers none, so what `client` answers here holds for its raise.
+    pub(super) fn numbered_for(
+        &self,
+        client: &mut impl GenericClient,
+        by: &TookOver,
+    ) -> Result<Numbered> {
+        if by.why != DATABASE_TIMELINE {
+            return Ok(Numbered::new());
         }
+        let (now, row) = group_row(client, self.groups, self.database).map_err(unavailable)?;
+        if row.is_some_and(|row| good_here(Some(&row.good_on), &now).is_ok()) {
+            return Ok(Numbered::new());
+        }
+        self.numbered_shards()
     }
 
     /// Follow the database's timeline on `conn` for this writer (M2 4.6):
@@ -274,7 +288,7 @@ impl PostgresStore {
         // A seat taken again for a new timeline whose raise a look before
         // this one could not commit is that timeline's raise still.
         let moved = by.why == DATABASE_TIMELINE;
-        let numbered = self.numbered_for(&by)?;
+        let numbered = self.numbered_for(&mut **conn, &by)?;
         let looked = transaction::write_ending(
             conn,
             unavailable,

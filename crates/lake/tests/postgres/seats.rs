@@ -727,14 +727,29 @@ pub(super) fn two_lake_databases_as(
     Vec<Arc<PostgresStore>>,
     meridian_lake::spread::Spread,
 ) {
+    lake_databases_as(component, 2, 1, bound)
+}
+
+/// `count` lake databases as [`two_lake_databases_as`] has two, the
+/// sessions of the one numbered `silent` bounded.
+fn lake_databases_as(
+    component: &'static str,
+    count: usize,
+    silent: usize,
+    bound: Option<u32>,
+) -> (
+    Vec<Scratch>,
+    Vec<Arc<PostgresStore>>,
+    meridian_lake::spread::Spread,
+) {
     clocked();
-    let urls = two_databases();
+    let urls = databases(count);
     let stores: Vec<Arc<PostgresStore>> = urls
         .iter()
         .enumerate()
         .map(|(d, url)| {
-            let url = match (d, bound) {
-                (1, Some(ms)) => {
+            let url = match (d == silent, bound) {
+                (true, Some(ms)) => {
                     let joined = if url.contains('?') { '&' } else { '?' };
                     format!("{url}{joined}options=-c%20statement_timeout%3D{ms}")
                 }
@@ -744,7 +759,7 @@ pub(super) fn two_lake_databases_as(
                 PostgresStore::connect(&url, 4)
                     .unwrap()
                     .with_groups(Groups::one())
-                    .with_databases(2)
+                    .with_databases(count as u32)
                     .in_database(d as u32)
                     .retaking_as(component),
             )
@@ -963,6 +978,58 @@ fn a_lake_database_silent_at_the_raise_is_served_under_the_seat_taken_again_sinc
     stores[1].follow_timeline().expect("it answers");
     assert_eq!(dataset_epoch_in(&urls[1], &there), 60, "raised by its look");
     written(3).expect("served once its database answers");
+}
+
+/// M2 6.2, E3: the seat taken again for a database on a new timeline, and
+/// database 0 silent after. A database that did not fail over raises that
+/// take asking database 0 nothing, and is read and written. Before, the
+/// take's reason was read as its own: it asked for the plugin shards'
+/// numbers, and was refused for as long as database 0 did not answer.
+#[test]
+fn a_healthy_lake_database_raises_a_re_take_with_database_0_silent() {
+    use meridian_changes::timeline::Timeline;
+    let component = "lake-seat-test-healthy";
+    let (urls, stores, spread) = lake_databases_as(component, 3, 0, Some(1000));
+    let there = unique("coinbase-2:daily");
+    let subject = unique("LCL-BTC");
+    let written = |at: i64| {
+        let day = format!("2026-10-{at:02}");
+        let row = close(&there, "a", &subject, &day, at);
+        meridian_lake::Store::record(&spread, &there, vec![row], 10 * at)
+    };
+    assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);
+    for store in &stores[1..] {
+        assert!(store.adopt().unwrap() > 0);
+    }
+    let first = close(&there, "a", &subject, "2026-09-01", 1);
+    stores[2].record(&there, vec![first], 1).unwrap();
+    written(1).expect("every database answers");
+    let by = with_items_in(45, &[(&there, 2, 45)]);
+    meridian_lake::Store::take_over(&spread, &by).expect("raised");
+    written(2).expect("raised");
+    meridian_changes::seat::retake_through(component, {
+        let there = there.clone();
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let by = with_items_in(60, &[(&there, 2, 60)]);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    stores[1].known_by("another/00000001");
+    assert_eq!(stores[1].follow_timeline().unwrap(), Timeline::Moved(60));
+    let mut admin = postgres::Client::connect(&urls[0], postgres::NoTls).unwrap();
+    admin
+        .batch_execute(
+            "BEGIN; LOCK TABLE lake_change_head, lake_shard_fence IN ACCESS EXCLUSIVE MODE",
+        )
+        .unwrap();
+    let read = stores[2].read_dataset(&there, DataType::Price, 0, 0);
+    read.expect("read, database 0 silent");
+    written(3).expect("written, database 0 silent");
+    assert_eq!(dataset_epoch_in(&urls[2], &there), 60, "under the re-take");
+    admin.batch_execute("ROLLBACK").unwrap();
 }
 
 /// T17 per item (M2 2.3, 3.3; rows part 3b): a dataset the record answered

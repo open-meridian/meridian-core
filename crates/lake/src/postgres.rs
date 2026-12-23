@@ -5820,12 +5820,12 @@ impl Store for PostgresStore {
         // The record's answer, held before the raise: between the two, no
         // commit passes here under the token before it (M2 3.3).
         self.fence.hold_taken(by);
-        let numbered = self.numbered_for(by)?;
         loop {
             // Not looked at first (`conn`): this raise is what a look would
             // do, and only it ends the deposed writer's session it may wait
             // for.
             let mut conn = self.pool.get().map_err(unavailable)?;
+            let numbered = self.numbered_for(&mut *conn, by)?;
             // A range switched into this group and opened here since the
             // record answered the take: learnt before the raise, as a look
             // learns it (M2 7.1), and raised past.
