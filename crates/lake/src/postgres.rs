@@ -818,7 +818,7 @@ impl PostgresStore {
         // An item its member holds and does not serve -- its database's
         // raise not committed for it (M2 4.1, the new owner's side, per
         // item; E3) -- is refused by name, never written without it.
-        self.fence.serves(key).map_err(StoreError::Unavailable)?;
+        self.served_now(tx, key)?;
         // This writer's token for this item (M2 2.3: a token per item), read
         // once with the identity it was made good on.
         let (mut mine, good_on) = self.fence.presented(key);

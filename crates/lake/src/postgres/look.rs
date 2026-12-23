@@ -328,6 +328,9 @@ impl PostgresStore {
             },
         )?;
         if matches!(looked, Timeline::First | Timeline::Moved(_)) {
+            // What this raise read of the record, in place of the one
+            // before it. Between the two a write asks the record itself.
+            self.fence.forget_recorded();
             self.hold_away(&away);
             self.hold_short(&mut **conn, &by)?;
         }

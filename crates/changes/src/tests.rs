@@ -596,6 +596,28 @@ fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
     );
 }
 
+/// M2 4.1 step 2: what the record said of an item at a raise is forgotten by
+/// itself, never with what a move or a silent database holds; a hold made
+/// over it for another reason is that reason's.
+#[test]
+fn an_item_held_as_the_record_had_it_is_told_from_the_others() {
+    let fence = Fence::new();
+    fence.hold_unserved([("P1".to_string(), "silent".to_string())].into());
+    fence.hold_one("P2", "moving".into());
+    fence.hold_as_recorded("P3", "elsewhere".into());
+    fence.hold_as_recorded("P4", "short".into());
+    fence.hold_one("P4", "moving".into());
+    assert_eq!(fence.held_as_recorded("P3"), Some("elsewhere".into()));
+    for item in ["P1", "P2", "P4"] {
+        assert_eq!(fence.held_as_recorded(item), None, "{item}");
+    }
+    fence.forget_recorded();
+    assert_eq!(fence.serves("P3"), Ok(()));
+    for item in ["P1", "P2", "P4"] {
+        assert!(fence.serves(item).is_err(), "{item}");
+    }
+}
+
 /// M2 3.3, 4.6: a writer's token and the identity it was made good on are
 /// set together, by the transaction that raises or adopts. A take answered
 /// and not raised here has none; a raise whose commit fails leaves the pair

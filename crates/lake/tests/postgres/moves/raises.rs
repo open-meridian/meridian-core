@@ -9,6 +9,9 @@ use super::closes::{back_at, head_of, moved_across_then, session, sweep, take_it
 use super::*;
 use meridian_changes::timeline::Timeline;
 
+#[path = "raises/repairs.rs"]
+mod repairs;
+
 /// Group 1's own row in `url`, and how many takeover rows `member` has at
 /// its token.
 fn raised_by(url: &str, member: &str) -> ((i32, i64), i64) {

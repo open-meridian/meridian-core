@@ -610,7 +610,7 @@ pub struct Fence {
     /// item it holds it serves: raised by its take, or by a commit's raise
     /// of a head the take did not reach (3.3). A commit needing one held
     /// here is refused naming it ([`Fence::serves`]).
-    unserved: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    unserved: std::sync::Mutex<std::collections::BTreeMap<String, Unserved>>,
     /// The database the record named for each item of the take (M2 2.3,
     /// A11): where the item is written, found without reading any other
     /// database's head. An item not here is found by its heads (step 3d's
@@ -637,6 +637,16 @@ struct Held {
     /// The seat is asked for again for this database ([`Fence::retaking`]):
     /// the pair is kept for the look to compare, and not presented.
     retaking: bool,
+}
+
+/// Why an item is held unserved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unserved {
+    /// [`not_served`]'s words.
+    why: String,
+    /// Held as the ownership record had it at this writer's last raise
+    /// ([`Fence::hold_as_recorded`]).
+    as_recorded: bool,
 }
 
 impl Fence {
@@ -919,7 +929,7 @@ impl Fence {
             .unwrap_or(seat)
     }
 
-    fn unserved(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> {
+    fn unserved(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, Unserved>> {
         self.unserved
             .lock()
             .unwrap_or_else(|held| held.into_inner())
@@ -929,7 +939,16 @@ impl Fence {
     /// replacing those held before: what a take whose raise did not commit
     /// in one of its databases leaves (M2 4.1 step 2, E3).
     pub fn hold_unserved(&self, items: std::collections::BTreeMap<String, String>) {
-        *self.unserved() = items;
+        let held = |(item, why)| {
+            (
+                item,
+                Unserved {
+                    why,
+                    as_recorded: false,
+                },
+            )
+        };
+        *self.unserved() = items.into_iter().map(held).collect();
     }
 
     /// Hold `item` unserved, with why ([`not_served`]'s words), beside
@@ -939,7 +958,36 @@ impl Fence {
     /// and an item whose open waits on another database (DL 2026-12-19, M2
     /// batch 1219b item 1).
     pub fn hold_one(&self, item: &str, why: String) {
-        self.unserved().insert(item.to_string(), why);
+        let as_recorded = false;
+        self.unserved()
+            .insert(item.to_string(), Unserved { why, as_recorded });
+    }
+
+    /// [`Fence::hold_one`], for what the ownership record said of `item` at
+    /// this writer's raise, which passed it by: placed elsewhere, or short of
+    /// its last move's close. Its mover repairs it in another process, so
+    /// the store asks the record again at the item's next write
+    /// ([`Fence::held_as_recorded`]), and a later raise says it anew
+    /// ([`Fence::forget_recorded`]).
+    pub fn hold_as_recorded(&self, item: &str, why: String) {
+        let as_recorded = true;
+        self.unserved()
+            .insert(item.to_string(), Unserved { why, as_recorded });
+    }
+
+    /// The words `item` is held with where it is held as the record had it.
+    pub fn held_as_recorded(&self, item: &str) -> Option<String> {
+        self.unserved()
+            .get(item)
+            .filter(|held| held.as_recorded)
+            .map(|held| held.why.clone())
+    }
+
+    /// Drop every hold of [`Fence::hold_as_recorded`]: another raise of this
+    /// writer's has read the record since. The holds for a silent database
+    /// and for a move stay.
+    pub fn forget_recorded(&self) {
+        self.unserved().retain(|_, held| !held.as_recorded);
     }
 
     /// Serve `items` from here: their database's raise has committed for
@@ -958,7 +1006,7 @@ impl Fence {
     /// under a move -- stays held.
     pub fn serve_held_for(&self, items: &std::collections::BTreeMap<String, String>) {
         self.unserved()
-            .retain(|item, why| items.get(item) != Some(why));
+            .retain(|item, held| items.get(item) != Some(&held.why));
     }
 
     /// Whether this writer serves `item` (M2 4.1, the new owner's side, per
@@ -967,7 +1015,7 @@ impl Fence {
     /// [`Fenced`]: nothing newer took it, and the writer does not step down.
     pub fn serves(&self, item: &str) -> Result<(), String> {
         match self.unserved().get(item) {
-            Some(why) => Err(why.clone()),
+            Some(held) => Err(held.why.clone()),
             None => Ok(()),
         }
     }

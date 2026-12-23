@@ -371,8 +371,17 @@ fn row_gone(url: &str, partition: &str) {
 }
 
 /// Copied again by one sweep and opened under the record's token, with the
-/// source's digest at its close; its group writes to it.
+/// source's digest at its close; its group's writer, which took its seat
+/// before the sweep, writes to it with no take since.
 fn served_again(a: &Across, record: &Scratch, partition: &str, closed: i64) {
+    let one = &a.ones[1];
+    let by = take_items_of(record, 1, "lake-1");
+    let seated = assignment::Mover {
+        holder: by.member.clone(),
+        seat: by.token.expect("a token"),
+    };
+    one.places_through_record(opener(record), Arc::new(move || Some(seated.clone())));
+    one.take_over(&by).expect("group 1's take raised");
     sweep(a, record);
     let source = a.zeros[0].range_tip(partition).unwrap().expect("a row");
     let target = a.zeros[1].range_tip(partition).unwrap().expect("a row");
@@ -388,10 +397,6 @@ fn served_again(a: &Across, record: &Scratch, partition: &str, closed: i64) {
         (1, row.token.epoch, row.token.generation, "open")
     );
     assert_eq!(range_row(&a.urls[0], partition).3, "let-go");
-    let one = &a.ones[1];
-    one.places_through_record(opener(record), Arc::new(|| None));
-    one.take_over(&take_items_of(record, 1, "lake-1"))
-        .expect("group 1's take raised");
     one.record(
         partition,
         vec![trade(partition, "after", "BTC-USD", 31)],
@@ -415,6 +420,22 @@ fn a_copy_that_lost_its_end_is_made_again_by_the_sweep_and_served() {
 fn a_copy_whose_row_was_lost_is_made_again_by_the_sweep_and_served() {
     let (a, record, partition, closed) =
         moved_across_then("lake-again-none", |url, of, _| row_gone(url, of));
+    served_again(&a, &record, &partition, closed);
+}
+
+/// Case A, the target's row back open below the close, which its writer's
+/// take then held unserved.
+#[test]
+fn a_copy_back_open_short_is_made_again_by_the_sweep_and_served() {
+    let (a, record, partition, closed) = moved_across_then("lake-again-short", |url, of, whole| {
+        back_at(url, of, whole - 1, "open")
+    });
+    session(&a.urls[1])
+        .execute(
+            "UPDATE lake_partition SET writer_group = 1 WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap();
     served_again(&a, &record, &partition, closed);
 }
 

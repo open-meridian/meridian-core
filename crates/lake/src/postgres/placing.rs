@@ -197,13 +197,13 @@ impl PostgresStore {
 
     /// Each range of `away` held unserved by this writer: its row here is
     /// below the token this writer took, and a commit would raise it (M2
-    /// 3.3, higher). Until it is opened here again, or this writer's next
-    /// take.
+    /// 3.3, higher). Until it is opened here again, a write finds it placed
+    /// here ([`Self::served_now`]), or this writer's next raise.
     pub(super) fn hold_away(&self, away: &Away) {
         for (range, row) in away {
             let words = elsewhere(range, row);
             tracing::warn!(range, %words, "a range open here is placed elsewhere: not raised");
-            self.hold_one(range, words);
+            self.fence.hold_as_recorded(range, words);
         }
     }
 
@@ -274,6 +274,25 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// Refused where this writer holds `item` and does not serve it (M2
+    /// 4.1, the new owner's side, per item; E3). One held as the record had
+    /// it at this writer's raise is asked of the record and of its row in
+    /// `tx` again: its mover, in another process, may have copied it again
+    /// or moved it back since. Served from here where neither holds any
+    /// more. With no record wired it stays held.
+    pub(super) fn served_now(&self, tx: &mut Transaction<'_>, item: &str) -> Result<()> {
+        let Err(words) = self.fence.serves(item) else {
+            return Ok(());
+        };
+        if self.placing.get().is_none() || self.fence.held_as_recorded(item).is_none() {
+            return Err(StoreError::Unavailable(words));
+        }
+        self.admitted_below(tx, item)?;
+        self.fence
+            .serve_held_for(&BTreeMap::from([(item.to_string(), words)]));
+        self.fence.serves(item).map_err(StoreError::Unavailable)
+    }
+
     /// Refused, with nothing raised, where the record places the open range
     /// `item`, its head below this writer's token for it, elsewhere, or where
     /// it is behind the sequence its last move closed at: this writer's
@@ -283,7 +302,8 @@ impl PostgresStore {
     /// raises it. Read under the row's lock in `tx`, at the first write to a
     /// head below its writer's token alone -- a dataset's first, made below
     /// it (3.3 N1), and one its writer's raise did not reach: every write
-    /// after finds it at the token.
+    /// after finds it at the token. And at each write to one held as the
+    /// record had it ([`Self::served_now`]).
     pub(super) fn admitted_below(&self, tx: &mut Transaction<'_>, item: &str) -> Result<()> {
         let Some(placing) = self.placing.get() else {
             return Ok(());

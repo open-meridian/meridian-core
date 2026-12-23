@@ -115,7 +115,7 @@ impl PostgresStore {
             let holds = row.get::<_, i64>(1).max(0) as u64;
             if let Some(words) = by.short_of_close(partition, &self.named_here(), holds) {
                 tracing::warn!(partition, %words, "a range is behind its last move's close");
-                self.hold_one(partition, words);
+                self.fence.hold_as_recorded(partition, words);
             }
         }
         Ok(())
