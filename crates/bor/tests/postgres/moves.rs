@@ -1300,6 +1300,8 @@ fn a_move_between_databases_stopped_before_its_switch_is_finished_by_the_next_ho
         "the source stays let go"
     );
     assert_eq!(stores[1].serves(&partition), Ok(()), "served once opened");
+    let there = stores[1].accounts_in(&partition).unwrap();
+    assert_eq!(there, [account], "opened with its accounts");
 }
 
 /// Rows part 4c-v, item 3 (DL 2026-12-19, M2 batch 1219b item 1, the undo's

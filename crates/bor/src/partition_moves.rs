@@ -1196,7 +1196,10 @@ impl Mover {
                 switched
             }
             Err(failed) => {
-                if across {
+                // Its source let go: not aborted, but finished or undone
+                // later, and the copy's accounts are what a finish opens
+                // (M2 4.2, Crashes).
+                if across && matches!(source.tip(partition), Ok(Some(tip)) if !tip.let_go) {
                     self.let_go_aborted(to, partition);
                 }
                 return Err(failed);
