@@ -637,6 +637,9 @@ struct Held {
     /// That take, while its raise here is still to commit: what a look
     /// raises, under the member and the reason it was taken with.
     awaiting: Option<TookOver>,
+    /// The identity a raise of it was sent on whose answer was lost: it may
+    /// stand there ([`Fence::raise_sent`]).
+    sent_on: Option<String>,
     /// The seat is asked for again for this database ([`Fence::retaking`]):
     /// the pair is kept for the look to compare, and not presented.
     retaking: bool,
@@ -675,6 +678,7 @@ impl Fence {
                 },
                 good_on: None,
                 awaiting: None,
+                sent_on: None,
                 retaking: false,
             }),
             items: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -742,6 +746,7 @@ impl Fence {
                 token,
                 good_on: None,
                 awaiting: Some(by.clone()),
+                sent_on: None,
                 retaking: false,
             };
         }
@@ -806,6 +811,7 @@ impl Fence {
                 token,
                 good_on: Some(identity),
                 awaiting: None,
+                sent_on: None,
                 retaking: false,
             };
         }
@@ -879,11 +885,35 @@ impl Fence {
         (held.token, held.good_on)
     }
 
+    /// A raise of `token` is about to be committed on `identity`, or was and
+    /// its answer lost. Until the answer is held, the take may stand there:
+    /// on another identity it is never raised, and the seat is taken again
+    /// (M2 4.6). Nothing where another token is held, or this one was made
+    /// good here.
+    pub fn raise_sent(&self, token: token::Token, identity: &str) {
+        let mut held = self.held();
+        if held.token == token && held.good_on.is_none() {
+            held.sent_on = Some(identity.to_string());
+        }
+    }
+
+    /// The identity the token held was sent to be raised on, its answer not
+    /// known ([`Fence::raise_sent`]).
+    pub fn sent_on(&self) -> Option<String> {
+        self.held().sent_on.clone()
+    }
+
     /// This writer's token made good on `identity` and not what its raise
-    /// read: what a failover leaves it holding (tests).
+    /// read, or sent there where no answer came: what a failover leaves it
+    /// holding (tests).
     #[doc(hidden)]
     pub fn known_by(&self, identity: &str) {
-        self.held().good_on = Some(identity.to_string());
+        let mut held = self.held();
+        let known = match held.sent_on {
+            Some(_) => &mut held.sent_on,
+            None => &mut held.good_on,
+        };
+        *known = Some(identity.to_string());
     }
 
     fn items(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, token::Token>> {
@@ -1111,8 +1141,9 @@ impl Fence {
     ) -> Result<T, E> {
         let raised = Held {
             token,
-            good_on: Some(identity),
+            good_on: Some(identity.clone()),
             awaiting: None,
+            sent_on: None,
             retaking: false,
         };
         let before = {
@@ -1128,6 +1159,8 @@ impl Fence {
             let mut held = self.held();
             if *held == raised {
                 *held = before;
+                drop(held);
+                self.raise_sent(token, &identity);
             }
         }
         committed
@@ -1156,6 +1189,7 @@ impl Fence {
                 token,
                 good_on,
                 awaiting: None,
+                sent_on: None,
                 retaking: false,
             };
         }

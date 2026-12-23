@@ -192,6 +192,19 @@ pub fn look(mine: Token, held: Option<&str>, now: &str, row: Option<Token>, seat
     }
 }
 
+/// The identity [`look`] compares, of a database now at `now`: the one the
+/// token was made good on, `held`; else the one a raise of it was `sent` on
+/// and never answered, where that is another ([`crate::Fence::raise_sent`]).
+/// The take may stand there, so it is never raised here too. On the same
+/// identity it is still to raise, and a raise that landed is found made.
+pub fn held_against<'a>(
+    held: Option<&'a str>,
+    sent: Option<&'a str>,
+    now: &str,
+) -> Option<&'a str> {
+    held.or(sent.filter(|sent| *sent != now))
+}
+
 /// Count a raise on a new timeline ([`raised`]).
 pub fn count_raised() {
     RAISED.fetch_add(1, Ordering::SeqCst);

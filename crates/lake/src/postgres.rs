@@ -6626,6 +6626,7 @@ impl PostgresStore {
             )?;
         }
         let raised = self.raise_here(&mut tx, by, away, numbered)?;
+        self.fence.raise_sent(raised.0, &raised.1);
         tx.commit()?;
         Ok(raised)
     }

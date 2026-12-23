@@ -8,8 +8,8 @@
 use super::*;
 use meridian_changes::groups::Groups;
 use meridian_changes::timeline::{
-    good_here, look, Look, NotGood, Timeline, DATABASE_TIMELINE, IDENTITY, NOT_GOOD_HERE,
-    NOT_RETAKEN,
+    good_here, held_against, look, Look, NotGood, Timeline, DATABASE_TIMELINE, IDENTITY,
+    NOT_GOOD_HERE, NOT_RETAKEN,
 };
 use meridian_changes::token::Token;
 use meridian_changes::TookOver;
@@ -197,12 +197,14 @@ impl PostgresStore {
     pub(super) fn follow_on(&self, conn: &mut Connection) -> Result<Timeline> {
         let _alone = self.watch.alone();
         let (mine, held) = self.fence.pair();
+        let sent = self.fence.sent_on();
         if mine.epoch == 0 {
             return Ok(Timeline::Same);
         }
         let retake = meridian_changes::seat::retake_of(self.retakes_as);
         let decide = |now: &str, row: Option<GroupRow>, seated: bool| {
-            look(mine, held.as_deref(), now, row.map(|row| row.token), seated)
+            let held = held_against(held.as_deref(), sent.as_deref(), now);
+            look(mine, held, now, row.map(|row| row.token), seated)
         };
         let (now, row) = group_row(&mut **conn, self.groups, self.database).map_err(unavailable)?;
         let found = decide(&now, row, retake.is_some());
@@ -365,19 +367,20 @@ impl PostgresStore {
     /// Raise `by`, a take not raised here yet, or the one held here since,
     /// where the seat was taken again for another of its databases (M2 4.6):
     /// that one as a look raises it. So is this one where a look raised it
-    /// here already: on another timeline since, or its raise lost, the seat
-    /// is taken again (4.6). One passed by a later take of this member's own
-    /// is not raised: the look takes the seat again. No look runs beside it
+    /// here already, or one was sent and not answered: on another timeline
+    /// since, or its raise lost, the seat is taken again, and one token is
+    /// never raised twice (4.6). One passed by a later take of this member's
+    /// own is not raised: the look takes the seat again. No look runs beside it
     /// ([`meridian_changes::timeline::Watch::alone`]), which would raise the
     /// same take, or a later one, between what is read here and the raise.
     /// Whether it is raised.
-    // INTERIM(v32): a raise that commits and whose answer is lost is not known here to have been made; where the database then fails over to a copy without it, the same take is raised there again, one token on two of its timelines; until a raise whose answer is lost is told from one never made
     pub fn raise_held(&self, by: &TookOver) -> Result<bool> {
         // The connection first: every writer waiting for a look holds one.
         let mut conn = self.pool.get().map_err(unavailable)?;
         let alone = self.watch.alone();
         let (held, good_on) = self.fence.pair();
-        let unraised = |token| held < token || (held == token && good_on.is_none());
+        let nowhere = good_on.is_none() && self.fence.sent_on().is_none();
+        let unraised = |token| held < token || (held == token && nowhere);
         if by.token.is_none_or(unraised) && !self.fence.passed() {
             self.fence.hold_taken(by);
             return self.take_over_on(&mut conn, by).map(|_| true);

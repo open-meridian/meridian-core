@@ -211,3 +211,114 @@ fn a_take_raised_again_waits_for_the_look_at_its_database() {
     assert!(is > before, "{is:?} after {before:?}");
     assert_eq!(is as u64, store.epoch(), "the look's take, raised last");
 }
+
+/// Every raise's commit in `url` lost with its answer from here on, until
+/// `answered`: the session ended as it commits.
+fn answers_lost(url: &str) -> postgres::Client {
+    let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute(
+            "CREATE FUNCTION lose_the_answer() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$;
+             CREATE CONSTRAINT TRIGGER lose_the_answer AFTER INSERT ON lake_writer_took_over
+               DEFERRABLE INITIALLY DEFERRED
+               FOR EACH ROW EXECUTE FUNCTION lose_the_answer()",
+        )
+        .unwrap();
+    admin
+}
+
+fn answered(admin: &mut postgres::Client) {
+    admin
+        .batch_execute("DROP TRIGGER lose_the_answer ON lake_writer_took_over")
+        .unwrap();
+}
+
+/// M2 4.6: a raise sent and its answer lost, and the database then on
+/// another identity: whether it was raised on the one before isn't known, so
+/// the seat is taken again and the same take is never raised on both. By a
+/// takeover, and by a look. Before, the next look raised the same take.
+#[test]
+fn a_raise_whose_answer_was_lost_is_not_raised_on_another_identity() {
+    let component = "lake-raise-test-lost";
+    let (a, record, _, store, own) = serving("lake_raise_lost", component);
+    let (url, record) = (a.urls[1].to_string(), Arc::new(record));
+    let was = store.epoch() as i64;
+    let lost = take_items_of(&record, 1, "lake-1");
+    let takes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    meridian_changes::seat::retake_through(component, {
+        let takes = Arc::clone(&takes);
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            takes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let by = take_items_of(&record, 1, "lake-1");
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    let mut admin = answers_lost(&url);
+    store.take_over(&lost).expect_err("its answer lost");
+    store.known_by("another/00000001");
+    store
+        .follow_timeline()
+        .expect_err("the look's raise is lost too");
+    assert_eq!(
+        takes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "not the same take raised"
+    );
+    store.known_by("yet another/00000001");
+    answered(&mut admin);
+    store.follow_timeline().expect("looked at");
+    written(&*store, &own, "after").expect("taken again, raised, and written");
+    assert_eq!(
+        takes.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "nor the look's"
+    );
+    assert_eq!(store.epoch(), lost.token.unwrap().epoch + 2);
+    let raised: Vec<i64> = admin
+        .query(
+            "SELECT epoch FROM lake_writer_took_over WHERE epoch > $1",
+            &[&was],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(raised, [store.epoch() as i64], "the last take alone");
+}
+
+/// The same with the identity unchanged: the take is raised, or found
+/// raised already, and nothing is taken again.
+#[test]
+fn a_raise_whose_answer_was_lost_is_made_again_on_the_same_identity() {
+    let component = "lake-raise-test-lost-same";
+    let (a, record, _, store, own) = serving("lake_raise_lost_same", component);
+    let (url, record) = (a.urls[1].to_string(), Arc::new(record));
+    let lost = take_items_of(&record, 1, "lake-1");
+    let takes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    meridian_changes::seat::retake_through(component, {
+        let takes = Arc::clone(&takes);
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            takes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let by = take_items_of(&record, 1, "lake-1");
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    let mut admin = answers_lost(&url);
+    store.take_over(&lost).expect_err("its answer lost");
+    answered(&mut admin);
+    store.follow_timeline().expect("looked at");
+    written(&*store, &own, "after").expect("raised, and written");
+    assert_eq!(
+        takes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing taken again"
+    );
+    assert_eq!(store.epoch(), lost.token.unwrap().epoch);
+}

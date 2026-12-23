@@ -17,7 +17,7 @@ use super::*;
 use crate::seat::retake_of;
 use crate::serving::described;
 use crate::timeline::{
-    count_raised, discard, good_here, look, Look, NotGood, Timeline, Watch, Watching,
+    count_raised, discard, good_here, held_against, look, Look, NotGood, Timeline, Watch, Watching,
     DATABASE_TIMELINE, IDENTITY, NOT_RETAKEN,
 };
 use crate::token::Token;
@@ -276,7 +276,9 @@ impl Writer {
             |failed| failed,
             |tx| {
                 crate::end_deposed_writers(&mut **tx, &[self.spec.head])?;
-                self.spec.raise(tx, by)
+                let raised = self.spec.raise(tx, by)?;
+                self.fence.raise_sent(raised.0, &raised.1);
+                Ok(raised)
             },
         )
         .map_err(|failed| described(&failed))?;
@@ -290,15 +292,19 @@ impl Writer {
     pub fn follow(&self, client: &mut postgres::Client) -> Result<Timeline, String> {
         let _alone = self.watch.alone();
         let (mine, held) = self.fence.pair();
+        let sent = self.fence.sent_on();
         if mine.epoch == 0 {
             return Ok(Timeline::Same);
         }
         let retake = retake_of(self.spec.component);
         let decide = |found: &Found, seated: bool| {
-            look(mine, held.as_deref(), &found.now, found.row, seated)
+            let held = held_against(held.as_deref(), sent.as_deref(), &found.now);
+            look(mine, held, &found.now, found.row, seated)
         };
         let found = self.spec.found(client).map_err(|e| described(&e))?;
-        let by = match decide(&found, retake.is_some()) {
+        let decided = decide(&found, retake.is_some());
+        let retaken = decided == Look::Retake && retake.is_some();
+        let by = match decided {
             Look::Same | Look::InRecovery => {
                 self.watch.settled(&found.now);
                 return Ok(Timeline::Same);
@@ -340,7 +346,6 @@ impl Writer {
             NotMine(u64),
             Raised(Token, String),
         }
-        let first = held.is_none();
         // A seat taken again for a new timeline whose raise a look before
         // this one could not commit is that timeline's raise still.
         let moved = by.why == DATABASE_TIMELINE;
@@ -351,7 +356,7 @@ impl Writer {
                 // The raise's first lock, so the row stands as read under it.
                 // The record has said whose the seat is, where it was taken
                 // again; where not, another writer may have raised since.
-                if first || retake.is_none() {
+                if !retaken {
                     tx.execute(
                         &format!(
                             "SELECT 1 FROM {} WHERE partition = '{CONTROL}' FOR UPDATE",
