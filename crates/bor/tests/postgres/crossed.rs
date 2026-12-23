@@ -336,3 +336,56 @@ async fn every_read_on_a_replica_behind_a_partitions_move_is_refused() {
     );
     blocking(move || drop((h, behind)));
 }
+
+/// Guard: a member with no record wired (a reader's replicas) reads its map
+/// again from the heads. A head raised since its last look -- a takeover's
+/// -- answers; one behind the map's token is a replica that has not reached
+/// it, and refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_replica_ahead_of_the_map_answers_every_account_and_one_behind_it_refuses() {
+    use meridian_changes::token::Token;
+    let h = Arc::new(blocking(two_databases));
+    let partition = partition_of(0, 3);
+    let account = accounts_in(
+        "ACC-CROSSED-MAP",
+        &partition,
+        1,
+        &h.zero.0,
+        h.zero.1.as_ref(),
+    )
+    .await
+    .remove(0);
+    write_once(&h.zero.0, &account, 1).await.unwrap();
+    blocking(|| {
+        let groups = meridian_changes::groups::Groups::new(0, 2).unwrap();
+        let replicas: Vec<_> = h
+            .urls
+            .iter()
+            .map(|url| {
+                let store = PostgresStore::connect(url, 2).unwrap();
+                Arc::new(store.with_groups(groups).with_partitions(8))
+            })
+            .collect();
+        PostgresStore::read_owners_from(&replicas).unwrap();
+        let held = groups.token(&partition).expect("written, so its token");
+        let book = meridian_bor::spread::Spread::new(replicas, groups);
+        let at = |epoch: u64| {
+            groups.hold_token(&partition, Some(Token { epoch, ..held }));
+            Store::accounts(&book)
+        };
+        for map in [held.epoch, held.epoch - 1] {
+            let read = at(map);
+            assert!(
+                matches!(&read, Ok(accounts) if accounts.contains(&account)),
+                "the map at {map}, the head at {held:?}: {read:?}"
+            );
+        }
+        let behind = at(held.epoch + 1);
+        assert!(
+            matches!(&behind, Err(meridian_bor::store::StoreError::Unavailable(why))
+                if why.contains(&partition)),
+            "the head behind the map: {behind:?}"
+        );
+    });
+    blocking(move || drop(h));
+}
