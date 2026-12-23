@@ -26,9 +26,10 @@ pub(super) struct Placing {
     seated: Arc<Seated>,
 }
 
-/// The open ranges here naming a writer's group that the record places in
-/// another group or database, each with its row there.
-pub(super) type Away = BTreeMap<String, Assigned>;
+/// The open ranges here naming a writer's group that its raise passes by,
+/// each with the words it is held unserved with: placed by the record in
+/// another group or database, or a split's child it could not be asked of.
+pub(super) type Away = BTreeMap<String, String>;
 
 /// The record's store name for the lake's items.
 const LAKE: &str = "lake";
@@ -145,9 +146,14 @@ impl PostgresStore {
 
     /// Each open range here naming this writer's group that the take `by`
     /// did not answer and the record places in another group or database,
-    /// with its row there: as the book's (`placed_away`). One the record
-    /// holds no row of is raised with the rest. Where the record does not
-    /// answer, refused: nothing is raised.
+    /// naming where: as the book's (`placed_away`). One the record holds no
+    /// row of is raised with the rest. Where the record does not answer,
+    /// refused, nothing raised -- but for a split's child, which no take
+    /// names where it was split after the seed: that child alone is passed
+    /// by, and the rest raised and served (M2 6.2, E3; DL 2026-12-23). It is
+    /// asked of at its next write ([`Self::served_now`]), never raised
+    /// unasked: a child the seed gave a row moves on its own, and a failover
+    /// brings its old row back.
     pub(super) fn placed_away(
         &self,
         client: &mut impl GenericClient,
@@ -159,8 +165,10 @@ impl PostgresStore {
         };
         let unanswered: Vec<String> = client
             .query(
+                // One a split closed is no item and admits no write (M2
+                // 2.2; `heads_in`): the seed gave it no row.
                 "SELECT dataset, writer_group FROM lake_partition
-                  WHERE state = 'open' ORDER BY dataset",
+                  WHERE state = 'open' AND closed_at IS NULL ORDER BY dataset",
                 &[],
             )
             .map_err(unavailable)?
@@ -178,18 +186,30 @@ impl PostgresStore {
                  cannot be read ({words}): nothing is raised"
             ))
         };
-        let mut record = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
+        // Asked no more once it has not answered: each ask waits as long.
+        let mut record = (placing.open)().map_err(|failed| silent(&failed));
         let (mine, count) = (self.groups.mine(), self.groups.count());
         for range in unanswered {
             let item = Item {
                 store: LAKE.into(),
                 item: range,
             };
-            if let Some(row) = assignment::now(&mut record, &item)
-                .map_err(|failed| unread(silent_where_cancelled(failed)))?
-                .filter(|row| row.placed_away(mine, count, self.database))
-            {
-                away.insert(item.item, row);
+            let row = match &mut record {
+                Ok(client) => assignment::now(client, &item).map_err(silent_where_cancelled),
+                Err(words) => Err(words.clone()),
+            };
+            match row {
+                Ok(Some(row)) if row.placed_away(mine, count, self.database) => {
+                    let words = elsewhere(&item.item, &row);
+                    away.insert(item.item, words);
+                }
+                Ok(_) => {}
+                Err(words) if crate::range::dataset_of(&item.item) != item.item => {
+                    let held = not_asked(&item.item, &words);
+                    away.insert(item.item, held);
+                    record = Err(words);
+                }
+                Err(words) => return Err(unread(words)),
             }
         }
         Ok(away)
@@ -200,10 +220,9 @@ impl PostgresStore {
     /// 3.3, higher). Until it is opened here again, a write finds it placed
     /// here ([`Self::served_now`]), or this writer's next raise.
     pub(super) fn hold_away(&self, away: &Away) {
-        for (range, row) in away {
-            let words = elsewhere(range, row);
-            tracing::warn!(range, %words, "a range open here is placed elsewhere: not raised");
-            self.fence.hold_as_recorded(range, words);
+        for (range, words) in away {
+            tracing::warn!(range, %words, "a range open here is not raised");
+            self.fence.hold_as_recorded(range, words.clone());
         }
     }
 
@@ -481,6 +500,15 @@ impl PostgresStore {
         self.groups.assign(dataset, Some(mine));
         Ok(assigned.token)
     }
+}
+
+/// Why `range`, a split's child open here that its writer's take did not
+/// name, is not served yet: the record did not answer where it is.
+fn not_asked(range: &str, words: &str) -> String {
+    meridian_changes::not_served(
+        range,
+        &format!("where the ownership record places it cannot be read ({words}): ask again"),
+    )
 }
 
 /// Why `range`, open here, is not served by this writer: `row` places it

@@ -9,6 +9,8 @@ use super::closes::{back_at, head_of, moved_across_then, session, sweep, take_it
 use super::*;
 use meridian_changes::timeline::Timeline;
 
+#[path = "raises/children.rs"]
+mod children;
 #[path = "raises/repairs.rs"]
 mod repairs;
 
