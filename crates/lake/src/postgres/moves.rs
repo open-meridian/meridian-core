@@ -567,8 +567,13 @@ impl PostgresStore {
         }
         let source = range_tip_of(&mut tx, partition)?.unwrap_or_default();
         let closing = source.head;
-        if switching.is_some_and(|switching| switching.short(closing)) {
-            return Ok(Switched::Short { holds: closing });
+        if let Some(switching) = switching {
+            if switching.short(closing) {
+                return Ok(Switched::Short { holds: closing });
+            }
+            if same {
+                switching.not_opened_since(&mut tx, self, partition)?;
+            }
         }
         let from = source.writer_group.unwrap_or_else(|| {
             self.groups
@@ -771,7 +776,8 @@ impl PostgresStore {
         // write that finds it there waits, never committed or fenced; then
         // the source lets go.
         let epoch = group_epoch(&mut *to.conn()?, target)?;
-        to.point_moved_in(self, partition, closing, target)?;
+        let read = switching.map(|switching| switching.read.token);
+        to.point_under(self, partition, closing, target, read)?;
         let_go(&mut tx)?;
         let committed = tx
             .commit()
@@ -1395,8 +1401,8 @@ impl PostgresStore {
         };
         // Never brought down (3.3, lower): opened under a token below the
         // row held here -- fenced by a later generation's finish or undo --
-        // refused as fenced, nothing changed; a pointer keeps a fence's
-        // later generation, where the copied row's is earlier. Under the
+        // refused as fenced, nothing changed; a pointer keeps the greater
+        // whole token, the copied row's or the one held here. Under the
         // record's token only a row let go is opened; one opened already
         // under it is answered as it is, nothing written.
         let row = tx
@@ -1411,6 +1417,7 @@ impl PostgresStore {
             .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1)));
         if let_go {
             self.not_past(row.as_ref(), partition, closing)?;
+            self.not_open_under(row.as_ref(), partition, token)?;
         }
         if let (Some(mine), false) = (token, let_go) {
             match opened::stands(row.as_ref(), partition, closing, group, mine)? {
@@ -1447,7 +1454,7 @@ impl PostgresStore {
         if let (Some(head), true) = (held, let_go) {
             tx.execute(
                 "UPDATE lake_partition SET generation = $2, epoch = $3
-                  WHERE dataset = $1 AND generation < $2",
+                  WHERE dataset = $1 AND (generation, epoch) < ($2, $3)",
                 &[
                     &partition,
                     &i32::try_from(head.generation).unwrap_or(i32::MAX),

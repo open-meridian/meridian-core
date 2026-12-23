@@ -107,6 +107,18 @@ fn open_across(tag: &str) -> (Across, Scratch, String, i64) {
     (a, record, partition, closed)
 }
 
+/// The range's row in database 1 as an earlier stay there left it: open for
+/// group 1 at `left`, under an older token.
+fn back_at_an_earlier_stay(url: &str, partition: &str, left: i64) {
+    back_at(url, partition, left, "open");
+    session(url)
+        .execute(
+            "UPDATE lake_partition SET epoch = 1 WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap();
+}
+
 fn moved_back(
     a: &Across,
     record: &Scratch,
@@ -123,7 +135,7 @@ fn moved_back(
 #[test]
 fn a_range_is_not_moved_back_over_the_one_whole_copy_of_it() {
     let (a, record, partition, closed) = open_across("lake-lower-back");
-    back_at(&a.urls[1], &partition, closed - 1, "open");
+    back_at_an_earlier_stay(&a.urls[1], &partition, closed - 1);
     let ran = moved_back(&a, &record, &partition);
     assert_eq!(
         head_of(&a.urls[0], &partition),
@@ -145,7 +157,7 @@ fn a_source_that_loses_its_end_after_the_intent_is_not_let_go() {
         "lake.move.intended",
         &partition,
         Arc::new(move |partition: &str| -> Result<(), String> {
-            back_at(&url, partition, closed - 1, "open");
+            back_at_an_earlier_stay(&url, partition, closed - 1);
             Ok(())
         }),
     );
