@@ -4102,14 +4102,11 @@ def upgraded(s):
         s.note(f"on the old image, the pod of {old_key_job}, which the chart installed first kept: {exempt}")
     s.check(not left, f"every pod runs {IMAGE}" + (f"; not: {left}" if left else ""))
 
-    restarted = sorted(
-        f"{pod['metadata']['name']}/{status['name']} ({status['restartCount']})"
-        for pod in pods()
-        if any(ours(container) for container in containers(pod))
-        for status in pod["status"].get("initContainerStatuses", [])
-        + pod["status"].get("containerStatuses", [])
-        if status.get("restartCount", 0)
-    )
+    again = rollout.restarted([pod for pod in pods() if any(ours(container) for container in containers(pod))])
+    restarted = [f"{pod}/{container} ({restarts})" for pod, container, restarts in again]
+    # What each said before it restarted, now: the rollback replaces the pod.
+    for line in rollout.last_words(NAMESPACE, again):
+        print(f"    | {line[:500]}", flush=True)
     s.check(
         not restarted,
         "no container restarted: each waited for its migration and the broker instead"
