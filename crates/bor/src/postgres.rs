@@ -6250,6 +6250,16 @@ impl PostgresStore {
                 // and commits before it, as it always did.
                 let mut target_conn = to.conn()?;
                 let copied = transaction::write(&mut target_conn, unavailable, |warm| {
+                    // First, before the hold: no let-go of what an earlier
+                    // move left here runs beside what this one places
+                    // ([`Self::forget_partition`]).
+                    if !Self::lock_copies(warm, partition, left(began))? {
+                        warm.undo();
+                        return Ok(Err(Switched::TimedOut));
+                    }
+                    // That bound was the lock's alone.
+                    warm.batch_execute("SET LOCAL lock_timeout TO DEFAULT")
+                        .map_err(unavailable)?;
                     let mut warmed = warmed;
                     let upto = warmed.min(to.tip(partition)?.map_or(0, |tip| tip.held));
                     let mut verified = to

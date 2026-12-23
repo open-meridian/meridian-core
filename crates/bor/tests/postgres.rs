@@ -14148,3 +14148,6 @@ mod copies;
 
 #[path = "postgres/named.rs"]
 mod named;
+
+#[path = "postgres/sweep.rs"]
+mod sweep;

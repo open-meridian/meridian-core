@@ -18,6 +18,20 @@ use meridian_changes::seat::{silent, silent_where_cancelled};
 use super::*;
 use crate::partition_moves::OpenRecord;
 
+/// The space of the locks on a partition's copied accounts
+/// ([`PostgresStore::lock_copies`]): this with the partition's hash in its
+/// low half, apart from [`PARTITION_LOCKS`].
+const COPY_LOCKS: i64 = 0x626f_6f6c_0000_0000_u64 as i64;
+
+/// How long a let-go waits for a move's copy to end: past it, the next
+/// sweep's.
+const LET_GO_WAITS: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The key of the lock on `partition`'s copied accounts.
+fn copy_lock_key(partition: &str) -> i64 {
+    COPY_LOCKS | (partition_lock(partition) & 0xffff_ffff)
+}
+
 /// The ownership record a writer places and looks up its accounts
 /// through, and its own seat in it as held at each ask.
 pub(super) struct Placing {
@@ -301,61 +315,172 @@ impl PostgresStore {
             })
     }
 
-    /// What this database projected of the accounts `partition` places let
-    /// go, their entries kept: the partition is written in another
-    /// database, `written`, which holds them whole (as
-    /// [`Self::forget_moved_out`] for an account). An account closed here
-    /// toward `partition` whose open `written` does not hold yet is kept,
-    /// row and projections: they are what its open copies
-    /// ([`Self::brought_from`]), and no other database holds them. Its
-    /// move lets it go once it opens. Says how many accounts went.
-    pub fn forget_partition(&self, partition: &str, written: &PostgresStore) -> Result<usize> {
-        let mut gone = 0;
-        for account in self.accounts_in(partition)? {
-            if self.waits_for_its_open(&account, partition, written)? {
-                tracing::info!(
-                    account_id = account,
-                    partition,
-                    "an account closed toward a partition written elsewhere is kept for its open"
-                );
-                continue;
+    /// The lock on `partition`'s copied accounts in `tx`'s database, waited
+    /// for no longer than `bound`: whether it was had. Where it was not,
+    /// `tx` is to be undone. It orders one database's let-go of what a move
+    /// copied there against one database's copy, and says nothing of where
+    /// the partition is: the ownership record alone says that (M2 4.2,
+    /// Abort). A key of its own, never [`partition_lock`]'s: a copy holds it
+    /// for as long as its accounts take, and a takeover ends every session
+    /// holding its group's partition locks.
+    pub(super) fn lock_copies(
+        tx: &mut Transaction<'_>,
+        partition: &str,
+        bound: std::time::Duration,
+    ) -> Result<bool> {
+        let bounded = bound.as_millis().max(1).to_string();
+        match tx.execute(
+            "SELECT pg_advisory_xact_lock($1)
+               FROM (SELECT set_config('lock_timeout', $2, true),
+                            set_config('statement_timeout', $2, true)) AS bounded",
+            &[&copy_lock_key(partition), &bounded],
+        ) {
+            Ok(_) => Ok(true),
+            Err(failed)
+                if matches!(
+                    failed.code(),
+                    Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                        | Some(&postgres::error::SqlState::QUERY_CANCELED)
+                ) =>
+            {
+                Ok(false)
             }
-            self.forget_moved_out(&account)?;
-            gone += 1;
+            Err(failed) => Err(unavailable(failed)),
         }
-        Ok(gone)
     }
 
-    /// Whether `account_id` is closed here toward `partition` by a move
-    /// whose open is not in `written`, the database that holds
-    /// `partition`'s entries whole.
-    fn waits_for_its_open(
+    /// What this database projected of the accounts `partition` places let
+    /// go, their entries kept, in one transaction here (M2 4.2, Abort; DL
+    /// 2026-12-22, "PR 1b session 5's questions", 1): the lock a move's copy
+    /// into this database holds while it places ([`Self::lock_copies`]);
+    /// then `written`, read under it: the database that holds the partition
+    /// whole now, or none where nothing here is to go; then the accounts,
+    /// and their rows. A move is `moving` in the record before it copies
+    /// anything, so a copy committed before the lock was had is seen by that
+    /// read, and one begun after waits for this to end. Where the lock is
+    /// not had within [`LET_GO_WAITS`], nothing goes: the next sweep's.
+    ///
+    /// An account closed here toward `partition` whose open `written` does
+    /// not hold yet is kept, row and projections: they are what its open
+    /// copies ([`Self::brought_from`]), and no other database holds them.
+    /// Its move lets it go once it opens. Says how many accounts went.
+    pub(crate) fn forget_partition<'a>(
         &self,
-        account_id: &str,
+        partition: &str,
+        written: impl Fn() -> Result<Option<&'a PostgresStore>>,
+    ) -> Result<usize> {
+        // Nothing here to let go, on most sweeps: no lock taken, and the
+        // record not asked again.
+        if self.accounts_in(partition)?.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let gone = transaction::write(&mut conn, unavailable, |tx| {
+            if !Self::lock_copies(tx, partition, LET_GO_WAITS)? {
+                tx.undo();
+                tracing::info!(
+                    partition,
+                    "a partition's copies are left to the next sweep: a move is copying it here"
+                );
+                return Ok(Vec::new());
+            }
+            // However many its accounts (section 10a).
+            meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
+            let Some(written) = written()? else {
+                return Ok(Vec::new());
+            };
+            let waits = Self::waiting_for_opens(tx, partition, written)?;
+            if !waits.is_empty() {
+                tracing::info!(
+                    accounts = ?waits,
+                    partition,
+                    "accounts closed toward a partition written elsewhere are kept for their opens"
+                );
+            }
+            let listed: Vec<String> = tx
+                .query(
+                    "SELECT account_id FROM book_account
+                      WHERE partition = $1 AND NOT account_id = ANY($2)",
+                    &[&partition, &waits],
+                )
+                .map_err(unavailable)?
+                .iter()
+                .map(|row| row.get(0))
+                .collect();
+            // A test moves an account here, or begins a move of the
+            // partition: listed, and nothing let go yet.
+            meridian_changes::moves::points::reached("book.let-go.listed", partition)
+                .map_err(StoreError::Unavailable)?;
+            Self::forget_rows(tx, partition, &listed)
+        })?;
+        let mut placed = self.placed.lock().expect("placements poisoned");
+        for account in &gone {
+            placed.remove(account);
+        }
+        Ok(gone.len())
+    }
+
+    /// Of the accounts `tx`'s database places in `partition`, those closed
+    /// here toward it by a move whose open is not in `written`, the database
+    /// that holds `partition`'s entries whole.
+    fn waiting_for_opens(
+        tx: &mut Transaction<'_>,
         partition: &str,
         written: &PostgresStore,
-    ) -> Result<bool> {
-        let opens: Vec<String> = self
-            .conn()?
+    ) -> Result<Vec<String>> {
+        let moves = tx
             .query(
                 &format!(
-                    "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE account_id = $1 AND kind = $2"
+                    "SELECT {ENTRY_COLUMNS} FROM book_entry
+                      WHERE kind = $2 AND account_id IN (
+                            SELECT account_id FROM book_account WHERE partition = $1)"
                 ),
-                &[&account_id, &crate::journal::ACCOUNT_MOVED],
+                &[&partition, &crate::journal::ACCOUNT_MOVED],
+            )
+            .map_err(unavailable)?;
+        let mut waits = std::collections::BTreeSet::new();
+        for row in &moves {
+            let entry = entry_of(row)?;
+            if let Some(open) = Self::opens_toward(&entry, partition) {
+                if !written.holds_entry(&entry.account_id, &open)? {
+                    waits.insert(entry.account_id);
+                }
+            }
+        }
+        Ok(waits.into_iter().collect())
+    }
+
+    /// `accounts`' rows in `tx`'s database let go where they still name
+    /// `partition`, their entries kept: each account's own row first, so
+    /// one an open is bringing in just then, or took into another
+    /// partition here since, is that open's and stays whole. Answers those
+    /// that went.
+    fn forget_rows(
+        tx: &mut Transaction<'_>,
+        partition: &str,
+        accounts: &[String],
+    ) -> Result<Vec<String>> {
+        let gone: Vec<String> = tx
+            .query(
+                "DELETE FROM book_account WHERE partition = $1 AND account_id = ANY($2)
+                 RETURNING account_id",
+                &[&partition, &accounts],
             )
             .map_err(unavailable)?
             .iter()
-            .map(entry_of)
-            .collect::<Result<Vec<_>>>()?
-            .iter()
-            .filter_map(|entry| Self::opens_toward(entry, partition))
+            .map(|row| row.get(0))
             .collect();
-        for open in opens {
-            if !written.holds_entry(account_id, &open)? {
-                return Ok(true);
-            }
+        for table in ACCOUNT_TABLES
+            .iter()
+            .filter(|table| !["book_account", "book_entry"].contains(table))
+        {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE account_id = ANY($1)"),
+                &[&gone],
+            )
+            .map_err(unavailable)?;
         }
-        Ok(false)
+        Ok(gone)
     }
 
     /// Of the accounts `tx`'s database places in `partition` -- of `among`
@@ -460,29 +585,7 @@ impl PostgresStore {
             return Ok(others);
         }
         let left = Self::left_behind(tx, partition, Some(&others))?;
-        // Its row first, locked as it still names the partition: one an
-        // open is bringing in just then is that open's.
-        let gone: Vec<String> = tx
-            .query(
-                "DELETE FROM book_account WHERE partition = $1 AND account_id = ANY($2)
-                 RETURNING account_id",
-                &[&partition, &left],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        for table in ACCOUNT_TABLES
-            .iter()
-            .filter(|table| !["book_account", "book_entry"].contains(table))
-        {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE account_id = ANY($1)"),
-                &[&gone],
-            )
-            .map_err(unavailable)?;
-        }
-        Ok(gone)
+        Self::forget_rows(tx, partition, &left)
     }
 
     /// `gone`, let go here as `partition` arrived ([`Self::let_go_left`]),

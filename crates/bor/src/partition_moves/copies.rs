@@ -5,6 +5,7 @@
 //! "rows PR 1b session 3's traces", ruling 3).
 
 use meridian_changes::assignment;
+use meridian_changes::token::Token;
 
 use super::{Item, Mover, PostgresStore, Result};
 use crate::store::StoreError;
@@ -16,8 +17,8 @@ enum Written {
     /// Not to be told now: its row `moving`, or none, or its item held
     /// unserved until it is reconciled (M2 4.7).
     Untold,
-    /// Its row open, naming this database.
-    In(usize),
+    /// Its row open, naming this database, under this token.
+    In(usize, Token),
 }
 
 impl Mover {
@@ -37,14 +38,53 @@ impl Mover {
         let row = assignment::now(&mut client, &item).map_err(StoreError::Unavailable)?;
         let named = row
             .filter(|row| row.moving_to.is_none())
-            .and_then(|row| row.database)
-            .map(|d| d as usize)
-            .filter(|d| {
+            .and_then(|row| Some((row.database? as usize, row.token)))
+            .filter(|(d, _)| {
                 self.stores
                     .get(*d)
                     .is_some_and(|store| store.serves(partition).is_ok())
             });
-        Ok(named.map_or(Written::Untold, Written::In))
+        Ok(named.map_or(Written::Untold, |(d, token)| Written::In(d, token)))
+    }
+
+    /// `partition`'s accounts let go in `store`, its caller having read its
+    /// row open elsewhere under `read`: only where the row still says so
+    /// once no move is copying into `store` -- open, naming another
+    /// database, served, under that token, its generation too. A mover
+    /// whose seat another took since reads there what the next mover did.
+    /// Anything else lets nothing go: the next sweep's. The one let-go every
+    /// caller with a record makes. Says how many accounts.
+    fn let_go_in(&self, store: &PostgresStore, partition: &str, read: Token) -> Result<usize> {
+        // A test holds a let-go here, the record's row read and nothing let
+        // go yet.
+        meridian_changes::moves::points::reached("book.copies.let-go", partition)
+            .map_err(StoreError::Unavailable)?;
+        store.forget_partition(partition, || {
+            Ok(match self.written_in(partition)? {
+                Written::In(d, now) if now == read => {
+                    Some(self.stores[d].as_ref()).filter(|named| !std::ptr::eq(*named, store))
+                }
+                _ => None,
+            })
+        })
+    }
+
+    /// `partition`'s accounts let go in `source`, which a finished move took
+    /// it out of into `to`, `switched` the token the record's switch
+    /// answered; none where no record is wired: then on the mover's word
+    /// alone, and a later move's copy into `source` is not told from what
+    /// this one left.
+    pub(super) fn let_go_source(
+        &self,
+        source: &PostgresStore,
+        to: &PostgresStore,
+        partition: &str,
+        switched: Option<Token>,
+    ) -> Result<usize> {
+        match switched {
+            Some(token) => self.let_go_in(source, partition, token),
+            None => source.forget_partition(partition, || Ok(Some(to))),
+        }
     }
 
     /// `partition`'s accounts let go in every database but the one the
@@ -54,15 +94,15 @@ impl Mover {
     /// of this mover's copies into a database while they go.
     pub(super) fn let_go_copies(&self, partition: &str) -> Result<usize> {
         let _alone = self.one.lock().expect("moves poisoned");
-        let written = match self.written_in(partition)? {
+        let (written, token) = match self.written_in(partition)? {
             Written::Unwired => return self.let_go_by_heads(partition),
             Written::Untold => return Ok(0),
-            Written::In(written) => written,
+            Written::In(written, token) => (written, token),
         };
         let mut gone = 0;
         for (d, store) in self.stores.iter().enumerate() {
             if d != written {
-                gone += store.forget_partition(partition, &self.stores[written])?;
+                gone += self.let_go_in(store, partition, token)?;
             }
         }
         Ok(gone)
@@ -82,10 +122,10 @@ impl Mover {
             .written_in(partition)
             .and_then(|written| match written {
                 Written::Unwired if self.is_written(to, partition) => Ok(0),
-                Written::Unwired => to.forget_partition(partition, source),
+                Written::Unwired => to.forget_partition(partition, || Ok(Some(source))),
                 Written::Untold => Ok(0),
-                Written::In(d) if std::ptr::eq(self.stores[d].as_ref(), to) => Ok(0),
-                Written::In(d) => to.forget_partition(partition, &self.stores[d]),
+                Written::In(d, _) if std::ptr::eq(self.stores[d].as_ref(), to) => Ok(0),
+                Written::In(_, token) => self.let_go_in(to, partition, token),
             });
         if let Err(failed) = let_go {
             tracing::warn!(partition, %failed, "an aborted move's copies are let go on the sweep");
@@ -122,7 +162,7 @@ impl Mover {
                 .tip(partition)?
                 .is_some_and(|tip| tip.let_go && tip.head <= opened);
             if pointer {
-                gone += store.forget_partition(partition, &self.stores[home])?;
+                gone += store.forget_partition(partition, || Ok(Some(&self.stores[home])))?;
             }
         }
         Ok(gone)

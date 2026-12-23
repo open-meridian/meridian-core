@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::groups::Groups;
+use meridian_changes::token::Token;
 use meridian_domain::v1::{
     IntegrityFinding, MoveAbortCause, MoveBookPartitionReply, MoveBookPartitionRequest,
     PartitionMoveAborted, PartitionMoved,
@@ -506,7 +507,7 @@ impl Mover {
         to.serve([partition]);
         source.serve([partition]);
         if across {
-            if let Err(failed) = source.forget_partition(partition, to) {
+            if let Err(failed) = self.let_go_source(source, to, partition, Some(token)) {
                 tracing::warn!(
                     partition,
                     %failed,
@@ -888,9 +889,13 @@ impl Mover {
         meridian_changes::moves::points::reached("book.move.intended", partition)
             .map_err(StoreError::Unavailable)?;
         let switch_asked = std::cell::Cell::new(false);
+        // The token the record's switch answered, its source's let-go's.
+        let switched_at = std::cell::Cell::new(None);
         let switch = |intended: &Intended| {
             switch_asked.set(true);
-            self.switch_record(intended)
+            let token = self.switch_record(intended)?;
+            switched_at.set(Some(token));
+            Ok(token)
         };
         let switching = intended.as_ref().map(|intended| move || switch(intended));
         let ended = self.warm_and_switch(
@@ -903,6 +908,7 @@ impl Mover {
             switching
                 .as_ref()
                 .map(|switching| switching as &Switching<'_>),
+            &switched_at,
         );
         if let Some(intended) = &intended {
             // Not let go: aborted in the record too (M2 4.2, Abort). Let go
@@ -923,7 +929,8 @@ impl Mover {
     }
 
     /// [`Self::run_alone`]'s warm, gate, hold and switch, `switching` the
-    /// record's switch where the move runs through it.
+    /// record's switch where the move runs through it, `switched_at` the
+    /// token it answered.
     #[allow(clippy::too_many_arguments)]
     fn warm_and_switch(
         &self,
@@ -934,6 +941,7 @@ impl Mover {
         source: &Arc<PostgresStore>,
         to: &Arc<PostgresStore>,
         switching: Option<&Switching<'_>>,
+        switched_at: &std::cell::Cell<Option<Token>>,
     ) -> Result<Ended> {
         let across = !Arc::ptr_eq(source, to);
         let aborted = |cause: MoveAbortCause, finding: Option<IntegrityFinding>| {
@@ -1030,7 +1038,7 @@ impl Mover {
                 if across && matches!(switched, Switched::Moved { .. }) {
                     // Moved, whatever comes of this: never an error that
                     // reads as the source still owning (the review's C8).
-                    match source.forget_partition(partition, to) {
+                    match self.let_go_source(source, to, partition, switched_at.get()) {
                         Ok(gone) => tracing::info!(
                             partition,
                             accounts = gone,
