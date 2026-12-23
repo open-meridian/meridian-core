@@ -589,8 +589,8 @@ pub fn rendered(header: &str, users: &[User]) -> String {
     for user in users {
         out.push_str(&format!("    # {}\n", user.note));
         out.push_str(&format!(
-            "    {{ user: {}, password: {}, permissions: {{ publish: {{ allow: {} }}, \
-             subscribe: {{ allow: {} }}, allow_responses: {{ max: 1, expires: \"{}s\" }} }} }}\n",
+            "    {{ user: {}, password: {}, permissions: {{ publish: {}, \
+             subscribe: {}, allow_responses: {{ max: 1, expires: \"{}s\" }} }} }}\n",
             user.user,
             match &user.password {
                 Password::Env(variable) => format!("${variable}"),
@@ -598,13 +598,23 @@ pub fn rendered(header: &str, users: &[User]) -> String {
                 // variable.
                 Password::Bcrypt(hash) => format!("\"{hash}\""),
             },
-            list(&user.publish),
-            list(&user.subscribe),
+            side(&user.publish),
+            side(&user.subscribe),
             tables::ANSWERED_WITHIN.as_secs(),
         ));
     }
     out.push_str("  ]\n}\n");
     out
+}
+
+/// One side of a user's permissions. Nothing granted is written as
+/// everything denied: the server reads an empty allow list as no limit at
+/// all, so `allow: []` would grant every subject.
+fn side(subjects: &[String]) -> String {
+    if subjects.is_empty() {
+        return "{ deny: [\">\"] }".to_string();
+    }
+    format!("{{ allow: {} }}", list(subjects))
 }
 
 /// A subject list, spelled as the broker's own examples do: sorted, each
