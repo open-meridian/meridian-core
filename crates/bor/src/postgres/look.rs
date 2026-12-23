@@ -116,7 +116,14 @@ impl PostgresStore {
             look(mine, held.as_deref(), now, row.map(|row| row.token), seated)
         };
         let (now, row) = group_row(&mut **conn, self.groups.mine()).map_err(unavailable)?;
-        let decided = decide(&now, row, retake.is_some());
+        let found = decide(&now, row, retake.is_some());
+        // Passed by a later take of this member's own whose answer was lost
+        // ([`meridian_changes::Fence::passed`]): the seat is taken again,
+        // whatever the database says of the take held here.
+        let decided = match found {
+            Look::Same | Look::Raise if retake.is_some() && self.fence.passed() => Look::Retake,
+            _ => found.clone(),
+        };
         let by = match decided {
             Look::Same | Look::InRecovery => {
                 if decided == Look::Same {
@@ -157,6 +164,15 @@ impl PostgresStore {
                             by.token = Some(taken.token);
                             by.items = taken.items;
                         }
+                        // What was raised here is good still, and is served:
+                        // no other took the seat (M2 6.1). The next act that
+                        // finds the later take brings the look forward.
+                        Err(why) if found == Look::Same => {
+                            tracing::warn!(%why, "the seat is not taken again: served as raised here");
+                            self.fence.still_good();
+                            self.watch.settled(&now);
+                            return Ok(Timeline::Same);
+                        }
                         Err(why) => {
                             self.watch.unsettled();
                             return Ok(Timeline::NotRetaken(why));
@@ -190,7 +206,7 @@ impl PostgresStore {
             }
             Err(other) => return Err(other),
         };
-        let first = held.is_none();
+        let retaken = decided == Look::Retake && retake.is_some();
         // A seat taken again for a new timeline whose raise a look before
         // this one could not commit is that timeline's raise still.
         let moved = by.why == meridian_changes::timeline::DATABASE_TIMELINE;
@@ -202,7 +218,7 @@ impl PostgresStore {
                 // waits at it, so the group's row stands as read under it.
                 // The record has said whose the seat is, where it was taken
                 // again; where not, another writer may have raised since.
-                if first || retake.is_none() {
+                if !retaken {
                     tx.execute(
                         "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
                         &[&CONTROL_PARTITION],
@@ -262,12 +278,13 @@ impl PostgresStore {
     /// where the seat was taken again for another of its databases (M2 4.6):
     /// that one as a look raises it. So is this one where a look raised it
     /// here already: on another timeline since, or its raise lost, the seat
-    /// is taken again, and one token is never raised twice (4.6). Whether it
-    /// is raised.
+    /// is taken again, and one token is never raised twice (4.6). One passed
+    /// by a later take of this member's own is not raised: the look takes the
+    /// seat again. Whether it is raised.
     pub fn raise_held(&self, by: &TookOver) -> Result<bool> {
         let (held, good_on) = self.fence.pair();
         let unraised = |token| held < token || (held == token && good_on.is_none());
-        if by.token.is_none_or(unraised) {
+        if by.token.is_none_or(unraised) && !self.fence.passed() {
             return crate::store::Store::take_over(self, by).map(|_| true);
         }
         crate::store::Store::follow_timeline(self)?;

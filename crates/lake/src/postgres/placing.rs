@@ -245,7 +245,7 @@ impl PostgresStore {
     /// - **Asked again** where the seat is this same member's at another
     ///   token than the one it holds: its own later take, made for another
     ///   of its databases, deposes nobody (4.1 step 4). Never compared, and
-    ///   the look comes forward (4.6).
+    ///   the look comes forward and takes the seat again (4.6).
     /// - **Not read** where the record does not answer: that item's write
     ///   alone is refused, to be asked again, naming the control database
     ///   and the item -- never compared, so never fenced, and its writer
@@ -281,25 +281,46 @@ impl PostgresStore {
         let Some(seated) = (placing.seated)() else {
             return Ok(());
         };
-        let seat = Seat {
-            store: LAKE.into(),
-            writer_group: mine,
-            writer_groups: self.groups.count(),
-        };
-        let now = meridian_changes::seat::now(&mut client, &seat)
-            .map_err(|failed| unread(silent_where_cancelled(failed)))?;
-        if now.holder.as_deref() != Some(seated.holder.as_str()) {
+        if !self.still_seated(&mut client, item, &seated, unread)? {
             return Ok(());
         }
+        self.fence.learn(item, row.token, row.database);
+        self.groups.assign(item, Some(mine));
+        Ok(())
+    }
+
+    /// Whether this member still holds its group's seat at the token it took
+    /// it under, as `seated` says it. Refused, to be asked again, where the
+    /// record holds it as this same member's at another: its own later take,
+    /// its answer lost. The next look takes the seat again (M2 4.6).
+    fn still_seated(
+        &self,
+        client: &mut postgres::Client,
+        item: &str,
+        seated: &assignment::Mover,
+        unread: impl Fn(String) -> StoreError,
+    ) -> Result<bool> {
+        let seat = Seat {
+            store: LAKE.into(),
+            writer_group: self.groups.mine(),
+            writer_groups: self.groups.count(),
+        };
+        let now = meridian_changes::seat::now(client, &seat)
+            .map_err(|failed| unread(silent_where_cancelled(failed)))?;
+        if now.holder.as_deref() != Some(seated.holder.as_str()) {
+            return Ok(false);
+        }
         if (now.generation, now.epoch) != (seated.seat.generation, seated.seat.epoch) {
+            self.fence.seat_found_at(Token {
+                generation: now.generation,
+                epoch: now.epoch,
+            });
             self.watch.unsettled();
             return Err(StoreError::Unavailable(meridian_changes::seat::held_since(
                 item, &seat, &now,
             )));
         }
-        self.fence.learn(item, row.token, row.database);
-        self.groups.assign(item, Some(mine));
-        Ok(())
+        Ok(true)
     }
 
     /// Refused where this writer holds `item` and does not serve it (M2
@@ -461,9 +482,12 @@ impl PostgresStore {
             Err(NotSet::Failed(words)) => Err(begun_not(words)),
             Err(NotSet::Refused(words)) => {
                 let mut client = (placing.open)().map_err(|failed| begun_not(silent(&failed)))?;
-                assignment::now(&mut client, item)
-                    .map_err(|failed| begun_not(silent_where_cancelled(failed)))?
-                    .ok_or_else(|| begun_not(words))
+                let held = assignment::now(&mut client, item)
+                    .map_err(|failed| begun_not(silent_where_cancelled(failed)))?;
+                if held.is_none() {
+                    self.still_seated(&mut client, dataset, &by, &begun_not)?;
+                }
+                held.ok_or_else(|| begun_not(words))
             }
         }
     }

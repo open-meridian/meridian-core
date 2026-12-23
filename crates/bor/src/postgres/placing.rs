@@ -508,7 +508,8 @@ impl PostgresStore {
     /// names. Refused, to be asked again, where the seat is this same
     /// member's at another token than the one it holds: its own later take,
     /// made for another of its databases, deposes nobody (M2 4.1 step 4).
-    /// Never compared, and the look comes forward (4.6).
+    /// Never compared, and the look comes forward and takes the seat again
+    /// (4.6).
     fn my_seats(&self, partition: &str, row: &Assigned) -> Result<bool> {
         if row.moving_to.is_some() || row.writer_group != self.groups.mine() {
             return Ok(false);
@@ -531,6 +532,10 @@ impl PostgresStore {
             return Ok(false);
         }
         if (now.generation, now.epoch) != (held.seat.generation, held.seat.epoch) {
+            self.fence.seat_found_at(meridian_changes::token::Token {
+                generation: now.generation,
+                epoch: now.epoch,
+            });
             self.watch.unsettled();
             return Err(StoreError::Unavailable(meridian_changes::seat::held_since(
                 partition, &seat, &now,

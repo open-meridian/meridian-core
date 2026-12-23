@@ -616,6 +616,9 @@ pub struct Fence {
     /// database's head. An item not here is found by its heads (step 3d's
     /// routing): a take not answered with its items.
     placed: std::sync::Mutex<std::collections::BTreeMap<String, u32>>,
+    /// The greatest token the ownership record was read to hold this same
+    /// member's seat at ([`Fence::seat_found_at`]).
+    found_at: std::sync::Mutex<token::Token>,
     /// Told to stop, and committing nothing more ([`Fence::stop`]).
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -664,6 +667,10 @@ impl Fence {
             items: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             unserved: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             placed: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            found_at: std::sync::Mutex::new(token::Token {
+                generation: 0,
+                epoch: 0,
+            }),
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -827,6 +834,29 @@ impl Fence {
     /// The pair held is this database's, as its look has just found.
     pub fn still_good(&self) {
         self.held().retaking = false;
+    }
+
+    /// The ownership record holds this same member's seat at `token`: where
+    /// that is past the take held here, the answer to a later take of its own
+    /// was lost ([`Fence::passed`]).
+    pub fn seat_found_at(&self, token: token::Token) {
+        let mut found = self
+            .found_at
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        *found = (*found).max(token);
+    }
+
+    /// Whether this member's own later take passed the one held here (M2
+    /// 4.6): the next look takes the seat again, though it finds the group's
+    /// row and the database's identity as this writer left them. Until a take
+    /// at that token or past it is held here, and by nothing else.
+    pub fn passed(&self) -> bool {
+        let found = *self
+            .found_at
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        found > self.token()
     }
 
     /// The seat's token and the identity it was made good on here, for a
