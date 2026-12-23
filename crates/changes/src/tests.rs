@@ -135,14 +135,18 @@ fn a_fence_admits_its_own_epoch_and_refuses_a_newer_one() {
 #[test]
 fn a_fence_holds_its_own_raise_while_it_commits_and_keeps_its_epoch_where_it_fails() {
     let fence = Fence::new();
+    let here = || "1/00000001".to_string();
     fence.adopt(3);
-    let held = fence.adopt_committing(at(4), || Ok::<u64, ()>(fence.epoch()));
+    let held = fence.adopt_committing_on(at(4), here(), || Ok::<u64, ()>(fence.epoch()));
     assert_eq!(held, Ok(4), "the raise is the epoch while it commits");
     assert_eq!(fence.epoch(), 4);
     assert_eq!(fence.compare(4), Ok(crate::Admitted::Held));
-    assert_eq!(fence.adopt_committing(at(5), || Err::<(), ()>(())), Err(()));
+    assert_eq!(
+        fence.adopt_committing_on(at(5), here(), || Err::<(), ()>(())),
+        Err(())
+    );
     assert_eq!(fence.epoch(), 4, "a raise not committed is not the epoch");
-    let _ = fence.adopt_committing(at(6), || {
+    let _ = fence.adopt_committing_on(at(6), here(), || {
         fence.adopt(7);
         Err::<(), ()>(())
     });
@@ -164,10 +168,11 @@ fn at(epoch: u64) -> crate::token::Token {
 fn a_fence_compares_the_generation_before_the_epoch() {
     use crate::token::Token;
     let fence = Fence::new();
-    fence.adopt_token(Token {
+    let mine = Token {
         generation: 3,
         epoch: 41,
-    });
+    };
+    fence.adopt_once_on(mine, "1/00000001".into());
     let head = |generation, epoch| Token { generation, epoch };
     assert_eq!(fence.compare_token(head(3, 41)), Ok(crate::Admitted::Held));
     assert_eq!(
@@ -529,18 +534,19 @@ fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
             },
         },
     };
+    let seat = crate::token::Token {
+        generation: 1,
+        epoch: 45,
+    };
     let by = TookOver {
-        token: Some(crate::token::Token {
-            generation: 1,
-            epoch: 45,
-        }),
+        token: Some(seat),
         items: vec![item("P0", 0), item("P1", 1), item("P2", 1)],
         ..TookOver::unnamed(LEASE_LAPSED)
     };
     let unraised = Unraised::default();
     let silent = std::collections::BTreeMap::from([(1, not_raised("book", 1, "timeout"))]);
     let fence = Fence::new();
-    fence.adopt_taken(&by);
+    fence.adopt_raised(&by, seat, "1/00000001".into());
     fence.hold_unserved(unraised.keep(&by, silent));
     assert_eq!(fence.serves("P0"), Ok(()));
     let refused = fence.serves("P1").expect_err("its database did not answer");
@@ -554,7 +560,7 @@ fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
     fence.serve(["P1"]);
     assert_eq!(fence.serves("P1"), Ok(()));
     assert!(fence.serves("P2").is_err(), "served only as named");
-    fence.adopt_taken(&by);
+    fence.adopt_raised(&by, seat, "1/00000001".into());
     assert_eq!(
         fence.serves("P2"),
         Ok(()),
