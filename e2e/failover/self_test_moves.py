@@ -1027,6 +1027,87 @@ class Moved:
         return [what for ok, what in self.said.said if not ok]
 
 
+class ALakeRangeIsNamedTheRecordsGroup(unittest.TestCase):
+    """PR CI 51017592445, ha-2: the lake's row named drive-data:drive group
+    1, by its members' count, while the ownership record placed it at group
+    0; nothing read the two against each other."""
+
+    RECORDED = {"drive-data:drive": 0, "drive-flood:drive": 0, "coinbase-1:trades": 1}
+
+    def test_rows_that_name_the_records_groups_differ_nowhere(self):
+        rows = [(0, "drive-data:drive", 0), (0, "drive-flood:drive", 0), (1, "coinbase-1:trades", 1)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows), [])
+
+    def test_a_row_naming_another_group_than_the_records_is_said_by_name(self):
+        rows = [(0, "drive-data:drive", 1), (0, "drive-flood:drive", 0)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows),
+                         ["drive-data:drive in database 0: its row names writer group 1, the record's 0"])
+
+    def test_a_splits_child_is_held_to_its_datasets_row(self):
+        rows = [(1, "drive-data:drive/8000-ffff", 1), (0, "drive-data:drive/0000-7fff", 0)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows),
+                         ["drive-data:drive/8000-ffff in database 1: its row names writer group 1, the record's 0"])
+
+    def test_a_row_not_named_yet_and_a_range_the_record_holds_no_row_of_are_left_out(self):
+        rows = [(0, "drive-data:drive", None), (0, "kraken-1:trades", 1)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows), [])
+
+
+class TheLakesGroupOneHoldsARangeUnderItsToken(unittest.TestCase):
+    """PR 253, ha-2: the record names drive-data:drive group 0 at the raise
+    to two groups, group 0's sweep moves it to group 1 under a minted token
+    (15, above the seats: group 1's 13, group 0's 14 in PR CI 51017592445),
+    and the class still asked that its row stand at group 1's own epoch.
+    Each read is `lake_groups`': group 1's own, control, the dataset's
+    epoch, the flood's, the rows since at the token, the group the row
+    names, the record's epoch for it where its row names group 1."""
+
+    def test_a_range_a_move_gave_group_one_stands_at_the_moves_token(self):
+        self.assertTrue(run.lake_one_settled(("13", "14", "15", "14", "26", "1", "15")))
+
+    def test_and_never_at_any_other_epoch(self):
+        for drive in ("13", "14", "16"):
+            self.assertFalse(run.lake_one_holds(("13", "14", drive, "14", "26", "1", "15")), drive)
+
+    def test_a_range_nothing_moved_stands_at_group_ones_own(self):
+        """Tolerant's, the same run: the record's row is the seed's, below
+        the seat."""
+        self.assertTrue(run.lake_one_settled(("43", "44", "43", "44", "9", "1", "40")))
+        self.assertTrue(run.lake_one_settled(("43", "44", "43", "44", "9", "1", "")))
+        self.assertFalse(run.lake_one_holds(("43", "44", "40", "44", "9", "1", "40")))
+
+    def test_a_takeover_after_the_move_puts_it_at_group_ones_own_again(self):
+        self.assertTrue(run.lake_one_settled(("17", "14", "17", "14", "3", "1", "15")))
+        self.assertFalse(run.lake_one_holds(("17", "14", "15", "14", "3", "1", "15")))
+
+    def test_a_row_that_names_another_group_or_none_is_not_group_ones(self):
+        """Before the sweep's move: group 0's, at control's epoch; the record
+        holds no row naming group 1."""
+        self.assertFalse(run.lake_one_holds(("13", "14", "14", "14", "0", "0", "")))
+        self.assertFalse(run.lake_one_holds(("13", "14", "13", "14", "5", "", "")))
+        self.assertFalse(run.lake_one_holds(("", "14", "15", "14", "5", "1", "15")))
+
+    def test_no_row_since_at_the_token_is_not_settled(self):
+        self.assertFalse(run.lake_one_settled(("13", "14", "15", "14", "0", "1", "15")))
+
+    def test_the_wait_for_the_sweep_is_one_pause_and_each_moves_two_bounds(self):
+        self.assertEqual(run.sweep_moves_within(1), 60 + 2 * 30)
+        self.assertEqual(run.sweep_moves_within(3), 60 + 3 * 2 * 30)
+        self.assertEqual(run.sweep_moves_within(0), 120)
+
+    def test_the_wait_ends_only_on_a_row_that_names_the_group_and_is_open(self):
+        self.assertTrue(run.lake_names_open("1|open", 1))
+        for said in ("0|open", "1|let-go", "|open", ""):
+            self.assertFalse(run.lake_names_open(said, 1), said)
+
+    def test_where_nothing_moves_the_wait_passes_at_its_first_read(self):
+        said, slept = Checks(), []
+        with mock.patch.object(run, "psql", side_effect=lambda sql, **_: "1" if "count(*)" in sql else "1|open"), \
+                mock.patch.object(run.time, "sleep", side_effect=slept.append):
+            self.assertTrue(run.lake_moved_by_the_count(said, "drive-data:drive"))
+        self.assertEqual((slept, [ok for ok, _ in said.said]), ([], [True]))
+
+
 class TheRebalanceClassMovesTheDriversDatasetWhole(unittest.TestCase):
     """A split's child has no row in the ownership record, so its move is
     refused by name (PR CI 50963125803, ha-2 and tolerant: "the ownership

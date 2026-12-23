@@ -1362,10 +1362,12 @@ from self_test_cluster import (  # noqa: E402,F401
 from self_test_moves import (  # noqa: E402,F401
     AChildFollowsItsParentsClose,
     ACommitAtAMovesTokenIsItsItemsAlone,
+    ALakeRangeIsNamedTheRecordsGroup,
     ALogCorruptedOnPurposeIsLeftOutAlone,
     AMoveBetweenDatabasesIsReadInBoth,
     AMovesCloseIsWhatItsMembersSaid,
     TakeoversAreOrderedByWhatTheirStampsShow,
+    TheLakesGroupOneHoldsARangeUnderItsToken,
     TheRebalanceClassMovesTheDriversDatasetWhole,
 )
 

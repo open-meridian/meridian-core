@@ -26,6 +26,7 @@ use meridian_domain::v1::{
 
 mod look;
 mod moves;
+mod pinned;
 mod placing;
 mod seed;
 pub use moves::{RangeTip, Standing, SwitchTimes, Switched, Switching};
