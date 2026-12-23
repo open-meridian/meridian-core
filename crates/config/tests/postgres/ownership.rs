@@ -1418,16 +1418,8 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
     use meridian_changes::token::Token;
     let (url, store) = store_at("own_retake");
     let epoch = store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
-    let moved = |identity: &str| {
-        client(&url)
-            .execute(
-                "UPDATE config_change_head SET database_identity = $1 WHERE partition = 'control'",
-                &[&identity],
-            )
-            .unwrap();
-    };
-    moved("another/00000001");
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+    store.known_by("another/00000001");
     retake_through(
         "conductor",
         std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {

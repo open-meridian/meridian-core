@@ -22,14 +22,8 @@ fn a_write_while_the_seat_is_re_taken_waits_and_commits_under_the_re_take() {
     use meridian_changes::token::Token;
     let (url, store) = store_at("own_window");
     store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
-    client(&url)
-        .execute(
-            "UPDATE config_change_head SET database_identity = 'another/00000001'
-              WHERE partition = 'control'",
-            &[],
-        )
-        .unwrap();
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+    store.known_by("another/00000001");
     let (entered, in_retake) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (entered, released) = (

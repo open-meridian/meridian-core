@@ -129,6 +129,7 @@ v33	Makefile	the host paths run's base pinned to 0.1.852, the last chart whose p
 v33	crates/bor/src/execution_id.rs	the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
 v33	crates/bor/src/memory.rs	the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
 v33	crates/bor/src/postgres.rs	the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
+v33	crates/changes/src/captured.rs	an identity read NULL or empty is an older binary's, which names none, and is admitted by the token's compare alone; ends once no supported upgrade starts from a release whose writers name no identity, and the trigger then refuses both
 v33	crates/conductor-bin/src/preflight.rs	
 v33	crates/conductor-bin/src/preflight.rs	gone once
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,

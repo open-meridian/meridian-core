@@ -11,7 +11,8 @@
 //! fence: a writer names its epoch in each of its transactions
 //! (`meridian.{prefix}_epoch`, [`Spec::prepare`]), and a commit under any
 //! other epoch than the head row's is refused in its own transaction
-//! (SQLSTATE `MF001`). A connection naming none -- the
+//! (SQLSTATE `MF001`); so is one whose token was not made good on the
+//! database's identity (`MF002`, [`Writer`]). A connection naming none -- the
 //! migration Job -- is no writer and is not fenced.
 //!
 //! The log starts where it was installed: a store that held rows before keeps
@@ -21,6 +22,7 @@
 
 use postgres::GenericClient;
 
+use crate::timeline::IDENTITY;
 use crate::{check_kept, origin, Change, Page, ReadChangesReply, ReadError, CONTROL, FENCED};
 
 /// The SQLSTATE a fenced commit is refused with.
@@ -161,14 +163,17 @@ impl Spec {
         let prefix = self.prefix;
         let epoch_setting = self.epoch_setting();
         let generation_setting = self.generation_setting();
+        let identity_setting = self.identity_setting();
         let now_setting = self.now_setting();
         // The refusal's words, inside a SQL literal.
         let fenced = FENCED.replace('\'', "''");
+        let not_good = crate::timeline::NOT_GOOD_HERE.replace('\'', "''");
         let any_rows = tables
             .iter()
             .map(|table| format!("EXISTS (SELECT 1 FROM {table})"))
             .collect::<Vec<_>>()
             .join(" OR ");
+        // INTERIM(v33): an identity read NULL or empty is an older binary's, which names none, and is admitted by the token's compare alone; ends once no supported upgrade starts from a release whose writers name no identity, and the trigger then refuses both
         let mut sql = format!(
             "CREATE TABLE IF NOT EXISTS {head} (
                 partition text   PRIMARY KEY,
@@ -187,12 +192,17 @@ impl Spec {
             ALTER TABLE {head}
                 ADD COLUMN IF NOT EXISTS generation integer NOT NULL DEFAULT 0
                     CHECK (generation >= 0);
-            -- The database's identity the writer last saw, on the control
-            -- row (contract v30, stage C): a new timeline raises the epoch.
+            -- The database's identity the token was made good on, on the
+            -- control row (contract v30, stage C; M2 3.3), as the raise that
+            -- set the token wrote it.
             ALTER TABLE {head}
                 ADD COLUMN IF NOT EXISTS database_identity text NOT NULL DEFAULT '';
             INSERT INTO {head} (partition, sequence) VALUES ('{partition}', 0), ('{CONTROL}', 0)
                 ON CONFLICT (partition) DO NOTHING;
+            -- An identity no raise has written yet is this database's, so a writer's
+            -- first start on it adopts the token there (M2 4.6).
+            UPDATE {head} SET database_identity = {IDENTITY}
+             WHERE partition = '{CONTROL}' AND database_identity = '';
             -- What the store held before its log began is not in it: a
             -- follower with nothing is told to reload, never handed a log
             -- that would leave those rows out. A head already past 0 says
@@ -241,12 +251,27 @@ impl Spec {
                 h    record;
                 mine text := current_setting('{epoch_setting}', true);
                 named text := current_setting('{generation_setting}', true);
+                good_on text := nullif(current_setting('{identity_setting}', true), '');
                 gen  integer;
                 seq  bigint;
                 ord  integer;
                 body jsonb;
             BEGIN
-                SELECT epoch, generation, tx INTO h FROM {head} WHERE partition = '{partition}' FOR UPDATE;
+                -- With the database's identity, read once a transaction, at
+                -- its first change, and only where a writer names one: a
+                -- failover ends every session, so none crosses it.
+                SELECT epoch, generation, tx,
+                       CASE WHEN coalesce(mine, '') <> '' AND good_on IS NOT NULL
+                                 AND tx IS DISTINCT FROM pg_current_xact_id()
+                            THEN {IDENTITY} END AS identity
+                  INTO h FROM {head} WHERE partition = '{partition}' FOR UPDATE;
+                -- A token is good only on the identity it was made good on
+                -- (M2 3.3): another, or none held ('{NONE_HELD}'), is refused
+                -- to be asked again, and not as fenced. h.identity is NULL
+                -- where it was not read, empty on a server in recovery.
+                IF h.identity IS NOT NULL AND (h.identity = '' OR good_on <> h.identity) THEN
+                    RAISE EXCEPTION USING ERRCODE = '{NOT_GOOD_STATE}', MESSAGE = '{not_good}';
+                END IF;
                 -- The token's compare (M2 3.1, 3.3), generation then
                 -- epoch: lower refused, equal passes, higher raises the
                 -- head to it and passes. A writer naming an epoch and no
@@ -441,55 +466,6 @@ impl Spec {
         Ok(described.as_deref() == Some(print) && triggers == tables as i64)
     }
 
-    /// Name the writer's token and the deployment's time in the transaction
-    /// `client` is in, as its first statement: its commits are fenced by the
-    /// one (generation then epoch, M2 3.1) and dated by the other. A token
-    /// whose epoch is absent names none: no writer, not fenced. Both last that transaction only
-    /// (`set_config(.., true)`), never the session, so a pooler in
-    /// transaction mode, which hands each transaction any backend, changes
-    /// nothing (the record-store interface, 3.7). Outside a transaction it
-    /// names nothing.
-    pub fn prepare(
-        &self,
-        client: &mut impl GenericClient,
-        token: crate::token::Token,
-        now_ns: i64,
-    ) -> Result<(), postgres::Error> {
-        let (epoch, generation) = if token.epoch == 0 {
-            (String::new(), String::new())
-        } else {
-            (token.epoch.to_string(), token.generation.to_string())
-        };
-        client.execute(
-            "SELECT set_config($1, $2, true), set_config($3, $4, true), set_config($5, $6, true)",
-            &[
-                &self.epoch_setting(),
-                &epoch,
-                &self.generation_setting(),
-                &generation,
-                &self.now_setting(),
-                &now_ns.to_string(),
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// The partition's token now, the head row given this deployment as its
-    /// origin where it had none: what a writer adopts at start.
-    pub fn adopt(
-        &self,
-        client: &mut impl GenericClient,
-    ) -> Result<crate::token::Token, postgres::Error> {
-        client.execute(
-            &format!(
-                "UPDATE {} SET origin = $1 WHERE origin = '' AND $1 <> ''",
-                self.head
-            ),
-            &[&origin()],
-        )?;
-        self.head_token(client)
-    }
-
     /// The partition's token now, as its head row says.
     pub fn head_token(
         &self,
@@ -538,89 +514,18 @@ impl Spec {
         )
     }
 
-    /// Take the store over: raise the epoch of its partition and its control
-    /// partition, and record who took it over and why (`WriterTookOver`, in
-    /// `{prefix}_writer_took_over`), in one transaction; answer the new
-    /// epoch, which the writer taking over adopts. Every commit under the
-    /// old one fails.
-    pub fn take_over(
-        &self,
-        client: &mut postgres::Client,
-        by: &crate::TookOver,
-    ) -> Result<crate::token::Token, postgres::Error> {
-        crate::transaction::write(
-            client,
-            |failed| failed,
-            |tx| {
-                crate::end_deposed_writers(&mut **tx, &[self.head])?;
-                self.raise(tx, by)
-            },
-        )
-    }
-
-    /// Follow the database's timeline for the writer at epoch `mine`
-    /// (contract v30, stage C; [`crate::timeline`]): on a new one, the epoch
-    /// raised as a takeover raises it, the takeover recorded with
-    /// [`crate::timeline::DATABASE_TIMELINE`] by `member`, in one
-    /// transaction, and adopted by `fence` before it can be read
-    /// ([`crate::Fence::adopt_committing`]). Answers what was found, and the
-    /// identity now.
-    pub fn follow_timeline(
-        &self,
-        client: &mut postgres::Client,
-        fence: &crate::Fence,
-        member: &str,
-    ) -> Result<(crate::timeline::Timeline, String), postgres::Error> {
-        let mine = fence.epoch();
-        let mut by = crate::TookOver {
-            member: member.to_string(),
-            previous: String::new(),
-            why: crate::timeline::DATABASE_TIMELINE.to_string(),
-            at_ns: crate::now_ns(),
-            token: None,
-            items: Vec::new(),
-        };
-        // Where this process's writer holds its seat through the record, a
-        // new timeline re-takes it there, under a fresh epoch, before the
-        // heads are raised to it (M2 4.6). The re-take runs before the
-        // store's transaction: none is held across the record's call.
-        if let Some(retake) = crate::seat::retake_of(self.component) {
-            match crate::timeline::moved_from(client, self.head, CONTROL, mine)? {
-                false => {}
-                true => match retake(&by, mine) {
-                    Ok(taken) => by.token = Some(taken.token),
-                    Err(why) => {
-                        return Ok((crate::timeline::Timeline::NotRetaken(why), String::new()))
-                    }
-                },
-            }
-        }
-        crate::transaction::write_ending(
-            client,
-            |failed| failed,
-            |tx| crate::timeline::follow(tx, self.head, CONTROL, mine, |tx| self.raise(tx, &by)),
-            |(found, identity, raised), commit| {
-                // Its own raise is its token, whole as the raise answered
-                // it, before the raise can be read (R9).
-                match raised {
-                    Some(token) => fence.adopt_committing(token, || commit.commit()),
-                    None => commit.commit(),
-                }?;
-                Ok((found, identity))
-            },
-        )
-    }
-
     /// Raise the epoch of the partition and its control partition, and
-    /// record who raised it and why, in `tx`: answer the epoch. The
-    /// captured stores' one raise: a takeover's ([`Spec::take_over`], once
-    /// it has ended the deposed writers) and a new timeline's
-    /// ([`Spec::follow_timeline`]). Answers the token raised to.
+    /// record who raised it and why (`WriterTookOver`, in
+    /// `{prefix}_writer_took_over`), in `tx`. The captured stores' one
+    /// raise: a takeover's ([`Writer::take_over`], once it has ended the
+    /// deposed writers) and a look's ([`Writer::follow`]). Answers the token
+    /// raised to and the identity it is good on, which the control row keeps
+    /// beside it.
     pub fn raise(
         &self,
         tx: &mut postgres::Transaction<'_>,
         by: &crate::TookOver,
-    ) -> Result<crate::token::Token, postgres::Error> {
+    ) -> Result<(crate::token::Token, String), postgres::Error> {
         // Every head row first, the control partition's before the rest
         // (as the book's and the lake's raises take them), then the epoch
         // from what they hold: a raise still committing -- its COMMIT
@@ -659,7 +564,7 @@ impl Spec {
                     .map(|row| stored(row.get(0), row.get(1)))?;
                 let took_over = format!("{}_writer_took_over", self.prefix);
                 let Some(to) = raise_to_token(tx, token, held, &took_over, &by.member)? else {
-                    return Ok(token);
+                    return Ok((token, self.kept_identity(tx, token)?));
                 };
                 tx.execute(
                     &format!(
@@ -720,7 +625,7 @@ impl Spec {
             )),
             by.at_ns,
         )?;
-        Ok(stored(generation, epoch))
+        Ok((stored(generation, epoch), self.keep_identity(tx)?))
     }
 }
 
@@ -1369,6 +1274,10 @@ mod follows;
 
 mod items;
 pub use items::{raise_items_above, stamp_let_go};
+
+mod writer;
+use writer::NONE_HELD;
+pub use writer::{Named, Writer, NOT_GOOD_STATE};
 
 /// A stable fingerprint of the install's SQL (FNV-1a, 64 bits): the same
 /// text, the same print, on every build.
