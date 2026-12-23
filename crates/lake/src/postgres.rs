@@ -6669,6 +6669,15 @@ impl PostgresStore {
             .set(stores.iter().map(std::sync::Arc::downgrade).collect());
     }
 
+    /// The lake's other databases' stores; none where it has one database.
+    fn other_databases(&self) -> Vec<std::sync::Arc<PostgresStore>> {
+        let linked = self.linked.get().into_iter().flatten();
+        linked
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|store| !std::ptr::eq(store.as_ref(), self))
+            .collect()
+    }
+
     /// The store of writer group `group`'s home database, where several.
     fn home_of(&self, group: u32) -> Option<std::sync::Arc<PostgresStore>> {
         let linked = self.linked.get().filter(|linked| linked.len() > 1)?;

@@ -208,3 +208,73 @@ fn a_range_is_not_written_between_the_seat_asked_for_again_and_its_raise() {
     assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
     written(&store, &own, "after").expect("written after");
 }
+
+/// M2 4.6: a re-take is a take, held by the seat's other databases as one.
+/// This member takes its seat again for database 0 alone, on a new
+/// timeline: in database 1, with nothing amiss there, neither a range it
+/// held nor one opened there since at the new token is written before that
+/// take is raised there too. Before, database 1 kept the take before it:
+/// the first was committed under it, the second refused as fenced.
+#[test]
+fn a_seat_taken_again_for_one_database_is_raised_in_the_other_before_a_commit_there() {
+    let component = "lake-raise-test-beside";
+    let (a, record, partition, store, own) = serving("lake_raise_beside", component);
+    let record = Arc::new(record);
+    let other = Arc::new(
+        PostgresStore::connect(&a.urls[0], 4)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap())
+            .with_databases(2)
+            .retaking_as(component),
+    );
+    other.places_through_record(opener(&record), Arc::new(|| None));
+    let stores = [Arc::clone(&other), Arc::clone(&store)];
+    for linked in &stores {
+        linked.link_databases(&stores);
+    }
+    let ((generation, first), _) = raised_by(&a.urls[1], "lake-1");
+    other
+        .take_over(&meridian_changes::TookOver {
+            token: Some(meridian_changes::captured::stored(generation, first)),
+            member: "lake-1".into(),
+            ..meridian_changes::TookOver::unnamed("a test's start")
+        })
+        .expect("raised at its start");
+    meridian_changes::seat::retake_through(component, {
+        let record = Arc::clone(&record);
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let by = take_items_of(&record, 1, "lake-1");
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    other.known_by("another/00000001");
+    let looked = other.follow_timeline();
+    assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
+    let again = other.epoch();
+    assert!(again > first as u64);
+    sweep(&a, &record);
+    let mut client = session(&a.urls[1]);
+    let identity = meridian_changes::timeline::database_identity(&mut client).unwrap();
+    for range in [&own, &partition] {
+        // Its connections not looked at first: the commit's own compare.
+        store.timeline_watch().settled(&identity);
+        let refused = written(&store, range, "between")
+            .expect_err("committed before the take was raised here");
+        assert!(
+            refused.contains(meridian_changes::timeline::NOT_GOOD_HERE),
+            "{refused}"
+        );
+    }
+    for range in [&own, &partition] {
+        written(&store, range, "after").expect("raised, and written");
+    }
+    let (row, raised) = raised_by(&a.urls[1], meridian_changes::member());
+    assert_eq!(
+        (row.1 as u64, raised),
+        (again, 1),
+        "the same take, raised once"
+    );
+}

@@ -163,6 +163,12 @@ impl PostgresStore {
                         }
                     }
                     self.fence.hold_taken(&by);
+                    // A re-take is a take: the seat's other databases hold
+                    // it as one, each raised at its own next look (4.6).
+                    for store in self.other_databases() {
+                        store.hold_taken(&by);
+                        store.watch.unsettled();
+                    }
                 }
                 by
             }
@@ -250,6 +256,17 @@ impl PostgresStore {
             self.hold_short(&mut **conn, &by)?;
         }
         Ok(looked)
+    }
+
+    /// Raise `by`, a take not raised here yet, or the one held here since,
+    /// where the seat was taken again for another of its databases (M2 4.6):
+    /// that one as a look raises it. Whether it is raised.
+    pub fn raise_held(&self, by: &TookOver) -> Result<bool> {
+        if by.token.is_none_or(|token| self.fence.token() <= token) {
+            return crate::store::Store::take_over(self, by).map(|_| true);
+        }
+        crate::store::Store::follow_timeline(self)?;
+        Ok(self.fence.presented_seat().1.is_some())
     }
 
     /// Learn, from the record, each open head this group owns here above

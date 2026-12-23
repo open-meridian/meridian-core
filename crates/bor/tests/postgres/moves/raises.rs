@@ -181,7 +181,7 @@ fn an_open_between_the_looks_take_and_its_raise_leaves_the_raise_sound() {
     s.row_lowered();
     let looked = s.store.follow_timeline();
     assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
-    for account in [&s.account, &s.own] {
+    for account in [&s.own, &s.account] {
         super::super::seats::act_once(s.store.as_ref(), account).expect("written");
     }
 }
@@ -205,7 +205,7 @@ fn an_open_between_a_starts_take_and_its_raise_leaves_the_raise_sound() {
     assert_eq!(head(&s.url, &s.moved).1, epoch, "left as it stood");
     s.store.take_over(&by).expect("raised already");
     assert_eq!(raised_by(&s.url, "bor-1-next").1, 1, "said once");
-    for account in [&s.account, &s.own] {
+    for account in [&s.own, &s.account] {
         super::super::seats::act_once(s.store.as_ref(), account).expect("written");
     }
 }
@@ -297,4 +297,69 @@ fn a_seat_not_taken_again_commits_nothing_and_is_asked_for_at_the_next_look() {
     let looked = s.store.follow_timeline();
     assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
     super::super::seats::act_once(s.store.as_ref(), &s.own).expect("written");
+}
+
+/// M2 4.6: a re-take is a take, held by the seat's other databases as one.
+/// This member takes its seat again for database 1 alone, on a new
+/// timeline. In database 0, with nothing amiss there, neither a partition
+/// it held nor one opened there since at the new token is written before
+/// that take is raised there too. Before, database 0 kept the take before
+/// it and committed both, the second at a token never raised there.
+#[test]
+fn a_seat_taken_again_for_one_database_is_raised_in_the_other_before_a_commit_there() {
+    let component = "bor-raise-test-beside";
+    let s = serving("bor_raise_beside", component);
+    let (beside, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    let other = Arc::new(
+        PostgresStore::connect(&beside, 2)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap())
+            .with_partitions(8)
+            .retaking_as(component),
+    );
+    other.places_through_record(
+        super::super::placing::opener(&s.record),
+        super::super::placing::held_now(&s.record, 1, 2),
+    );
+    let stores = [Arc::clone(&s.store), Arc::clone(&other)];
+    for store in &stores {
+        store.link_databases(&stores);
+    }
+    other.take_over(&s.first).expect("raised at its start");
+    s.retaking(component, Arc::new(|_| {}));
+    other.known_by("another/00000001");
+    let looked = other.follow_timeline();
+    assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
+    let again = other.epoch();
+    assert!(again > s.first.token.expect("a token").epoch);
+    let identity = meridian_changes::timeline::database_identity(
+        &mut postgres::Client::connect(&s.url, postgres::NoTls).unwrap(),
+    )
+    .unwrap();
+    // Its connections not looked at first: what is held to it is the
+    // commit's own compare.
+    s.store.timeline_watch().settled(&identity);
+    let opened = s.store.open_from_record(&s.moved);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    for account in [&s.own, &s.account] {
+        s.store.timeline_watch().settled(&identity);
+        let written = super::super::seats::act_once(s.store.as_ref(), account);
+        let refused = written
+            .expect_err("committed before the take was raised here")
+            .to_string();
+        assert!(
+            refused.contains(meridian_changes::timeline::NOT_GOOD_HERE),
+            "{refused}"
+        );
+    }
+    for account in [&s.own, &s.account] {
+        super::super::seats::act_once(s.store.as_ref(), account).expect("raised, and written");
+    }
+    let (row, own) = raised_by(&s.url, meridian_changes::member());
+    assert_eq!(
+        (row.1 as u64, own),
+        (again, 1),
+        "the same take, raised once"
+    );
 }

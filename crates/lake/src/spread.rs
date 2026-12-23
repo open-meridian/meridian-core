@@ -394,8 +394,9 @@ impl Spread {
         };
         let mut answered = false;
         for d in silent {
-            match self.database(d).take_over(&by) {
-                Ok(_) => {
+            match self.database(d).raise_held(&by) {
+                Ok(false) => {}
+                Ok(true) => {
                     let items = self.unraised.answered(&by, d);
                     for store in &self.stores {
                         store.serve(items.iter().map(String::as_str));

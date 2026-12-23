@@ -969,7 +969,9 @@ impl Fence {
     /// CI 44283011761). A commit of this writer's own that waits behind the
     /// raise's locks reads the raised head row the moment it lands: adopted
     /// only after, that commit was refused as fenced by a newer writer, and
-    /// the member stepped down from its own raise.
+    /// the member stepped down from its own raise. Where a later take is held
+    /// here by then, from a look of another of the seat's databases (M2 4.6),
+    /// that one stands, still to be raised.
     pub fn adopt_committing_on<T, E>(
         &self,
         token: token::Token,
@@ -982,7 +984,14 @@ impl Fence {
             awaiting: None,
             retaking: false,
         };
-        let before = std::mem::replace(&mut *self.held(), raised.clone());
+        let before = {
+            let mut held = self.held();
+            if held.token > token {
+                drop(held);
+                return commit();
+            }
+            std::mem::replace(&mut *held, raised.clone())
+        };
         let committed = commit();
         if committed.is_err() {
             let mut held = self.held();
