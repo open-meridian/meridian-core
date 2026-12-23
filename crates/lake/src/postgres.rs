@@ -817,7 +817,7 @@ impl PostgresStore {
     ) -> Result<(i32, i64)> {
         // An item its member holds and does not serve (M2 4.1, the new owner's
         // side, per item; E3) is refused by name, never written without it.
-        // INTERIM(v32): each write to a range held as the ownership record had it asks the record again with the dataset's lock held, so the dataset's other writes wait too: up to 5 s to connect to each address and 5 s a statement, which the record's server enforces; a server process that stops answering on a host still up is waited for with no bound; until the record's read under a head's lock has a deadline of its own
+        // INTERIM(v32): a write to a head above or below its writer's token, and the first to a held range once the ownership record has answered for it, reads the record with the dataset's lock held, so the dataset's other writes wait too: up to 5 s to connect to each address and 5 s a statement, which the record's server enforces; a server process that stops answering on a host still up is waited for with no bound, there and by a write to a held range before it takes a lock, which its dataset's next writes in the same process wait behind; until the record's reads have a deadline of their own
         self.served_now(tx, key)?;
         // This writer's token for this item (M2 2.3: a token per item), read
         // once with the identity it was made good on.
@@ -2502,6 +2502,7 @@ impl PostgresStore {
         // Adopted before a connection is taken: one store never waits on
         // itself for a second (step 3a).
         self.epoch_now()?;
+        self.asked_first(dataset, parts.iter().flatten(), true)?;
         let mut conn = self.conn()?;
         self.prepare(&mut conn, &[dataset])?;
         self.placed_first(&mut conn, &[dataset])?;
@@ -3486,13 +3487,17 @@ impl PostgresStore {
         now_ns: i64,
     ) -> Result<Vec<Result<Recorded>>> {
         self.epoch_now()?;
-        let mut conn = self.conn()?;
         let datasets: std::collections::BTreeSet<&str> = batch
             .parts
             .iter()
             .map(|(dataset, _)| dataset.as_str())
             .collect();
         let datasets: Vec<&str> = datasets.into_iter().collect();
+        for of in &datasets {
+            let parts = batch.parts.iter().filter(|(dataset, _)| dataset == of);
+            self.asked_first(of, parts.flat_map(|(_, rows)| rows), true)?;
+        }
+        let mut conn = self.conn()?;
         self.prepare(&mut conn, &datasets)?;
         self.placed_first(&mut conn, &datasets)?;
         // The whole batch's months, every dataset's, before its one
@@ -4143,6 +4148,7 @@ impl Store for PostgresStore {
         // A range another group writes is its writer's to split.
         self.owned(partition)?;
         self.epoch_now()?;
+        self.ask_held(partition)?;
         let mut conn = self.conn()?;
         let mut tx = conn.transaction().map_err(unavailable)?;
         // Its batches wait for this one commit (section 6.1).
@@ -4311,6 +4317,7 @@ impl Store for PostgresStore {
         if !several {
             self.owned(dataset)?;
         }
+        self.asked_first(dataset, rows.iter(), false)?;
         let mut conn = self.conn()?;
         self.placed_first(&mut conn, &[dataset])?;
         transaction::write(&mut conn, unavailable, |tx| {
@@ -5037,6 +5044,9 @@ impl Store for PostgresStore {
             self.owned(dataset)?;
         }
         self.epoch_now()?;
+        for range in self.held_ranges(dataset) {
+            self.ask_held(&range)?;
+        }
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
             // A dataset's rows before a time, however many: without the

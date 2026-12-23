@@ -151,7 +151,7 @@ impl PostgresStore {
     /// refused, nothing raised -- but for a split's child, which no take
     /// names where it was split after the seed: that child alone is passed
     /// by, and the rest raised and served (M2 6.2, E3; DL 2026-12-23). It is
-    /// asked of at its next write ([`Self::served_now`]), never raised
+    /// asked of before its next write ([`Self::ask_held`]), never raised
     /// unasked: a child the seed gave a row moves on its own, and a failover
     /// brings its old row back.
     pub(super) fn placed_away(
@@ -218,7 +218,7 @@ impl PostgresStore {
     /// Each range of `away` held unserved by this writer: its row here is
     /// below the token this writer took, and a commit would raise it (M2
     /// 3.3, higher). Until it is opened here again, a write finds it placed
-    /// here ([`Self::served_now`]), or this writer's next raise.
+    /// here ([`Self::ask_held`]), or this writer's next raise.
     pub(super) fn hold_away(&self, away: &Away) {
         for (range, words) in away {
             tracing::warn!(range, %words, "a range open here is not raised");
@@ -323,23 +323,112 @@ impl PostgresStore {
         Ok(true)
     }
 
+    /// Before the transaction of a write of `rows` to `dataset`: each range
+    /// they go to that this writer holds as the record had it at its raise,
+    /// asked of the record again ([`Self::ask_held`]). A row goes to its
+    /// key's anchor's range where it is `kept`, else to its own subject's, as
+    /// the transaction places it. Nothing is read where nothing is held.
+    pub(super) fn asked_first<'a>(
+        &self,
+        dataset: &str,
+        rows: impl Iterator<Item = &'a Observation> + Clone,
+        kept: bool,
+    ) -> Result<()> {
+        let held = self.held_ranges(dataset);
+        if held.is_empty() {
+            return Ok(());
+        }
+        let latest = if kept {
+            let mut conn = self.conn()?;
+            let from_latest = self.latest_all(&mut *conn)?;
+            latest_of_each(&mut *conn, dataset, rows.clone(), from_latest)?
+        } else {
+            BTreeMap::new()
+        };
+        let anchors: std::collections::BTreeSet<u16> = rows
+            .map(|row| {
+                latest
+                    .get(&key_of(row))
+                    .map_or_else(|| crate::range::hash(row.subject()), |held| held.anchor)
+            })
+            .collect();
+        for range in held {
+            let (_, lo, hi) = crate::range::parse(&range);
+            if anchors.range(lo..=hi).next().is_some() {
+                self.ask_held(&range)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The ranges of `dataset` this writer holds as the record had them.
+    pub(super) fn held_ranges(&self, dataset: &str) -> Vec<String> {
+        let mut held = self.fence.held_as_recorded();
+        held.retain(|range| crate::range::is_of(range, dataset));
+        held
+    }
+
+    /// `item`, where it is held as the record had it at this writer's raise,
+    /// asked of the record again, with no lock, no transaction and no
+    /// connection to this database held meanwhile (M2 2.3; 3.3): its mover,
+    /// in another process, may have copied it again or moved it back since.
+    /// Refused where the record does not answer. Else its write goes on, and
+    /// is answered by the range's row where that names another writer, or by
+    /// [`Self::served_now`].
+    pub(super) fn ask_held(&self, item: &str) -> Result<()> {
+        if self.placing.get().is_none() || !self.fence.is_held_as_recorded(item) {
+            return Ok(());
+        }
+        let row = self.recorded_row(item).map_err(|unread| {
+            self.fence.record_answered(item, Err(unread.clone()));
+            StoreError::Unavailable(unread)
+        })?;
+        let (mine, count) = (self.groups.mine(), self.groups.count());
+        let away = row.filter(|row| row.placed_away(mine, count, self.database));
+        let placed_here = away.map_or(Ok(()), |row| Err(elsewhere(item, &row)));
+        self.fence.record_answered(item, placed_here);
+        Ok(())
+    }
+
     /// Refused where this writer holds `item` and does not serve it (M2
     /// 4.1, the new owner's side, per item; E3). One held as the record had
-    /// it at this writer's raise is asked of the record and of its row in
-    /// `tx` again: its mover, in another process, may have copied it again
-    /// or moved it back since. Served from here where neither holds any
-    /// more. With no record wired it stays held.
+    /// it, which the record has answered since ([`Self::ask_held`]), is
+    /// compared with its row in `tx`: served from here where neither holds
+    /// it any more. Any other is refused from memory: nothing is waited for
+    /// under the locks `tx` holds.
     pub(super) fn served_now(&self, tx: &mut Transaction<'_>, item: &str) -> Result<()> {
         let Err(words) = self.fence.serves(item) else {
             return Ok(());
         };
-        if self.placing.get().is_none() || self.fence.held_as_recorded(item).is_none() {
+        if !self.fence.is_record_answered(item) {
             return Err(StoreError::Unavailable(words));
         }
         self.admitted_below(tx, item)?;
         self.fence
             .serve_held_for(&BTreeMap::from([(item.to_string(), words)]));
         self.fence.serves(item).map_err(StoreError::Unavailable)
+    }
+
+    /// The record's row for `item`; none where it holds none, or no record
+    /// is wired. An error in the words to refuse with where it does not
+    /// answer.
+    fn recorded_row(&self, item: &str) -> std::result::Result<Option<Assigned>, String> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let unread = |words: String| {
+            format!(
+                "{item}'s row in the control database cannot be read ({words}): not raised, ask \
+                 again"
+            )
+        };
+        let mut record = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
+        let named = Item {
+            store: LAKE.into(),
+            item: item.to_string(),
+        };
+        assignment::now(&mut record, &named)
+            .map_err(|failed| unread(silent_where_cancelled(failed)))
     }
 
     /// Refused, with nothing raised, where the record places the open range
@@ -351,26 +440,11 @@ impl PostgresStore {
     /// raises it. Read under the row's lock in `tx`, at the first write to a
     /// head below its writer's token alone -- a dataset's first, made below
     /// it (3.3 N1), and one its writer's raise did not reach: every write
-    /// after finds it at the token. And at each write to one held as the
-    /// record had it ([`Self::served_now`]).
+    /// after finds it at the token. And at a write to one held as the record
+    /// had it, which has answered just before ([`Self::served_now`]).
     pub(super) fn admitted_below(&self, tx: &mut Transaction<'_>, item: &str) -> Result<()> {
-        let Some(placing) = self.placing.get() else {
-            return Ok(());
-        };
-        let unread = |words: String| {
-            StoreError::Unavailable(format!(
-                "{item}'s row in the control database cannot be read ({words}): not raised, ask \
-                 again"
-            ))
-        };
-        let mut record = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
-        let named = Item {
-            store: LAKE.into(),
-            item: item.to_string(),
-        };
-        let Some(row) = assignment::now(&mut record, &named)
-            .map_err(|failed| unread(silent_where_cancelled(failed)))?
-        else {
+        let row = self.recorded_row(item).map_err(StoreError::Unavailable)?;
+        let Some(row) = row else {
             return Ok(());
         };
         let (mine, count) = (self.groups.mine(), self.groups.count());

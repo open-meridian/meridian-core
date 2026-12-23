@@ -607,10 +607,17 @@ fn an_item_held_as_the_record_had_it_is_told_from_the_others() {
     fence.hold_as_recorded("P3", "elsewhere".into());
     fence.hold_as_recorded("P4", "short".into());
     fence.hold_one("P4", "moving".into());
-    assert_eq!(fence.held_as_recorded("P3"), Some("elsewhere".into()));
+    assert_eq!(fence.held_as_recorded(), ["P3"]);
     for item in ["P1", "P2", "P4"] {
-        assert_eq!(fence.held_as_recorded(item), None, "{item}");
+        assert!(!fence.is_held_as_recorded(item), "{item}");
+        fence.record_answered(item, Ok(()));
+        assert!(!fence.is_record_answered(item), "{item}");
     }
+    fence.record_answered("P3", Ok(()));
+    assert!(fence.is_record_answered("P3") && fence.serves("P3").is_err());
+    fence.record_answered("P3", Err("no answer".into()));
+    assert!(!fence.is_record_answered("P3"), "until it answers again");
+    assert_eq!(fence.serves("P3"), Err("no answer".into()));
     fence.forget_recorded();
     assert_eq!(fence.serves("P3"), Ok(()));
     for item in ["P1", "P2", "P4"] {

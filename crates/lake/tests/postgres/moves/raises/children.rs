@@ -3,7 +3,7 @@
 //! take did not name is held, and asked again of the record at its next
 //! write; what the take named is raised and served.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::closes::{back_at, head_of, session, take_items_of};
 use super::*;
@@ -16,6 +16,10 @@ struct Split {
     whole: String,
     high: String,
     silent: Arc<AtomicBool>,
+    /// Held by a test: a session accepted and never answered, until let go.
+    hung: Arc<std::sync::Mutex<()>>,
+    /// How many sessions were asked for with the record silent.
+    asked: Arc<AtomicUsize>,
 }
 
 /// Group 0's dataset split in two in database 0 and one beside it whole,
@@ -49,6 +53,8 @@ fn split(tag: &str, seeded: impl Fn(&Across) -> Vec<String>) -> Split {
         whole,
         high: halves_of(tag).1,
         silent: Arc::default(),
+        hung: Arc::default(),
+        asked: Arc::default(),
     }
 }
 
@@ -73,9 +79,14 @@ impl Split {
             Arc::clone(&self.silent),
             Arc::clone(&seated),
         );
+        let (hung, asked) = (Arc::clone(&self.hung), Arc::clone(&self.asked));
         store.places_through_record(
             Arc::new(move || match silent.load(Ordering::SeqCst) {
-                true => Err("connection refused".to_string()),
+                true => {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    drop(hung.lock().unwrap());
+                    Err("connection refused".to_string())
+                }
                 false => open(),
             }),
             Arc::new(move || Some(held.lock().unwrap().clone())),
@@ -195,4 +206,168 @@ fn a_child_moved_away_is_never_raised_where_it_was_with_the_record_silent() {
         .expect("its sibling, named by the take");
     s.silent.store(false, Ordering::SeqCst);
     unwritten(&store, 44, "places it in writer group 1");
+}
+
+/// How long an act beside a write that waits on the record may take here.
+const BESIDE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `act` on a thread of its own: its answer within [`BESIDE`], or none.
+fn within<T: Send + 'static>(act: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (said, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || said.send(act()));
+    answer.recv_timeout(BESIDE).ok()
+}
+
+/// A child held as the record had it, and the record accepting each session
+/// and never answering: `ask` waits on it alone. A sibling's write and
+/// another group's take in the same database are answered meanwhile, and
+/// `ask` is refused once the record's silence is known.
+fn waits_alone(
+    tag: &str,
+    component: &'static str,
+    ask: impl FnOnce(&PostgresStore, &str, &str) -> Result<(), String> + Send + 'static,
+) {
+    let s = split(tag, |a| vec![format!("{}/8000-ffff", a.dataset)]);
+    let store = Arc::new(s.member(component));
+    store.known_by("another/00000001");
+    let looked = store.follow_timeline().unwrap();
+    assert!(matches!(looked, Timeline::Moved(_)), "{looked:?}");
+    let lower = s.a.lower();
+    let was = (
+        range_row(&s.a.urls[0], &lower),
+        head_of(&s.a.urls[0], &lower),
+    );
+    let answer = s.hung.lock().unwrap();
+    let before = s.asked.load(Ordering::SeqCst);
+    let asking = std::thread::spawn({
+        let (store, dataset, low) = (Arc::clone(&store), s.a.dataset.clone(), s.a.low.clone());
+        move || ask(&store, &dataset, &low)
+    });
+    let by = std::time::Instant::now() + BESIDE;
+    while s.asked.load(Ordering::SeqCst) == before {
+        assert!(!asking.is_finished(), "answered with the record not asked");
+        assert!(std::time::Instant::now() < by, "the record is not asked");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let sibling = within({
+        let (store, dataset, high) = (Arc::clone(&store), s.a.dataset.clone(), s.high.clone());
+        move || {
+            let row = trade(&dataset, "beside", &high, 51);
+            store
+                .record(&dataset, vec![row], 2_051)
+                .map(|recorded| recorded.recorded)
+                .map_err(|failed| failed.to_string())
+        }
+    });
+    let taken = within({
+        let (url, record) = (s.a.urls[0].to_string(), Arc::clone(&s.record));
+        move || {
+            let other = PostgresStore::connect(&url, 4)
+                .unwrap()
+                .with_groups(Groups::new(1, 2).unwrap())
+                .with_databases(2)
+                .in_database(0);
+            other
+                .take_over(&take_items_of(&record, 1, "lake-1"))
+                .map_err(|failed| failed.to_string())
+        }
+    });
+    let waiting = !asking.is_finished();
+    drop(answer);
+    let refused = asking
+        .join()
+        .unwrap()
+        .expect_err("held, and the record silent");
+    assert!(waiting, "it waited for the record all along: {refused}");
+    assert_eq!(
+        (sibling, taken.is_some()),
+        (Some(Ok(1)), true),
+        "a sibling's write, and another group's take, waited for the record"
+    );
+    taken.unwrap().expect("taken");
+    assert!(
+        refused.contains(meridian_changes::seat::CONTROL_SILENT) && refused.contains(&lower),
+        "{refused}"
+    );
+    let is = (
+        range_row(&s.a.urls[0], &lower),
+        head_of(&s.a.urls[0], &lower),
+    );
+    assert_eq!(is, was, "neither raised nor written");
+}
+
+/// M2 3.3: a write to a held range asks the record before its transaction.
+/// Before, it asked with its dataset's lock and its head's held, for as long
+/// as the record took.
+#[test]
+fn a_write_to_a_held_range_waits_for_the_record_with_nothing_held() {
+    waits_alone(
+        "lake-child-hung",
+        "lake-child-test-hung",
+        |store, dataset, low| {
+            let row = trade(dataset, "held", low, 50);
+            let written = store.record(dataset, vec![row], 2_050);
+            written.map(|_| ()).map_err(|failed| failed.to_string())
+        },
+    );
+}
+
+/// The same of rows served and not kept.
+#[test]
+fn rows_not_kept_to_a_held_range_wait_for_the_record_with_nothing_held() {
+    waits_alone(
+        "lake-child-hung-unkept",
+        "lake-child-test-hung-unkept",
+        |store, dataset, low| {
+            let row = trade(dataset, "held", low, 50);
+            let readers = ["reporting-1".to_string()];
+            let served = store.serve_unkept(dataset, vec![row], &readers, None, 2_050);
+            served.map(|_| ()).map_err(|failed| failed.to_string())
+        },
+    );
+}
+
+/// The same of a held range's split.
+#[test]
+fn a_held_ranges_split_waits_for_the_record_with_nothing_held() {
+    waits_alone(
+        "lake-child-hung-split",
+        "lake-child-test-hung-split",
+        |store, dataset, _| {
+            let lower = format!("{dataset}/0000-7fff");
+            let split = store.split_partition(&lower, "an admin", "a test", 2_050);
+            split.map(|_| ()).map_err(|failed| failed.to_string())
+        },
+    );
+}
+
+/// The same of a removal of its dataset's rows.
+#[test]
+fn a_removal_over_a_held_range_waits_for_the_record_with_nothing_held() {
+    waits_alone(
+        "lake-child-hung-removal",
+        "lake-child-test-hung-removal",
+        |store, dataset, _| {
+            let removed = store.remove_before(dataset, 1_000, "a test", 2_050);
+            removed.map(|_| ()).map_err(|failed| failed.to_string())
+        },
+    );
+}
+
+/// The same of writes taken from the write-ahead stream.
+#[test]
+fn a_stream_batch_to_a_held_range_waits_for_the_record_with_nothing_held() {
+    waits_alone(
+        "lake-child-hung-stream",
+        "lake-child-test-hung-stream",
+        |store, dataset, low| {
+            let batch = meridian_lake::store::WriteAheadBatch {
+                stream: unique("stream"),
+                parts: vec![(dataset.to_string(), vec![trade(dataset, "held", low, 50)])],
+                ..Default::default()
+            };
+            let written = store.record_write_ahead(batch, 2_050);
+            written.map(|_| ()).map_err(|failed| failed.to_string())
+        },
+    );
 }

@@ -650,6 +650,19 @@ struct Unserved {
     /// Held as the ownership record had it at this writer's last raise
     /// ([`Fence::hold_as_recorded`]).
     as_recorded: bool,
+    /// One held so, whose row the record answered since, and placed here
+    /// ([`Fence::record_answered`]).
+    answered: bool,
+}
+
+impl Unserved {
+    fn new(why: String, as_recorded: bool) -> Self {
+        Self {
+            why,
+            as_recorded,
+            answered: false,
+        }
+    }
 }
 
 impl Fence {
@@ -969,15 +982,7 @@ impl Fence {
     /// replacing those held before: what a take whose raise did not commit
     /// in one of its databases leaves (M2 4.1 step 2, E3).
     pub fn hold_unserved(&self, items: std::collections::BTreeMap<String, String>) {
-        let held = |(item, why)| {
-            (
-                item,
-                Unserved {
-                    why,
-                    as_recorded: false,
-                },
-            )
-        };
+        let held = |(item, why)| (item, Unserved::new(why, false));
         *self.unserved() = items.into_iter().map(held).collect();
     }
 
@@ -988,29 +993,57 @@ impl Fence {
     /// and an item whose open waits on another database (DL 2026-12-19, M2
     /// batch 1219b item 1).
     pub fn hold_one(&self, item: &str, why: String) {
-        let as_recorded = false;
         self.unserved()
-            .insert(item.to_string(), Unserved { why, as_recorded });
+            .insert(item.to_string(), Unserved::new(why, false));
     }
 
     /// [`Fence::hold_one`], for what the ownership record said of `item` at
     /// this writer's raise, which passed it by: placed elsewhere, or short of
     /// its last move's close. Its mover repairs it in another process, so
-    /// the store asks the record again at the item's next write
-    /// ([`Fence::held_as_recorded`]), and a later raise says it anew
+    /// the store asks the record again before the item's next write
+    /// ([`Fence::record_answered`]), and a later raise says it anew
     /// ([`Fence::forget_recorded`]).
     pub fn hold_as_recorded(&self, item: &str, why: String) {
-        let as_recorded = true;
         self.unserved()
-            .insert(item.to_string(), Unserved { why, as_recorded });
+            .insert(item.to_string(), Unserved::new(why, true));
     }
 
-    /// The words `item` is held with where it is held as the record had it.
-    pub fn held_as_recorded(&self, item: &str) -> Option<String> {
+    /// Whether `item` is held so.
+    pub fn is_held_as_recorded(&self, item: &str) -> bool {
         self.unserved()
             .get(item)
+            .is_some_and(|held| held.as_recorded)
+    }
+
+    /// The items held as the record had them ([`Fence::hold_as_recorded`]).
+    pub fn held_as_recorded(&self) -> Vec<String> {
+        self.unserved()
+            .iter()
+            .filter(|(_, held)| held.as_recorded)
+            .map(|(item, _)| item.clone())
+            .collect()
+    }
+
+    /// What the record, asked again of `item` with no lock held, said of it:
+    /// that it is placed here, or the words it is held with from now on.
+    /// Until it is placed here, a write needing the item is refused from
+    /// memory. Said of one held as the record had it alone.
+    pub fn record_answered(&self, item: &str, placed_here: Result<(), String>) {
+        if let Some(held) = self
+            .unserved()
+            .get_mut(item)
             .filter(|held| held.as_recorded)
-            .map(|held| held.why.clone())
+        {
+            held.answered = placed_here.is_ok();
+            if let Err(why) = placed_here {
+                held.why = why;
+            }
+        }
+    }
+
+    /// Whether `item` is held so and the record placed it here since.
+    pub fn is_record_answered(&self, item: &str) -> bool {
+        self.unserved().get(item).is_some_and(|held| held.answered)
     }
 
     /// Drop every hold of [`Fence::hold_as_recorded`]: another raise of this
