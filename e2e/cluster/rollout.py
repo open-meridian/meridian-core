@@ -33,6 +33,7 @@ cluster.
 import calendar
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -1332,6 +1333,29 @@ def rolled_forward(began, servers, members, unanswered, apart_ms=5000):
                      f"{measured[f'{component}_stop_s']}s, the longest of {runs} run(s) and "
                      f"{len(times_ms)} write(s) not answered")
     return lines, measured
+
+
+def restarted(pods):
+    """Each container of `pods`, as the API answers them, that restarted:
+    `(pod, container, restarts)`, an init container too, sorted."""
+    return sorted((pod["metadata"]["name"], status["name"], status["restartCount"]) for pod in pods
+                  for status in pod["status"].get("initContainerStatuses", []) + pod["status"].get("containerStatuses", [])
+                  if status.get("restartCount", 0))
+
+
+def last_words(namespace, restarted, run=subprocess.run, lines=40):
+    """What each of `restarted`'s containers said before it restarted, a
+    line each under its name, read when the restart is found: a later
+    rollout replaces the pod, and its words go with it (PR CI 51298530781,
+    two stores' pods restarted in an upgrade and replaced by the rollback
+    after). `run` is how kubectl is run."""
+    said = []
+    for pod, container, _ in restarted:
+        done = run(["kubectl", "--namespace", namespace, "logs", pod, "-c", container, "--previous", "--timestamps",
+                    f"--tail={lines}"], capture_output=True, text=True, errors="replace")
+        kept = re.sub(r"\x1b\[[0-9;]*m", "", done.stdout).splitlines()
+        said += [f"{pod}/{container}: {line}" for line in kept or [f"nothing read: {done.stderr.strip()[-200:]}"]]
+    return said
 
 
 def deployment(name, replicas, updated, ready, available=None, total=None, generation=1, observed=1, strategy=None):
