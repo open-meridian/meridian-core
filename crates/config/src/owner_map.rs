@@ -241,7 +241,9 @@ pub fn answered(
         NotRead::TooMany { .. } => {
             refusal_with_status(RefusalStatus::FailedPrecondition, &[], failed)
         }
-        NotRead::Silent(_) | NotRead::NotSeeded(_) => silent(&failed.to_string()),
+        NotRead::Silent(_) | NotRead::NotRaised | NotRead::NotSeeded(_) => {
+            silent(&failed.to_string())
+        }
     })?;
     Ok(ReadOwnerMapReply {
         entries,

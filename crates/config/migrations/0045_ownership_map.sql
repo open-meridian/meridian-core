@@ -39,7 +39,10 @@
 --   placement, which happens per account, nor a shard's.
 --
 -- A read calls both in one repeatable-read transaction, so the entries, the
--- shapes and the watermark are of one snapshot.
+-- shapes and the watermark are of one snapshot, and asks 0044's
+-- `ownership_identity_answered()` in it: a control database whose timeline
+-- the generation was not raised for may lack its last mints (M2 6.4), so its
+-- tokens are answered to nobody.
 --
 -- Same rules as 0039's and 0041's: SECURITY DEFINER, search path pinned to
 -- this schema with pg_temp last, REVOKE FROM PUBLIC. A configuration

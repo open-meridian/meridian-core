@@ -9,6 +9,7 @@ use super::*;
 use meridian_bus::sender::Verified;
 use meridian_changes::assignment::{self, Change, Moved, Mover};
 use meridian_changes::owner_map::{read, Asked, NotRead, Page};
+use meridian_changes::scratch::answered_here;
 use meridian_changes::token::Token;
 use meridian_config::owner_map::{answered, changed_subject, spawn_tail};
 use meridian_domain::v1::{
@@ -19,7 +20,8 @@ use std::time::{Duration, Instant};
 
 /// The book at two writer groups, P0 and P1 in group 0 and P2 in group 1,
 /// and the lake at one, with its control partition and two datasets, one
-/// split in two; every seed passed.
+/// split in two; every seed passed, on the control database the record's
+/// generation was raised for.
 fn mapped(tag: &str) -> (Scratch, PostgresStore, postgres::Client) {
     let (url, store) = store_at(tag);
     let mut record = client(&url);
@@ -40,6 +42,7 @@ fn mapped(tag: &str) -> (Scratch, PostgresStore, postgres::Client) {
     for store in ["bor", "lake"] {
         meridian_changes::seat::pass_seed(&mut record, store).unwrap();
     }
+    answered_here(&mut record);
     (url, store, record)
 }
 
@@ -354,6 +357,7 @@ fn an_account_is_looked_up_and_never_listed() {
 fn a_store_whose_seed_has_not_passed_is_unavailable() {
     let (url, store) = store_at("map_unseeded");
     let mut record = client(&url);
+    answered_here(&mut record);
     let nothing = read(&mut record, &all(0)).unwrap_err();
     assert_eq!(nothing, NotRead::NotSeeded("bor".into()));
     // Seeded, and its seed not passed: `seed` passes it, so its own call.
@@ -666,4 +670,42 @@ fn a_tail_past_the_records_newest_change_tells_the_raise() {
         .collect();
     items.sort();
     assert_eq!(items, ["P0", "P1", "P2"]);
+}
+
+/// M2 6.4: a control database on a timeline the record's generation was not
+/// raised for may lack its last mints, so no token is read off it: the map
+/// is unavailable until the raise, to a listing, a lookup and the tail.
+#[test]
+fn a_timeline_the_generation_was_not_raised_for_is_answered_no_token() {
+    let (url, store, mut record) = mapped("map_unraised");
+    let bus = bus();
+    let mut heard = following(&url, &bus, &mut record);
+    record
+        .execute(
+            "UPDATE ownership_generation SET last_answered_identity = 'another/00000001'",
+            &[],
+        )
+        .unwrap();
+    let lookup = ReadOwnerMapRequest {
+        store: "bor".into(),
+        item: "P2".into(),
+        ..Default::default()
+    };
+    for request in [ReadOwnerMapRequest::default(), lookup] {
+        let refused = asks(&store, request).unwrap_err();
+        assert!(refused.contains("unavailable"), "{refused}");
+        assert!(refused.contains("not been raised"), "{refused}");
+    }
+    // A change such a record still takes, unlike a seat's take: its token is
+    // the lost timeline's all the same.
+    assignment::seed(&mut record, &item("bor", "P3"), 1, 1, 1).unwrap();
+    assert_eq!(
+        told(&mut heard, Duration::from_millis(1500)),
+        None,
+        "told a token of a timeline not raised for"
+    );
+    raise(&mut record, "control-timeline", None, 5000).unwrap();
+    assert_eq!(asks(&store, Default::default()).unwrap().len(), 8);
+    let first = told(&mut heard, Duration::from_secs(10)).expect("told once it was raised");
+    assert_eq!(first.generation, 5000);
 }

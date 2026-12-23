@@ -10,7 +10,8 @@
 //! complete, so an asker reads on after it until an answer holds no entry.
 //!
 //! A position the record has not reached was answered by a record that has
-//! since gone back, and is answered from the first.
+//! since gone back, and is answered from the first. A control database the
+//! generation was not raised for answers nothing (M2 6.4).
 
 use meridian_bus::routing::{readers, writer};
 use meridian_domain::v1::{OwnerMapEntry, OwnerMapEntryState, StoreShape};
@@ -87,6 +88,9 @@ pub struct Page {
 pub enum NotRead {
     /// The record could not be read.
     Silent(String),
+    /// The control database is on a timeline the record's generation was not
+    /// raised for, or in recovery (M2 6.4): its last mints may be missing.
+    NotRaised,
     /// The record holds no passed seed for the store (M2 2.5): its items
     /// are not all here yet.
     NotSeeded(String),
@@ -105,6 +109,12 @@ impl std::fmt::Display for NotRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NotRead::Silent(why) => write!(f, "the owner map was not read: {why}"),
+            NotRead::NotRaised => write!(
+                f,
+                "the owner map was not read: the ownership record's generation has not been \
+                 raised for the control database it is read on, so its tokens may be behind \
+                 those minted"
+            ),
             NotRead::NotSeeded(store) => write!(
                 f,
                 "the owner map was not read: the ownership record's seed for {store} has not \
@@ -154,12 +164,20 @@ fn silent(failed: postgres::Error) -> NotRead {
     )))
 }
 
-/// The two calls, in the one snapshot `tx` reads: each store's shape, the
-/// record's newest change, and the items' rows.
+/// The two calls, in the one snapshot `tx` reads, on a control database the
+/// record's generation was raised for: each store's shape, the record's
+/// newest change, and the items' rows.
 fn read_in(
     tx: &mut crate::transaction::Tx<'_>,
     asked: &Asked,
 ) -> Result<(Vec<StoreShape>, u64, Vec<postgres::Row>), NotRead> {
+    let raised = tx
+        .query_one("SELECT ownership_identity_answered()", &[])
+        .and_then(|row| row.try_get::<_, Option<bool>>(0))
+        .map_err(silent)?;
+    if raised != Some(true) {
+        return Err(NotRead::NotRaised);
+    }
     let mut shapes = Vec::new();
     let mut watermark = 0;
     for row in tx
