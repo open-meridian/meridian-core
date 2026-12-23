@@ -178,6 +178,10 @@ fn asked(
             "{store}'s owner map is not this sender's to read"
         )));
     }
+    // An empty map would read as "nothing is owned".
+    if scope.stores.is_empty() {
+        return Err(denied("no request of this sender's is routed by an owner"));
+    }
     let datasets = scope.datasets.map(|mut datasets| {
         datasets.extend(EVERY_ASKERS.map(String::from));
         datasets

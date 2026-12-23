@@ -177,6 +177,15 @@ fn what_no_role_of_the_sender_names_is_refused() {
     assert!(unnamed.contains("permission-denied"), "{unnamed}");
 }
 
+/// A sender that asks no routed request may see no store: refused, never an
+/// empty map, which reads as "nothing is owned".
+#[test]
+fn a_sender_of_no_routed_store_is_refused_and_never_answered_an_empty_map() {
+    let store = deployment();
+    let refused = answered(&store, &component("lake"), &one("", "", ""), MIB).unwrap_err();
+    assert!(refused.contains("permission-denied"), "{refused}");
+}
+
 /// M5 5.1 (2026-12-21): an account is looked up inside the sender's scope.
 /// One outside it is refused as one that does not exist is, before the
 /// record is read.
