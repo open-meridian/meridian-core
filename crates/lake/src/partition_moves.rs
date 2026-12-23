@@ -27,7 +27,7 @@
 //! target opens at N under it; a move that does not switch is aborted in
 //! the record.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,8 +40,27 @@ use meridian_domain::v1::{
 };
 use prost::Message;
 
-use crate::postgres::{PostgresStore, Switched, Switching};
+use crate::postgres::{Head, PostgresStore, Switched, Switching};
 use crate::store::{Result, StoreError};
+
+/// Whether the sweep owes the range the record's open `row` names anything
+/// in the database it names, which holds it as `head`: let go there; behind
+/// its last move's close, or gone; or open exactly at that close under an
+/// older token naming another group ([`Mover::open_owed`]).
+fn owes(row: &Assigned, head: Option<&Head>) -> bool {
+    let Some(head) = head else {
+        return row.closed_sequence.is_some();
+    };
+    head.let_go
+        || row.closed_sequence.is_some_and(|closed| {
+            head.sequence < closed
+                || (head.sequence == closed
+                    && head.token < row.token
+                    && head
+                        .writer_group
+                        .is_some_and(|named| named != row.writer_group))
+        })
+}
 
 /// A compare-and-set on the record that changed nothing, as the store says
 /// it: refused by the record by name, or not answered.
@@ -330,18 +349,20 @@ impl Mover {
                 return Vec::new();
             }
         };
-        // The ranges each database holds let go, read once: a row the
-        // record holds `open` is looked at only where it is let go in the
-        // database the record names. A database not read opens nothing
-        // this time.
-        let let_go: Vec<BTreeSet<String>> = self
+        // The rows each database holds, read once: a row the record holds
+        // `open` is looked at only where it is let go in the database the
+        // record names, behind its last move's close there, or gone, or its
+        // let-go alone lost (`owes`). A database not read opens nothing this
+        // time.
+        let heads: Vec<Option<BTreeMap<String, Head>>> = self
             .stores
             .iter()
-            .map(|store| {
-                store.let_go_ranges().unwrap_or_else(|failed| {
-                    tracing::warn!(%failed, "a lake database's let-go ranges were not read");
-                    BTreeSet::new()
-                })
+            .map(|store| match store.heads_held() {
+                Ok(heads) => Some(heads),
+                Err(failed) => {
+                    tracing::warn!(%failed, "a lake database's rows were not read");
+                    None
+                }
             })
             .collect();
         let mut finished = Vec::new();
@@ -351,10 +372,10 @@ impl Mover {
                 Some(to) => self.finish_or_undo_one(&partition, &held.assigned, to),
                 None => {
                     let here = held.assigned.database.unwrap_or(0) as usize;
-                    if !let_go
-                        .get(here)
-                        .is_some_and(|ranges| ranges.contains(&partition))
-                    {
+                    let Some(heads) = heads.get(here).and_then(Option::as_ref) else {
+                        continue;
+                    };
+                    if !owes(&held.assigned, heads.get(&partition)) {
                         continue;
                     }
                     self.open_owed(&partition, &held.assigned).map(|()| None)
@@ -632,13 +653,41 @@ impl Mover {
     /// pointer, which holds none of them). Any other row: left as it is.
     /// Nothing opened where its row is open in another database (T22):
     /// the range held unserved there and here, named.
+    ///
+    /// Behind the sequence its last move closed at, or gone: a failover
+    /// lost the end of its copy, and it is copied again from the one other
+    /// database that holds it whole there ([`Self::whole_at`]; 4.2 step 5).
+    /// Open exactly at that close under an older token, its let-go alone
+    /// lost: let go again and opened, as its move would have.
     fn open_owed(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = self.database_named(partition, row.database)?;
-        let Some(tip) = here.range_tip(partition)? else {
+        let tip = here.range_tip(partition)?;
+        if tip.as_ref().is_some_and(|tip| tip.closed) {
+            return Ok(());
+        }
+        let holds = tip.as_ref().map_or(0, |tip| tip.head);
+        if let Some(closed) = row
+            .closed_sequence
+            .filter(|closed| tip.is_none() || holds < *closed)
+        {
+            here.hold_moving(partition);
+            let (source, from) = self.whole_at(partition, row, here, closed)?;
+            return self.switch_owed(partition, row, source, from, here);
+        }
+        let Some(tip) = tip else {
             return Ok(());
         };
-        if !tip.let_go || tip.closed {
-            return Ok(());
+        if !tip.let_go {
+            return match tip.writer_group {
+                Some(named)
+                    if named != row.writer_group
+                        && row.closed_sequence == Some(tip.head)
+                        && Arc::ptr_eq(self.database_of(named), here) =>
+                {
+                    self.switch_owed(partition, row, here, named, here)
+                }
+                _ => Ok(()),
+            };
         }
         // Its row open in another database: a mismatch the record does not
         // settle (M2 4.7 step 5, T22: a lost `moving` commit, the record
@@ -665,13 +714,8 @@ impl Mover {
             here.hold_one(partition, words.clone());
             return Err(StoreError::Unavailable(words));
         }
-        // Unserved until it opens (M2 4.2 step 5), and not opened short of
-        // its source's close: named with both sequences.
+        // Unserved until it opens (M2 4.2 step 5).
         here.hold_moving(partition);
-        if let Some(words) = row.short_of_close(partition, &here.named_here(), tip.head) {
-            here.hold_one(partition, words.clone());
-            return Err(StoreError::Unavailable(words));
-        }
         let group = row.writer_group;
         let source = match tip.writer_group {
             Some(named) if named != group && Arc::ptr_eq(self.database_of(named), here) => {
@@ -702,6 +746,56 @@ impl Mover {
             // rows (4.2, Abort).
             return self.reopen(partition, row);
         };
+        self.switch_owed(partition, row, source, from, here)
+    }
+
+    /// The one database other than `here` that holds `partition` whole at
+    /// `closed`, its last move's close, and the group its row there names:
+    /// its row let go there, or back open there under a token below the
+    /// `row`'s, its let-go lost too. None such, or more than one: the range
+    /// held unserved, named with each database read (M2 4.2 step 5; 10.16).
+    /// A database not read answers none this time.
+    fn whole_at(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        here: &Arc<PostgresStore>,
+        closed: u64,
+    ) -> Result<(&Arc<PostgresStore>, u32)> {
+        let mut whole = Vec::new();
+        let mut read = Vec::new();
+        for store in &self.stores {
+            let tip = store.range_tip(partition)?.unwrap_or_default();
+            let head = store.heads_held()?.remove(partition).unwrap_or_default();
+            read.push((store.named_here(), tip.head));
+            if !Arc::ptr_eq(store, here)
+                && (tip.head, tip.held) == (closed, closed)
+                && (tip.let_go || head.token < row.token)
+            {
+                whole.push((store, tip.writer_group.unwrap_or(row.writer_group)));
+            }
+        }
+        if let [one] = whole[..] {
+            return Ok(one);
+        }
+        let words = assignment::close_held_by(partition, closed, whole.len(), &read);
+        here.hold_one(partition, words.clone());
+        Err(StoreError::Unavailable(words))
+    }
+
+    /// `partition`'s switch run again from its open `row`, from `source`,
+    /// whose row names `from`, into `here`, the database the row names:
+    /// copied and compared as a move's is, opened there under the row's
+    /// token, the record not written.
+    fn switch_owed(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        source: &Arc<PostgresStore>,
+        from: u32,
+        here: &Arc<PostgresStore>,
+    ) -> Result<()> {
+        let group = row.writer_group;
         if group >= self.groups.count() {
             return Ok(());
         }

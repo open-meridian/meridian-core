@@ -84,18 +84,27 @@ impl PostgresStore {
         Ok(epoch)
     }
 
-    /// The ranges whose row this database holds let go by a move (M2 3.3),
-    /// read at once.
-    pub fn let_go_ranges(&self) -> Result<std::collections::BTreeSet<String>> {
+    /// How this database holds each range's row, read at once.
+    pub fn heads_held(&self) -> Result<std::collections::BTreeMap<String, Head>> {
         Ok(self
             .conn()?
             .query(
-                "SELECT dataset FROM lake_partition WHERE state = 'let-go'",
+                "SELECT dataset, state, head, generation, epoch, writer_group FROM lake_partition",
                 &[],
             )
             .map_err(unavailable)?
             .iter()
-            .map(|row| row.get(0))
+            .map(|row| {
+                (
+                    row.get(0),
+                    Head {
+                        let_go: row.get::<_, &str>(1) == meridian_changes::moves::LET_GO,
+                        sequence: row.get::<_, i64>(2).max(0) as u64,
+                        token: meridian_changes::captured::stored(row.get(3), row.get(4)),
+                        writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),
+                    },
+                )
+            })
             .collect())
     }
 

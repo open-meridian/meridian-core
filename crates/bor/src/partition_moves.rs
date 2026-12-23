@@ -27,7 +27,7 @@
 //! The record -- `PartitionMoved` or `PartitionMoveAborted` -- is the
 //! book's own act on `~control`, keyed by the move.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,7 +39,7 @@ use meridian_domain::v1::{
 };
 use prost::Message;
 
-use crate::postgres::{PostgresStore, Switched, Switching};
+use crate::postgres::{Head, PostgresStore, Switched, Switching};
 use crate::store::{Result, Store, StoreError};
 
 /// The act's topic (W6.39; approved 2026-11-09).
@@ -314,7 +314,9 @@ impl Mover {
     ///
     /// And each `open` row whose head in the database it names is let go
     /// -- an abort found after its source let go -- has that head opened
-    /// again from its own chain under the row's token.
+    /// again from its own chain under the row's token; and one whose head
+    /// there is behind the sequence its last move closed at is copied there
+    /// again ([`Self::copy_again`]).
     ///
     /// Each finished move's `PartitionMoved` journalled where this mover
     /// journals; answers them. Nothing where the moves are not run through
@@ -335,19 +337,21 @@ impl Mover {
             }
         };
         let count = self.stores[0].partition_count().max(1);
-        // The heads each database holds let go, read once: an `open` row
-        // whose head where it names is let go -- an abort found after its
-        // source let go, a stale mover's let-go under a row already undone
-        // -- is opened again there, from that database's own chain (4.2,
-        // Abort). A database not read opens nothing this time.
-        let let_go: Vec<BTreeSet<String>> = self
+        // The heads each database holds, read once: an `open` row whose
+        // head where it names is let go -- an abort found after its source
+        // let go, a stale mover's let-go under a row already undone -- is
+        // opened again there, from that database's own chain (4.2, Abort);
+        // one behind its last move's close is copied again. A database not
+        // read opens nothing this time.
+        let heads: Vec<Option<BTreeMap<String, Head>>> = self
             .stores
             .iter()
-            .map(|store| {
-                store.let_go_heads().unwrap_or_else(|failed| {
-                    tracing::warn!(%failed, "a book database's let-go heads were not read");
-                    BTreeSet::new()
-                })
+            .map(|store| match store.heads_held() {
+                Ok(heads) => Some(heads),
+                Err(failed) => {
+                    tracing::warn!(%failed, "a book database's heads were not read");
+                    None
+                }
             })
             .collect();
         let mut finished = Vec::new();
@@ -358,17 +362,16 @@ impl Mover {
             }
             let Some(to) = held.assigned.moving_to else {
                 let here = held.assigned.database.unwrap_or(0) as usize;
-                if let_go
-                    .get(here)
-                    .is_some_and(|heads| heads.contains(&partition))
-                {
-                    if let Err(failed) = self.open_let_go(&partition, &held.assigned) {
-                        tracing::warn!(
-                            partition,
-                            %failed,
-                            "a head let go under a row the record holds open is not opened again yet"
-                        );
-                    }
+                let Some(heads) = heads.get(here).and_then(Option::as_ref) else {
+                    continue;
+                };
+                if let Err(failed) = self.owed(&partition, &held.assigned, heads.get(&partition)) {
+                    tracing::warn!(
+                        partition,
+                        %failed,
+                        "a head let go under a row the record holds open, or behind its last \
+                         move's close, is not opened yet"
+                    );
                 }
                 continue;
             };
@@ -583,10 +586,135 @@ impl Mover {
             ))
         })?;
         match named.tip(partition)? {
-            // A copy's head, its entries past it: the target of a move the
-            // record switched whose open failed (`Switched::LetGo`).
-            Some(tip) if tip.held != tip.head => self.open_switched(partition, row, here),
+            // A copy's head, let go at the row's close naming its group:
+            // the target of a move the record switched whose open failed
+            // (`Switched::LetGo`).
+            Some(tip)
+                if tip.held != tip.head
+                    || (row.closed_sequence == Some(tip.head)
+                        && tip.writer_group == Some(row.writer_group)) =>
+            {
+                self.open_switched(partition, row, here)
+            }
             _ => self.reopen(partition, row),
+        }
+    }
+
+    /// What `partition`, its `row` open, is owed where its `head` in the
+    /// database the row names is not open under it (M2 4.2 step 5): copied
+    /// again where the head is behind its last move's close, or gone;
+    /// opened where it is let go, or open exactly at the close under an
+    /// older token naming another group, its let-go alone lost. Nothing
+    /// where it is open.
+    fn owed(&self, partition: &str, row: &Assigned, head: Option<&Head>) -> Result<()> {
+        let here = row.database.unwrap_or(0) as usize;
+        let Some(head) = head else {
+            return match row.closed_sequence {
+                Some(closed) => self.copy_again(partition, row, here, closed),
+                None => Ok(()),
+            };
+        };
+        match row.closed_sequence {
+            Some(closed) if head.sequence < closed => self.copy_again(partition, row, here, closed),
+            _ if head.let_go => self.open_let_go(partition, row),
+            Some(closed)
+                if head.sequence == closed
+                    && head.token < row.token
+                    && head
+                        .writer_group
+                        .is_some_and(|named| named != row.writer_group) =>
+            {
+                self.open_switched(partition, row, here)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `partition` copied again into database `here`, which its open `row`
+    /// names and which lost the end of the copy its move made there: step 3
+    /// run again from the record's row (M2 4.2 step 5; DL 2026-12-23), from
+    /// the one other database that holds it whole at `closed`, its last
+    /// move's close, its accounts not let go there since
+    /// ([`PostgresStore::forget_partition`]) -- its head let go there, or
+    /// back open there under an older token, its let-go lost too, and let
+    /// go again. The copy is compared as a move's is, the record is not
+    /// written, and the row's group opens it: this mover its own, another
+    /// group's writer its own.
+    /// None such, or more than one: named with each database read, nothing
+    /// copied. A database not read copies nothing this time.
+    fn copy_again(&self, partition: &str, row: &Assigned, here: usize, closed: u64) -> Result<()> {
+        let to = self.stores.get(here).ok_or_else(|| {
+            StoreError::Unavailable(format!(
+                "the record names database {here} for {partition}, which this book does not reach"
+            ))
+        })?;
+        let mut whole = Vec::new();
+        let mut read = Vec::new();
+        for (d, store) in self.stores.iter().enumerate() {
+            let head = store.heads_held()?.remove(partition).unwrap_or_default();
+            let tip = store.tip(partition)?.unwrap_or_default();
+            read.push((store.named_here(), tip.head.min(tip.held)));
+            if d != here
+                && (tip.head, tip.held) == (closed, closed)
+                && tip.head_digest == tip.held_digest
+                && (head.let_go || head.token < row.token)
+            {
+                whole.push(store);
+            }
+        }
+        let [source] = whole[..] else {
+            let words = assignment::close_held_by(partition, closed, whole.len(), &read);
+            to.hold_one(partition, words.clone());
+            return Err(StoreError::Unavailable(words));
+        };
+        if row.writer_group >= self.groups.count() {
+            return Ok(());
+        }
+        let (_, seated) = self.record.as_ref().expect("moves through the record");
+        let generation = Self::seated(seated)
+            .map_err(StoreError::Unavailable)?
+            .seat
+            .generation;
+        let from = source
+            .tip(partition)?
+            .and_then(|tip| tip.writer_group)
+            .unwrap_or(row.writer_group);
+        let switch = |closing: u64| -> std::result::Result<_, String> {
+            if closing != closed {
+                return Err(assignment::not_the_close(
+                    partition,
+                    &source.named_here(),
+                    closed,
+                    closing,
+                ));
+            }
+            self.fence_other(partition, source, from, to, generation)
+                .map_err(|failed| failed.to_string())?;
+            Ok(row.token)
+        };
+        match self.warm_and_switch(
+            partition,
+            row.writer_group,
+            &Asked::default(),
+            from,
+            source,
+            to,
+            Some(&switch),
+        )? {
+            Ended::Moved(_) => {
+                tracing::warn!(
+                    partition,
+                    group = row.writer_group,
+                    database = here,
+                    closed,
+                    "a partition whose move's copy was lost after its switch is copied again"
+                );
+                Ok(())
+            }
+            Ended::Aborted(..) => Err(StoreError::Unavailable(format!(
+                "{partition} was not copied again into book database {here} at its last move's \
+                 close {closed}: tried again by the next sweep"
+            ))),
         }
     }
 

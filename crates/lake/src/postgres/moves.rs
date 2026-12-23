@@ -27,6 +27,15 @@ pub struct RangeTip {
     pub held_at_ns: i64,
 }
 
+/// A range's row as one of the lake's databases holds it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Head {
+    pub let_go: bool,
+    pub sequence: u64,
+    pub token: meridian_changes::token::Token,
+    pub writer_group: Option<u32>,
+}
+
 /// How long a range's switch between databases took, part by part (step
 /// 3d; section 6.8): what its hold is made of, said in the member's log
 /// and asserted by the crate's tests.
@@ -1401,6 +1410,20 @@ impl PostgresStore {
         let held = row
             .as_ref()
             .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1)));
+        // Open here past the close: opened and written since the copy was
+        // asked for, by a mover after this one. Never pointed over.
+        if let_go
+            && row.as_ref().is_some_and(|row| {
+                row.get::<_, &str>(2) != meridian_changes::moves::LET_GO
+                    && row.get::<_, i64>(4) > closing as i64
+            })
+        {
+            return Err(StoreError::Unavailable(format!(
+                "range {partition}'s row in lake database {} is open past sequence {closing}: not \
+                 copied over",
+                self.database
+            )));
+        }
         if let (Some(mine), false) = (token, let_go) {
             match opened::stands(row.as_ref(), partition, closing, group, mine)? {
                 opened::Stands::Opens => {}

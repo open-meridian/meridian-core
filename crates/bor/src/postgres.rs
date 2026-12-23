@@ -5325,6 +5325,15 @@ pub struct Tip {
     pub let_go: bool,
 }
 
+/// A partition's head as one of the book's databases holds it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Head {
+    pub let_go: bool,
+    pub sequence: u64,
+    pub token: meridian_changes::token::Token,
+    pub writer_group: Option<u32>,
+}
+
 fn tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<Tip>> {
     let Some(head) = client
         .query_opt(
@@ -6889,18 +6898,28 @@ impl PostgresStore {
         Ok(())
     }
 
-    /// The partitions whose head this database holds let go by a move (M2
-    /// 3.3), read at once.
-    pub fn let_go_heads(&self) -> Result<std::collections::BTreeSet<String>> {
+    /// How this database holds each partition's head, read at once.
+    pub fn heads_held(&self) -> Result<std::collections::BTreeMap<String, Head>> {
         Ok(self
             .conn()?
             .query(
-                "SELECT partition FROM book_partition_head WHERE state = 'let-go'",
+                "SELECT partition, state, sequence, generation, epoch, writer_group
+                   FROM book_partition_head",
                 &[],
             )
             .map_err(unavailable)?
             .iter()
-            .map(|row| row.get(0))
+            .map(|row| {
+                (
+                    row.get(0),
+                    Head {
+                        let_go: row.get::<_, &str>(1) == meridian_changes::moves::LET_GO,
+                        sequence: row.get::<_, i64>(2).max(0) as u64,
+                        token: meridian_changes::captured::stored(row.get(3), row.get(4)),
+                        writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),
+                    },
+                )
+            })
             .collect())
     }
 

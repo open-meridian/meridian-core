@@ -29,7 +29,7 @@ mod moves;
 mod pinned;
 mod placing;
 mod seed;
-pub use moves::{RangeTip, Standing, SwitchTimes, Switched, Switching};
+pub use moves::{Head, RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
 
 use self::placing::Away;
