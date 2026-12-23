@@ -37,7 +37,7 @@ fn scratch_schema(tag: &str) -> Scratch {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let schema = format!("waiting_{tag}_{nanos}_{seq}");
+    let schema = format!("waiting_{tag}_{nanos}_{}_{seq}", std::process::id());
     Scratch::schema(&base_url(), &schema)
 }
 

@@ -19,7 +19,12 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn unique(tag: &str) -> String {
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    format!("{tag}-{}-{seq}", SystemClock.now_ns())
+    // The process too: two read one nanosecond, each at its counter's start.
+    format!(
+        "{tag}-{}-{}-{seq}",
+        SystemClock.now_ns(),
+        std::process::id()
+    )
 }
 
 fn test_database() -> String {

@@ -73,7 +73,10 @@ pub(super) fn record_at(tag: &str) -> Scratch {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let url = Scratch::schema(&base_url(), &format!("floor_{tag}_{nanos}_{seq}"));
+    let url = Scratch::schema(
+        &base_url(),
+        &format!("floor_{tag}_{nanos}_{}_{seq}", std::process::id()),
+    );
     let store = meridian_config::PostgresStore::connect(&url, 1).expect("connects");
     store
         .migrate(&meridian_clock::SystemClock)

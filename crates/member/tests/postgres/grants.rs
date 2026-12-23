@@ -27,7 +27,7 @@ fn two_roles(tag: &str) -> (Scratch, String, String) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let schema = format!("grants_{tag}_{nanos}_{seq}");
+    let schema = format!("grants_{tag}_{nanos}_{}_{seq}", std::process::id());
     let serving = format!("{schema}_app");
     let migrating = format!("{schema}_migrate");
 

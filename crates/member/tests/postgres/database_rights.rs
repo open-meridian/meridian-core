@@ -194,7 +194,7 @@ fn deployed(tag: &str) -> Deployed {
         .unwrap()
         .as_nanos();
     let made = Made {
-        name: format!("rights_{tag}_{nanos}_{seq}"),
+        name: format!("rights_{tag}_{nanos}_{}_{seq}", std::process::id()),
     };
     let base: postgres::Config = base_url().parse().expect("a postgres url");
     let host = match &base.get_hosts()[0] {

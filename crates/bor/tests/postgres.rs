@@ -104,7 +104,8 @@ fn unique(tag: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{tag}-{now}-{seq}")
+    // The process too: two read one nanosecond, each at its counter's start.
+    format!("{tag}-{now}-{}-{seq}", std::process::id())
 }
 
 fn url() -> String {

@@ -26,11 +26,13 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A suffix no earlier run used: a process's id repeats in a fresh
 /// container, and the test database keeps every schema a run made.
-fn unique() -> u128 {
-    std::time::SystemTime::now()
+/// The clock and the process: two processes read one nanosecond.
+fn unique() -> String {
+    let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_nanos()
+        .as_nanos();
+    format!("{nanos}_{}", std::process::id())
 }
 
 fn base_url() -> String {
@@ -53,11 +55,7 @@ fn clocked() {
 fn store_at(tag: &str) -> (Scratch, PostgresStore) {
     clocked();
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let name = format!("config_{tag}_{nanos}_{seq}");
+    let name = format!("config_{tag}_{}_{seq}", unique());
     let url = Scratch::schema(&base_url(), &name);
     let store = PostgresStore::connect(&url, 4).expect("connects");
     assert!(
@@ -1415,11 +1413,7 @@ fn access_entries_naming_tags_become_one_per_plugin_at_the_highest_level() {
     // plugin first appeared. `read` on one tag and `write` on another is
     // `write`.
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let name = format!("config_tagged_{nanos}_{seq}");
+    let name = format!("config_tagged_{}_{seq}", unique());
     let url = Scratch::schema(&base_url(), &name);
     let mut client = postgres::Client::connect(&url, postgres::NoTls).expect("connects");
 
@@ -1581,11 +1575,7 @@ fn an_account_from_before_its_attributes_reads_back_with_none() {
     // Migration 8 adds the columns nullable and with no default, so an
     // account written by the release before reads as it did.
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let name = format!("config_before_attributes_{nanos}_{seq}");
+    let name = format!("config_before_attributes_{}_{seq}", unique());
     let url = Scratch::schema(&base_url(), &name);
     let mut client = postgres::Client::connect(&url, postgres::NoTls).expect("connects");
 
@@ -1640,11 +1630,7 @@ fn an_account_from_before_its_attributes_reads_back_with_none() {
 #[test]
 fn upgrading_links_the_deployment_admins_to_all_plugins_admin() {
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let name = format!("config_upgrade_{nanos}_{seq}");
+    let name = format!("config_upgrade_{}_{seq}", unique());
     let url = Scratch::schema(&base_url(), &name);
 
     // The release before: migrations 1 to 8, and a deployment admin.
