@@ -1696,8 +1696,8 @@ async fn written_until_gone(
                     return Err(format!("the lake's writer was fenced: {fenced}"));
                 }
                 Err(failed) => {
-                    if matches!(failed, StoreError::Held(_)) {
-                        answer(&client, held).await;
+                    if let StoreError::Held(words) = &failed {
+                        answer(&client, held_naming(held, words)).await;
                     }
                     tracing::warn!(
                         %failed,
@@ -1714,6 +1714,18 @@ async fn written_until_gone(
             }
         }
     }
+}
+
+/// A held batch's refusals (review c5r M2), each in `words` where they
+/// name an item its move let go and has not opened (M2 4.2 step 5; DL
+/// 2026-12-19): refused naming it and why.
+fn held_naming(held: Answers, words: &str) -> Answers {
+    if !meridian_changes::is_not_served(words) {
+        return held;
+    }
+    held.into_iter()
+        .map(|(to, _)| (to, Err(StoreError::Held(words.to_string()).on_the_bus())))
+        .collect()
 }
 
 /// Whether the broker said it holds no stream of that name: only then is

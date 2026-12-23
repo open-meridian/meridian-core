@@ -498,6 +498,16 @@ impl<L: Leases> Elector<L> {
         self.renewed_at = Some(now);
     }
 
+    /// A member that gave its lease back and does not stop -- its seat
+    /// take refused for what time settles (M2 2.5; review rows PR 1 R4 F4)
+    /// -- stands by on it again, as a standby that never held it: it may
+    /// take it once it is free. Never on a stop: a stopping member that
+    /// looks on keeps its give-up.
+    pub fn stand_by_again(&mut self) {
+        self.gave_up = false;
+        self.renewed_at = None;
+    }
+
     /// Give the lease up, where this member holds it: a planned stop hands
     /// over at once rather than after the lease lapses. Best effort.
     ///

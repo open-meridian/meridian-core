@@ -80,6 +80,9 @@ struct Record<'a> {
     read_as: Option<u32>,
     /// The cause of each call of the raise function.
     causes: Vec<&'static str>,
+    /// Whether the record names the identity looked at as answered: set by
+    /// a raise that lands, as the server writes its own (DL 2026-12-21).
+    named: bool,
 }
 
 impl<'a> Record<'a> {
@@ -91,6 +94,7 @@ impl<'a> Record<'a> {
             not_known: None,
             read_as: None,
             causes: Vec::new(),
+            named: false,
         }
     }
 }
@@ -119,11 +123,13 @@ impl ControlRecord for Record<'_> {
             Some(lands) => {
                 if lands {
                     self.generation = generation;
+                    self.named = true;
                 }
                 Raise::NotKnown("connection closed".into())
             }
             None => {
                 self.generation = generation;
+                self.named = true;
                 Raise::Won(generation)
             }
         }
@@ -131,6 +137,10 @@ impl ControlRecord for Record<'_> {
 
     async fn landed(&mut self, generation: u32) -> Result<bool, String> {
         Ok(self.generation >= generation)
+    }
+
+    async fn names(&mut self) -> Result<bool, String> {
+        Ok(self.named)
     }
 }
 
@@ -551,5 +561,32 @@ fn a_look_lets_a_session_be_used_only_once_its_identity_is_answered() {
         *calls.lock().unwrap(),
         0,
         "an empty identity raises nothing"
+    );
+}
+
+/// DL 2026-12-21, condition 2: a raise the floor lists for this identity,
+/// held by the record's row, answers it only where the record names it
+/// too. A record whose raise came before it kept the identity names none:
+/// raised once more, under `control-timeline` (the floor lists a 6.4
+/// raise), and answered after.
+#[tokio::test]
+async fn a_floor_listing_an_identity_the_record_does_not_name_is_raised_once() {
+    let api = Api::holding(0);
+    let mut record = Record::at(&api, 1);
+    assert_eq!(raised_on(&api, &mut record, 3).await, Ok(Raised::Won(2)));
+    record.named = false;
+    assert_eq!(
+        raised_on(&api, &mut record, 3).await,
+        Ok(Raised::Won(3)),
+        "listed by the floor, named by no record: raised"
+    );
+    assert_eq!(
+        record.causes,
+        vec![CONTROL_FIRST_IDENTITY, CONTROL_TIMELINE]
+    );
+    assert_eq!(
+        raised_on(&api, &mut record, 3).await,
+        Ok(Raised::Answered(3)),
+        "named now: answered"
     );
 }

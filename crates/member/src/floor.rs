@@ -38,6 +38,14 @@ pub const WAITING: &str = "generation raise waiting for the Kubernetes API";
 pub const IN_RECOVERY: &str = "the control database is in recovery and has no identity yet: \
      no generation is raised and no seat taken on it until it answers one";
 
+/// What a member told no generation floor says while the record names no
+/// raise for the control database's identity (DL 2026-12-21, condition
+/// 4): it raises nothing, and waits for the member that is told the floor.
+// INTERIM(v32): said in the member's log alone, while `meridian status` shows ready counts, until the CLI's next release prints it for each pod that waits
+pub const WAITS_FOR_THE_RAISE: &str = "the record names no raise answering it yet: this member is \
+     told no generation floor and raises nothing; the member told the floor (the conductor) \
+     raises for it, and no seat is taken on it until that raise lands (M2 6.4)";
+
 /// How many raises the floor lists, newest last.
 pub const RAISES_KEPT: usize = 64;
 
@@ -87,6 +95,10 @@ pub trait ControlRecord: Send {
         &mut self,
         generation: u32,
     ) -> impl std::future::Future<Output = Result<bool, String>> + Send;
+    /// Whether the record names the identity this raise answers as the one
+    /// its newest 6.4 raise answered, compared by the server (DL
+    /// 2026-12-21, condition 2).
+    fn names(&mut self) -> impl std::future::Future<Output = Result<bool, String>> + Send;
 }
 
 /// The record through a blocking client, each call on a session of its own
@@ -235,6 +247,11 @@ impl ControlRecord for Reconnecting {
         })
         .await
     }
+
+    async fn names(&mut self) -> Result<bool, String> {
+        self.off_runtime(meridian_changes::generation::identity_answered)
+            .await
+    }
 }
 
 /// How a member's raise ended.
@@ -261,6 +278,11 @@ pub enum Raised {
 /// identifier numbers its timelines from 1 again (review-b1-pr2-4a F2).
 /// An `Err` holds nothing and says why it waits: the API server
 /// ([`WAITING`]), the record, or a raise not settled.
+///
+/// The record names the identity it answered too, written by the server in
+/// the raise's transaction (DL 2026-12-21): the floor's entry alone answers
+/// nothing, and a raise the floor lists for an identity the record does not
+/// name -- one made before the record kept it -- is raised again, once.
 ///
 /// An identity never answered raises, the first one a deployment's members
 /// look at too (the coordinator and the CTO, 2026-12-13: fails safe; a lost
@@ -290,8 +312,14 @@ pub async fn raise_for_new_timeline(
             ));
         };
         let row = record.generation().await?;
+        // Answered only where the floor lists the identity and the record
+        // names it (DL 2026-12-21, condition 2): a record whose raise came
+        // before it kept the identity names none, and its members that
+        // raise nothing wait on it, so it is raised once more.
         if let Some(answered) = answered(&floor, identity, row) {
-            return Ok(Raised::Answered(answered));
+            if record.names().await? {
+                return Ok(Raised::Answered(answered));
+            }
         }
         // A raise the floor lists for this identity that the record does
         // not hold yet -- another member's in flight, or one that ended
@@ -514,8 +542,15 @@ impl Floors for KubeFloors {
 /// session is not used: the take waits, holding nothing, and its retry
 /// rides the lease's next tick. An empty identity ([`IN_RECOVERY`]) raises
 /// nothing and takes nothing.
+///
+/// A member told no floor -- a store with no Lease (DL 2026-12-21,
+/// condition 4) -- raises nothing ([`Look::waiting`]): its look passes a
+/// session only where the record names the session's identity as the one
+/// its newest 6.4 raise answered, compared by the server, and otherwise
+/// says who raises ([`WAITS_FOR_THE_RAISE`]). It holds no API client.
 pub struct Look {
-    raise: Box<RaiseFor>,
+    /// None: a waiter's, which raises nothing.
+    raise: Option<Box<RaiseFor>>,
     /// How the take's session reads its identity.
     identity: std::sync::Arc<IdentityOf>,
     /// How the raise's own sessions read theirs.
@@ -559,20 +594,48 @@ impl Look {
                 })
             });
         Ok(Self {
-            raise: Box::new(move |identity: &str, read: &std::sync::Arc<IdentityOf>| {
-                let floors = std::sync::Arc::clone(&floors);
-                let mut record = Reconnecting::with(config.clone(), tls.clone())
-                    .answering(identity, std::sync::Arc::clone(read));
-                let (identity, by) = (identity.to_string(), by.clone());
-                blocking(async move {
-                    let at = crate::lease::micro_time(crate::now_ns());
-                    raise_for_new_timeline(&*floors, &mut record, &identity, &by, &at).await
-                })
-            }),
+            raise: Some(Box::new(
+                move |identity: &str, read: &std::sync::Arc<IdentityOf>| {
+                    let floors = std::sync::Arc::clone(&floors);
+                    let mut record = Reconnecting::with(config.clone(), tls.clone())
+                        .answering(identity, std::sync::Arc::clone(read));
+                    let (identity, by) = (identity.to_string(), by.clone());
+                    blocking(async move {
+                        let at = crate::lease::micro_time(crate::now_ns());
+                        raise_for_new_timeline(&*floors, &mut record, &identity, &by, &at).await
+                    })
+                },
+            )),
             identity: std::sync::Arc::clone(&own),
             raised_on: own,
             answered: std::sync::Mutex::default(),
         })
+    }
+
+    /// The look of a member told no floor: it raises nothing, reads no
+    /// floor and holds no API client, and passes a session only where the
+    /// record names its identity as answered (DL 2026-12-21, condition 4).
+    pub fn waiting() -> Self {
+        let own: std::sync::Arc<IdentityOf> =
+            std::sync::Arc::new(|client: &mut postgres::Client| {
+                meridian_changes::timeline::database_identity(client).map_err(|failed| {
+                    format!(
+                        "the control database's identity was not read: {}",
+                        meridian_changes::serving::described(&failed)
+                    )
+                })
+            });
+        Self {
+            raise: None,
+            identity: std::sync::Arc::clone(&own),
+            raised_on: own,
+            answered: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Whether this look raises: a member told the floor's.
+    pub fn raises(&self) -> bool {
+        self.raise.is_some()
     }
 
     /// The same look, the identity read by `identity` in place of a
@@ -610,7 +673,9 @@ impl Look {
     {
         let identity: std::sync::Arc<IdentityOf> = std::sync::Arc::new(identity);
         Self {
-            raise: Box::new(move |identity: &str, _: &std::sync::Arc<IdentityOf>| raise(identity)),
+            raise: Some(Box::new(
+                move |identity: &str, _: &std::sync::Arc<IdentityOf>| raise(identity),
+            )),
             identity: std::sync::Arc::clone(&identity),
             raised_on: identity,
             answered: std::sync::Mutex::default(),
@@ -622,6 +687,9 @@ impl Look {
     /// Blocking.
     pub fn on(&self, client: &mut postgres::Client) -> Result<(), String> {
         let identity = (self.identity)(client)?;
+        if self.raise.is_none() {
+            return waited(client, &identity);
+        }
         self.answer(&identity)
     }
 
@@ -631,6 +699,11 @@ impl Look {
         if identity.is_empty() {
             return Err(IN_RECOVERY.to_string());
         }
+        let Some(raise) = &self.raise else {
+            return Err(format!(
+                "the control database is {identity}, and {WAITS_FOR_THE_RAISE}"
+            ));
+        };
         let mut answered = self
             .answered
             .lock()
@@ -640,7 +713,7 @@ impl Look {
         }
         let mut refused = None;
         for _ in 0..2 {
-            match (self.raise)(identity, &self.raised_on)? {
+            match raise(identity, &self.raised_on)? {
                 Raised::Answered(generation) | Raised::Won(generation) => {
                     tracing::info!(
                         identity,
@@ -661,6 +734,20 @@ impl Look {
             refused.unwrap_or_default()
         ))
     }
+}
+
+/// A waiter's look at `client` on `identity`: passed where the record names
+/// it as answered, compared by the server; otherwise who raises, by name.
+fn waited(client: &mut postgres::Client, identity: &str) -> Result<(), String> {
+    if identity.is_empty() {
+        return Err(IN_RECOVERY.to_string());
+    }
+    if meridian_changes::generation::identity_answered(client)? {
+        return Ok(());
+    }
+    Err(format!(
+        "the control database is {identity}, and {WAITS_FOR_THE_RAISE}"
+    ))
 }
 
 /// `future` to its end from a blocking caller: on the runtime the caller is

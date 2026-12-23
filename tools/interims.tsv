@@ -5,10 +5,12 @@ v32	crates/bor/src/order_decide.rs	a send intent is refused, as before it was na
 v32	crates/bor/src/order_decide.rs	contract 32's row 17 field is refused when set, never accepted and dropped, until its own build applies the quote currency's checks to a recorded order
 v32	crates/bor/src/postgres.rs	a COMMIT that fails here is answered unavailable, in words, and reaches the plugin as ABORTED, a final refusal, though the entry may be recorded (the record-store spec's section 13, row 3), until v32 item 2 codes it, with v32 item 10
 v32	crates/bor/src/postgres.rs	asked before every read naming an account only because
+v32	crates/bor/src/postgres.rs	every other database is asked for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
 v32	crates/bor/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/bor/src/postgres.rs	no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
 v32	crates/bor/src/service.rs	the firm's second pair of eyes reads off and no preparer is named, so the book's maker-is-not-checker rules (M8 8.2) refuse nothing, until v32 item 8 has the book verify the act assertion (`acting_for_assertion`) and take both from its claims
 v32	crates/bor/src/spread.rs	a stop-gap for a view of the owners read on a timer,
+v32	crates/bor/src/spread.rs	every database is asked, the first first, for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
 v32	crates/bor/src/writer.rs	a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
 v32	crates/bus/src/inbox.rs	gives the thread back the asker it held before an answer,
 v32	crates/bus/src/inbox.rs	run `answer` with the credential that asked known to it
@@ -96,6 +98,7 @@ v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's wri
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
 v32	crates/member/src/broker/rows_32.rs	the generator grants the broker's own credential its inbox, though it serves with none (P-1 amendment 2), and the runtime's publish into it (its answer-inboxes rule, every other credential), until the registry-only bundle 32.1 removes both
+v32	crates/member/src/floor.rs	said in the member's log alone, while `meridian status` shows ready counts, until the CLI's next release prints it for each pod that waits
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
@@ -108,6 +111,7 @@ v32	deploy/contract/components.json
 v32	deploy/contract/components.json	
 v32	deploy/contract/components.json	
 v32	deploy/contract/topics.json	
+v32	e2e/failover/run.py	the rebalance class splits no range and moves the driver's dataset whole, as the ownership record holds no row of a split's child and refuses its move by name, and split_faults reads no split range here, until rows PR 1b has the split write its children's rows and the class halves the dataset and moves the driver's half again
 v32	e2e/failover/run.py	where JetStream runs, the ha rollback arm excuses the broker's set while it is rolled back from NATS 2.14.10 onto a published chart whose broker is NATS 2.10, a downgrade NATS does not support (2.12 and later downgrade only to 2.11.9 or later); what the servers did is printed, and everything is asserted again after the second upgrade; gone in the first core change after the chart that carries 2.14.10 is the published one
 v32	tools/check_kubernetes_rights.py	the generation floor's cells (the restore orchestrator 5.2), in
 v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does not carry; v32.8's L carries them and this list goes.

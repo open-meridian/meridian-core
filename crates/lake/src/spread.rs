@@ -49,6 +49,9 @@ pub struct Spread {
     /// read there from then on, as only a move takes it away -- to another
     /// group, so another owner (step 3d; ruled 2026-11-14).
     settled: std::sync::Mutex<std::collections::BTreeSet<(String, u32)>>,
+    /// The take's databases that did not answer its raise (M2 E3): their
+    /// datasets unserved, each raised again when a write is refused for one.
+    unraised: meridian_changes::databases::Unraised,
 }
 
 /// What the databases one read asked answered of its datasets' ranges,
@@ -69,6 +72,10 @@ fn merged(dataset: &str, into: &mut Recorded, more: Recorded) {
         into.partitions.extend(named);
     }
     into.unchanged_in.extend(more.unchanged_in);
+    // A range is written in one database: its epoch is that part's.
+    for (range, epoch) in more.epochs {
+        into.committed_under(&range, epoch);
+    }
     into.rows.extend(more.rows);
     into.recorded += more.recorded;
     into.restated += more.restated;
@@ -158,6 +165,7 @@ impl Spread {
             stores,
             groups,
             settled: Default::default(),
+            unraised: Default::default(),
         }
     }
 
@@ -190,19 +198,24 @@ impl Spread {
             if Arc::ptr_eq(store, own) {
                 continue;
             }
-            let mut ahead = false;
-            for (range, head) in store.open_ranges_of(self.groups.mine())? {
-                let home = own.range_tip(&range)?.map_or(0, |tip| tip.head);
-                if head > home {
-                    ahead = true;
-                    break;
-                }
-            }
-            if ahead {
+            if self.ahead_in(store)? {
                 away.push(store);
             }
         }
         Ok(away)
+    }
+
+    /// Whether `store`, not home, holds one of this member's group's ranges
+    /// further on than home does ([`Self::ahead_away`]).
+    fn ahead_in(&self, store: &Arc<PostgresStore>) -> Result<bool> {
+        let own = self.own();
+        for (range, head) in store.open_ranges_of(self.groups.mine())? {
+            let home = own.range_tip(&range)?.map_or(0, |tip| tip.head);
+            if head > home {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The furthest position writer group `group` keeps under `key` in any
@@ -295,6 +308,9 @@ impl Spread {
         let mine = self.groups.mine();
         let mut answers: Vec<Option<Result<Recorded>>> = (0..parts.len()).map(|_| None).collect();
         let mut pending: Vec<(usize, Vec<Observation>)> = parts.into_iter().enumerate().collect();
+        // Whether the take's silent databases were raised again for this
+        // write, and whether one answered (E3): once per write.
+        let mut raised_again: Option<bool> = None;
         for round in 0..=ROUTED_AGAIN {
             if pending.is_empty() {
                 break;
@@ -326,6 +342,28 @@ impl Spread {
                             self.route_again(&partition);
                             pending.push((at, rows));
                         }
+                        // It needs a dataset whose database did not answer
+                        // the take's raise (E3): that database raised again,
+                        // once, and the part goes on where it now answers;
+                        // else refused, naming the dataset and the database.
+                        Err(StoreError::Unavailable(words))
+                            if meridian_changes::is_not_served(&words)
+                                && round < ROUTED_AGAIN
+                                && raised_again != Some(false) =>
+                        {
+                            let answered = match raised_again {
+                                Some(answered) => Ok(answered),
+                                None => self.raise_again(),
+                            };
+                            raised_again = Some(matches!(answered, Ok(true)));
+                            match answered {
+                                Ok(true) => pending.push((at, rows)),
+                                Ok(false) => {
+                                    answers[at] = Some(Err(StoreError::Unavailable(words)))
+                                }
+                                Err(failed) => answers[at] = Some(Err(failed)),
+                            }
+                        }
                         Ok(recorded) => match &mut answers[at] {
                             Some(Ok(into)) => merged(dataset, into, recorded),
                             Some(Err(_)) => {}
@@ -344,6 +382,31 @@ impl Spread {
             .into_iter()
             .map(|answer| answer.unwrap_or_else(|| Ok(Recorded::default())))
             .collect()
+    }
+
+    /// The take's databases that did not answer its raise, raised again
+    /// (M2 4.1 step 2, E3): each that answers now has its datasets served by
+    /// every database's writer. Whether one answered. Refused where the
+    /// raise is (a newer take: [`StoreError::Fenced`]).
+    fn raise_again(&self) -> Result<bool> {
+        let Some((by, silent)) = self.unraised.take() else {
+            return Ok(false);
+        };
+        let mut answered = false;
+        for d in silent {
+            match self.database(d).take_over(&by) {
+                Ok(_) => {
+                    let items = self.unraised.answered(&by, d);
+                    for store in &self.stores {
+                        store.serve(items.iter().map(String::as_str));
+                    }
+                    answered = true;
+                }
+                Err(StoreError::Unavailable(_)) => {}
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(answered)
     }
 
     /// Database 0's store: the store's home.
@@ -380,9 +443,9 @@ impl Spread {
             let Ok(Some(tip)) = store.range_tip(partition) else {
                 continue;
             };
-            // A move's pointer is where it let go, never where it is
+            // A row a move let go is where it let go, never where it is
             // written (the review's C3).
-            if tip.epoch == meridian_changes::moves::POINTER {
+            if tip.let_go {
                 continue;
             }
             let named = tip
@@ -1570,11 +1633,68 @@ impl Store for Spread {
     }
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
-        let epoch = self.own().take_over(by)?;
-        // Its group's writer before fenced where its ranges' heads are
-        // ahead of home too (step 3d).
-        for store in self.ahead_away()? {
-            store.take_over(by)?;
+        // One transaction per database, in parallel (M2 4.1 step 2): home;
+        // each database the record names for one of the group's items, its
+        // items raised there and only there. A take not answered with its
+        // items (no seat through the record) raises too where a range of
+        // its group is ahead of home (step 3d); one answered with them is
+        // never held up by a database the record names for none (E3).
+        let own = (0..self.stores.len())
+            .find(|d| Arc::ptr_eq(&self.stores[*d], self.own()))
+            .unwrap_or_default() as u32;
+        let named = by.databases();
+        let by_record = !by.items.is_empty();
+        let every: Vec<u32> = (0..self.stores.len() as u32).collect();
+        let mut epoch = None;
+        let mut refused = None;
+        let mut silent = BTreeMap::new();
+        for (d, answered) in meridian_changes::databases::in_parallel(&every, |d| {
+            let store = &self.stores[d as usize];
+            if d != own && !named.contains(&d) && (by_record || !self.ahead_in(store)?) {
+                return Ok(None);
+            }
+            store.take_over(by).map(Some)
+        }) {
+            match answered {
+                Ok(raised) if d == own => epoch = raised,
+                Ok(_) => {}
+                // Another of the group's databases silent at the raise
+                // (E3; T11; 6.2): the member serves the others' datasets,
+                // and refuses each of its datasets by name until it answers.
+                Err(StoreError::Unavailable(why)) if d != own => {
+                    silent.insert(d, meridian_changes::databases::not_raised("lake", d, &why));
+                }
+                // Home silent: the seat is not served from a database its
+                // member does not reach (4.1.1(a)); refused, naming it.
+                Err(StoreError::Unavailable(why)) => {
+                    refused.get_or_insert(StoreError::Unavailable(
+                        meridian_changes::databases::not_raised("lake", d, &why),
+                    ));
+                }
+                Err(other) => {
+                    refused.get_or_insert(other);
+                }
+            }
+        }
+        let epoch = match (refused, epoch) {
+            (Some(refused), _) => return Err(refused),
+            (None, Some(epoch)) => epoch,
+            (None, None) => {
+                return Err(StoreError::Unavailable(
+                    meridian_changes::databases::not_raised("lake", own, "no answer"),
+                ))
+            }
+        };
+        if !silent.is_empty() {
+            tracing::warn!(
+                databases = ?silent.keys().collect::<Vec<_>>(),
+                "a lake database did not answer the takeover's raise: its datasets are refused \
+                 by name until it answers, and the others' are served"
+            );
+        }
+        let unserved = self.unraised.keep(by, silent);
+        for store in &self.stores {
+            store.hold_unserved(unserved.clone());
         }
         Ok(epoch)
     }

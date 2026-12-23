@@ -6,6 +6,8 @@ that file is held under the size limit (S2)."""
 
 import json
 import os
+import re
+import sqlite3
 import sys
 
 from rollout import *  # noqa: F401,F403  (the helpers under test, by the names rollout.py gives them)
@@ -599,6 +601,120 @@ def self_test():
     holds(not why and not any("broker" in line for line in whole), True,
           f"the broker's set excused by name, read across a dashboard migration ({whole}; {why})")
     holds(bool(told.get("dashboard-old-wpsmt")), True, "and the refused copy's log read")
+    # Host paths, PR CI 50963125803: 0044 applied with no conductor to raise,
+    # so the street store's upgraded pod was never ready and its published one
+    # never stopped; rolled back, that pod is the Deployment's again. Admitted
+    # with every condition of 2026-12-21's ruling, and each failing by itself
+    # is a fault. The migration is the run's; its rows as migrations_sql says.
+    migrated = migrated_at_ns("15 rows, newest 15, last applied at 1797911080527725783")
+    holds(migrated == 1797911080527725783, True, "when the last migration was applied, from its rows")
+    holds(migrated_at_ns("0 rows, newest 0, last applied at 0") or migrated_at_ns(""), False, "no migration: no time")
+    before, after = "2026-12-22T03:43:02Z", "2026-12-22T03:44:41Z"
+    holds(stamp_s(before) * 1_000_000_000 < migrated < stamp_s(after) * 1_000_000_000, True, "the two times straddle it")
+
+    def published(made=before, started=before, ready=True, restarts=0, component="street"):
+        pod = copy(f"{component}-old-fb79t", theirs, ready, restarts=restarts, waiting=False, component=component)
+        pod["metadata"]["creationTimestamp"] = made
+        pod["status"]["containerStatuses"][0]["state"] = {"running": {"startedAt": started} if started else {}}
+        return pod
+    surge = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}}
+    street = labelled(deployment("street", 1, 1, 1, strategy=surge), "street")
+    said_so = (f"INFO meridian_member: waiting for street's seat in the ownership record: the record names no raise "
+               f"answering it yet: {WAITS_FOR_THE_RAISE}; the member told the floor (the conductor) raises for it")
+    waiting_pod = copy("street-new-kt5xf", ours, False, waiting=False, component="street")
+
+    def through(want, what, workload="street", waited=((), migrated), **state):
+        back = {"moved": [workload], "deployments": [street], "statefulsets": [], "ours": ours, "said": {},
+                "pods": [published()], **state}
+        why = refused_as_ruled(**back, waited=waited)
+        if bool(why) == want:
+            failed.append(f"a store migrated beneath a pod that never stopped, {what}: {'as ruled' if want else 'a fault'} "
+                          f"was wanted, it said {why or 'as ruled'}")
+    through(True, "every condition met")
+    through(False, "nothing read before the rollback", waited=None)
+    through(False, "the pod made since the migration, serving", pods=[published(made=after, started=after)])
+    through(False, "the pod's container started since the migration", pods=[published(started=after)])
+    through(False, "the pod made in the migration's own second", pods=[published(started="2026-12-22T03:44:40Z")])
+    through(False, "when the pod's container started not said", pods=[published(started=None)])
+    through(False, "when the store was migrated not read", waited=((), None))
+    through(False, "the pod restarted", pods=[published(restarts=1)])
+    through(False, "the pod not ready", pods=[published(ready=False)])
+    through(False, "the Deployment not rolled out on it",
+            deployments=[labelled(deployment("street", 1, 1, 0, strategy=surge), "street")])
+    through(False, "the upgraded pod ready before the rollback",
+            waited=(not_waiting("street", [copy("street-new-kt5xf", ours, True, waiting=False, component="street")], ours,
+                                {"street-new-kt5xf": said_so}), migrated))
+    through(False, "the upgraded pod unready for another reason",
+            waited=(not_waiting("street", [waiting_pod], ours, {"street-new-kt5xf": "no database answers"}), migrated))
+    through(False, "an upgraded pod left beside it", pods=[published(), waiting_pod])
+    for store, workload in (("book", "bor"), ("lake", "lake")):
+        through(False, f"the {store}'s, which its strategy stops first", moved=[store],
+                deployments=[labelled(deployment(workload, 1, 1, 1, strategy=NO_SURGE), workload)],
+                pods=[published(component=workload)])
+    holds(not_waiting("street", [waiting_pod], ours, {"street-new-kt5xf": said_so}), False,
+          "the upgraded pod unready and saying what it waits for")
+    holds(not_waiting("street", [published()], ours, {}), True, "no upgraded pod")
+
+    def three(args, **_):
+        if args[3] == "get":
+            return Answered(json.dumps({"items": [published()] + [
+                copy(f"{workload}-new", ours, False, waiting=False, component=workload) for workload in WAITING]}))
+        return Answered("" if args[4] == "lake-new" else f"started\n{said_so}\nanother line")
+    left, told = waiting_read("ns", "trial", ours, run=three)
+    holds({workload: bool(why) for workload, why in left.items()} == {"street": False, "bor": False, "lake": True}, True,
+          f"the three read, the one that says nothing named ({left})")
+    holds(told == {"street-new": said_so, "bor-new": said_so, "lake-new": ""}, True, "and each one's words kept")
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates", "member", "src",
+                           "floor.rs")) as source:
+        holds(WAITS_FOR_THE_RAISE in re.sub(r"\\\n\s*", "", source.read()), True, "the words are the member's own")
+    # Upgraded again: its upgraded pod takes over from that one, above the
+    # token it wrote at, and nothing of the published pod's comes after.
+    kept = sqlite3.connect(":memory:")
+    kept.executescript(
+        "create table partition_head (partition text, generation integer, epoch integer);"
+        "create table street_writer_took_over (generation integer, epoch integer, member text, at_ns integer);"
+        "create table street_change (partition text, sequence integer, epoch integer, kind text, committed_at_ns integer);"
+        "insert into partition_head values ('street', 2, 9), ('control', 2, 9);"
+        "insert into street_writer_took_over values (0, 4, 'street-old-fb79t', 100), (2, 9, 'street-new-2', 200);"
+        "insert into street_change values ('street', 1, 4, 'statement.insert', 110), ('street', 2, 4, 'statement.insert', 120),"
+        "('control', 1, 9, 'meridian.v1.WriterTookOver', 200), ('street', 3, 9, 'statement.insert', 210);")
+
+    def one(sql):
+        return "|".join(str(value) for value in kept.execute(sql).fetchone())
+    now = street_take(one(STREET_TAKE_SQL))
+    holds(now == {"head": (2, 9), "took": (2, 9), "member": "street-new-2", "recorded": 1, "last_below": 2, "first_at": 3},
+          True, f"the street store's take read ({now})")
+    holds((one(STREET_HEAD_SQL), one(street_below_sql(9))) == ("2|9|3", "2"), True,
+          "its head and its last commit, and its last below the take")
+    holds(not_taken_over((0, 4), now, ["street-new-2"]), False, "taken over by its upgraded pod")
+    for want, what in ((None, "nothing read"), ({"took": (0, 4), "head": (0, 4)}, "no takeover above the published pod's token"),
+                       ({"head": (2, 10)}, "its head at another token"), ({"member": "street-old-fb79t"}, "another pod's takeover"),
+                       ({"recorded": 0}, "no WriterTookOver in its log"),
+                       ({"last_below": 4}, "a commit of the published pod after the first under the take")):
+        holds(not_taken_over((0, 4), want and {**now, **want}, ["street-new-2"]), True, f"upgraded again, {what}")
+    holds(not_taken_over((), now, ["street-new-2"]), True, "upgraded again, the published pod's token not read")
+    # What it committed past its last read before the upgrade, below the
+    # take's epoch: stamped before the take began, its own to make; from
+    # then on, a fault, whether it came before the takeover was looked at or
+    # after: nothing writes a statement to that store there.
+    def since(after):
+        return stale_commits("\n".join(line[0] for line in kept.execute(street_since_sql(9, after)).fetchall()))
+    holds(since(0) == ([], [1, 2]), True, "both of its commits stamped before the take, and said")
+    holds(since(2) == ([], []), True, "none past the last read before the upgrade, and that was read")
+    # A read that failed answers nothing, and is no answer that there is none
+    # (the second review of 2026-12-22, 4).
+    for unread in ("", "error: unable to upgrade connection"):
+        holds(stale_commits(unread) == (["not read"], []), True, f"answered {unread!r}: not read, a fault")
+    kept.executescript("delete from street_change where partition = 'street' and epoch = 9;"
+                       "insert into street_change values ('street', 3, 4, 'statement.insert', 200);")
+    looked = street_take(one(STREET_TAKE_SQL))
+    holds(not_taken_over((0, 4), looked, ["street-new-2"]) or one(street_below_sql(9)) != str(looked["last_below"]), False,
+          "a stale commit before the look, none under the take yet: the look takes it in")
+    holds(since(2) == ([3], []), True, "a commit of the published pod's stamped as the take began: stale")
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.py")) as source:
+        arm = source.read()
+    holds(0 <= arm.find("asked(rollout.STREET_HEAD_SQL)") < arm.find("kept = helm(") < arm.find(
+        "asked(rollout.street_since_sql(epoch, wrote[2]))"), True, "the arm's baseline is read before the upgrade that takes it over")
     # The generation floor, held through a rollback where the chart has it.
     import tempfile
     with tempfile.TemporaryDirectory() as chart:
@@ -749,6 +865,134 @@ def self_test():
           "the first leased start with the database at one identity throughout: floor 2 with one entry")
     holds(bool(FloorHeld().faults(after, "trial", at_two, written=True, leased=True)), True,
           "two entries, and the database read at one identity only")
+    # The one repeat ruled (2026-12-21; PR CI 50963125803, ha upgrade): the
+    # upgrade that applies config's 0044 finds a record that names no
+    # identity answered, and its first leased start raises once more for the
+    # one the floor lists. Its floor there: 2, then 3 for one identity, then
+    # a raise for each timeline the upgrade's roll of the set made.
+    arms = []
+
+    def upgraded_floor(raises, before=(one,), config=(40, 44), seen=(at_one, at_one), floor=None):
+        """An arm's faults after an upgrade: `before` listed before it
+        (None: the floor not read), config's schema `config`, the database
+        at `seen` before it and since, and `raises` listed now."""
+        kept = FloorHeld()
+        kept.found("not found" if before is None else json.dumps({**kept_floor, "data": {
+            **leased, "floor": str(before[-1]["generation"]) if before else "1", "raises": json.dumps(list(before))}}),
+            {"config": config[0]} if config[0] else {})
+        for identity in seen[:-1]:
+            kept.saw(identity)
+        arms.append(kept)
+        now = {**leased, "floor": str(floor or raises[-1]["generation"]), "raises": json.dumps(raises)}
+        return kept.faults(json.dumps({**kept_floor, "data": now}), "trial", seen[-1], written=True, leased=True,
+                           schemas={"config": config[1]} if config[1] else {})
+    holds(upgraded_floor([one, again]), False, "0044 applied: the identity answered before it raised for once more")
+    rolls = [one, again, *({**again, "generation": generation, "database_identity": f"73/{generation - 2:08d}"}
+                           for generation in (4, 5, 6))]
+    holds(upgraded_floor(rolls, seen=(at_one, "73/00000004")), False,
+          "that run's floor: the repeat, then the raises of the three timelines the set's roll made")
+    holds(upgraded_floor([one, newer, {**newer, "generation": 4}], before=(one, newer), seen=(at_one, at_two)), False,
+          "the last of two identities listed before 0044, raised for once more")
+    # Condition 3, "otherwise it raises": where the floor listed a raise, the
+    # upgrade applied 0044 and the database's identity did not move, a repeat
+    # that is missing is a fault (ruled 2026-12-21).
+    holds(bool(upgraded_floor([one])), True, "0044 applied, the identity as it was, and nothing raised again")
+    holds(arms[-1].unread, False, "judged on what was read")
+    holds(upgraded_floor([one], config=(44, 45)), False, "0044 applied before: nothing raised again, as ruled")
+    holds(upgraded_floor([one], before=()), False, "nothing listed before the upgrade: its first raise alone")
+    holds(upgraded_floor([one], before=(), config=(None, 44)) or arms[-1].unread, False,
+          "nor is anything said of a floor that listed nothing")
+    holds(upgraded_floor([one, newer], seen=(at_one, at_two)), False,
+          "the identity moved: the new one's raise stands in the repeat's place")
+    for what, missing in {"floor": dict(before=None), "schema before": dict(config=(None, 44)),
+                          "schema after": dict(config=(40, None)), "identity": dict(seen=(at_one,))}.items():
+        holds(upgraded_floor([one], **missing), False, f"nothing raised again, the {what} not read: not a fault")
+        holds(what.split()[0] in " ".join(arms[-1].unread), True,
+              f"but said: the {what} was not read ({arms[-1].unread})")
+    for what, faults in {
+        "a second repeat": upgraded_floor([one, again, {**again, "generation": 4}]),
+        "a second repeat, after a timeline's raise": upgraded_floor(
+            [one, again, {**newer, "generation": 4}, {**again, "generation": 5}], seen=(at_one, at_two)),
+        "a repeat of the new timeline's raise": upgraded_floor(
+            [one, again, {**newer, "generation": 4}, {**newer, "generation": 5}], seen=(at_one, at_two)),
+        "a repeat for an identity that is not the last listed before": upgraded_floor(
+            [one, newer, {**again, "generation": 4}], before=(one, newer), seen=(at_one, at_two)),
+        "a repeat that is not the first raise after those listed before": upgraded_floor(
+            [one, newer, {**again, "generation": 4}], seen=(at_one, at_two)),
+        "a repeat where 0044 was applied before": upgraded_floor([one, again], config=(44, 45)),
+        "a repeat where 0044 was applied before, no migration since": upgraded_floor([one, again], config=(44, 44)),
+        "a repeat where 0044 is not applied yet": upgraded_floor([one, again], config=(40, 43)),
+        "a repeat, config's schema not read before": upgraded_floor([one, again], config=(None, 44)),
+        "a repeat, config's schema not read after": upgraded_floor([one, again], config=(40, None)),
+        "a repeat a generation too far": upgraded_floor([one, {**again, "generation": 4}]),
+        "a repeat a generation too far, before a timeline's raise": upgraded_floor(
+            [one, {**again, "generation": 4}, {**newer, "generation": 5}], seen=(at_one, at_two)),
+        "a repeat at the generation it repeats": upgraded_floor([one, {**again, "generation": 2}]),
+        "a repeat under the first identity's cause": upgraded_floor([one, {**again, "cause": FIRST_IDENTITY}]),
+        "a repeat, no floor read before": upgraded_floor([one, again], before=None),
+        "a repeat, nothing listed before": upgraded_floor([one, again], before=()),
+        "a repeat, and an entry held before it changed": upgraded_floor([{**one, "by": "d"}, again]),
+        "the floor above the repeat": upgraded_floor([one, again], floor=4),
+    }.items():
+        holds(bool(faults), True, f"{what} is a fault")
+    # What the floor listed before the upgrade begins what it lists after it,
+    # and the floor is never lower (the review of 2026-12-22, E): a floor
+    # whose raises are gone lists none, and read as one no lease raised.
+    def after_it(data, before=None, leased_start=False):
+        """An arm's faults after an upgrade over the floor `before` (None:
+        the one raise listed; "" not read), `data` the floor's now."""
+        kept = FloorHeld()
+        kept.found("no answer" if before == "" else json.dumps({**kept_floor, "data": before or leased}), {"config": 44})
+        kept.saw(at_one)
+        arms.append(kept)
+        return kept.faults(json.dumps({**kept_floor, "data": data}), "trial", at_one, written=True, leased=leased_start,
+                           schemas={"config": 44})
+    bare = {key: value for key, value in leased.items() if key != "raises"}
+    for what, data in {"the raises gone": bare, "the raises emptied": {**leased, "raises": "[]"},
+                       "a raise listed before changed": {**leased, "raises": json.dumps([{**one, "by": "d"}])},
+                       "the raises not reading": {**leased, "raises": "{"},
+                       "the floor lowered": {**leased, "floor": "1"}}.items():
+        holds(bool(after_it(data)), True, f"after an upgrade, {what}: a fault")
+    holds(after_it(leased), False, "after an upgrade that raised nothing, the floor as it was")
+    holds(after_it({**bare, "floor": "1"}, before={**bare, "floor": "1"}), False, "a floor that listed none before lists none")
+    holds(after_it(bare, before=""), False, "the floor before the upgrade not read: not a fault")
+    holds("no answer" in getattr(arms[-1], "unheld", ""), True, f"but said ({getattr(arms[-1], 'unheld', '')})")
+    holds(after_it(leased, before={**leased, "raises": "{"}), False, "the raises before the upgrade not reading: not a fault")
+    # What `carried_on` passes over is said (the second review, 10).
+    for floor in ("", "two"):
+        holds(after_it(leased, before={**leased, "floor": floor}), False, "the floor before the upgrade no number: not a fault")
+        holds(f"the floor before the upgrade is {floor or 'none'}, no number" in arms[-1].unheld, True,
+              f"but said ({arms[-1].unheld})")
+    many = [{**one, "generation": generation, "database_identity": f"73/{generation:08d}"} for generation in range(2, 66)]
+    full = {**leased, "floor": "65", "raises": json.dumps(many)}
+    after_it({**full, "floor": "66", "raises": json.dumps([*many[1:], {**many[-1], "generation": 66}])}, before=full)
+    holds("64 raises before the upgrade, the most it keeps" in arms[-1].unheld, True,
+          f"a floor that lists all it keeps drops its oldest: said, not judged ({arms[-1].unheld})")
+    after_it(leased, before={**leased, "raises": "{"})
+    holds("do not read" in arms[-1].unheld, True, f"but said ({arms[-1].unheld})")
+    for what, text, name in (("the cluster's", harness, "arm"), ("the failover harness's", failover, "UPGRADE_FLOOR")):
+        holds(f"if written and {name}.unheld:" in text, True, f"{what} arm says so")
+    kept = FloorHeld()
+    kept.found(json.dumps({**kept_floor, "data": leased}), {"config": 40})
+    kept.faults(json.dumps({**kept_floor, "data": twice}), "trial", at_one, written=True, leased=True,
+                schemas={"config": 44})
+    holds(kept.faults(json.dumps({**kept_floor, "data": twice}), "trial", at_one, leased=True), False,
+          "the second upgrade, on the identity the record names now, raises nothing")
+    holds(bool(kept.faults(json.dumps({**kept_floor, "data": {**twice, "floor": "4", "raises": json.dumps(
+        [one, again, {**again, "generation": 4}])}}), "trial", at_one, leased=True, schemas={"config": 44})), True,
+          "nor may it: the repeat is the first upgrade's alone")
+    # Every upgrade arm reads the floor and config's schema before its
+    # upgrade, and the schema again where it holds the floor after it.
+    for what, text, found, upgrade in (
+            ("the cluster's", harness, "floor_found(schemas)\n", "        upgraded(s)\n"),
+            ("host paths'", harness, "floor_found(schemas, namespace, full, asked)\n",
+             'up = helm("upgrade", release, CHART, "--reset-then-reuse-values"'),
+            ("the failover harness's", failover, "UPGRADE_FLOOR.found(rollout.floor_asked(NAMESPACE, FULL), "
+             "schemas)\n", '    began = time.time()\n    repository, _, tag = IMAGE.rpartition(":")')):
+        holds(0 <= text.find(found) < text.find(upgrade, text.find(found)) < text.find(found) + 1500, True,
+              f"{what} arm reads the floor before its upgrade")
+    holds("schemas_now(ask) if written else None)" in harness and "schemas=schemas_now() if written else None)"
+          in failover, True, "and the stores' schemas again as it holds the floor after it")
     # Which stores an upgrade moved, from each store's schema version read
     # before and after it (SCHEMAS_SQL's answer, `store|version` a line).
     holds("= 'schema_migration' then 'street'" in SCHEMAS_SQL and "or c.relname = 'schema_migration'" in SCHEMAS_SQL,

@@ -25,6 +25,8 @@ impl Writes for Hook {
     }
 
     fn open(&mut self, application_name: &str) -> u64 {
+        // A database of its own each time: its changes read from the start.
+        self.seen = 0;
         let (url, _store) = isolated("lake-suite");
         let writer =
             PostgresStore::connect(&conformance::named(&url, application_name), 1).unwrap();
@@ -62,6 +64,36 @@ impl Writes for Hook {
             .unwrap()
             .take_over(&meridian_changes::TookOver::unnamed("the shared suite"))
             .unwrap()
+    }
+
+    fn writer_takes(&mut self, token: meridian_changes::token::Token) -> Result<u64, String> {
+        self.writer
+            .as_ref()
+            .expect("the writer is opened first")
+            .take_over(&conformance::seated(token))
+            .map_err(|refused| refused.to_string())
+    }
+
+    fn another_takes(&mut self, token: meridian_changes::token::Token) -> Result<u64, String> {
+        let url = self.url.as_ref().expect("the writer is opened first");
+        PostgresStore::connect(url, 1)
+            .unwrap()
+            .take_over(&conformance::seated(token))
+            .map_err(|refused| refused.to_string())
+    }
+
+    fn heads_to(&mut self, token: meridian_changes::token::Token) {
+        let url = self.url.as_ref().expect("the writer is opened first");
+        postgres::Client::connect(url, postgres::NoTls)
+            .unwrap()
+            .batch_execute(&format!(
+                "UPDATE lake_change_head SET generation = {g}, epoch = {e};
+                 UPDATE lake_partition SET generation = {g}, epoch = {e} WHERE state = 'open';
+                 UPDATE lake_writer_group SET generation = {g}, epoch = {e}",
+                g = token.generation,
+                e = token.epoch
+            ))
+            .unwrap();
     }
 
     fn changes(&mut self) -> Vec<(u64, i64)> {

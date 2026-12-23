@@ -193,11 +193,17 @@ spec:
             # The partitions whose head rows it makes (step 3d).
             - name: MERIDIAN_BOR_PARTITIONS
               value: {{ include "meridian-runtime.borPartitions" $ | quote }}
-            {{- if eq (int (include "meridian-runtime.storeDatabases" (dict "top" $ "component" "bor" "values" $.Values.bor))) 1 }}
+            {{- $databases := int (include "meridian-runtime.storeDatabases" (dict "top" $ "component" "bor" "values" $.Values.bor)) }}
+            {{- if eq $databases 1 }}
             # The store's last container: it checks the seats' seed once
             # every database has seeded (M2 2.5).
             - name: MERIDIAN_SEED_CHECK
               value: "true"
+            {{- else }}
+            # Its databases, of which this is database 0: an item no one has
+            # written is seeded by its group's own (M2 2.5).
+            - name: MERIDIAN_BOR_DATABASES
+              value: {{ $databases | quote }}
             {{- end }}
             {{- with (include "meridian-runtime.controlDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_BOR_DATABASE_URL
@@ -240,11 +246,17 @@ spec:
             - name: MERIDIAN_WRITER_GROUPS
               value: {{ include "meridian-runtime.writerGroups" (dict "top" $ "component" "lake" "values" $.Values.lake) | quote }}
             {{- end }}
-            {{- if eq (int (include "meridian-runtime.storeDatabases" (dict "top" $ "component" "lake" "values" $.Values.lake))) 1 }}
+            {{- $databases := int (include "meridian-runtime.storeDatabases" (dict "top" $ "component" "lake" "values" $.Values.lake)) }}
+            {{- if eq $databases 1 }}
             # The store's last container: it checks the seats' seed once
             # every database has seeded (M2 2.5).
             - name: MERIDIAN_SEED_CHECK
               value: "true"
+            {{- else }}
+            # Its databases, of which this is database 0: an item no one has
+            # written is seeded by its group's own (M2 2.5).
+            - name: MERIDIAN_LAKE_DATABASES
+              value: {{ $databases | quote }}
             {{- end }}
             {{- with (include "meridian-runtime.controlDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_LAKE_DATABASE_URL
@@ -316,6 +328,12 @@ spec:
             - name: MERIDIAN_SEED_CHECK
               value: "true"
             {{- end }}
+            # The database it applies, of the store's: its items are seeded
+            # with the database their heads are found in (M2 2.5).
+            - name: MERIDIAN_{{ upper $component }}_DATABASES
+              value: {{ $count | quote }}
+            - name: MERIDIAN_SEED_DATABASE
+              value: {{ $d | quote }}
             {{- with (include "meridian-runtime.controlDatabaseEnv" $) }}{{ . | nindent 12 }}{{- end }}
             - name: MERIDIAN_{{ upper $component }}_DATABASE_URL
               valueFrom:

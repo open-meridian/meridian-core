@@ -284,6 +284,16 @@ pub fn wait_until<T>(what: &str, attempt: impl FnMut() -> Result<T, Wait>) -> Re
     wait_within(what, None, WAIT_AGAIN_AFTER, attempt)
 }
 
+/// [`wait_until`], unless `told` -- to stop ([`stopping`]) -- says so
+/// first: none then. For a wait inside the runtime, off its threads.
+pub fn wait_until_unless<T>(
+    what: &str,
+    told: &tokio::sync::watch::Receiver<bool>,
+    attempt: impl FnMut() -> Result<T, Wait>,
+) -> Result<Option<T>, String> {
+    wait_within_unless(what, None, WAIT_AGAIN_AFTER, Some(told), attempt)
+}
+
 /// [`wait_until`], giving up once `at_most` has passed, when there is a
 /// limit. Waiting and looking again are parameters so the tests below need
 /// not sleep for real.

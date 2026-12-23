@@ -902,7 +902,9 @@ fn a_record_without_its_generation_row_is_an_error_by_name() {
 // the read a taker makes first and after a take not known.
 
 /// `ownership_seed_seat(store, writer_groups, writer_group, epoch)`: the seat's
-/// epoch after.
+/// epoch after. Seeded, the store's seed has passed, as a store's one
+/// migrate container passes it (`ownership_pass_seed`; M2 2.5 rule 2): the
+/// takes these tests make are of a store seeded whole.
 pub(super) fn seed(
     client: &mut postgres::Client,
     store: &str,
@@ -915,7 +917,10 @@ pub(super) fn seed(
             "SELECT ownership_seed_seat($1, $2, $3, $4)",
             &[&store, &writer_groups, &writer_group, &epoch],
         )
-        .map(|row| row.get(0))
+        .and_then(|row| {
+            client.query_one("SELECT ownership_pass_seed($1)", &[&store])?;
+            Ok(row.get(0))
+        })
         .map_err(|failed| {
             failed
                 .as_db_error()
@@ -975,6 +980,8 @@ pub(super) fn seat_now(
 }
 
 /// The change rows after `after`: what, was, became, cause.
+/// The change rows after `after`, but a store's seed passing, which
+/// [`seed`] records once beside the seat's own rows (M2 2.5 rule 2).
 fn changes_after(
     client: &mut postgres::Client,
     after: i64,
@@ -982,7 +989,7 @@ fn changes_after(
     client
         .query(
             "SELECT what, was, became, cause FROM ownership_change WHERE sequence > $1
-              ORDER BY sequence",
+                AND what NOT LIKE 'seed:%' ORDER BY sequence",
             &[&after],
         )
         .unwrap()
@@ -1093,10 +1100,14 @@ fn a_take_at_another_count_than_the_records_is_refused_by_name() {
     assert!(take(&mut client, "lake", 0, 2, (None, 0), "lake-a_1").is_ok());
 }
 
-/// M2 2.5: the seed only ever raises. It keeps a seat's holder, takes the
-/// greater of the seat's epoch and the one given, moves the sequence past
-/// the one given, and writes a change row only where it changed something;
-/// a count seeded again at another value numbers the shape again.
+/// M2 2.5: the seed only ever raises, and only a seat that names no
+/// holder: that seat takes the greater of its epoch and the one given. A
+/// seat that names a holder keeps its holder and the epoch its holder's
+/// take minted (3.2), whatever is given. Either way the sequence moves past
+/// the one given, and a change row is written only where something
+/// changed; a count seeded again at another value numbers the shape again.
+/// Before (DL 2026-12-22), this test held the seed to raising a held
+/// seat's epoch: the fault of PR CI 51223450425's ha part 2, rebalance.
 #[test]
 fn the_seed_only_raises_keeps_holders_and_moves_the_sequence_past_every_head() {
     let (url, _store) = store_at("own_seed");
@@ -1135,13 +1146,31 @@ fn the_seed_only_raises_keeps_holders_and_moves_the_sequence_past_every_head() {
         vec![],
         "a seed that changed nothing writes nothing"
     );
-    assert_eq!(seed(&mut client, "bor", 1, 0, 100), Ok(100));
     assert_eq!(
-        seat_now(&mut client, "bor", 0).0.as_deref(),
-        Some("bor-a_1"),
-        "the holder kept"
+        seed(&mut client, "bor", 1, 0, 100),
+        Ok(taken),
+        "a held seat keeps the epoch its holder's take minted"
     );
-    let (_, after) = take(&mut client, "bor", 0, 1, (Some("bor-a_1"), 100), "bor-b_2").unwrap();
+    let held = seat_now(&mut client, "bor", 0);
+    assert_eq!(
+        (held.0.as_deref(), held.1),
+        (Some("bor-a_1"), taken),
+        "the holder and its epoch kept"
+    );
+    assert_eq!(
+        changes_after(&mut client, before),
+        vec![],
+        "a seed over a held seat writes no change row of it"
+    );
+    let (_, after) = take(
+        &mut client,
+        "bor",
+        0,
+        1,
+        (Some("bor-a_1"), taken),
+        "bor-b_2",
+    )
+    .unwrap();
     assert!(
         after > 100,
         "a re-run seed moves the sequence again: {after}"
@@ -1225,6 +1254,7 @@ fn a_members_take_answers_the_records_token_and_a_take_again_is_its_holders_only
     let (url, _store) = store_at("own_seat_take");
     let open = || -> Result<postgres::Client, String> { Ok(client(&url)) };
     seed(&mut client(&url), &bor(0), 4).expect("seeded");
+    meridian_changes::seat::pass_seed(&mut client(&url), "bor").unwrap();
     let won = take(&open, &bor(0), "bor-a_1", "the writer's lease lapsed").expect("taken");
     assert_eq!(won.generation, 1);
     assert!(won.epoch > 4, "past the seeded epoch: {won:?}");
@@ -1271,6 +1301,7 @@ fn a_take_whose_outcome_is_not_known_is_read_back() {
     use meridian_changes::seat::{call, landed, now, seed, Take};
     let (url, _store) = store_at("own_seat_lost");
     seed(&mut client(&url), &bor(0), 0).unwrap();
+    meridian_changes::seat::pass_seed(&mut client(&url), "bor").unwrap();
     let mut lost = client(&url);
     let read = now(&mut lost, &bor(0)).unwrap();
     let sent_on = session(&mut lost).unwrap();

@@ -20,6 +20,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use postgres::{Client, NoTls};
 
+use crate::token::Token;
 use crate::{captured, transaction, FENCED};
 
 /// The store hook: a store's own writes, as the suite runs them. Each
@@ -51,6 +52,43 @@ pub trait Writes {
     /// The changes committed in the partitions the writes go to since this
     /// was last asked: each one's epoch and time.
     fn changes(&mut self) -> Vec<(u64, i64)>;
+
+    /// The writer opened takes the store over itself, presenting `token`
+    /// as the record's answer for its seat (M2 4.1 step 2): its heads
+    /// raised to it, none minted. The epoch, or the store's refusal said.
+    fn writer_takes(&mut self, token: Token) -> Result<u64, String>;
+
+    /// Another store on the same database takes it over presenting
+    /// `token`. The epoch, or the store's refusal said.
+    fn another_takes(&mut self, token: Token) -> Result<u64, String>;
+
+    /// Every head the writes go to set to `token`, below the writer's: what
+    /// a head the takeover did not reach holds (M2 3.3, higher).
+    fn heads_to(&mut self, token: Token);
+}
+
+/// A takeover presenting `token` as the record's answer for its seat: what
+/// a hook's [`Writes::writer_takes`] and [`Writes::another_takes`] hand
+/// their store.
+pub fn seated(token: Token) -> crate::TookOver {
+    crate::TookOver {
+        token: Some(token),
+        ..crate::TookOver::unnamed("the shared suite")
+    }
+}
+
+/// A captured store's heads set to `token` ([`Writes::heads_to`]).
+pub fn captured_heads_to(url: &str, spec: &captured::Spec, token: Token) {
+    Client::connect(url, NoTls)
+        .expect("conformance: the store's database is reached")
+        .execute(
+            &format!("UPDATE {} SET generation = $1, epoch = $2", spec.head),
+            &[
+                &i32::try_from(token.generation).unwrap_or(i32::MAX),
+                &i64::try_from(token.epoch).unwrap_or(i64::MAX),
+            ],
+        )
+        .expect("conformance: the store's heads are set");
 }
 
 /// `url` reached under `application_name`, beside whatever it names.
@@ -95,6 +133,7 @@ pub fn suite(url: &str, captured: Option<&captured::Spec>, store: &mut dyn Write
         a_writers_names_last_its_transaction_only(&mut client, spec);
     }
     the_stores_own_writes_name_their_writer_and_are_fenced(&mut client, store);
+    the_records_tokens_compare_lower_equal_higher_and_by_generation(store);
     the_idle_check_sees_a_named_connection_in_a_transaction(&mut client, url);
 }
 
@@ -193,6 +232,93 @@ fn the_stores_own_writes_name_their_writer_and_are_fenced(
             not_idle(client, &application),
             0,
             "conformance (rule 2): {name}, refused, left its writer's connection in a transaction"
+        );
+    }
+}
+
+/// T17 (M2 3.3): the store compares the token its writer holds with its
+/// heads', generation then epoch, under the record's tokens. The writer's
+/// own take at the record's token raises its heads (equal: each write
+/// passes under it); heads below the writer's token, which its take did not
+/// reach, are raised by the write, which passes (higher); a take below
+/// what the heads hold is refused, fenced, nothing written (lower); and a
+/// take at a later generation, its epoch below every one before, fences the
+/// writer, whose writes are refused and keep nothing (an old generation).
+fn the_records_tokens_compare_lower_equal_higher_and_by_generation(store: &mut dyn Writes) {
+    let names = store.names();
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let opened = OPENED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let epoch = store.open(&format!(
+        "conformance-tokens-{}-{opened}",
+        std::process::id()
+    ));
+    let seat = Token {
+        generation: 1,
+        epoch: epoch + 20,
+    };
+    assert_eq!(
+        store.writer_takes(seat),
+        Ok(seat.epoch),
+        "conformance (T17): the writer's take at the record's token {seat:?}"
+    );
+    store.changes();
+    let each_passes_under = |store: &mut dyn Writes,
+                             case: &str,
+                             before: &dyn Fn(&mut dyn Writes)| {
+        for name in &names {
+            before(store);
+            if let Err(refused) = store.write(name) {
+                panic!("conformance (T17, {case}): {name} by the writer was refused: {refused}");
+            }
+            let made = store.changes();
+            assert!(
+                !made.is_empty() && made.iter().all(|&(at, _)| at == seat.epoch),
+                "conformance (T17, {case}): {name} committed changes not under the writer's token {seat:?}: {made:?}"
+            );
+        }
+    };
+    each_passes_under(store, "equal", &|_| {});
+    let below = Token {
+        generation: seat.generation,
+        epoch: seat.epoch - 10,
+    };
+    each_passes_under(store, "higher", &|store| store.heads_to(below));
+    let lower = Token {
+        generation: seat.generation,
+        epoch: seat.epoch - 5,
+    };
+    match store.another_takes(lower) {
+        Ok(raised) => panic!("conformance (T17, lower): a take at {lower:?} below the heads' was answered {raised}"),
+        Err(refused) => assert!(
+            refused.contains(FENCED),
+            "conformance (T17, lower): a take below the heads' was refused, but not fenced: {refused}"
+        ),
+    }
+    each_passes_under(store, "after a take refused", &|_| {});
+    let later = Token {
+        generation: seat.generation + 1,
+        epoch: 1,
+    };
+    assert_eq!(
+        store.another_takes(later),
+        Ok(later.epoch),
+        "conformance (T17): a take at a later generation, its epoch below every one before"
+    );
+    store.changes();
+    for name in &names {
+        match store.write(name) {
+            Ok(()) => panic!(
+                "conformance (T17, an old generation): {name} by a writer at {seat:?} was kept under {later:?}"
+            ),
+            Err(refused) => assert!(
+                refused.contains(FENCED),
+                "conformance (T17, an old generation): {name} was refused, but not fenced: {refused}"
+            ),
+        }
+        let made = store.changes();
+        assert!(
+            made.is_empty(),
+            "conformance (T17, an old generation): {name} kept changes: {made:?}"
         );
     }
 }

@@ -6,6 +6,11 @@
 
 use super::*;
 
+mod held;
+mod named;
+mod opened;
+mod reopen;
+
 /// Where a range stands in one database, as a move reads it: its head, the
 /// last row of its own this database holds (its sequence, digest and
 /// recording time), the group its row names and its epoch.
@@ -15,6 +20,8 @@ pub struct RangeTip {
     pub epoch: u64,
     pub writer_group: Option<u32>,
     pub closed: bool,
+    /// Let go by a move (M2 3.3): nothing commits under it.
+    pub let_go: bool,
     pub held: u64,
     pub held_digest: Vec<u8>,
     pub held_at_ns: i64,
@@ -38,6 +45,15 @@ pub struct SwitchTimes {
     pub let_go: std::time::Duration,
     /// From the row taken to the switch's answer: the hold.
     pub held: std::time::Duration,
+}
+
+/// The ownership record's switch of a move (M2 4.2 step 4), as the mover
+/// asks it: the item's new token, or why not. `named`, where the record
+/// names the target's group and database already: the token its row holds,
+/// which `switch` answers with nothing changed there.
+pub struct Switching<'a> {
+    pub switch: &'a (dyn Fn() -> std::result::Result<meridian_changes::token::Token, String> + 'a),
+    pub named: Option<meridian_changes::token::Token>,
 }
 
 /// How a range's switch ended (section 6.8).
@@ -91,7 +107,7 @@ const STANDING_CHECKOUT: std::time::Duration = std::time::Duration::from_secs(1)
 fn range_tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<RangeTip>> {
     let Some(row) = client
         .query_opt(
-            "SELECT head, epoch, writer_group, closed_at FROM lake_partition WHERE dataset = $1",
+            "SELECT head, epoch, writer_group, closed_at, state FROM lake_partition WHERE dataset = $1",
             &[&partition],
         )
         .map_err(unavailable)?
@@ -104,6 +120,7 @@ fn range_tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Opti
         epoch: row.get::<_, i64>(1) as u64,
         writer_group: row.get::<_, Option<i32>>(2).map(|group| group as u32),
         closed: row.get::<_, Option<i64>>(3).is_some(),
+        let_go: row.get::<_, &str>(4) == meridian_changes::moves::LET_GO,
         held,
         held_digest,
         held_at_ns,
@@ -265,14 +282,14 @@ impl PostgresStore {
     }
 
     /// `dataset`'s rows here, its own and each range's: its head, and
-    /// whether it is written (not a move's pointer).
+    /// whether it is written (not let go by a move).
     pub fn rows_of(&self, dataset: &str) -> Result<Vec<(String, u64, bool)>> {
         Ok(self
             .conn()?
             .query(
-                "SELECT dataset, head, epoch <> $2 FROM lake_partition
+                "SELECT dataset, head, state = 'open' FROM lake_partition
                   WHERE dataset = $1 OR starts_with(dataset, $1 || '/')",
-                &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
+                &[&dataset],
             )
             .map_err(unavailable)?
             .iter()
@@ -300,10 +317,10 @@ impl PostgresStore {
         };
         Ok(conn
             .query(
-                "SELECT dataset, head, epoch <> $2, writer_group, closed_at IS NOT NULL
+                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL
                    FROM lake_partition
                   WHERE dataset = $1 OR starts_with(dataset, $1 || '/')",
-                &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
+                &[&dataset],
             )
             .map_err(unavailable)?
             .iter()
@@ -312,7 +329,7 @@ impl PostgresStore {
             .collect())
     }
 
-    /// A row of `lake_partition` read as `dataset, head, epoch <> pointer,
+    /// A row of `lake_partition` read as `dataset, head, state = 'open',
     /// writer_group, closed_at IS NOT NULL`, with whether it is answered
     /// here by the row alone ([`Standing`]).
     pub(super) fn standing_from(&self, row: &postgres::Row) -> Standing {
@@ -342,22 +359,22 @@ impl PostgresStore {
         Ok(self
             .conn()?
             .query_opt(
-                "SELECT 1 FROM lake_partition WHERE writer_group = $1 AND epoch = $2 LIMIT 1",
-                &[&(group as i32), &meridian_changes::moves::POINTER_EPOCH],
+                "SELECT 1 FROM lake_partition WHERE writer_group = $1 AND state = 'let-go' LIMIT 1",
+                &[&(group as i32)],
             )
             .map_err(unavailable)?
             .is_some())
     }
 
     /// Every range's row here: its group as named, its head, and whether
-    /// it is written (not a move's pointer).
+    /// it is written (not let go by a move).
     #[allow(clippy::type_complexity)]
     pub fn owner_rows(&self) -> Result<Vec<(String, Option<u32>, u64, bool)>> {
         Ok(self
             .conn()?
             .query(
-                "SELECT dataset, writer_group, head, epoch <> $1 FROM lake_partition",
-                &[&meridian_changes::moves::POINTER_EPOCH],
+                "SELECT dataset, writer_group, head, state = 'open' FROM lake_partition",
+                &[],
             )
             .map_err(unavailable)?
             .iter()
@@ -372,40 +389,6 @@ impl PostgresStore {
             .collect())
     }
 
-    /// Each range whose `writer_group` is NULL given its dataset's
-    /// rendezvous owner at the lake's count (step 3d; ruled 2026-11-14):
-    /// what the control partition's group does at its start, so a later
-    /// change of the count moves nothing until a move moves it. Says how
-    /// many.
-    pub fn pin_owners(&self) -> Result<u64> {
-        let mut conn = self.conn()?;
-        let unnamed: Vec<String> = conn
-            .query(
-                "SELECT dataset FROM lake_partition WHERE writer_group IS NULL",
-                &[],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        let mut pinned = 0;
-        for partition in unnamed {
-            let group = meridian_changes::groups::owner(
-                crate::range::dataset_of(&partition),
-                self.groups.count(),
-            ) as i32;
-            pinned += conn
-                .execute(
-                    "UPDATE lake_partition SET writer_group = $2
-                      WHERE dataset = $1 AND writer_group IS NULL",
-                    &[&partition, &group],
-                )
-                .map_err(unavailable)?;
-        }
-        self.read_owners()?;
-        Ok(pinned)
-    }
-
     /// A move's switch of range `partition`, held by this database, to
     /// writer group `target` in `to`'s (step 3d; section 6.8, step 4), its
     /// target warmed up to `warmed`: under the range's row, so the source's
@@ -414,10 +397,9 @@ impl PostgresStore {
     /// close at its head N; the digests at N taken again on each side and
     /// compared (the review's C9). Within one database, the row named the
     /// target's at its group's epoch. Across two, never two owners (C3): the
-    /// target's row first made a pointer to the target
-    /// ([`meridian_changes::moves::POINTER_EPOCH`], under which nothing
-    /// commits), then the source lets go -- its row a pointer to the target
-    /// -- and is committed; only then is the target's row opened at N under
+    /// target's row first let go naming the target (its state `let-go`,
+    /// under which nothing commits), then the source lets go -- its row let
+    /// go naming the target -- and is committed; only then is the target's row opened at N under
     /// its group's epoch, its write-ahead position taken back to the
     /// source's in the same transaction (C4). A failure between leaves the
     /// source's pointer, the durable intent the control group's sweep
@@ -435,11 +417,15 @@ impl PostgresStore {
         differ: bool,
         warmed: u64,
     ) -> Result<Switched> {
-        self.switch_range_timed(to, partition, target, bound, differ, warmed)
+        self.switch_range_timed(to, partition, target, bound, differ, warmed, None)
             .map(|(switched, _)| switched)
     }
 
     /// [`Self::switch_range`], and how long each part of it took.
+    /// `switching`, where given, is the ownership record's switch (M2 4.2):
+    /// the source lets go at N first, in either database's case, and the
+    /// target opens at N under the token the switch answers, once it has.
+    #[allow(clippy::too_many_arguments)]
     pub fn switch_range_timed(
         &self,
         to: &PostgresStore,
@@ -448,6 +434,7 @@ impl PostgresStore {
         bound: std::time::Duration,
         differ: bool,
         warmed: u64,
+        switching: Option<&Switching<'_>>,
     ) -> Result<(Switched, SwitchTimes)> {
         let mut times = SwitchTimes::default();
         let mut locked = None;
@@ -458,6 +445,7 @@ impl PostgresStore {
             bound,
             differ,
             warmed,
+            switching,
             &mut times,
             &mut locked,
         );
@@ -492,6 +480,7 @@ impl PostgresStore {
         bound: std::time::Duration,
         differ: bool,
         warmed: u64,
+        switching: Option<&Switching<'_>>,
         times: &mut SwitchTimes,
         locked: &mut Option<(std::time::Instant, Option<std::time::Instant>)>,
     ) -> Result<Switched> {
@@ -558,6 +547,18 @@ impl PostgresStore {
         }
         times.waited = asked.elapsed();
         *locked = Some((std::time::Instant::now(), None));
+        // Named in the record already: the row the open is made over
+        // against the named token, before anything is let go. Here, under
+        // its lock; in another database, read with no lock of its own held
+        // with this one, so a raise between this read and the open is still
+        // refused by the open, as fenced, its source let go.
+        if let Some(token) = switching.and_then(|switch| switch.named) {
+            let d = to.database_number();
+            match same {
+                true => named::guard(&mut tx, partition, d, target, token)?,
+                false => named::guard(&mut *to.conn()?, partition, d, target, token)?,
+            }
+        }
         let source = range_tip_of(&mut tx, partition)?.unwrap_or_default();
         let closing = source.head;
         let from = source.writer_group.unwrap_or_else(|| {
@@ -592,6 +593,38 @@ impl PostgresStore {
                     target: target_digest,
                     at_ns: meridian_changes::now_ns(),
                 });
+            }
+            if let Some(switch) = switching {
+                // Through the record: let go at N here first (4.2 step 2);
+                // the record's switch, then the open under its token.
+                let let_go = tx
+                    .execute(
+                        "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1",
+                        &[&partition],
+                    )
+                    .and_then(|_| tx.commit());
+                match let_go {
+                    Ok(()) => {}
+                    Err(failed) if timed_out(&failed) => return Ok(Switched::TimedOut),
+                    Err(failed) => return Err(unavailable(failed)),
+                }
+                // Let go: unserved until it opens (M2 4.2 step 5).
+                self.hold_moving(partition);
+                // A mover stopped here leaves the record `moving` and the
+                // range let go, finished from the record (M2 4.2, Crashes):
+                // a test stops it here.
+                meridian_changes::moves::points::reached("lake.switch.let-go", partition)
+                    .map_err(StoreError::Unavailable)?;
+                let token = (switch.switch)().map_err(StoreError::Unavailable)?;
+                self.groups.assign(partition, Some(target));
+                let taken_back = ours_key
+                    .as_deref()
+                    .zip(identity)
+                    .filter(|_| from != target)
+                    .map(|(key, identity)| (key, at, identity));
+                let epoch =
+                    self.open_under(self, partition, closing, target, taken_back, Some(token))?;
+                return Ok(Switched::Moved { closing, epoch });
             }
             let epoch = group_epoch(&mut tx, target)?;
             // In `ha`, the target takes the range's rows from the source's
@@ -667,9 +700,7 @@ impl PostgresStore {
         // owed (the review's C3 and C4). Its own source's, where this source
         // is a pointer already, the open owed.
         let kept = match ours_key.as_deref() {
-            Some(ours_key) if source.epoch == meridian_changes::moves::POINTER => {
-                stream_position(&mut tx, ours_key)?
-            }
+            Some(ours_key) if source.let_go => stream_position(&mut tx, ours_key)?,
             _ => None,
         };
         let keep = if from != target { at } else { None };
@@ -700,19 +731,16 @@ impl PostgresStore {
             }
             .map_err(unavailable)?;
             tx.execute(
-                "UPDATE lake_partition SET writer_group = $2, epoch = $3 WHERE dataset = $1",
-                &[
-                    &partition,
-                    &(target as i32),
-                    &meridian_changes::moves::POINTER_EPOCH,
-                ],
+                "UPDATE lake_partition SET writer_group = $2, state = 'let-go' WHERE dataset = $1",
+                &[&partition, &(target as i32)],
             )
             .map_err(unavailable)?;
             Ok(())
         };
-        if from == target {
+        if from == target && switching.is_none() {
             // The same group, home: the target opened first; the source a
-            // pointer after, so a write routed there goes home.
+            // pointer after, so a write routed there goes home. Through the
+            // record, as another group's: let go first (4.2 step 2).
             let epoch = to.open_moved_in(
                 self,
                 partition,
@@ -746,9 +774,9 @@ impl PostgresStore {
         if let Err((timed_out, failed)) = committed {
             // Committed, its answer lost, or not: as the source's row says
             // now (the review's A1), never undone on the target's side.
-            let let_go = self.range_tip(partition)?.is_some_and(|tip| {
-                tip.writer_group == Some(target) && tip.epoch == meridian_changes::moves::POINTER
-            });
+            let let_go = self
+                .range_tip(partition)?
+                .is_some_and(|tip| tip.writer_group == Some(target) && tip.let_go);
             if !let_go {
                 // The target's pointer named the source again, so its
                 // database never answers the range.
@@ -760,6 +788,19 @@ impl PostgresStore {
                 };
             }
         }
+        // Let go through the record: unserved on either side until it opens
+        // (M2 4.2 step 5).
+        if switching.is_some() {
+            self.hold_moving(partition);
+            to.hold_moving(partition);
+        }
+        // Through the record: its switch before the target opens, and the
+        // open under the token it answers (4.2 steps 4-5).
+        let token = match switching {
+            Some(switch) => Some((switch.switch)().map_err(StoreError::Unavailable)?),
+            None => None,
+        };
+        let epoch = token.map_or(epoch, |token| token.epoch);
         self.groups.assign(partition, Some(target));
         if let Err(failed) =
             meridian_changes::moves::points::reached("lake.switch.between", partition)
@@ -771,14 +812,27 @@ impl PostgresStore {
             );
             return Ok(Switched::LetGo { closing, epoch });
         }
-        let taken_back = ours_key
-            .as_deref()
-            .zip(identity)
-            .map(|(key, identity)| (key, at, identity));
-        match to.open_moved_in(self, partition, closing, target, taken_back) {
+        // Home through the record, its group the same: taken back where its
+        // pointer's own source stood, as the open-first path above takes it.
+        let taken_back = if from == target {
+            ours_key
+                .as_deref()
+                .zip(kept)
+                .zip(identity)
+                .map(|((key, kept), identity)| (key, Some(kept), identity))
+        } else {
+            ours_key
+                .as_deref()
+                .zip(identity)
+                .map(|(key, identity)| (key, at, identity))
+        };
+        match to.open_under(self, partition, closing, target, taken_back, token) {
             Ok(epoch) => {
-                // Taken back: the point kept beside the pointer let go.
-                if let (Some(_), Some(ours_key)) = (at, ours_key.as_deref()) {
+                self.serve([partition]);
+                // Taken back: the point kept beside the pointer let go --
+                // another group's only: home, the key is the group's own
+                // place in this database, which `let_go` kept or let go.
+                if let (Some(_), Some(ours_key), true) = (at, ours_key.as_deref(), from != target) {
                     if let Err(failed) = self.conn().and_then(|mut conn| {
                         conn.execute(
                             "DELETE FROM lake_write_ahead WHERE stream = $1",
@@ -1247,10 +1301,25 @@ impl PostgresStore {
         target: u32,
         taken_back: Option<(&str, Option<WriteAheadPosition>, i64)>,
     ) -> Result<u64> {
-        self.moved_in(from, partition, closing, target, None, taken_back)
+        self.open_under(from, partition, closing, target, taken_back, None)
     }
 
-    /// Range `partition`'s row here a pointer to writer group `group` at
+    /// [`Self::open_moved_in`], under `token` where given -- the ownership
+    /// record's for the range after its switch (M2 4.2 step 5) -- else the
+    /// target group's own here.
+    pub fn open_under(
+        &self,
+        from: &PostgresStore,
+        partition: &str,
+        closing: u64,
+        target: u32,
+        taken_back: Option<(&str, Option<WriteAheadPosition>, i64)>,
+        token: Option<meridian_changes::token::Token>,
+    ) -> Result<u64> {
+        self.moved_in(from, partition, closing, target, false, taken_back, token)
+    }
+
+    /// Range `partition`'s row here let go, naming writer group `group`, at
     /// `closing`, as `from`'s database holds it otherwise: nothing commits
     /// under it, and a write that finds it waits (the review's C3).
     pub fn point_moved_in(
@@ -1260,25 +1329,20 @@ impl PostgresStore {
         closing: u64,
         group: u32,
     ) -> Result<()> {
-        self.moved_in(
-            from,
-            partition,
-            closing,
-            group,
-            Some(meridian_changes::moves::POINTER_EPOCH),
-            None,
-        )?;
+        self.moved_in(from, partition, closing, group, true, None, None)?;
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn moved_in(
         &self,
         from: &PostgresStore,
         partition: &str,
         closing: u64,
         group: u32,
-        epoch: Option<i64>,
+        let_go: bool,
         taken_back: Option<(&str, Option<WriteAheadPosition>, i64)>,
+        token: Option<meridian_changes::token::Token>,
     ) -> Result<u64> {
         use std::io::{Read, Write};
         let mut row = Vec::new();
@@ -1303,25 +1367,56 @@ impl PostgresStore {
             .write_all(&row)
             .map_err(|failed| StoreError::Unavailable(failed.to_string()))?;
         writer.finish().map_err(unavailable)?;
-        // A pointer keeps the generation its source row holds, and is under
-        // no writer's token; a range opened here takes the target group's
+        // A row let go keeps the token its source row holds, and admits
+        // nothing under it; a range opened here takes the target group's
         // token whole, never the source row's generation with the target's
         // epoch (R1).
-        let (generation, epoch) = match epoch {
-            Some(epoch) => (None, epoch),
-            None => {
+        let (generation, epoch) = match (let_go, token) {
+            (true, _) => (None, None),
+            (false, Some(token)) => (Some(token.generation as i32), Some(token.epoch as i64)),
+            (false, None) => {
                 let (generation, epoch) = group_token(&mut tx, group)?;
-                (Some(generation), epoch)
+                (Some(generation), Some(epoch))
             }
         };
+        let state = if let_go {
+            meridian_changes::moves::LET_GO
+        } else {
+            "open"
+        };
+        // Never brought down (3.3, lower): opened under a token below the
+        // row held here -- fenced by a later generation's finish or undo --
+        // refused as fenced, nothing changed; a pointer keeps a fence's
+        // later generation, where the copied row's is earlier. Under the
+        // record's token only a row let go is opened; one opened already
+        // under it is answered as it is, nothing written.
+        let row = tx
+            .query_opt(
+                "SELECT generation, epoch, state, writer_group, head FROM lake_partition
+                  WHERE dataset = $1 FOR UPDATE",
+                &[&partition],
+            )
+            .map_err(unavailable)?;
+        let held = row
+            .as_ref()
+            .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1)));
+        if let (Some(mine), false) = (token, let_go) {
+            if let opened::Stands::Opened =
+                opened::stands(row.as_ref(), partition, closing, group, mine)?
+            {
+                drop(tx);
+                self.opened_here(partition, group, token);
+                return Ok(mine.epoch);
+            }
+        }
         tx.batch_execute(
             "DELETE FROM lake_partition WHERE dataset IN (SELECT dataset FROM moving_range);
              INSERT INTO lake_partition SELECT * FROM moving_range;",
         )
         .map_err(unavailable)?;
         tx.execute(
-            "UPDATE lake_partition SET head = $2, epoch = $3, writer_group = $4, closed_at = NULL,
-                    generation = coalesce($5, generation)
+            "UPDATE lake_partition SET head = $2, epoch = coalesce($3, epoch), writer_group = $4,
+                    closed_at = NULL, generation = coalesce($5, generation), state = $6
               WHERE dataset = $1",
             &[
                 &partition,
@@ -1329,9 +1424,22 @@ impl PostgresStore {
                 &epoch,
                 &(group as i32),
                 &generation,
+                &state,
             ],
         )
         .map_err(unavailable)?;
+        if let (Some(head), true) = (held, let_go) {
+            tx.execute(
+                "UPDATE lake_partition SET generation = $2, epoch = $3
+                  WHERE dataset = $1 AND generation < $2",
+                &[
+                    &partition,
+                    &i32::try_from(head.generation).unwrap_or(i32::MAX),
+                    &(head.epoch as i64),
+                ],
+            )
+            .map_err(unavailable)?;
+        }
         if let Some((key, at, identity)) = taken_back {
             take_back(&mut tx, key, at)?;
             // Where the source stood, kept with the range (`taken_from`), in
@@ -1348,6 +1456,9 @@ impl PostgresStore {
             .map_err(unavailable)?;
         }
         tx.commit().map_err(unavailable)?;
-        Ok(epoch.max(0) as u64)
+        if !let_go {
+            self.opened_here(partition, group, token);
+        }
+        Ok(epoch.unwrap_or_default().max(0) as u64)
     }
 }

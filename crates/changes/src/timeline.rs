@@ -128,11 +128,25 @@ impl Watch {
         self.moved.load(Ordering::SeqCst)
     }
 
+    /// The identity connections are held to: the one a look last settled
+    /// on, or the first this process met. None before any was.
+    pub fn held_to(&self) -> Option<String> {
+        let held = self.seen.lock().expect("watch poisoned").clone();
+        held.filter(|held| !held.is_empty())
+    }
+
     /// The identity a writer settled on, its look held ([`Self::alone`]):
     /// what later connections are held to. Moved no more, unless a
-    /// connection met another identity while it looked.
+    /// connection met another identity while it looked. An empty one, a
+    /// server in recovery's, settles nothing: what was settled before is
+    /// what the next look compares with, and where nothing was, the first
+    /// identity met after it is looked at.
     pub fn settled(&self, identity: &str) {
         let mut seen = self.seen.lock().expect("watch poisoned");
+        if identity.is_empty() {
+            seen.get_or_insert_default();
+            return;
+        }
         *seen = Some(identity.to_string());
         if self.met.load(Ordering::SeqCst) == self.looked_from.load(Ordering::SeqCst) {
             self.moved.store(false, Ordering::SeqCst);
@@ -169,8 +183,9 @@ impl Watch {
 }
 
 /// The pool's half of the watch: each connection it opens reads its
-/// database's identity. One that cannot -- a server still in recovery --
-/// is refused, and the pool opens another.
+/// database's identity. One that cannot is refused, and the pool opens
+/// another. A server's in recovery is accepted and marks nothing, though
+/// that server may be promoted under it: the writer's next look sees it.
 #[derive(Debug)]
 pub struct Watching(pub std::sync::Arc<Watch>);
 
@@ -267,6 +282,42 @@ pub fn moved_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_look_at_a_server_in_recovery_settles_nothing() {
+        let watch = Watch::default();
+        watch.opened("1/00000001");
+        watch.opened("1/00000002");
+        {
+            let _alone = watch.alone();
+            watch.settled("");
+        }
+        assert!(watch.moved(), "every connection taken still looks");
+        assert_eq!(
+            watch.held_to().as_deref(),
+            Some("1/00000001"),
+            "the identity last settled on is not forgotten"
+        );
+    }
+
+    #[test]
+    fn the_first_identity_met_after_a_look_in_recovery_is_looked_at() {
+        let watch = Watch::default();
+        watch.opened("");
+        {
+            let _alone = watch.alone();
+            watch.settled("");
+        }
+        assert_eq!(watch.held_to(), None, "none is known yet");
+        watch.opened("1/00000002");
+        assert!(watch.moved(), "never taken for the one looked at before");
+        {
+            let _alone = watch.alone();
+            watch.settled("1/00000002");
+        }
+        assert!(!watch.moved());
+        assert_eq!(watch.held_to().as_deref(), Some("1/00000002"));
+    }
 
     #[test]
     fn a_connection_to_a_new_identity_marks_the_timeline_moved_until_a_look_settles_it() {
