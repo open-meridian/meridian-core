@@ -260,9 +260,14 @@ impl PostgresStore {
 
     /// Raise `by`, a take not raised here yet, or the one held here since,
     /// where the seat was taken again for another of its databases (M2 4.6):
-    /// that one as a look raises it. Whether it is raised.
+    /// that one as a look raises it. So is this one where a look raised it
+    /// here already: on another timeline since, or its raise lost, the seat
+    /// is taken again, and one token is never raised twice (4.6). Whether it
+    /// is raised.
     pub fn raise_held(&self, by: &TookOver) -> Result<bool> {
-        if by.token.is_none_or(|token| self.fence.token() <= token) {
+        let (held, good_on) = self.fence.pair();
+        let unraised = |token| held < token || (held == token && good_on.is_none());
+        if by.token.is_none_or(unraised) {
             return crate::store::Store::take_over(self, by).map(|_| true);
         }
         crate::store::Store::follow_timeline(self)?;

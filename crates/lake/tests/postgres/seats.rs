@@ -980,6 +980,64 @@ fn a_lake_database_silent_at_the_raise_is_served_under_the_seat_taken_again_sinc
     written(3).expect("served once its database answers");
 }
 
+/// M2 4.6: a take a silent database's look raised once it answered, lost
+/// there by a failover: the next write that needs one of its datasets takes
+/// the seat again. Before, the same token was raised a second time, on the
+/// new timeline, and a follower past what was lost could not tell.
+#[test]
+fn a_take_a_lake_database_raised_and_lost_is_not_raised_there_twice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let component = "lake-seat-test-raised-twice";
+    let (urls, stores, spread) = two_lake_databases_as(component, Some(1000));
+    let there = unique("coinbase-2:daily");
+    let subject = unique("LCL-BTC");
+    let written = |at: i64| {
+        let day = format!("2026-10-{at:02}");
+        let row = close(&there, "a", &subject, &day, at);
+        meridian_lake::Store::record(&spread, &there, vec![row], 10 * at)
+    };
+    assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);
+    assert!(stores[1].adopt().unwrap() > 0);
+    let first = close(&there, "a", &subject, "2026-09-01", 1);
+    stores[1].record(&there, vec![first], 1).unwrap();
+    written(1).expect("both answer");
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(45, &[(&there, 1, 45)]);
+    meridian_lake::Store::take_over(&spread, &by).expect("the answering database is served");
+    admin.batch_execute("ROLLBACK").unwrap();
+    stores[1].follow_timeline().expect("raised by its look");
+    assert_eq!(dataset_epoch_in(&urls[1], &there), 45);
+    let taken = Arc::new(AtomicUsize::new(0));
+    meridian_changes::seat::retake_through(component, {
+        let (there, taken) = (there.clone(), Arc::clone(&taken));
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            taken.fetch_add(1, Ordering::SeqCst);
+            let by = with_items_in(60, &[(&there, 1, 60)]);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    // Its failover, the raise lost.
+    admin
+        .batch_execute(
+            "SET session_replication_role = replica;
+             UPDATE lake_change_head SET epoch = 44 WHERE partition = 'control';
+             UPDATE lake_writer_group SET epoch = 44;
+             UPDATE lake_partition SET epoch = 44;
+             DELETE FROM lake_writer_took_over WHERE epoch = 45;",
+        )
+        .unwrap();
+    stores[1].known_by("another/00000001");
+    written(2).expect("taken again, and served");
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the seat taken again");
+    assert_eq!(dataset_epoch_in(&urls[1], &there), 60, "a fresh epoch");
+}
+
 /// M2 6.2, E3: the seat taken again for a database on a new timeline, and
 /// database 0 silent after. A database that did not fail over raises that
 /// take asking database 0 nothing, and is read and written. Before, the

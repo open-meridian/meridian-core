@@ -761,7 +761,7 @@ pub(super) fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_
     by
 }
 
-fn epoch_in(url: &str, partition: &str) -> i64 {
+pub(super) fn epoch_in(url: &str, partition: &str) -> i64 {
     postgres::Client::connect(url, postgres::NoTls)
         .unwrap()
         .query_one(

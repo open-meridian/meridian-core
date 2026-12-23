@@ -508,3 +508,62 @@ fn a_partition_opened_under_this_members_own_later_take_is_no_other_writers() {
     assert!(!meridian_changes::fenced_seen(), "its own member's take");
     super::super::seats::act_once(&store, &s.account).expect("taken again, and written");
 }
+
+/// M2 4.6: a take a silent database's look raised once it answered, lost
+/// there by a failover: the next act that needs one of its items takes the
+/// seat again. Before, the same token was raised a second time, on the new
+/// timeline, and a follower past what was lost could not tell.
+#[test]
+fn a_take_a_database_raised_and_lost_is_not_raised_there_twice() {
+    use super::super::seats::{act_once, epoch_in, two_book_databases_as, with_items_in};
+    use meridian_bor::store::placement_of;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let component = "bor-seat-test-raised-twice";
+    let (urls, spread, _record) = two_book_databases_as(component, 2, Some(1000));
+    assert!(Store::adopt(&spread).unwrap() > 0);
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 45)]);
+    Store::take_over(&spread, &by).expect("the answering database's items are served");
+    admin.batch_execute("ROLLBACK").unwrap();
+    spread
+        .database(1)
+        .follow_timeline()
+        .expect("raised by its look");
+    assert_eq!(epoch_in(&urls[1], "P1"), 45);
+    let taken = Arc::new(AtomicUsize::new(0));
+    meridian_changes::seat::retake_through(component, {
+        let taken = Arc::clone(&taken);
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            taken.fetch_add(1, Ordering::SeqCst);
+            let by = with_items_in(60, &[("P0", 0, 60), ("P1", 1, 60)]);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    // Its failover, the raise lost.
+    admin
+        .batch_execute(
+            "SET session_replication_role = replica;
+             UPDATE book_partition_head SET epoch = 44;
+             UPDATE book_writer_group SET epoch = 44;
+             DELETE FROM book_writer_took_over WHERE epoch = 45;",
+        )
+        .unwrap();
+    spread.database(1).known_by("another/00000001");
+    let account = loop {
+        let account = unique("ACC-twice");
+        if placement_of(&account, 2) == "P1" {
+            break account;
+        }
+    };
+    Store::place_first(&spread, &account, &account)
+        .and_then(|_| act_once(&spread, &account))
+        .expect("taken again, and served");
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the seat taken again");
+    assert_eq!(epoch_in(&urls[1], "P1"), 60, "a fresh epoch");
+}
