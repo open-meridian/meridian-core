@@ -276,6 +276,7 @@ async fn harness_full(
                 loopback_port: plugin_port.into(),
                 title: "Holdings".into(),
                 pages: vec![],
+                ..Default::default()
             }),
             ..Default::default()
         }))
@@ -1844,6 +1845,7 @@ async fn each_button_shows_the_pages_at_its_level_and_no_way_to_the_portal_even_
                         roles: vec![],
                     },
                 ],
+                ..Default::default()
             }),
             ..Default::default()
         },
@@ -1990,6 +1992,7 @@ fn snaptrade_reporting(h: &Harness) {
                         &[AccessLevel::Write, AccessLevel::Read],
                     ),
                 ],
+                ..Default::default()
             }),
             ..Default::default()
         },
@@ -2470,6 +2473,7 @@ async fn entered_with_no_page_named_it_lands_on_the_first_page_at_that_level() {
                             roles: vec![],
                         })
                         .collect(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             },

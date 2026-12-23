@@ -44,6 +44,7 @@ pub mod captured;
 #[cfg(feature = "scratch")]
 pub mod conformance;
 pub mod databases;
+pub mod feed;
 pub mod generation;
 pub mod group_commit;
 pub mod groups;
@@ -81,6 +82,18 @@ pub const DATABASE_GIVE_UP: std::time::Duration = std::time::Duration::from_secs
 /// primary through the database's Service rather than waiting on the old.
 pub fn database_config(url: &str) -> Result<postgres::Config, postgres::Error> {
     let mut config: postgres::Config = url.parse()?;
+    gives_up(&mut config);
+    // TLS where the deployment's internal TLS is on, or the URL asks for
+    // it; in the clear, as always, otherwise (ruling 1084).
+    tls::database_tls_mode(&mut config, tls::names_ssl_mode(url));
+    // A serving process's own login and its session's bounds (section 10a).
+    serving::applied(&mut config);
+    Ok(config)
+}
+
+/// The bounds above, on `config` where it names none: shared by every
+/// connection a store opens, its pool's and its change log's tail's.
+pub(crate) fn gives_up(config: &mut postgres::Config) {
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(DATABASE_GIVE_UP);
     }
@@ -95,12 +108,6 @@ pub fn database_config(url: &str) -> Result<postgres::Config, postgres::Error> {
             .keepalives_interval(std::time::Duration::from_secs(2))
             .keepalives_retries(2);
     }
-    // TLS where the deployment's internal TLS is on, or the URL asks for
-    // it; in the clear, as always, otherwise (ruling 1084).
-    tls::database_tls_mode(&mut config, tls::names_ssl_mode(url));
-    // A serving process's own login and its session's bounds (section 10a).
-    serving::applied(&mut config);
-    Ok(config)
 }
 
 /// How many connections a store's pool keeps open while it is idle (PO 67,
@@ -184,6 +191,24 @@ impl std::fmt::Display for ReadError {
 }
 
 impl std::error::Error for ReadError {}
+
+/// What an act is refused with where it needs an item its writer holds and
+/// does not serve (M2 4.1, the new owner's side, per item).
+pub const NOT_SERVED: &str = "is not served by its writer yet";
+
+/// The words an act needing `item` is refused with, `UNAVAILABLE` and
+/// retryably, where its writer holds it and does not serve it, and `why`
+/// (DL 2026-12-19: "naming the item and why, and the database only where
+/// the database is the cause").
+pub fn not_served(item: &str, why: &str) -> String {
+    format!("{item} {NOT_SERVED}, and nothing that needs it is decided: {why}")
+}
+
+/// Whether a refusal's words say an item its writer does not serve yet
+/// ([`not_served`]).
+pub fn is_not_served(detail: &str) -> bool {
+    detail.contains(NOT_SERVED)
+}
 
 /// Whether a refusal's words say the asker is behind retention.
 pub fn is_behind(detail: &str) -> bool {
@@ -572,6 +597,25 @@ pub fn now_ns() -> i64 {
 pub struct Fence {
     /// Absent (0, 0) until adopted.
     token: std::sync::Mutex<token::Token>,
+    /// A token per item where the record answered one above the seat's
+    /// (M2 2.3: "the writer holds a token per item (a map)"): an item a
+    /// move raised past the seat's epoch. An item not here is held at
+    /// [`Fence::token`], as every item is just after a take, whose epoch
+    /// is the greatest minted.
+    items: std::sync::Mutex<std::collections::BTreeMap<String, token::Token>>,
+    /// The items of its seat this writer holds and does not serve, each
+    /// with why (M2 4.1, "the new owner's side, per item"; DL 2026-12-19,
+    /// an act needing an item its member has not served): an item the take
+    /// answered whose database's raise has not committed (E3). Every other
+    /// item it holds it serves: raised by its take, or by a commit's raise
+    /// of a head the take did not reach (3.3). A commit needing one held
+    /// here is refused naming it ([`Fence::serves`]).
+    unserved: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// The database the record named for each item of the take (M2 2.3,
+    /// A11): where the item is written, found without reading any other
+    /// database's head. An item not here is found by its heads (step 3d's
+    /// routing): a take not answered with its items.
+    placed: std::sync::Mutex<std::collections::BTreeMap<String, u32>>,
     /// Told to stop, and committing nothing more ([`Fence::stop`]).
     stopped: std::sync::atomic::AtomicBool,
 }
@@ -583,6 +627,9 @@ impl Fence {
                 generation: 0,
                 epoch: 0,
             }),
+            items: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            unserved: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            placed: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             stopped: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -627,6 +674,143 @@ impl Fence {
     /// head, and after it takes over, from the record's answer.
     pub fn adopt_token(&self, token: token::Token) {
         *self.held() = token;
+    }
+
+    fn items(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, token::Token>> {
+        self.items.lock().unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// Adopt the record's answer to a take, whole (M2 2.3, 4.1 step 1): the
+    /// seat's `by.token` and each item's token above it, replacing every
+    /// item's held before. A takeover with no token adopts nothing here.
+    pub fn adopt_taken(&self, by: &TookOver) {
+        let Some(seat) = by.token else {
+            return;
+        };
+        let mut items = self.items();
+        items.clear();
+        // A take whose raise committed here serves every item it raised.
+        self.unserved().clear();
+        let mut placed = self.placed();
+        placed.clear();
+        for held in &by.items {
+            if held.assigned.token > seat {
+                items.insert(held.item.clone(), held.assigned.token);
+            }
+            if let Some(database) = held.assigned.database {
+                placed.insert(held.item.clone(), database);
+            }
+        }
+        *self.held() = seat;
+    }
+
+    fn placed(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, u32>> {
+        self.placed.lock().unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// The database the record named for `item` in the take this writer
+    /// adopted (A11); none where the take named none for it.
+    pub fn placed_in(&self, item: &str) -> Option<u32> {
+        self.placed().get(item).copied()
+    }
+
+    /// Find `item` by its heads from here: a move between databases let it
+    /// go where the take named it (step 3d's pointer, until a move's switch
+    /// updates the record: rows part 4). Whether one was named.
+    pub fn unplace(&self, item: &str) -> bool {
+        self.placed().remove(item).is_some()
+    }
+
+    /// Learn `item` from the record's row for it (M2 2.3, 4.2 step 5; DL
+    /// 2026-12-20, ruling A): an item moved into this writer's group, its
+    /// token the record's answer and its database the row's, beside the
+    /// items the take answered. The refreshed map is the learn (7.1's
+    /// switch-learn window). A token at or below the seat's is held at the
+    /// seat's, as [`Fence::token_of`] holds every item; one below the
+    /// item's held already is never taken: the record's tokens only grow.
+    pub fn learn(&self, item: &str, token: token::Token, database: Option<u32>) {
+        self.items()
+            .entry(item.to_string())
+            .and_modify(|held| *held = (*held).max(token))
+            .or_insert(token);
+        match database {
+            Some(database) => self.placed().insert(item.to_string(), database),
+            None => self.placed().remove(item),
+        };
+    }
+
+    /// Drop what [`Fence::learn`] took of `item`, its token and its
+    /// database, and say to the process that a newer writer holds it
+    /// ([`fenced_seen`]), whose member steps down: the open the learn was
+    /// for was refused at the head as fenced (M2 3.3, lower; 4.1 step 4;
+    /// DL 2026-12-20, rows 5f's stopped questions, B). The item is held at
+    /// the seat's token after, as every item never learnt is.
+    pub fn unlearn_fenced(&self, item: &str) {
+        self.items().remove(item);
+        self.placed().remove(item);
+        FENCED_SEEN.store(true, Ordering::SeqCst);
+    }
+
+    /// The token this writer holds for `item`: the record's answer for it
+    /// where one above the seat's was adopted, the seat's otherwise.
+    pub fn token_of(&self, item: &str) -> token::Token {
+        let seat = self.token();
+        self.items()
+            .get(item)
+            .copied()
+            .filter(|token| *token > seat)
+            .unwrap_or(seat)
+    }
+
+    fn unserved(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<String, String>> {
+        self.unserved
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+    }
+
+    /// Hold `items` unserved, each with why ([`not_served`]'s words),
+    /// replacing those held before: what a take whose raise did not commit
+    /// in one of its databases leaves (M2 4.1 step 2, E3).
+    pub fn hold_unserved(&self, items: std::collections::BTreeMap<String, String>) {
+        *self.unserved() = items;
+    }
+
+    /// Hold `item` unserved, with why ([`not_served`]'s words), beside
+    /// those held already: one insert, never [`Fence::hold_unserved`]'s
+    /// replace. What a move leaves its item between its source's let-go
+    /// and its open, or its abort and its reopen (M2 4.2 step 5, Abort),
+    /// and an item whose open waits on another database (DL 2026-12-19, M2
+    /// batch 1219b item 1).
+    pub fn hold_one(&self, item: &str, why: String) {
+        self.unserved().insert(item.to_string(), why);
+    }
+
+    /// Serve `items` from here: their database's raise has committed for
+    /// this writer at last (4.1 step 2). The open after a move (4.2 step
+    /// 5) serves its item the same way (rows part 4).
+    pub fn serve<'a>(&self, items: impl IntoIterator<Item = &'a str>) {
+        let mut unserved = self.unserved();
+        for item in items {
+            unserved.remove(item);
+        }
+    }
+
+    /// Whether this writer serves `item` (M2 4.1, the new owner's side, per
+    /// item): refused where it holds it unserved, with the words naming the
+    /// item and why, the database where the database is the cause. Never
+    /// [`Fenced`]: nothing newer took it, and the writer does not step down.
+    pub fn serves(&self, item: &str) -> Result<(), String> {
+        match self.unserved().get(item) {
+            Some(why) => Err(why.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Fence::compare_token`] for `item`, with the token this writer holds
+    /// for it ([`Fence::token_of`]): the commit compare per item (M2 3.3).
+    pub fn compare_item(&self, item: &str, head: token::Token) -> Result<Admitted, Fenced> {
+        let mine = self.token_of(item);
+        self.compare_held(mine, head)
     }
 
     /// Adopt `token`, which this writer raised in the transaction `commit`
@@ -692,7 +876,10 @@ impl Fence {
     /// a head the takeover did not reach. A writer told to stop passes
     /// nothing.
     pub fn compare_token(&self, head: token::Token) -> Result<Admitted, Fenced> {
-        let mine = self.token();
+        self.compare_held(self.token(), head)
+    }
+
+    fn compare_held(&self, mine: token::Token, head: token::Token) -> Result<Admitted, Fenced> {
         if self.stopped() {
             return Err(Fenced::stopped(head));
         }
@@ -742,6 +929,12 @@ pub struct TookOver {
     /// (M2 2.3, 4.1 step 1): the store raises its heads to its epoch, and
     /// mints none. None where no seat was taken through the record.
     pub token: Option<token::Token>,
+    /// The seat's group's items as the take answered them, each with its
+    /// token and database (M2 2.3, 4.1 step 1): the store raises each
+    /// item's head to that item's token, and its writer holds a token per
+    /// item. Empty where no seat was taken through the record, or the
+    /// group has none: every head is raised to `token`.
+    pub items: Vec<assignment::ItemToken>,
 }
 
 impl TookOver {
@@ -753,7 +946,45 @@ impl TookOver {
             why: why.to_string(),
             at_ns: now_ns(),
             token: None,
+            items: Vec::new(),
         }
+    }
+
+    /// The token the record answered for `item` where it is above the
+    /// seat's ([`TookOver::token`]): an item a move raised past the seat's
+    /// epoch (M2 2.3: `greatest(assignment.epoch, seat.epoch)`). None where
+    /// the item's token is the seat's, or the item is not among those the
+    /// take answered.
+    pub fn above_the_seat(&self, item: &str) -> Option<token::Token> {
+        let seat = self.token?;
+        self.items
+            .iter()
+            .find(|held| held.item == item)
+            .map(|held| held.assigned.token)
+            .filter(|token| *token > seat)
+    }
+}
+
+impl TookOver {
+    /// Whether the record names `item` in a database other than `here`
+    /// (M2 2.2, A11; 4.1 step 2): a raise in `here` leaves it alone, and
+    /// the item is raised where its data lives. False where the take named
+    /// no database for it, or did not answer it.
+    pub fn lives_elsewhere(&self, item: &str, here: u32) -> bool {
+        self.items.iter().any(|held| {
+            held.item == item && held.assigned.database.is_some_and(|there| there != here)
+        })
+    }
+
+    /// The databases the record names for the take's items, ascending,
+    /// each once: where its raise runs (M2 4.1 step 2).
+    pub fn databases(&self) -> Vec<u32> {
+        let named: std::collections::BTreeSet<u32> = self
+            .items
+            .iter()
+            .filter_map(|held| held.assigned.database)
+            .collect();
+        named.into_iter().collect()
     }
 }
 
@@ -761,6 +992,11 @@ impl TookOver {
 pub const LEASE_LAPSED: &str = "the writer's lease lapsed";
 pub const LEASE_RELEASED: &str = "the writer released its lease";
 pub const LEASE_FREE: &str = "no member held the lease";
+/// A writer with no Lease taking its seat at its process's start (M2 I5;
+/// DL 2026-12-21, condition 4). Recorded as a lapse (`reason_of`'s other
+/// arm) until the contract names a reason of its own: the words are a
+/// candidate.
+pub const STARTED: &str = "the writer started, holding no lease";
 
 /// Set once a commit of this process was refused by a newer epoch: another
 /// member took the partition over, and this one steps down and follows as a

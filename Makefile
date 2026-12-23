@@ -1138,7 +1138,7 @@ e2e-cluster: network runtime-image analytics-image
 	@# backup and failover runs hand it: a node pulling it from Docker Hub
 	@# itself was refused for the rate limit, 429 for six minutes, and the
 	@# database never came (PR CI 43648472142, k3s v1.33.13).
-	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(RUNTIME_IMAGE) $(ANALYTICS_IMAGE) $(E2E_BROWSER_IMAGE) $(E2E_CHART_IMAGES) $(if $(filter cli,$(E2E_DRIVER)),$(E2E_CLI_IMAGE)),:)
+	@$(if $(E2E_IMAGE_LOAD),$(E2E_IMAGE_LOAD) $(RUNTIME_IMAGE) $(ANALYTICS_IMAGE) $(E2E_BROWSER_IMAGE) $(E2E_CHART_IMAGES) $(E2E_HARNESS_IMAGES) $(if $(filter cli,$(E2E_DRIVER)),$(E2E_CLI_IMAGE)),:)
 	# A pod calls the platform host.docker.internal, so the platform has to
 	# admit that name and expect it as the audience a deployment signs for.
 	# Django refuses an unlisted Host before any view runs, which is a 400 with
@@ -1535,9 +1535,19 @@ E2E_K3D_WHO_PULLED = echo "e2e-cluster-k3d: who pulled (time, node, pod, message
 # values by tools/test_ci_scripts.py.
 E2E_CHART_IMAGES := postgres:16-alpine nats:2.14.10-alpine registry:2.8.3
 
+# The image e2e/cluster/run.py's own pods run from Docker Hub: the one that
+# waits for the registry before an upload. Handed to every node with the
+# chart's, so no node pulls it. PR CI 49206071613's k3s v1.33.13 run: the
+# upload's copy of busybox:1.36 from Docker Hub, inside its pod, was refused,
+# 429, on each of the Job's five tries, and the upload never happened. The
+# copy now reads a mirror with no such limit (run.py's PUSHED_FROM). Held to
+# run.py by tools/test_ci_scripts.py.
+E2E_HARNESS_IMAGES := curlimages/curl:8.10.1
+
 # What Docker says of every node container of a failed run, one that exited
-# among them, and its k3s's last 200 lines (e2e/cluster/node-state.sh), in
-# .e2e-k3d-nodes.log, which CI keeps with the run's other logs: written
+# among them, and its k3s's first and last 200 lines
+# (e2e/cluster/node-state.sh), in .e2e-k3d-nodes.log, which CI keeps with the
+# run's other logs: written
 # before anything asks the API server and before the cluster is removed. PR
 # CI 49179482006's host paths run: its one node's k3s restarted mid-run, the
 # API server answered nothing for 12 s, and the cluster was gone before
@@ -3966,9 +3976,11 @@ chart-check:
 	@# cells table L does not carry yet, each pinned in
 	@# tools/check_kubernetes_rights.py (a known gap for v32.8). F15: a
 	@# rendered Role with a verb the table lacks fails -- planted here in the
-	@# real render, as well as in the check's own self-test. And each container
-	@# that takes a seat is told the generation floor and the deployment, its
-	@# account bound to the floor (M2 6.4; planted in the self-test).
+	@# real render, as well as in the check's own self-test. And each seat
+	@# holder is told the record; one told the generation floor is told the
+	@# deployment and its account is bound to the floor, and one bound is told
+	@# it; the conductor in every profile, no store holding no lease (M2 6.4;
+	@# DL 2026-12-21; planted in the self-test).
 	@$(PY) tools/check_kubernetes_rights.py --self-test
 	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
 	plain="$$($(HELM_TEMPLATE) check deploy/chart $$base 2>&1)" \
@@ -4942,6 +4954,9 @@ SDK ?= ../meridian-python
 interop: network interop-image runtime-image
 	@test -d "$(SDK)" \
 		|| { echo "no SDK at $(SDK); set SDK=<path to meridian-python>" >&2; exit 1; }
+	@# A fresh test database: never one an earlier run left up, made by
+	@# another version, whose heads its conductor would refuse to adopt.
+	@$(COMPOSE_TEST) --profile interop down --remove-orphans >/dev/null 2>&1 || true
 	@$(COMPOSE_TEST) up -d postgres >/dev/null 2>&1
 	@$(COMPOSE_TEST) run --rm -T instrument meridian-instrument migrate
 	@# Every service runs the one runtime image, built (or, in CI, pulled) for

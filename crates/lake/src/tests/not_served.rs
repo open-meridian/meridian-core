@@ -69,3 +69,9 @@ async fn delete_kept_state_is_not_served_yet() {
 async fn list_kept_state_is_not_served_yet() {
     not_served("ListKeptState").await;
 }
+
+// Contract 32 (row 16): a dataset's subjects, built after the lake lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn list_dataset_subjects_is_not_served_yet() {
+    not_served("ListDatasetSubjects").await;
+}

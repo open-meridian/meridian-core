@@ -507,3 +507,57 @@ fn a_fence_compares_lower_equal_and_higher() {
     fence.stop();
     assert!(fence.compare(4).is_err(), "told to stop");
 }
+
+/// M2 4.1, the new owner's side, per item (DL 2026-12-19): a take whose
+/// raise did not commit in one database leaves that database's items
+/// unserved, each refused naming the item and the database, and the rest
+/// served; once the database answers its items are served, and a new take
+/// that commits serves everything it raised.
+#[test]
+fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
+    use crate::assignment::{Assigned, ItemToken};
+    use crate::databases::{not_raised, Unraised};
+    let item = |name: &str, database: u32| ItemToken {
+        item: name.to_string(),
+        assigned: Assigned {
+            writer_group: 0,
+            database: Some(database),
+            moving_to: None,
+            token: crate::token::Token {
+                generation: 1,
+                epoch: 45,
+            },
+        },
+    };
+    let by = TookOver {
+        token: Some(crate::token::Token {
+            generation: 1,
+            epoch: 45,
+        }),
+        items: vec![item("P0", 0), item("P1", 1), item("P2", 1)],
+        ..TookOver::unnamed(LEASE_LAPSED)
+    };
+    let unraised = Unraised::default();
+    let silent = std::collections::BTreeMap::from([(1, not_raised("book", 1, "timeout"))]);
+    let fence = Fence::new();
+    fence.adopt_taken(&by);
+    fence.hold_unserved(unraised.keep(&by, silent));
+    assert_eq!(fence.serves("P0"), Ok(()));
+    let refused = fence.serves("P1").expect_err("its database did not answer");
+    assert!(
+        refused.contains("P1") && refused.contains("book database 1") && is_not_served(&refused),
+        "{refused}"
+    );
+    assert_eq!(unraised.take().map(|(_, silent)| silent), Some(vec![1]));
+    assert_eq!(unraised.answered(&by, 1), vec!["P1", "P2"]);
+    assert!(unraised.take().is_none(), "nothing left to raise");
+    fence.serve(["P1"]);
+    assert_eq!(fence.serves("P1"), Ok(()));
+    assert!(fence.serves("P2").is_err(), "served only as named");
+    fence.adopt_taken(&by);
+    assert_eq!(
+        fence.serves("P2"),
+        Ok(()),
+        "a take that commits serves what it raised"
+    );
+}

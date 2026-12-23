@@ -9,8 +9,10 @@ use meridian_pb::v1::{Catalogue, DatasetDeclaration};
 
 /// Launches begun and versions recorded when the writer opens, for the
 /// writes that change one: each call ends or retires its own (the suite
-/// runs each write twice, by the writer and once it is deposed).
-const HELD: usize = 2;
+/// runs each write at most four times on one database: by the writer, and
+/// once it is deposed; and T17's equal, higher, after a refused take, and
+/// under an old generation).
+const HELD: usize = 4;
 
 /// The configuration store's writes: an account kept, and the launch and
 /// catalogue writes review A1 F1 found outside `write_named`.
@@ -51,6 +53,10 @@ impl Writes for Hook {
     }
 
     fn open(&mut self, application_name: &str) -> u64 {
+        // A database of its own each time: its changes read from the start,
+        // its launches and versions held anew.
+        self.seen = 0;
+        self.n.clear();
         let (url, store) = store_at("suite");
         assert!(store
             .record_plugin_version(&version("snaptrade", "0.1.0"))
@@ -151,6 +157,25 @@ impl Writes for Hook {
             .unwrap()
             .take_over(&meridian_changes::TookOver::unnamed("the shared suite"))
             .unwrap()
+    }
+
+    fn writer_takes(&mut self, token: meridian_changes::token::Token) -> Result<u64, String> {
+        self.writer()
+            .take_over(&conformance::seated(token))
+            .map_err(|refused| refused.to_string())
+    }
+
+    fn another_takes(&mut self, token: meridian_changes::token::Token) -> Result<u64, String> {
+        let url = self.url.as_ref().expect("the writer is opened first");
+        PostgresStore::connect(url, 1)
+            .unwrap()
+            .take_over(&conformance::seated(token))
+            .map_err(|refused| refused.to_string())
+    }
+
+    fn heads_to(&mut self, token: meridian_changes::token::Token) {
+        let url = self.url.as_ref().expect("the writer is opened first");
+        conformance::captured_heads_to(url, &meridian_config::postgres::CHANGES, token);
     }
 
     fn changes(&mut self) -> Vec<(u64, i64)> {

@@ -30,6 +30,7 @@ pub mod event_groups;
 pub mod hot;
 pub mod ids;
 pub mod list;
+pub mod not_served;
 pub mod one_id;
 pub mod postgres;
 pub mod reader;

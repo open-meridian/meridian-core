@@ -131,8 +131,9 @@ pub const DECLINE_WANT: &str = "platform.lake.command.decline-want";
 pub const RENEW_WANTS: &str = "platform.lake.command.renew-wants";
 /// Contract 31's lake operations whose build is v32's (F-P6): the wants rows
 /// (v32 item 6) and kept state (item 7), each answered `UNIMPLEMENTED` by a
-/// handler of its own until then.
-pub const NOT_SERVED: [&str; 8] = [
+/// handler of its own until then. Contract 32's subjects read (row 16)
+/// joins them until it is built after the lake lane.
+pub const NOT_SERVED: [&str; 9] = [
     "RegisterWants",
     "CancelWants",
     "ListWants",
@@ -141,6 +142,7 @@ pub const NOT_SERVED: [&str; 8] = [
     "WriteKeptState",
     "DeleteKeptState",
     "ListKeptState",
+    "ListDatasetSubjects",
 ];
 /// A sidecar's lease on the wants it renews (ruling 885): renewed every
 /// lease, a want no renewal named for two is withdrawn, or after its
@@ -4012,7 +4014,6 @@ impl Lake {
         if done.rows.is_empty() {
             return;
         }
-        let epoch = self.store.epoch();
         let origin = meridian_changes::origin();
         // A page a range (step 3d; section 6.1): each follows its own
         // partition's head before the batch.
@@ -4026,6 +4027,20 @@ impl Lake {
                 .count();
             let rows = &done.rows[at..at + run];
             at += run;
+            // The epoch the range's rows say in the store, carried out of
+            // their commit (M2 7.1 I1): never the seat's, read after it,
+            // which a range moved into this group is held above. A follower
+            // holds a change only where its sequence, epoch and body are the
+            // store's. A batch that says none is not told: its followers
+            // read it from the store.
+            let Some(epoch) = done.epoch_of(partition) else {
+                tracing::error!(
+                    partition,
+                    "a batch was recorded and its epoch not said: its changes are not told, and \
+                     are read from the store"
+                );
+                continue;
+            };
             let first = rows[0].meta().sequence;
             let after = first.saturating_sub(1);
             let changes: Vec<meridian_changes::Change> = match served_to {

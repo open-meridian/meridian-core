@@ -1,10 +1,16 @@
 //! The record's items (M2 2.2, 2.3, 2.5; v32 item 1): an item's row seeded
 //! from its store's heads, checked across databases, and its token computed
-//! by the record in one call (configuration migration 0041).
+//! by the record in one call (configuration migration 0041). A move's
+//! compare-and-sets, the mover's alone, and a new item's assignment, the
+//! holder's of the seat its row names (M2 4.2 steps 1 and 4, Abort; 10.7;
+//! DL 2026-12-19, "CONSENSUS: M2 batch 1219b", items 1 and 4; DL
+//! 2026-12-20, "CONSENSUS: rows 4d L9"; configuration migration 0043).
 
-use super::ownership::{client, seed};
+use super::ownership::{client, raise, seed, take};
 use super::*;
-use meridian_changes::assignment::{self, Assigned, Item, SEED_REFUSED};
+use meridian_changes::assignment::{
+    self, Assigned, Change, Item, Moved, Mover, NotSet, ASSIGN_REFUSED, MOVE_REFUSED, SEED_REFUSED,
+};
 use meridian_changes::token::Token;
 
 pub(super) fn item(store: &str, name: &str) -> Item {
@@ -451,4 +457,780 @@ fn every_seed_refusal_says_what_the_operator_does_next() {
             && two_open.contains("Nothing for this item is written"),
         "{two_open}"
     );
+}
+
+/// A record of `store` at two writer groups, seat 0 seeded at epoch 4 and
+/// seat 1 at 9, seat 0 taken by `<store>-0`: the mover. The book's P1 in
+/// group 0, database 0, at epoch 3, and P2 there at 5.
+fn movable(tag: &str, store: &str) -> (Scratch, PostgresStore, Mover) {
+    let (url, kept) = store_at(tag);
+    let mut record = client(&url);
+    seed(&mut record, store, 2, 0, 4).unwrap();
+    seed(&mut record, store, 2, 1, 9).unwrap();
+    let holder = format!("{store}-0");
+    let (generation, epoch) = take(&mut record, store, 0, 2, (None, 4), &holder).unwrap();
+    assignment::seed(&mut record, &item(store, "P1"), 0, 0, 3).unwrap();
+    assignment::seed(&mut record, &item(store, "P2"), 0, 0, 5).unwrap();
+    let mover = Mover {
+        holder,
+        seat: Token {
+            generation: generation as u32,
+            epoch: epoch as u64,
+        },
+    };
+    (url, kept, mover)
+}
+
+/// `writer_group`'s seat of `store` (two groups) taken by `holder`, as
+/// the record holds it now: the holder and its token.
+fn holder_of_seat(
+    record: &mut postgres::Client,
+    store: &str,
+    writer_group: i32,
+    holder: &str,
+) -> Mover {
+    let now = meridian_changes::seat::now(
+        record,
+        &meridian_changes::seat::Seat {
+            store: store.into(),
+            writer_group: writer_group as u32,
+            writer_groups: 2,
+        },
+    )
+    .unwrap();
+    let (generation, epoch) = take(
+        record,
+        store,
+        writer_group,
+        2,
+        (now.holder.as_deref(), now.epoch as i64),
+        holder,
+    )
+    .unwrap();
+    Mover {
+        holder: holder.into(),
+        seat: Token {
+            generation: generation as u32,
+            epoch: epoch as u64,
+        },
+    }
+}
+
+fn opener(url: &Scratch) -> impl Fn() -> Result<postgres::Client, String> + '_ {
+    move || postgres::Client::connect(url, postgres::NoTls).map_err(|failed| failed.to_string())
+}
+
+fn intent(read: &Assigned, to: (u32, u32), why: &str) -> Change {
+    Change::Intent {
+        read: read.clone(),
+        to,
+        why: why.into(),
+    }
+}
+
+fn refused(answer: Result<Token, NotSet>) -> String {
+    match answer {
+        Err(NotSet::Refused(words)) => words,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// M2 4.2 steps 1 and 4, and Abort: the intent marks the row `moving`,
+/// naming the target, and mints nothing; the switch opens it under the
+/// target with a new epoch, `PartitionMoved`; an abort opens it under its
+/// group with its token unchanged, `PartitionMoveAborted`. One change row
+/// each.
+#[test]
+fn a_move_is_intended_switched_or_aborted_by_the_movers_compare_and_sets() {
+    let (url, _store, mover) = movable("own_move_sets", "bor");
+    let open = opener(&url);
+    let mut record = client(&url);
+    let p1 = item("bor", "P1");
+    let read = assignment::now(&mut record, &p1).unwrap().unwrap();
+    let before = last_change(&mut record);
+    let minted = minted_last(&mut record);
+    let intended = assignment::set(
+        &open,
+        &p1,
+        &intent(&read, (1, 1), "moved by the operator"),
+        &mover,
+    );
+    assert_eq!(intended, Ok(read.token), "no epoch is minted");
+    assert_eq!(minted_last(&mut record), minted);
+    let moving = assignment::now(&mut record, &p1).unwrap().unwrap();
+    assert_eq!(
+        moving,
+        Assigned {
+            moving_to: Some((1, 1)),
+            ..read.clone()
+        }
+    );
+    let switched = assignment::set(
+        &open,
+        &p1,
+        &Change::Switch {
+            read: moving,
+            kind: Moved::Partition,
+        },
+        &mover,
+    )
+    .unwrap();
+    assert!(
+        switched.epoch > 9 && switched.epoch > read.token.epoch,
+        "{switched:?}"
+    );
+    assert_eq!(
+        assignment::now(&mut record, &p1).unwrap(),
+        Some(Assigned {
+            writer_group: 1,
+            database: Some(1),
+            moving_to: None,
+            token: switched,
+        })
+    );
+
+    let p2 = item("bor", "P2");
+    let read2 = assignment::now(&mut record, &p2).unwrap().unwrap();
+    assignment::set(
+        &open,
+        &p2,
+        &intent(&read2, (1, 0), "moved by the operator"),
+        &mover,
+    )
+    .unwrap();
+    let moving2 = assignment::now(&mut record, &p2).unwrap().unwrap();
+    let aborted = assignment::set(&open, &p2, &Change::Abort { read: moving2 }, &mover);
+    assert_eq!(aborted, Ok(read2.token), "its token unchanged");
+    assert_eq!(assignment::now(&mut record, &p2).unwrap(), Some(read2));
+
+    let row = |what: &str, was: &str, became: &str, cause: &str| {
+        (
+            format!("assignment:bor/{what}"),
+            Some(was.to_string()),
+            became.to_string(),
+            cause.to_string(),
+        )
+    };
+    assert_eq!(
+        changed_after(&mut record, before),
+        vec![
+            row(
+                "P1",
+                "0/0@3",
+                "0/0@3 moving to 1/1",
+                "moved by the operator"
+            ),
+            row(
+                "P1",
+                "0/0@3 moving to 1/1",
+                &format!("1/1@{}", switched.epoch),
+                "PartitionMoved"
+            ),
+            row(
+                "P2",
+                "0/0@5",
+                "0/0@5 moving to 1/0",
+                "moved by the operator"
+            ),
+            row("P2", "0/0@5 moving to 1/0", "0/0@5", "PartitionMoveAborted"),
+        ]
+    );
+}
+
+/// M2 4.2: a switch or an abort finishes only a move the record holds; an
+/// intent starts one only on an open row. Each refused by name, nothing
+/// written.
+#[test]
+fn a_switch_from_open_and_an_intent_on_a_moving_row_are_refused_by_name() {
+    let (url, _store, mover) = movable("own_move_states", "bor");
+    let open = opener(&url);
+    let mut record = client(&url);
+    let p1 = item("bor", "P1");
+    let read = assignment::now(&mut record, &p1).unwrap().unwrap();
+    let before = last_change(&mut record);
+    for change in [
+        Change::Switch {
+            read: read.clone(),
+            kind: Moved::Partition,
+        },
+        Change::Abort { read: read.clone() },
+    ] {
+        let words = refused(assignment::set(&open, &p1, &change, &mover));
+        assert!(
+            words.starts_with(MOVE_REFUSED)
+                && words.contains("bor's item P1 is open in group 0 database 0, not moving"),
+            "{words}"
+        );
+    }
+    assert_eq!(last_change(&mut record), before, "nothing written");
+
+    assignment::set(&open, &p1, &intent(&read, (1, 1), "moved"), &mover).unwrap();
+    let moving = assignment::now(&mut record, &p1).unwrap().unwrap();
+    let after_intent = last_change(&mut record);
+    for again in [
+        intent(&moving, (1, 0), "again"),
+        intent(&read, (1, 0), "again"),
+    ] {
+        let words = refused(assignment::set(&open, &p1, &again, &mover));
+        assert!(
+            words.starts_with(MOVE_REFUSED)
+                && words.contains("bor's item P1 is moving to group 1 database 1 already"),
+            "{words}"
+        );
+    }
+    let p2 = item("bor", "P2");
+    let read2 = assignment::now(&mut record, &p2).unwrap().unwrap();
+    let words = refused(assignment::set(
+        &open,
+        &p2,
+        &intent(&read2, (0, 0), "nowhere"),
+        &mover,
+    ));
+    assert!(
+        words.starts_with(MOVE_REFUSED)
+            && words.contains("bor's item P2 is in group 0 database 0 already"),
+        "{words}"
+    );
+    assert_eq!(last_change(&mut record), after_intent, "nothing written");
+}
+
+/// M2 2.3: a compare-and-set against a row that has changed since the
+/// mover read it is refused naming what the row is now; nothing written.
+#[test]
+fn a_stale_expectation_of_the_row_is_refused_by_name() {
+    let (url, _store, mover) = movable("own_move_stale", "bor");
+    let open = opener(&url);
+    let mut record = client(&url);
+    let p1 = item("bor", "P1");
+    let read = assignment::now(&mut record, &p1).unwrap().unwrap();
+    // Raised past the seat since the read (as a switch's mint would).
+    record
+        .execute(
+            "UPDATE ownership_assignment SET epoch = nextval('ownership_epoch')
+              WHERE store = 'bor' AND item = 'P1'",
+            &[],
+        )
+        .unwrap();
+    let before = last_change(&mut record);
+    let words = refused(assignment::set(
+        &open,
+        &p1,
+        &intent(&read, (1, 1), "moved"),
+        &mover,
+    ));
+    assert!(
+        words.starts_with(MOVE_REFUSED)
+            && words.contains("not open in group 0 database 0 at epoch")
+            && words.contains("as this move read it"),
+        "{words}"
+    );
+    let fresh = assignment::now(&mut record, &p1).unwrap().unwrap();
+    assignment::set(&open, &p1, &intent(&fresh, (1, 1), "moved"), &mover).unwrap();
+    let moving = assignment::now(&mut record, &p1).unwrap().unwrap();
+    let elsewhere = Assigned {
+        moving_to: Some((1, 0)),
+        ..moving.clone()
+    };
+    let words = refused(assignment::set(
+        &open,
+        &p1,
+        &Change::Switch {
+            read: elsewhere,
+            kind: Moved::Partition,
+        },
+        &mover,
+    ));
+    assert!(
+        words.starts_with(MOVE_REFUSED) && words.contains("as this move read it"),
+        "{words}"
+    );
+    assert_eq!(last_change(&mut record), before + 1, "the intent alone");
+    assert_eq!(assignment::now(&mut record, &p1).unwrap(), Some(moving));
+}
+
+/// DL 2026-12-19, "CONSENSUS: M2 batch 1219b", item 1: each compare-and-set
+/// and the insert are won only by the record's current holder of the
+/// mover's seat at the token it holds it under. Another member, the same
+/// member at its seat's earlier epoch, and one holding it under an older
+/// generation are each refused naming the seat; nothing written.
+#[test]
+fn a_change_by_a_member_not_holding_the_movers_seat_is_refused_naming_the_seat() {
+    let (url, _store, mover) = movable("own_move_seat", "bor");
+    let open = opener(&url);
+    let mut record = client(&url);
+    let p1 = item("bor", "P1");
+    let read = assignment::now(&mut record, &p1).unwrap().unwrap();
+    let names_the_seat =
+        |words: &str| words.contains("seat bor/0 is") && words.contains("only its holder");
+    let another = Mover {
+        holder: "bor-x".into(),
+        ..mover.clone()
+    };
+    let assign = Change::Assign {
+        writer_group: 0,
+        database: 0,
+    };
+    let before = last_change(&mut record);
+    for (change, by) in [
+        (intent(&read, (1, 1), "moved"), &another),
+        (assign.clone(), &another),
+    ] {
+        let words = refused(assignment::set(&open, &item("bor", "P1"), &change, by));
+        assert!(names_the_seat(&words), "{words}");
+    }
+    let words = refused(assignment::set(
+        &open,
+        &item("bor", "P9"),
+        &assign,
+        &another,
+    ));
+    assert!(
+        names_the_seat(&words) && words.starts_with(ASSIGN_REFUSED),
+        "{words}"
+    );
+    assert_eq!(last_change(&mut record), before, "nothing written");
+
+    // The same member, its seat taken again since: its earlier token moves nothing.
+    let (_, retaken) = take(
+        &mut record,
+        "bor",
+        0,
+        2,
+        (Some(mover.holder.as_str()), mover.seat.epoch as i64),
+        &mover.holder,
+    )
+    .unwrap();
+    let read = assignment::now(&mut record, &p1).unwrap().unwrap();
+    let words = refused(assignment::set(
+        &open,
+        &p1,
+        &intent(&read, (1, 1), "moved"),
+        &mover,
+    ));
+    assert!(names_the_seat(&words), "{words}");
+
+    // Under an older generation: the record raised it, and the member took
+    // the seat again under the new one.
+    assert_eq!(raise(&mut record, "restore", Some("RST-1"), 2), Ok(2));
+    let (generation, epoch) =
+        take(&mut record, "bor", 0, 2, (None, retaken), &mover.holder).unwrap();
+    let older = Mover {
+        holder: mover.holder.clone(),
+        seat: Token {
+            generation: 1,
+            epoch: epoch as u64,
+        },
+    };
+    let read = assignment::now(&mut record, &p1).unwrap().unwrap();
+    let at = last_change(&mut record);
+    let words = refused(assignment::set(
+        &open,
+        &p1,
+        &intent(&read, (1, 1), "moved"),
+        &older,
+    ));
+    assert!(
+        names_the_seat(&words) && words.contains("generation 2"),
+        "{words}"
+    );
+    assert_eq!(last_change(&mut record), at, "nothing written");
+    let current = Mover {
+        seat: Token {
+            generation: generation as u32,
+            epoch: epoch as u64,
+        },
+        ..older
+    };
+    assert_eq!(
+        assignment::set(&open, &p1, &intent(&read, (1, 1), "moved"), &current),
+        Ok(read.token)
+    );
+}
+
+/// The interleaving item 1 closes: a take of the mover's seat in flight is
+/// waited for (the seat's row is locked), and once it commits the mover it
+/// deposed wins nothing.
+#[test]
+fn a_take_of_the_movers_seat_in_flight_is_waited_for_and_the_deposed_mover_wins_nothing() {
+    let (url, _store, mover) = movable("own_move_deposed", "bor");
+    let mut record = client(&url);
+    let p1 = item("bor", "P1");
+    let read = assignment::now(&mut record, &p1).unwrap().unwrap();
+    let mut taker = client(&url);
+    taker
+        .batch_execute(&format!(
+            "BEGIN; SELECT * FROM ownership_take_seat('bor', 0, 2, 'bor-0', {}, 'bor-y', 'lapsed')",
+            mover.seat.epoch
+        ))
+        .unwrap();
+    let answer = std::thread::scope(|scope| {
+        let moving = scope
+            .spawn(|| assignment::set(&opener(&url), &p1, &intent(&read, (1, 1), "moved"), &mover));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!moving.is_finished(), "the move waits on the take");
+        taker.batch_execute("COMMIT").unwrap();
+        moving.join().unwrap()
+    });
+    let words = refused(answer);
+    assert!(
+        words.contains("the mover's seat bor/0 is bor-y@"),
+        "{words}"
+    );
+    // Not moving; its token now the new holder's seat epoch, raised by the take.
+    let after = assignment::now(&mut record, &p1).unwrap().unwrap();
+    assert_eq!(
+        after,
+        Assigned {
+            token: after.token,
+            ..read.clone()
+        }
+    );
+    assert!(after.token.epoch > read.token.epoch, "{after:?}");
+}
+
+/// M2 10.7, the 1219b name: a new item is assigned once, by the holder
+/// of the seat its row names, its token that seat's; a second assignment
+/// is refused naming the row, and a group past the count by name. One
+/// change row, `ItemAssigned`.
+#[test]
+fn an_item_is_assigned_once_and_a_second_assignment_is_refused() {
+    let (url, _store, mover) = movable("own_assign", "lake");
+    let open = opener(&url);
+    let mut record = client(&url);
+    let one = holder_of_seat(&mut record, "lake", 1, "lake-1");
+    let range = item("lake", "quotes/0-32767");
+    let before = last_change(&mut record);
+    let token = assignment::set(
+        &open,
+        &range,
+        &Change::Assign {
+            writer_group: 1,
+            database: 1,
+        },
+        &one,
+    )
+    .unwrap();
+    assert_eq!(token, one.seat, "its group's seat's");
+    assert_eq!(
+        assignment::now(&mut record, &range).unwrap(),
+        Some(Assigned {
+            writer_group: 1,
+            database: Some(1),
+            moving_to: None,
+            token,
+        })
+    );
+    for (writer_group, database, by) in [(1, 1, &one), (0, 0, &mover)] {
+        let words = refused(assignment::set(
+            &open,
+            &range,
+            &Change::Assign {
+                writer_group,
+                database,
+            },
+            by,
+        ));
+        assert!(
+            words.starts_with(ASSIGN_REFUSED)
+                && words.contains(
+                    "lake's item quotes/0-32767 is assigned already, to group 1 database 1"
+                ),
+            "{words}"
+        );
+    }
+    let words = refused(assignment::set(
+        &open,
+        &item("lake", "trades"),
+        &Change::Assign {
+            writer_group: 2,
+            database: 0,
+        },
+        &mover,
+    ));
+    assert!(
+        words.starts_with(ASSIGN_REFUSED) && words.contains("2 writer groups"),
+        "{words}"
+    );
+    assert_eq!(
+        changed_after(&mut record, before),
+        vec![(
+            "assignment:lake/quotes/0-32767".to_string(),
+            None,
+            "1/1@0".to_string(),
+            "ItemAssigned".to_string()
+        )]
+    );
+}
+
+/// M2 2.3: a compare-and-set whose answer was lost is read back. Its
+/// session ended first, one sent and not committed rolls back and is
+/// answered not landed; one that committed is answered with the item's
+/// token.
+#[test]
+fn a_move_whose_answer_was_lost_is_read_back() {
+    use meridian_changes::generation::session;
+    let (url, _store, mover) = movable("own_move_lost", "bor");
+    let mut record = client(&url);
+    let p1 = item("bor", "P1");
+    let read = assignment::now(&mut record, &p1).unwrap().unwrap();
+    let change = intent(&read, (1, 1), "lost");
+    let mut lost = client(&url);
+    let sent_on = session(&mut lost).unwrap();
+    lost.batch_execute(&format!(
+        "BEGIN; SELECT * FROM ownership_move_intent('bor', 'P1', 0, 0, {}, 1, 1, 'bor-0', 1, {}, 'lost')",
+        read.token.epoch, mover.seat.epoch
+    ))
+    .unwrap();
+    assert_eq!(
+        assignment::landed(&mut client(&url), &p1, &change, Some(&sent_on)),
+        Ok(None),
+        "its session ended, the intent rolled back"
+    );
+    assert!(lost.is_closed() || lost.batch_execute("COMMIT").is_err());
+    assert_eq!(
+        assignment::now(&mut record, &p1).unwrap(),
+        Some(read.clone())
+    );
+
+    let assignment::Set::Won(token) = assignment::call(&mut client(&url), &p1, &change, &mover)
+    else {
+        panic!("the intent was refused");
+    };
+    assert_eq!(
+        assignment::landed(&mut client(&url), &p1, &change, None),
+        Ok(Some(token)),
+        "an intent that landed is read back with the item's token"
+    );
+    let moving = assignment::now(&mut record, &p1).unwrap().unwrap();
+    let switch = Change::Switch {
+        read: moving,
+        kind: Moved::Partition,
+    };
+    assert_eq!(
+        assignment::landed(&mut client(&url), &p1, &switch, None),
+        Ok(None),
+        "a switch not made has not landed"
+    );
+    let assignment::Set::Won(switched) = assignment::call(&mut client(&url), &p1, &switch, &mover)
+    else {
+        panic!("the switch was refused");
+    };
+    assert_eq!(
+        assignment::landed(&mut client(&url), &p1, &switch, None),
+        Ok(Some(switched))
+    );
+    assert_eq!(
+        assignment::landed(&mut client(&url), &p1, &change, None),
+        Ok(None),
+        "the intent's row is not as it left it now"
+    );
+}
+
+/// A record without 0043's functions: each call is answered as not made,
+/// by name, and never read back as an answer not known (M2 2.3: nothing
+/// ran).
+#[test]
+fn a_record_without_the_moves_answers_each_call_not_made_by_name() {
+    let (url, _store, mover) = movable("own_move_absent", "bor");
+    let mut record = client(&url);
+    let p1 = item("bor", "P1");
+    let read = assignment::now(&mut record, &p1).unwrap().unwrap();
+    record
+        .batch_execute(
+            "DROP FUNCTION ownership_move_intent; DROP FUNCTION ownership_move_switch;
+             DROP FUNCTION ownership_move_abort; DROP FUNCTION ownership_assign_item;",
+        )
+        .unwrap();
+    for (change, function) in [
+        (intent(&read, (1, 1), "moved"), "ownership_move_intent"),
+        (
+            Change::Switch {
+                read: read.clone(),
+                kind: Moved::Partition,
+            },
+            "ownership_move_switch",
+        ),
+        (Change::Abort { read: read.clone() }, "ownership_move_abort"),
+        (
+            Change::Assign {
+                writer_group: 0,
+                database: 0,
+            },
+            "ownership_assign_item",
+        ),
+    ] {
+        match assignment::set(&opener(&url), &p1, &change, &mover) {
+            Err(NotSet::Failed(words)) => assert!(
+                words.contains(&format!(
+                    "the record has no {function} (configuration migration 0043)"
+                )) && !words.contains("lost"),
+                "{words}"
+            ),
+            other => panic!("{function}: {other:?}"),
+        }
+    }
+}
+
+/// M2 10.7, amended (DL 2026-12-20, "CONSENSUS: rows 4d L9"): a new
+/// item's row is inserted only by the record's current holder of the seat
+/// of the group the row names, at its token, compared in the insert's own
+/// statement. The mover's seat naming group 1 is refused; group 1's
+/// holder naming group 0 is refused; group 1's holder naming group 1 wins,
+/// its token group 1's seat's; a holder group 1's seat was taken from
+/// since wins nothing. Each refusal names the seat and writes nothing.
+/// Before, only the holder of the store's group-0 seat inserted, for any
+/// group.
+#[test]
+fn a_new_item_is_assigned_only_by_the_holder_of_the_seat_its_row_names() {
+    let (url, _store, mover) = movable("own_assign_seat", "lake");
+    let open = opener(&url);
+    let mut record = client(&url);
+    let one = holder_of_seat(&mut record, "lake", 1, "lake-1");
+    let new = item("lake", "bars");
+    let assign = |writer_group| Change::Assign {
+        writer_group,
+        database: writer_group,
+    };
+    let before = last_change(&mut record);
+    let words = refused(assignment::set(&open, &new, &assign(1), &mover));
+    assert!(
+        words.starts_with(ASSIGN_REFUSED)
+            && words.contains("the seat lake/1 is lake-1@")
+            && words.contains("only its holder assigns lake's item bars to writer group 1"),
+        "{words}"
+    );
+    let words = refused(assignment::set(&open, &new, &assign(0), &one));
+    assert!(
+        words.starts_with(ASSIGN_REFUSED) && words.contains("the seat lake/0 is lake-0@"),
+        "{words}"
+    );
+    assert_eq!(last_change(&mut record), before, "nothing written");
+    assert_eq!(assignment::now(&mut record, &new).unwrap(), None);
+
+    assert_eq!(
+        assignment::set(&open, &new, &assign(1), &one),
+        Ok(one.seat),
+        "group 1's holder places group 1's item, its token group 1's seat's"
+    );
+    assert_eq!(
+        changed_after(&mut record, before),
+        vec![(
+            "assignment:lake/bars".to_string(),
+            None,
+            "1/1@0".to_string(),
+            "ItemAssigned".to_string()
+        )]
+    );
+
+    // Deposed: group 1's seat taken by another since.
+    holder_of_seat(&mut record, "lake", 1, "lake-1b");
+    let at = last_change(&mut record);
+    let words = refused(assignment::set(
+        &open,
+        &item("lake", "quotes"),
+        &assign(1),
+        &one,
+    ));
+    assert!(
+        words.starts_with(ASSIGN_REFUSED) && words.contains("the seat lake/1 is lake-1b@"),
+        "{words}"
+    );
+    assert_eq!(last_change(&mut record), at, "nothing written");
+    assert_eq!(
+        assignment::now(&mut record, &item("lake", "quotes")).unwrap(),
+        None
+    );
+}
+
+/// M2 10.7, a lost race (DL 2026-12-20, L9 condition 4): two groups'
+/// holders insert the same new item at once, the first's insert not yet
+/// committed when the second is sent. One row is left, and the loser is
+/// refused naming the winner's group and database. Before, group 1's
+/// holder won nothing.
+#[test]
+fn two_groups_assigning_one_new_item_leave_one_row_and_the_loser_is_refused_naming_the_winner() {
+    let (url, _store, zero) = movable("own_assign_race", "lake");
+    let mut record = client(&url);
+    let one = holder_of_seat(&mut record, "lake", 1, "lake-1");
+    let new = item("lake", "trades");
+    let mut first = client(&url);
+    first
+        .batch_execute(&format!(
+            "BEGIN; SELECT * FROM ownership_assign_item('lake', 'trades', 1, 1, 'lake-1', {}, {})",
+            one.seat.generation, one.seat.epoch
+        ))
+        .unwrap();
+    let answer = std::thread::scope(|scope| {
+        let second = scope.spawn(|| {
+            assignment::set(
+                &opener(&url),
+                &new,
+                &Change::Assign {
+                    writer_group: 0,
+                    database: 0,
+                },
+                &zero,
+            )
+        });
+        // Whether it reaches its insert before or after this commit, its
+        // insert waits on the first's or finds its row.
+        first.batch_execute("COMMIT").unwrap();
+        second.join().unwrap()
+    });
+    let words = refused(answer);
+    assert!(
+        words.starts_with(ASSIGN_REFUSED)
+            && words.contains("lake's item trades is assigned already, to group 1 database 1"),
+        "{words}"
+    );
+    let rows: i64 = record
+        .query_one(
+            "SELECT count(*) FROM ownership_assignment WHERE store = 'lake' AND item = 'trades'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(rows, 1, "one row");
+    let held = assignment::now(&mut record, &new).unwrap().unwrap();
+    assert_eq!((held.writer_group, held.database), (1, Some(1)));
+}
+
+/// M2 2.5 rule 2 (DL 2026-12-20, L9): nothing is assigned before the
+/// store's seed. With no count recorded, any assignment is refused naming
+/// the count; with the seats seeded and none taken yet, refused naming the
+/// seat's holder as none. Nothing written either time.
+#[test]
+fn no_item_is_assigned_before_its_stores_seed_has_seeded_and_a_seat_is_taken() {
+    let (url, _store) = store_at("own_assign_unseeded");
+    let open = opener(&url);
+    let mut record = client(&url);
+    let new = item("lake", "bars");
+    let by = Mover {
+        holder: "lake-0".into(),
+        seat: Token {
+            generation: 1,
+            epoch: 4,
+        },
+    };
+    let assign = Change::Assign {
+        writer_group: 0,
+        database: 0,
+    };
+    let before = last_change(&mut record);
+    let words = refused(assignment::set(&open, &new, &assign, &by));
+    assert!(
+        words.starts_with(ASSIGN_REFUSED) && words.contains("lake has 0 writer groups"),
+        "{words}"
+    );
+    assert_eq!(last_change(&mut record), before, "nothing written");
+    seed(&mut record, "lake", 2, 0, 4).unwrap();
+    seed(&mut record, "lake", 2, 1, 9).unwrap();
+    let seeded = last_change(&mut record);
+    let words = refused(assignment::set(&open, &new, &assign, &by));
+    assert!(
+        words.starts_with(ASSIGN_REFUSED) && words.contains("the seat lake/0 is none@4"),
+        "{words}"
+    );
+    assert_eq!(last_change(&mut record), seeded, "nothing written");
+    assert_eq!(assignment::now(&mut record, &new).unwrap(), None);
 }

@@ -292,7 +292,7 @@ mod tests {
 
     #[test]
     fn a_plugin_built_for_the_current_contract_is_admitted() {
-        assert_eq!(admit("v31"), Ok(31));
+        assert_eq!(admit("v32"), Ok(32));
     }
 
     #[test]
@@ -314,7 +314,7 @@ mod tests {
             admit("v30"),
             Err(
                 "the plugin was built against contract v30, older than this sidecar accepts \
-                 (v31 through v31); rebuild it against v31 or later"
+                 (v31 through v32); rebuild it against v31 or later"
                     .into()
             )
         );
@@ -469,7 +469,7 @@ mod tests {
             admit("v1"),
             Err(
                 "the plugin was built against contract v1, older than this sidecar accepts \
-                 (v31 through v31); rebuild it against v31 or later"
+                 (v31 through v32); rebuild it against v31 or later"
                     .into()
             )
         );
@@ -478,11 +478,11 @@ mod tests {
     #[test]
     fn a_contract_newer_than_this_sidecar_is_refused_naming_both_halves() {
         assert_eq!(
-            admit("v32"),
+            admit("v33"),
             Err(
-                "the plugin was built against contract v32, newer than this sidecar \
-                 (v31 through v31); upgrade the runtime, or rebuild the plugin against \
-                 v31 or earlier"
+                "the plugin was built against contract v33, newer than this sidecar \
+                 (v31 through v32); upgrade the runtime, or rebuild the plugin against \
+                 v32 or earlier"
                     .into()
             )
         );
@@ -493,7 +493,7 @@ mod tests {
         assert_eq!(
             admit(""),
             Err(
-                "the plugin declared no contract version; this sidecar accepts v31 through v31"
+                "the plugin declared no contract version; this sidecar accepts v31 through v32"
                     .into()
             )
         );

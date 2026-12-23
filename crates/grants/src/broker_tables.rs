@@ -17,7 +17,7 @@ pub struct Topic {
 }
 
 /// Every row but an internal one, by topic.
-pub static TOPICS: [Topic; 295] = [
+pub static TOPICS: [Topic; 305] = [
     Topic {
         topic: "platform.analytics.command.answer-price-batch",
         kind: "command",
@@ -637,6 +637,12 @@ pub static TOPICS: [Topic; 295] = [
         subscriber: &["conductor"],
     },
     Topic {
+        topic: "platform.config.command.record-external-accounts",
+        kind: "command",
+        publisher: &["custody"],
+        subscriber: &["conductor"],
+    },
+    Topic {
         topic: "platform.config.command.record-move",
         kind: "command",
         publisher: &["sidecar"],
@@ -646,6 +652,18 @@ pub static TOPICS: [Topic; 295] = [
         topic: "platform.config.command.record-plugin-upload",
         kind: "command",
         publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.command.record-sign-in",
+        kind: "command",
+        publisher: &["dashboard"],
+        subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.command.record-venue-catalogue",
+        kind: "command",
+        publisher: &["connectivity"],
         subscriber: &["conductor"],
     },
     Topic {
@@ -797,6 +815,12 @@ pub static TOPICS: [Topic; 295] = [
         kind: "command",
         publisher: &["dashboard"],
         subscriber: &["conductor"],
+    },
+    Topic {
+        topic: "platform.config.event.access-changed",
+        kind: "event",
+        publisher: &["conductor"],
+        subscriber: &["dashboard"],
     },
     Topic {
         topic: "platform.config.event.egress-approvals-changed",
@@ -1041,7 +1065,7 @@ pub static TOPICS: [Topic; 295] = [
     Topic {
         topic: "platform.deployment.event.component-reported",
         kind: "event",
-        publisher: &["analytics", "bor", "conductor", "dashboard", "instrument", "lake", "launcher", "street"],
+        publisher: &["analytics", "bor", "broker", "conductor", "dashboard", "instrument", "lake", "launcher", "street"],
         subscriber: &["conductor"],
     },
     Topic {
@@ -1049,6 +1073,12 @@ pub static TOPICS: [Topic; 295] = [
         kind: "event",
         publisher: &["sidecar"],
         subscriber: &["conductor", "dashboard"],
+    },
+    Topic {
+        topic: "platform.deployment.query.list-launched-workloads",
+        kind: "query",
+        publisher: &["conductor"],
+        subscriber: &["launcher"],
     },
     Topic {
         topic: "platform.deployment.query.read-component-health",
@@ -1282,6 +1312,12 @@ pub static TOPICS: [Topic; 295] = [
         topic: "platform.lake.query.list-dataset-gaps",
         kind: "query",
         publisher: &["dashboard"],
+        subscriber: &["lake"],
+    },
+    Topic {
+        topic: "platform.lake.query.list-dataset-subjects",
+        kind: "query",
+        publisher: &["dashboard", "data", "signal"],
         subscriber: &["lake"],
     },
     Topic {
@@ -1519,6 +1555,18 @@ pub static TOPICS: [Topic; 295] = [
         subscriber: &["instrument"],
     },
     Topic {
+        topic: "platform.reference.command.record-missing-instrument",
+        kind: "command",
+        publisher: &["connectivity", "custody", "data"],
+        subscriber: &["instrument"],
+    },
+    Topic {
+        topic: "platform.reference.command.record-pulled-instrument",
+        kind: "command",
+        publisher: &["conductor"],
+        subscriber: &["instrument"],
+    },
+    Topic {
         topic: "platform.reference.command.report-event-group",
         kind: "command",
         publisher: &["data"],
@@ -1633,6 +1681,12 @@ pub static TOPICS: [Topic; 295] = [
         subscriber: &["instrument"],
     },
     Topic {
+        topic: "platform.reference.query.find-instruments",
+        kind: "query",
+        publisher: &["compliance", "connectivity", "data", "ems", "oms", "operations", "portfolio", "reference", "reporting"],
+        subscriber: &["instrument"],
+    },
+    Topic {
         topic: "platform.reference.query.list-calendars",
         kind: "query",
         publisher: &["dashboard"],
@@ -1659,7 +1713,7 @@ pub static TOPICS: [Topic; 295] = [
     Topic {
         topic: "platform.reference.query.list-replacements",
         kind: "query",
-        publisher: &["compliance", "confirmation", "connectivity", "custody", "data", "ems", "oms", "operations", "portfolio", "reference", "reporting", "servicing", "settlement", "signal"],
+        publisher: &["compliance", "confirmation", "connectivity", "custody", "data", "ems", "lake", "oms", "operations", "portfolio", "reference", "reporting", "servicing", "settlement", "signal"],
         subscriber: &["instrument"],
     },
     Topic {
@@ -1730,6 +1784,12 @@ pub static TOPICS: [Topic; 295] = [
     },
     Topic {
         topic: "platform.street.command.record-holdings-statement",
+        kind: "command",
+        publisher: &["custody"],
+        subscriber: &["street"],
+    },
+    Topic {
+        topic: "platform.street.command.record-sync-status",
         kind: "command",
         publisher: &["custody"],
         subscriber: &["street"],
@@ -1810,9 +1870,10 @@ pub const ROLES: [&str; 15] = [
 ];
 
 /// The deployment's own components.
-pub const COMPONENTS: [&str; 10] = [
+pub const COMPONENTS: [&str; 11] = [
     "analytics",
     "bor",
+    "broker",
     "conductor",
     "dashboard",
     "first-run",
@@ -1835,8 +1896,9 @@ pub const RUNTIME_COMPONENTS: [&str; 4] = [
 ];
 
 /// The components holding a credential of their own.
-pub const OWN_CREDENTIAL: [&str; 3] = [
+pub const OWN_CREDENTIAL: [&str; 4] = [
     "analytics",
+    "broker",
     "first-run",
     "instrument",
 ];
@@ -1854,7 +1916,7 @@ pub struct Internal {
 }
 
 /// Every internal row some component takes, by topic.
-pub static INTERNAL: [Internal; 18] = [
+pub static INTERNAL: [Internal; 19] = [
     Internal {
         topic: "platform.analytics.internal.compute-unit",
         publisher: &["analytics"],
@@ -1893,7 +1955,7 @@ pub static INTERNAL: [Internal; 18] = [
     },
     Internal {
         topic: "platform.book.internal.read-changes",
-        publisher: &["bor"],
+        publisher: &["bor", "conductor"],
         subscriber: &["bor"],
         also_granted: &["analytics"],
     },
@@ -1910,6 +1972,12 @@ pub static INTERNAL: [Internal; 18] = [
         also_granted: &[],
     },
     Internal {
+        topic: "platform.dashboard.internal.event.person.*",
+        publisher: &["dashboard"],
+        subscriber: &["dashboard"],
+        also_granted: &[],
+    },
+    Internal {
         topic: "platform.lake.internal.changes.*",
         publisher: &["lake"],
         subscriber: &["lake"],
@@ -1923,7 +1991,7 @@ pub static INTERNAL: [Internal; 18] = [
     },
     Internal {
         topic: "platform.lake.internal.read-changes",
-        publisher: &["lake"],
+        publisher: &["bor", "conductor", "lake"],
         subscriber: &["lake"],
         also_granted: &["analytics"],
     },
@@ -1959,7 +2027,7 @@ pub static INTERNAL: [Internal; 18] = [
     },
     Internal {
         topic: "platform.street.internal.read-changes",
-        publisher: &["street"],
+        publisher: &["conductor", "street"],
         subscriber: &["street"],
         also_granted: &[],
     },

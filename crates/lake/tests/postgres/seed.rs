@@ -157,3 +157,61 @@ fn the_lake_seed_reads_its_database_as_one_snapshot() {
         held.epochs
     );
 }
+
+/// M2 2.4, 2.5 ("shard fences included"; ruled 2026-12-14): the lake's
+/// shard fences are read for the seed, each (instance, shard) and its epoch.
+#[test]
+fn the_lake_seed_reads_its_shard_fences() {
+    let (fenced_url, store) = isolated("lake_seed_shards");
+    postgres::Client::connect(&fenced_url, postgres::NoTls)
+        .unwrap()
+        .batch_execute(
+            "INSERT INTO lake_shard_fence (instance, shard, epoch) VALUES ('plugin-x', 1, 9)",
+        )
+        .unwrap();
+    let fences = vec![seat::ShardFence {
+        instance: "plugin-x".into(),
+        shard: 1,
+        epoch: 9,
+    }];
+    assert_eq!(store.seed_shards().unwrap(), fences);
+    assert_eq!(
+        store.seed_held(1, 0, 1).unwrap().shards,
+        fences,
+        "the migrate reads them in the seed's one snapshot"
+    );
+}
+
+/// Review-b1-rows-1-2 F10 (ruled into part 3a with the lineage): a range a
+/// split closed admits no write and has no writer to fence -- its rows are
+/// read up to its close, through the store's lineage -- so it is no item of
+/// the record's (M2 2.2's states are `open` and `moving`; 2.5's seed names
+/// no lineage). Its children, open, are items.
+#[test]
+fn a_range_a_split_closed_is_not_seeded_as_an_item() {
+    let (url, store) = isolated("lake_seed_closed");
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .batch_execute(
+            "INSERT INTO lake_partition (dataset, head, epoch, writer_group, closed_at) VALUES
+                 ('split-1:daily', 5, 7, 0, 5);
+             INSERT INTO lake_partition (dataset, head, epoch, writer_group, lo, hi, parent)
+             VALUES ('split-1:daily/0-32767', 8, 7, 0, 0, 32767, 'split-1:daily'),
+                    ('split-1:daily/32768-65535', 6, 7, 0, 32768, 65535, 'split-1:daily')",
+        )
+        .unwrap();
+    let items: Vec<String> = store
+        .seed_heads(1, 0, 1)
+        .unwrap()
+        .into_iter()
+        .map(|head| head.item)
+        .filter(|item| item.starts_with("split-1"))
+        .collect();
+    assert_eq!(
+        items,
+        vec![
+            "split-1:daily/0-32767".to_string(),
+            "split-1:daily/32768-65535".to_string()
+        ]
+    );
+}

@@ -34,6 +34,16 @@
       ]
     },
     {
+      "component": "broker",
+      "credential": "broker",
+      "domain": [],
+      "interim": null,
+      "jetstream": [],
+      "kubernetes_service_account": [
+        "{fullname}-broker"
+      ]
+    },
+    {
       "component": "conductor",
       "credential": "runtime",
       "domain": [

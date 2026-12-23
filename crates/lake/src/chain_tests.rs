@@ -592,6 +592,43 @@ async fn a_statistic_is_recorded_per_series_and_date_heard_and_read() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn short_interest_and_fails_to_deliver_are_recorded_and_read_by_kind() {
+    // Contract 32, row 9: the two kinds, accepted and served, nothing else.
+    let h = harness();
+    let of = |kind: StatisticKind, date: &str| Statistic {
+        kind: kind as i32,
+        meta: meta(
+            &format!("{}:{date}", kind.as_str_name()),
+            AAPL,
+            vec![],
+            date,
+        ),
+        ..open_interest(OSI_CALL, date, "1000")
+    };
+    let rows = vec![
+        Observation::Statistic(of(StatisticKind::ShortInterest, "2026-10-07")),
+        Observation::Statistic(of(StatisticKind::FailsToDeliver, "2026-10-07")),
+    ];
+    assert_eq!(record(&h, "statistics", rows).unwrap(), (2, 0, 0));
+    for kind in [StatisticKind::ShortInterest, StatisticKind::FailsToDeliver] {
+        let read = tokio::task::block_in_place(|| {
+            h.lake.list_statistics(
+                ListStatisticsRequest {
+                    subjects: subjects(AAPL),
+                    business_date: "2026-10-07".into(),
+                    kinds: vec![kind as i32],
+                    ..Default::default()
+                },
+                &envelope("signal-1"),
+            )
+        })
+        .unwrap();
+        assert_eq!(read.statistics.len(), 1, "{kind:?}");
+        assert_eq!(read.statistics[0].kind, kind as i32);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_trade_keeps_the_quote_in_force_at_its_print() {
     let h = harness();
     let trade = Trade {

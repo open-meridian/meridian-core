@@ -192,13 +192,8 @@ fn a_pointer_only_here_is_decided_across_databases_once_every_one_has_seeded() {
     // Database 0's container: group 0's open head, group 1's pointer.
     assert_eq!(seed(&mut client, "lake", 2, 0, 7), Ok(7));
     assert_eq!(
-        seed(
-            &mut client,
-            "lake",
-            2,
-            1,
-            meridian_changes::moves::POINTER_EPOCH
-        ),
+        // -1: the seed's word for a head a move let go.
+        seed(&mut client, "lake", 2, 1, -1),
         Ok(0),
         "a pointer here and no open head here is not refused here"
     );
@@ -224,13 +219,8 @@ fn a_pointer_only_here_is_decided_across_databases_once_every_one_has_seeded() {
     );
     // A second upgrade: the pointer reported again lowers nothing.
     assert_eq!(
-        seed(
-            &mut client,
-            "lake",
-            2,
-            1,
-            meridian_changes::moves::POINTER_EPOCH
-        ),
+        // -1: the seed's word for a head a move let go.
+        seed(&mut client, "lake", 2, 1, -1),
         Ok(41)
     );
     assert_eq!(seat_now(&mut client, "lake", 1).1, 41);
@@ -590,12 +580,50 @@ fn a_seed_below_the_sequence_still_writes_the_sequences_value() {
     let (_, after) = take(&mut client, "conductor", 0, 1, (None, 5), "conductor-a_1").unwrap();
     assert_eq!(after, taken + 1, "and the next mint is the next number");
 
-    assert_eq!(seed(&mut client, "bor", 1, 0, after), Ok(after));
+    assert_eq!(
+        seed(&mut client, "bor", 1, 0, after),
+        Ok(taken),
+        "bor's seat names a holder: it keeps its epoch (DL 2026-12-22)"
+    );
     assert_eq!(
         sequence_row(&mut client),
         (after, 0),
         "a seed at the sequence's value sets it again too"
     );
+}
+
+/// M2 2.3, 3.2 (DL 2026-12-22, the seat seed and a held seat): a taker
+/// that read a dead holder's seat wins its compare-and-set though a
+/// migrate's seed ran between its read and its take, with an epoch above
+/// the seat's: the seed left the held seat as the taker read it. The take
+/// mints above the epoch the seed was given. Before, the seed raised the
+/// seat's epoch under its holder and the take was refused: "another took
+/// it".
+#[test]
+fn a_taker_that_read_a_dead_holders_seat_wins_across_a_seed_given_a_greater_epoch() {
+    let (url, _store) = store_at("own_seed_taker");
+    let mut client = client(&url);
+    assert_eq!(seed(&mut client, "lake", 2, 1, 3), Ok(3));
+    let (_, dead) = take(&mut client, "lake", 1, 2, (None, 3), "lake-a_1").unwrap();
+    let read = seat_now(&mut client, "lake", 1);
+    assert_eq!((read.0.as_deref(), read.1), (Some("lake-a_1"), dead));
+    let given = dead + 40;
+    seed(&mut client, "lake", 2, 1, given).expect("the seed runs");
+    let (_, taken) = take(
+        &mut client,
+        "lake",
+        1,
+        2,
+        (read.0.as_deref(), read.1),
+        "lake-b_2",
+    )
+    .expect("the taker's compare-and-set against the seat it read");
+    assert!(
+        taken > given,
+        "minted above the epoch the seed was given: {taken}"
+    );
+    let now = seat_now(&mut client, "lake", 1);
+    assert_eq!((now.0.as_deref(), now.1), (Some("lake-b_2"), taken));
 }
 
 /// The seed reads the sequence and sets it: no take mints between the two,

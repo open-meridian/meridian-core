@@ -1467,6 +1467,7 @@ async fn the_report_carries_the_interface_the_plugin_declared() {
                 roles: vec![],
             },
         ],
+        ..Default::default()
     };
     sidecar
         .register(Request::new(RegisterRequest {
@@ -1584,6 +1585,7 @@ async fn a_page_serving_no_level_is_refused_at_registration_naming_it() {
                         levels,
                         roles: vec![],
                     }],
+                    ..Default::default()
                 }),
                 ..Default::default()
             }))
@@ -2290,6 +2292,7 @@ async fn a_role_less_page_on_two_roles_or_one_naming_a_stranger_is_refused() {
             levels: vec![AccessLevel::Write as i32],
             roles,
         }],
+        ..Default::default()
     };
     let sidecar = || {
         let bus = Arc::new(Bus::single(

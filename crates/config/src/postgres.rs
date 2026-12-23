@@ -124,6 +124,9 @@ pub const CHANGES: meridian_changes::captured::Spec = meridian_changes::captured
             "the store's takeovers, written as the epoch is raised, beside its control partition",
         ),
     ],
+    // Each committed transaction, whoever made it, so every dashboard
+    // replica reads the access records again (v32 item 13).
+    announce: Some(crate::service::announce_access_changed),
 };
 
 /// One row of `config_plugin_setting_declaration` as it is kept, or as a

@@ -120,6 +120,7 @@ fn run() -> Result<(), String> {
                         epochs: held.epochs,
                         heads: held.heads,
                         accounts: held.accounts,
+                        shards: held.shards,
                         ..Default::default()
                     })
                 })?;
@@ -437,23 +438,35 @@ fn run() -> Result<(), String> {
                 .map_err(|failed| failed.to_string())?;
             Ok(())
         })?;
-        // A sole writer waits here for its migrate's stamp, and told to
-        // stop meanwhile adopts nothing and stops (review-245-r6 F1).
+        // Each first placement made in the ownership record, and each
+        // account a member has not seen looked up there, where this writer
+        // took its seat there (M2 4.5): the record is the index.
+        if let Some((open, seated)) = holding.mover() {
+            for store in &every_database {
+                store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+            }
+        }
+        // A writer with no lease a record is named to takes its seat here
+        // at its start, waiting in place while it is not taken; one no
+        // record is named to adopts, unless its heads carry a record's
+        // generation (DL 2026-12-21). Told to stop meanwhile, it takes and
+        // adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {
             holding.epoch(
                 &told,
-                // Every database it adopts in: its own, and each its
-                // partitions' heads are ahead in (step 3d).
+                // Whether any database it adopts in -- its own, and each
+                // its partitions' heads are ahead in (step 3d) -- carries a
+                // record's generation.
                 || {
                     for database in &every_database {
-                        if !database
+                        if database
                             .stamped()
                             .map_err(|failed| format!("the book's database: {failed}"))?
                         {
-                            return Ok(false);
+                            return Ok(true);
                         }
                     }
-                    Ok(true)
+                    Ok(false)
                 },
                 || {
                     meridian_bor::Store::adopt(record.as_ref())
@@ -636,47 +649,61 @@ fn run() -> Result<(), String> {
         // checkpoint 5, item 32), which the lake's control writer asks of
         // every group before it answers a take.
         meridian_bor::service::serve_shard_raises(&bus, Arc::clone(&store), groups.mine());
+        // A partition moved into this writer group through the ownership
+        // record is opened by this group's writer from the record, handed
+        // on by the mover (M2 4.2 step 5; DL 2026-12-20, ruling A): served
+        // by each group that does not run the moves, where this writer
+        // took its seat in the record.
+        if !groups.holds_control() && holding.mover().is_some() {
+            meridian_bor::partition_moves::serve_opens(&bus, every_database.clone());
+        }
         // A partition's move (step 3d; section 6.8): the control partition's
         // group runs each, one at a time, over every database.
         if groups.holds_control() {
-            let mover = Arc::new(
-                meridian_bor::partition_moves::Mover::new(
-                    every_database.clone(),
-                    groups,
-                    meridian_bor::partition_moves::Settings::from_env(),
-                    clock(),
-                )
-                .waiting_for_rollout(
-                    revision.clone(),
-                    meridian_member::member::seen_every_and_within().1,
-                )
-                .journalling(bus.clone(), Arc::clone(&store)),
-            );
+            let mover = meridian_bor::partition_moves::Mover::new(
+                every_database.clone(),
+                groups,
+                meridian_bor::partition_moves::Settings::from_env(),
+                clock(),
+            )
+            .waiting_for_rollout(
+                revision.clone(),
+                meridian_member::member::seen_every_and_within().1,
+            )
+            .journalling(bus.clone(), Arc::clone(&store));
+            // Through the ownership record where this writer took its seat
+            // there (M2 4.2): each move intended, switched or aborted by
+            // the holder of the book's group-0 seat, at its token as held
+            // at each ask.
+            // Each partition a move switched to another group handed to
+            // that group's member, which opens it from the record (4.2
+            // step 5).
+            let mover = Arc::new(match holding.mover() {
+                Some((open, seated)) => mover
+                    .through_record(open, seated)
+                    .handing_opens(meridian_bor::partition_moves::opens_handed_on(bus.clone())),
+                None => mover,
+            });
             meridian_bor::partition_moves::serve(&bus, &store, &mover);
             // A changed count of writer groups (section 6.8, Triggers): each
             // partition its head names for another group than its owner at
             // the count now moved to it, one at a time, at start and each
             // minute after.
-            // One group: each account's move closed and never opened,
-            // opened, at start and each minute after (step 3d); with
-            // several, the rebalance below does it too.
+            // One group: each move the record holds `moving` finished or
+            // undone from the record, then each account's move closed and
+            // never opened, opened, at start and each minute after (M2 4.2,
+            // Crashes; step 3d); with several, the rebalance below does both.
             if !groups.several() {
-                let (bus, store, databases) =
-                    (bus.clone(), Arc::clone(&store), every_database.clone());
+                let (bus, store, mover) = (bus.clone(), Arc::clone(&store), Arc::clone(&mover));
                 meridian_member::background(async move {
                     loop {
-                        let (bus, store, databases) =
-                            (bus.clone(), Arc::clone(&store), databases.clone());
+                        let (bus, store, mover) =
+                            (bus.clone(), Arc::clone(&store), Arc::clone(&mover));
                         let _ = tokio::task::spawn_blocking(move || {
-                            let settings = meridian_bor::partition_moves::Settings::from_env();
-                            let before = meridian_clock::Clock::now_ns(clock().as_ref())
-                                - 2 * settings.switch.as_nanos() as i64;
-                            meridian_bor::moves::finish_opens(
+                            meridian_bor::partition_moves::sweep_one_group(
                                 &bus,
                                 store.as_ref(),
-                                &databases,
-                                &settings,
-                                before,
+                                &mover,
                             )
                         })
                         .await;

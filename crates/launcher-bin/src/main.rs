@@ -555,6 +555,7 @@ fn run() -> Result<(), String> {
                 let gone = removing.remove(request)?;
                 Ok(("meridian.v1.RemovePluginReply".into(), gone.encode_to_vec()))
             });
+            meridian_launcher_bin::not_served::serve(&bus);
             // The data configuration (contract v18, W10.1): each launched
             // plugin's entitled datasets written for the broker.
             let mut configuration =

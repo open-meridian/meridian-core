@@ -63,6 +63,7 @@ services:
       MERIDIAN_NATS_RUNTIME: runtime-dev-only
       MERIDIAN_NATS_INSTRUMENT: instrument-dev-only
       MERIDIAN_NATS_ANALYTICS: analytics-dev-only
+      MERIDIAN_NATS_BROKER: broker-dev-only
       MERIDIAN_NATS_REFERENCE_1: reference-1-dev-only
       MERIDIAN_NATS_CUSTODY_TEST_1: custody-test-1-dev-only
       MERIDIAN_NATS_CUSTODY_TEST_2: custody-test-2-dev-only
@@ -94,27 +95,35 @@ services:
   # Three servers of one broker, for the bus's tests alone (step 3d, stage T's
   # review, finding 5): `ha` runs the broker as three, and a member's
   # subscriptions reach the servers it is not connected to after the one it
-  # is. No identities: what is tested is that a member says it is subscribed
-  # only once every server holds its subscriptions. Started by `make
-  # test-broker`; never part of a deployment.
+  # is. No identities but two test users: what is tested is that a member
+  # says it is subscribed only once every server holds its subscriptions,
+  # and that one a server refused says so once it is at a server that
+  # grants (PR 247: nats-a refuses `moved` what nats-b and nats-c grant it;
+  # crates/bus/tests/cluster). Started by `make test-broker`; never part of
+  # a deployment.
   nats-a: &test-cluster-server
     profiles: [tests]
     image: nats:2.14.10-alpine
-    command: ["-n", "core-test-nats-a", "--cluster_name", "core-test", "-m", "8222",
+    volumes:
+      - ./crates/bus/tests/cluster:/etc/nats-test:ro
+    command: ["-c", "/etc/nats-test/refuses.conf",
+              "-n", "core-test-nats-a", "--cluster_name", "core-test", "-m", "8222",
               "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://core-test-nats-a:6222,nats://core-test-nats-b:6222,nats://core-test-nats-c:6222"]
     networks:
       meridian:
         aliases: [core-test-nats-a]
   nats-b:
     <<: *test-cluster-server
-    command: ["-n", "core-test-nats-b", "--cluster_name", "core-test", "-m", "8222",
+    command: ["-c", "/etc/nats-test/grants.conf",
+              "-n", "core-test-nats-b", "--cluster_name", "core-test", "-m", "8222",
               "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://core-test-nats-a:6222,nats://core-test-nats-b:6222,nats://core-test-nats-c:6222"]
     networks:
       meridian:
         aliases: [core-test-nats-b]
   nats-c:
     <<: *test-cluster-server
-    command: ["-n", "core-test-nats-c", "--cluster_name", "core-test", "-m", "8222",
+    command: ["-c", "/etc/nats-test/grants.conf",
+              "-n", "core-test-nats-c", "--cluster_name", "core-test", "-m", "8222",
               "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://core-test-nats-a:6222,nats://core-test-nats-b:6222,nats://core-test-nats-c:6222"]
     networks:
       meridian:
@@ -276,11 +285,11 @@ services:
       # The configuration store: what a deployment admin authors. Its tables
       # are prefixed config_, so it can share a schema with the other stores.
       MERIDIAN_CONFIG_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
-      # The ownership record, as the chart names it to each seat holder: its
-      # migrate seeds the conductor's seat there (M2 2.5). The stores here
-      # hold no lease and take nothing over, so none is named one: their
-      # migrates run before the conductor's, which makes the record.
-      MERIDIAN_CONTROL_DATABASE_URL: ${MERIDIAN_CONFIG_DATABASE_URL:-postgres://meridian:meridian@core-postgres:5432/meridian}
+      # No ownership record is named here, to the conductor or any store: a
+      # member told one takes its seat through it, and the conductor, the
+      # raiser, would need a generation floor, which compose has no API
+      # server for (DL 2026-12-21). Every member adopts its epoch. A compose
+      # database made before this needs `docker compose down -v` once.
       MERIDIAN_BROKER_URL: nats://runtime:runtime-dev-only@nats:4222
       MERIDIAN_KEY_PATH: /var/lib/meridian/key.pem
       MERIDIAN_PLATFORM_ADDRESS: ${MERIDIAN_PLATFORM_ADDRESS:-http://site:8000}

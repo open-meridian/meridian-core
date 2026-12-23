@@ -119,6 +119,30 @@ impl Books {
         }
     }
 
+    /// A book a commit decided, under its head's lock (M2 3.3, the
+    /// held-state check, both directions; T8): it is held in place of the
+    /// copy held before, behind it or not. A copy held further on is kept
+    /// only where it holds this commit's entry -- a later commit of the
+    /// same history, put first. One that does not is a history the
+    /// database no longer holds (a store database that lost a tail), or one
+    /// it cannot tell from it: nothing is held, and the next read is the
+    /// record's, never folded forward over it.
+    pub(crate) fn put_decided(&mut self, book: Book, bound: usize) {
+        let ahead = self.held.get(&book.account_id).is_some_and(|(held, _, _)| {
+            reached(held) > reached(&book)
+                && !book.entries.last().is_some_and(|last| {
+                    held.entries
+                        .iter()
+                        .any(|entry| entry.entry_id == last.entry_id)
+                })
+        });
+        if ahead {
+            self.forget(&book.account_id);
+            return;
+        }
+        self.put(book, bound);
+    }
+
     pub(crate) fn get(&mut self, account: &str) -> Option<Book> {
         let (book, _, used) = self.held.get(account)?;
         let (book, used) = (book.clone(), *used);
@@ -315,16 +339,18 @@ impl Store for Writer {
             if crate::journal::closes(&decided.entry).is_some() {
                 self.books().forget(account_id);
             } else {
-                self.books().put(decided.book.clone(), self.bound);
+                self.books().put_decided(decided.book.clone(), self.bound);
             }
-            if self.batched {
-                return Ok(acted);
+            // Told by the store's own commit, with the epoch it committed
+            // under ([`Store::on_commit`]): never here, where only the
+            // writer's epoch could be read again after the commit.
+            if !self.batched {
+                tracing::error!(
+                    account_id,
+                    "an entry was committed by a store that tells no commits: its change is not \
+                     told, and is read from the store"
+                );
             }
-            let change = decided
-                .entry
-                .to_change(self.inner.epoch(), meridian_changes::origin());
-            let after = decided.entry.first_sequence.saturating_sub(1);
-            meridian_changes::publish(&self.bus, DOMAIN, after, &[change]);
         }
         Ok(acted)
     }
@@ -343,6 +369,10 @@ impl Store for Writer {
 
     fn settle_move(&self, account_id: &str) -> Result<()> {
         self.inner.settle_move(account_id)
+    }
+
+    fn switch_account(&self, account_id: &str, from: &str, to: &str) -> Result<()> {
+        self.inner.switch_account(account_id, from, to)
     }
 
     fn group_of_partition(&self, partition: &str) -> u32 {
@@ -391,6 +421,10 @@ impl Store for Writer {
 
     fn partition_of(&self, account_id: &str) -> Option<String> {
         self.inner.partition_of(account_id)
+    }
+
+    fn partition_now(&self, account_id: &str) -> Result<Option<String>> {
+        self.inner.partition_now(account_id)
     }
 
     fn journal(&self, account_id: &str) -> Result<Vec<Entry>> {

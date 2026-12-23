@@ -328,6 +328,7 @@ async fn front_door_with_tools(
                 loopback_port: port,
                 title: "Holdings".into(),
                 pages: vec![],
+                ..Default::default()
             }),
             tools,
             ..Default::default()
@@ -374,6 +375,7 @@ async fn front_door_live(
                 loopback_port,
                 title: "Holdings".into(),
                 pages: vec![],
+                ..Default::default()
             }),
             ..Default::default()
         }))
@@ -547,6 +549,7 @@ async fn an_interface_on_a_port_that_is_not_one_is_refused_at_registration() {
                     loopback_port,
                     title: "Holdings".into(),
                     pages: vec![],
+                    ..Default::default()
                 }),
                 ..Default::default()
             }))

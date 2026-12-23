@@ -4,6 +4,8 @@ use meridian_changes::{Change, ChangeLog, Page, ReadChangesReply, ReadError};
 
 use super::*;
 
+mod standing;
+
 /// A writer's log of one partition, `P0`, whose head the test moves.
 struct Log {
     head: AtomicU64,
@@ -2856,6 +2858,8 @@ async fn a_taker_whose_seat_take_is_refused_gives_its_lease_back() {
                 the record's count is 1 (shape 3)"
             .into(),
         refused: true,
+        another: false,
+        not_yet: false,
     };
     given_back_where_refused(Some(&elector), "lake", &refused).await;
     assert_eq!(
@@ -2879,6 +2883,8 @@ async fn a_taker_that_did_not_reach_the_record_keeps_its_lease() {
         let not = NotSeated {
             words: failed.into(),
             refused: false,
+            another: false,
+            not_yet: false,
         };
         given_back_where_refused(Some(&elector), "lake", &not).await;
         assert_eq!(api.holder(), "bor-a_1", "{failed}");
@@ -2901,9 +2907,66 @@ async fn a_taker_whose_login_may_not_call_the_take_keeps_its_lease() {
                 permission denied for function ownership_take_seat"
             .into(),
         refused: false,
+        another: false,
+        not_yet: false,
     };
     given_back_where_refused(Some(&elector), "lake", &not).await;
     assert_eq!(api.holder(), "bor-a_1", "{not:?}");
+}
+
+/// Review rows PR 1 R4 F4 (M2 2.5: "v32 members come up and stand by"): a
+/// writer that took its lease and whose seat take waits on what time
+/// settles -- its store's seed not passed -- gives the lease back and stands
+/// by, never ending its process; once the seed passes it takes the lease
+/// again and its seat, without a restart. Before, it gave the lease back
+/// and ended: CrashLoopBackOff through the migrate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leased_writer_whose_take_waits_on_its_seed_stands_by_and_takes_its_seat_unrestarted() {
+    let api = Unreliable::default();
+    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
+    let (_tell, told) = tokio::sync::watch::channel(false);
+    let bus = standing::a_bus_whose_writer_answers("member-test-seed-waited-on");
+    let standing_by = standing::standing_by_as_the_lake(bus);
+    let mut held_while_refused = Vec::new();
+    let seated = tokio::task::block_in_place(|| {
+        seated_holding_its_lease(&elector, &standing_by, &told, |_| {
+            held_while_refused.push(api.holder());
+            if held_while_refused.len() < 3 {
+                return Err(NotSeated {
+                    words: "seat take refused: the store's seed has not passed".into(),
+                    refused: true,
+                    another: false,
+                    not_yet: true,
+                });
+            }
+            Ok(meridian_changes::TookOver::unnamed("seated"))
+        })
+    });
+    assert!(
+        matches!(seated, Ok(Some(_))),
+        "seated once the seed passed, never ended: {seated:?}"
+    );
+    assert_eq!(
+        held_while_refused, ["bor-a_1"; 3],
+        "each try made holding the lease, taken again after each give-back"
+    );
+    assert_eq!(api.holder(), "bor-a_1");
+    // A final refusal ends it, its lease given back, as before.
+    let ended = tokio::task::block_in_place(|| {
+        seated_holding_its_lease(&elector, &standing_by, &told, |_| {
+            Err(NotSeated {
+                words: "seat take refused: another took it".into(),
+                refused: true,
+                another: true,
+                not_yet: false,
+            })
+        })
+    });
+    assert!(
+        matches!(ended, Err(ref words) if words.contains("another took it")),
+        "{ended:?}"
+    );
+    assert_eq!(api.holder(), "", "the lease given back");
 }
 
 /// The coordinator's ruling (2026-12-13): a standby whose look at the
@@ -3039,12 +3102,10 @@ async fn a_writer_with_no_lease_steps_down_once_its_epoch_is_passed() {
     let holding = Holding {
         elector: None,
         component: "lake",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        record_named: false,
+        standing_by: None,
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3084,12 +3145,10 @@ async fn a_writer_fenced_while_it_serves_on_answers_ask_again_until_another_serv
     let holding = Holding {
         elector: None,
         component: "bor",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        record_named: false,
+        standing_by: None,
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3156,12 +3215,10 @@ async fn a_writer_fenced_while_it_serves_on_ends_at_the_serve_ons_own_bound() {
     let holding = Holding {
         elector: None,
         component: "lake",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        record_named: false,
+        standing_by: None,
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3230,12 +3287,10 @@ async fn a_writers_periodic_looks_are_made_one_at_a_time() {
     let holding = Holding {
         elector: None,
         component: "lake",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        record_named: false,
+        standing_by: None,
     };
     holding.keep_or(
         || 5,
@@ -4056,12 +4111,10 @@ async fn a_writer_fenced_while_it_serves_on_commits_nothing_more_through_any_dat
     let holding = Holding {
         elector: None,
         component: "bor",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        record_named: false,
+        standing_by: None,
     };
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
@@ -4143,12 +4196,10 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_to_be
     let holding = Holding {
         elector: None,
         component: "bor",
-        why: "",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        record_named: false,
+        standing_by: None,
     };
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
@@ -4376,12 +4427,10 @@ fn a_writer_whose_seat_was_not_taken_takes_nothing() {
     let holding = Holding {
         elector: None,
         component: "seat-test-unreached",
-        why: "the writer's lease lapsed",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: Some(seats.clone()),
         holder: "seat-test-a_1".into(),
-        record_named: false,
+        standing_by: None,
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding
@@ -4408,12 +4457,10 @@ fn a_seat_holder_with_a_lease_and_no_seat_takes_nothing() {
     let holding = |component: &'static str| Holding {
         elector: None,
         component,
-        why: "the writer's lease lapsed",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: None,
         holder: "seat-test-b_1".into(),
-        record_named: false,
+        standing_by: None,
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding("bor")
@@ -4455,12 +4502,10 @@ fn a_writer_that_cannot_reach_its_stores_database_takes_no_seat() {
     let holding = Holding {
         elector: None,
         component: "seat-test-reach",
-        why: "the writer's lease lapsed",
-        previous: String::new(),
         serving_on: ServingOn::default(),
         seats: Some(seats),
         holder: "seat-test-c_1".into(),
-        record_named: false,
+        standing_by: None,
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding
@@ -4478,107 +4523,119 @@ fn a_writer_that_cannot_reach_its_stores_database_takes_no_seat() {
     assert!(said.contains("connection refused"), "{said}");
 }
 
-/// debug-245-r7: a sole writer told the record adopts only once its
-/// store's look finds the migrate's stamp, looking again where it does
-/// not or the look fails; told no record, it looks at nothing and adopts
-/// at once, generation 0 its store's for good.
+/// DL 2026-12-21 (the ruling's adopt rule; condition 4): a writer no
+/// record is named to adopts its epoch, its store's look read once; one
+/// whose heads carry a record's generation -- numbered by a record no
+/// longer named to it -- refuses by name and adopts nothing.
 #[test]
-fn a_sole_writer_told_the_record_adopts_only_once_its_heads_are_stamped() {
-    let mut looks = 0;
-    let stamped = || {
-        looks += 1;
-        match looks {
-            1 => Ok(false),
-            2 => Err("the database does not answer".to_string()),
-            _ => Ok(true),
-        }
-    };
+fn a_writer_no_record_is_named_to_adopts_unless_its_heads_carry_a_records_generation() {
     let (_never, told) = tokio::sync::watch::channel(false);
-    let there =
-        crate::record::wait_for_stamp(true, "street", Duration::from_millis(1), &told, stamped)
-            .unwrap();
-    assert!(there, "nobody told it to stop");
-    assert_eq!(looks, 3, "it looked until the stamp was there");
-    crate::record::wait_for_stamp(false, "street", Duration::from_millis(1), &told, || {
-        panic!("no record is named: nothing is stamped, and nothing is looked at")
-    })
-    .unwrap();
-    let adopted = Holding::sole("street", false)
+    let adopted = Holding::sole("street")
         .epoch(
             &told,
-            || panic!("no record is named"),
+            || Ok(false),
             || Ok(4),
-            || Ok(()),
+            || panic!("no seat is taken: nothing is reached"),
             |_| Err("a sole member takes nothing over".to_string()),
         )
         .unwrap();
     assert_eq!(adopted, Some(4));
+    let said = Holding::sole("street")
+        .epoch(
+            &told,
+            || Ok(true),
+            || panic!("its heads are stamped: it adopts nothing"),
+            || panic!("no seat is taken"),
+            |_| panic!("it takes nothing over"),
+        )
+        .expect_err("refused by name");
+    assert!(
+        said.contains("street adopts nothing")
+            && said.contains("MERIDIAN_CONTROL_DATABASE_URL")
+            && said.contains("record's generation"),
+        "{said}"
+    );
 }
 
-/// review-245-r6 F1: a sole writer told to stop while it waits for its
-/// stamp stops waiting and adopts nothing, within the wait's own look and
-/// not its next; and one told as the stamp lands adopts nothing either,
-/// `told` read again right before the adopt.
+/// review-245-r6 F1: a sole writer told to stop before it adopts adopts
+/// nothing, its heads not even read.
 #[test]
-fn a_sole_writer_told_to_stop_while_it_waits_for_its_stamp_adopts_nothing() {
+fn a_sole_writer_told_to_stop_adopts_nothing() {
     let (tell, told) = tokio::sync::watch::channel(false);
-    let nothing = |told: &tokio::sync::watch::Receiver<bool>, stamped: &dyn Fn() -> bool| {
-        Holding::sole("street", true)
-            .epoch(
-                told,
-                || Ok(stamped()),
-                || panic!("told to stop, it adopted its epoch"),
-                || Ok(()),
-                |_| Err("a sole member takes nothing over".to_string()),
-            )
-            .unwrap()
-    };
-    // Told while it waits: its look every WAIT_AGAIN_AFTER, heard sooner.
+    tell.send(true).unwrap();
+    let adopted = Holding::sole("street")
+        .epoch(
+            &told,
+            || panic!("told to stop: nothing is read"),
+            || panic!("told to stop, it adopted its epoch"),
+            || Ok(()),
+            |_| Err("a sole member takes nothing over".to_string()),
+        )
+        .unwrap();
+    assert_eq!(adopted, None);
+}
+
+/// DL 2026-12-21, condition 4 (the CTO's red 1): a writer with no lease that
+/// a record is named to takes its seat at its start and adopts nothing.
+/// While the take is not settled -- here the record not answering -- it
+/// waits in place, looking again, takes nothing over and adopts nothing;
+/// told to stop, it stops within the wait.
+#[test]
+fn a_writer_with_no_lease_waits_in_place_for_its_seat_and_adopts_nothing() {
+    let opened = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = std::sync::Arc::clone(&opened);
+    let seats = crate::record::Seats::through(
+        meridian_changes::seat::Seat {
+            store: "seat-test-start".into(),
+            writer_group: 0,
+            writer_groups: 1,
+        },
+        move || {
+            counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("the connect to the record: refused".to_string())
+        },
+        crate::floor::Look::waiting(),
+    );
+    let (tell, told) = tokio::sync::watch::channel(false);
     let started = std::time::Instant::now();
-    let adopted = std::thread::scope(|scope| {
-        let waiting = scope.spawn(|| nothing(&told, &|| false));
-        std::thread::sleep(Duration::from_millis(300));
+    let taken = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            Holding::started("seat-test-start", seats, "seat-test-start_1").epoch(
+                &told,
+                || panic!("a record is named: it adopts nothing"),
+                || panic!("a record is named: it adopts nothing"),
+                || Ok(()),
+                |_| panic!("its seat was never taken: it takes nothing over"),
+            )
+        });
+        std::thread::sleep(crate::WAIT_AGAIN_AFTER + Duration::from_millis(500));
         assert!(!waiting.is_finished(), "it stopped waiting, told by nobody");
         tell.send(true).unwrap();
         waiting.join().unwrap()
     });
-    assert_eq!(adopted, None);
+    assert_eq!(taken, Ok(None), "told to stop: it holds nothing");
     assert!(
-        started.elapsed() < Duration::from_millis(300) + crate::WAIT_AGAIN_AFTER / 2,
-        "it heard the stop only at its next look: {:?}",
+        opened.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "it looked again in place"
+    );
+    assert!(
+        started.elapsed() < crate::WAIT_AGAIN_AFTER * 2 + Duration::from_secs(1),
+        "it heard the stop within the wait: {:?}",
         started.elapsed()
     );
-    // Told as the stamp lands: the look answers "stamped", and it adopts
-    // nothing.
-    let (tell, told) = tokio::sync::watch::channel(false);
-    let adopted = nothing(&told, &|| {
-        tell.send(true).unwrap();
-        true
-    });
-    assert_eq!(adopted, None);
 }
 
-/// review-245-r6 F3 (rule 1051): a migrate that stops after a store's
-/// schema and before its stamp never retries, so the wait never ends by
-/// itself. What the writer says while it waits names where the cause is:
-/// the release's migrate Job and the store's own container in it, and the
-/// container of each database past the first.
+/// DL 2026-12-21, condition 5 (the CTO's red 10): the conductor told the
+/// record and no floor does not start, by name; a store told none waits
+/// for the raise; told the floor, either raises.
 #[test]
-fn a_writer_waiting_for_its_stamp_names_the_migrate_job_and_its_container() {
-    for component in ["conductor", "street", "instrument", "lake", "bor"] {
-        let said = crate::record::not_stamped(component, 1);
-        assert!(said.contains("migrate Job"), "{said}");
-        assert!(said.contains("<release>-migrate-<revision>"), "{said}");
-        assert!(said.contains(&format!("`{component}` container")), "{said}");
-        assert!(!said.contains("-database-<n>"), "{said}");
-    }
-    for component in ["lake", "bor"] {
-        let said = crate::record::not_stamped(component, 3);
-        assert!(said.contains(&format!("`{component}` container")), "{said}");
-        assert!(
-            said.contains(&format!("`{component}-database-<n>` container")),
-            "{said}"
-        );
-        assert!(said.contains("n from 1 to 2"), "{said}");
-    }
+fn the_conductor_told_the_record_and_no_floor_does_not_start() {
+    let said = crate::record::raises("conductor", false).expect_err("no floor");
+    assert!(
+        said.contains("conductor") && said.contains("MERIDIAN_GENERATION_FLOOR_CONFIG_MAP"),
+        "{said}"
+    );
+    assert_eq!(crate::record::raises("conductor", true), Ok(true));
+    assert_eq!(crate::record::raises("bor", false), Ok(false));
+    assert_eq!(crate::record::raises("lake", true), Ok(true));
 }

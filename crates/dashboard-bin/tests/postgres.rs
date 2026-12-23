@@ -808,10 +808,7 @@ fn tickets_are_kept_folded_by_key_noted_and_changed_as_the_memory_store_does_it(
     // The inbox: a place per reader, marking read, the sweep.
     let numbered = store.notices("local|ada", 0, 10).unwrap();
     assert_eq!(numbered.len(), 1);
-    assert_eq!(
-        (numbered[0].0, numbered[0].1.notice_id.as_str()),
-        (1, "N-01")
-    );
+    assert_eq!((numbered[0].0, numbered[0].1.notice_id()), (1, "N-01"));
     store.advance("local|ada", "DLG-1", 1, "N-01").unwrap();
     assert_eq!(store.cursor("local|ada", "DLG-1").unwrap(), 1);
     assert!(store.notices("local|ada", 1, 10).unwrap().is_empty());
@@ -874,7 +871,7 @@ fn a_notice_committed_after_a_later_minted_one_is_still_read() {
             tickets::store::read_new(&*store, "local|ada", "DLG-1", 50)
                 .unwrap()
                 .into_iter()
-                .map(|n| n.notice_id),
+                .map(|n| n.notice_id().to_string()),
         )
     };
     let mut seen = Vec::new();
@@ -962,7 +959,7 @@ fn the_inbox_numbered_by_the_upgrade_reads_on_from_each_place() {
         tickets::store::read_new(&store, "local|ada", reader, 50)
             .unwrap()
             .into_iter()
-            .map(|n| n.notice_id)
+            .map(|n| n.notice_id().to_string())
             .collect()
     };
     assert_eq!(read("DLG-1"), ["01Clocal|ada"]);
@@ -983,6 +980,332 @@ fn the_inbox_numbered_by_the_upgrade_reads_on_from_each_place() {
         .unwrap();
     assert_eq!(read("DLG-1"), ["00Z"], "a lower ID kept later is read");
     assert!(read("DLG-1").is_empty());
+}
+
+// ── Every notice in the inbox's sequence (migration 21) ─────────────────────
+
+#[path = "postgres_parts/inbox_rolling_21.rs"]
+mod inbox_rolling_21;
+#[path = "postgres_parts/prepared_told.rs"]
+mod prepared_told;
+
+/// What one read of a reader's place returned, by notice ID.
+fn read_ids(store: &tickets::InPostgres, subject: &str, reader: &str) -> Vec<String> {
+    ids(tickets::store::read_new(store, subject, reader, 50).unwrap())
+}
+
+/// The notices a read returned, by ID.
+fn ids(read: Vec<tickets::store::InboxNotice>) -> Vec<String> {
+    read.iter().map(|n| n.notice_id().to_string()).collect()
+}
+
+/// A latency notice for one person, as the judge files it.
+fn episode(id: &str, subject: &str, at: i64) -> meridian_dashboard_bin::latency::notices::Notice {
+    meridian_dashboard_bin::latency::notices::Notice {
+        notice_id: id.into(),
+        subject: subject.into(),
+        plugin_instance_id: "ops-1".into(),
+        kind: "latency_breached".into(),
+        about: "ops-1 orders: p99 120 ms (ceiling 100 ms)".into(),
+        changed_ns: at,
+    }
+}
+
+/// A prepared change's notice, as the prepared changes' store inserts one:
+/// saying, as this release does, that it numbers every kind.
+fn prepared_notice(raw: &mut postgres::Client, id: &str, subject: &str, at: i64) {
+    let mut tx = raw.transaction().unwrap();
+    tx.batch_execute("SELECT set_config('meridian.inbox_every_kind', 'on', true)")
+        .unwrap();
+    tx.execute(
+        "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, prepared_call_id, kind,
+             author_provenance, author_subject, author_person, changed_ns, read)
+         VALUES ($1, $2, NULL, 'PC-01', 'prepared', 'client', 'local|ben', 'Ben', $3, false)",
+        &[&id, &subject, &at],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
+fn inbox_numbers(raw: &mut postgres::Client) -> Vec<(String, Option<i64>)> {
+    raw.query(
+        "SELECT notice_id, inbox_seq FROM dashboard_notice ORDER BY subject, inbox_seq, notice_id",
+        &[],
+    )
+    .unwrap()
+    .iter()
+    .map(|row| (row.get(0), row.get(1)))
+    .collect()
+}
+
+/// Every kind of notice takes its person's next number as it is kept, and
+/// a reader's place returns each as new once, in the order kept (the
+/// dashboard event stream spec, ruling 3; condition 14): a latency notice
+/// kept after a ticket's is returned by `dashboard__read_inbox` as new.
+#[test]
+fn every_notice_kind_is_read_as_new_in_the_order_it_was_kept() {
+    use meridian_dashboard_bin::latency::notices::NoticeStore as _;
+    use meridian_dashboard_bin::service_accounts::store::ServiceAccountStore as _;
+    use tickets::TicketStore as _;
+    let (url, database) = migrated("inbox_every_kind");
+    let store = tickets::InPostgres::on(database.clone());
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    store
+        .insert(
+            &ticket("TKT-01", "kind-1", T0),
+            &[notice("01N4", "local|ada", "TKT-01", T0)],
+        )
+        .unwrap();
+    meridian_dashboard_bin::latency::notices::InPostgres::on(database.clone())
+        .notify(&[episode("01L3", "local|ada", T0 + 1)])
+        .unwrap();
+    meridian_dashboard_bin::service_accounts::store::InPostgres::on(database.clone())
+        .notify(&[meridian_dashboard_bin::service_accounts::store::Notice {
+            notice_id: "01S2".into(),
+            subject: "local|ada".into(),
+            service_account_id: "SA-01".into(),
+            kind: "disabled".into(),
+            by_subject: "local|ben".into(),
+            by_name: "Ben".into(),
+            changed_ns: T0 + 2,
+            ..Default::default()
+        }])
+        .unwrap();
+    prepared_notice(&mut raw, "01P1", "local|ada", T0 + 3);
+    assert_eq!(
+        inbox_numbers(&mut raw),
+        [
+            ("01N4".to_string(), Some(1)),
+            ("01L3".to_string(), Some(2)),
+            ("01S2".to_string(), Some(3)),
+            ("01P1".to_string(), Some(4)),
+        ],
+        "each kind numbered as it was kept"
+    );
+    assert_eq!(
+        read_ids(&store, "local|ada", "DLG-1"),
+        ["01N4", "01L3", "01S2", "01P1"],
+        "every kind read as new, in the order kept"
+    );
+    assert!(read_ids(&store, "local|ada", "DLG-1").is_empty());
+    assert_eq!(store.cursor("local|ada", "DLG-1").unwrap(), 4);
+}
+
+/// Every copy of the dashboard files the same keyed notice -- a latency
+/// episode's, a gap's, a component's health -- and the table keeps it
+/// once: the second filing takes no number, so none is left unused.
+#[test]
+fn a_notice_every_copy_files_takes_one_number() {
+    use meridian_dashboard_bin::latency::notices::NoticeStore as _;
+    use tickets::TicketStore as _;
+    let (url, database) = migrated("inbox_one_number");
+    let store = tickets::InPostgres::on(database.clone());
+    let one = meridian_dashboard_bin::latency::notices::InPostgres::on(database.clone());
+    let other = meridian_dashboard_bin::latency::notices::InPostgres::on(database.clone());
+    let filed = [
+        episode("01L1", "local|ada", T0),
+        episode("01L1B", "local|ben", T0),
+    ];
+    one.notify(&filed).unwrap();
+    other.notify(&filed).unwrap();
+    store
+        .insert(
+            &ticket("TKT-01", "once-1", T0),
+            &[notice("01N2", "local|ada", "TKT-01", T0 + 1)],
+        )
+        .unwrap();
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    assert_eq!(
+        inbox_numbers(&mut raw),
+        [
+            ("01L1".to_string(), Some(1)),
+            ("01N2".to_string(), Some(2)),
+            ("01L1B".to_string(), Some(1)),
+        ],
+        "a notice kept once, numbered once, and no number unused"
+    );
+}
+
+/// Migration 21 over notices and places kept before it: a ticket's
+/// notices keep their numbers; the notices of every other kind are
+/// numbered after each person's last, in their IDs' order. A place at the
+/// person's last had read everything and was shown them as the latest: it
+/// moves past them. Every other place stays where it was and reads them
+/// once. Nothing read is read again.
+#[test]
+fn the_inbox_numbered_by_migration_21_reads_on_from_each_place() {
+    use tickets::TicketStore as _;
+    let url = scratch("inbox_upgrade_21");
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    raw.batch_execute(
+        "CREATE TABLE dashboard_schema_migration (
+             version bigint PRIMARY KEY, name text NOT NULL, applied_at_ns bigint NOT NULL)",
+    )
+    .unwrap();
+    for (version, name, sql) in meridian_dashboard_bin::database::migrations() {
+        if version > 20 {
+            continue;
+        }
+        raw.batch_execute(sql).unwrap();
+        raw.execute(
+            "INSERT INTO dashboard_schema_migration VALUES ($1, $2, 0)",
+            &[&version, &name],
+        )
+        .unwrap();
+    }
+    let database = Database::connect(&url, 2).expect("connects");
+    let store = tickets::InPostgres::on(database.clone());
+    store.insert(&ticket("TKT-01", "up-1", T0), &[]).unwrap();
+    // Kept before 21: a ticket's notices, numbered by migration 15, and a
+    // latency notice and a prepared change's, which no number reached.
+    for (id, subject) in [
+        ("01B", "local|ada"),
+        ("01D", "local|ada"),
+        ("01A", "local|ben"),
+    ] {
+        raw.execute(
+            "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, kind,
+                 author_provenance, changed_ns, read)
+             VALUES ($1, $2, 'TKT-01', 'noted', 'rules', $3, false)",
+            &[&id, &subject, &T0],
+        )
+        .unwrap();
+    }
+    raw.execute(
+        "INSERT INTO dashboard_notice (notice_id, subject, ticket_id, kind, author_provenance,
+             plugin_instance_id, about, changed_ns, read)
+         VALUES ('01E', 'local|ada', NULL, 'latency_breached', 'rules', 'ops-1', 'p99', $1, false)",
+        &[&T0],
+    )
+    .unwrap();
+    prepared_notice(&mut raw, "01C", "local|ada", T0);
+    // Ada's pages had read her first; her agent had read both: the places
+    // as the release before moves them (this release's reads the mark 21
+    // adds).
+    for (reader, notice_id, seq) in [("", "01B", 1_i64), ("DLG-1", "01D", 2)] {
+        raw.execute(
+            "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+             VALUES ('local|ada', $1, $2, $3)",
+            &[&reader, &notice_id, &seq],
+        )
+        .unwrap();
+    }
+    database.migrate(&meridian_clock::SystemClock).unwrap();
+    database.migrate(&meridian_clock::SystemClock).unwrap();
+    database.verify().unwrap();
+    assert_eq!(
+        inbox_numbers(&mut raw),
+        [
+            ("01B".to_string(), Some(1)),
+            ("01D".to_string(), Some(2)),
+            ("01C".to_string(), Some(3)),
+            ("01E".to_string(), Some(4)),
+            ("01A".to_string(), Some(1)),
+        ],
+        "the others numbered after the last, in their IDs' order"
+    );
+    assert_eq!(store.cursor("local|ada", "").unwrap(), 1);
+    assert_eq!(store.cursor("local|ada", "DLG-1").unwrap(), 4);
+    assert!(read_ids(&store, "local|ada", "DLG-1").is_empty());
+    assert_eq!(read_ids(&store, "local|ada", ""), ["01D", "01C", "01E"]);
+    assert_eq!(
+        read_ids(&store, "local|ada", "DLG-NEW"),
+        ["01B", "01D", "01C", "01E"]
+    );
+    assert!(read_ids(&store, "local|ada", "DLG-1").is_empty());
+}
+
+/// While an upgrade to 21 rolls, a dashboard of the release before reads a
+/// ticket's notices alone and moves a place to the last it read, past a
+/// notice of another kind numbered between. For this release the place stops
+/// before that notice: its mark (kinds_from) holds it, and it is read: none lost.
+#[test]
+fn a_place_the_release_before_21_moves_stops_before_a_notice_of_another_kind() {
+    use meridian_dashboard_bin::latency::notices::NoticeStore as _;
+    use tickets::TicketStore as _;
+    let (url, database) = migrated("inbox_rolling_21");
+    let store = tickets::InPostgres::on(database.clone());
+    let latency = meridian_dashboard_bin::latency::notices::InPostgres::on(database.clone());
+    store
+        .insert(
+            &ticket("TKT-01", "roll21-1", T0),
+            &[notice("01N1", "local|ada", "TKT-01", T0)],
+        )
+        .unwrap();
+    latency
+        .notify(&[episode("01L2", "local|ada", T0 + 1)])
+        .unwrap();
+    store
+        .insert(
+            &ticket("TKT-03", "roll21-3", T0 + 2),
+            &[notice("01N3", "local|ada", "TKT-03", T0 + 2)],
+        )
+        .unwrap();
+    // The release before's read, as it wrote it: a ticket's notices after
+    // the place's number, and the place moved to the last.
+    let mut raw = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut tx = raw.transaction().unwrap();
+    tx.execute(
+        "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+         VALUES ('local|ada', 'DLG-OLD', '', 0) ON CONFLICT (subject, reader) DO NOTHING",
+        &[],
+    )
+    .unwrap();
+    let before: Vec<(String, i64)> = tx
+        .query(
+            "SELECT notice_id, inbox_seq FROM dashboard_notice
+              WHERE subject = 'local|ada' AND ticket_id IS NOT NULL AND inbox_seq > 0
+              ORDER BY inbox_seq",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        before.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["01N1", "01N3"]
+    );
+    let (last_id, last) = before.last().cloned().unwrap();
+    tx.execute(
+        "UPDATE dashboard_inbox_cursor SET seq = $1, notice_id = greatest(notice_id, $2)
+          WHERE subject = 'local|ada' AND reader = 'DLG-OLD'",
+        &[&last, &last_id],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let read = read_ids(&store, "local|ada", "DLG-OLD");
+    assert!(
+        read.contains(&"01L2".to_string()),
+        "a notice the release before passed was lost: {read:?}"
+    );
+    // The release before's move by a notice shown, as it wrote it: a place
+    // made where there was none, and one kept past the other kind's notice.
+    store.advance("local|ada", "DLG-OLD3", 2, "01L2").unwrap();
+    for reader in ["DLG-OLD2", "DLG-OLD3"] {
+        raw.execute(
+            "INSERT INTO dashboard_inbox_cursor (subject, reader, notice_id, seq)
+             VALUES ('local|ada', $1, $2, $3)
+             ON CONFLICT (subject, reader) DO UPDATE
+                SET seq = excluded.seq,
+                    notice_id = greatest(dashboard_inbox_cursor.notice_id, excluded.notice_id)
+              WHERE dashboard_inbox_cursor.seq < excluded.seq",
+            &[&reader, &last_id, &last],
+        )
+        .unwrap();
+    }
+    let read = read_ids(&store, "local|ada", "DLG-OLD2");
+    assert!(
+        read.contains(&"01L2".to_string()),
+        "a notice the release before's first place passed was lost: {read:?}"
+    );
+    assert_eq!(store.cursor("local|ada", "DLG-OLD3").unwrap(), 3);
+    // This release's own move is kept as it is.
+    assert_eq!(
+        read_ids(&store, "local|ada", "DLG-NEW"),
+        ["01N1", "01L2", "01N3"]
+    );
+    assert_eq!(store.cursor("local|ada", "DLG-NEW").unwrap(), 3);
 }
 
 #[test]
@@ -1202,7 +1525,7 @@ fn a_place_moved_by_the_release_before_reads_on_from_it() {
         tickets::store::read_new(&store, "local|ada", reader, 50)
             .unwrap()
             .into_iter()
-            .map(|n| n.notice_id)
+            .map(|n| n.notice_id().to_string())
             .collect()
     };
     // The release before's advance, as it wrote it.
@@ -1268,7 +1591,7 @@ fn one_readers_reads_at_once_return_each_notice_once() {
         let read: Vec<String> = readers
             .into_iter()
             .flat_map(|reader| reader.join().unwrap())
-            .map(|n| n.notice_id)
+            .map(|n| n.notice_id().to_string())
             .collect();
         assert_eq!(read, [id], "round {round}");
     }
@@ -1296,7 +1619,7 @@ fn a_place_this_release_moved_is_never_read_again_by_the_release_before() {
     let read: Vec<String> = tickets::store::read_new(&store, "local|ada", "DLG-1", 50)
         .unwrap()
         .into_iter()
-        .map(|n| n.notice_id)
+        .map(|n| n.notice_id().to_string())
         .collect();
     assert_eq!(read, ["01N9", "01N1"]);
     // The release before's read, as it wrote it: the notices after the
@@ -1348,7 +1671,7 @@ fn a_place_this_release_moved_is_never_read_again_by_the_release_before() {
     let read: Vec<String> = tickets::store::read_new(&store, "local|ada", "DLG-1", 50)
         .unwrap()
         .into_iter()
-        .map(|n| n.notice_id)
+        .map(|n| n.notice_id().to_string())
         .collect();
     assert!(
         read.contains(&"01N5".to_string()),
@@ -1358,7 +1681,7 @@ fn a_place_this_release_moved_is_never_read_again_by_the_release_before() {
     let all: Vec<String> = tickets::store::read_new(&store, "local|ada", "DLG-2", 50)
         .unwrap()
         .into_iter()
-        .map(|n| n.notice_id)
+        .map(|n| n.notice_id().to_string())
         .collect();
     assert_eq!(all, ["01N9", "01N1", "01N5", "01NA"]);
     insert("01N7", T0 + 7);

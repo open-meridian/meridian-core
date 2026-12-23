@@ -7530,7 +7530,7 @@ fn the_ranges_a_batch_takes_name_the_group_of_the_row_taken_across_a_switch() {
     use meridian_lake::postgres::Switched;
     const BEFORE: &str =
         "SELECT p.dataset, p.lo, p.hi, p.writer_group, l.taken IS NOT NULL, p.head,
-                p.epoch = $2
+                p.state = 'let-go'
            FROM lake_partition p
            LEFT JOIN LATERAL (SELECT true AS taken FROM lake_partition q
                                WHERE q.dataset = p.dataset
@@ -7550,7 +7550,7 @@ fn the_ranges_a_batch_takes_name_the_group_of_the_row_taken_across_a_switch() {
             .unwrap();
         tx.execute(
             &format!("DECLARE taken NO SCROLL CURSOR FOR {statement}"),
-            &[&dataset, &meridian_changes::moves::POINTER_EPOCH],
+            &[&dataset],
         )
         .unwrap();
         let ended = zero
@@ -8734,6 +8734,7 @@ fn a_group_leading_its_own_database_follows_its_timeline_under_its_own_epoch() {
             why: "the writer's lease lapsed".into(),
             at_ns: 1,
             token: None,
+            items: Vec::new(),
         })
         .unwrap();
     assert!(epoch > 1, "{epoch}");
@@ -12684,14 +12685,16 @@ impl Across {
     }
 
     /// The range's row in each database: (head, epoch, writer group).
-    fn heads(&self, partition: &str) -> Vec<Option<(i64, i64, Option<i32>)>> {
+    /// Each database's (head, let go, writer group) of `partition`.
+    fn heads(&self, partition: &str) -> Vec<Option<(i64, bool, Option<i32>)>> {
         self.urls
             .iter()
             .map(|url| {
                 postgres::Client::connect(url, postgres::NoTls)
                     .unwrap()
                     .query_opt(
-                        "SELECT head, epoch, writer_group FROM lake_partition WHERE dataset = $1",
+                        "SELECT head, state = 'let-go', writer_group FROM lake_partition
+                          WHERE dataset = $1",
                         &[&partition],
                     )
                     .unwrap()
@@ -12724,7 +12727,7 @@ fn review_c3_a_range_switch_stopped_between_its_two_databases_leaves_one_owner()
     let written: std::collections::BTreeSet<Option<i32>> = heads
         .iter()
         .flatten()
-        .filter(|h| h.0 == top && h.1 != meridian_changes::moves::POINTER_EPOCH)
+        .filter(|h| h.0 == top && !h.1)
         .map(|h| h.2)
         .collect();
     assert!(written.len() <= 1, "two owners at {top}: {heads:?}");
@@ -12759,11 +12762,7 @@ fn review_c3_a_range_switch_stopped_between_its_two_databases_leaves_one_owner()
     let heads = a.heads(&lower);
     let target = heads[1].unwrap();
     assert_eq!(target.2, Some(1), "{heads:?}");
-    assert_ne!(
-        target.1,
-        meridian_changes::moves::POINTER_EPOCH,
-        "opened: {heads:?}"
-    );
+    assert!(!target.1, "opened: {heads:?}");
     assert_eq!(target.0, top + 2, "{heads:?}");
     let (ours, theirs) = (a.rows(1, &lower), a.rows(0, &lower));
     assert!(
@@ -13950,6 +13949,7 @@ fn lake_record(writer_groups: u32) -> Scratch {
         writer_groups,
     };
     meridian_changes::seat::seed(&mut client, &seat, 0).unwrap();
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
     record
 }
 
@@ -15871,7 +15871,7 @@ fn a_range_two_databases_would_both_answer_is_refused_never_doubled() {
     let mut c1 = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     let g0_epoch: i64 = c0
         .query_one(
-            "SELECT max(epoch) FROM lake_partition WHERE epoch >= 0",
+            "SELECT max(epoch) FROM lake_partition WHERE state = 'open'",
             &[],
         )
         .unwrap()
@@ -15882,7 +15882,7 @@ fn a_range_two_databases_would_both_answer_is_refused_never_doubled() {
     )
     .unwrap();
     c1.execute(
-        "UPDATE lake_partition SET epoch = -1 WHERE dataset = $1",
+        "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1",
         &[&lower],
     )
     .unwrap();
@@ -16773,6 +16773,18 @@ fn months_made_before_a_write_ahead_batch_wait_as_long_as_it_does() {
 
 #[path = "postgres/conformance.rs"]
 mod conformance;
+
+#[path = "postgres/let_go.rs"]
+mod let_go;
+
+#[path = "postgres/moves.rs"]
+mod moves;
+
+#[path = "postgres/moved_in.rs"]
+mod moved_in;
+
+#[path = "postgres/placing.rs"]
+mod placing;
 
 #[path = "postgres/seats.rs"]
 mod seats;

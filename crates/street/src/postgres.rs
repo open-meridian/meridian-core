@@ -88,6 +88,7 @@ pub const CHANGES: meridian_changes::captured::Spec = meridian_changes::captured
         "street_writer_took_over",
         "the store's takeovers, written as the epoch is raised, beside its control partition",
     )],
+    announce: None,
 };
 
 impl PostgresStore {
