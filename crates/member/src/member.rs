@@ -1356,13 +1356,9 @@ impl Holding {
         meridian_changes::seat::retake_through(
             self.component,
             Arc::new(move |by: &meridian_changes::TookOver, held: u64| {
-                again.take_again(&holder, &by.why, held).map_err(|not| {
-                    // Deposed: this member steps down (M2 4.1 step 4).
-                    if not.another_took() {
-                        meridian_changes::seat_taken_seen();
-                    }
-                    not.to_string()
-                })
+                again
+                    .take_again(&holder, &by.why, held)
+                    .map_err(|not| not.to_string())
             }),
         );
         Ok(by)
