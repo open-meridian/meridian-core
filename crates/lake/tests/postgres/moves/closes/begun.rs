@@ -68,6 +68,7 @@ fn a_moved_range_whose_row_was_lost_is_not_begun_again_after_a_take() {
 #[test]
 fn a_moved_range_whose_row_was_lost_under_its_writer_is_not_begun_again() {
     let (a, record, partition, closed) = moved_across_then("lake-begun-live", |_, _, _| {});
+    no_stream(&a);
     sweep(&a, &record);
     let one = member(&a, &record);
     write(&one, &partition, "first", "BTC-USD").expect("written");
@@ -80,6 +81,7 @@ fn a_moved_range_whose_row_was_lost_under_its_writer_is_not_begun_again() {
 #[test]
 fn a_half_whose_split_was_lost_is_not_begun_by_its_writer() {
     let (a, record, partition, closed) = moved_across_then("lake-begun-half", |_, _, _| {});
+    no_stream(&a);
     sweep(&a, &record);
     let one = member(&a, &record);
     one.split_partition(&partition, "admin-1", "two halves", 1_100)

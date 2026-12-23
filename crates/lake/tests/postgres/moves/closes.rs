@@ -12,6 +12,8 @@ mod begun;
 mod deposed;
 #[path = "closes/lower.rs"]
 mod lower;
+#[path = "closes/taken_back.rs"]
+mod taken_back;
 #[path = "closes/unheld.rs"]
 mod unheld;
 
@@ -316,12 +318,9 @@ fn a_raise_with_the_record_silent_raises_nothing_and_is_looked_at_again() {
     );
 }
 
-/// A range of two commits moved from database 0 to group 1 in database 1,
-/// `lost` done to it between the record's switch and its open there.
-pub(super) fn moved_across_then(
-    tag: &str,
-    lost: impl Fn(&str, &str, i64) + Send + Sync + 'static,
-) -> (Across, Scratch, String, i64) {
+/// Two databases, the record's row of a range of group 0's in database 0,
+/// written twice.
+fn across_recorded(tag: &str) -> (Across, Scratch, String) {
     let a = across(tag, false);
     let partition = a.dataset.clone();
     a.zeros[0]
@@ -345,6 +344,25 @@ pub(super) fn moved_across_then(
         meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
         assignment::seed(&mut client, &item(&partition), 0, 0, 1).unwrap();
     }
+    (a, record, partition)
+}
+
+/// Every member with no write-ahead stream, as `tolerant` has none. A test
+/// store is in one otherwise, where an open lost after its take-back point
+/// was used is not made again ([`taken_back`]).
+pub(super) fn no_stream(a: &Across) {
+    for store in a.zeros.iter().chain(&a.ones) {
+        meridian_lake::Store::in_stream(&**store, meridian_lake::postgres::NO_STREAM);
+    }
+}
+
+/// A range of two commits moved from database 0 to group 1 in database 1,
+/// `lost` done to it between the record's switch and its open there.
+pub(super) fn moved_across_then(
+    tag: &str,
+    lost: impl Fn(&str, &str, i64) + Send + Sync + 'static,
+) -> (Across, Scratch, String, i64) {
+    let (a, record, partition) = across_recorded(tag);
     let mover = a.mover().through_record(opener(&record), mover_of(&record));
     let (at, of) = (a.urls[1].to_string(), partition.clone());
     points::arm(
@@ -434,6 +452,7 @@ fn a_copy_is_made_again_from_a_source_whose_let_go_was_lost_too() {
     let (a, record, partition, closed) = moved_across_then("lake-again-open", |url, of, whole| {
         back_at(url, of, whole - 1, "let-go")
     });
+    no_stream(&a);
     session(&a.urls[0])
         .execute(
             "UPDATE lake_partition SET writer_group = 0, state = 'open' WHERE dataset = $1",

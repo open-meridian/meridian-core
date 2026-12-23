@@ -135,6 +135,7 @@ fn moved_back(
 #[test]
 fn a_range_is_not_moved_back_over_the_one_whole_copy_of_it() {
     let (a, record, partition, closed) = open_across("lake-lower-back");
+    no_stream(&a);
     back_at_an_earlier_stay(&a.urls[1], &partition, closed - 1);
     let ran = moved_back(&a, &record, &partition);
     assert_eq!(
@@ -152,6 +153,7 @@ fn a_range_is_not_moved_back_over_the_one_whole_copy_of_it() {
 #[test]
 fn a_source_that_loses_its_end_after_the_intent_is_not_let_go() {
     let (a, record, partition, closed) = open_across("lake-lower-hold");
+    no_stream(&a);
     let url = a.urls[1].to_string();
     points::arm(
         "lake.move.intended",
