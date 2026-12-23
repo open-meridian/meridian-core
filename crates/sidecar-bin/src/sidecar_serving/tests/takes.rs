@@ -112,7 +112,11 @@ async fn deployment() -> Deployment {
             let took = meridian_domain::v1::ShardTookOver::decode(&envelope.payload[..]).unwrap();
             Ok((
                 "meridian.v1.TakeShardReply".into(),
-                meridian_domain::v1::TakeShardReply { epoch: took.epoch }.encode_to_vec(),
+                meridian_domain::v1::TakeShardReply {
+                    epoch: took.epoch,
+                    generation: 0,
+                }
+                .encode_to_vec(),
             ))
         },
     );

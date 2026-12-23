@@ -352,7 +352,8 @@ fn each_credential_holds_its_own_inboxes_and_no_one_holds_every_inbox() {
     ] {
         assert!(named.contains(&name), "{name} is admitted");
     }
-    for user in &users {
+    // The broker's has no inbox at all (rows_32.rs holds it).
+    for user in users.iter().filter(|user| user.user != "broker") {
         let own = format!("_INBOX.{}.>", user.user);
         for (granted, side) in [(&user.publish, "publish"), (&user.subscribe, "subscribe")] {
             assert!(
@@ -408,6 +409,7 @@ fn the_runtime_publishes_on_every_credentials_inboxes_and_hears_its_own_alone() 
     inboxes.sort_unstable();
     let mut every: Vec<String> = users
         .iter()
+        .filter(|user| user.user != "broker")
         .map(|user| format!("_INBOX.{}.>", user.user))
         .collect();
     every.sort_unstable();
@@ -440,7 +442,7 @@ fn the_runtime_publishes_on_every_credentials_inboxes_and_hears_its_own_alone() 
             "{} holds every inbox",
             user.user
         );
-        if user.user == "runtime" {
+        if ["runtime", "broker"].contains(&user.user.as_str()) {
             continue;
         }
         // Heard on its own alone; what else each publishes on is
@@ -875,7 +877,7 @@ fn no_plugin_has_a_side_granted_nothing() {
     let contract = Contract::embedded();
     let mut plugins: Vec<Instance> = contract
         .roles()
-        .map(|role| Instance::plugin(&format!("{role}-1"), &[role]))
+        .map(|role| Instance::plugin(format!("{role}-1"), &[role]))
         .collect();
     assert!(plugins.len() >= 10, "{}", plugins.len());
     plugins.push(Instance::plugin("no-role-1", &[]));

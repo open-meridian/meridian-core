@@ -1088,7 +1088,7 @@ pub static REQUESTS: [Request; 245] = [
         queue_group: Some("conductor"),
         routing_key: "none",
         owner_form: "any",
-        sender: &["sidecar"],
+        sender: &["analytics", "dashboard", "sidecar"],
     },
     Request {
         name: "ReadPack",
