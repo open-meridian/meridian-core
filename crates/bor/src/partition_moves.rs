@@ -513,7 +513,9 @@ impl Mover {
         };
         to.serve([partition]);
         source.serve([partition]);
-        if across {
+        // Opened here by this mover; another group's is not open yet, and
+        // the sweep lets the source's accounts go once it is (4.2 step 5).
+        if across && target == self.groups.mine() {
             if let Err(failed) = source.forget_partition(partition) {
                 tracing::warn!(
                     partition,
@@ -1075,7 +1077,10 @@ impl Mover {
         }
         match switched {
             Switched::Moved { closing, epoch } | Switched::LetGo { closing, epoch } => {
-                if across && matches!(switched, Switched::Moved { .. }) {
+                // Another group's target is not open yet: its source keeps
+                // the accounts until the sweep sees it open (M2 4.2 step 5).
+                let opened = switching.is_none() || target == self.groups.mine();
+                if across && opened && matches!(switched, Switched::Moved { .. }) {
                     // Moved, whatever comes of this: never an error that
                     // reads as the source still owning (the review's C8).
                     match source.forget_partition(partition) {
