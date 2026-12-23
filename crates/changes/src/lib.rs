@@ -1150,6 +1150,15 @@ impl TookOver {
         self.items.iter().any(|held| held.item == item)
     }
 
+    /// The sequence `item`'s last move closed at, as the take answered it;
+    /// none where no move switched it, or the take does not hold it.
+    pub fn closed_at(&self, item: &str) -> Option<u64> {
+        self.items
+            .iter()
+            .find(|held| held.item == item)
+            .and_then(|held| held.assigned.closed_sequence)
+    }
+
     /// [`assignment::Assigned::short_of_close`] of `item` as the take
     /// answered it: none where it did not.
     pub fn short_of_close(&self, item: &str, place: &str, holds: u64) -> Option<String> {

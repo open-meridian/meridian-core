@@ -9,6 +9,8 @@ use super::*;
 mod forgets;
 #[path = "closes/lower.rs"]
 mod lower;
+#[path = "closes/unheld.rs"]
+mod unheld;
 
 /// A session on `url` that may take entries out, as a failover that lost
 /// them would.

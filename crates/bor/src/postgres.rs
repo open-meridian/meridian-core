@@ -2681,7 +2681,10 @@ impl PostgresStore {
                             self.fence.learn(partition, row.token, row.database);
                             self.groups.assign(partition, Some(row.writer_group));
                             let sequence = held.get::<_, i64>(0).max(0) as u64;
-                            if let_go || row.short_of_close(partition, "", sequence).is_some() {
+                            if let_go
+                                || row.short_of_close(partition, "", sequence).is_some()
+                                || placing::never_opened(row.closed_sequence, held.get(1))
+                            {
                                 return Err(Unbatched::Opens(row));
                             }
                         } else if (let_go || below)
@@ -4912,7 +4915,7 @@ fn raise(
     // them wherever the database sorts it, and is held already.
     let owned: Vec<String> = tx
         .query(
-            "SELECT partition, writer_group, sequence, state FROM book_partition_head
+            "SELECT partition, writer_group, sequence, state, epoch FROM book_partition_head
               ORDER BY partition FOR UPDATE",
             &[],
         )?
@@ -4921,12 +4924,13 @@ fn raise(
         // An open head behind the sequence its item's last move closed at:
         // a failover lost the end of what was compared before the record
         // named it here. Not raised, so never served short (M2 4.2 step 5;
-        // 4.6); `hold_short` names it.
+        // 4.6); nor one no writer opened since. `hold_short` names it.
         .filter(|row| {
             row.get::<_, &str>(3) == meridian_changes::moves::LET_GO
-                || by
+                || (by
                     .short_of_close(row.get(0), "", row.get::<_, i64>(2).max(0) as u64)
                     .is_none()
+                    && !placing::never_opened(by.closed_at(row.get(0)), row.get(4)))
         })
         .map(|row| row.get::<_, String>(0))
         // An item the record names in another database is raised there,

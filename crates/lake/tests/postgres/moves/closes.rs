@@ -10,6 +10,8 @@ use meridian_changes::moves::points;
 mod deposed;
 #[path = "closes/lower.rs"]
 mod lower;
+#[path = "closes/unheld.rs"]
+mod unheld;
 
 pub(super) fn session(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()

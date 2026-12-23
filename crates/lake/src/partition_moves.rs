@@ -816,10 +816,9 @@ impl Mover {
             let tip = store.range_tip(partition)?.unwrap_or_default();
             let head = store.heads_held()?.remove(partition).unwrap_or_default();
             read.push((store.named_here(), tip.head));
-            if !Arc::ptr_eq(store, here)
-                && (tip.head, tip.held) == (closed, closed)
-                && (tip.let_go || head.token < row.token)
-            {
+            // No row, no copy: absent, it reads the same as a close at 0.
+            let left = tip.let_go || (head.token.epoch > 0 && head.token < row.token);
+            if !Arc::ptr_eq(store, here) && left && (tip.head, tip.held) == (closed, closed) {
                 whole.push((store, tip.writer_group.unwrap_or(row.writer_group)));
             }
         }

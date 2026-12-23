@@ -419,6 +419,7 @@ impl Mover {
                     continue;
                 };
                 if let Err(failed) = self.owed(&partition, &held.assigned, heads.get(&partition)) {
+                    eprintln!("DEBUGOWED {failed}");
                     tracing::warn!(
                         partition,
                         %failed,
@@ -667,8 +668,9 @@ impl Mover {
 
     /// What `partition`, its `row` open, is owed where its `head` in the
     /// database the row names is not open under it (M2 4.2 step 5): copied
-    /// again where the head is behind its last move's close, or gone, or at
-    /// it from an earlier stay, its accounts let go there since;
+    /// again where the head is behind its last move's close, or gone, or one
+    /// no writer was admitted under, or at it from an earlier stay, its
+    /// accounts let go there since;
     /// opened where it is let go, or open exactly at the close under an
     /// older token naming another group, its let-go alone lost. Nothing
     /// where it is open.
@@ -682,7 +684,9 @@ impl Mover {
         };
         match row.closed_sequence {
             Some(closed)
-                if head.sequence < closed || (head.accounts_let_go && head.sequence == closed) =>
+                if head.sequence < closed
+                    || (head.accounts_let_go && head.sequence == closed)
+                    || (!head.let_go && head.token.epoch == 0) =>
             {
                 self.copy_again(partition, row, here, closed)
             }
@@ -707,7 +711,8 @@ impl Mover {
     /// move's close, its accounts not let go there since
     /// ([`PostgresStore::forget_partition`]) -- its head let go there, or
     /// back open there under an older token, its let-go lost too, and let
-    /// go again. The copy is compared as a move's is, the record is not
+    /// go again. A database that never held it is none, though it reads the
+    /// same as a close at 0. The copy is compared as a move's is, the record is not
     /// written, and the row's group opens it: this mover its own, another
     /// group's writer its own.
     /// None such, or more than one: named with each database read, nothing
@@ -731,10 +736,18 @@ impl Mover {
                 },
                 tip.head.min(tip.held),
             ));
+            // A head let go, or open under an older token some writer was
+            // admitted at: every database is made with one of each partition
+            // nobody was. At 0 an entry can't tell them apart, and what the
+            // partition holds is its accounts: an open head there places one.
+            let left = head.let_go
+                || (head.token.epoch > 0
+                    && head.token < row.token
+                    && (closed > 0 || !store.accounts_in(partition)?.is_empty()));
             if d != here
+                && left
                 && (tip.head, tip.held) == (closed, closed)
                 && tip.head_digest == tip.held_digest
-                && (head.let_go || head.token < row.token)
             {
                 whole.push(store);
             }
