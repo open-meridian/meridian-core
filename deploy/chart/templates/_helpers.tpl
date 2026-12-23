@@ -647,7 +647,7 @@ refused.
 Takes a dict: component; running (runningCounts); asked, a dict of groups
 and databases; ha and streamed, of what is asked.
 */}}
-{{- /* INTERIM(v32): lowering a store's writer groups or databases is refused where it runs several databases, since a writer still stopping could go on writing data another group took over; only the chart refuses it, from the running Deployment, so counts lowered by an apply that reads no cluster (helm template, GitOps), by a rollback, or by a first upgrade onto the ownership record applied so, are not refused and silently leave two writers on one item, or a dropped database's items read as empty and its accounts begun again in another, until rows part 6 refuses a lowering while a going group holds data */}}
+{{- /* INTERIM(v32): lowering a store's writer groups or databases is refused where it runs several databases, since a writer still stopping could go on writing data another group took over; only the chart refuses it, from the running Deployment, so counts lowered by an apply that reads no cluster (helm template, GitOps), by a rollback, or by a first upgrade onto the ownership record applied so, are not refused and silently leave two writers on one item, until rows part 6 refuses a lowering while a going group holds data */}}
 {{- define "meridian-runtime.countsNotLowered" -}}
 {{- $store := .component -}}
 {{- $called := ternary "lake" "book" (eq $store "lake") -}}

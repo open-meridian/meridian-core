@@ -16805,6 +16805,9 @@ mod moved_in;
 #[path = "postgres/moved_reads.rs"]
 mod moved_reads;
 
+#[path = "postgres/out_of_reach.rs"]
+mod out_of_reach;
+
 #[path = "postgres/placing.rs"]
 mod placing;
 

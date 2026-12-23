@@ -898,10 +898,18 @@ impl Spread {
         for (dataset, items) in self.owner_map(open, datasets, fresh)? {
             let mut databases = std::collections::BTreeSet::new();
             for (item, assigned) in items {
-                let Some(database) = assigned.database.filter(|d| *d < self.count()) else {
-                    return Err(StoreError::Unavailable(format!(
-                        "range {item} is in no database the ownership record names: ask again"
-                    )));
+                let database = match assigned.database {
+                    Some(database) if database < self.count() => database,
+                    Some(past) => {
+                        return Err(StoreError::Unavailable(
+                            meridian_changes::reach::out_of_reach(LAKE, &item, past),
+                        ))
+                    }
+                    None => {
+                        return Err(StoreError::Unavailable(format!(
+                            "range {item} is in no database the ownership record names: ask again"
+                        )))
+                    }
                 };
                 databases.insert(database);
                 if routed.past_the_count.is_none() {

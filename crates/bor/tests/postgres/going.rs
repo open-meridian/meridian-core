@@ -9,7 +9,7 @@ use meridian_changes::groups::Groups;
 
 /// The one writer group of a book lowered to one over `urls`, its seat
 /// taken through `record`: its bus and its member.
-fn the_one_left(urls: &[Scratch], record: &Scratch) -> (Arc<Bus>, Arc<Spread>) {
+pub(super) fn the_one_left(urls: &[Scratch], record: &Scratch) -> (Arc<Bus>, Arc<Spread>) {
     let groups = Groups::new(0, 1).unwrap();
     let stores: Vec<Arc<PostgresStore>> = urls
         .iter()

@@ -468,6 +468,15 @@ fn run() -> Result<(), String> {
             for store in &every_database {
                 store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
             }
+            // And what it holds in a database this member does not run, its
+            // count lowered or its release rolled back: refused by name, so
+            // looked for before it serves and every few seconds after.
+            let looking = every_database.clone();
+            meridian_member::look_every_few_seconds(move || {
+                looking
+                    .iter()
+                    .try_for_each(|store| store.look_out_of_reach())
+            });
         }
         // A writer with no lease a record is named to takes its seat here
         // at its start, waiting in place while it is not taken; one no

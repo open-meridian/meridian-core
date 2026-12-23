@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
+use meridian_changes::reach::{out_of_reach, Reach};
 use meridian_changes::seat::{silent, silent_where_cancelled, Seat};
 use meridian_changes::token::Token;
 
@@ -24,6 +25,8 @@ use crate::partition_moves::OpenRecord;
 pub(super) struct Placing {
     pub(super) open: Arc<OpenRecord>,
     pub(super) seated: Arc<Seated>,
+    /// What this member does not reach.
+    reach: Reach,
 }
 
 /// The record's store name for the lake's items.
@@ -35,7 +38,63 @@ impl PostgresStore {
     /// as `seated` answers it at each ask (M2 10.7; L9), and each range it
     /// splits split there ([`super::split`]). Set once.
     pub fn places_through_record(&self, open: Arc<OpenRecord>, seated: Arc<Seated>) {
-        let _ = self.placing.set(Placing { open, seated });
+        let _ = self.placing.set(Placing {
+            open,
+            seated,
+            reach: Reach::new(LAKE),
+        });
+    }
+
+    /// The record followed for what this member does not reach
+    /// ([`meridian_changes::reach`]): as it starts and every few seconds.
+    /// Nothing where no record is wired.
+    pub fn look_out_of_reach(&self) -> std::result::Result<(), String> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(());
+        };
+        let mut client = (placing.open)()?;
+        placing.reach.look(&mut client, self.databases).map(|_| ())
+    }
+
+    /// Refused where one of the ranges `of` names is in a database this
+    /// member does not run, by the record as last followed: never answered
+    /// without it, nor from what a move left of it here.
+    pub(super) fn reaches(&self, of: impl Fn(&str) -> bool) -> Result<()> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(());
+        };
+        let out = placing
+            .reach
+            .out(|| (placing.open)(), self.databases)
+            .map_err(|failed| {
+                StoreError::Unavailable(format!(
+                    "where the lake's ranges are could not be read: {}: ask again",
+                    silent(&failed)
+                ))
+            })?;
+        match out.refuses_among(of) {
+            Some(why) => Err(StoreError::Unavailable(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::reaches`] for a write to `partition`: by what is known, never
+    /// asking the record ([`Reach::known`]).
+    pub(super) fn writes_reach(&self, partition: &str) -> Result<()> {
+        let known = self.placing.get().and_then(|placing| placing.reach.known());
+        match known.and_then(|out| out.refuses(partition)) {
+            Some(why) => Err(StoreError::Unavailable(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::reaches`] for every range of `datasets`.
+    pub(super) fn reaches_all_of(&self, datasets: &[String]) -> Result<()> {
+        self.reaches(|item| {
+            datasets
+                .iter()
+                .any(|dataset| crate::range::is_of(item, dataset))
+        })
     }
 
     /// The ownership record this store's member reads where its items are
@@ -52,6 +111,9 @@ impl PostgresStore {
         let Some(placing) = self.placing.get() else {
             return Ok(());
         };
+        for dataset in datasets {
+            self.writes_reach(dataset)?;
+        }
         self.finish_owed_splits(datasets);
         for dataset in datasets {
             if self
@@ -349,6 +411,12 @@ impl PostgresStore {
     /// refused naming where.
     fn placed_here(&self, dataset: &str, assigned: &Assigned) -> Result<Token> {
         let mine = self.groups.mine();
+        // Before its group, which the count may have left behind too.
+        if let Some(database) = assigned.database.filter(|d| *d >= self.databases) {
+            return Err(StoreError::Unavailable(out_of_reach(
+                LAKE, dataset, database,
+            )));
+        }
         if assigned.writer_group != mine {
             self.groups.assign(dataset, Some(assigned.writer_group));
             meridian_bus::owners::hand_to(assigned.writer_group);

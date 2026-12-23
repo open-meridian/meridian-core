@@ -2880,7 +2880,9 @@ impl PostgresStore {
         let mine = self.groups.mine();
         let mut refused: BTreeMap<usize, StoreError> = BTreeMap::new();
         for (partition, parts) in by_range.iter() {
+            let unreached = self.writes_reach(partition).err();
             let failed = match states.get(partition) {
+                _ if unreached.is_some() => unreached,
                 Some((_, false, _, _)) => Some(StoreError::Held(format!(
                     "range {partition} is switching to another writer group: ask again in a moment"
                 ))),
@@ -4970,6 +4972,7 @@ impl Store for PostgresStore {
     }
 
     fn lowest_kept(&self, partition: &str) -> Result<Option<u64>> {
+        self.reaches_all_of(&[partition.to_string()])?;
         let found: Option<i64> = self
             .conn()?
             .query_one(
@@ -5985,6 +5988,7 @@ impl Store for PostgresStore {
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
         use meridian_changes::{ReadChangesReply, ReadError};
         let failed = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        self.reaches(|item| item == partition).map_err(failed)?;
         let mut conn = self.conn().map_err(failed)?;
         let mut tx = conn
             .build_transaction()
@@ -6984,6 +6988,7 @@ impl PostgresStore {
         client: &mut impl GenericClient,
         datasets: &[String],
     ) -> Result<Vec<String>> {
+        self.reaches_all_of(datasets)?;
         let every = partitions_of(client, datasets)?;
         if self.databases <= 1 {
             return Ok(every);
@@ -7057,6 +7062,7 @@ impl PostgresStore {
         &self,
         client: &mut impl GenericClient,
     ) -> Result<Option<impl Fn(&str) -> bool + '_>> {
+        self.reaches(|_| true)?;
         if self.databases <= 1 {
             return Ok(None);
         }

@@ -837,6 +837,28 @@ where
     }));
 }
 
+/// `look`, a blocking read of the ownership record, made now and every five
+/// seconds until the serving ends ([`again_every`]), as often as a member
+/// reads its store's owners again. One that fails keeps what the last found.
+pub fn look_every_few_seconds(look: impl Fn() -> Result<(), String> + Send + Sync + 'static) {
+    let look = std::sync::Arc::new(look);
+    if let Err(failed) = tokio::task::block_in_place(&*look) {
+        tracing::warn!(%failed, "the ownership record was not read at the start");
+    }
+    background(again_every(
+        "the ownership record's read",
+        Duration::from_secs(5),
+        move || {
+            let look = std::sync::Arc::clone(&look);
+            async move {
+                tokio::task::spawn_blocking(move || look())
+                    .await
+                    .map_err(|failed| failed.to_string())?
+            }
+        },
+    ));
+}
+
 /// `attempt` tried until it succeeds: a failure said, and tried again after a
 /// pause that doubles from `first` to at most `most` (review-core-3c N7: a
 /// start's one-off work that failed was only warned of, and never done).

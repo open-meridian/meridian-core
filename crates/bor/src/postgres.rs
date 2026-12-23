@@ -3403,6 +3403,7 @@ impl PostgresStore {
         if self.fence.epoch() == 0 {
             self.adopt_epoch(false)?;
         }
+        self.writes_reach(account_id)?;
         let mut command = Command {
             account_id: account_id.to_string(),
             message_id: message_id.to_string(),
@@ -3819,6 +3820,7 @@ impl Store for PostgresStore {
     }
 
     fn journal(&self, account_id: &str) -> Result<Vec<Entry>> {
+        self.reaches(account_id)?;
         if stamping() {
             // A read replica's: one snapshot, its heads beside (stage C2).
             return self.reading(|tx| journal_of(tx, account_id));
@@ -3891,6 +3893,7 @@ impl Store for PostgresStore {
     ) -> std::result::Result<meridian_changes::ReadChangesReply, meridian_changes::ReadError> {
         use meridian_changes::{ReadChangesReply, ReadError};
         let failed = |failed: StoreError| ReadError::Unavailable(failed.to_string());
+        self.reaches_partition(partition).map_err(failed)?;
         let mut conn = self.conn().map_err(failed)?;
         let (page, head, lowest_kept, epoch) = transaction::read_ending(
             &mut conn,
@@ -3959,6 +3962,7 @@ impl Store for PostgresStore {
     }
 
     fn bodies(&self, account_id: &str, entry_ids: &[String]) -> Result<Vec<(String, Body)>> {
+        self.reaches(account_id)?;
         if stamping() {
             return self.reading(|tx| bodies_of(tx, account_id, entry_ids));
         }
@@ -3971,6 +3975,7 @@ impl Store for PostgresStore {
         after: &str,
         limit: usize,
     ) -> Result<Vec<meridian_domain::v1::AccountBookHealth>> {
+        only.map_or_else(|| self.reaches_every_account(), |only| self.reaches(only))?;
         // Each account's journal and its latest snapshot of this format, in
         // the order accounts are listed.
         let written = written_here("a.account_id");
@@ -4010,6 +4015,7 @@ impl Store for PostgresStore {
     }
 
     fn book(&self, account_id: &str) -> Result<Book> {
+        self.reaches(account_id)?;
         let mut conn = self.conn()?;
         let partition: String = conn
             .query_opt(
@@ -4025,6 +4031,7 @@ impl Store for PostgresStore {
     }
 
     fn book_as_of(&self, account_id: &str, at: &Mark, until: Option<&str>) -> Result<Book> {
+        self.reaches(account_id)?;
         if stamping() || sharing() {
             // A read replica's: replayed in one snapshot, its heads beside,
             // and no read's snapshot kept -- a replica writes nothing. Or
@@ -4056,6 +4063,7 @@ impl Store for PostgresStore {
     }
 
     fn accounts(&self) -> Result<Vec<String>> {
+        self.reaches_every_account()?;
         if stamping() || sharing() {
             return self.reading(|tx| accounts_of(tx));
         }
@@ -4063,6 +4071,7 @@ impl Store for PostgresStore {
     }
 
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {
+        self.reaches_every_account()?;
         let written = written_here("account_id");
         self.reading(|tx| {
             Ok(tx
@@ -4083,6 +4092,7 @@ impl Store for PostgresStore {
     }
 
     fn instruments_held(&self) -> Result<Vec<String>> {
+        self.reaches_every_account()?;
         let written = written_here("account_id");
         self.reading(|tx| {
             Ok(tx
@@ -4103,7 +4113,7 @@ impl Store for PostgresStore {
     }
 
     fn positions(&self, read: &PositionsRead) -> Result<Page<BookPosition>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         if !read.business_date.is_empty() || read.at.is_some() {
             return reads::positions_as_of(self, read);
         }
@@ -4158,7 +4168,7 @@ impl Store for PostgresStore {
     }
 
     fn breaks(&self, read: &BreaksRead) -> Result<Page<Break>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let after = if read.cursor.is_empty() {
             (String::new(), String::new())
         } else {
@@ -4210,7 +4220,7 @@ impl Store for PostgresStore {
     }
 
     fn figures(&self, read: &FiguresRead) -> Result<Page<AccountFigures>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         if read.at.is_some() {
             return reads::figures_as_of(self, read);
         }
@@ -4272,7 +4282,7 @@ impl Store for PostgresStore {
     }
 
     fn attributes(&self, read: &AttributesRead) -> Result<Page<AccountAttributes>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let after = if read.cursor.is_empty() {
             String::new()
         } else {
@@ -4453,15 +4463,20 @@ impl Store for PostgresStore {
             Record::Booking => "SELECT account_id FROM book_booking WHERE booking_id = $1",
             Record::Alert => "SELECT account_id FROM book_alert WHERE alert_id = $1",
         };
-        Ok(self
+        let owner = self
             .conn()?
             .query_opt(query, &[&id])
             .map_err(unavailable)?
-            .map(|row| row.get(0)))
+            .map(|row| row.get(0));
+        if owner.is_none() {
+            // Not here, and not known to be nowhere.
+            self.reaches_every_account()?;
+        }
+        Ok(owner)
     }
 
     fn orders(&self, read: &OrdersRead) -> Result<OrdersPage> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let after = if read.cursor.is_empty() {
             (0usize, String::new(), String::new())
         } else {
@@ -4568,7 +4583,7 @@ impl Store for PostgresStore {
     }
 
     fn order_history(&self, read: &HistoryRead) -> Result<Page<meridian_domain::v1::EntryMeta>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let scope = scope_param(&read.scope);
         let written = written_here("o.account_id");
         let entries = self.reading(|tx| {
@@ -4589,7 +4604,7 @@ impl Store for PostgresStore {
     }
 
     fn locates(&self, read: &LocatesRead) -> Result<Page<meridian_domain::v1::Locate>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let (partitions, sequences) = mark_params(&read.since.clone().unwrap_or_default());
         let filter = if read.since.is_some() {
             ABOVE
@@ -4705,7 +4720,7 @@ impl Store for PostgresStore {
         &self,
         read: &crate::store::BookingsRead,
     ) -> Result<Page<meridian_domain::v1::Booking>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let (partitions, sequences) = mark_params(&read.since.clone().unwrap_or_default());
         let filter = if read.since.is_some() {
             ABOVE
@@ -4757,7 +4772,7 @@ impl Store for PostgresStore {
     }
 
     fn alerts(&self, read: &crate::store::AlertsRead) -> Result<Page<meridian_domain::v1::Alert>> {
-        read.scope.admit(&read.account_id)?;
+        self.admits(&read.scope, &read.account_id)?;
         let (partitions, sequences) = mark_params(&read.since.clone().unwrap_or_default());
         let filter = if read.since.is_some() {
             ABOVE
@@ -4811,6 +4826,7 @@ impl Store for PostgresStore {
     }
 
     fn blocks_naming(&self, member_order_id: &str) -> Result<Vec<(String, String)>> {
+        self.reaches_every_account()?;
         self.reading(|tx| {
             Ok(tx
                 .query(

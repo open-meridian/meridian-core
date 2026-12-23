@@ -1116,8 +1116,11 @@ fn a_handed_on_act_with_a_warm_view_reads_no_owner_from_the_record_and_asks_no_h
     let account = account_for(&one);
     let mut client = postgres::Client::connect(&book.record, postgres::NoTls).unwrap();
     meridian_changes::account::place(&mut client, &account, &one).unwrap();
-    // The view warm: the owners read at the member's start, and the
-    // account found once, on its miss.
+    // The view warm: the owners read at the member's start, what is out of
+    // its reach looked for then too, and the account found once, on its miss.
+    for d in 0..2 {
+        book.spread.database(d).look_out_of_reach().unwrap();
+    }
     assert_eq!(
         Store::partition_of(book.spread.as_ref(), &account).as_deref(),
         Some(one.as_str()),

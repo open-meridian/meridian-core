@@ -51,6 +51,7 @@ pub mod groups;
 pub mod integrity;
 pub mod members;
 pub mod moves;
+pub mod reach;
 pub mod records;
 #[cfg(feature = "scratch")]
 pub mod scratch;
