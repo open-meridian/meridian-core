@@ -317,7 +317,8 @@ async fn every_read_on_a_replica_behind_a_partitions_move_is_refused() {
             groups.hold_token(&other, None);
         }
         let replicas =
-            meridian_bor::spread::Spread::new(vec![own[0].clone(), behind.clone()], groups);
+            meridian_bor::spread::Spread::new(vec![own[0].clone(), behind.clone()], groups)
+                .over_replicas();
         every_read()
             .into_iter()
             .map(|(name, read)| (name, read(&replicas)))
@@ -387,5 +388,120 @@ async fn a_replica_ahead_of_the_map_answers_every_account_and_one_behind_it_refu
             "the head behind the map: {behind:?}"
         );
     });
+    blocking(move || drop(h));
+}
+
+/// A book of two databases, and an account written in a partition of
+/// group 0's.
+async fn with_an_account(tag: &str) -> (Arc<TwoDatabases>, String, String) {
+    let h = Arc::new(blocking(two_databases_handing_opens));
+    let partition = partition_of(0, 3);
+    let account = accounts_in(tag, &partition, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    write_once(&h.zero.0, &account, 1).await.unwrap();
+    (h, partition, account)
+}
+
+/// DL 2026-12-23, "PR 1b session 6's findings", 2: a read of every account
+/// begun while a partition is between its move's let-go and its target's
+/// open waits for the open, and answers whole. Before, its second try
+/// followed at once and was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_begun_between_a_partitions_let_go_and_its_open_answers_whole_once_it_opens() {
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+    let (h, partition, account) = with_an_account("ACC-CROSSED-WAITS").await;
+    let looks = Arc::new(AtomicU64::new(0));
+    let looked = looks.clone();
+    points::arm(
+        "book.read.shared",
+        "book",
+        Arc::new(move |_: &str| {
+            looked.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }),
+    );
+    let reading = Arc::new(std::sync::Mutex::new(None));
+    let (book, read) = (h.zero.1.clone(), reading.clone());
+    points::arm(
+        "book.switch.between",
+        &partition,
+        Arc::new(move |_: &str| {
+            let (book, looks) = (book.clone(), looks.clone());
+            *read.lock().unwrap() =
+                Some(std::thread::spawn(move || Store::accounts(book.as_ref())));
+            let until = std::time::Instant::now() + WITHIN;
+            while looks.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            // Long enough for its first try, and for a second made at once.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Ok(())
+        }),
+    );
+    let moved = blocking(|| {
+        h.mover.begin(&partition);
+        h.mover.run(&partition, 1, &Asked::default())
+    });
+    let opened = blocking(|| h.one.1.database(1).open_from_record(&partition));
+    let read = reading.lock().unwrap().take().expect("begun in the window");
+    let read = blocking(|| read.join().unwrap());
+    points::disarm("book.switch.between", &partition);
+    points::disarm("book.read.shared", "book");
+    assert!(matches!(moved, Ok(Ended::Moved(_))), "{moved:?}");
+    assert!(opened.is_ok(), "{opened:?}");
+    let times = read.map(|all| all.iter().filter(|held| **held == account).count());
+    assert!(matches!(times, Ok(1)), "whole once it opened: {times:?}");
+    blocking(move || drop(h));
+}
+
+/// The same read where the partition does not open: refused once the hold
+/// has run out, naming the partition; and before its caller's deadline,
+/// where that comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_read_of_a_partition_that_does_not_open_is_refused_by_the_hold_and_the_deadline() {
+    use meridian_bus::read_after::within_deadline;
+    use meridian_changes::moves::{hold, ANSWERED_BEFORE};
+    use std::time::{Duration, Instant};
+    let (h, partition, _) = with_an_account("ACC-CROSSED-REFUSED").await;
+    let caller = Duration::from_millis(1_500);
+    let refused = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (book, said) = (h.zero.1.clone(), refused.clone());
+    points::arm(
+        "book.switch.between",
+        &partition,
+        Arc::new(move |_: &str| {
+            for waits in [None, Some(caller)] {
+                let began = Instant::now();
+                let read = within_deadline(waits.map(|waits| began + waits), || {
+                    Store::accounts(book.as_ref())
+                });
+                said.lock().unwrap().push((read, began.elapsed()));
+            }
+            Ok(())
+        }),
+    );
+    let moved = blocking(|| {
+        h.mover.begin(&partition);
+        h.mover.run(&partition, 1, &Asked::default())
+    });
+    points::disarm("book.switch.between", &partition);
+    assert!(matches!(moved, Ok(Ended::Moved(_))), "{moved:?}");
+    let refused = std::mem::take(&mut *refused.lock().unwrap());
+    assert_eq!(refused.len(), 2, "read in the window");
+    // Waited for to within its longest pause of the bound, and not past it.
+    let pause = Duration::from_millis(200);
+    let bounds = [(hold(), hold() + pause), (caller - ANSWERED_BEFORE, caller)];
+    for ((read, took), (bound, latest)) in refused.into_iter().zip(bounds) {
+        assert!(
+            matches!(&read, Err(meridian_bor::store::StoreError::Unavailable(why))
+                if why.contains(&partition)),
+            "{read:?}"
+        );
+        assert!(
+            took + pause >= bound && took < latest,
+            "refused after {took:?}, its bound {bound:?}"
+        );
+    }
     blocking(move || drop(h));
 }

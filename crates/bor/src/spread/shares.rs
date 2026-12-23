@@ -59,14 +59,7 @@ impl Spread {
                 .partitions
                 .iter()
                 .filter(|partition| *partition != crate::store::CONTROL_PARTITION)
-                .map(|partition| {
-                    let routed = match self.groups.token(partition) {
-                        Some(token) if found.contains_key(partition) => Routed::From(token),
-                        Some(token) => Routed::At(token),
-                        None => Routed::Open,
-                    };
-                    (partition.clone(), routed)
-                })
+                .map(|partition| (partition.clone(), self.routed(partition, found)))
                 .collect();
         }
         for (d, store) in self.stores.iter().enumerate() {
@@ -99,6 +92,16 @@ impl Spread {
         Ok(shares)
     }
 
+    /// What `partition`'s head must stand at where this member's map, or
+    /// `found`, sends a read of it (M2 section 5, rule 2).
+    fn routed(&self, partition: &str, found: &Found) -> Routed {
+        match self.groups.token(partition) {
+            Some(token) if found.contains_key(partition) => Routed::From(token),
+            Some(token) => Routed::At(token),
+            None => Routed::Open,
+        }
+    }
+
     /// `read` of each database in turn, each answering only its share of
     /// the accounts ([`Self::shares`]; the review's C5): an account a move
     /// copied into another database -- warming, switching, or let go and not
@@ -123,9 +126,10 @@ impl Spread {
     /// `read` made of every database's share, whole or not at all (M2
     /// section 5, rule 4): where a partition of a share was let go there, or
     /// is held under another token than it was routed by, the whole answer
-    /// is dropped, the map read again, and the read made once more; crossed
-    /// again, refused to be asked again, naming the partition. A database
-    /// that does not answer refuses it too (rule 8).
+    /// is dropped, the map read again until it shows each open
+    /// ([`Self::open_again`]), and the read made once more; crossed again,
+    /// refused to be asked again, naming the partition. A database that does
+    /// not answer refuses it too (rule 8).
     fn whole<T>(&self, mut read: impl FnMut(&[Share]) -> Result<Answered<T>>) -> Result<T> {
         let crossed = match read(&self.shares(&Found::new())?)? {
             Answered::Whole(answer) => return Ok(answer),
@@ -133,12 +137,7 @@ impl Spread {
         };
         let named = crossed.join(", ");
         tracing::debug!(partition = named, "a read of every account is made again");
-        let found = self.found_again(&crossed).map_err(|failed| {
-            StoreError::Unavailable(format!(
-                "partition {named} moved, or was taken over, while every account was read, and \
-                 where it is now could not be read: {failed}"
-            ))
-        })?;
+        let found = self.open_again(&crossed)?;
         match read(&self.shares(&found)?)? {
             Answered::Whole(answer) => Ok(answer),
             Answered::Crossed(crossed) => Err(StoreError::Unavailable(format!(
@@ -146,6 +145,49 @@ impl Spread {
                 crossed.join(", ")
             ))),
         }
+    }
+
+    /// The map read again for `crossed`, partitions not written where it
+    /// sent a read, until it shows each one open (DL 2026-12-23, "PR 1b
+    /// session 6's findings", 2): between a move's let-go and its target's
+    /// open none is written anywhere, and a second try made at once would be
+    /// refused all through a rebalance. Waited for as an act held on a
+    /// moving item is (M2 4.2 step 5): for the hold, and never past the
+    /// caller's deadline. Past it, refused, naming the partition.
+    ///
+    /// Over replicas nothing is waited for: one behind the map may stay
+    /// behind, and the primary answers a read its replica refuses.
+    fn open_again(&self, crossed: &[String]) -> Result<Found> {
+        let opened = crate::moves::holding(crate::moves::hold_now(), || {
+            let found = self.found_again(crossed).map_err(|failed| {
+                StoreError::Unavailable(format!(
+                    "partition {} moved, or was taken over, while every account was read, and \
+                     where it is now could not be read: {failed}",
+                    crossed.join(", ")
+                ))
+            })?;
+            if self.replicas {
+                return Ok(found);
+            }
+            for partition in crossed {
+                let d = found
+                    .get(partition)
+                    .copied()
+                    .unwrap_or_else(|| self.of(partition));
+                let routed = self.routed(partition, &found);
+                if !self.database(d).stands(partition, routed)? {
+                    return Err(StoreError::Held(partition.clone()));
+                }
+            }
+            Ok(found)
+        });
+        opened.map_err(|refused| match refused {
+            StoreError::Held(partition) => StoreError::Unavailable(format!(
+                "partition {partition} moved, or was taken over, while every account was read, \
+                 and is not open again yet: ask again"
+            )),
+            refused => refused,
+        })
     }
 
     /// The map read again for `crossed`, partitions not written where it

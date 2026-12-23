@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use meridian_changes::token::Token;
 use postgres::Transaction;
 
-use super::unavailable;
+use super::{unavailable, PostgresStore};
 use crate::store::Result;
 
 thread_local! {
@@ -53,11 +53,15 @@ pub enum Routed {
 }
 
 impl Routed {
-    fn stands(self, open: bool, at: Token) -> bool {
-        open && match self {
-            Routed::At(token) => at == token,
-            Routed::From(token) => at >= token,
-            Routed::Open => true,
+    /// Whether `head`, a partition's -- open or not, and its token; none
+    /// where the database holds none of it -- is what the read was routed by.
+    fn stands(self, head: Option<(bool, Token)>) -> bool {
+        match (self, head) {
+            (_, Some((false, _))) => false,
+            (Routed::At(token), Some((true, at))) => at == token,
+            (Routed::From(token), Some((true, at))) => at >= token,
+            (Routed::Open, _) => true,
+            (_, None) => false,
         }
     }
 }
@@ -144,17 +148,33 @@ pub(super) fn look(tx: &mut Transaction<'_>) -> Result<()> {
     WRITTEN_HERE.with(|written| {
         if let Some((share, crossed)) = written.borrow_mut().as_mut() {
             for (partition, routed) in &share.routed {
-                let stands = match heads.remove(partition) {
-                    Some((open, token)) => routed.stands(open, token),
-                    None => matches!(routed, Routed::Open),
-                };
-                if !stands {
+                if !routed.stands(heads.remove(partition)) {
                     crossed.insert(partition.clone());
                 }
             }
         }
     });
     Ok(())
+}
+
+impl PostgresStore {
+    /// Whether this database's head of `partition` stands open at what a
+    /// read is `routed` here by, as [`look`] holds it.
+    pub(crate) fn stands(&self, partition: &str, routed: Routed) -> Result<bool> {
+        let head = self
+            .conn()?
+            .query_opt(
+                "SELECT state = 'open', generation, epoch FROM book_partition_head
+                  WHERE partition = $1",
+                &[&partition],
+            )
+            .map_err(unavailable)?
+            .map(|row| {
+                let token = meridian_changes::captured::stored(row.get(1), row.get(2));
+                (row.get(0), token)
+            });
+        Ok(routed.stands(head))
+    }
 }
 
 /// `values` as a SQL text array's literal.

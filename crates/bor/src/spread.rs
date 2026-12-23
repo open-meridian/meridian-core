@@ -51,6 +51,8 @@ pub struct Spread {
     /// The take's databases that did not answer its raise (M2 E3): their
     /// items unserved, each raised again when an act is refused for one.
     unraised: meridian_changes::databases::Unraised,
+    /// Whether its stores are read replicas ([`Self::over_replicas`]).
+    replicas: bool,
 }
 
 /// How many times an act is routed again to the database its partition's
@@ -140,7 +142,15 @@ impl Spread {
             settled: Default::default(),
             rollout: None,
             unraised: Default::default(),
+            replicas: false,
         }
+    }
+
+    /// Its stores are read replicas: a read they refuse is the primary's to
+    /// answer, so none waits here for a partition to open again.
+    pub fn over_replicas(mut self) -> Self {
+        self.replicas = true;
+        self
     }
 
     /// An account is moved to another database only once every member of

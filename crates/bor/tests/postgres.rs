@@ -10448,7 +10448,11 @@ async fn review_c5_a_read_during_the_switch_reads_each_account_once() {
             step,
             &partition,
             Arc::new(move |_| {
-                seen.lock().unwrap().push((step, counted(&read)));
+                // Its caller waits a little: a read in the window waits no
+                // longer for the open, which waits for it here.
+                let soon = std::time::Instant::now() + std::time::Duration::from_millis(700);
+                let read = meridian_bus::read_after::within_deadline(Some(soon), || counted(&read));
+                seen.lock().unwrap().push((step, read));
                 Ok(())
             }),
         );

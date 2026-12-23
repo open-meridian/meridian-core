@@ -1013,9 +1013,9 @@ fn book_replica(
             verify,
         )?));
     }
-    Ok(Some(Arc::new(meridian_bor::spread::Spread::new(
-        stores, groups,
-    ))))
+    Ok(Some(Arc::new(
+        meridian_bor::spread::Spread::new(stores, groups).over_replicas(),
+    )))
 }
 
 /// Entries the sender backfill fills in one transaction (M8 3.8 step 3).
