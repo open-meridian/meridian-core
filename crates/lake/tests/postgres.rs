@@ -16793,6 +16793,9 @@ mod let_go_latest;
 #[path = "postgres/months.rs"]
 mod months;
 
+#[path = "postgres/never_split.rs"]
+mod never_split;
+
 #[path = "postgres/moves.rs"]
 mod moves;
 

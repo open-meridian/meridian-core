@@ -496,3 +496,47 @@ fn a_copy_not_yet_opened_hides_no_key_its_database_serves() {
     a.zero.record(&dataset, vec![invalid], 5_000).unwrap();
     assert_eq!(answered(&a, &latest), keyed(&[("ka", 3), ("kb", 1)]));
 }
+
+/// Two keys of one key group written before their dataset is split, the
+/// later restated invalid after: the older valid one is answered, its range
+/// moved to another database or not.
+#[test]
+#[ignore = "a known gap until v32 item 2's stage 2: the parent's copy of a key hides an older valid one once restated where its child went"]
+fn a_key_of_before_the_split_restated_invalid_after_the_move_hides_no_older_valid_key() {
+    for moves in [false, true] {
+        let a = across("lake-before-split", false);
+        let (dataset, low) = (a.dataset.clone(), a.low.clone());
+        let at = |key: &str, published: i64, from: i64, state: QualityState| {
+            let mut row = rate_row(&dataset, key, &low, published as u64, published, state);
+            row.meta_mut().valid_from_ns = from;
+            row
+        };
+        let before = vec![
+            at("k1", 10, 100, QualityState::Valid),
+            at("k2", 20, 200, QualityState::Valid),
+        ];
+        a.zero.record(&dataset, before, 2_000).unwrap();
+        a.zero
+            .split_partition(&dataset, "admin-1", "two halves", 5_000)
+            .unwrap();
+        for store in a.zeros.iter().chain(&a.ones) {
+            store.read_owners().unwrap();
+        }
+        let writer = if moves {
+            moved(&a, &a.lower(), 1);
+            &a.one
+        } else {
+            &a.zero
+        };
+        let restated = vec![at("k2", 30, 200, QualityState::Invalid)];
+        writer.record(&dataset, restated, 7_000).unwrap();
+        for at_ns in [0, 1_000] {
+            let latest = rates(&a, true, When::Latest { at_ns });
+            assert_eq!(
+                answered(&a, &latest),
+                keyed(&[("k1", 1), ("k2", 2)]),
+                "moved: {moves}, at {at_ns}"
+            );
+        }
+    }
+}

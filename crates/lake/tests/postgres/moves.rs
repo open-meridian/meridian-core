@@ -7,6 +7,7 @@ use meridian_changes::assignment::{self, Assigned, Item};
 use meridian_changes::groups::Groups;
 use meridian_changes::seat::Seat;
 use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+use meridian_lake::postgres::RangeTip;
 
 /// One lake database, two writer groups, each taken over there (its epoch
 /// its own), a dataset of group 0's written once, and a record holding
@@ -68,7 +69,11 @@ pub(super) fn taken_by(record: &Scratch, holder: &str) -> Arc<assignment::Seated
 }
 
 /// [`taken_by`], the lake's writer groups `writer_groups` in all.
-fn taken_of(record: &Scratch, holder: &str, writer_groups: u32) -> Arc<assignment::Seated> {
+pub(super) fn taken_of(
+    record: &Scratch,
+    holder: &str,
+    writer_groups: u32,
+) -> Arc<assignment::Seated> {
     let open = opener(record);
     let seat = Seat {
         store: "lake".into(),
@@ -783,11 +788,7 @@ fn open_in(urls: &[Scratch], partition: &str) -> Vec<usize> {
 /// mover of `record`, deposed under its switch -- its seat taken by `by`
 /// once the source let go: the source let go and the copy made and let go,
 /// the record left `moving`. Answers the source's row as it let go.
-pub(super) fn deposed_across(
-    a: &Across,
-    record: &Scratch,
-    by: &str,
-) -> meridian_lake::postgres::RangeTip {
+pub(super) fn deposed_across(a: &Across, record: &Scratch, by: &str) -> RangeTip {
     use meridian_changes::moves::points;
     let partition = a.dataset.clone();
     let first = a.mover().through_record(opener(record), mover_of(record));

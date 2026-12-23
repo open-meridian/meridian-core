@@ -7,8 +7,8 @@
 
 use super::moved_reads::{answered, counted_row, counts, keyed, moved, priced, priced_at, rated};
 use super::moved_reads::{split_on, written_on};
-use super::moves::taken_by;
 use super::moves::{deposed_across, mover_of, now, opener, range_row, record_of};
+use super::moves::{taken_by, taken_of};
 use super::*;
 use meridian_changes::assignment::{self, Change, Item};
 use meridian_changes::groups::Groups;
@@ -57,7 +57,7 @@ fn latest_read(a: &Across) -> [[Vec<(String, u64)>; 2]; 2] {
 
 /// The next holder of the mover's seat, its lake of one writer group: a
 /// move to group 1 it finds let go is undone.
-fn undoing(a: &Across, record: &Scratch, seat: Arc<assignment::Seated>) -> Mover {
+pub(super) fn undoing(a: &Across, record: &Scratch, seat: Arc<assignment::Seated>) -> Mover {
     Mover::new(
         a.zeros.clone(),
         Groups::new(0, 1).unwrap(),
@@ -297,6 +297,31 @@ fn a_moved_childs_key_in_force_in_its_parent_is_still_answered() {
     moved(&a, &a.lower(), 1);
     assert_eq!(answered(&a, &rates), before.1);
     assert_eq!(answered(&a, &trades), keyed(&[("l0", 3), ("l1", 1)]));
+}
+
+/// A key the source keeps, its version in force in the parent, restated
+/// invalid where its child went: the source's older valid key is answered
+/// beside it, as with one database.
+#[test]
+#[ignore = "a known gap: a kept key hides an older valid one once restated where its child went"]
+fn a_kept_key_restated_invalid_where_its_child_went_hides_no_older_valid_key() {
+    let read = |tag: &str, move_it: bool| {
+        let a = split_on(tag);
+        if move_it {
+            moved(&a, &a.lower(), 1);
+        }
+        let mut invalid = rated(&a.dataset, "r1", &a.low, 400);
+        invalid.meta_mut().quality = QualityState::Invalid as i32;
+        let writer = if move_it { &a.one } else { &a.zero };
+        writer.record(&a.dataset, vec![invalid], 7_000).unwrap();
+        let rates = Query {
+            data_type: DataType::Rate,
+            ..latest_query(&a.dataset, &a.low, true)
+        };
+        answered(&a, &rates)
+    };
+    let (one, two) = (read("lake-kept-one", false), read("lake-kept-two", true));
+    assert_eq!(two, one);
 }
 
 /// Two rates of one key group under two anchors, by an alias: `ka` under
@@ -659,4 +684,147 @@ fn a_copy_made_again_takes_the_version_in_force_at_an_equal_version() {
     copy();
     let [here, there] = [0, 1].map(|d: usize| latest_rows(&a.urls[d], &a.dataset));
     assert_eq!(there, here);
+}
+
+/// A member of `groups` writer groups over `databases` databases, the first
+/// two `a`'s, reading `a`'s lake; its map the record's where given.
+pub(super) fn reading(
+    a: &Across,
+    extra: Option<&Scratch>,
+    groups: u32,
+    record: Option<&Scratch>,
+) -> Spread {
+    let groups = Groups::new(0, groups).unwrap();
+    let urls: Vec<&Scratch> = a.urls.iter().chain(extra).collect();
+    let stores: Vec<Arc<PostgresStore>> = urls
+        .iter()
+        .enumerate()
+        .map(|(d, url)| {
+            Arc::new(
+                PostgresStore::connect(url, 4)
+                    .unwrap()
+                    .with_groups(groups)
+                    .with_databases(urls.len() as u32)
+                    .in_database(d as u32),
+            )
+        })
+        .collect();
+    for store in &stores {
+        if let Some(record) = record {
+            store.places_through_record(opener(record), Arc::new(|| None));
+        } else {
+            store.read_owners().unwrap();
+        }
+    }
+    Spread::new(stores.clone(), stores[0].groups())
+}
+
+/// A split's child moved to another database through the record, and a key
+/// of it restated there, as a member whose count of groups (`groups` of
+/// four, or one of two) or of databases (`databases`) has changed since
+/// reads it: what a latest read and a read of every key answer.
+fn read_at_a_changed_count(tag: &str, count: u32, target: u32, groups: u32, databases: usize) {
+    let a = split_on(tag);
+    let (dataset, child) = (a.dataset.clone(), a.lower());
+    let upper = format!("{dataset}/8000-ffff");
+    let record = record_of(&tag.replace('-', "_"), &child, count, (0, 0));
+    let other = Item {
+        store: "lake".into(),
+        item: upper.clone(),
+    };
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    assignment::seed(&mut client, &other, 0, 0, 1).unwrap();
+    let member = |group: u32| -> Vec<Arc<PostgresStore>> {
+        let groups = Groups::new(group, count).unwrap();
+        let store = |d: usize| {
+            PostgresStore::connect(&a.urls[d], 4)
+                .unwrap()
+                .with_groups(groups)
+                .with_databases(2)
+                .in_database(d as u32)
+        };
+        (0..2).map(|d| Arc::new(store(d))).collect()
+    };
+    let writer = || {
+        let stores = member(target);
+        let writer = Spread::new(stores.clone(), stores[0].groups());
+        writer.adopt().unwrap();
+        writer
+    };
+    // Its group's writer has taken over, as a move's target must have.
+    writer();
+    let stores = member(0);
+    let moves = Settings {
+        switch: std::time::Duration::from_secs(5),
+        ..Default::default()
+    };
+    let mover = Mover::new(
+        stores.clone(),
+        stores[0].groups(),
+        moves,
+        Arc::new(SystemClock),
+    )
+    .through_record(opener(&record), taken_of(&record, "lake-0", count));
+    let ended = mover.run(&child, target, &Asked::default());
+    assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+    let another = (databases > 2).then(two_databases);
+    let reads = |reader: &Spread| {
+        [true, false].map(|latest_only| {
+            reader
+                .read(&latest_query(&dataset, &a.low, latest_only))
+                .map(|rows| keys_of(&rows))
+                .map_err(|refused| refused.to_string())
+        })
+    };
+    // Each head at the record's token, as its writer's take leaves it.
+    let taken = || {
+        for (item, url) in [(&upper, &a.urls[0]), (&child, &a.urls[1])] {
+            let token = now(&record, item).token;
+            postgres::Client::connect(url, postgres::NoTls)
+                .unwrap()
+                .execute(
+                    "UPDATE lake_partition SET generation = $2, epoch = $3 WHERE dataset = $1",
+                    &[item, &(token.generation as i32), &(token.epoch as i64)],
+                )
+                .unwrap();
+        }
+    };
+    taken();
+    let extra = another.as_ref().map(|urls| &urls[0]);
+    let reader = || reading(&a, extra, groups, Some(&record));
+    let kept = reader();
+    let moved = reads(&kept);
+    let restated = priced(&dataset, "l1", &a.low, 6);
+    writer().record(&dataset, vec![restated], 9_000).unwrap();
+    taken();
+    let (on, new) = (reads(&kept), reads(&reader()));
+    let right = |l1: u64| keyed(&[("l0", 3), ("l1", l1)]);
+    assert_eq!(moved, [Ok(right(1)), Ok(right(1))], "moved");
+    assert_eq!(on, [Ok(right(2)), Ok(right(2))], "restated where it went");
+    assert_eq!(new, on, "read by a new member");
+}
+
+fn keys_of(rows: &[Observation]) -> Vec<(String, u64)> {
+    let mut read: Vec<(String, u64)> = rows
+        .iter()
+        .map(|row| (row.meta().row_key.clone(), row.meta().version))
+        .collect();
+    read.sort();
+    read
+}
+
+/// The count of writer groups lowered past a moved range's group: read
+/// where the record names it, never from the row its source let go.
+#[test]
+#[ignore = "a known gap: a let-go range read as served by a member of another count"]
+fn a_moved_range_is_read_where_the_record_names_it_at_a_lowered_group_count() {
+    read_at_a_changed_count("lake-groups-lowered", 2, 1, 1, 2);
+}
+
+/// The count of databases raised, a moved range's group then homed in the
+/// database it was moved from: the same.
+#[test]
+#[ignore = "a known gap: a let-go range read as served by a member of another count"]
+fn a_moved_range_is_read_where_the_record_names_it_at_a_raised_database_count() {
+    read_at_a_changed_count("lake-databases-raised", 4, 3, 4, 3);
 }
