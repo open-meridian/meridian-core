@@ -250,3 +250,62 @@ fn a_writer_of_a_lowered_group_count_writes_no_moved_dataset() {
 fn a_writer_of_a_raised_database_count_writes_no_moved_dataset() {
     write_at_other_counts("lake-writes-raised", 4, 3, 4, 3);
 }
+
+/// The record silent, a member of the record's own counts answers a moved
+/// dataset by the map it holds: one from before the move is refused or
+/// right, never as the source was left; one from after it answers.
+#[test]
+fn with_the_record_silent_a_moved_dataset_is_answered_by_the_map_held() {
+    let a = written("lake-counts-silent");
+    let record = record_of("lake_counts_silent", &a.dataset, 2, (0, 0));
+    let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let member = || {
+        let groups = Groups::new(0, 2).unwrap();
+        let store = |d: usize| {
+            let store = PostgresStore::connect(&a.urls[d], 4)
+                .unwrap()
+                .with_groups(groups)
+                .with_databases(2)
+                .in_database(d as u32);
+            let (silent, open) = (Arc::clone(&silent), opener(&record));
+            let opened = move || {
+                if silent.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("connection refused".to_string());
+                }
+                open()
+            };
+            store.places_through_record(Arc::new(opened), Arc::new(|| None));
+            Arc::new(store)
+        };
+        Spread::new((0..2).map(store).collect(), groups)
+    };
+    let (before, after) = (member(), member());
+    every_kind(&a, &before);
+    let mover = a
+        .mover()
+        .through_record(opener(&record), super::moves::mover_of(&record));
+    let ended = mover.run(&a.dataset, 1, &Asked::default());
+    assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+    let token = now(&record, &a.dataset).token;
+    postgres::Client::connect(&a.urls[1], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE lake_partition SET generation = $2, epoch = $3 WHERE dataset = $1",
+            &[
+                &a.dataset,
+                &(token.generation as i32),
+                &(token.epoch as i64),
+            ],
+        )
+        .unwrap();
+    let right = every_kind(&a, &after);
+    assert!(right.iter().all(|(_, read)| read.is_ok()), "{right:#?}");
+    silent.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(every_kind(&a, &after), right, "the map of after the move");
+    for ((kind, read), (_, right)) in every_kind(&a, &before).iter().zip(&right) {
+        assert!(
+            read.is_err() || read == right,
+            "{kind}: {read:?}, not {right:?}"
+        );
+    }
+}
