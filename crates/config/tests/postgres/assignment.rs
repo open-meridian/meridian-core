@@ -200,6 +200,66 @@ fn a_pointer_head_leaves_the_records_row_while_the_pass_stands() {
     assert_eq!(last_change(&mut record), before, "nothing recorded");
 }
 
+/// M2 2.5 rule 2, 4.2 step 4: an item whose head no one had written when it
+/// was seeded, moved since by the record. While the store's pass stands, a
+/// written head open in another database than the row's outranks nothing,
+/// in either container's order, the row open or moving: refused by name.
+/// Before, the row went back to the database the move had left, or a move
+/// in flight lost its source.
+#[test]
+fn a_written_head_elsewhere_outranks_no_row_while_the_pass_stands() {
+    let (url, _store, mover) = movable("own_item_outranks_none", "bor");
+    let open = opener(&url);
+    let mut record = client(&url);
+    let head = |item: &str, writer_group: u32, epoch: i64, written: bool| assignment::Head {
+        item: item.into(),
+        writer_group,
+        epoch,
+        valid_from_ns: None,
+        written,
+        named: true,
+    };
+    let refused_elsewhere = |record: &mut postgres::Client, item_: &Item, elsewhere: u32| {
+        let was = assignment::now(record, item_).unwrap();
+        let before = last_change(record);
+        let found = head(&item_.item, 0, 3, true);
+        let refused = assignment::seed_head(record, "bor", elsewhere, &found)
+            .expect_err("a written head outranks nothing the record placed");
+        assert!(
+            refused.starts_with(SEED_REFUSED)
+                && refused.contains(&format!("database {elsewhere}'s head of it is open")),
+            "{refused}"
+        );
+        assert_eq!(assignment::now(record, item_).unwrap(), was);
+        assert_eq!(last_change(record), before, "nothing recorded");
+    };
+    for (name, target_first) in [("P8", false), ("P9", true)] {
+        let moved = item("bor", name);
+        assignment::seed_head(&mut record, "bor", 0, &head(name, 0, 2, false)).unwrap();
+        meridian_changes::seat::check_seed(&mut record, "bor").expect("the pass stands");
+        let read = assignment::now(&mut record, &moved).unwrap().unwrap();
+        assignment::set(&open, &moved, &intent(&read, (1, 1), "moved"), &mover).unwrap();
+        // Moving: the target's copy is no place of its own yet.
+        refused_elsewhere(&mut record, &moved, 1);
+        let read = assignment::now(&mut record, &moved).unwrap().unwrap();
+        let kind = Moved::Partition;
+        let switch = Change::Switch {
+            read,
+            kind,
+            closed_sequence: 7,
+        };
+        let token = assignment::set(&open, &moved, &switch, &mover).unwrap();
+        if target_first {
+            let opened = head(name, 1, token.epoch as i64, true);
+            assignment::seed_head(&mut record, "bor", 1, &opened).unwrap();
+        }
+        // Switched: the source's head, back open after a failover.
+        refused_elsewhere(&mut record, &moved, 0);
+        let row = assignment::now(&mut record, &moved).unwrap().unwrap();
+        assert_eq!((row.writer_group, row.database), (1, Some(1)));
+    }
+}
+
 /// Before the store's seed has passed every row is a seed's, and a head not
 /// open where the row names the item clears its database (review-b1-rows-1-2
 /// F4, unchanged).

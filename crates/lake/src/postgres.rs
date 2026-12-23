@@ -838,6 +838,12 @@ impl PostgresStore {
         match self.fence.compare_presented(mine, head)? {
             meridian_changes::Admitted::Held => Ok((generation, held)),
             meridian_changes::Admitted::Raises(mine) => {
+                // Asked of the record first, as the book's batch does: no
+                // hold in memory alone keeps one placed elsewhere, or short
+                // of its close, from being raised.
+                if key != meridian_changes::CONTROL {
+                    self.admitted_below(tx, key)?;
+                }
                 let to = mine.epoch as i64;
                 let to_generation = i32::try_from(mine.generation).unwrap_or(i32::MAX);
                 match tx
@@ -5820,6 +5826,13 @@ impl Store for PostgresStore {
             // do, and only it ends the deposed writer's session it may wait
             // for.
             let mut conn = self.pool.get().map_err(unavailable)?;
+            // A range switched into this group and opened here since the
+            // record answered the take: learnt before the raise, as a look
+            // learns it (M2 7.1), and raised past.
+            if by.token.is_some() {
+                self.learn_above(&mut conn)?;
+            }
+            let by = &self.fence.with_learnt(by.clone(), self.groups.mine());
             let away = self.placed_away(&mut *conn, by)?;
             match self.take_over_once(&mut conn, by, &away, &numbered) {
                 Err(failed)
@@ -6651,6 +6664,12 @@ impl PostgresStore {
 /// Where a range's head is, over the lake's several databases (step 3d;
 /// ruled 2026-11-14: each range is written and read where its head is).
 impl PostgresStore {
+    /// Serve each of `items` still held for the words beside it
+    /// ([`meridian_changes::Fence::serve_held_for`]).
+    pub fn serve_held_for(&self, items: &std::collections::BTreeMap<String, String>) {
+        self.fence.serve_held_for(items);
+    }
+
     /// Hold `items` unserved by this store's writer, each with why
     /// ([`meridian_changes::Fence::hold_unserved`]).
     pub fn hold_unserved(&self, items: std::collections::BTreeMap<String, String>) {
@@ -6667,6 +6686,15 @@ impl PostgresStore {
         let _ = self
             .linked
             .set(stores.iter().map(std::sync::Arc::downgrade).collect());
+    }
+
+    /// The lake's other databases' stores; none where it has one database.
+    fn other_databases(&self) -> Vec<std::sync::Arc<PostgresStore>> {
+        let linked = self.linked.get().into_iter().flatten();
+        linked
+            .filter_map(std::sync::Weak::upgrade)
+            .filter(|store| !std::ptr::eq(store.as_ref(), self))
+            .collect()
     }
 
     /// The store of writer group `group`'s home database, where several.

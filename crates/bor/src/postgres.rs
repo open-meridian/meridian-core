@@ -3741,6 +3741,13 @@ impl Store for PostgresStore {
         // Not looked at first (`conn`): this raise is what a look would do,
         // and only it ends the deposed writer's session it may wait for.
         let mut conn = self.pool.get().map_err(unavailable)?;
+        // A partition switched into this group and opened here since the
+        // record answered the take: learnt before the raise, as a look
+        // learns it (M2 7.1), and raised past.
+        if by.token.is_some() {
+            self.learn_above(&mut conn)?;
+        }
+        let by = &self.fence.with_learnt(by.clone(), self.groups.mine());
         let away = self.placed_away(&mut *conn, by)?;
         let (token, identity) = transaction::write(&mut conn, unavailable, |tx| {
             // A deposed writer stopped mid-entry holds the head row it took.
@@ -7225,6 +7232,12 @@ impl PostgresStore {
         let _ = self
             .databases
             .set(stores.iter().map(Arc::downgrade).collect());
+    }
+
+    /// Serve each of `items` still held for the words beside it
+    /// ([`meridian_changes::Fence::serve_held_for`]).
+    pub fn serve_held_for(&self, items: &std::collections::BTreeMap<String, String>) {
+        self.fence.serve_held_for(items);
     }
 
     /// Hold `items` unserved by this store's writer, each with why

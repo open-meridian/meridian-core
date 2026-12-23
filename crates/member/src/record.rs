@@ -234,6 +234,12 @@ impl Seats {
             .inspect(|taken| {
                 self.took(taken.token);
             })
+            .inspect_err(|not| {
+                // Deposed: this member steps down (M2 4.1 step 4).
+                if not.another_took() {
+                    meridian_changes::seat_taken_seen();
+                }
+            })
             .map_err(|failed| self.named(failed))
     }
 }

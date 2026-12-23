@@ -702,6 +702,15 @@ fn two_book_databases(
     count: u32,
     bound: Option<u32>,
 ) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
+    two_book_databases_as("bor", count, bound)
+}
+
+/// [`two_book_databases`], its seat re-taken as `component`.
+pub(super) fn two_book_databases_as(
+    component: &'static str,
+    count: u32,
+    bound: Option<u32>,
+) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
     let urls: Vec<Scratch> = (0..2)
         .map(|_| {
             let (url, migrated) = isolated();
@@ -723,7 +732,8 @@ fn two_book_databases(
             Arc::new(
                 PostgresStore::connect(&url, 2)
                     .unwrap()
-                    .with_partitions(count),
+                    .with_partitions(count)
+                    .retaking_as(component),
             )
         })
         .collect();
@@ -737,7 +747,7 @@ fn two_book_databases(
 }
 
 /// `with_items`, each item in the database the record names for it.
-fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
+pub(super) fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
     let mut by = with_items(
         epoch,
         &items
@@ -852,6 +862,50 @@ fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_ser
         45,
         "raised where the record names it"
     );
+}
+
+/// M2 4.1 step 2 beside 4.6: a database silent at the take's raise, the
+/// seat taken again for another database meanwhile, and that take raised in
+/// the silent one by a look once it answers. Its items are served from the
+/// next act that needs one, under that take: the one before it, which the
+/// silent database never held, is not raised there any more.
+#[test]
+fn a_database_silent_at_the_raise_is_served_under_the_seat_taken_again_since() {
+    use meridian_bor::store::placement_of;
+    let component = "bor-seat-test-silent-again";
+    let (urls, spread, _record) = two_book_databases_as(component, 2, Some(1000));
+    assert!(Store::adopt(&spread).unwrap() > 0);
+    let acted_in_one = || loop {
+        let account = unique("ACC-silent");
+        if placement_of(&account, 2) == "P1" {
+            break Store::place_first(&spread, &account, &account)
+                .and_then(|_| act_once(&spread, &account));
+        }
+    };
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 45)]);
+    Store::take_over(&spread, &by).expect("the answering database's items are served");
+    acted_in_one().expect_err("P1's database is silent");
+    meridian_changes::seat::retake_through(
+        component,
+        Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            let by = with_items_in(60, &[("P0", 0, 60), ("P1", 1, 60)]);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        }),
+    );
+    spread.database(0).known_by("another/00000001");
+    let looked = spread.database(0).follow_timeline();
+    assert_eq!(looked.unwrap(), Timeline::Moved(60));
+    admin.batch_execute("ROLLBACK").unwrap();
+    spread.database(1).follow_timeline().expect("it answers");
+    assert_eq!(epoch_in(&urls[1], "P1"), 60, "raised by its look");
+    acted_in_one().expect("served once its database answers");
 }
 
 /// Rows part 4a (A11; 3c's finding 1): an item the record names is written

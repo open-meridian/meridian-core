@@ -715,6 +715,18 @@ fn two_lake_databases(
     Vec<Arc<PostgresStore>>,
     meridian_lake::spread::Spread,
 ) {
+    two_lake_databases_as("lake", bound)
+}
+
+/// [`two_lake_databases`], its seat re-taken as `component`.
+pub(super) fn two_lake_databases_as(
+    component: &'static str,
+    bound: Option<u32>,
+) -> (
+    Vec<Scratch>,
+    Vec<Arc<PostgresStore>>,
+    meridian_lake::spread::Spread,
+) {
     clocked();
     let urls = two_databases();
     let stores: Vec<Arc<PostgresStore>> = urls
@@ -733,7 +745,8 @@ fn two_lake_databases(
                     .unwrap()
                     .with_groups(Groups::one())
                     .with_databases(2)
-                    .in_database(d as u32),
+                    .in_database(d as u32)
+                    .retaking_as(component),
             )
         })
         .collect();
@@ -903,6 +916,53 @@ fn a_lake_database_silent_at_the_raise_refuses_its_datasets_by_name_and_serves_t
         .unwrap()
         .get(0);
     assert_eq!(at_home, 0, "never written at home, while silent or after");
+}
+
+/// M2 4.1 step 2 beside 4.6: a database silent at the take's raise, the
+/// seat taken again for another database meanwhile, and that take raised in
+/// the silent one by a look once it answers. Its datasets are served from
+/// the next write that needs one, under that take: the one before it, which
+/// the silent database never held, is not raised there any more.
+#[test]
+fn a_lake_database_silent_at_the_raise_is_served_under_the_seat_taken_again_since() {
+    use meridian_changes::timeline::Timeline;
+    let component = "lake-seat-test-silent-again";
+    let (urls, stores, spread) = two_lake_databases_as(component, Some(1000));
+    let there = unique("coinbase-2:daily");
+    let subject = unique("LCL-BTC");
+    let written = |at: i64| {
+        let day = format!("2026-10-{at:02}");
+        let row = close(&there, "a", &subject, &day, at);
+        meridian_lake::Store::record(&spread, &there, vec![row], 10 * at)
+    };
+    assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);
+    assert!(stores[1].adopt().unwrap() > 0);
+    let first = close(&there, "a", &subject, "2026-09-01", 1);
+    stores[1].record(&there, vec![first], 1).unwrap();
+    written(1).expect("both answer");
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(45, &[(&there, 1, 45)]);
+    meridian_lake::Store::take_over(&spread, &by).expect("the answering database is served");
+    written(2).expect_err("its database is silent");
+    meridian_changes::seat::retake_through(component, {
+        let there = there.clone();
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let by = with_items_in(60, &[(&there, 1, 60)]);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    stores[0].known_by("another/00000001");
+    assert_eq!(stores[0].follow_timeline().unwrap(), Timeline::Moved(60));
+    admin.batch_execute("ROLLBACK").unwrap();
+    stores[1].follow_timeline().expect("it answers");
+    assert_eq!(dataset_epoch_in(&urls[1], &there), 60, "raised by its look");
+    written(3).expect("served once its database answers");
 }
 
 /// T17 per item (M2 2.3, 3.3; rows part 3b): a dataset the record answered

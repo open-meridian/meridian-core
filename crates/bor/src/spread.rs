@@ -231,11 +231,12 @@ impl Spread {
         };
         let mut answered = false;
         for d in silent {
-            match self.database(d).take_over(&by) {
-                Ok(_) => {
+            match self.database(d).raise_held(&by) {
+                Ok(false) => {}
+                Ok(true) => {
                     let items = self.unraised.answered(&by, d);
                     for store in &self.stores {
-                        store.serve(items.iter().map(String::as_str));
+                        store.serve_held_for(&items);
                     }
                     answered = true;
                 }
@@ -1103,6 +1104,7 @@ impl Store for Spread {
         let every: Vec<u32> = (0..self.count()).collect();
         let mut epoch = None;
         let mut refused = None;
+        let mut raised = std::collections::BTreeSet::new();
         let mut silent = std::collections::BTreeMap::new();
         for (d, answered) in meridian_changes::databases::in_parallel(&every, |d| {
             let store = self.database(d);
@@ -1115,8 +1117,11 @@ impl Store for Spread {
             }
             store.take_over(by).map(Some)
         }) {
+            if matches!(answered, Ok(Some(_))) {
+                raised.insert(d);
+            }
             match answered {
-                Ok(raised) if d == own => epoch = raised,
+                Ok(token) if d == own => epoch = token,
                 Ok(_) => {}
                 // Another of the group's databases silent at the raise
                 // (E3; T11; 6.2): the member serves the others' items, and
@@ -1153,8 +1158,17 @@ impl Store for Spread {
             );
         }
         let unserved = self.unraised.keep(by, silent);
-        for store in &self.stores {
-            store.hold_unserved(unserved.clone());
+        for (d, store) in self.stores.iter().enumerate() {
+            // A database this take was raised in holds its own items its
+            // raise passed by: the silent ones' beside them. In another, a
+            // take before this one's holds are replaced.
+            if raised.contains(&(d as u32)) && by.token.is_some() {
+                for (item, why) in &unserved {
+                    store.hold_one(item, why.clone());
+                }
+            } else {
+                store.hold_unserved(unserved.clone());
+            }
         }
         Ok(epoch)
     }

@@ -19,7 +19,7 @@ pub(super) fn session(url: &str) -> postgres::Client {
 
 /// `partition`'s row in `url` as an earlier commit left it, and the rows
 /// past it gone: `head`, let go or open, naming group 0.
-fn back_at(url: &str, partition: &str, head: i64, state: &str) {
+pub(super) fn back_at(url: &str, partition: &str, head: i64, state: &str) {
     let mut client = session(url);
     client
         .batch_execute("SET session_replication_role = replica")

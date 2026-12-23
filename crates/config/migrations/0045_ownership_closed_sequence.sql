@@ -30,6 +30,8 @@
 --   database: the row is kept and the difference answered (M2 2.5; DL
 --   2026-12-23). 0041's cleared the row of an item a move had switched and
 --   its writer not yet opened, and the check refused every upgrade after.
+--   Nor does a written head in another database outrank a row whose own
+--   head no one had written: a move may have placed it since.
 --   Its refusal of an open head in another database than the row's names
 --   both epochs and says nothing of the row's own head, which it does not
 --   read.
@@ -454,10 +456,12 @@ BEGIN
       INTO held_group, held_in, held_at, held_written, held_state
       FROM ownership_assignment a WHERE a.store = store AND a.item = item FOR UPDATE;
     IF FOUND AND held_in IS NOT NULL AND epoch <> -1 AND held_in <> database
-       AND written AND NOT held_written THEN
+       AND written AND NOT held_written AND NOT pass_stands THEN
         -- A written head outranks the one no one wrote the record named
         -- the item's database from (v31's furthest head): it names the
-        -- item's group and database, in either container's order.
+        -- item's group and database, in either container's order. Not
+        -- while the store's pass stands: the row is the record's then, and
+        -- the head one a move left behind, refused by name below.
         IF writer_group IS NULL OR writer_group < 0 OR writer_group >= counted THEN
             RAISE EXCEPTION 'item seed refused: %''s item % names writer group %, and % has % writer groups. Nothing for this item is written. Next: check that every migrate container of % runs at the count of writer groups the chart gives it (`%.writerGroups`), then upgrade again (`meridian upgrade-deployment`)',
                 store, item, coalesce(writer_group::text, 'none'), store, counted, store, store;

@@ -153,6 +153,27 @@ fn a_fence_holds_its_own_raise_while_it_commits_and_keeps_its_epoch_where_it_fai
     assert_eq!(fence.epoch(), 7, "an epoch adopted since is kept");
 }
 
+/// M2 4.6: the seat is taken again for another of its databases while this
+/// one's raise under the take before it commits. The later take stands,
+/// with nothing to present until it is raised here. Before, that raise put
+/// the earlier take back, good here, and nothing raised the later one.
+#[test]
+fn a_raise_under_an_earlier_take_leaves_the_later_one_held() {
+    let fence = Fence::new();
+    let here = || "1/00000001".to_string();
+    fence.adopt(3);
+    let later = TookOver {
+        token: Some(at(5)),
+        ..TookOver::unnamed("a test's take")
+    };
+    fence.hold_taken(&later);
+    fence
+        .adopt_committing_on(at(4), here(), || Ok::<_, ()>(()))
+        .unwrap();
+    assert_eq!(fence.pair(), (at(5), None));
+    assert_eq!(fence.awaiting(0).why, "a test's take");
+}
+
 /// A token at generation 0 and `epoch`.
 fn at(epoch: u64) -> crate::token::Token {
     crate::token::Token {
@@ -556,11 +577,17 @@ fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
         "{refused}"
     );
     assert_eq!(unraised.take().map(|(_, silent)| silent), Some(vec![1]));
-    assert_eq!(unraised.answered(&by, 1), vec!["P1", "P2"]);
+    fence.hold_one("P2", "behind its close".into());
+    let answered = unraised.answered(&by, 1);
+    assert_eq!(answered.keys().collect::<Vec<_>>(), vec!["P1", "P2"]);
     assert!(unraised.take().is_none(), "nothing left to raise");
-    fence.serve(["P1"]);
+    fence.serve_held_for(&answered);
     assert_eq!(fence.serves("P1"), Ok(()));
-    assert!(fence.serves("P2").is_err(), "served only as named");
+    assert_eq!(
+        fence.serves("P2"),
+        Err("behind its close".into()),
+        "held for another reason: held still"
+    );
     fence.adopt_raised(&by, seat, "1/00000001".into());
     assert_eq!(
         fence.serves("P2"),

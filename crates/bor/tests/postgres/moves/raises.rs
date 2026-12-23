@@ -181,7 +181,7 @@ fn an_open_between_the_looks_take_and_its_raise_leaves_the_raise_sound() {
     s.row_lowered();
     let looked = s.store.follow_timeline();
     assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
-    for account in [&s.account, &s.own] {
+    for account in [&s.own, &s.account] {
         super::super::seats::act_once(s.store.as_ref(), account).expect("written");
     }
 }
@@ -205,7 +205,7 @@ fn an_open_between_a_starts_take_and_its_raise_leaves_the_raise_sound() {
     assert_eq!(head(&s.url, &s.moved).1, epoch, "left as it stood");
     s.store.take_over(&by).expect("raised already");
     assert_eq!(raised_by(&s.url, "bor-1-next").1, 1, "said once");
-    for account in [&s.account, &s.own] {
+    for account in [&s.own, &s.account] {
         super::super::seats::act_once(s.store.as_ref(), account).expect("written");
     }
 }
@@ -297,4 +297,166 @@ fn a_seat_not_taken_again_commits_nothing_and_is_asked_for_at_the_next_look() {
     let looked = s.store.follow_timeline();
     assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
     super::super::seats::act_once(s.store.as_ref(), &s.own).expect("written");
+}
+
+/// M2 4.6: a re-take is a take, held by the seat's other databases as one.
+/// This member takes its seat again for database 1 alone, on a new
+/// timeline. In database 0, with nothing amiss there, neither a partition
+/// it held nor one opened there since at the new token is written before
+/// that take is raised there too. Before, database 0 kept the take before
+/// it and committed both, the second at a token never raised there.
+#[test]
+fn a_seat_taken_again_for_one_database_is_raised_in_the_other_before_a_commit_there() {
+    let component = "bor-raise-test-beside";
+    let s = serving("bor_raise_beside", component);
+    let (beside, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    let other = Arc::new(
+        PostgresStore::connect(&beside, 2)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap())
+            .with_partitions(8)
+            .retaking_as(component),
+    );
+    other.places_through_record(
+        super::super::placing::opener(&s.record),
+        super::super::placing::held_now(&s.record, 1, 2),
+    );
+    let stores = [Arc::clone(&s.store), Arc::clone(&other)];
+    for store in &stores {
+        store.link_databases(&stores);
+    }
+    other.take_over(&s.first).expect("raised at its start");
+    s.retaking(component, Arc::new(|_| {}));
+    other.known_by("another/00000001");
+    let looked = other.follow_timeline();
+    assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
+    let again = other.epoch();
+    assert!(again > s.first.token.expect("a token").epoch);
+    let identity = meridian_changes::timeline::database_identity(
+        &mut postgres::Client::connect(&s.url, postgres::NoTls).unwrap(),
+    )
+    .unwrap();
+    // Its connections not looked at first: what is held to it is the
+    // commit's own compare.
+    s.store.timeline_watch().settled(&identity);
+    let opened = s.store.open_from_record(&s.moved);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    for account in [&s.own, &s.account] {
+        s.store.timeline_watch().settled(&identity);
+        let written = super::super::seats::act_once(s.store.as_ref(), account);
+        let refused = written
+            .expect_err("committed before the take was raised here")
+            .to_string();
+        assert!(
+            refused.contains(meridian_changes::timeline::NOT_GOOD_HERE),
+            "{refused}"
+        );
+    }
+    for account in [&s.own, &s.account] {
+        super::super::seats::act_once(s.store.as_ref(), account).expect("raised, and written");
+    }
+    let (row, own) = raised_by(&s.url, meridian_changes::member());
+    assert_eq!(
+        (row.1 as u64, own),
+        (again, 1),
+        "the same take, raised once"
+    );
+}
+
+/// M2 7.1 beside 4.1 step 2: a partition switched into a group and opened
+/// between that group's take in the record and its raise is learnt from the
+/// record before the raise, and keeps its token. Before, its head, above
+/// the take's, refused the raise as a newer writer's.
+#[test]
+fn a_partition_opened_above_a_take_before_its_raise_is_learnt_and_raised_past() {
+    let (url, stores, record) = seated_book("bor_raise_above");
+    let moved = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &moved, 8);
+    super::super::seats::act_once(stores[0].as_ref(), &account).expect("written");
+    let by = super::super::moved_in::take_of(&record, 1, "bor-1");
+    let ran = mover_over(
+        vec![Arc::clone(&stores[0])],
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    )
+    .run(&moved, 1, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let store = |held| {
+        let store = PostgresStore::connect(&url, 4)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap())
+            .with_partitions(8);
+        store.places_through_record(super::super::placing::opener(&record), held);
+        store
+    };
+    let held = super::super::placing::held_now(&record, 1, 2);
+    store(Arc::clone(&held))
+        .open_from_record(&moved)
+        .expect("opened")
+        .expect("under the switch's token");
+    let store = store(held);
+    store.take_over(&by).expect("its own take raised");
+    assert_eq!(raised_by(&url, "bor-1"), (stored(&by), 1));
+    super::super::seats::act_once(&store, &account).expect("written");
+}
+
+/// M2 4.2 step 5 beside 4.1 step 2: a partition behind its last close is
+/// held unserved, and named so, by the take of its own database, and stays
+/// held once the take over every database ends -- `silent` first, where its
+/// database did not answer that take, and does at the next act. Before, the
+/// take's last step dropped the hold.
+fn short_of_its_close_stays_held(component: &'static str, silent: bool) {
+    use super::super::seats::{act_once, two_book_databases_as, with_items_in};
+    use meridian_bor::store::placement_of;
+    let (urls, spread, _record) = two_book_databases_as(component, 2, Some(1000));
+    assert!(Store::adopt(&spread).unwrap() > 0);
+    let acted = || loop {
+        let account = unique("ACC-short");
+        if placement_of(&account, 2) == "P1" {
+            break Store::place_first(&spread, &account, &account)
+                .and_then(|_| act_once(&spread, &account));
+        }
+    };
+    let head = || -> i64 {
+        postgres::Client::connect(&urls[1], postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT sequence FROM book_partition_head WHERE partition = 'P1'",
+                &[],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    let was = head();
+    if silent {
+        admin
+            .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+    }
+    let mut by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 45)]);
+    by.items[1].assigned.closed_sequence = Some(was as u64 + 1);
+    Store::take_over(&spread, &by).expect("home answers");
+    if silent {
+        acted().expect_err("its database is silent");
+        admin.batch_execute("ROLLBACK").unwrap();
+    }
+    for _ in 0..2 {
+        let refused = acted().expect_err("behind its close").to_string();
+        assert!(meridian_changes::is_not_served(&refused), "{refused}");
+        assert!(refused.contains("closed at sequence"), "{refused}");
+    }
+    assert_eq!(head(), was, "written short");
+}
+
+#[test]
+fn a_partition_short_of_its_close_stays_held_once_every_database_is_taken() {
+    short_of_its_close_stays_held("bor-raise-test-short", false);
+}
+
+#[test]
+fn a_partition_short_of_its_close_stays_held_once_its_silent_database_is_raised() {
+    short_of_its_close_stays_held("bor-raise-test-short-silent", true);
 }

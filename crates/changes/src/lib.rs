@@ -724,11 +724,22 @@ impl Fence {
     /// database the record answered then.
     pub fn awaiting(&self, group: u32) -> TookOver {
         let held = self.held().clone();
-        let mut by = held.awaiting.unwrap_or_else(|| TookOver {
+        let by = held.awaiting.unwrap_or_else(|| TookOver {
             member: member().to_string(),
             token: Some(held.token),
             ..TookOver::unnamed(groups::ASSIGNED)
         });
+        self.with_learnt(by, group)
+    }
+
+    /// The take `by`, of `group`'s seat, with its items as this writer holds
+    /// them now: one learnt since the record answered it ([`Fence::learn`])
+    /// at the token and the database the record answered then. A takeover
+    /// with no token names no items, and none is added.
+    pub fn with_learnt(&self, mut by: TookOver, group: u32) -> TookOver {
+        if by.token.is_none() {
+            return by;
+        }
         let items = self.items().clone();
         let placed = self.placed();
         for (item, token) in items {
@@ -941,6 +952,15 @@ impl Fence {
         }
     }
 
+    /// Serve each of `items` still held for the words beside it: its silent
+    /// database's raise has committed (4.1 step 2). One held since for
+    /// another reason -- behind its last move's close, placed elsewhere,
+    /// under a move -- stays held.
+    pub fn serve_held_for(&self, items: &std::collections::BTreeMap<String, String>) {
+        self.unserved()
+            .retain(|item, why| items.get(item) != Some(why));
+    }
+
     /// Whether this writer serves `item` (M2 4.1, the new owner's side, per
     /// item): refused where it holds it unserved, with the words naming the
     /// item and why, the database where the database is the cause. Never
@@ -969,7 +989,9 @@ impl Fence {
     /// CI 44283011761). A commit of this writer's own that waits behind the
     /// raise's locks reads the raised head row the moment it lands: adopted
     /// only after, that commit was refused as fenced by a newer writer, and
-    /// the member stepped down from its own raise.
+    /// the member stepped down from its own raise. Where a later take is held
+    /// here by then, from a look of another of the seat's databases (M2 4.6),
+    /// that one stands, still to be raised.
     pub fn adopt_committing_on<T, E>(
         &self,
         token: token::Token,
@@ -982,7 +1004,14 @@ impl Fence {
             awaiting: None,
             retaking: false,
         };
-        let before = std::mem::replace(&mut *self.held(), raised.clone());
+        let before = {
+            let mut held = self.held();
+            if held.token > token {
+                drop(held);
+                return commit();
+            }
+            std::mem::replace(&mut *held, raised.clone())
+        };
         let committed = commit();
         if committed.is_err() {
             let mut held = self.held();
@@ -1196,7 +1225,16 @@ pub const STARTED: &str = "the writer started, holding no lease";
 /// section 3, "A frozen writer").
 static FENCED_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a commit of this process was refused by a newer epoch.
+/// The ownership record answered that another member took this process's
+/// seat since: seen as a commit refused by its epoch is ([`fenced_seen`]).
+/// A writer whose database is on another timeline too commits nothing there
+/// and reads no newer epoch, so nothing else says it is deposed (M2 4.6).
+pub fn seat_taken_seen() {
+    FENCED_SEEN.store(true, Ordering::SeqCst);
+}
+
+/// Whether a commit of this process was refused by a newer epoch, or its
+/// seat's re-take since another member took it ([`seat_taken_seen`]).
 pub fn fenced_seen() -> bool {
     FENCED_SEEN.load(Ordering::SeqCst)
 }
