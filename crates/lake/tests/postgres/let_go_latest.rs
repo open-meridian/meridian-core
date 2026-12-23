@@ -804,7 +804,7 @@ fn read_at_a_changed_count(tag: &str, count: u32, target: u32, groups: u32, data
     assert_eq!(new, on, "read by a new member");
 }
 
-fn keys_of(rows: &[Observation]) -> Vec<(String, u64)> {
+pub(super) fn keys_of(rows: &[Observation]) -> Vec<(String, u64)> {
     let mut read: Vec<(String, u64)> = rows
         .iter()
         .map(|row| (row.meta().row_key.clone(), row.meta().version))

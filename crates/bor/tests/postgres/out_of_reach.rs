@@ -5,6 +5,7 @@
 
 use super::going::the_one_left;
 use super::*;
+use meridian_bor::partition_moves::Ended;
 use meridian_bor::store::{AttributesRead, FiguresRead, InstructionsRead, OrdersRead};
 use meridian_bor::StoreError;
 
@@ -445,4 +446,61 @@ async fn work_of_each_account_alone_goes_on_over_those_in_reach_and_the_rest_wai
     assert_eq!(backfilled(h.one.1.as_ref(), &far), 1);
     assert_eq!(backfilled(h.zero.1.as_ref(), &near), 1);
     blocking(move || drop((h, left, spread)));
+}
+
+/// An account whose partition moved to the other group's database, read by
+/// a member whose count of writer groups was lowered since (DL 2026-12-23,
+/// "A member whose counts differ", test 6): answered as its own writer
+/// answers it, or refused; never as its old database left it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_moved_account_is_answered_rightly_or_refused_at_a_lowered_group_count() {
+    let h = blocking(|| databases(2, None));
+    let partition = partition_of(0, 0);
+    let account = accounts_in("ACC-moved", &partition, 1, &h.zero.0, h.zero.1.as_ref()).await;
+    write_once(&h.zero.0, &account[0], 0).await.unwrap();
+    let read = |book: &dyn Store| -> [Result<String, String>; 4] {
+        let account = account[0].as_str();
+        let said = |failed: StoreError| failed.to_string();
+        let positions = PositionsRead {
+            scope: Scope::Everything,
+            account_id: account.to_string(),
+            since: None,
+            business_date: String::new(),
+            at: None,
+            limit: 100,
+            cursor: String::new(),
+        };
+        blocking(|| {
+            [
+                book.journal(account).map(|read| read.len().to_string()),
+                book.positions(&positions).map(|read| format!("{read:?}")),
+                book.orders(&OrdersRead {
+                    scope: Scope::Everything,
+                    account_id: account.to_string(),
+                    since: None,
+                    limit: 100,
+                    cursor: String::new(),
+                    execution_state: 0,
+                })
+                .map(|read| format!("{read:?}")),
+                book.accounts().map(|every| format!("{:?}", every.len())),
+            ]
+            .map(|read| read.map_err(said))
+        })
+    };
+    let first = read(h.zero.1.as_ref());
+    let (ended, _) = blocking(|| super::moved_in::moved_counting_opens(&h, &partition, 1));
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    write_once(&h.one.0, &account[0], 1).await.unwrap();
+    let right = read(h.one.1.as_ref());
+    assert!(right.iter().all(Result::is_ok), "{right:?}");
+    assert_ne!(first[0], right[0], "written since");
+    let (left, after) = blocking(|| the_one_left(&h.urls, &h.record));
+    for (answered, right) in read(after.as_ref()).iter().zip(&right) {
+        assert!(
+            answered.is_err() || answered == right,
+            "{answered:?}, not {right:?}"
+        );
+    }
+    blocking(move || drop((h, left, after)));
 }

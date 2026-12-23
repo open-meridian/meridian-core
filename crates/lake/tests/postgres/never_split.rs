@@ -12,14 +12,14 @@ use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
 
 type Answers = (Vec<Vec<(String, u64)>>, (u64, u64, u64));
 
-/// Every kind of read of `a`'s subject, trades and rates, and its counts.
-fn answers(a: &Across) -> Answers {
+/// Every kind of read of `a`'s subject, trades and rates.
+pub(super) fn every_query(a: &Across) -> Vec<Query> {
     let date = When::BusinessDate(Date::parse("2026-10-07").unwrap());
     let range = When::Range {
         from_ns: 0,
         until_ns: 1_000,
     };
-    let mut read = Vec::new();
+    let mut every = Vec::new();
     for data_type in [DataType::Trade, DataType::Rate] {
         for (latest_only, when) in [
             (true, When::Latest { at_ns: 0 }),
@@ -28,19 +28,25 @@ fn answers(a: &Across) -> Answers {
             (false, range.clone()),
             (false, date.clone()),
         ] {
-            let query = Query {
+            every.push(Query {
                 data_type,
                 when,
                 ..latest_query(&a.dataset, &a.low, latest_only)
-            };
-            read.push(answered(a, &query));
+            });
         }
     }
-    (read, counts(a))
+    every
+}
+
+/// Every kind of read of `a`'s subject, and its counts.
+fn answers(a: &Across) -> Answers {
+    let queries = every_query(a);
+    let read = queries.iter().map(|query| answered(a, query));
+    (read.collect(), counts(a))
 }
 
 /// [`written_on`], a flagged row beside, and an older valid rate `k1`.
-fn written(tag: &str) -> Across {
+pub(super) fn written(tag: &str) -> Across {
     let a = written_on(tag);
     let mut older = rated(&a.dataset, "k1", &a.low, 100);
     older.meta_mut().valid_from_ns = 50;
@@ -51,7 +57,7 @@ fn written(tag: &str) -> Across {
 
 /// Written on by `by`: `r1` restated invalid, the flagged row unflagged,
 /// `l0` restated.
-fn restated(a: &Across, by: &Spread) {
+pub(super) fn restated(a: &Across, by: &Spread) {
     let mut invalid = rated(&a.dataset, "r1", &a.low, 400);
     invalid.meta_mut().quality = QualityState::Invalid as i32;
     let rows = vec![

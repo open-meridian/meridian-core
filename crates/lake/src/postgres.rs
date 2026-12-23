@@ -77,6 +77,15 @@ pub(crate) fn standing_during<T>(read: impl FnOnce() -> T) -> (T, Vec<Standing>)
     (answer, noted.unwrap_or_default())
 }
 
+/// `rows` kept for the asker of [`standing_during`], where one asked.
+fn noted(rows: Vec<Standing>) {
+    STANDING.with(|noted| {
+        if let Some(noted) = noted.borrow_mut().as_mut() {
+            noted.extend(rows);
+        }
+    });
+}
+
 /// The next reads on this thread say the heads of the snapshot each answers
 /// from ([`snapshot_heads`]): a read replica's record read (contract v30,
 /// stage C; the resilience spec's section 5). Its watermark is then exact,
@@ -6813,6 +6822,8 @@ impl PostgresStore {
     /// Whether `partition`'s group's home database, not this one, holds it
     /// at or past this one's head, named that group: moved home, or never
     /// here. Once so, always so -- only a move home settles it.
+    ///
+    /// INTERIM(v32): chosen by this member's own counts and kept in `away_settled` for its life, though the ownership record is wired, so a member of other counts reckons a moved range read where it is not and its answer is refused (`Answered::where_named`); gone when `serves` takes the database from the record's row, rows part 6 (DL 2026-12-23, "A member whose counts differ")
     fn headed_home(&self, partition: &str, group: u32) -> bool {
         let Some(home) = self.home_of(group) else {
             return true;
@@ -7024,11 +7035,7 @@ impl PostgresStore {
             })
             .cloned()
             .collect();
-        STANDING.with(|noted| {
-            if let Some(noted) = noted.borrow_mut().as_mut() {
-                noted.extend(rows);
-            }
-        });
+        noted(rows);
         Ok(served)
     }
 
@@ -7066,14 +7073,32 @@ impl PostgresStore {
         if self.databases <= 1 {
             return Ok(None);
         }
-        let named: BTreeMap<String, Option<i32>> = client
-            .query("SELECT dataset, writer_group FROM lake_partition", &[])
+        // Noted as a read's are, by the same rows: a sum over several
+        // databases is held to them ([`standing_during`]).
+        let mut rows: Vec<Standing> = client
+            .query(
+                "SELECT dataset, head, state = 'open', writer_group, closed_at IS NOT NULL,
+                        generation, epoch
+                   FROM lake_partition",
+                &[],
+            )
             .map_err(unavailable)?
             .iter()
-            .map(|row| (row.get(0), row.get(1)))
+            .map(|row| self.standing_from(row))
             .collect();
+        for row in &mut rows {
+            row.served = self.serves(&row.partition, row.group.map(|group| group as i32));
+        }
+        let served: BTreeMap<String, bool> = rows
+            .iter()
+            .map(|row| (row.partition.clone(), row.served))
+            .collect();
+        noted(rows);
         Ok(Some(move |partition: &str| {
-            self.serves(partition, named.get(partition).copied().flatten())
+            served
+                .get(partition)
+                .copied()
+                .unwrap_or_else(|| self.serves(partition, None))
         }))
     }
 

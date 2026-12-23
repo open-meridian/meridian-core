@@ -1,0 +1,189 @@
+//! A read's answer taken only from the database the ownership record names
+//! for each item (M2 section 5 rule 3; DL 2026-12-23, "A member whose
+//! counts differ"). A member whose counts of writer groups or databases are
+//! not the record's reckons a moved range read where it is not; what that
+//! database answers is refused, retryably, and never given. So the member
+//! serves nothing of it until its rollout replaces it.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::{Answered, Spread};
+use crate::postgres::PostgresStore;
+use crate::row::{DataType, Observation};
+use crate::store::{Result, Store, StoreError};
+
+type Items = BTreeMap<String, (u32, meridian_changes::token::Token)>;
+
+impl Answered {
+    /// Whether each of `items` was answered by the database the ownership
+    /// record names for it, and by no other. A row let go where it is named
+    /// is [`Answered::under`]'s to refuse; one behind a move's pointer
+    /// answers nothing that counts ([`Answered::whole`]).
+    pub(super) fn where_named(&self, items: &Items) -> Result<()> {
+        let rows = self.0.borrow();
+        for (item, (named, _)) in items {
+            let of = || rows.iter().filter(|row| row.partition == *item);
+            let pointed = of()
+                .filter(|row| !row.closed && !row.written && !row.served)
+                .map(|row| row.head)
+                .max()
+                .unwrap_or(0);
+            let unserved =
+                of().any(|row| row.database == *named && row.written && !row.closed && !row.served);
+            let other = of().find(|row| {
+                row.database != *named && row.served && !row.closed && row.head >= pointed
+            });
+            let by = match other {
+                Some(row) => format!("database {} answered it", row.database),
+                None if unserved => "no database answered it".to_string(),
+                None => continue,
+            };
+            return Err(StoreError::Unavailable(format!(
+                "range {item} is in database {named} by the ownership record, and {by}: a move of \
+                 it went by under the read, or this member's counts of writer groups and databases \
+                 are not the record's: ask again"
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Spread {
+    /// The store `partition` is read in, alone of the lake's: the one the
+    /// ownership record names, where one is wired, its map followed once
+    /// more where the range is let go there; else [`Self::of`]'s, by this
+    /// member's own counts.
+    pub(super) fn holding(&self, partition: &str) -> Result<&Arc<PostgresStore>> {
+        if self.stores.len() > 1 && partition != meridian_changes::CONTROL {
+            if let Some(open) = self.own().record_open() {
+                let dataset = [crate::range::dataset_of(partition).to_string()];
+                for fresh in [false, true] {
+                    let routed = self.routed_by_record(&*open, &dataset, fresh)?;
+                    let Some((named, _)) = routed.items.get(partition) else {
+                        // Never begun, or no item of its own: its dataset's.
+                        break;
+                    };
+                    let store = self.database(*named);
+                    if !store.range_tip(partition)?.is_some_and(|tip| tip.let_go) {
+                        return Ok(store);
+                    }
+                    if fresh {
+                        return Err(StoreError::Unavailable(format!(
+                            "range {partition} is let go in database {named}, where the ownership \
+                             record names it: a move of it is under way: ask again"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(self.database(self.of(partition)?))
+    }
+
+    /// Each database's counts, a dataset's summed across them (step 3d):
+    /// each database counts what is read there, so nothing twice. Where the
+    /// ownership record is wired, each item is counted in the database it
+    /// names or the sum is refused, made once more first with the map
+    /// followed ([`Answered::where_named`]).
+    pub(super) fn summed<V: Default>(
+        &self,
+        each: impl Fn(&PostgresStore) -> Result<BTreeMap<String, V>>,
+        add: impl Fn(&mut V, V),
+    ) -> Result<BTreeMap<String, V>> {
+        let sum = |answered: &Answered| {
+            let mut out: BTreeMap<String, V> = BTreeMap::new();
+            for d in 0..self.count() {
+                for (dataset, counted) in self.asked(d, answered, &each)? {
+                    add(out.entry(dataset).or_default(), counted);
+                }
+            }
+            Ok(out)
+        };
+        let record = (self.stores.len() > 1).then(|| self.own().record_open());
+        let Some(open) = record.flatten() else {
+            return sum(&Answered::default());
+        };
+        let mut fresh = false;
+        loop {
+            let named = self.every_item(&*open, fresh)?;
+            let answered = Answered::default();
+            let out = sum(&answered)?;
+            match answered.where_named(&named) {
+                Ok(()) => return Ok(out),
+                Err(_) if !fresh => fresh = true,
+                Err(crossed) => return Err(crossed),
+            }
+        }
+    }
+
+    /// Every item the record places in a database, at it and its token: by
+    /// the map held, followed first where `fresh` or never read.
+    fn every_item(&self, open: &crate::partition_moves::OpenRecord, fresh: bool) -> Result<Items> {
+        let mut owners = self.owners.lock().expect("owners poisoned");
+        if fresh || owners.follower.is_none() {
+            Self::followed(&mut owners, open)?;
+        }
+        Ok(owners
+            .by_item
+            .iter()
+            .filter_map(|(item, held)| Some((item.clone(), (held.database?, held.token))))
+            .collect())
+    }
+
+    /// The first and last business date `dataset`'s kept rows name, over
+    /// every database a range of it is in.
+    pub(super) fn dated_over(&self, dataset: &str) -> Result<Option<(String, String)>> {
+        self.standing_one(dataset, true, |databases, answered| {
+            let mut out: Option<(String, String)> = None;
+            for d in databases {
+                let dated = self.asked(*d, answered, |store| store.dated_range(dataset))?;
+                out = match (out, dated) {
+                    (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+                    (held, more) => held.or(more),
+                };
+            }
+            Ok(out)
+        })
+    }
+
+    /// The rows at `places`, in the order they were named: each dataset's
+    /// from the database it is read in, and those not there -- written
+    /// where a range of it moved -- from the others. A row's place names
+    /// its dataset and not its range, and never changes.
+    pub(super) fn rows_over(
+        &self,
+        data_type: DataType,
+        places: &[(String, u64, u32)],
+        as_of_ns: i64,
+    ) -> Result<Vec<Observation>> {
+        let mut held: BTreeMap<&str, u32> = BTreeMap::new();
+        for (dataset, _, _) in places {
+            if !held.contains_key(dataset.as_str()) {
+                held.insert(dataset, self.holding(dataset)?.database_number());
+            }
+        }
+        let mut found: BTreeMap<(String, u64, u32), Observation> = BTreeMap::new();
+        for first in [true, false] {
+            for d in 0..self.count() {
+                let asked: Vec<_> = places
+                    .iter()
+                    .filter(|place| (held[place.0.as_str()] == d) == first)
+                    .filter(|place| !found.contains_key(*place))
+                    .cloned()
+                    .collect();
+                if asked.is_empty() {
+                    continue;
+                }
+                for row in self.database(d).rows_at(data_type, &asked, as_of_ns)? {
+                    let key = crate::range::key_hash(&row.meta().row_key);
+                    let place = (row.dataset().to_string(), row.meta().sequence, key);
+                    found.insert(place, row);
+                }
+            }
+        }
+        Ok(places
+            .iter()
+            .filter_map(|place| found.get(place).cloned())
+            .collect())
+    }
+}

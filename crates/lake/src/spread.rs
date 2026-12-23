@@ -33,6 +33,8 @@ use meridian_changes::groups::Groups;
 use meridian_changes::{ReadChangesReply, ReadError};
 use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
+mod named;
+
 use crate::partition_moves::held;
 use crate::postgres::{PostgresStore, Standing};
 use crate::row::{DataType, Observation};
@@ -858,7 +860,8 @@ impl Spread {
             let answered = Answered::default();
             let answer = read(&routed.followed, &answered)?;
             match answered
-                .whole()
+                .where_named(&routed.items)
+                .and_then(|()| answered.whole())
                 .and_then(|()| answered.under(&routed.items))
             {
                 Ok(()) => return Ok(answer),
@@ -1022,10 +1025,6 @@ impl Spread {
         answer
     }
 
-    fn holding(&self, partition: &str) -> Result<&Arc<PostgresStore>> {
-        Ok(self.database(self.of(partition)?))
-    }
-
     /// Database 0's own writes: refused on a member whose group writes
     /// another database (the store's own work is group 0's).
     fn home_writes(&self) -> Result<&Arc<PostgresStore>> {
@@ -1055,22 +1054,6 @@ impl Spread {
             }
         }
         runs
-    }
-
-    /// Each database's counts, a dataset's summed across them (step 3d):
-    /// each database counts what is read there, so nothing twice.
-    fn summed<V: Default>(
-        &self,
-        each: impl Fn(&PostgresStore) -> Result<BTreeMap<String, V>>,
-        add: impl Fn(&mut V, V),
-    ) -> Result<BTreeMap<String, V>> {
-        let mut out: BTreeMap<String, V> = BTreeMap::new();
-        for store in &self.stores {
-            for (dataset, counted) in each(store)? {
-                add(out.entry(dataset).or_default(), counted);
-            }
-        }
-        Ok(out)
     }
 
     /// Database 0's aliases, closed-day re-checks and assessments copied
@@ -1704,36 +1687,7 @@ impl Store for Spread {
         places: &[(String, u64, u32)],
         as_of_ns: i64,
     ) -> Result<Vec<Observation>> {
-        let mut by: BTreeMap<u32, Vec<(String, u64, u32)>> = BTreeMap::new();
-        for place in places {
-            by.entry(self.of(&place.0)?)
-                .or_default()
-                .push(place.clone());
-        }
-        if by.len() <= 1 {
-            let d = by.keys().next().copied().unwrap_or(0);
-            return self.database(d).rows_at(data_type, places, as_of_ns);
-        }
-        // Each place's row in the order the places were named.
-        let order: BTreeMap<(String, u64, u32), usize> = places
-            .iter()
-            .enumerate()
-            .map(|(at, place)| (place.clone(), at))
-            .collect();
-        let mut out: Vec<(usize, Observation)> = Vec::new();
-        for (d, part) in by {
-            for row in self.database(d).rows_at(data_type, &part, as_of_ns)? {
-                let key = (
-                    row.dataset().to_string(),
-                    row.meta().sequence,
-                    crate::range::key_hash(&row.meta().row_key),
-                );
-                let at = order.get(&key).copied().unwrap_or(usize::MAX);
-                out.push((at, row));
-            }
-        }
-        out.sort_by_key(|(at, _)| *at);
-        Ok(out.into_iter().map(|(_, row)| row).collect())
+        self.rows_over(data_type, places, as_of_ns)
     }
 
     fn heads(&self) -> Result<BTreeMap<String, u64>> {
@@ -1880,7 +1834,7 @@ impl Store for Spread {
     }
 
     fn dated_range(&self, dataset: &str) -> Result<Option<(String, String)>> {
-        self.holding(dataset)?.dated_range(dataset)
+        self.dated_over(dataset)
     }
 
     fn dated_on(

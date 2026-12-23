@@ -540,3 +540,24 @@ fn a_key_of_before_the_split_restated_invalid_after_the_move_hides_no_older_vali
         }
     }
 }
+
+/// Every row a read chose is read again by its place, a page's rows as a
+/// whole answer's, where one is in the child that moved and written there
+/// since: none is told as no longer kept.
+#[test]
+fn a_row_written_where_its_child_went_is_read_again_by_its_place() {
+    let a = split_on("lake-moved-places");
+    moved(&a, &a.lower(), 1);
+    let restated = priced(&a.dataset, "l1", &a.low, 9);
+    a.one.record(&a.dataset, vec![restated], 7_000).unwrap();
+    let query = latest_query(&a.dataset, &a.low, false);
+    let chosen = a.zero.read(&query).unwrap();
+    let place = |row: &Observation| {
+        let key = meridian_lake::range::key_hash(&row.meta().row_key);
+        (row.dataset().to_string(), row.meta().sequence, key)
+    };
+    let places: Vec<_> = chosen.iter().map(place).collect();
+    let found = a.zero.rows_at(DataType::Trade, &places, i64::MAX).unwrap();
+    assert_eq!(found.iter().map(place).collect::<Vec<_>>(), places);
+    assert_eq!(found, chosen);
+}
