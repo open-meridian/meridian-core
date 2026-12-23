@@ -184,6 +184,19 @@ impl Groups {
         (group < self.count).then_some(group)
     }
 
+    /// `partition` counted as changed though its writer group reads the
+    /// same: the record names it under another token than at the last look,
+    /// so it left and came back between the two, and what is held of it is
+    /// from before (M2 section 5, rule 5).
+    pub fn renewed(&self, partition: &str) {
+        let Some(assigned) = self.assigned else {
+            return;
+        };
+        let dataset = dataset_of_range(partition).unwrap_or(partition).to_string();
+        let mut assigned = assigned.write().expect("assignments poisoned");
+        *assigned.changed.entry(dataset).or_default() += 1;
+    }
+
     /// `partition`'s `writer_group` as just read: `group`, or none (the
     /// rendezvous owner). What a member does at start, on its sweep, and on
     /// every write handed back to it by the group the column names.

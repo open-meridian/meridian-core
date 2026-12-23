@@ -12157,6 +12157,9 @@ async fn a_database_out_of_reach_slows_no_first_read_of_a_partition_written_in_a
 /// from no name to its own group's, counted as no change, and the book it
 /// held from before the move was answered without what the other group
 /// wrote.
+/// With the record wired its view names the partition from the start, and
+/// reads the same group before and after: the item's token, another than at
+/// the look before, says that it left (M2 section 5, rule 5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_writers_held_book_is_dropped_when_its_partition_is_first_named_an_owner() {
     use meridian_bor::partition_moves::{Asked, Ended};
@@ -12190,7 +12193,11 @@ async fn a_writers_held_book_is_dropped_when_its_partition_is_first_named_an_own
         let groups = Groups::new(0, 2).unwrap();
         let stores = reading(&h, groups);
         PostgresStore::read_owners_from(&stores).unwrap();
-        assert_eq!(groups.assigned(&partition), None);
+        assert_eq!(
+            groups.assigned(&partition),
+            Some(0),
+            "as the record names it, whatever its heads do"
+        );
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores.clone(), groups));
         let writer = meridian_bor::writer::Writer::new(spread as Arc<dyn Store>, h.zero.0.clone());
         assert_eq!(Store::book(&writer, &account).unwrap().entries.len(), 1);
@@ -12226,8 +12233,8 @@ async fn a_writers_held_book_is_dropped_when_its_partition_is_first_named_an_own
     let back = moved(0);
     assert!(matches!(back, Ok(Ended::Moved(..))), "{back:?}");
     blocking(|| {
-        // The writer's next look: the partition named, for the first time
-        // in its view, and its own group's as before.
+        // The writer's next look: the partition its own group's as before,
+        // under another token.
         PostgresStore::read_owners_from(&stores).unwrap();
         assert_eq!(groups.assigned(&partition), Some(0));
         assert!(Store::writes(&writer, &account));
@@ -12489,11 +12496,11 @@ async fn a_read_where_every_head_is_a_pointer_goes_to_the_pointer_furthest_on() 
             tips[0].head < tips[1].head && tips[2].head <= tips[1].head,
             "{tips:?}"
         );
-        // A member whose view names group 0 its owner: database 0, which
-        // holds the first move's pointer.
+        // A member whose view names group 0 its owner, as it read it before
+        // either move: database 0, which holds the first move's pointer.
         let groups = Groups::new(0, 2).unwrap();
         let stores = reading(&h, groups);
-        PostgresStore::read_owners_from(&stores).unwrap();
+        groups.assign(&partition, Some(0));
         assert_eq!(groups.owner(&partition), 0, "the member's view");
         let view = meridian_bor::spread::Spread::new(stores, groups);
         assert_eq!(

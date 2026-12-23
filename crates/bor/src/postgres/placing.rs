@@ -23,6 +23,9 @@ use crate::partition_moves::OpenRecord;
 pub(super) struct Placing {
     open: Arc<OpenRecord>,
     seated: Arc<Seated>,
+    /// The book's owner map, kept by the record's feed (M2 2.3,
+    /// list-then-watch): none until its first list.
+    feed: std::sync::Mutex<Option<meridian_changes::feed::Follower>>,
 }
 
 impl PostgresStore {
@@ -31,7 +34,11 @@ impl PostgresStore {
     /// there (M2 4.5), this writer's seat as `seated` answers it at each
     /// ask. Set once.
     pub fn places_through_record(&self, open: Arc<OpenRecord>, seated: Arc<Seated>) {
-        let _ = self.placing.set(Placing { open, seated });
+        let _ = self.placing.set(Placing {
+            open,
+            seated,
+            feed: std::sync::Mutex::new(None),
+        });
     }
 
     /// `account_id` placed in `partition` in the record first (M2 4.5):
@@ -614,6 +621,57 @@ impl PostgresStore {
             && self
                 .home_of(partition)
                 .is_some_and(|home| !std::ptr::eq(home.as_ref(), self))
+    }
+
+    /// Each of the book's partitions with its writer group as the record's
+    /// feed holds them (M2 2.3, "the feed": list-then-watch), read where
+    /// the record is wired: listed at the first ask, then the changes
+    /// after the watermark followed, the items listed again only where
+    /// one touches the book; and whether its token is another than at the
+    /// last ask, or this is the first: moved away and back between two
+    /// asks, its group reads the same and what a writer holds of it is from
+    /// before (M2 section 5, rule 5). None where no record is wired, for the
+    /// heads to name them as before. A record that does not answer refuses,
+    /// naming the control database, and the map stays as it was.
+    pub(crate) fn owners_in_record(&self) -> Result<Option<Vec<(String, u32, bool)>>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let unread = |words: String| {
+            StoreError::Unavailable(format!(
+                "the book's writer groups cannot be read from the record: {words}: ask again"
+            ))
+        };
+        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
+        let mut feed = placing.feed.lock().expect("the feed poisoned");
+        let before: std::collections::BTreeMap<String, _> = feed
+            .iter()
+            .flat_map(|follower| follower.items())
+            .map(|held| (held.item.clone(), held.assigned.token))
+            .collect();
+        match feed.as_mut() {
+            Some(follower) => {
+                follower
+                    .follow(&mut client)
+                    .map_err(|failed| unread(silent_where_cancelled(failed)))?;
+            }
+            None => {
+                *feed = Some(
+                    meridian_changes::feed::Follower::list(&mut client, "bor", None)
+                        .map_err(|failed| unread(silent_where_cancelled(failed)))?,
+                );
+            }
+        }
+        Ok(feed.as_ref().map(|follower| {
+            follower
+                .items()
+                .iter()
+                .map(|held| {
+                    let renewed = before.get(&held.item) != Some(&held.assigned.token);
+                    (held.item.clone(), held.assigned.writer_group, renewed)
+                })
+                .collect()
+        }))
     }
 
     /// Where this store last found `account_id`, from its cache alone.

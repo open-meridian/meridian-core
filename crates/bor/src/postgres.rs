@@ -7199,6 +7199,20 @@ impl PostgresStore {
         if !stores.first().is_some_and(|store| store.groups.several()) {
             return Ok(0);
         }
+        // Where the record is wired, the view is a cache of its feed (M2
+        // 2.3; section 9, the timer view): each partition's group as the
+        // record holds it, no database's head read.
+        if let Some(named) = stores[0].owners_in_record()? {
+            for store in stores {
+                for (partition, group, renewed) in &named {
+                    store.groups.assign(partition, Some(*group));
+                    if *renewed {
+                        store.groups.renewed(partition);
+                    }
+                }
+            }
+            return Ok(named.len());
+        }
         // Furthest on, a written head before one a move let go at the same
         // sequence: never two groups at once (the review's C3).
         let mut furthest: std::collections::BTreeMap<String, ((i64, bool), u32)> =
