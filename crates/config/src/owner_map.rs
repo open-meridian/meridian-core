@@ -234,11 +234,12 @@ fn asked(
         datasets: datasets.map(|held| held.into_iter().collect()),
         alone,
         bytes_most: payload_most.saturating_sub(HEADROOM),
+        whole: true,
     })
 }
 
 /// The answer to `request` from `sender`, inside `payload_most` bytes.
-// INTERIM(v32): a request can't name the generation its position was answered in, so every listing is answered from the first and a map past one page can't be listed, until bundle 32.1's fields
+// INTERIM(v32): an asker can't read on at all until contract 32.1, so a listing is answered whole or refused by name; and a change of the asker's scope moves no position
 pub fn answered(
     store: &dyn Store,
     sender: &Verified,
@@ -270,7 +271,9 @@ pub fn answered(
 /// The refusal an asker is given where the map was not read.
 pub(crate) fn unread(why: NotRead) -> String {
     match why {
-        NotRead::TooMany { .. } => refusal_with_status(RefusalStatus::FailedPrecondition, &[], why),
+        NotRead::TooMany { .. } | NotRead::PastOne { .. } => {
+            refusal_with_status(RefusalStatus::FailedPrecondition, &[], why)
+        }
         NotRead::Silent(_) | NotRead::NotRaised | NotRead::NotSeeded(_) => silent(&why.to_string()),
     }
 }

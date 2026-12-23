@@ -8,7 +8,9 @@ use super::ownership::{client, raise, seed, take};
 use super::*;
 use meridian_bus::sender::{Class, Sender, Verified};
 use meridian_changes::assignment::{self, Change, Moved, Mover};
-use meridian_changes::owner_map::{read, Alone, Asked, NotRead, Page, Position};
+use meridian_changes::owner_map::{
+    read, Alone, Asked, NotRead, Page, Position, ENTRIES_MOST, HEADROOM,
+};
 use meridian_changes::scratch::answered_here;
 use meridian_changes::token::Token;
 use meridian_config::owner_map::{answered, changed_subject, spawn_tail, Whose};
@@ -300,6 +302,32 @@ fn a_take_past_the_payload_is_refused_by_name() {
     for named in ["bor's in g0", position.as_str(), "2 entries"] {
         assert!(refused.contains(named), "{named}: {refused}");
     }
+}
+
+/// Over the bus an asker can't read on, so a listing past one answer is
+/// refused by name: cut, it would read as the whole map with its newest
+/// changes missing. The bytes alone decide what one answer holds.
+#[test]
+fn a_listing_past_one_answer_is_refused_by_name_and_never_cut() {
+    let (_url, store, mut record) = mapped("map_past_one");
+    let listing = |payload_most| {
+        let request = ReadOwnerMapRequest::default();
+        answered(&store, &Verified::Here, &request, payload_most)
+    };
+    let refused = listing(HEADROOM + 2 * ONE_ENTRY)
+        .map(|cut| cut.entries.len())
+        .unwrap_err();
+    assert!(refused.contains("failed-precondition"), "{refused}");
+    let bytes = format!("{} bytes", 2 * ONE_ENTRY);
+    for named in ["7 entries", bytes.as_str()] {
+        assert!(refused.contains(named), "{named}: {refused}");
+    }
+
+    for n in 0..ENTRIES_MOST {
+        assignment::seed(&mut record, &item("lake", &format!("feed-2:d{n}")), 0, 0, 1).unwrap();
+    }
+    let whole = listing(1024 * 1024).unwrap();
+    assert_eq!(whole.entries.len(), 7 + ENTRIES_MOST);
 }
 
 /// The same take, read across answers with bundle 32.1's cursor inside a

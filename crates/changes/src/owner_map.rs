@@ -7,7 +7,8 @@
 //! shapes and the position are of one snapshot, and bounded: a page of
 //! [`ENTRIES_MOST`] entries, inside the bytes the broker carries, cut only
 //! between two of the record's changes. The position answered is how far the answer is
-//! complete, so an asker reads on after it until an answer holds no entry.
+//! complete, so an asker that can name it reads on after it until an answer
+//! holds no entry. One that can't asks for the whole ([`Asked::whole`]).
 //!
 //! A position is a sequence under the generation it was read in ([`Position`]).
 //! One the record has not reached, or of another generation, was answered by a
@@ -66,6 +67,10 @@ pub struct Asked {
     /// The bytes of entries an answer holds at most: what the broker
     /// carries less [`HEADROOM`].
     pub bytes_most: usize,
+    /// All of it in one answer, or a refusal by name ([`NotRead::PastOne`]):
+    /// for an asker that can't read on after a cut one. The bytes alone
+    /// bound it, never [`ENTRIES_MOST`].
+    pub whole: bool,
 }
 
 impl Default for Asked {
@@ -75,6 +80,7 @@ impl Default for Asked {
             datasets: None,
             alone: None,
             bytes_most: 1024 * 1024 - HEADROOM,
+            whole: false,
         }
     }
 }
@@ -118,6 +124,8 @@ pub enum NotRead {
         entries: u64,
         bytes_most: usize,
     },
+    /// What was asked whole is more entries than one answer holds.
+    PastOne { entries: u64, bytes_most: usize },
 }
 
 impl std::fmt::Display for NotRead {
@@ -146,6 +154,15 @@ impl std::fmt::Display for NotRead {
                 "the owner map was not read: the change at position {position} touched {entries} \
                  entries, {store}'s in {owner_segment} among them, more than one answer holds \
                  ({bytes_most} bytes), and an answer is never cut inside a change"
+            ),
+            NotRead::PastOne {
+                entries,
+                bytes_most,
+            } => write!(
+                f,
+                "the owner map was not read: it holds {entries} entries for this asker, more than \
+                 one answer holds ({bytes_most} bytes), and what is past the first could not be \
+                 asked for"
             ),
         }
     }
@@ -221,7 +238,7 @@ pub fn read_as<E>(
             }
             let asked = asks(tx)?;
             let read = read_in(tx, after, &asked, by).map_err(&refused)?;
-            Ok((newest, Some((read, asked.bytes_most))))
+            Ok((newest, Some((read, asked))))
         },
     )?;
     match changed {
@@ -229,14 +246,14 @@ pub fn read_as<E>(
             position: newest,
             ..Default::default()
         }),
-        Some((read, bytes_most)) => paged(read, newest, bytes_most).map_err(refused),
+        Some((read, asked)) => paged(read, newest, &asked).map_err(refused),
     }
 }
 
 /// What the two calls answered: each store's shape, and the items' rows.
 type Read = (Vec<StoreShape>, Vec<postgres::Row>);
 
-fn paged((shapes, rows): Read, newest: Position, bytes_most: usize) -> Result<Page, NotRead> {
+fn paged((shapes, rows): Read, newest: Position, asked: &Asked) -> Result<Page, NotRead> {
     let (mut total, mut together) = (0, 0);
     let mut entries = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -246,7 +263,13 @@ fn paged((shapes, rows): Read, newest: Position, bytes_most: usize) -> Result<Pa
         }
         entries.push(entry(row).map_err(silent)?);
     }
-    let (entries, sequence) = cut(entries, total, together, newest.sequence, bytes_most)?;
+    let (entries, sequence) = cut(entries, total, together, newest.sequence, asked.bytes_most)?;
+    if asked.whole && (entries.len() as u64) < total {
+        return Err(NotRead::PastOne {
+            entries: total,
+            bytes_most: asked.bytes_most,
+        });
+    }
     Ok(Page {
         entries,
         position: Position { sequence, ..newest },
@@ -332,6 +355,12 @@ fn read_in(
         Some(Alone::Item(item)) => (Some(item), None),
         Some(Alone::Account(account)) => (None, Some(account)),
     };
+    let read_most = i32::try_from(asked.bytes_most / ENTRY_LEAST).unwrap_or(i32::MAX);
+    let most = if asked.whole {
+        read_most
+    } else {
+        ENTRIES_MOST as i32
+    };
     by.bounds(tx)?;
     let rows = tx
         .query_typed(
@@ -345,11 +374,8 @@ fn read_in(
                 (&asked.datasets, Type::TEXT_ARRAY),
                 (&item, Type::TEXT),
                 (&account, Type::TEXT),
-                (&(ENTRIES_MOST as i32), Type::INT4),
-                (
-                    &i32::try_from(asked.bytes_most / ENTRY_LEAST).unwrap_or(i32::MAX),
-                    Type::INT4,
-                ),
+                (&most, Type::INT4),
+                (&read_most, Type::INT4),
             ],
         )
         .map_err(silent)?;
