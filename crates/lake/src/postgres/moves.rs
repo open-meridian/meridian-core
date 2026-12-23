@@ -7,6 +7,7 @@
 use super::*;
 
 mod held;
+mod latest;
 mod opened;
 mod reopen;
 
@@ -39,8 +40,7 @@ pub struct SwitchTimes {
     pub tail: std::time::Duration,
     /// Under the row: both sides' digests taken again to the close.
     pub digest: std::time::Duration,
-    /// Under the row: the target pointed or opened, and the source let go
-    /// -- its latest versions of the range's keys deleted.
+    /// Under the row: the target pointed or opened, and the source let go.
     pub let_go: std::time::Duration,
     /// From the row taken to the switch's answer: the hold.
     pub held: std::time::Duration,
@@ -714,9 +714,9 @@ impl PostgresStore {
         if left(began).is_zero() {
             return Ok(Switched::TimedOut);
         }
-        // The latest versions in the range itself are the target's to keep
-        // now: this database's let go, so a latest read here never answers
-        // one the target has replaced. Its rows stay, read where it went.
+        // Its rows stay, and its latest versions until the target has
+        // opened: an undo, and a finish whose target lost its copy, are made
+        // from them ([`Self::let_latest_go`]).
         // A pointer's source keeps, beside it, the place in the stream the
         // target takes the range's rows from (`at`, under the target's own
         // key): what the sweep takes it back to where the target's open was
@@ -728,11 +728,6 @@ impl PostgresStore {
         };
         let keep = if from != target { at } else { None };
         let let_go = |tx: &mut postgres::Transaction<'_>| -> Result<()> {
-            tx.execute(
-                "DELETE FROM lake_latest WHERE dataset = $1 AND partition = $2",
-                &[&crate::range::dataset_of(partition), &partition],
-            )
-            .map_err(unavailable)?;
             match (keep, ours_key.as_deref()) {
                 (Some(at), Some(ours_key)) => tx.execute(
                     "INSERT INTO lake_write_ahead (stream, sequence, at_ns, committed_at_ns)
@@ -1286,9 +1281,17 @@ impl PostgresStore {
         crate::leaves::make_months(&mut conn, &needed, false).map_err(unavailable)?;
         transaction::write(&mut conn, unavailable, |tx| {
             tx.batch_execute(
-            "INSERT INTO lake_partition SELECT * FROM moving_ranges ON CONFLICT (dataset) DO NOTHING;
-             INSERT INTO lake_row SELECT * FROM moving_rows ON CONFLICT DO NOTHING;
-             INSERT INTO lake_latest SELECT * FROM moving_latest
+                "INSERT INTO lake_partition SELECT * FROM moving_ranges
+                 ON CONFLICT (dataset) DO NOTHING;
+                 INSERT INTO lake_row SELECT * FROM moving_rows ON CONFLICT DO NOTHING;",
+            )
+            .map_err(unavailable)?;
+            // The lock a let-go of the range's latest versions here takes,
+            // before this places any; after the rows, which no let-go
+            // takes, as a takeover waits for every range's row.
+            let held = latest::hold_row(tx, partition)?;
+            tx.batch_execute(
+                "INSERT INTO lake_latest SELECT * FROM moving_latest
              ON CONFLICT (dataset, data_type, row_key) DO UPDATE SET
                 partition = EXCLUDED.partition, sequence = EXCLUDED.sequence,
                 version = EXCLUDED.version, valid_from_ns = EXCLUDED.valid_from_ns,
@@ -1299,9 +1302,10 @@ impl PostgresStore {
                 kind = EXCLUDED.kind, venue_id = EXCLUDED.venue_id,
                 interval_ns = EXCLUDED.interval_ns, latest_key = EXCLUDED.latest_key,
                 quality = EXCLUDED.quality
-              WHERE lake_latest.version < EXCLUDED.version;",
+              WHERE lake_latest.version <= EXCLUDED.version;",
             )
-            .map_err(unavailable)
+            .map_err(unavailable)?;
+            latest::release_row(tx, partition, &held)
         })?;
         conn.batch_execute("DROP TABLE IF EXISTS moving_rows, moving_ranges, moving_latest")
             .map_err(unavailable)?;

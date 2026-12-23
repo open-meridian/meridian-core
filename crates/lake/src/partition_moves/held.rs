@@ -12,8 +12,6 @@
 //! write it.
 // INTERIM(v32): a split dataset's ranges are not moved between databases, so one dataset's halves can't sit in two and a changed count leaves them where they are; a half away from its group's home can't be split again until it is moved by hand to a group of the database it is in; a lake whose split range was moved between databases by an earlier release is not mended by this and still reads wrongly, until v32 item 2's stage 2 reads each key in one database
 
-use std::sync::Arc;
-
 use meridian_changes::databases::of_group;
 
 use super::Mover;
@@ -163,13 +161,5 @@ impl Mover {
             tracing::warn!(partition, group = of, database = at, "{words}");
         }
         true
-    }
-
-    /// The place of `store` among the lake's databases.
-    pub(super) fn place_of(&self, store: &Arc<crate::postgres::PostgresStore>) -> u32 {
-        self.stores
-            .iter()
-            .position(|each| Arc::ptr_eq(each, store))
-            .unwrap_or_default() as u32
     }
 }

@@ -63,7 +63,7 @@ pub(super) fn mover_of(record: &Scratch) -> Arc<assignment::Seated> {
 
 /// Group 0's seat taken in the record by `holder`, once, and answered at
 /// each ask.
-fn taken_by(record: &Scratch, holder: &str) -> Arc<assignment::Seated> {
+pub(super) fn taken_by(record: &Scratch, holder: &str) -> Arc<assignment::Seated> {
     taken_of(record, holder, 2)
 }
 
@@ -783,7 +783,11 @@ fn open_in(urls: &[Scratch], partition: &str) -> Vec<usize> {
 /// mover of `record`, deposed under its switch -- its seat taken by `by`
 /// once the source let go: the source let go and the copy made and let go,
 /// the record left `moving`. Answers the source's row as it let go.
-fn deposed_across(a: &Across, record: &Scratch, by: &str) -> meridian_lake::postgres::RangeTip {
+pub(super) fn deposed_across(
+    a: &Across,
+    record: &Scratch,
+    by: &str,
+) -> meridian_lake::postgres::RangeTip {
     use meridian_changes::moves::points;
     let partition = a.dataset.clone();
     let first = a.mover().through_record(opener(record), mover_of(record));

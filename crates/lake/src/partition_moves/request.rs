@@ -1,0 +1,173 @@
+//! A move by hand's request (fixtures/lake/move-lake-partition.yaml): checked,
+//! refused by name or answered at once, and run in the background.
+
+use super::*;
+
+impl Mover {
+    /// The move's request checked (fixtures/lake/move-lake-partition.yaml):
+    /// answers the group that owns the range now.
+    pub fn check(&self, request: &MoveLakePartitionRequest) -> std::result::Result<u32, Refused> {
+        let partition = request.partition.as_str();
+        let invalid = |field: &'static str, words: String| Refused {
+            status: meridian_bus::RefusalStatus::InvalidArgument,
+            field,
+            words,
+        };
+        if partition == meridian_changes::CONTROL {
+            return Err(invalid(
+                "partition",
+                "the lake's control partition is group 0's, always: it is never moved".into(),
+            ));
+        }
+        if request.target_group >= self.groups.count() {
+            return Err(invalid(
+                "target_group",
+                format!(
+                    "the lake has {} writer group(s), numbered from 0: there is no group {}",
+                    self.groups.count(),
+                    request.target_group
+                ),
+            ));
+        }
+        let unavailable = |failed: StoreError| Refused {
+            status: meridian_bus::RefusalStatus::Unavailable,
+            field: "partition",
+            words: failed.to_string(),
+        };
+        let precondition = |words: String| Refused {
+            status: meridian_bus::RefusalStatus::FailedPrecondition,
+            field: "partition",
+            words,
+        };
+        // Left in a database its group does not write (the hold), it moves
+        // by hand to a group that does.
+        let (from, at) = match self.held_away(partition).map_err(unavailable)? {
+            Some((group, d)) if group >= self.groups.count() => {
+                return Err(precondition(held::past_the_count(
+                    partition,
+                    (group, d as u32),
+                    self.groups.count(),
+                    self.stores.len() as u32,
+                )));
+            }
+            Some((group, d)) => (group, d as u32),
+            None => {
+                let Some((from, tip)) = self.owner_now(partition).map_err(unavailable)? else {
+                    return Err(invalid(
+                        "partition",
+                        format!(
+                            "the lake has no range {partition:?}: a dataset's ID, or one of its \
+                             ranges"
+                        ),
+                    ));
+                };
+                if tip.closed {
+                    return Err(invalid(
+                        "partition",
+                        format!("{partition} was split: each of its ranges moves on its own"),
+                    ));
+                }
+                (from, self.number_of(self.database_of(from)) as u32)
+            }
+        };
+        if let Some(held) = self.not_to_another(partition, (from, at), request.target_group) {
+            return Err(precondition(held));
+        }
+        if from == request.target_group {
+            return Err(invalid(
+                "target_group",
+                format!("writer group {from} owns {partition} already"),
+            ));
+        }
+        if self
+            .under_way
+            .lock()
+            .expect("moves poisoned")
+            .contains(crate::range::dataset_of(partition))
+        {
+            return Err(precondition(format!(
+                "a move in dataset {} is under way: ask again once it ends",
+                crate::range::dataset_of(partition)
+            )));
+        }
+        Ok(from)
+    }
+}
+
+/// Serve [`MOVE_PARTITION`] (the control partition's group's writer):
+/// checked and answered at once, then run in the background, its record
+/// logged when it ends.
+pub fn serve(bus: &Arc<meridian_bus::Bus>, mover: &Arc<Mover>) {
+    let (bus2, mover) = (bus.clone(), mover.clone());
+    bus.serve(MOVE_PARTITION, move |envelope| {
+        if envelope.payload_type != "meridian.v1.MoveLakePartitionRequest" {
+            return Err(format!(
+                "expected meridian.v1.MoveLakePartitionRequest, got {}",
+                envelope.payload_type
+            ));
+        }
+        let request = MoveLakePartitionRequest::decode(envelope.payload.as_slice())
+            .map_err(|failed| format!("a MoveLakePartitionRequest did not read: {failed}"))?;
+        let meta = envelope.meta.clone().unwrap_or_default();
+        if meta.acting_for_subject.is_empty() {
+            return Err(meridian_bus::refusal_with_status(
+                meridian_bus::RefusalStatus::PermissionDenied,
+                &[],
+                "a move is a deployment admin's to make, and this is sent for nobody",
+            ));
+        }
+        if request.reason.trim().is_empty() {
+            return Err(meridian_bus::refusal_naming(
+                meridian_pb::v1::RefusalReason::ReasonRequired as i32,
+                &["reason".to_string()],
+                "reason: a move says why",
+            ));
+        }
+        if request.reason.chars().count() > 2_000 {
+            return Err(meridian_bus::refusal_with_status(
+                meridian_bus::RefusalStatus::InvalidArgument,
+                &["reason".to_string()],
+                "reason: at most 2,000 characters",
+            ));
+        }
+        let from = mover
+            .check(&request)
+            .map_err(|refused| refused.on_the_bus())?;
+        if !mover.begin(&request.partition) {
+            return Err(meridian_bus::refusal_with_status(
+                meridian_bus::RefusalStatus::FailedPrecondition,
+                &["partition".to_string()],
+                format!(
+                    "a move in dataset {} is under way: ask again once it ends",
+                    crate::range::dataset_of(&request.partition)
+                ),
+            ));
+        }
+        let started_at_ns = bus2.clock().now_ns();
+        let asked = Asked {
+            by_hand: true,
+            moved_by: meta.acting_for_subject.clone(),
+            reason: request.reason.clone(),
+        };
+        let mover = mover.clone();
+        std::thread::spawn(move || {
+            match mover.run(&request.partition, request.target_group, &asked) {
+                Ok(_) if mover.logs => {}
+                Ok(ended) => mover.log(&ended),
+                Err(failed) => tracing::warn!(
+                    partition = request.partition,
+                    %failed,
+                    "a range's move stopped: the source still owns it"
+                ),
+            }
+        });
+        Ok((
+            "meridian.v1.MoveLakePartitionReply".to_string(),
+            MoveLakePartitionReply {
+                from_group: from,
+                started_at_ns,
+            }
+            .encode_to_vec(),
+        ))
+    });
+}

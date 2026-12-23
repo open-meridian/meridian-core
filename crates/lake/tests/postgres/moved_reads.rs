@@ -72,7 +72,7 @@ pub(super) fn written_on(tag: &str) -> Across {
 /// [`written_on`], split, its lower half written on: rate r1's version in
 /// force is the parent's, its latest the child's; trade l1 is the child's
 /// alone.
-fn split_on(tag: &str) -> Across {
+pub(super) fn split_on(tag: &str) -> Across {
     let a = written_on(tag);
     let (dataset, low) = (&a.dataset, &a.low);
     a.zero
@@ -88,7 +88,7 @@ fn split_on(tag: &str) -> Across {
 
 /// `partition` moved to writer group `target`, and so to its database, as
 /// a mover moves it, and its owners read again by every member.
-fn moved(a: &Across, partition: &str, target: u32) {
+pub(super) fn moved(a: &Across, partition: &str, target: u32) {
     let ended = a.mover().run(partition, target, &Asked::default());
     assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
     for store in a.zeros.iter().chain(&a.ones) {
@@ -98,7 +98,7 @@ fn moved(a: &Across, partition: &str, target: u32) {
 
 /// A read's rows as the store hands them on, `(row key, version)` each, in
 /// the keys' order: never chosen from again, as a read's caller may.
-fn answered(a: &Across, query: &Query) -> Vec<(String, u64)> {
+pub(super) fn answered(a: &Across, query: &Query) -> Vec<(String, u64)> {
     let mut read: Vec<(String, u64)> = a
         .zero
         .read(query)
@@ -118,7 +118,7 @@ fn rates(a: &Across, latest_only: bool, when: When) -> Query {
     }
 }
 
-fn keyed(rows: &[(&str, u64)]) -> Vec<(String, u64)> {
+pub(super) fn keyed(rows: &[(&str, u64)]) -> Vec<(String, u64)> {
     rows.iter().map(|(key, v)| (key.to_string(), *v)).collect()
 }
 
@@ -140,7 +140,7 @@ fn a_rate_whose_later_version_was_published_earlier_keeps_its_version_in_force_a
 /// A row counted by each of the counts of rows in force: suspicious, a
 /// value as reported, and flagged on a closed day. `flagged` false, the
 /// same key's next version, counted by none.
-fn counted_row(a: &Across, flagged: bool) -> Observation {
+pub(super) fn counted_row(a: &Across, flagged: bool) -> Observation {
     use meridian_domain::v1::{DateCheck, DateCheckReason};
     let state = if flagged {
         QualityState::Suspicious
@@ -166,7 +166,7 @@ fn counted_row(a: &Across, flagged: bool) -> Observation {
 
 /// The dataset's suspicious rows, its rows as reported and its rows on a
 /// closed day, as the listing counts them.
-fn counts(a: &Across) -> (u64, u64, u64) {
+pub(super) fn counts(a: &Across) -> (u64, u64, u64) {
     let of = |counted: BTreeMap<String, u64>| counted.get(&a.dataset).copied().unwrap_or(0);
     let quality = a.zero.quality_counts().unwrap();
     let closed = a.zero.closed_day_counts().unwrap();

@@ -16787,6 +16787,9 @@ mod held_split;
 #[path = "postgres/let_go.rs"]
 mod let_go;
 
+#[path = "postgres/let_go_latest.rs"]
+mod let_go_latest;
+
 #[path = "postgres/months.rs"]
 mod months;
 
