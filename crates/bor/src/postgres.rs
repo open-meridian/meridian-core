@@ -5329,6 +5329,8 @@ pub struct Tip {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Head {
     pub let_go: bool,
+    /// Let go, and this database's accounts of it since ([`placing::ACCOUNTS_LET_GO`]).
+    pub accounts_let_go: bool,
     pub sequence: u64,
     pub token: meridian_changes::token::Token,
     pub writer_group: Option<u32>,
@@ -6511,7 +6513,9 @@ impl PostgresStore {
     /// (3.3, lower), and only a head let go exactly at `closing`, the
     /// sequence the source closed at, is opened: it is the copy's last
     /// commit, so with it this database holds the accounts and every entry
-    /// before it. The entries alone do not say so. Any other, or none, and
+    /// before it. The entries alone do not say so. Its digest is `digest`,
+    /// and its last entry's: one whose accounts were let go here since
+    /// ([`Self::forget_partition`]) is not opened. Any other, or none, and
     /// the partition is held unserved, naming both sequences (4.2 step 5).
     /// A head open below the token exactly at `closing`, its let-go alone
     /// lost in a failover, is opened as one let go is.
@@ -6565,6 +6569,8 @@ impl PostgresStore {
                                 generation = EXCLUDED.generation, state = 'open'
                           WHERE NOT $8::boolean
                              OR (book_partition_head.sequence = EXCLUDED.sequence
+                                 AND coalesce(book_partition_head.last_digest, ''::bytea)
+                                     = coalesce(EXCLUDED.last_digest, ''::bytea)
                                  AND (book_partition_head.state = 'let-go'
                                       OR (book_partition_head.generation,
                                           book_partition_head.epoch)
@@ -6593,12 +6599,14 @@ impl PostgresStore {
             if opened == 0 && compared {
                 let held = tx
                     .query_opt(
-                        "SELECT generation, epoch, state, writer_group, sequence
+                        "SELECT generation, epoch, state, writer_group, sequence,
+                                coalesce(last_digest, ''::bytea)
                            FROM book_partition_head WHERE partition = $1",
                         &[&partition],
                     )
                     .map_err(unavailable)?;
                 let mut holds = 0;
+                let mut words = None;
                 if let Some(held) = held {
                     holds = held.get::<_, i64>(4).max(0) as u64;
                     let head = meridian_changes::token::Token {
@@ -6628,32 +6636,54 @@ impl PostgresStore {
                             self.database_number(),
                         )));
                     }
+                    let its: Vec<u8> = held.get(5);
+                    if holds == closing && its != digest {
+                        words = Some(placing::not_its_last_entrys(
+                            partition,
+                            &self.named_here(),
+                            closing,
+                            &its,
+                        ));
+                    }
                 }
-                let words = meridian_changes::assignment::not_the_close(
-                    partition,
-                    &self.named_here(),
-                    closing,
-                    holds,
-                );
+                let words = words.unwrap_or_else(|| {
+                    meridian_changes::assignment::not_the_close(
+                        partition,
+                        &self.named_here(),
+                        closing,
+                        holds,
+                    )
+                });
                 short = Some(words.clone());
                 return Err(StoreError::Unavailable(words));
             }
             if opened == 1 && compared {
-                let holds: i64 = tx
-                    .query_one(
-                        "SELECT coalesce(max(last_sequence), 0) FROM book_entry
-                          WHERE partition = $1",
+                let (holds, last): (i64, Vec<u8>) = tx
+                    .query_opt(
+                        "SELECT last_sequence, coalesce(digest, ''::bytea) FROM book_entry
+                          WHERE partition = $1 ORDER BY last_sequence DESC LIMIT 1",
                         &[&partition],
                     )
                     .map_err(unavailable)?
-                    .get(0);
-                if holds != closing as i64 {
-                    let words = meridian_changes::assignment::not_the_close(
+                    .map_or_else(Default::default, |row| (row.get(0), row.get(1)));
+                let words = if holds != closing as i64 {
+                    Some(meridian_changes::assignment::not_the_close(
                         partition,
                         &self.named_here(),
                         closing,
                         holds.max(0) as u64,
-                    );
+                    ))
+                } else if last != digest {
+                    Some(placing::not_its_last_entrys(
+                        partition,
+                        &self.named_here(),
+                        closing,
+                        digest,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(words) = words {
                     short = Some(words.clone());
                     return Err(StoreError::Unavailable(words));
                 }
@@ -6706,6 +6736,14 @@ impl PostgresStore {
             return Err(StoreError::Unavailable(format!(
                 "{partition}'s head in book database {} is not let go: nothing to reopen",
                 self.database_number()
+            )));
+        }
+        if tip.head_digest == placing::ACCOUNTS_LET_GO {
+            return Err(StoreError::Unavailable(format!(
+                "{partition}'s accounts were let go in book database {}, its head let go there at \
+                 sequence {}, once it was open in another: not reopened without them",
+                self.database_number(),
+                tip.head
             )));
         }
         // Where a source let go, at the last entry it holds: never a copy's
@@ -6903,9 +6941,10 @@ impl PostgresStore {
         Ok(self
             .conn()?
             .query(
-                "SELECT partition, state, sequence, generation, epoch, writer_group
+                "SELECT partition, state, sequence, generation, epoch, writer_group,
+                        coalesce(last_digest = $1, false)
                    FROM book_partition_head",
-                &[],
+                &[&placing::ACCOUNTS_LET_GO],
             )
             .map_err(unavailable)?
             .iter()
@@ -6914,6 +6953,8 @@ impl PostgresStore {
                     row.get(0),
                     Head {
                         let_go: row.get::<_, &str>(1) == meridian_changes::moves::LET_GO,
+                        accounts_let_go: row.get::<_, &str>(1) == meridian_changes::moves::LET_GO
+                            && row.get(6),
                         sequence: row.get::<_, i64>(2).max(0) as u64,
                         token: meridian_changes::captured::stored(row.get(3), row.get(4)),
                         writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),
@@ -6926,17 +6967,18 @@ impl PostgresStore {
     /// What this database projected of the accounts `partition` places let
     /// go, their entries kept: the partition moved to another database,
     /// which holds them whole (as [`Self::forget_moved_out`] for an
-    /// account). Its head let go here keeps the close it let go at and
-    /// loses its digest first: a copy made again is made only from a head
-    /// whose digest its entries chain to, and this database no longer holds
-    /// the partition's accounts (M2 4.2 step 5). Says how many accounts.
+    /// account). Its head let go here keeps the close it let go at and says
+    /// first, in its digest's place, that its accounts are let go
+    /// ([`placing::ACCOUNTS_LET_GO`]): it is neither copied from nor opened after,
+    /// a stop between the two included (M2 4.2 step 5). Says how many
+    /// accounts.
     pub fn forget_partition(&self, partition: &str) -> Result<usize> {
         let accounts = self.accounts_in(partition)?;
         self.conn()?
             .execute(
-                "UPDATE book_partition_head SET last_digest = NULL
+                "UPDATE book_partition_head SET last_digest = $2
                   WHERE partition = $1 AND state = 'let-go'",
-                &[&partition],
+                &[&partition, &placing::ACCOUNTS_LET_GO],
             )
             .map_err(unavailable)?;
         for account in &accounts {

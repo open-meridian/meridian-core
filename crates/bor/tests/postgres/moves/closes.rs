@@ -714,3 +714,278 @@ fn a_source_that_let_its_accounts_go_is_not_copied_from() {
         .expect_err("held unserved");
     assert!(words.contains("no database holds the close"), "{words}");
 }
+
+/// A partition home again in database 1 at the close it left it at before:
+/// moved there and opened, moved away and opened, database 1's accounts let
+/// go, and moved back with nothing written since, not opened yet. A
+/// failover then lost the copy's last commit there: its accounts, and its
+/// head, let go as the earlier stay left it, its entries whole.
+fn back_at_the_same_close_and_lost(tag: &str) -> MovedAcross {
+    let moved = moved_across(tag, 2);
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let run = |to: u32, holder: &str| {
+        let ran = mover_over(
+            moved.stores.clone(),
+            moved.stores[0].groups(),
+            &moved.record,
+            taken_by(&moved.record, holder),
+        )
+        .run(&moved.partition, to, &Asked::default());
+        assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    };
+    run(0, "bor-0-away");
+    let left = moved.stores[1].tip(&moved.partition).unwrap().expect("one");
+    assert_eq!((left.head, left.let_go), (moved.closed, true), "{left:?}");
+    assert!(
+        moved.accounts(1).is_empty(),
+        "let go once open in database 0"
+    );
+    run(1, "bor-0-back");
+    assert!(moved.accounts(1).contains(&moved.account), "copied back");
+    let row = now(&moved.record, &moved.partition);
+    assert_eq!(row.closed_sequence, Some(moved.closed), "the same close");
+    let mut client = losing(&moved.urls[1]);
+    client
+        .execute(
+            "DELETE FROM book_account WHERE partition = $1",
+            &[&moved.partition],
+        )
+        .unwrap();
+    client
+        .execute(
+            "UPDATE book_partition_head SET last_digest = $2, epoch = $3 WHERE partition = $1",
+            &[&moved.partition, &left.head_digest, &(left.epoch as i64)],
+        )
+        .unwrap();
+    moved
+}
+
+/// M2 4.2 step 5: a head let go at the row's close, its entries whole, is
+/// the target only where its accounts are there too. Before, it was opened
+/// with none of them.
+#[test]
+fn a_partition_back_at_the_same_close_without_its_accounts_is_not_opened() {
+    let moved = back_at_the_same_close_and_lost("bor_close_back");
+    let (store, opened) = moved.open_asked();
+    let words = opened.expect_err("opened without its accounts").to_string();
+    assert!(words.contains("its accounts were let go there"), "{words}");
+    assert_eq!(head(&moved.urls[1], &moved.partition).3, "let-go");
+    store.serves(&moved.partition).expect_err("held unserved");
+}
+
+/// And it is copied again from the database it came back from.
+#[test]
+fn a_partition_back_at_the_same_close_without_its_accounts_is_made_again_by_the_sweep() {
+    let moved = back_at_the_same_close_and_lost("bor_close_back_again");
+    moved.served_again();
+}
+
+/// A head open at the close under an older token, its let-go lost, is
+/// opened as one let go is: only where its digest is its last entry's.
+#[test]
+fn a_head_open_at_its_close_with_another_digest_than_its_last_entrys_is_not_opened() {
+    let moved = moved_across("bor_close_open_digest", 2);
+    losing(&moved.urls[1])
+        .execute(
+            "UPDATE book_partition_head SET state = 'open', last_digest = '\\x00'
+              WHERE partition = $1",
+            &[&moved.partition],
+        )
+        .unwrap();
+    let was = head(&moved.urls[1], &moved.partition);
+    let (store, opened) = moved.open_asked();
+    let words = opened.expect_err("opened").to_string();
+    assert!(words.contains("is not its last entry's"), "{words}");
+    assert_eq!(head(&moved.urls[1], &moved.partition), was, "as it was");
+    store.serves(&moved.partition).expect_err("held unserved");
+}
+
+/// M2 4.2, Abort, reopens a source from its own chain. One whose accounts
+/// were let go is refused for that, never as a broken chain.
+#[test]
+fn a_head_whose_accounts_were_let_go_is_not_reopened_and_says_so() {
+    let moved = moved_across("bor_close_reopen_gone", 2);
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    let token = now(&moved.record, &moved.partition).token;
+    let words = moved.stores[0]
+        .reopen_let_go(&moved.partition, 0, token)
+        .expect_err("reopened without its accounts")
+        .to_string();
+    assert!(words.contains("accounts were let go"), "{words}");
+    assert!(!words.contains("digest"), "no fault of its chain: {words}");
+}
+
+/// A stop between a source's head saying so and its accounts going: it is
+/// no source already, and the next sweep lets the accounts go.
+#[test]
+fn a_source_stopped_while_letting_its_accounts_go_is_no_source_and_is_finished() {
+    let moved = moved_across("bor_close_forget_stopped", 2);
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let mut client = postgres::Client::connect(&moved.urls[0], postgres::NoTls).unwrap();
+    client
+        .batch_execute(
+            "CREATE FUNCTION stopped() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'stopped here'; END $$;
+             CREATE TRIGGER stopped BEFORE DELETE ON book_account
+                 FOR EACH ROW EXECUTE FUNCTION stopped()",
+        )
+        .unwrap();
+    let mover = mover_over(
+        moved.stores.clone(),
+        moved.stores[0].groups(),
+        &moved.record,
+        mover_of(&moved.record),
+    );
+    mover
+        .let_go_copies(&moved.partition)
+        .expect_err("stopped before its accounts went");
+    assert!(moved.accounts(0).contains(&moved.account));
+    let source = moved.stores[0].tip(&moved.partition).unwrap().expect("one");
+    assert_ne!(
+        source.head_digest, source.held_digest,
+        "no source: {source:?}"
+    );
+    client
+        .batch_execute("DROP TRIGGER stopped ON book_account; DROP FUNCTION stopped()")
+        .unwrap();
+    mover.let_go_copies(&moved.partition).expect("finished");
+    assert!(moved.accounts(0).is_empty(), "let go by the next sweep");
+}
+
+/// A partition can place accounts and hold no entry: moved, it closes at 0,
+/// where an empty chain's digest says nothing of them. Its source, their
+/// rows let go once its target opened, is no source of a copy either.
+/// Before, it was copied from, and the target served without them.
+#[test]
+fn a_partition_closed_at_0_holds_accounts_and_is_not_copied_from_without_them() {
+    let (urls, stores, record) = seated_two_databases("bor_close_zero");
+    for store in &stores {
+        store.link_databases(&stores);
+    }
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    let seat = mover_of(&record);
+    let ran = mover_over(stores.clone(), stores[0].groups(), &record, seat).run(
+        &partition,
+        1,
+        &Asked::default(),
+    );
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let moved = MovedAcross {
+        urls,
+        stores,
+        record,
+        partition,
+        account,
+        closed: 0,
+    };
+    let row = now(&moved.record, &moved.partition);
+    assert_eq!(row.closed_sequence, Some(0));
+    assert!(
+        moved.accounts(1).contains(&moved.account),
+        "closed at 0 with an account"
+    );
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    // The whole copy lost, its head with it.
+    let mut client = losing(&moved.urls[1]);
+    for table in ["book_account", "book_partition_head"] {
+        client
+            .execute(
+                &format!("DELETE FROM {table} WHERE partition = $1"),
+                &[&moved.partition],
+            )
+            .unwrap();
+    }
+    moved.sweep("bor-0-next");
+    let copied = moved.stores[1].tip(&moved.partition).unwrap();
+    assert_eq!(copied, None, "copied without its accounts");
+    let words = moved.stores[1]
+        .serves(&moved.partition)
+        .expect_err("held unserved");
+    assert!(words.contains("its accounts let go,"), "{words}");
+}
+
+/// M2 4.2 step 5: a source's accounts go once its target is seen open under
+/// the record's token. One open there under an older token is not known to
+/// be the one the move opened. Before, any open head there let them go.
+#[test]
+fn a_source_keeps_its_accounts_while_its_target_is_open_under_an_older_token() {
+    let moved = moved_across("bor_close_stale_open", 2);
+    let set = |state: &str| {
+        losing(&moved.urls[1])
+            .execute(
+                "UPDATE book_partition_head SET state = $2 WHERE partition = $1",
+                &[&moved.partition, &state],
+            )
+            .unwrap()
+    };
+    set("open");
+    let target = moved.stores[1].heads_held().unwrap()[&moved.partition].token;
+    assert!(target < now(&moved.record, &moved.partition).token);
+    let mover = mover_over(
+        moved.stores.clone(),
+        moved.stores[0].groups(),
+        &moved.record,
+        mover_of(&moved.record),
+    );
+    assert_eq!(mover.let_go_copies(&moved.partition).unwrap(), 0);
+    assert!(moved.accounts(0).contains(&moved.account), "let go");
+    set("let-go");
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    assert_eq!(mover.let_go_copies(&moved.partition).unwrap(), 1);
+    assert!(moved.accounts(0).is_empty(), "its target open: let go");
+}
+
+/// M2 4.2 step 3: a move whose mover stopped is finished only where the
+/// target holds the copy whole. A copy an earlier abort let the accounts go
+/// of keeps its close and its entries: the move is undone, and its source
+/// serves its accounts. Before, it was switched to a target without them.
+#[test]
+fn a_move_is_not_finished_to_a_copy_whose_accounts_were_let_go() {
+    use meridian_changes::moves::points;
+    let (urls, stores, record) = seated_two_databases("bor_close_finish_gone");
+    let partition = group_zeros(&record, 0);
+    let account = placed_in(stores[0].as_ref(), &partition, 8);
+    super::super::seats::act_once(stores[0].as_ref(), &account).expect("written");
+    let first = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        mover_of(&record),
+    );
+    let deposing = record.to_string();
+    points::arm(
+        "book.switch.copied",
+        &partition,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            super::super::moved_in::take_of(&deposing, 0, "bor-0-next");
+            Ok(())
+        }),
+    );
+    let ran = first.run(&partition, 1, &Asked::default());
+    points::disarm("book.switch.copied", &partition);
+    assert!(ran.is_err(), "its switch refused: {ran:?}");
+    assert_eq!(now(&record, &partition).moving_to, Some((1, 1)));
+    stores[1].forget_partition(&partition).unwrap();
+    let ended = mover_over(
+        stores.clone(),
+        stores[0].groups(),
+        &record,
+        taken_by(&record, "bor-0-third"),
+    )
+    .finish_or_undo();
+    assert!(ended.is_empty(), "finished without its accounts: {ended:?}");
+    let row = now(&record, &partition);
+    assert_eq!(
+        (row.writer_group, row.database, row.moving_to),
+        (0, Some(0), None)
+    );
+    assert_eq!(head(&urls[0], &partition).3, "open", "its source open");
+}

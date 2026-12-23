@@ -539,8 +539,11 @@ impl PostgresStore {
     /// copy's last commit left it, its own chain compared with its last
     /// entry's digest, no other database asked: a silent one holds no open.
     /// A head let go further on than the record's close is this database's
-    /// own, of a move undone since (4.2, Abort): opened where it let go. A
-    /// head open here already under the row's token is answered as it is.
+    /// own, of a move undone since (4.2, Abort): opened where it let go.
+    /// Either is opened only where its own digest is its last entry's
+    /// ([`Self::open_under`]): the partition back at a close it left this
+    /// database at, its copy lost, stands let go there with its entries and
+    /// none of its accounts. A head open here already under the row's token is answered as it is.
     /// Anything else holds the item unserved, named. Answers the epoch.
     pub(crate) fn open_moved_in(&self, partition: &str, row: &Assigned) -> Result<u64> {
         let here = self.database_number();
@@ -717,6 +720,35 @@ impl PostgresStore {
         tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
         Err(StoreError::Unavailable(words))
     }
+}
+
+/// What a head let go here holds in its digest's place once this database
+/// has let the partition's accounts go ([`PostgresStore::forget_partition`];
+/// M2 4.2 step 5): neither copied from nor opened. Never an entry's digest,
+/// nor an empty chain's: a partition closed at 0 can place accounts.
+pub(super) const ACCOUNTS_LET_GO: &[u8] = b"accounts let go";
+
+/// The words `partition` is held unserved with where its head in `place`
+/// is at the sequence it is opened at, `sequence`, and the head's digest,
+/// `digest`, is not its last entry's.
+pub(super) fn not_its_last_entrys(
+    partition: &str,
+    place: &str,
+    sequence: u64,
+    digest: &[u8],
+) -> String {
+    let why = if digest == ACCOUNTS_LET_GO {
+        "its accounts were let go there once it was open in another"
+    } else {
+        "its digest there is not its last entry's"
+    };
+    meridian_changes::not_served(
+        partition,
+        &format!(
+            "its head in {place} is at sequence {sequence}, and {why}: unserved until it is copied \
+             again"
+        ),
+    )
 }
 
 /// `partition`'s token not learnt, its row or its seat in the record not

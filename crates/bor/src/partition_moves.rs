@@ -454,9 +454,11 @@ impl Mover {
             let copied = to.tip(partition)?.map_or(0, |held| held.held);
             to.copy_partition_from(source, partition, copied)?;
             // Its head let go at the close as the copy's last commit left
-            // it, or its accounts are not known to be there (4.2 step 3).
-            to.tip(partition)?
-                .filter(|held| held.let_go && held.head == closing)
+            // it, or its accounts are not known to be there (4.2 step 3):
+            // an earlier copy's, let go since, keeps its close.
+            to.heads_held()?
+                .get(partition)
+                .filter(|held| held.let_go && !held.accounts_let_go && held.sequence == closing)
                 .map(|_| to.chain_of(partition, 0, &[], closing))
                 .transpose()?
                 .and_then(std::result::Result::ok)
@@ -604,7 +606,8 @@ impl Mover {
 
     /// What `partition`, its `row` open, is owed where its `head` in the
     /// database the row names is not open under it (M2 4.2 step 5): copied
-    /// again where the head is behind its last move's close, or gone;
+    /// again where the head is behind its last move's close, or gone, or at
+    /// it from an earlier stay, its accounts let go there since;
     /// opened where it is let go, or open exactly at the close under an
     /// older token naming another group, its let-go alone lost. Nothing
     /// where it is open.
@@ -617,7 +620,11 @@ impl Mover {
             };
         };
         match row.closed_sequence {
-            Some(closed) if head.sequence < closed => self.copy_again(partition, row, here, closed),
+            Some(closed)
+                if head.sequence < closed || (head.accounts_let_go && head.sequence == closed) =>
+            {
+                self.copy_again(partition, row, here, closed)
+            }
             _ if head.let_go => self.open_let_go(partition, row),
             Some(closed)
                 if head.sequence == closed
@@ -655,7 +662,14 @@ impl Mover {
         for (d, store) in self.stores.iter().enumerate() {
             let head = store.heads_held()?.remove(partition).unwrap_or_default();
             let tip = store.tip(partition)?.unwrap_or_default();
-            read.push((store.named_here(), tip.head.min(tip.held)));
+            read.push((
+                if head.accounts_let_go {
+                    format!("{}, its accounts let go,", store.named_here())
+                } else {
+                    store.named_here()
+                },
+                tip.head.min(tip.held),
+            ));
             if d != here
                 && (tip.head, tip.held) == (closed, closed)
                 && tip.head_digest == tip.held_digest
@@ -909,17 +923,39 @@ impl Mover {
     /// `partition`'s accounts let go in each database whose head of it is
     /// a move's pointer, once its owner's home has opened it: what a move
     /// copied there before an abort (the review's M4), or left behind
-    /// before its source forgot them (C5). Says how many accounts.
-    fn let_go_copies(&self, partition: &str) -> Result<usize> {
+    /// before its source forgot them (C5). Through the record, once that
+    /// home is open under the record's token for it (M2 4.2 step 5): one
+    /// open there under an older token is not known to be the one its last
+    /// move opened, and the copy let go may be the only whole one. Says how
+    /// many accounts.
+    pub fn let_go_copies(&self, partition: &str) -> Result<usize> {
         let owner = self.owner_now(partition)?;
         let home = meridian_changes::databases::of_group(owner, self.stores.len() as u32) as usize;
         let opened = self.stores[home]
-            .tip(partition)?
-            .filter(|tip| !tip.let_go)
-            .map(|tip| tip.head);
+            .heads_held()?
+            .remove(partition)
+            .filter(|head| !head.let_go);
         let Some(opened) = opened else {
             return Ok(0);
         };
+        if let Some((open, _)) = &self.record {
+            let item = Item {
+                store: "bor".into(),
+                item: partition.to_string(),
+            };
+            let row = open()
+                .map_err(|failed| meridian_changes::seat::silent(&failed))
+                .and_then(|mut client| assignment::now(&mut client, &item))
+                .map_err(StoreError::Unavailable)?;
+            let its = row.is_some_and(|row| {
+                row.moving_to.is_none()
+                    && row.database == Some(home as u32)
+                    && row.token == opened.token
+            });
+            if !its {
+                return Ok(0);
+            }
+        }
         let mut gone = 0;
         for (d, store) in self.stores.iter().enumerate() {
             if d == home {
@@ -927,7 +963,7 @@ impl Mover {
             }
             let pointer = store
                 .tip(partition)?
-                .is_some_and(|tip| tip.let_go && tip.head <= opened);
+                .is_some_and(|tip| tip.let_go && tip.head <= opened.sequence);
             if pointer {
                 gone += store.forget_partition(partition)?;
             }
