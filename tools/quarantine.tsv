@@ -14,6 +14,7 @@ crates/lake/tests/postgres.rs::a_write_refused_and_answered_is_not_recorded_when
 crates/lake/tests/postgres/moved_reads.rs::a_copy_not_yet_opened_hides_no_key_its_database_serves	2026-12-23	lake	a known gap: a copy not yet opened hides a served key of its key group	v32
 crates/lake/tests/postgres/moved_reads.rs::a_flagged_row_is_not_counted_once_restated_elsewhere_before_the_conversion_ends	2026-12-23	lake	a known gap: a flagged row counted once its key is restated elsewhere	v32
 crates/lake/tests/postgres/moved_reads.rs::a_flagged_row_is_not_counted_once_restated_where_its_child_went	2026-12-23	lake	a known gap: a flagged row counted once its key is restated elsewhere	v32
+crates/lake/tests/postgres/moved_reads.rs::a_key_restated_invalid_where_its_child_went_hides_no_older_valid_key	2026-12-23	lake	a known gap: a windowed latest read loses an older valid key	v32
 crates/lake/tests/postgres/moved_reads.rs::a_range_and_a_business_date_answer_one_version_of_a_key_across_a_moved_child	2026-12-23	lake	a known gap: two versions of a key across a moved child	v32
 crates/member/tests/postgres/database_rights.rs::a_logins_statement_on_another_stores_tables_is_refused	2026-12-01	member	not built yet: each login's own database rights in place of the serving role's	v32
 crates/member/tests/postgres/database_rights.rs::each_components_login_has_a_connection_limit	2026-12-01	member	not built yet: each login's connection limit from its connections row	v32

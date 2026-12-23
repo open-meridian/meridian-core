@@ -375,7 +375,7 @@ fn an_escalated_row_in_the_parent_of_a_moved_child_stays_escalated() {
 // Known gaps of a lake of several databases, each with a test held out until
 // v32 item 2's stage 2 mends it (DL 2026-12-23, the amended ruling, test 8).
 //
-// INTERIM(v32): a range read and a business-date read answer a version of a key from each database holding one, a flagged row in a moved child's parent is counted once its key is restated, and a copy not yet opened hides a served key of its key group, until v32 item 2's stage 2.
+// INTERIM(v32): a range read and a business-date read answer a version of a key from each database holding one, a flagged row in a moved child's parent is counted once its key is restated, a copy not yet opened hides a served key of its key group, and a windowed latest read loses an older valid key once a newer one is restated invalid where its child went, until v32 item 2's stage 2.
 
 /// A read of a range of valid time, and of a business date, answers one
 /// version of a key whose versions are in the parent and in the child that
@@ -404,6 +404,37 @@ fn a_range_and_a_business_date_answer_one_version_of_a_key_across_a_moved_child(
     assert_eq!(before[2], keyed(&[("l0", 4), ("l1", 1)]));
     moved(&a, &a.lower(), 1);
     assert_eq!(reads.each_ref().map(|query| answered(&a, query)), before);
+}
+
+/// A key's version restated invalid where its child went hides no older
+/// valid key of its key group, in the latest read and in a windowed one.
+#[test]
+#[ignore = "a known gap: a windowed latest read loses an older valid key"]
+fn a_key_restated_invalid_where_its_child_went_hides_no_older_valid_key() {
+    let a = across("lake-moved-invalid", false);
+    let (dataset, low) = (a.dataset.clone(), a.low.clone());
+    let at = |key: &str, published: i64, from: i64, state: QualityState| {
+        let mut row = rate_row(&dataset, key, &low, published as u64, published, state);
+        row.meta_mut().valid_from_ns = from;
+        row
+    };
+    let rows = vec![
+        at("k1", 10, 100, QualityState::Valid),
+        at("k2", 20, 200, QualityState::Valid),
+    ];
+    a.zero.record(&dataset, rows, 2_000).unwrap();
+    a.zero
+        .split_partition(&dataset, "admin-1", "two halves", 5_000)
+        .unwrap();
+    let rows = vec![at("k2", 30, 200, QualityState::Invalid)];
+    a.zero.record(&dataset, rows, 6_000).unwrap();
+    let now = rates(&a, true, When::Latest { at_ns: 0 });
+    let windowed = rates(&a, true, When::Latest { at_ns: 1_000 });
+    let before = (answered(&a, &now), answered(&a, &windowed));
+    assert_eq!(before.0, keyed(&[("k1", 1), ("k2", 2)]));
+    assert_eq!(before.1, before.0);
+    moved(&a, &a.lower(), 1);
+    assert_eq!((answered(&a, &now), answered(&a, &windowed)), before);
 }
 
 /// A flagged row in the parent of a moved child is counted by nothing once

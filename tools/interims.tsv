@@ -97,7 +97,7 @@ v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's wri
 v32	crates/lake/src/write_ahead/guard.rs	v32 takes the stream off the lake's write path and this guard with it.
 v32	crates/lake/src/write_ahead/guard/tests.rs	
 v32	crates/lake/tests/postgres.rs	v32 takes the stream off the write path.
-v32	crates/lake/tests/postgres/moved_reads.rs	a range read and a business-date read answer a version of a key from each database holding one, a flagged row in a moved child's parent is counted once its key is restated, and a copy not yet opened hides a served key of its key group, until v32 item 2's stage 2.
+v32	crates/lake/tests/postgres/moved_reads.rs	a range read and a business-date read answer a version of a key from each database holding one, a flagged row in a moved child's parent is counted once its key is restated, a copy not yet opened hides a served key of its key group, and a windowed latest read loses an older valid key once a newer one is restated invalid where its child went, until v32 item 2's stage 2.
 v32	crates/member/src/broker/rows_32.rs	the generator grants the broker's own credential its inbox, though it serves with none (P-1 amendment 2), and the runtime's publish into it (its answer-inboxes rule, every other credential), until the registry-only bundle 32.1 removes both
 v32	crates/member/src/floor.rs	said in the member's log alone, while `meridian status` shows ready counts, until the CLI's next release prints it for each pod that waits
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
