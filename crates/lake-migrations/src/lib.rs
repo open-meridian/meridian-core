@@ -234,4 +234,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "head_let_go",
         sql: include_str!("../migrations/0034_head_let_go.sql"),
     },
+    // A month's table ends where the next begins in UTC, whatever zone the
+    // session that makes it is in, and each made otherwise is mended.
+    Migration {
+        version: 35,
+        name: "month_ends",
+        sql: include_str!("../migrations/0035_month_ends.sql"),
+    },
 ];

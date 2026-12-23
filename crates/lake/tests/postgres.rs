@@ -16781,6 +16781,9 @@ mod conformance;
 #[path = "postgres/let_go.rs"]
 mod let_go;
 
+#[path = "postgres/months.rs"]
+mod months;
+
 #[path = "postgres/moves.rs"]
 mod moves;
 
