@@ -38,6 +38,33 @@ impl PostgresStore {
         let _ = self.placing.set(Placing { open, seated });
     }
 
+    /// The writer group the record's row names for each of the lake's
+    /// items -- under a move, its source's, which owns it until the switch
+    /// (M2 4.2) -- in one statement; none where no record is wired. Where
+    /// the record does not answer, refused naming the control database's
+    /// silence, and nothing is named by it.
+    pub(super) fn named_by_record(&self) -> Result<Option<BTreeMap<String, u32>>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let unread = |words: String| {
+            StoreError::Unavailable(format!(
+                "the lake's unnamed ranges are not named their writer groups: the ownership \
+                 record's rows of them cannot be read ({words}): nothing is pinned"
+            ))
+        };
+        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
+        let listed = assignment::list(&mut client, LAKE, None)
+            .map_err(|failed| unread(silent_where_cancelled(failed)))?;
+        Ok(Some(
+            listed
+                .items
+                .into_iter()
+                .map(|held| (held.item, held.assigned.writer_group))
+                .collect(),
+        ))
+    }
+
     /// Each of `datasets` not yet begun in this database placed in the
     /// record, before the write's transaction, on `conn` with none open.
     pub(super) fn placed_first(&self, conn: &mut Connection, datasets: &[&str]) -> Result<()> {

@@ -11,6 +11,7 @@ use meridian_changes::groups::Groups;
 use meridian_changes::seat::Seat;
 use meridian_changes::token::Token;
 use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+use meridian_lake::store::StoreError;
 
 /// One lake database and two writer groups, each its own store, adopted
 /// there: the database and group 0's and group 1's stores.
@@ -541,4 +542,134 @@ fn a_batchs_answer_says_the_epoch_its_rows_were_committed_under_above_its_writer
             "the answer and the row say the record's token: {log:?}"
         );
     }
+}
+
+/// How many of `dataset`'s rows in the lake at `url`, its own and each
+/// range's, no row names a writer group for, and each group named.
+fn named_rows(url: &str, dataset: &str) -> (i64, Vec<i32>) {
+    let rows = postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query(
+            "SELECT writer_group FROM lake_partition
+              WHERE dataset = $1 OR starts_with(dataset, $1 || '/') ORDER BY dataset",
+            &[&dataset],
+        )
+        .unwrap();
+    let groups: Vec<Option<i32>> = rows.iter().map(|row| row.get(0)).collect();
+    (
+        groups.iter().filter(|group| group.is_none()).count() as i64,
+        groups.into_iter().flatten().collect(),
+    )
+}
+
+/// PR CI 51017592445, ha-2 (CTO 2026-12-22, change 1; M2 4.3 steps 4 and
+/// 5: a count changes nothing by itself, and no member computes an owner
+/// from its own count): a range first written with its row unnamed, the
+/// record seeded naming group 0 for it, is named group 0 by the pin at two
+/// groups -- the record's row -- whatever its dataset's rendezvous owner at
+/// the member's count is, here group 1. Group 1's write is then answered
+/// "not the owner", naming group 0, and the sweep moves it to group 1 by
+/// an intent, under a token the switch mints. Before, the pin named it
+/// group 1 by the member's count: group 1 wrote a range the record placed
+/// at group 0, under its own seat.
+#[test]
+fn an_unnamed_range_is_named_by_the_records_row_never_by_its_members_count() {
+    let (url, zero, one) = two_groups("lake-pin-record");
+    let dataset = written_by(&one, 1, "pinrecord");
+    assert_eq!(named_rows(&url, &dataset), (1, vec![]), "written unnamed");
+    let record = record_of("lake_pin_record", &dataset, 2, (0, 0));
+    let seat = seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
+    let pinned = zero.pin_owners();
+    assert_eq!(
+        (pinned.as_ref().ok(), named_rows(&url, &dataset)),
+        (Some(&1), (0, vec![0])),
+        "named group 0, the record's, not its rendezvous owner at two groups, group 1: {pinned:?}"
+    );
+    one.read_owners().unwrap();
+    let by_one = one
+        .record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
+        .map(|done| done.head);
+    assert!(
+        matches!(by_one, Err(StoreError::NotOwned { group: 0, .. })),
+        "group 1 is not its owner, group 0 is: {by_one:?}"
+    );
+    let named = now(&record, &dataset);
+    let seats = (Store::epoch(zero.as_ref()), Store::epoch(one.as_ref()));
+    let swept = mover(&zero, &record, seat).sweep();
+    let after = now(&record, &dataset);
+    let moved = match &swept[..] {
+        [Ended::Moved(moved)] => (moved.from_group, moved.to_group, moved.epoch),
+        _ => panic!("moved to its rendezvous owner by the sweep, once: {swept:?}"),
+    };
+    assert_eq!(
+        (moved, after.writer_group, after.database, after.moving_to),
+        ((0, 1, after.token.epoch), 1, Some(0), None),
+        "moved from group 0 to group 1 through the record: {after:?}"
+    );
+    assert!(
+        after.token.epoch > named.token.epoch.max(seats.0).max(seats.1),
+        "under a token its switch minted: {after:?}, before {named:?}, seats {seats:?}"
+    );
+    let (group, epoch, _, state) = range_row(&url, &dataset);
+    assert_eq!(
+        (group, epoch as u64, state.as_str()),
+        (1, after.token.epoch, "open"),
+        "opened for group 1 under it"
+    );
+    one.read_owners().unwrap();
+    one.record(&dataset, vec![trade(&dataset, "w2", "BTC-USD", 30)], 3_000)
+        .expect("written by group 1, the record's group for it now");
+}
+
+/// CTO 2026-12-22, change 1: a split's child, which the record holds no
+/// row of, is named by its nearest ancestor's row there; a range the
+/// record holds no row of, or of any ancestor, by its dataset's rendezvous
+/// owner at the lake's count, as before. Green when written, with the
+/// test above.
+#[test]
+fn a_splits_child_is_named_by_its_ancestors_row_and_a_range_the_record_holds_no_row_of_by_its_count(
+) {
+    let (url, zero, one) = two_groups("lake-pin-child");
+    let split = written_by(&one, 1, "pinchild");
+    Store::split_partition(one.as_ref(), &split, "admin-1", "two halves", 1_100).unwrap();
+    let unplaced = written_by(&one, 1, "pinunplaced");
+    assert_eq!(named_rows(&url, &split), (3, vec![]), "born unnamed");
+    let record = record_of("lake_pin_child_record", &split, 2, (0, 0));
+    seated(&zero, &record, 0, "lake-0");
+    assert_eq!(zero.pin_owners().unwrap(), 4);
+    assert_eq!(
+        named_rows(&url, &split),
+        (0, vec![0, 0, 0]),
+        "the split range and its children: the record's group for their dataset"
+    );
+    assert_eq!(
+        named_rows(&url, &unplaced),
+        (0, vec![1]),
+        "no row in the record: its rendezvous owner at two groups"
+    );
+}
+
+/// CTO 2026-12-22, change 1 ("the record silent: nothing pinned, the start
+/// waits as for its seat"): where the record is wired and does not answer,
+/// the pin names nothing -- never by the member's count -- and is refused
+/// naming the control database's silence. Before, the pin never asked the
+/// record: the range was named by the member's count.
+#[test]
+fn a_silent_record_pins_nothing_and_the_refusal_names_its_silence() {
+    let (url, zero, one) = two_groups("lake-pin-silent");
+    let dataset = written_by(&one, 1, "pinsilent");
+    zero.places_through_record(
+        Arc::new(|| -> Result<postgres::Client, String> { Err("connection refused".to_string()) }),
+        Arc::new(|| None),
+    );
+    match zero.pin_owners() {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains(meridian_changes::seat::CONTROL_SILENT)
+                && words.contains("nothing is pinned"),
+            "{words}"
+        ),
+        other => panic!("refused naming the record's silence: {other:?}"),
+    }
+    assert_eq!(named_rows(&url, &dataset), (1, vec![]), "nothing named");
 }

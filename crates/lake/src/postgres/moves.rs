@@ -384,40 +384,6 @@ impl PostgresStore {
             .collect())
     }
 
-    /// Each range whose `writer_group` is NULL given its dataset's
-    /// rendezvous owner at the lake's count (step 3d; ruled 2026-11-14):
-    /// what the control partition's group does at its start, so a later
-    /// change of the count moves nothing until a move moves it. Says how
-    /// many.
-    pub fn pin_owners(&self) -> Result<u64> {
-        let mut conn = self.conn()?;
-        let unnamed: Vec<String> = conn
-            .query(
-                "SELECT dataset FROM lake_partition WHERE writer_group IS NULL",
-                &[],
-            )
-            .map_err(unavailable)?
-            .iter()
-            .map(|row| row.get(0))
-            .collect();
-        let mut pinned = 0;
-        for partition in unnamed {
-            let group = meridian_changes::groups::owner(
-                crate::range::dataset_of(&partition),
-                self.groups.count(),
-            ) as i32;
-            pinned += conn
-                .execute(
-                    "UPDATE lake_partition SET writer_group = $2
-                      WHERE dataset = $1 AND writer_group IS NULL",
-                    &[&partition, &group],
-                )
-                .map_err(unavailable)?;
-        }
-        self.read_owners()?;
-        Ok(pinned)
-    }
-
     /// A move's switch of range `partition`, held by this database, to
     /// writer group `target` in `to`'s (step 3d; section 6.8, step 4), its
     /// target warmed up to `warmed`: under the range's row, so the source's
