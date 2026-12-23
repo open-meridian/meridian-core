@@ -648,6 +648,7 @@ impl Mover {
     /// above it. A target's row let go elsewhere at the same head, naming
     /// another group, then names this group again, so its database never
     /// answers the range (as a lost commit's).
+    // INTERIM(v32): a range, and in a narrower window a book partition, held for an open or a reopen that another mover made first can stay held until the next take; ended by a hold set from what the act answered
     fn reopen(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = self.database_named(partition, row.database)?;
         let closing = here.range_tip(partition)?.map_or(0, |tip| tip.head);

@@ -687,7 +687,7 @@ impl Mover {
             Some(closed)
                 if head.sequence < closed
                     || (head.accounts_let_go && head.sequence == closed)
-                    || (!head.let_go && head.token.epoch == 0) =>
+                    || (!head.let_go && head.sequence == 0 && head.token.epoch == 0) =>
             {
                 self.copy_again(partition, row, here, closed)
             }
@@ -737,14 +737,14 @@ impl Mover {
                 },
                 tip.head.min(tip.held),
             ));
-            // A head let go, or open under an older token some writer was
-            // admitted at: every database is made with one of each partition
-            // nobody was. At 0 an entry can't tell them apart, and what the
-            // partition holds is its accounts: an open head there places one.
+            // A head let go, or open under an older token: every database is
+            // made with one of each partition. At 0 an entry can't tell them
+            // apart, and what the partition holds is its accounts: an open
+            // head there places one.
             let left = head.let_go
-                || (head.token.epoch > 0
-                    && head.token < row.token
-                    && (closed > 0 || !store.accounts_in(partition)?.is_empty()));
+                || (head.token < row.token
+                    && (closed > 0
+                        || (head.token.epoch > 0 && !store.accounts_in(partition)?.is_empty())));
             if d != here
                 && left
                 && (tip.head, tip.held) == (closed, closed)
@@ -841,6 +841,7 @@ impl Mover {
     /// unchanged token). One its writer opened since it was listed is left
     /// as it is, and never held. Refused as fenced where the head is held at a
     /// token above the row's.
+    // INTERIM(v32): in the book and the lake, a mover that lost its seat, or an open overtaken by a later move, can still open or let go a head on what it read of the ownership record before, and two writers can then hold one partition; ended by each such act reading the record again under the head's lock
     fn reopen(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = row.database.unwrap_or(0) as usize;
         let source = self.stores.get(here).ok_or_else(|| {

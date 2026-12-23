@@ -2683,7 +2683,11 @@ impl PostgresStore {
                             let sequence = held.get::<_, i64>(0).max(0) as u64;
                             if let_go
                                 || row.short_of_close(partition, "", sequence).is_some()
-                                || placing::never_opened(row.closed_sequence, held.get(1))
+                                || placing::never_opened(
+                                    row.closed_sequence,
+                                    held.get(0),
+                                    held.get(1),
+                                )
                             {
                                 return Err(Unbatched::Opens(row));
                             }
@@ -4937,7 +4941,7 @@ fn raise(
                 || (by
                     .short_of_close(row.get(0), "", row.get::<_, i64>(2).max(0) as u64)
                     .is_none()
-                    && !placing::never_opened(by.closed_at(row.get(0)), row.get(4)))
+                    && !placing::never_opened(by.closed_at(row.get(0)), row.get(2), row.get(4)))
         })
         .map(|row| row.get::<_, String>(0))
         // An item the record names in another database is raised there,

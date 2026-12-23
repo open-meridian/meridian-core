@@ -39,8 +39,10 @@ fn moved_at_zero(tag: &str) -> MovedAcross {
     moved
 }
 
-/// Database 1's copy lost whole: its accounts, and its head back as every
-/// database is made with one, open at 0 and no writer admitted under it.
+/// Database 1's copy lost whole: its accounts, and its head open at 0 and at
+/// epoch 0. Set by hand: databases are made with their heads at the control
+/// head's epoch, 1 or more, and a copy lost to one of those is not found by
+/// the epoch. These tests show nothing of it.
 fn copy_lost(moved: &MovedAcross) {
     let mut client = losing(&moved.urls[1]);
     client
@@ -149,4 +151,47 @@ fn a_partition_closed_at_0_is_never_copied_from_a_database_that_never_held_it() 
     ] {
         assert!(words.contains(said), "{said} not said: {words}");
     }
+}
+
+/// A partition moved with an entry, and its head in database 1 at epoch 0
+/// with everything the move closed at: a written head, whatever its epoch.
+fn written_at_epoch_0(tag: &str) -> MovedAcross {
+    let moved = moved_across(tag, 2);
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    assert!(moved.closed > 0, "entries moved");
+    losing(&moved.urls[1])
+        .execute(
+            "UPDATE book_partition_head SET epoch = 0 WHERE partition = $1",
+            &[&moved.partition],
+        )
+        .unwrap();
+    moved
+}
+
+/// Its group's writer taking its seat again raises it and serves it.
+/// Before, it was held as one no writer opened.
+#[test]
+fn a_take_raises_a_written_head_at_epoch_0() {
+    let moved = written_at_epoch_0("bor_unheld_written");
+    let by = super::super::super::moved_in::take_of(&moved.record, 1, "bor-1-again");
+    let store = moved.targets_store();
+    store.take_over(&by).expect("raised");
+    store.serves(&moved.partition).expect("served");
+    let tip = store.tip(&moved.partition).unwrap().expect("a head");
+    assert_eq!(tip.head, moved.closed);
+    assert!(tip.epoch > 0, "not raised: {tip:?}");
+}
+
+/// The sweep leaves it open. Before, it was copied over and let go.
+#[test]
+fn a_sweep_copies_nothing_over_a_written_head_at_epoch_0() {
+    let moved = written_at_epoch_0("bor_unheld_swept");
+    moved.sweep("bor-0-next");
+    let tip = moved.stores[1]
+        .tip(&moved.partition)
+        .unwrap()
+        .expect("a head");
+    assert!(!tip.let_go, "copied over: {tip:?}");
+    assert_eq!(tip.head, moved.closed);
 }

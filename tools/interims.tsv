@@ -3,11 +3,14 @@
 v32	crates/bor/src/group_commit.rs	a command carries no deadline, so one waiting behind a slow or hung batch is decided and recorded after its caller has gone (the record-store spec's section 13, row 4), until v32 item 2 bounds the book's lane by it
 v32	crates/bor/src/order_decide.rs	a send intent is refused, as before it was named, until
 v32	crates/bor/src/order_decide.rs	contract 32's row 17 field is refused when set, never accepted and dropped, until its own build applies the quote currency's checks to a recorded order
+v32	crates/bor/src/partition_moves.rs	in the book and the lake, a mover that lost its seat, or an open overtaken by a later move, can still open or let go a head on what it read of the ownership record before, and two writers can then hold one partition; ended by each such act reading the record again under the head's lock
 v32	crates/bor/src/postgres.rs	a COMMIT that fails here is answered unavailable, in words, and reaches the plugin as ABORTED, a final refusal, though the entry may be recorded (the record-store spec's section 13, row 3), until v32 item 2 codes it, with v32 item 10
 v32	crates/bor/src/postgres.rs	asked before every read naming an account only because
 v32	crates/bor/src/postgres.rs	every other database is asked for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
 v32	crates/bor/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/bor/src/postgres.rs	no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
+v32	crates/bor/src/postgres/placing.rs	a book partition moved with accounts and no entry, its copy then lost to a failover, is found only where its head is at epoch 0, and one a restore brought back at epoch 0 with nothing written is held; ended by the copy leaving a mark at the head that its open keeps
+v32	crates/bor/src/postgres/placing.rs	accounts let go are deleted by a list read before, so one moved to another partition of that database meanwhile loses its rows there, a copy being made again can be marked let go, and a move back can end in a deadlock; ended by each delete checking its account's partition, and the copy taking the head first
 v32	crates/bor/src/service.rs	the firm's second pair of eyes reads off and no preparer is named, so the book's maker-is-not-checker rules (M8 8.2) refuse nothing, until v32 item 8 has the book verify the act assertion (`acting_for_assertion`) and take both from its claims
 v32	crates/bor/src/spread.rs	a stop-gap for a view of the owners read on a timer,
 v32	crates/bor/src/spread.rs	every database is asked, the first first, for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
@@ -59,6 +62,7 @@ v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so i
 v32	crates/lake/src/hot.rs	a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
 v32	crates/lake/src/hot/counts.rs	the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.
 v32	crates/lake/src/memory.rs	the lost stream's test's, gone with the stream on the
+v32	crates/lake/src/partition_moves.rs	a range, and in a narrower window a book partition, held for an open or a reopen that another mover made first can stay held until the next take; ended by a hold set from what the act answered
 v32	crates/lake/src/postgres.rs	gone when v32's ownership record says where a range is
 v32	crates/lake/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/lake/src/postgres.rs	the lake's scrub reads lake_row whole and does not complete past a size; status
