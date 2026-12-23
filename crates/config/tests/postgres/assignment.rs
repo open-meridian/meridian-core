@@ -156,13 +156,81 @@ fn a_pointer_head_with_no_open_head_anywhere_stops_the_seed_by_name() {
     assert_eq!(assigned.token.epoch, 6);
 }
 
-/// M2 2.5 on every run (T23), review-b1-rows-1-2 F4: once the record names
-/// an item's database, a pointer head found there later -- its open head
-/// moved or lost -- clears the row's database, its group and epoch kept: an
-/// open head another database seeds names it again, and with none anywhere
-/// the check refuses the item by name.
+/// M2 2.5, 4.2 (DL 2026-12-23, F3): while the store's pass stands, the row
+/// is the record's. A head not open in the database the row names is an
+/// open the record owes: the row is kept, the difference answered and the
+/// check passes. An open head in another database is refused by name, with
+/// both epochs. Before, the row's database was cleared and the check
+/// refused every upgrade until another database's head was seeded.
 #[test]
-fn a_pointer_head_where_the_record_names_the_item_stops_the_seed_run_again() {
+fn a_pointer_head_leaves_the_records_row_while_the_pass_stands() {
+    let (url, _store) = store_at("own_item_pointer_kept");
+    let mut record = client(&url);
+    seed(&mut record, "bor", 2, 0, 3).unwrap();
+    seed(&mut record, "bor", 2, 1, 3).unwrap();
+    let p5 = item("bor", "P5");
+    assignment::seed(&mut record, &p5, 0, 0, 4).unwrap();
+    meridian_changes::seat::check_seed(&mut record, "bor").unwrap();
+    let was = assignment::now(&mut record, &p5).unwrap();
+    let before = last_change(&mut record);
+    let pointer = assignment::Head {
+        item: "P5".into(),
+        writer_group: 0,
+        epoch: -1,
+        valid_from_ns: None,
+        written: true,
+        named: true,
+    };
+    let seeded = assignment::seed_head(&mut record, "bor", 0, &pointer).unwrap();
+    let said = seeded.difference.expect("the difference is answered");
+    assert!(
+        said.contains("P5") && said.contains("in database 0 is not open"),
+        "{said}"
+    );
+    meridian_changes::seat::check_seed(&mut record, "bor").expect("the check passes");
+    let refused = assignment::seed(&mut record, &p5, 0, 1, 6).expect_err("open elsewhere");
+    assert!(
+        refused.starts_with(SEED_REFUSED)
+            && refused.contains("the record holds it in database 0 at epoch 4")
+            && refused.contains("database 1's head of it is open at epoch 6")
+            && refused.contains("Next: read the item's head row in both databases"),
+        "{refused}"
+    );
+    assert_eq!(assignment::now(&mut record, &p5).unwrap(), was);
+    assert_eq!(last_change(&mut record), before, "nothing recorded");
+}
+
+/// Before the store's seed has passed every row is a seed's, and a head not
+/// open where the row names the item clears its database (review-b1-rows-1-2
+/// F4, unchanged).
+#[test]
+fn a_pointer_head_clears_a_seeds_row_before_the_pass() {
+    let (url, _store) = store_at("own_item_pointer_unpassed");
+    let mut record = client(&url);
+    let seat = meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    meridian_changes::seat::seed(&mut record, &seat, 3).unwrap();
+    let p5 = item("bor", "P5");
+    assignment::seed(&mut record, &p5, 0, 0, 4).unwrap();
+    assert_eq!(assignment::seed(&mut record, &p5, 0, 0, -1).unwrap(), 4);
+    let cleared = assignment::now(&mut record, &p5).unwrap().unwrap();
+    assert_eq!((cleared.database, cleared.token.epoch), (None, 4));
+    meridian_changes::seat::check_seed(&mut record, "bor").expect_err("open nowhere");
+}
+
+/// M2 2.5 (T23), review-b1-rows-1-2 F4: on a run where the store's pass is
+/// not standing, a pointer head found in the database the record names --
+/// its open head moved or lost -- clears the row's database, its group and
+/// epoch kept: an open head another database seeds names it again, and with
+/// none anywhere the check refuses the item by name. The pass is withdrawn
+/// by hand here, as a rollback to a release that keeps no record is to
+/// withdraw it (B-prime, DL 2026-12-21 and 2026-12-23): the hand's line
+/// ends with it.
+#[test]
+fn a_pointer_head_where_the_record_names_the_item_stops_the_seed_once_the_pass_is_withdrawn() {
     let (url, _store) = store_at("own_item_pointer_again");
     let mut record = client(&url);
     seed(&mut record, "bor", 2, 0, 3).unwrap();
@@ -170,6 +238,12 @@ fn a_pointer_head_where_the_record_names_the_item_stops_the_seed_run_again() {
     let p5 = item("bor", "P5");
     assignment::seed(&mut record, &p5, 0, 0, 4).unwrap();
     meridian_changes::seat::check_seed(&mut record, "bor").unwrap();
+    record
+        .execute(
+            "UPDATE ownership_shape SET seed_passed = NULL WHERE store = 'bor'",
+            &[],
+        )
+        .unwrap();
     // Run again: database 0's head of P5 is a pointer now.
     assert_eq!(assignment::seed(&mut record, &p5, 0, 0, -1).unwrap(), 4);
     let refused = meridian_changes::seat::check_seed(&mut record, "bor")

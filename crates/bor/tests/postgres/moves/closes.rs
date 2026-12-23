@@ -302,16 +302,16 @@ fn a_raise_with_the_record_silent_raises_nothing_and_is_looked_at_again() {
 
 /// A partition written twice in database 0 and moved to group 1 in
 /// database 1, not opened there yet.
-struct MovedAcross {
+pub(super) struct MovedAcross {
     urls: Vec<Scratch>,
-    stores: Vec<Arc<PostgresStore>>,
-    record: Scratch,
-    partition: String,
-    account: String,
+    pub(super) stores: Vec<Arc<PostgresStore>>,
+    pub(super) record: Scratch,
+    pub(super) partition: String,
+    pub(super) account: String,
     closed: u64,
 }
 
-fn moved_across(tag: &str, databases: usize) -> MovedAcross {
+pub(super) fn moved_across(tag: &str, databases: usize) -> MovedAcross {
     let (urls, stores, record) = seated_databases(tag, databases);
     for store in &stores {
         store.link_databases(&stores);
@@ -341,7 +341,9 @@ fn moved_across(tag: &str, databases: usize) -> MovedAcross {
 }
 
 impl MovedAcross {
-    fn open_asked(&self) -> (Arc<PostgresStore>, meridian_bor::store::Result<Option<u64>>) {
+    pub(super) fn open_asked(
+        &self,
+    ) -> (Arc<PostgresStore>, meridian_bor::store::Result<Option<u64>>) {
         let urls: Vec<&str> = self.urls.iter().map(|url| &**url).collect();
         super::super::moved_in::open_asked_of_its_writer(&urls, &self.record, &self.partition)
     }

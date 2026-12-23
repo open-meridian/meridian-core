@@ -23,6 +23,14 @@
 --   seat a take set is ever raised but by a take, so the record's members
 --   no longer ask `ownership_seat_cause` (0044): it stays, for a member of
 --   the version before.
+-- - `ownership_seed_assignment`, as 0041's, but while the store's seed's
+--   pass stands (`ownership_shape.seed_passed`) no head clears a row's
+--   database: the row is kept and the difference answered (M2 2.5; DL
+--   2026-12-23). 0041's cleared the row of an item a move had switched and
+--   its writer not yet opened, and the check refused every upgrade after.
+--   Its refusal of an open head in another database than the row's names
+--   both epochs and says nothing of the row's own head, which it does not
+--   read.
 --
 -- An answer's columns can't be added in place, so the three are dropped and
 -- made again, in this one transaction, and each login that could call one
@@ -362,6 +370,215 @@ BEGIN
     END IF;
 
     RETURN raised;
+END
+$body$);
+
+    EXECUTE
+        'CREATE OR REPLACE FUNCTION ownership_seed_assignment(store text, item text, writer_group integer,
+                                                   database integer, epoch bigint,
+                                                   valid_from_ns bigint, written boolean,
+                                                   named boolean,
+                                                   OUT seeded bigint, OUT differs text)
+         LANGUAGE plpgsql
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+#variable_conflict use_variable
+DECLARE
+    counted     integer;
+    pass_stands boolean;
+    held_group  integer;
+    held_in     integer;
+    held_at     bigint;
+    held_written boolean;
+    held_state  text;
+    raised      bigint;
+    minted_last bigint;
+    called      boolean;
+    sequence    bigint;
+BEGIN
+    IF store IS NULL OR store = '' THEN
+        RAISE EXCEPTION 'item seed refused: a seed names its store';
+    END IF;
+    IF item IS NULL OR item = '' THEN
+        RAISE EXCEPTION 'item seed refused: a seed of % names its item', store;
+    END IF;
+    IF session_user::text IN ('meridian_lake', 'meridian_bor', 'meridian_instrument',
+                              'meridian_street', 'meridian_conductor')
+       AND session_user::text <> 'meridian_' || store THEN
+        RAISE EXCEPTION 'item seed refused: % seeds % items only, not %''s',
+            session_user, substr(session_user::text, 10), store;
+    END IF;
+    IF database IS NULL OR database < 0 THEN
+        RAISE EXCEPTION 'item seed refused: %''s item % names no database (read %)',
+            store, item, coalesce(database::text, 'none');
+    END IF;
+    IF epoch IS NULL OR epoch < -1 THEN
+        RAISE EXCEPTION 'item seed refused: %''s item % has no epoch to seed from (read %)',
+            store, item, coalesce(epoch::text, 'none');
+    END IF;
+    -- M2 3.1: never at the ceiling (0039's reason).
+    IF epoch >= 9223372036854775807 THEN
+        RAISE EXCEPTION 'item seed refused: %''s item % would put the record''s epoch at %, at the ceiling 9223372036854775807; an epoch never wraps. Nothing for this item is written. Next: read the item''s head row in each of %''s databases (the book''s `book_partition_head`, the lake''s `lake_partition`) and report this message with them: no writer raises an epoch that far. To go back to the release before, restore a backup taken before this upgrade (`meridian restore`)',
+            store, item, epoch, store;
+    END IF;
+
+    -- The generation's row first, as 0039's seed holds it: no mint falls
+    -- between the sequence's read and its setval below.
+    PERFORM 1 FROM ownership_generation g FOR UPDATE;
+
+    -- The store's count, which its seats' seed recorded first; and whether
+    -- its seed's pass stands (`ownership_pass_seed`): from then on the
+    -- record places its items (M2 2.5 rule 2). Read here alone.
+    SELECT s.writer_groups, s.seed_passed IS NOT NULL INTO counted, pass_stands
+      FROM ownership_shape s WHERE s.store = store FOR SHARE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'item seed refused: %''s item %: the record has no shape for %; its seats are seeded first. Nothing for this item is written. Next: report this message with this migrate container''s log: the container seeds its store''s seats before its items, so the order is the migrate''s own error',
+            store, item, store;
+    END IF;
+
+    IF written IS NULL THEN
+        RAISE EXCEPTION 'item seed refused: %''s item %: a seed says whether its head was written',
+            store, item;
+    END IF;
+
+    SELECT a.writer_group, a.database, a.epoch, a.written, a.state
+      INTO held_group, held_in, held_at, held_written, held_state
+      FROM ownership_assignment a WHERE a.store = store AND a.item = item FOR UPDATE;
+    IF FOUND AND held_in IS NOT NULL AND epoch <> -1 AND held_in <> database
+       AND written AND NOT held_written THEN
+        -- A written head outranks the one no one wrote the record named
+        -- the item's database from (v31's furthest head): it names the
+        -- item's group and database, in either container's order.
+        IF writer_group IS NULL OR writer_group < 0 OR writer_group >= counted THEN
+            RAISE EXCEPTION 'item seed refused: %''s item % names writer group %, and % has % writer groups. Nothing for this item is written. Next: check that every migrate container of % runs at the count of writer groups the chart gives it (`%.writerGroups`), then upgrade again (`meridian upgrade-deployment`)',
+                store, item, coalesce(writer_group::text, 'none'), store, counted, store, store;
+        END IF;
+        UPDATE ownership_assignment a
+           SET writer_group = writer_group, database = database, written = true,
+               epoch = greatest(a.epoch, epoch)
+         WHERE a.store = store AND a.item = item;
+        UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+         RETURNING h.last_sequence INTO STRICT sequence;
+        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause,
+                                      backfilled, valid_from_ns)
+        VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
+                held_group || '/' || held_in || '@' || held_at,
+                writer_group || '/' || database || '@' || greatest(held_at, epoch),
+                session_user, 'seed', true, valid_from_ns);
+        held_group := writer_group;
+        held_in := database;
+        held_at := greatest(held_at, epoch);
+    ELSIF FOUND AND held_in IS NOT NULL THEN
+        -- The record names the item's group and database already: they are
+        -- kept, whatever group the head names now (a count changes nothing
+        -- by itself, M2 4.3 step 4). A head no one wrote elsewhere is not
+        -- where the item is; a written one is refused.
+        IF epoch <> -1 AND held_in = database AND written AND NOT held_written THEN
+            UPDATE ownership_assignment a SET written = true
+             WHERE a.store = store AND a.item = item;
+        END IF;
+        -- A pointer head where the record names the item's database. While
+        -- the store's pass stands, the row is the record's: a head let go
+        -- or not yet open there is an open the record owes, step 5's or an
+        -- abort's reopen (M2 4.2), so the row is kept and the difference
+        -- reported. Where no pass stands, the row is a seed's: its open
+        -- head is in another database or nowhere, so the row's database is
+        -- cleared, its group and epoch kept: a later container's open head
+        -- names it again, or ownership_check_seed refuses it (M2 2.5). A
+        -- move in flight is the move's.
+        IF epoch = -1 AND held_in = database AND held_state = 'open' AND pass_stands THEN
+            differs := format('%s''s item %s: its head in database %s is not open, and the record holds it there at group %s, epoch %s: the record''s row is kept, and its writer opens it (M2 4.2)',
+                              store, item, database, held_group, held_at);
+        ELSIF epoch = -1 AND held_in = database AND held_state = 'open' THEN
+            UPDATE ownership_assignment a SET database = NULL
+             WHERE a.store = store AND a.item = item;
+            UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+             RETURNING h.last_sequence INTO STRICT sequence;
+            INSERT INTO ownership_change (sequence, at, what, was, became, who, cause,
+                                          backfilled, valid_from_ns)
+            VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
+                    held_group || '/' || held_in || '@' || held_at,
+                    held_group || '/none@' || held_at, session_user, 'seed', true, NULL);
+        END IF;
+        -- A head that names its own group (not the rendezvous at a count)
+        -- and another than the record's: the record's is kept (M2 4.5),
+        -- and the difference reported.
+        IF epoch <> -1 AND held_in = database AND named AND writer_group <> held_group THEN
+            differs := format('%s''s item %s: its head in database %s names writer group %s, and the record holds it at group %s: the record''s group is kept (M2 4.5)',
+                              store, item, database, writer_group, held_group);
+        END IF;
+        IF epoch <> -1 AND held_in <> database AND written THEN
+            RAISE EXCEPTION 'item seed refused: %''s item %: the record holds it in database % at epoch %, and database %''s head of it is open at epoch %: a seed never guesses which owns it. Nothing for this item is written, and the upgrade stops at this container. Next: read the item''s head row in both databases (the book''s `book_partition_head`, the lake''s `lake_partition`) and report this message with them: one is a copy a move left behind. To go back to the release before, restore a backup taken before this upgrade (`meridian restore`)',
+                store, item, held_in, held_at, database, epoch;
+        END IF;
+    ELSE
+        -- The group the head names, else its rendezvous owner at the count
+        -- (the caller's): within the count the record holds.
+        IF writer_group IS NULL OR writer_group < 0 OR writer_group >= counted THEN
+            RAISE EXCEPTION 'item seed refused: %''s item % names writer group %, and % has % writer groups. Nothing for this item is written. Next: check that every migrate container of % runs at the count of writer groups the chart gives it (`%.writerGroups`), then upgrade again (`meridian upgrade-deployment`)',
+                store, item, coalesce(writer_group::text, 'none'), store, counted, store, store;
+        END IF;
+        IF NOT FOUND THEN
+            -- -1: a pointer head here and no open head here. Its open head
+            -- can be in a database a later container seeds; the row is made
+            -- with no database, for ownership_check_seed to decide (M2 2.5).
+            INSERT INTO ownership_assignment (store, item, writer_group, database, epoch, written)
+            VALUES (store, item, writer_group, CASE WHEN epoch = -1 THEN NULL ELSE database END,
+                    greatest(epoch, 0), epoch = -1 OR written);
+            held_at := 0;
+        ELSIF epoch <> -1 THEN
+            UPDATE ownership_assignment a
+               SET writer_group = writer_group, database = database, written = written,
+                   epoch = greatest(a.epoch, epoch)
+             WHERE a.store = store AND a.item = item;
+        END IF;
+        IF epoch <> -1 THEN
+            -- The open head names the item's group and database.
+            UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+             RETURNING h.last_sequence INTO STRICT sequence;
+            INSERT INTO ownership_change (sequence, at, what, was, became, who, cause,
+                                          backfilled, valid_from_ns)
+            VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
+                    CASE WHEN held_group IS NULL THEN NULL ELSE held_group || '/none@' || held_at END,
+                    writer_group || '/' || database || '@' || greatest(held_at, epoch),
+                    session_user, 'seed', true, valid_from_ns);
+            held_group := writer_group;
+            held_in := database;
+            held_at := greatest(held_at, epoch);
+        END IF;
+    END IF;
+
+    IF epoch = -1 THEN
+        seeded := held_at;
+        RETURN;
+    END IF;
+
+    -- The epoch the greater; the group and database the record's.
+    raised := greatest(held_at, epoch);
+    IF raised > held_at THEN
+        UPDATE ownership_assignment a SET epoch = raised
+         WHERE a.store = store AND a.item = item;
+        UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+         RETURNING h.last_sequence INTO STRICT sequence;
+        INSERT INTO ownership_change (sequence, at, what, was, became, who, cause,
+                                      backfilled, valid_from_ns)
+        VALUES (sequence, clock_timestamp(), 'assignment:' || store || '/' || item,
+                held_group || '/' || held_in || '@' || held_at,
+                held_group || '/' || held_in || '@' || raised, session_user, 'seed', true,
+                valid_from_ns);
+    END IF;
+
+    -- The sequence past the epoch, its value set again where it was
+    -- called, so it is in the WAL (0039's reasons, PR CI 49152927795).
+    SELECT e.last_value, e.is_called INTO STRICT minted_last, called FROM ownership_epoch e;
+    IF called THEN
+        PERFORM setval('ownership_epoch', greatest(epoch, minted_last), true);
+    ELSIF epoch >= minted_last THEN
+        PERFORM setval('ownership_epoch', epoch, true);
+    END IF;
+
+    seeded := raised;
 END
 $body$);
 END

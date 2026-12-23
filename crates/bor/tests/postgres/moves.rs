@@ -1495,3 +1495,6 @@ mod closes;
 
 #[path = "moves/raises.rs"]
 mod raises;
+
+#[path = "moves/seeded.rs"]
+mod seeded;
