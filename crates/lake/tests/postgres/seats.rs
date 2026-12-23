@@ -1090,6 +1090,58 @@ fn a_healthy_lake_database_raises_a_re_take_with_database_0_silent() {
     admin.batch_execute("ROLLBACK").unwrap();
 }
 
+/// M2 4.6: a database failed over without a plugin shard's fence row, and
+/// raised there first by a take made for another reason, a lapsed lease's:
+/// the row is made from database 0's, and the shard's writer before it is
+/// refused. Before, the raise read the take's reason alone, made no row and
+/// kept the new identity, so no look after it made one either: a write
+/// stamped below the shard's epoch made the row itself, and was recorded.
+#[test]
+fn a_lapsed_leases_take_on_a_new_timeline_makes_the_shard_rows_it_lost() {
+    use meridian_lake::store::{ShardStamp, StoreError};
+    let (urls, stores, spread) = lake_databases_as("lake-seat-test-shards", 3, 0, None);
+    let there = unique("coinbase-2:daily");
+    let (subject, instance) = (unique("LCL-BTC"), unique("feed"));
+    assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);
+    for store in &stores[1..] {
+        assert!(store.adopt().unwrap() > 0);
+    }
+    let written = |at: i64, epoch: u64| {
+        let day = format!("2026-10-{at:02}");
+        let row = close(&there, "a", &subject, &day, at);
+        let stamp = [ShardStamp::of(&instance, 1, epoch)];
+        let mut done = stores[2].record_parts(&there, vec![vec![row]], &stamp, 10 * at);
+        done.remove(0)
+    };
+    let by = with_items_in(45, &[(&there, 2, 45)]);
+    meridian_lake::Store::take_over(&spread, &by).expect("raised");
+    written(1, 9).expect("the shard's writer");
+    postgres::Client::connect(&urls[0], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO lake_shard_fence (instance, shard, epoch) VALUES ($1, 1, 9)",
+            &[&instance],
+        )
+        .unwrap();
+    postgres::Client::connect(&urls[2], postgres::NoTls)
+        .unwrap()
+        .batch_execute(
+            "DELETE FROM lake_shard_fence;
+             UPDATE lake_change_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control'",
+        )
+        .unwrap();
+    let lapsed = with_items_in(60, &[(&there, 2, 60)]);
+    assert_ne!(lapsed.why, meridian_changes::timeline::DATABASE_TIMELINE);
+    meridian_lake::Store::take_over(&spread, &lapsed).expect("raised");
+    let stale = written(2, 8);
+    assert!(
+        matches!(stale, Err(StoreError::ShardFenced(_))),
+        "{stale:?}"
+    );
+    written(3, 9).expect("the shard's writer, still");
+}
+
 /// T17 per item (M2 2.3, 3.3; rows part 3b): a dataset the record answered
 /// above the seat's token compares with its own, both ways. Equal passes;
 /// its row below it -- one its take did not reach -- is raised to the

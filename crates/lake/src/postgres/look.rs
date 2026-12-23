@@ -157,7 +157,7 @@ impl PostgresStore {
         // synchronous standby (c5a2 N1), so one below database 0's is a
         // take still being raised, and an honest write's replay before that
         // take's raise passes (c5a3 H1).
-        if by.why == DATABASE_TIMELINE {
+        if !numbered.is_empty() {
             let made = meridian_changes::shard_fence::seat(
                 tx,
                 meridian_changes::shard_fence::LAKE,
@@ -177,18 +177,13 @@ impl PostgresStore {
     /// transaction: none is held across another database's answer. Database
     /// 0 is asked only where this database is itself on a new timeline, its
     /// group's own row good on another identity than its server's, or not
-    /// there: a take made for another database's leaves this one's shard
-    /// rows as they were, and database 0 may be silent (M2 4.6; 6.2, E3). A
-    /// session's server changes its identity only out of recovery, where it
-    /// answers none, so what `client` answers here holds for its raise.
-    pub(super) fn numbered_for(
-        &self,
-        client: &mut impl GenericClient,
-        by: &TookOver,
-    ) -> Result<Numbered> {
-        if by.why != DATABASE_TIMELINE {
-            return Ok(Numbered::new());
-        }
+    /// there, whatever the take was made for: a lapsed lease's may be the
+    /// first here since a failover, and one made for another database's
+    /// timeline leaves this one's shard rows as they were, while database 0
+    /// may be silent (M2 4.6; 6.2, E3). A session's server changes its
+    /// identity only out of recovery, where it answers none, so what
+    /// `client` answers here holds for its raise.
+    pub(super) fn numbered_for(&self, client: &mut impl GenericClient) -> Result<Numbered> {
         let (now, row) = group_row(client, self.groups, self.database).map_err(unavailable)?;
         if row.is_some_and(|row| good_here(Some(&row.good_on), &now).is_ok()) {
             return Ok(Numbered::new());
@@ -304,7 +299,7 @@ impl PostgresStore {
         // A seat taken again for a new timeline whose raise a look before
         // this one could not commit is that timeline's raise still.
         let moved = by.why == DATABASE_TIMELINE;
-        let numbered = self.numbered_for(&mut **conn, &by)?;
+        let numbered = self.numbered_for(&mut **conn)?;
         let looked = transaction::write_ending(
             conn,
             unavailable,
@@ -401,7 +396,7 @@ impl PostgresStore {
         // goes on and ends (review c5s, L8).
         let mut attempt = 0;
         loop {
-            let numbered = self.numbered_for(&mut **conn, by)?;
+            let numbered = self.numbered_for(&mut **conn)?;
             // A range switched into this group and opened here since the
             // record answered the take: learnt before the raise, as a look
             // learns it (M2 7.1), and raised past.
