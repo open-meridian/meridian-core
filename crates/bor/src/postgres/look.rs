@@ -278,17 +278,55 @@ impl PostgresStore {
     /// where the seat was taken again for another of its databases (M2 4.6):
     /// that one as a look raises it. So is this one where a look raised it
     /// here already: on another timeline since, or its raise lost, the seat
-    /// is taken again, and one token is never raised twice (4.6). One passed
-    /// by a later take of this member's own is not raised: the look takes the
-    /// seat again. Whether it is raised.
+    /// is taken again (4.6). One passed by a later take of this member's own
+    /// is not raised: the look takes the seat again. No look runs beside it
+    /// ([`meridian_changes::timeline::Watch::alone`]), which would raise the
+    /// same take, or a later one, between what is read here and the raise.
+    /// Whether it is raised.
+    // INTERIM(v32): a raise that commits and whose answer is lost is not known here to have been made; where the database then fails over to a copy without it, the same take is raised there again, one token on two of its timelines; until a raise whose answer is lost is told from one never made
     pub fn raise_held(&self, by: &TookOver) -> Result<bool> {
+        // The connection first: every writer waiting for a look holds one.
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        let alone = self.watch.alone();
         let (held, good_on) = self.fence.pair();
         let unraised = |token| held < token || (held == token && good_on.is_none());
         if by.token.is_none_or(unraised) && !self.fence.passed() {
-            return crate::store::Store::take_over(self, by).map(|_| true);
+            self.fence.hold_taken(by);
+            return self.take_over_on(&mut conn, by).map(|_| true);
         }
-        crate::store::Store::follow_timeline(self)?;
+        drop(alone);
+        self.follow_on(&mut conn)?;
         Ok(self.fence.presented_seat().1.is_some())
+    }
+
+    /// The raise of `by`, held already, on `conn`.
+    pub(super) fn take_over_on(&self, conn: &mut Connection, by: &TookOver) -> Result<u64> {
+        // A partition switched into this group and opened here since the
+        // record answered the take: learnt before the raise, as a look
+        // learns it (M2 7.1), and raised past.
+        if by.token.is_some() {
+            self.learn_above(conn)?;
+        }
+        let by = &self.fence.with_learnt(by.clone(), self.groups.mine());
+        let away = self.placed_away(&mut **conn, by)?;
+        let (token, identity) = transaction::write(conn, unavailable, |tx| {
+            // A deposed writer stopped mid-entry holds the head row it took.
+            if self.groups.several() {
+                // Only its own group's deposed writer: another group's sessions
+                // hold their own partitions, never this group's.
+                end_deposed_holders(tx, self.groups).map_err(unavailable)?;
+            } else {
+                meridian_changes::end_deposed_writers(&mut **tx, &["book_partition_head"])
+                    .map_err(unavailable)?;
+            }
+            let here = self.database_number();
+            raise(tx, by, &away, self.groups, self.retakes_as, here).map_err(unavailable)
+        })?;
+        // With the identity it was made good on, and a token per item, as
+        // the record answered them (M2 2.3, 4.6).
+        self.fence.adopt_raised(by, token, identity);
+        self.hold_short(&mut **conn, by)?;
+        Ok(token.epoch)
     }
 
     /// Learn, from the record, each open head this group owns here above

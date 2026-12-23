@@ -5821,53 +5821,13 @@ impl Store for PostgresStore {
     }
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
-        // Ended as a deadlock's victim (SQLSTATE 40P01) -- a batch of a
-        // group the count was lowered past, not stopped yet, holding its
-        // group's row while it waits for one this takeover holds -- it is
-        // tried again: nothing of it committed, and the batch it waited on
-        // goes on and ends (review c5s, L8).
-        let mut attempt = 0;
         // The record's answer, held before the raise: between the two, no
         // commit passes here under the token before it (M2 3.3).
         self.fence.hold_taken(by);
-        loop {
-            // Not looked at first (`conn`): this raise is what a look would
-            // do, and only it ends the deposed writer's session it may wait
-            // for.
-            let mut conn = self.pool.get().map_err(unavailable)?;
-            let numbered = self.numbered_for(&mut *conn, by)?;
-            // A range switched into this group and opened here since the
-            // record answered the take: learnt before the raise, as a look
-            // learns it (M2 7.1), and raised past.
-            if by.token.is_some() {
-                self.learn_above(&mut conn)?;
-            }
-            let by = &self.fence.with_learnt(by.clone(), self.groups.mine());
-            let away = self.placed_away(&mut *conn, by)?;
-            match self.take_over_once(&mut conn, by, &away, &numbered) {
-                Err(failed)
-                    if attempt < TAKE_OVER_DEADLOCKS_AT_MOST
-                        && failed.code()
-                            == Some(&postgres::error::SqlState::T_R_DEADLOCK_DETECTED) =>
-                {
-                    attempt += 1;
-                    tracing::warn!(
-                        %failed,
-                        attempt,
-                        "the lake's takeover was ended by a deadlock; tried again"
-                    );
-                }
-                taken => {
-                    let (token, identity) = taken.map_err(unavailable)?;
-                    // With the identity it was made good on, and a token per
-                    // item, as the record answered them (M2 2.3, 4.6).
-                    self.fence.adopt_raised(by, token, identity);
-                    self.hold_away(&away);
-                    self.hold_short(&mut *conn, by)?;
-                    return Ok(token.epoch);
-                }
-            }
-        }
+        // Not looked at first (`conn`): this raise is what a look would do,
+        // and only it ends the deposed writer's session it may wait for.
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        self.take_over_on(&mut conn, by)
     }
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {

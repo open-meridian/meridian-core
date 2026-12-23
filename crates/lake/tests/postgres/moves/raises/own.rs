@@ -161,3 +161,53 @@ fn a_dataset_is_begun_once_the_seat_is_taken_again() {
     assert!(refused.contains("ask again"), "{refused}");
     written(&b.store, &new, "after").expect("taken again, begun, and written");
 }
+
+/// M2 4.6: a take another of the seat's databases holds, raised again here
+/// while this database's look takes the seat again: one after the other, and
+/// the later take alone is raised. Before, the raise again read what this
+/// store holds beside the look and raised its take between the look's own.
+#[test]
+fn a_take_raised_again_waits_for_the_look_at_its_database() {
+    let component = "lake-raise-test-again-alone";
+    let (a, record, _, store, _) = serving("lake_raise_again_alone", component);
+    let record = Arc::new(record);
+    let before = raised_by(&a.urls[1], "lake-1").0 .1;
+    let said = Arc::new(std::sync::Mutex::new(None));
+    meridian_changes::seat::retake_through(component, {
+        let (weak, said, record) = (Arc::downgrade(&store), Arc::clone(&said), record.clone());
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let (again, store) = (
+                take_items_of(&record, 1, "lake-1"),
+                weak.upgrade().expect("the store"),
+            );
+            let (tell, told) = std::sync::mpsc::channel();
+            let raising = std::thread::spawn(move || {
+                let raised = store
+                    .raise_held(&again)
+                    .map_err(|failed| failed.to_string());
+                let _ = tell.send(());
+                raised
+            });
+            let beside = told.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+            *said.lock().unwrap() = Some((beside, raising));
+            let by = take_items_of(&record, 1, "lake-1");
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    store.known_by("another/00000001");
+    let looked = store.follow_timeline();
+    assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
+    let (beside, raising) = said.lock().unwrap().take().expect("asked again");
+    assert_eq!(
+        raising.join().unwrap(),
+        Ok(true),
+        "raised here, by the look"
+    );
+    assert!(!beside, "raised beside the look");
+    let is = raised_by(&a.urls[1], "lake-1").0 .1;
+    assert!(is > before, "{is:?} after {before:?}");
+    assert_eq!(is as u64, store.epoch(), "the look's take, raised last");
+}

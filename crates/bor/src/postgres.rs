@@ -3738,32 +3738,7 @@ impl Store for PostgresStore {
         // Not looked at first (`conn`): this raise is what a look would do,
         // and only it ends the deposed writer's session it may wait for.
         let mut conn = self.pool.get().map_err(unavailable)?;
-        // A partition switched into this group and opened here since the
-        // record answered the take: learnt before the raise, as a look
-        // learns it (M2 7.1), and raised past.
-        if by.token.is_some() {
-            self.learn_above(&mut conn)?;
-        }
-        let by = &self.fence.with_learnt(by.clone(), self.groups.mine());
-        let away = self.placed_away(&mut *conn, by)?;
-        let (token, identity) = transaction::write(&mut conn, unavailable, |tx| {
-            // A deposed writer stopped mid-entry holds the head row it took.
-            if self.groups.several() {
-                // Only its own group's deposed writer: another group's sessions
-                // hold their own partitions, never this group's.
-                end_deposed_holders(tx, self.groups).map_err(unavailable)?;
-            } else {
-                meridian_changes::end_deposed_writers(&mut **tx, &["book_partition_head"])
-                    .map_err(unavailable)?;
-            }
-            let here = self.database_number();
-            raise(tx, by, &away, self.groups, self.retakes_as, here).map_err(unavailable)
-        })?;
-        // With the identity it was made good on, and a token per item, as
-        // the record answered them (M2 2.3, 4.6).
-        self.fence.adopt_raised(by, token, identity);
-        self.hold_short(&mut *conn, by)?;
-        Ok(token.epoch)
+        self.take_over_on(&mut conn, by)
     }
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {

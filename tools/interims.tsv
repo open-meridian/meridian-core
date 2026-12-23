@@ -8,6 +8,7 @@ v32	crates/bor/src/postgres.rs	asked before every read naming an account only be
 v32	crates/bor/src/postgres.rs	every other database is asked for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
 v32	crates/bor/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/bor/src/postgres.rs	no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
+v32	crates/bor/src/postgres/look.rs	a raise that commits and whose answer is lost is not known here to have been made; where the database then fails over to a copy without it, the same take is raised there again, one token on two of its timelines; until a raise whose answer is lost is told from one never made
 v32	crates/bor/src/service.rs	the firm's second pair of eyes reads off and no preparer is named, so the book's maker-is-not-checker rules (M8 8.2) refuse nothing, until v32 item 8 has the book verify the act assertion (`acting_for_assertion`) and take both from its claims
 v32	crates/bor/src/spread.rs	a stop-gap for a view of the owners read on a timer,
 v32	crates/bor/src/spread.rs	every database is asked, the first first, for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
@@ -63,6 +64,7 @@ v32	crates/lake/src/postgres.rs	a write to a head above or below its writer's to
 v32	crates/lake/src/postgres.rs	gone when v32's ownership record says where a range is
 v32	crates/lake/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/lake/src/postgres.rs	the lake's scrub reads lake_row whole and does not complete past a size; status
+v32	crates/lake/src/postgres/look.rs	a raise that commits and whose answer is lost is not known here to have been made; where the database then fails over to a copy without it, the same take is raised there again, one token on two of its timelines; until a raise whose answer is lost is told from one never made
 v32	crates/lake/src/postgres/moves.rs	read before every read of a dataset over several
 v32	crates/lake/src/service.rs	marked with contract 31's row 24 (review-p31b-2 F1); v32.2 takes the stream off the write path, and this answer with it.
 v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
