@@ -680,13 +680,18 @@ fn a_commit_straight_after_the_writers_own_raise_opens_and_writes() {
 }
 
 /// One database and no record wired: a store that takes no seat adopts its
-/// pair at its first act, and that act is not refused.
+/// pair at its first act, and that act is not refused. The account is
+/// placed by another store before it, so the act is the first.
 #[test]
 fn a_store_with_no_record_and_one_database_writes_at_its_first_act() {
     let (url, _) = isolated();
-    let store = PostgresStore::connect(&url, 2).unwrap().with_partitions(8);
-    store.make_partitions(8).unwrap();
-    super::super::seats::act_once(&store, &unique("ACC-sole")).expect("written");
+    let store = || PostgresStore::connect(&url, 2).unwrap().with_partitions(8);
+    let before = store();
+    before.make_partitions(8).unwrap();
+    let account = unique("ACC-sole");
+    before.place_first(&account, &account).unwrap();
+    drop(before);
+    super::super::seats::act_once(&store(), &account).expect("written");
 }
 
 /// A source whose accounts were let go once its target opened still says
