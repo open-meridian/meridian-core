@@ -862,31 +862,38 @@ fn the_position_is_read_by_its_index_past_the_accounts_placed_since() {
     assert!(plan.contains("ownership_change_by_shown"), "{plan}");
 }
 
-/// The tail likewise, whether the record is still behind the position it
-/// holds or its raise took the number of the one change lost: it tells the
-/// raise, every entry of it.
+/// The tail of a record that lost its newest `lost` changes and was raised
+/// for it tells the raise, every entry of it.
+fn a_tail_tells_the_raise_over(lost: i64) {
+    let (url, _store, mut record) = mapped(&format!("map_tail_back_{lost}"));
+    let bus = bus();
+    let mut heard = following(&url, &bus, &mut record);
+    changed_five_times(&mut record);
+    while told(&mut heard, Duration::from_millis(1000)).is_some() {}
+    let head = super::assignment::last_change(&mut record);
+    gone_back_and_raised(&mut record, lost);
+    assert_eq!(super::assignment::last_change(&mut record), head - lost + 1);
+    let mut items: Vec<String> = (0..3)
+        .map(|_| {
+            let entry = told(&mut heard, Duration::from_secs(10)).expect("the raise is told");
+            assert!(entry.generation > 1000, "{entry:?}");
+            entry.item
+        })
+        .collect();
+    items.sort();
+    assert_eq!(items, ["P0", "P1", "P2"]);
+}
+
+/// The tail likewise: past the record's newest change once it went back.
+#[test]
+fn a_tail_past_the_records_newest_change_tells_the_raise() {
+    a_tail_tells_the_raise_over(4);
+}
+
+/// And at it: the raise took the number of the one change lost.
 #[test]
 fn a_tail_whose_record_went_back_tells_the_raise() {
-    for lost in [4, 1] {
-        let (url, _store, mut record) = mapped(&format!("map_tail_back_{lost}"));
-        let bus = bus();
-        let mut heard = following(&url, &bus, &mut record);
-        changed_five_times(&mut record);
-        while told(&mut heard, Duration::from_millis(1000)).is_some() {}
-        let head = super::assignment::last_change(&mut record);
-        gone_back_and_raised(&mut record, lost);
-        assert_eq!(super::assignment::last_change(&mut record), head - lost + 1);
-        let mut items: Vec<String> = (0..3)
-            .map(|_| {
-                let entry = told(&mut heard, Duration::from_secs(10))
-                    .unwrap_or_else(|| panic!("{lost} lost: the raise is not told"));
-                assert!(entry.generation > 1000, "{entry:?}");
-                entry.item
-            })
-            .collect();
-        items.sort();
-        assert_eq!(items, ["P0", "P1", "P2"]);
-    }
+    a_tail_tells_the_raise_over(1);
 }
 
 /// M2 6.4: a control database on a timeline the record's generation was not
