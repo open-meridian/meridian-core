@@ -25,6 +25,32 @@ pub(super) struct Placing {
     seated: Arc<Seated>,
 }
 
+/// Whether an open head of a partition whose last move closed at `closed`,
+/// itself at `sequence` and `epoch`, is known to be one no writer opened
+/// since: nothing written at it, and no epoch. At a close of 0 its sequence
+/// says nothing, and the accounts the move brought are not there (M2 4.2
+/// step 5). A written head is never one.
+///
+/// It finds less than it is asked. Databases are made with their heads at
+/// the control head's epoch, 1 or more, and one of those back at 0 without
+/// its accounts is not found: it reads the same as an empty partition.
+// INTERIM(v32): a book partition moved with accounts and no entry, its copy then lost to a failover, is found only where its head is at epoch 0, and one a restore brought back at epoch 0 with nothing written is held; ended by the copy leaving a mark at the head that its open keeps
+pub(crate) fn never_opened(closed: Option<u64>, sequence: i64, epoch: i64) -> bool {
+    closed.is_some() && sequence == 0 && epoch == 0
+}
+
+/// The words `partition` is held unserved with where `place`'s head of it is
+/// one no writer opened since its move.
+fn not_opened_words(partition: &str, place: &str) -> String {
+    meridian_changes::not_served(
+        partition,
+        &format!(
+            "its last move placed it in {place}, which no longer holds what the move copied: \
+             unserved until it is copied again"
+        ),
+    )
+}
+
 impl PostgresStore {
     /// Each first placement made through the ownership record `open` makes
     /// sessions on, and each account this store has not seen looked up
@@ -574,6 +600,11 @@ impl PostgresStore {
                 )))
             }
         };
+        if !tip.let_go && never_opened(row.closed_sequence, tip.head as i64, tip.epoch as i64) {
+            let words = not_opened_words(partition, &self.named_here());
+            self.hold_one(partition, words.clone());
+            return Err(StoreError::Unavailable(words));
+        }
         if !tip.let_go && row.short_of_close(partition, "", tip.head).is_none() {
             // Opened already: the open below finds it so, never opened
             // twice. Or its let-go alone lost, its head open under an older
@@ -657,7 +688,7 @@ impl PostgresStore {
         }
         for row in client
             .query(
-                "SELECT partition, sequence FROM book_partition_head
+                "SELECT partition, sequence, epoch FROM book_partition_head
                   WHERE partition = ANY($1) AND state = 'open'",
                 &[&moved],
             )
@@ -665,7 +696,12 @@ impl PostgresStore {
         {
             let partition: &str = row.get(0);
             let holds = row.get::<_, i64>(1).max(0) as u64;
-            if let Some(words) = by.short_of_close(partition, &self.named_here(), holds) {
+            let place = self.named_here();
+            let words = by.short_of_close(partition, &place, holds).or_else(|| {
+                never_opened(by.closed_at(partition), row.get(1), row.get(2))
+                    .then(|| not_opened_words(partition, &place))
+            });
+            if let Some(words) = words {
                 tracing::warn!(partition, %words, "a partition is behind its last move's close");
                 self.hold_one(partition, words);
             }
@@ -742,6 +778,7 @@ impl PostgresStore {
 /// has let the partition's accounts go ([`PostgresStore::forget_partition`];
 /// M2 4.2 step 5): neither copied from nor opened. Never an entry's digest,
 /// nor an empty chain's: a partition closed at 0 can place accounts.
+// INTERIM(v32): accounts let go are deleted by a list read before, so one moved to another partition of that database meanwhile loses its rows there, a copy being made again can be marked let go, and a move back can end in a deadlock; ended by each delete checking its account's partition, and the copy taking the head first
 pub(super) const ACCOUNTS_LET_GO: &[u8] = b"accounts let go";
 
 /// The words `partition` is held unserved with where its head in `place`

@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::groups::Groups;
 pub use meridian_changes::moves::{Asked, Settings};
+use meridian_changes::seat::Seat;
 use meridian_domain::v1::{
     IntegrityFinding, MoveAbortCause, MoveLakePartitionReply, MoveLakePartitionRequest,
     PartitionMoveAborted, PartitionMoved,
@@ -150,7 +151,7 @@ struct Intended {
 /// before (its open owed) -- so the open is under the row's token.
 enum Through {
     Intended(Intended),
-    Named(meridian_changes::token::Token),
+    Named(Assigned),
 }
 
 impl Mover {
@@ -209,10 +210,12 @@ impl Mover {
     /// where the record names that group and database already (a range
     /// moved home to the database its row names, or a target its switch
     /// left let go): the open is under it. Refused by name where the record
-    /// holds no row for it, or refuses the intent.
+    /// holds no row for it, or refuses the intent, or where `source` holds
+    /// it short of its last move's close.
     fn intend(
         &self,
         partition: &str,
+        source: &PostgresStore,
         target: u32,
         to_database: u32,
         asked: &Asked,
@@ -246,7 +249,11 @@ impl Mover {
             if let Some(words) = read.short_of_close(partition, "the lake", holds) {
                 return Err(StoreError::Unavailable(words));
             }
-            return Ok(Some(Through::Named(read.token)));
+            return Ok(Some(Through::Named(read)));
+        }
+        let holds = source.range_tip(partition)?.map_or(0, |tip| tip.head);
+        if let Some(closed) = read.closed_sequence.filter(|closed| holds < *closed) {
+            return Err(self.not_moved_short(partition, closed, source, holds));
         }
         let why = if asked.reason.trim().is_empty() {
             "moved by the changed count of writer groups".to_string()
@@ -266,6 +273,36 @@ impl Mover {
                 ..read
             },
         })))
+    }
+
+    /// The refusal of a move of `partition` from `source`, which holds it
+    /// through `holds`, short of `closed`, its last move's close: closed
+    /// there, the record would say no more that anything is missing (M2 4.2
+    /// step 5; I7). How far each database read holds it, said.
+    fn not_moved_short(
+        &self,
+        partition: &str,
+        closed: u64,
+        source: &PostgresStore,
+        holds: u64,
+    ) -> StoreError {
+        let read: Vec<(String, u64)> = self
+            .stores
+            .iter()
+            .filter_map(|store| {
+                let tip = store.range_tip(partition).ok().flatten()?;
+                Some((store.named_here(), tip.head.min(tip.held)))
+            })
+            .collect();
+        StoreError::FailedPrecondition {
+            field: "partition",
+            words: assignment::not_moved_short(
+                partition,
+                closed,
+                &(source.named_here(), holds),
+                &read,
+            ),
+        }
     }
 
     /// The record's switch of an intended move (M2 4.2 step 4), its source
@@ -325,7 +362,9 @@ impl Mover {
     /// - its source let go, and its target's group past the count or its
     ///   target not holding the range at the source's close: undone, the
     ///   record's abort, and the source opened again from its own rows
-    ///   under the row's token (4.2, Abort);
+    ///   under the row's token (4.2, Abort); so too where the source is
+    ///   short of its last move's close, but not opened: held unserved by
+    ///   name (step 5);
     /// - any other way: left `moving`, said.
     ///
     /// And each range the record holds `open` whose row in the database it
@@ -467,18 +506,23 @@ impl Mover {
             .map_err(StoreError::Unavailable)?
             .seat
             .generation;
-        if target >= self.groups.count() {
+        let short = read.short_of_close(partition, &source.named_here(), tip.head);
+        let undone = if target >= self.groups.count() {
+            Some("its target's group is past the count")
+        } else {
+            short
+                .as_ref()
+                .map(|_| "its source is short of its last move's close")
+        };
+        if let Some(why) = undone {
             if across {
                 self.fence_other(partition, to, target, source, generation)?;
             }
-            self.undo_let_go(
-                partition,
-                read,
-                &item,
-                "its target's group is past the count",
-            )?;
-            to.serve([partition]);
-            return Ok(None);
+            let reopened = self.undo_let_go(partition, read, &item, why);
+            if across || reopened.is_ok() {
+                to.serve([partition]);
+            }
+            return reopened.map(|()| None);
         }
         // The switch run again from the record: the source's row read under
         // its lock, the target's database copied on to its close and the
@@ -506,6 +550,7 @@ impl Mover {
             Some(&Switching {
                 switch: &switch,
                 named: None,
+                read,
             }),
         )?;
         match ended {
@@ -603,6 +648,7 @@ impl Mover {
     /// above it. A target's row let go elsewhere at the same head, naming
     /// another group, then names this group again, so its database never
     /// answers the range (as a lost commit's).
+    // INTERIM(v32): a range, and in a narrower window a book partition, held for an open or a reopen that another mover made first can stay held until the next take; ended by a hold set from what the act answered
     fn reopen(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = self.database_named(partition, row.database)?;
         let closing = here.range_tip(partition)?.map_or(0, |tip| tip.head);
@@ -771,10 +817,9 @@ impl Mover {
             let tip = store.range_tip(partition)?.unwrap_or_default();
             let head = store.heads_held()?.remove(partition).unwrap_or_default();
             read.push((store.named_here(), tip.head));
-            if !Arc::ptr_eq(store, here)
-                && (tip.head, tip.held) == (closed, closed)
-                && (tip.let_go || head.token < row.token)
-            {
+            // No row, no copy: absent, it reads the same as a close at 0.
+            let left = tip.let_go || (head.token.epoch > 0 && head.token < row.token);
+            if !Arc::ptr_eq(store, here) && left && (tip.head, tip.held) == (closed, closed) {
                 whole.push((store, tip.writer_group.unwrap_or(row.writer_group)));
             }
         }
@@ -784,6 +829,42 @@ impl Mover {
         let words = assignment::close_held_by(partition, closed, whole.len(), &read);
         here.hold_one(partition, words.clone());
         Err(StoreError::Unavailable(words))
+    }
+
+    /// Whether the record still holds `partition`'s `row` as this mover read
+    /// it, and this mover's seat as it took it: read again before an open
+    /// owed is made on them, which writes nothing in the record that would
+    /// refuse a mover deposed since. Why not, where either changed.
+    fn still_as_read(&self, partition: &str, row: &Assigned) -> std::result::Result<(), String> {
+        let (open, seated) = self.record.as_ref().expect("moves through the record");
+        let mover = Self::seated(seated)?;
+        let mut client = open().map_err(|failed| meridian_changes::seat::silent(&failed))?;
+        let item = Item {
+            store: "lake".into(),
+            item: partition.to_string(),
+        };
+        let now = assignment::now(&mut client, &item)?;
+        if now.as_ref() != Some(row) {
+            return Err(format!(
+                "the ownership record's row of {partition} changed since this move read it: not \
+                 opened on what it said"
+            ));
+        }
+        let seat = Seat {
+            store: "lake".into(),
+            writer_group: 0,
+            writer_groups: self.groups.count(),
+        };
+        let held = meridian_changes::seat::now(&mut client, &seat)?;
+        if held.holder.as_deref() != Some(mover.holder.as_str())
+            || (held.generation, held.epoch) != (mover.seat.generation, mover.seat.epoch)
+        {
+            return Err(format!(
+                "{} no longer holds the seat it moves {partition} by: not opened by it",
+                mover.holder
+            ));
+        }
+        Ok(())
     }
 
     /// `partition`'s switch run again from its open `row`, from `source`,
@@ -802,6 +883,8 @@ impl Mover {
         if group >= self.groups.count() {
             return Ok(());
         }
+        meridian_changes::moves::points::reached("lake.owed.listed", partition)
+            .map_err(StoreError::Unavailable)?;
         // Its source's row in another database fenced before the open, where
         // this mover's generation is above it (DL 2026-12-19, M2 batch 1219b
         // item 1).
@@ -825,6 +908,7 @@ impl Mover {
                 self.fence_other(partition, source, from, here, generation)
                     .map_err(|failed| failed.to_string())?;
             }
+            self.still_as_read(partition, row)?;
             Ok(token)
         };
         match self.warm_and_switch(
@@ -837,6 +921,7 @@ impl Mover {
             Some(&Switching {
                 switch: &switch,
                 named: None,
+                read: row,
             }),
         )? {
             Ended::Moved(_) => {
@@ -1144,7 +1229,7 @@ impl Mover {
         };
         let to = self.database_of(target);
         let to_database = meridian_changes::databases::of_group(target, self.stores.len() as u32);
-        let through = self.intend(partition, target, to_database, asked)?;
+        let through = self.intend(partition, source, target, to_database, asked)?;
         // A mover stopped here leaves the record `moving` and its source
         // open, undone from the record (M2 4.2, Crashes): a test stops it
         // here.
@@ -1155,19 +1240,26 @@ impl Mover {
             switch_asked.set(true);
             match through {
                 Through::Intended(intended) => self.switch_record(intended, closing),
-                Through::Named(token) => Ok(*token),
+                Through::Named(read) => Ok(read.token),
             }
         };
         // Named there already: guarded under the range's row before it is
         // let go (no intent to abort, were its open refused after).
         let named = match &through {
-            Some(Through::Named(token)) => Some(*token),
+            Some(Through::Named(read)) => Some(read.token),
             _ => None,
         };
-        let switching = through
+        let switched = through
             .as_ref()
-            .map(|through| move |closing: u64| switch(through, closing));
-        let switching = switching.as_ref().map(|switch| Switching { switch, named });
+            .map(|through| (through, move |closing: u64| switch(through, closing)));
+        let switching = switched.as_ref().map(|(through, switch)| Switching {
+            switch,
+            named,
+            read: match through {
+                Through::Intended(intended) => &intended.moving,
+                Through::Named(read) => read,
+            },
+        });
         let ended = self.warm_and_switch(
             partition,
             target,
@@ -1315,6 +1407,10 @@ impl Mover {
                 }))
             }
             Switched::TimedOut => Ok(aborted(MoveAbortCause::Timeout, None)),
+            Switched::Short { holds } => {
+                let closed = switching.and_then(|switching| switching.read.closed_sequence);
+                Err(self.not_moved_short(partition, closed.unwrap_or(0), source, holds))
+            }
             Switched::DigestDiffers {
                 closing,
                 source: theirs,

@@ -3,7 +3,9 @@
 //! of its own, so nothing it does is seen in the writer's memory (M2 4.2
 //! step 5; 4.1 step 2). The writer asks the record again at its next write.
 
-use super::closes::{back_at, head_of, moved_across_then, session, sweep, take_items_of};
+use super::closes::{
+    back_at, head_of, moved_across_then, no_stream, session, sweep, take_items_of,
+};
 use super::*;
 
 fn written(store: &impl meridian_lake::Store, partition: &str, key: &str) -> Result<(), String> {
@@ -68,6 +70,7 @@ struct Repaired {
 
 fn repaired(tag: &str, component: &'static str) -> Repaired {
     let (a, record, partition, closed) = moved_across_then(tag, |_, _, _| {});
+    no_stream(&a);
     sweep(&a, &record);
     back_at(&a.urls[1], &partition, closed - 1, "open");
     let by = take_items_of(&record, 1, "lake-1");
@@ -141,6 +144,7 @@ fn a_range_raised_by_a_look_is_not_held_for_the_take_before_it() {
 #[test]
 fn a_range_held_as_elsewhere_is_written_once_it_is_moved_back() {
     let (a, record, partition, closed) = moved_across_then("lake_repair_away", |_, _, _| {});
+    no_stream(&a);
     sweep(&a, &record);
     let let_go = range_row(&a.urls[0], &partition);
     back_at(&a.urls[0], &partition, closed, "open");

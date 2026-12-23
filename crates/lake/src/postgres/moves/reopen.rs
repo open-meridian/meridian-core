@@ -149,8 +149,14 @@ impl PostgresStore {
     }
 
     /// Hold `item` unserved by this store's writer, with why, beside those
-    /// held already ([`meridian_changes::Fence::hold_one`]).
+    /// held already ([`meridian_changes::Fence::hold_one`]). In `ha` the
+    /// words say what waits with it: the group's writer goes no further in
+    /// its stream than the range's first write refused.
     pub fn hold_one(&self, item: &str, why: String) {
+        let why = match self.stream_identity() {
+            Some(_) => format!("{why}; its writer group's write-ahead stream waits behind it"),
+            None => why,
+        };
         self.fence.hold_one(item, why);
     }
 

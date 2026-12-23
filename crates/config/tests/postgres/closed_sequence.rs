@@ -92,6 +92,42 @@ fn a_switch_that_names_no_close_is_refused_and_writes_nothing() {
     assert_eq!(changes(&mut record), before, "nothing written");
 }
 
+/// M2 4.2 step 5: a later move closes at the last one's sequence or past
+/// it, or its source lost what the last one compared. A switch below it is
+/// refused by name, and the row keeps the close. Before, it was lowered,
+/// and nothing said any more that something was missing.
+#[test]
+fn a_switch_below_the_last_moves_close_is_refused_and_the_close_kept() {
+    let (url, _store, mover) = movable("own_closed_lower", "bor");
+    let open = opener(&url);
+    let mut record = client(&url);
+    let p1 = item("bor", "P1");
+    let read = |record: &mut postgres::Client| assignment::now(record, &p1).unwrap().unwrap();
+    let moved = |record: &mut postgres::Client, to: (u32, u32), closed_sequence: u64| {
+        let intended = intent(&read(record), to, "moved");
+        assignment::set(&open, &p1, &intended, &mover).unwrap();
+        let switch = Change::Switch {
+            read: read(record),
+            kind: Moved::Partition,
+            closed_sequence,
+        };
+        assignment::set(&open, &p1, &switch, &mover)
+    };
+    moved(&mut record, (1, 1), 10).unwrap();
+    let refused = moved(&mut record, (0, 0), 7);
+    let row = read(&mut record);
+    assert_eq!(row.closed_sequence, Some(10), "lowered: {refused:?}");
+    assert_eq!((row.writer_group, row.moving_to), (1, Some((0, 0))));
+    let words = refused.expect_err("switched below its close").to_string();
+    for said in ["P1", "closed at sequence 10", "at 7"] {
+        assert!(words.contains(said), "{said} not said: {words}");
+    }
+    // At the same sequence, nothing written between, it is switched.
+    assignment::set(&open, &p1, &Change::Abort { read: row }, &mover).unwrap();
+    moved(&mut record, (0, 0), 10).unwrap();
+    assert_eq!(read(&mut record).closed_sequence, Some(10));
+}
+
 /// The switch's own change row says the close too (decisions/031).
 #[test]
 fn a_switchs_change_row_says_the_sequence_its_source_closed_at() {

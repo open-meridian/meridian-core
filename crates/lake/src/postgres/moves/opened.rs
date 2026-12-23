@@ -74,7 +74,12 @@ impl PostgresStore {
     /// Range `partition` held here at `holds`, not at the sequence `closed`
     /// its move's source closed at: held unserved, naming both (M2 4.2 step
     /// 5).
-    pub(super) fn not_at_the_close(&self, partition: &str, closed: u64, holds: u64) -> StoreError {
+    pub(in crate::postgres) fn not_at_the_close(
+        &self,
+        partition: &str,
+        closed: u64,
+        holds: u64,
+    ) -> StoreError {
         let words = meridian_changes::assignment::not_the_close(
             partition,
             &self.named_here(),
@@ -87,7 +92,8 @@ impl PostgresStore {
 
     /// Each item of the take `by` whose open row here is behind the
     /// sequence its last move closed at, which this writer's raise passed
-    /// by, held unserved and named with both (M2 4.2 step 5).
+    /// by, or that has no row here, held unserved and named with both (M2
+    /// 4.2 step 5).
     pub(in crate::postgres) fn hold_short(
         &self,
         client: &mut impl GenericClient,
@@ -103,17 +109,30 @@ impl PostgresStore {
         if moved.is_empty() {
             return Ok(());
         }
-        for row in client
+        let held: BTreeMap<String, (i64, bool)> = client
             .query(
-                "SELECT dataset, head FROM lake_partition
-                  WHERE dataset = ANY($1) AND state = 'open'",
+                "SELECT dataset, head, state = 'open' FROM lake_partition
+                  WHERE dataset = ANY($1)",
                 &[&moved],
             )
             .map_err(unavailable)?
-        {
-            let partition: &str = row.get(0);
-            let holds = row.get::<_, i64>(1).max(0) as u64;
-            if let Some(words) = by.short_of_close(partition, &self.named_here(), holds) {
+            .iter()
+            .map(|row| (row.get(0), (row.get(1), row.get(2))))
+            .collect();
+        for partition in moved {
+            let words = match held.get(partition) {
+                Some((_, false)) => None,
+                Some((head, true)) => {
+                    by.short_of_close(partition, &self.named_here(), (*head).max(0) as u64)
+                }
+                // Its row lost, whatever it closed at: copied again, never
+                // begun again here ([`Self::not_at_the_close`]).
+                None => by.closed_at(partition).map(|closed| {
+                    let here = self.named_here();
+                    meridian_changes::assignment::not_the_close(partition, &here, closed, 0)
+                }),
+            };
+            if let Some(words) = words {
                 tracing::warn!(partition, %words, "a range is behind its last move's close");
                 self.fence.hold_as_recorded(partition, words);
             }
