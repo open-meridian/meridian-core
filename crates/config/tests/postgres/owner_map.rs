@@ -8,10 +8,10 @@ use super::ownership::{client, raise, seed, take};
 use super::*;
 use meridian_bus::sender::{Class, Sender, Verified};
 use meridian_changes::assignment::{self, Change, Moved, Mover};
-use meridian_changes::owner_map::{read, Asked, NotRead, Page};
+use meridian_changes::owner_map::{read, Asked, NotRead, Page, Position};
 use meridian_changes::scratch::answered_here;
 use meridian_changes::token::Token;
-use meridian_config::owner_map::{answered, changed_subject, spawn_tail};
+use meridian_config::owner_map::{answered, changed_subject, spawn_tail, Whose};
 use meridian_config::shared::Shared;
 use meridian_domain::v1::{
     DatasetEntitlement, OwnerMapChangedEvent, OwnerMapEntry, OwnerMapEntryState,
@@ -49,9 +49,8 @@ pub(super) fn mapped(tag: &str) -> (Scratch, PostgresStore, postgres::Client) {
     (url, store, record)
 }
 
-fn all(after: u64) -> Asked {
+fn all() -> Asked {
     Asked {
-        after,
         stores: vec!["bor".into(), "lake".into()],
         ..Default::default()
     }
@@ -96,7 +95,7 @@ fn mover(record: &mut postgres::Client, holder: &str, held: (Option<&str>, i64))
 #[test]
 fn the_map_lists_every_item_with_the_records_token_and_its_shape() {
     let (_url, store, mut record) = mapped("map_lists");
-    let page = read(&mut record, &all(0)).unwrap();
+    let page = read(&mut record, None, &all()).unwrap();
     assert_eq!(page.entries.len(), 7);
     assert_eq!(
         page.shapes,
@@ -131,7 +130,7 @@ fn the_map_lists_every_item_with_the_records_token_and_its_shape() {
     let alone = asks(
         &store,
         ReadOwnerMapRequest {
-            after_map_position: page.position,
+            after_map_position: page.position.sequence,
             store: "bor".into(),
             item: "P2".into(),
             ..Default::default()
@@ -152,7 +151,7 @@ fn a_listing_holds_only_the_stores_and_datasets_asked() {
         datasets: Some(vec!["control".into(), "feed-1:daily".into()]),
         ..Default::default()
     };
-    let page = read(&mut record, &narrowed).unwrap();
+    let page = read(&mut record, None, &narrowed).unwrap();
     assert_eq!(
         items(&page),
         [
@@ -169,12 +168,12 @@ fn a_listing_holds_only_the_stores_and_datasets_asked() {
 #[test]
 fn changes_after_a_position_are_the_items_a_take_a_move_and_a_raise_touched() {
     let (url, _store, mut record) = mapped("map_after");
-    let from = read(&mut record, &all(0)).unwrap().position;
-    let none = read(&mut record, &all(from)).unwrap();
+    let from = read(&mut record, None, &all()).unwrap().position;
+    let none = read(&mut record, Some(from), &all()).unwrap();
     assert_eq!((none.entries.len(), none.position), (0, from));
 
     let mover = mover(&mut record, "bor-0", (None, 4));
-    let taken = read(&mut record, &all(from)).unwrap();
+    let taken = read(&mut record, Some(from), &all()).unwrap();
     assert_eq!(
         items(&taken),
         ["P0", "P1"],
@@ -186,7 +185,7 @@ fn changes_after_a_position_are_the_items_a_take_a_move_and_a_raise_touched() {
     let p1 = item("bor", "P1");
     let intended = intent(&mut record, "P1", (1, 1));
     assignment::set(&open, &p1, &intended, &mover).unwrap();
-    let moving = read(&mut record, &all(taken.position)).unwrap();
+    let moving = read(&mut record, Some(taken.position), &all()).unwrap();
     assert_eq!(items(&moving), ["P1"]);
     assert_eq!(moving.entries[0].state, OwnerMapEntryState::Moving as i32);
     assert_eq!(moving.entries[0].owner_segment, "g0");
@@ -197,14 +196,14 @@ fn changes_after_a_position_are_the_items_a_take_a_move_and_a_raise_touched() {
         kind: Moved::Partition,
     };
     assignment::set(&open, &p1, &switch, &mover).unwrap();
-    let moved = read(&mut record, &all(moving.position)).unwrap();
+    let moved = read(&mut record, Some(moving.position), &all()).unwrap();
     assert_eq!(items(&moved), ["P1"]);
     assert_eq!(moved.entries[0].owner_segment, "g1");
     assert_eq!(moved.entries[0].state, OwnerMapEntryState::Open as i32);
     assert!(moved.entries[0].target_owner_segment.is_empty());
 
     let generation = raise(&mut record, "restore", Some("r-1"), 100).unwrap();
-    let raised = read(&mut record, &all(moved.position)).unwrap();
+    let raised = read(&mut record, Some(moved.position), &all()).unwrap();
     assert_eq!(raised.entries.len(), 7, "a raise moves every token");
     assert!(raised
         .entries
@@ -221,7 +220,9 @@ fn a_page_is_cut_between_two_changes_and_the_next_read_goes_on() {
         record
             .query(
                 "SELECT item, changed_at, items
-                   FROM ownership_map_items($1, NULL, ARRAY['bor'], NULL, NULL, NULL, $2, 100)",
+                   FROM ownership_generation g,
+                        ownership_map_items($1, g.generation, ARRAY['bor'], NULL, NULL, NULL,
+                                            $2, 100)",
                 &[&after, &most],
             )
             .unwrap()
@@ -250,19 +251,21 @@ fn a_page_is_cut_between_two_changes_and_the_next_read_goes_on() {
 #[test]
 fn a_take_of_a_group_is_one_change_for_all_its_items() {
     let (_url, _store, mut record) = mapped("map_together");
+    let held = read(&mut record, None, &all()).unwrap().position;
     let from = super::assignment::last_change(&mut record);
     take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
     let changes = super::assignment::changed_after(&mut record, from);
     assert_eq!(changes.len(), 1, "{changes:?}");
     assert_eq!(changes[0].0, "seat:bor/0");
-    let page = read(&mut record, &all(from as u64)).unwrap();
+    let page = read(&mut record, Some(held), &all()).unwrap();
     assert_eq!(items(&page), ["P0", "P1"]);
     for entry in &page.entries {
         assert_eq!(entry.map_position, from as u64 + 1);
     }
     let together = record
         .query(
-            "SELECT item FROM ownership_map_items($1, NULL, ARRAY['bor'], NULL, NULL, NULL, 1, 100)",
+            "SELECT item FROM ownership_generation g,
+                    ownership_map_items($1, g.generation, ARRAY['bor'], NULL, NULL, NULL, 1, 100)",
             &[&from],
         )
         .unwrap();
@@ -278,20 +281,22 @@ const ONE_ENTRY: usize = 45;
 #[test]
 fn a_take_past_the_payload_is_refused_by_name() {
     let (_url, store, mut record) = mapped("map_past");
-    let from = read(&mut record, &all(0)).unwrap().position;
+    let from = read(&mut record, None, &all()).unwrap().position;
     take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
-    let refused = answered(
-        &store,
-        &Verified::Here,
-        &ReadOwnerMapRequest {
-            after_map_position: from,
-            ..Default::default()
-        },
-        meridian_changes::owner_map::HEADROOM + ONE_ENTRY,
-    )
-    .unwrap_err();
+    let small = Asked {
+        bytes_most: ONE_ENTRY,
+        ..all()
+    };
+    let refused = store
+        .owner_map(
+            Default::default(),
+            Some(from),
+            BOUND,
+            &|_| Ok(small.clone()),
+        )
+        .unwrap_err();
     assert!(refused.contains("failed-precondition"), "{refused}");
-    let position = format!("position {}", from + 1);
+    let position = format!("position {}", from.sequence + 1);
     for named in ["bor's in g0", position.as_str(), "2 entries"] {
         assert!(refused.contains(named), "{named}: {refused}");
     }
@@ -304,15 +309,16 @@ fn a_take_past_the_payload_is_refused_by_name() {
 #[ignore = "not built yet: bundle 32.1's cursor inside a position"]
 fn a_take_past_the_payload_is_read_across_answers() {
     let (_url, _store, mut record) = mapped("map_across");
-    let mut after = read(&mut record, &all(0)).unwrap().position;
+    let mut after = read(&mut record, None, &all()).unwrap().position;
     take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
     let mut seen = Vec::new();
     for _ in 0..4 {
         let small = Asked {
             bytes_most: ONE_ENTRY,
-            ..all(after)
+            ..all()
         };
-        let page = read(&mut record, &small).expect("a change past one answer is read across two");
+        let page = read(&mut record, Some(after), &small)
+            .expect("a change past one answer is read across two");
         after = page.position;
         seen.extend(page.entries.into_iter().map(|entry| entry.item));
     }
@@ -326,7 +332,7 @@ fn a_take_past_the_payload_is_read_across_answers() {
 #[test]
 fn an_account_is_looked_up_and_never_listed() {
     let (_url, store, mut record) = mapped("map_account");
-    let from = read(&mut record, &all(0)).unwrap().position;
+    let from = read(&mut record, None, &all()).unwrap().position;
     meridian_changes::account::place(&mut record, "ACC-1", "P2").unwrap();
     let of = |account: &str| {
         asks(
@@ -350,7 +356,7 @@ fn an_account_is_looked_up_and_never_listed() {
         "the partition alone"
     );
     assert!(of("ACC-2").is_empty());
-    let after = read(&mut record, &all(from)).unwrap();
+    let after = read(&mut record, Some(from), &all()).unwrap();
     assert!(after.entries.is_empty(), "a placement is on no listing");
 }
 
@@ -361,7 +367,7 @@ fn a_store_whose_seed_has_not_passed_is_unavailable() {
     let (url, store) = store_at("map_unseeded");
     let mut record = client(&url);
     answered_here(&mut record);
-    let nothing = read(&mut record, &all(0)).unwrap_err();
+    let nothing = read(&mut record, None, &all()).unwrap_err();
     assert_eq!(nothing, NotRead::NotSeeded("bor".into()));
     // Seeded, and its seed not passed: `seed` passes it, so its own call.
     record
@@ -535,19 +541,23 @@ fn a_gap_in_the_tail_is_caught_up_by_the_read() {
     let (url, _store, mut record) = mapped("map_gap");
     let bus = bus();
     let mut heard = following(&url, &bus, &mut record);
-    let complete_to = read(&mut record, &all(0)).unwrap().position;
+    let complete_to = read(&mut record, None, &all()).unwrap().position;
     take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
     // Missed: heard by nobody.
     while told(&mut heard, Duration::from_millis(1000)).is_some() {}
     take(&mut record, "bor", 1, 2, (None, 9), "bor-1").unwrap();
     let next = told(&mut heard, Duration::from_secs(10)).unwrap();
     assert_eq!(next.item, "P2");
-    let after_it = read(&mut record, &all(next.map_position)).unwrap();
+    let past_it = Position {
+        sequence: next.map_position,
+        ..complete_to
+    };
+    let after_it = read(&mut record, Some(past_it), &all()).unwrap();
     assert!(
         after_it.entries.is_empty(),
         "past the gap, nothing shows it"
     );
-    let caught_up = read(&mut record, &all(complete_to)).unwrap();
+    let caught_up = read(&mut record, Some(complete_to), &all()).unwrap();
     assert_eq!(items(&caught_up), ["P0", "P1", "P2"]);
 }
 
@@ -557,14 +567,14 @@ fn a_gap_in_the_tail_is_caught_up_by_the_read() {
 #[test]
 fn a_change_whose_publisher_died_is_never_told_and_is_read() {
     let (url, _store, mut record) = mapped("map_died");
-    let complete_to = read(&mut record, &all(0)).unwrap().position;
+    let complete_to = read(&mut record, None, &all()).unwrap().position;
     // Committed with no publisher left to tell it.
     take(&mut record, "bor", 1, 2, (None, 9), "bor-1").unwrap();
     let bus = bus();
     let mut heard = bus.subscribe_every("platform.config.bor.event.owner-map-changed");
     spawn_tail(url.to_string(), Arc::clone(&bus));
     assert_eq!(told(&mut heard, Duration::from_secs(3)), None);
-    let page = read(&mut record, &all(complete_to)).unwrap();
+    let page = read(&mut record, Some(complete_to), &all()).unwrap();
     assert_eq!(items(&page), ["P2"]);
 }
 
@@ -578,22 +588,28 @@ fn one_listing_of_1608_ranges_is_one_answer_inside_the_deadline() {
         let name = format!("vendor-feed-{:02}:minute-bars-{:03}", at % 16, at);
         assignment::seed(&mut record, &item("lake", &name), 0, 0, 1).unwrap();
     }
-    let timed = |after: u64| {
+    let timed = |after: Option<Position>| {
         let mut took: Vec<Duration> = Vec::new();
         let mut reply = None;
         for _ in 0..20 {
             let started = Instant::now();
-            let request = ReadOwnerMapRequest {
-                after_map_position: after,
+            let asked = Asked {
+                stores: vec!["bor".into(), "lake".into()],
                 ..Default::default()
             };
-            reply = Some(answered(&store, &Verified::Here, &request, 1024 * 1024).unwrap());
+            let page = store.owner_map(Default::default(), after, BOUND, &|_| Ok(asked.clone()));
+            reply = Some(page.unwrap());
             took.push(started.elapsed());
         }
         took.sort();
         (reply.unwrap(), took[10], took[19])
     };
-    let (reply, median, most) = timed(0);
+    let (page, median, most) = timed(None);
+    let reply = meridian_domain::v1::ReadOwnerMapReply {
+        entries: page.entries,
+        map_position: page.position.sequence,
+        shapes: page.shapes,
+    };
     assert_eq!(reply.entries.len(), 1608);
     eprintln!(
         "owner map: {} entries, {} bytes, median {median:?}, most {most:?}",
@@ -601,12 +617,9 @@ fn one_listing_of_1608_ranges_is_one_answer_inside_the_deadline() {
         reply.encoded_len()
     );
     assert!(most < meridian_bus::constants::REQUEST_DEADLINE_DEFAULT_SECONDS);
-    let (nothing, median, most) = timed(reply.map_position);
+    let (nothing, median, most) = timed(Some(page.position));
     assert!(nothing.entries.is_empty());
-    eprintln!(
-        "owner map, nothing new: {} bytes, median {median:?}, most {most:?}",
-        nothing.encoded_len()
-    );
+    eprintln!("owner map, nothing new: median {median:?}, most {most:?}");
 }
 
 pub(super) fn plugin(name: &str) -> Verified {
@@ -682,16 +695,26 @@ fn gone_back_and_raised(record: &mut postgres::Client, lost: i64) {
 fn a_position_past_the_records_newest_change_is_answered_the_whole_map() {
     let (_url, _store, mut record) = mapped("map_back");
     changed_five_times(&mut record);
-    let held = read(&mut record, &all(0)).unwrap().position;
+    let held = read(&mut record, None, &all()).unwrap().position;
     gone_back_and_raised(&mut record, 4);
-    let page = read(&mut record, &all(held)).unwrap();
-    assert!(page.position < held, "the record went back");
+    let page = read(&mut record, Some(held), &all()).unwrap();
+    assert!(
+        page.position.sequence < held.sequence,
+        "the record went back"
+    );
     assert_eq!(page.entries.len(), 7, "every entry, the raise with it");
     assert!(page.entries.iter().all(|e| e.generation > 1000));
-    let whole = read(&mut record, &all(0)).unwrap();
+    let whole = read(&mut record, None, &all()).unwrap();
     assert_eq!(page, whole);
-    let next = read(&mut record, &all(page.position)).unwrap();
+    let next = read(&mut record, Some(page.position), &all()).unwrap();
     assert!(next.entries.is_empty(), "read on as from any listing");
+    // The raise itself lost and its number given out again: the sequence is
+    // all that shows it.
+    let ahead = Position {
+        sequence: page.position.sequence + 1,
+        ..page.position
+    };
+    assert_eq!(read(&mut record, Some(ahead), &all()).unwrap(), whole);
 }
 
 /// A record that went back and has caught up to the position asked after,
@@ -702,27 +725,141 @@ fn a_position_of_another_generation_is_answered_the_whole_map() {
     for lost in [1, 2] {
         let (_url, _store, mut record) = mapped(&format!("map_caught_up_{lost}"));
         changed_five_times(&mut record);
-        let held = read(&mut record, &all(0)).unwrap();
+        let held = read(&mut record, None, &all()).unwrap();
         gone_back_and_raised(&mut record, lost);
         if lost > 1 {
             take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
         }
+        let page = read(&mut record, Some(held.position), &all()).unwrap();
+        assert_eq!(page.position.sequence, held.position.sequence, "caught up");
         assert_eq!(
-            super::assignment::last_change(&mut record) as u64,
-            held.position,
-            "caught up"
+            page,
+            read(&mut record, None, &all()).unwrap(),
+            "{lost} lost"
         );
-        let after = |page: &Page| Asked {
-            generation: Some(page.generation),
-            ..all(page.position)
-        };
-        let page = read(&mut record, &after(&held)).unwrap();
-        assert_eq!(page, read(&mut record, &all(0)).unwrap(), "{lost} lost");
-        assert!(page.generation > held.generation);
-        assert!(page.entries.iter().all(|e| e.generation == page.generation));
-        let next = read(&mut record, &after(&page)).unwrap();
+        let generation = page.position.generation;
+        assert!(generation > held.position.generation);
+        assert!(page.entries.iter().all(|e| e.generation == generation));
+        let next = read(&mut record, Some(page.position), &all()).unwrap();
         assert!(next.entries.is_empty(), "read on as from any listing");
     }
+}
+
+/// Over the bus an asker can't say its generation yet, so a position is no
+/// ground for "nothing new": the map is answered whole, over a raise that
+/// took the number of the one change lost too.
+#[test]
+fn a_request_that_cannot_name_its_generation_is_answered_the_whole_map() {
+    let (_url, store, mut record) = mapped("map_unnamed_generation");
+    changed_five_times(&mut record);
+    let listing = |after: u64| {
+        let request = ReadOwnerMapRequest {
+            after_map_position: after,
+            ..Default::default()
+        };
+        answered(&store, &Verified::Here, &request, 1024 * 1024).unwrap()
+    };
+    let held = listing(0).map_position;
+    gone_back_and_raised(&mut record, 1);
+    let unnamed: i64 = record
+        .query_one(
+            "SELECT count(*) FROM ownership_map_items($1, NULL, ARRAY['bor', 'lake'], NULL, NULL,
+                                                      NULL, 100, 100)",
+            &[&(held as i64)],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        unnamed, 7,
+        "the record itself holds an absent one to nothing"
+    );
+    let page = listing(held);
+    assert_eq!(page.map_position, held, "caught up by the raise alone");
+    assert_eq!(page.entries.len(), 7);
+    assert!(page.entries.iter().all(|e| e.generation > 1000));
+}
+
+/// A position counts what an answer of the map can show: an account placed
+/// or a shard's change leaves it where it was, so no asker reads for one.
+#[test]
+fn an_account_placed_or_a_shards_change_leaves_the_position() {
+    let (_url, _store, mut record) = mapped("map_position_kinds");
+    let held = read(&mut record, None, &all()).unwrap().position;
+    let head = super::assignment::last_change(&mut record);
+    meridian_changes::account::place(&mut record, "ACC-1", "P2").unwrap();
+    record
+        .query(
+            "SELECT ownership_seed_shard('fix-1', 0, 3::bigint, NULL)",
+            &[],
+        )
+        .unwrap();
+    assert!(super::assignment::last_change(&mut record) >= head + 2);
+    assert_eq!(read(&mut record, None, &all()).unwrap().position, held);
+    take(&mut record, "bor", 0, 2, (None, 4), "bor-0").unwrap();
+    let taken = read(&mut record, None, &all()).unwrap().position;
+    assert!(taken.sequence > held.sequence, "a take is shown");
+}
+
+/// Where nothing changed since the position asked after, what the asker may
+/// see is not read, and no shape is answered; a shape's change moves the
+/// position, so the next answer carries it.
+#[test]
+fn nothing_new_is_answered_before_the_scope_and_a_shapes_change_is_new() {
+    let (_url, store, mut record) = mapped("map_nothing_new");
+    let held = read(&mut record, None, &all()).unwrap();
+    let whose = Whose {
+        plugin: Some("signal-1"),
+        account: "",
+    };
+    let nothing = store
+        .owner_map(whose, Some(held.position), BOUND, &|_| {
+            panic!("the scope is not read")
+        })
+        .unwrap();
+    assert_eq!(nothing.position, held.position);
+    assert!(nothing.entries.is_empty() && nothing.shapes.is_empty());
+
+    seed(&mut record, "lake", 2, 0, 2).unwrap();
+    let after = store
+        .owner_map(whose, Some(held.position), BOUND, &|_| Ok(all()))
+        .unwrap();
+    assert!(after.position.sequence > held.position.sequence);
+    let number = |page: &Page| {
+        page.shapes
+            .iter()
+            .find(|held| held.store == "lake")
+            .unwrap()
+            .shape_number
+    };
+    assert_eq!(number(&after), number(&held) + 1);
+}
+
+/// The record's newest change shown is read from its end, however many
+/// accounts were placed since: by the index whose predicate is the
+/// position's own.
+#[test]
+fn the_position_is_read_by_its_index_past_the_accounts_placed_since() {
+    let (_url, _store, mut record) = mapped("map_position_index");
+    record
+        .batch_execute(
+            "INSERT INTO ownership_change (sequence, at, what, was, became, who, cause)
+             SELECT 1000 + n, clock_timestamp(), 'account:ACC-' || n, NULL, 'P0', 'test', 'test'
+               FROM generate_series(1, 20000) n;
+             ANALYZE ownership_change;",
+        )
+        .unwrap();
+    let plan: Vec<String> = record
+        .query(
+            "EXPLAIN SELECT max(c.sequence) FROM ownership_change c
+              WHERE ownership_change_shown(c.what)",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let plan = plan.join("\n");
+    assert!(plan.contains("ownership_change_by_shown"), "{plan}");
 }
 
 /// The tail likewise, whether the record is still behind the position it
@@ -935,7 +1072,7 @@ fn an_exhausted_pool_is_unavailable_at_the_bound() {
         let store = &store;
         let holder = scope.spawn(move || {
             // Held inside an answer, which has the pool's one connection.
-            store.owner_map(Default::default(), Duration::from_secs(60), &|_| {
+            store.owner_map(Default::default(), None, Duration::from_secs(60), &|_| {
                 taken.send(()).unwrap();
                 let _ = freed.recv();
                 Err("held".into())

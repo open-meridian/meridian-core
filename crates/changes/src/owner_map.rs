@@ -1,6 +1,6 @@
 //! The owner map as the record holds it (M5 5.1, 4.3; M2 2.3): the calls of
-//! `ownership_map_items` and `ownership_map_shapes`, as the contract's
-//! entries, for the conductor to answer an asker with no login to the
+//! `ownership_map_position`, `ownership_map_shapes` and
+//! `ownership_map_items`, as the contract's entries, for the conductor to answer an asker with no login to the
 //! control database.
 //!
 //! Read in one repeatable-read transaction, so the entries, the stores'
@@ -9,10 +9,12 @@
 //! between two of the record's changes. The position answered is how far the answer is
 //! complete, so an asker reads on after it until an answer holds no entry.
 //!
-//! A position the record has not reached, or answered in another generation,
-//! was answered by a record that has since gone back, and is answered from
-//! the first. A control database the
-//! generation was not raised for answers nothing (M2 6.4).
+//! A position is a sequence under the generation it was read in ([`Position`]).
+//! One the record has not reached, or of another generation, was answered by a
+//! record that has since gone back, and is answered from the first, as is an
+//! asker that names none. One that is the record's own is answered nothing,
+//! before anything else is read. A control database the generation was not
+//! raised for answers nothing at all (M2 6.4).
 
 use std::time::{Duration, Instant};
 
@@ -41,20 +43,25 @@ const ENTRY_LEAST: usize = 16;
 /// The store whose accounts the record places.
 pub const BOOK: &str = "bor";
 
+/// Where the record stood when it was read: its newest change an answer can
+/// show, and its generation. How far an answer is complete, and good only
+/// together: a record that lost its last changes gives their numbers out
+/// again, under a generation of its own. Compared for equality, never order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Position {
+    pub sequence: u64,
+    pub generation: u32,
+}
+
 /// What an asker asks of the map, inside what it may see.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asked {
-    /// The entries changed after this sequence; 0 from the first.
-    pub after: u64,
-    /// The generation that sequence was answered in; none where the asker
-    /// can't say it, and a record that went back and has caught up to the
-    /// sequence is then not seen.
-    pub generation: Option<u32>,
     /// The stores whose entries are answered.
     pub stores: Vec<String>,
     /// The lake's datasets whose entries are answered; every one where none.
     pub datasets: Option<Vec<String>>,
-    /// One entry looked up alone, or none.
+    /// One entry looked up alone, or none. It is answered whenever it last
+    /// changed, so such a read names no position.
     pub alone: Option<Alone>,
     /// The bytes of entries an answer holds at most: what the broker
     /// carries less [`HEADROOM`].
@@ -64,8 +71,6 @@ pub struct Asked {
 impl Default for Asked {
     fn default() -> Self {
         Self {
-            after: 0,
-            generation: None,
             stores: Vec::new(),
             datasets: None,
             alone: None,
@@ -84,13 +89,12 @@ pub enum Alone {
 }
 
 /// The map as answered: what changed after the position asked, in the
-/// record's order, and how far that is complete: a sequence, in a
-/// generation.
+/// record's order, and how far that is complete. The shapes are left out
+/// where nothing changed: a shape's change moves the position.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Page {
     pub entries: Vec<OwnerMapEntry>,
-    pub position: u64,
-    pub generation: u32,
+    pub position: Position,
     pub shapes: Vec<StoreShape>,
 }
 
@@ -181,45 +185,58 @@ impl Deadline {
     }
 }
 
-/// The map's entries `asked` for, with the shapes and the position.
-pub fn read(client: &mut postgres::Client, asked: &Asked) -> Result<Page, NotRead> {
+/// The map's entries `asked` for that changed after the position `after`,
+/// every one where none is named, with the shapes and the position.
+pub fn read(
+    client: &mut postgres::Client,
+    after: Option<Position>,
+    asked: &Asked,
+) -> Result<Page, NotRead> {
     let by = Deadline::default();
-    read_as(client, by, |unread| unread, |_| Ok(asked.clone()))
+    read_as(client, by, after, |unread| unread, |_| Ok(asked.clone()))
 }
 
 /// As [`read`], `by` its deadline, for what `asks` says is asked: from what
 /// it reads in the same snapshot, each of its statements bounded by the same
 /// deadline, or a refusal of its own.
+///
+/// Where the record stands at `after`, nothing changed and `asks` is not
+/// asked: what the asker may see is not read, nor is it refused what it may
+/// not. It is told that nothing changed, and nothing of what there is; what
+/// it has gained since changed before `after`, and is read from the first.
 pub fn read_as<E>(
     client: &mut postgres::Client,
     by: Deadline,
+    after: Option<Position>,
     refused: impl Fn(NotRead) -> E,
     asks: impl FnOnce(&mut crate::transaction::Tx<'_>) -> Result<Asked, E>,
 ) -> Result<Page, E> {
-    let (read, bytes_most) = crate::transaction::read(
+    let (newest, changed) = crate::transaction::read(
         client,
         |failed| refused(silent(failed)),
         |tx| {
+            let newest = stands(tx, by).map_err(&refused)?;
+            if after == Some(newest) {
+                return Ok((newest, None));
+            }
             let asked = asks(tx)?;
-            let read = read_in(tx, &asked, by).map_err(&refused)?;
-            Ok((read, asked.bytes_most))
+            let read = read_in(tx, after, &asked, by).map_err(&refused)?;
+            Ok((newest, Some((read, asked.bytes_most))))
         },
     )?;
-    paged(read, bytes_most).map_err(refused)
+    match changed {
+        None => Ok(Page {
+            position: newest,
+            ..Default::default()
+        }),
+        Some((read, bytes_most)) => paged(read, newest, bytes_most).map_err(refused),
+    }
 }
 
-/// Where the record stood: its newest change, and its generation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Newest {
-    sequence: u64,
-    generation: u32,
-}
+/// What the two calls answered: each store's shape, and the items' rows.
+type Read = (Vec<StoreShape>, Vec<postgres::Row>);
 
-/// What the two calls answered: each store's shape, where the record stood,
-/// and the items' rows.
-type Read = (Vec<StoreShape>, Newest, Vec<postgres::Row>);
-
-fn paged((shapes, newest, rows): Read, bytes_most: usize) -> Result<Page, NotRead> {
+fn paged((shapes, rows): Read, newest: Position, bytes_most: usize) -> Result<Page, NotRead> {
     let (mut total, mut together) = (0, 0);
     let mut entries = Vec::with_capacity(rows.len());
     for row in &rows {
@@ -229,11 +246,10 @@ fn paged((shapes, newest, rows): Read, bytes_most: usize) -> Result<Page, NotRea
         }
         entries.push(entry(row).map_err(silent)?);
     }
-    let (entries, position) = cut(entries, total, together, newest.sequence, bytes_most)?;
+    let (entries, sequence) = cut(entries, total, together, newest.sequence, bytes_most)?;
     Ok(Page {
         entries,
-        position,
-        generation: newest.generation,
+        position: Position { sequence, ..newest },
         shapes,
     })
 }
@@ -256,27 +272,46 @@ pub fn unread(statement: &str, failed: &postgres::Error) -> NotRead {
     })
 }
 
-/// The two calls, in the one snapshot `tx` reads, on a control database the
-/// record's generation was raised for.
+const POSITION: &str = "SELECT answered, sequence, generation FROM ownership_map_position()";
+
+/// Whether the record's generation was raised for the control database it is
+/// on, and where it stands.
+fn position(row: &postgres::Row) -> Result<(bool, Position), postgres::Error> {
+    Ok((
+        row.try_get(0)?,
+        Position {
+            sequence: unsigned(row.try_get(1)?),
+            generation: counted(row.try_get(2)?),
+        },
+    ))
+}
+
+/// Where the record stands, on a control database its generation was raised
+/// for.
+fn stands(tx: &mut crate::transaction::Tx<'_>, by: Deadline) -> Result<Position, NotRead> {
+    by.bounds(tx)?;
+    match tx
+        .query_typed_one(POSITION, &[])
+        .and_then(|row| position(&row))
+    {
+        Ok((true, position)) => Ok(position),
+        Ok((false, _)) => Err(NotRead::NotRaised),
+        Err(failed) => Err(silent(failed)),
+    }
+}
+
+/// The two calls, in the one snapshot `tx` reads.
 fn read_in(
     tx: &mut crate::transaction::Tx<'_>,
+    after: Option<Position>,
     asked: &Asked,
     by: Deadline,
 ) -> Result<Read, NotRead> {
     by.bounds(tx)?;
-    let raised = tx
-        .query_typed_one("SELECT ownership_identity_answered()", &[])
-        .and_then(|row| row.try_get::<_, Option<bool>>(0))
-        .map_err(silent)?;
-    if raised != Some(true) {
-        return Err(NotRead::NotRaised);
-    }
-    by.bounds(tx)?;
     let mut shapes = Vec::new();
-    let mut newest = Newest::default();
     for row in tx
         .query_typed(
-            "SELECT store, shape_number, watermark, generation FROM ownership_map_shapes($1)",
+            "SELECT store, shape_number FROM ownership_map_shapes($1)",
             &[(&asked.stores, Type::TEXT_ARRAY)],
         )
         .map_err(silent)?
@@ -285,15 +320,13 @@ fn read_in(
         let Some(number) = row.try_get::<_, Option<i64>>(1).map_err(silent)? else {
             return Err(NotRead::NotSeeded(store));
         };
-        newest = Newest {
-            sequence: unsigned(row.try_get(2).map_err(silent)?),
-            generation: counted(row.try_get(3).map_err(silent)?),
-        };
         shapes.push(StoreShape {
             store,
             shape_number: unsigned(number),
         });
     }
+    let sequence = after.map_or(0, |held| i64::try_from(held.sequence).unwrap_or(i64::MAX));
+    let generation = after.map(|held| i32::try_from(held.generation).unwrap_or(i32::MAX));
     let (item, account) = match &asked.alone {
         None => (None, None),
         Some(Alone::Item(item)) => (Some(item), None),
@@ -306,13 +339,8 @@ fn read_in(
                     changed_at, items, together
                FROM ownership_map_items($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
-                (&i64::try_from(asked.after).unwrap_or(i64::MAX), Type::INT8),
-                (
-                    &asked
-                        .generation
-                        .map(|held| i32::try_from(held).unwrap_or(i32::MAX)),
-                    Type::INT4,
-                ),
+                (&sequence, Type::INT8),
+                (&generation, Type::INT4),
                 (&asked.stores, Type::TEXT_ARRAY),
                 (&asked.datasets, Type::TEXT_ARRAY),
                 (&item, Type::TEXT),
@@ -325,7 +353,7 @@ fn read_in(
             ],
         )
         .map_err(silent)?;
-    Ok((shapes, newest, rows))
+    Ok((shapes, rows))
 }
 
 /// The entries one answer holds, and how far it is complete: `watermark`
@@ -409,27 +437,20 @@ fn counted(value: i32) -> u32 {
     u32::try_from(value).unwrap_or_default()
 }
 
-/// Where the record stands: where the tail starts.
-fn newest(client: &mut postgres::Client) -> Result<Newest, String> {
+/// Where the record stands, whatever control database it is on: where the
+/// tail starts.
+fn newest(client: &mut postgres::Client) -> Result<Position, String> {
     client
-        .query_one(
-            "SELECT watermark, generation FROM ownership_map_shapes(ARRAY[$1])",
-            &[&BOOK],
-        )
-        .and_then(|row| {
-            Ok(Newest {
-                sequence: unsigned(row.try_get(0)?),
-                generation: counted(row.try_get(1)?),
-            })
-        })
+        .query_one(POSITION, &[])
+        .and_then(|row| position(&row))
+        .map(|(_, position)| position)
         .map_err(|failed| said(&failed))
 }
 
 /// The tail of the owner map: each entry a committed change touched, told
 /// once, in the record's order. It starts at the record's newest change; an
-/// asker that wants what came before, or missed one, reads. The generation is
-/// kept beside the position, so a record that went back is told from the
-/// first, one that has caught up to the position too.
+/// asker that wants what came before, or missed one, reads. A record that went
+/// back is told from the first, since what the tail keeps is a [`Position`].
 pub struct Tail;
 
 impl Tail {
@@ -465,7 +486,7 @@ impl Tail {
         url: &str,
         stores: &[String],
         tell: &impl Fn(&OwnerMapEntry) -> Result<(), String>,
-        held: &mut Option<Newest>,
+        held: &mut Option<Position>,
     ) -> Result<(), String> {
         use postgres::fallible_iterator::FallibleIterator;
         let config = crate::database_config(url).map_err(|e| e.to_string())?;
@@ -474,14 +495,12 @@ impl Tail {
         client
             .batch_execute(&format!("LISTEN {CHANGES_CHANNEL}"))
             .map_err(|e| e.to_string())?;
-        let from = match *held {
-            Some(from) => from,
+        let mut after = match *held {
+            Some(after) => after,
             None => newest(&mut client)?,
         };
-        *held = Some(from);
-        let mut asked = Asked {
-            after: from.sequence,
-            generation: Some(from.generation),
+        *held = Some(after);
+        let asked = Asked {
             stores: stores.to_vec(),
             // Told one by one: no answer's size bounds a page of it.
             bytes_most: usize::MAX,
@@ -491,16 +510,12 @@ impl Tail {
             // Read before the first wait, for what committed while no
             // connection listened, and after each one.
             loop {
-                let page = read(&mut client, &asked).map_err(|e| e.to_string())?;
+                let page = read(&mut client, Some(after), &asked).map_err(|e| e.to_string())?;
                 for entry in &page.entries {
                     tell(entry)?;
                 }
-                asked.after = page.position;
-                asked.generation = Some(page.generation);
-                *held = Some(Newest {
-                    sequence: page.position,
-                    generation: page.generation,
-                });
+                after = page.position;
+                *held = Some(after);
                 if page.entries.is_empty() {
                     break;
                 }

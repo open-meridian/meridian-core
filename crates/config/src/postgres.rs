@@ -11,7 +11,7 @@
 //! concurrent pair cannot both pass the check. Permissions change rarely, and
 //! a queue of two is a small price for never having no administrator.
 
-use meridian_changes::owner_map::{read_as, Asked, Deadline, NotRead, Page};
+use meridian_changes::owner_map::{read_as, Asked, Deadline, NotRead, Page, Position};
 use meridian_changes::seat::silent;
 use meridian_changes::transaction;
 use r2d2_postgres::PostgresConnectionManager;
@@ -1416,6 +1416,7 @@ impl Store for PostgresStore {
     fn owner_map(
         &self,
         whose: crate::owner_map::Whose<'_>,
+        after: Option<Position>,
         within: std::time::Duration,
         asks: &dyn Fn(&Snapshot) -> std::result::Result<Asked, String>,
     ) -> std::result::Result<Page, String> {
@@ -1424,7 +1425,7 @@ impl Store for PostgresStore {
             .pool
             .get_timeout(within)
             .map_err(|failed| unread(NotRead::Silent(silent(&failed.to_string()))))?;
-        read_as(&mut conn, by, unread, |tx| {
+        read_as(&mut conn, by, after, unread, |tx| {
             asks(&whose.configuration(tx, by).map_err(unread)?)
         })
     }

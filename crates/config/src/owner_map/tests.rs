@@ -100,13 +100,9 @@ fn a_sidecar_is_refused_a_dataset_it_is_not_entitled_to() {
 #[test]
 fn a_listing_is_asked_for_its_senders_stores_and_datasets_alone() {
     let store = deployment();
-    let listing = ReadOwnerMapRequest {
-        after_map_position: 7,
-        ..Default::default()
-    };
+    let listing = ReadOwnerMapRequest::default();
     let held = |who| {
         let asked = put(&store, who, &listing).unwrap();
-        assert_eq!(asked.after, 7);
         (asked.stores, asked.datasets.unwrap())
     };
     let named = |names: &[&str]| {

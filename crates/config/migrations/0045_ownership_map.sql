@@ -1,12 +1,25 @@
 -- The owner map's read (M5 5.1, 4.3; M2 2.3; v32 item 3, B2 part 3): what the
 -- conductor answers an asker with no login to this database, from the record
--- as it stands. Two functions and a notification; no table and no column.
+-- as it stands. Functions, an index and a notification; no table and no
+-- column.
 --
+-- - `ownership_change_shown(what)`: whether an answer of the map can show a
+--   change of this kind: an item's, a seat's, a shape's or the generation's.
+--   Never an account's placement or a shard's, which no listing holds, nor a
+--   seed passed. The one predicate of the position, its index and the
+--   notification, so that what moves the one is what the others see. Not
+--   SECURITY DEFINER and no search path set, since either keeps the planner
+--   from reading through it to the index; it names nothing but built-ins.
+-- - `ownership_map_position()`: where the record stands, the sequence of its
+--   newest change shown and its generation, and 0044's
+--   `ownership_identity_answered()`: a control database whose timeline the
+--   generation was not raised for may lack its last mints (M2 6.4), so its
+--   tokens are answered to nobody. A position is the two together: a record
+--   that went back and has caught up is told from the one that answered
+--   before only by its generation.
 -- - `ownership_map_shapes(stores)`: each store named, its shape number, none
 --   where the record holds no shape for it or its seed has not passed (M2
 --   2.5): a store whose items are not all here yet has no map to answer.
---   With the feed's watermark and the record's generation, the position an
---   answer is complete to.
 -- - `ownership_map_items(after, after_generation, stores, datasets, item,
 --   account, most, read_most)`: the items of the stores named that changed
 --   after the sequence `after`, each with its owner, its state, the move's
@@ -22,16 +35,13 @@
 --   together, whatever `most` says. `read_most` bounds what is read of them:
 --   the caller, which answers in bytes, gives more than its bytes can hold.
 --
---   Asked after the feed's newest change, it reads that one row alone: an
---   asker that reads on a timer costs the record next to nothing while
---   nothing changes. Asked after a sequence the feed has not reached, or
---   one answered in another generation, it answers from the first: the
---   asker was answered by a record that has since gone back (a restore, a
---   failover that lost its last changes), and its position says nothing of
---   this one. The sequence alone does not show it once the record has
---   caught up: the raise takes the number of the first change lost. The
---   generation always does, since no record is read again before its raise.
---   `after_generation` null is an asker that cannot say it.
+--   A position is good only on the record that answered it. One of another
+--   generation, or of none named, is answered from the first: the record
+--   may have gone back since (a restore, a failover that lost its last
+--   changes), and the raise that follows takes the number of the first
+--   change lost, so the sequence alone does not show it. So is a sequence
+--   above the record's newest, which is all that shows a raise that was
+--   itself lost and minted again.
 --
 --   `datasets` narrows the lake's items to those of the datasets named; none
 --   given is every one. `item` and `account` each look one entry up alone.
@@ -39,38 +49,57 @@
 --   lists an account or answers its row (M5 5.1).
 --   Its two lists are materialised, so each item's and each seat's newest
 --   change is looked up once, not once for each place that names it.
--- - A notification on `ownership_changes` when a change commits that a map
---   entry can show, as each store's own change log has: not an account's
---   placement, which happens per account, nor a shard's.
+-- - A notification on `ownership_changes` when a change shown commits, as
+--   each store's own change log has.
 --
--- A read calls both in one repeatable-read transaction, so the entries, the
--- shapes and the watermark are of one snapshot, and asks 0044's
--- `ownership_identity_answered()` in it: a control database whose timeline
--- the generation was not raised for may lack its last mints (M2 6.4), so its
--- tokens are answered to nobody.
+-- A read calls them in one repeatable-read transaction, so the entries, the
+-- shapes and the position are of one snapshot.
 --
 -- Same rules as 0039's and 0041's: SECURITY DEFINER, search path pinned to
--- this schema with pg_temp last, REVOKE FROM PUBLIC. A configuration
--- migration, inside the rollback interim Q70 rules: additive, and nothing an
--- older release reads.
+-- this schema with pg_temp last, REVOKE FROM PUBLIC; `ownership_change_shown`
+-- is only revoked, as said. A configuration migration, inside the rollback
+-- interim Q70 rules: additive, and nothing an older release reads.
+
+CREATE FUNCTION ownership_change_shown(what text)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+AS $body$
+    SELECT split_part(what, ':', 1) IN ('assignment', 'seat', 'shape', 'generation')
+$body$;
+
+-- The record's newest change shown, read from its end: without it, every
+-- account placed since is walked over.
+CREATE INDEX ownership_change_by_shown ON ownership_change (sequence)
+    WHERE ownership_change_shown(what);
 
 DO $do$
 BEGIN
     EXECUTE
+        'CREATE FUNCTION ownership_map_position()
+         RETURNS TABLE (answered boolean, sequence bigint, generation integer)
+         LANGUAGE sql
+         STABLE
+         SECURITY DEFINER
+         SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
+         AS ' || quote_literal($body$
+    SELECT ownership_identity_answered(),
+           coalesce((SELECT max(c.sequence) FROM ownership_change c
+                      WHERE ownership_change_shown(c.what)), 0),
+           g.generation
+      FROM ownership_generation g
+$body$);
+    EXECUTE
         'CREATE FUNCTION ownership_map_shapes(stores text[])
-         RETURNS TABLE (store text, shape_number bigint, watermark bigint,
-                        generation integer)
+         RETURNS TABLE (store text, shape_number bigint)
          LANGUAGE sql
          STABLE
          SECURITY DEFINER
          SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
          AS ' || quote_literal($body$
     SELECT asked.store,
-           CASE WHEN s.seed_passed IS NOT NULL THEN s.shape_number END,
-           h.last_sequence, g.generation
-      FROM ownership_change_head h
-     CROSS JOIN ownership_generation g
-     CROSS JOIN unnest($1) AS asked(store)
+           CASE WHEN s.seed_passed IS NOT NULL THEN s.shape_number END
+      FROM unnest($1) AS asked(store)
       LEFT JOIN ownership_shape s ON s.store = asked.store
      ORDER BY asked.store
 $body$);
@@ -88,11 +117,10 @@ $body$);
          SET search_path = ' || quote_ident(current_schema()) || ', pg_temp
          AS ' || quote_literal($body$
     WITH asked AS (
-        SELECT CASE WHEN $1 > h.last_sequence OR $2 <> g.generation THEN 0
+        SELECT CASE WHEN $2 IS DISTINCT FROM p.generation OR $1 > p.sequence THEN 0
                     ELSE $1 END AS after,
-               h.last_sequence AS newest
-          FROM ownership_change_head h
-         CROSS JOIN ownership_generation g
+               p.sequence AS newest
+          FROM ownership_map_position() p
     ), raised AS (
         SELECT max(c.sequence) AS at FROM ownership_change c WHERE c.what = 'generation'
     ), seats AS MATERIALIZED (
@@ -150,6 +178,8 @@ $body$);
 END
 $do$;
 
+REVOKE ALL ON FUNCTION ownership_change_shown(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ownership_map_position() FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_map_shapes(text[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ownership_map_items(bigint, integer, text[], text[], text, text, integer,
                                            integer) FROM PUBLIC;
@@ -157,5 +187,5 @@ REVOKE ALL ON FUNCTION ownership_change_told() FROM PUBLIC;
 
 CREATE TRIGGER ownership_change_told AFTER INSERT ON ownership_change
     FOR EACH ROW
-    WHEN (NEW.what NOT LIKE 'account:%' AND NEW.what NOT LIKE 'shard:%')
+    WHEN (ownership_change_shown(NEW.what))
     EXECUTE FUNCTION ownership_change_told();

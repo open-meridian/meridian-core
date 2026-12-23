@@ -11,8 +11,8 @@
 //!
 //! What an asker may see and the map are read on one connection, in one
 //! snapshot. What the pool and the database take is held to
-//! [`ANSWERS_WITHIN`], a database that has gone silent is not. A position is of the scope
-//! it was answered in: what a dataset or a role gained since adds is before
+//! [`ANSWERS_WITHIN`], a database that has gone silent is not. A position is
+//! of the scope it was answered in: what a dataset or a role gained since adds is before
 //! it, and is learned by a read from 0.
 
 use std::collections::BTreeSet;
@@ -226,13 +226,6 @@ fn asked(
         None
     };
     Ok(Asked {
-        // An entry looked up alone is answered whenever it last changed.
-        after: if alone.is_some() {
-            0
-        } else {
-            request.after_map_position
-        },
-        generation: None,
         stores: if store.is_empty() {
             scope.stores.iter().map(|store| store.to_string()).collect()
         } else {
@@ -245,7 +238,7 @@ fn asked(
 }
 
 /// The answer to `request` from `sender`, inside `payload_most` bytes.
-// INTERIM(v32): a position says neither the generation nor the scope it was answered in, so an asker reads again from 0 where either may have changed, until bundle 32.1's cursor carries both
+// INTERIM(v32): a request can't name the generation its position was answered in, so every listing is answered from the first and a map past one page can't be listed, until bundle 32.1's fields
 pub fn answered(
     store: &dyn Store,
     sender: &Verified,
@@ -263,13 +256,12 @@ pub fn answered(
         entries,
         position,
         shapes,
-        ..
-    } = store.owner_map(whose, ANSWERS_WITHIN, &|configuration| {
+    } = store.owner_map(whose, None, ANSWERS_WITHIN, &|configuration| {
         asked(request, scope(configuration, sender)?, payload_most)
     })?;
     Ok(ReadOwnerMapReply {
         entries,
-        map_position: position,
+        map_position: position.sequence,
         shapes,
     })
 }
