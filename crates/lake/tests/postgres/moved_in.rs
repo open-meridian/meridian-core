@@ -502,6 +502,77 @@ fn a_ranges_rows_say_the_token_their_head_was_admitted_under_never_their_writers
     );
 }
 
+/// PR CI 51223450425 (failover ha part 2, rebalance: "this writer's
+/// generation 2 epoch 16, the partition's generation 2 epoch 26"; M2 3.2, a
+/// seat's epoch is raised by the member taking it; DL 2026-12-22, the seat
+/// seed and a held seat): a migrate's seed run beside a seated writer --
+/// every `helm upgrade` runs one -- leaves that writer's seat as it took
+/// it, though a range moved into its group stands above the seat. The
+/// range is moved away and back, and the writer learns the new token from
+/// the record and writes it: nothing says a newer writer holds it. Before,
+/// the seed raised the seat's epoch to the moved-in range's under its
+/// holder, the learn found a seat that was no longer the one this member
+/// took and learnt nothing, and the write was refused as fenced: the
+/// writer stepped down.
+#[test]
+fn a_range_moved_in_again_after_a_migrates_seed_is_written_by_its_seated_writer_never_fenced() {
+    let (_url, zero, one) = two_groups("lake-seed-held");
+    let dataset = written_by(&zero, 0, "seedheld");
+    zero.pin_owners().unwrap();
+    let record = record_of("lake_seed_held_record", &dataset, 2, (0, 0));
+    seated(&one, &record, 1, "lake-1");
+    let seat = seated(&zero, &record, 0, "lake-0");
+    let mover = mover(&zero, &record, seat);
+    let moved = |to: u32| {
+        let ended = mover
+            .run(&dataset, to, &Asked::default())
+            .expect("the move ran");
+        assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    };
+    let write = |store: &PostgresStore, n: i64| {
+        store.read_owners().unwrap();
+        store.record(
+            &dataset,
+            vec![trade(&dataset, &format!("w{n}"), "BTC-USD", 10 + n)],
+            1_000 + n,
+        )
+    };
+    let seat_of = |group: u32| Seat {
+        store: "lake".into(),
+        writer_group: group,
+        writer_groups: 2,
+    };
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    moved(1);
+    write(&one, 1).expect("group 1's writer writes the range moved into its group");
+    let took = meridian_changes::seat::now(&mut client, &seat_of(1)).unwrap();
+    let above = now(&record, &dataset).token.epoch;
+    assert!(above > took.epoch, "the range stands above the seat");
+    // The migrate's seat seed, as `meridian_member::record` runs it.
+    let seeds = one.seed_epochs(2).unwrap();
+    assert!(
+        seeds.contains(&(1, above as i64)),
+        "the seed is given the moved-in range's epoch for group 1: {seeds:?}"
+    );
+    for (group, epoch) in seeds {
+        meridian_changes::seat::seed(&mut client, &seat_of(group), epoch).unwrap();
+    }
+    moved(0);
+    write(&zero, 2).expect("group 0's writer writes the range moved home");
+    moved(1);
+    write(&one, 3).expect("group 1's writer writes the range moved in again, after the seed");
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "a writer was told a newer writer holds the range"
+    );
+    let after = meridian_changes::seat::now(&mut client, &seat_of(1)).unwrap();
+    assert_eq!(
+        (after.holder, after.generation, after.epoch),
+        (took.holder, took.generation, took.epoch),
+        "the seat is as its holder took it"
+    );
+}
+
 /// M2 7.1 I1, the tail: what a batch's answer says its range's rows were
 /// committed under is what its rows say in the store -- carried out of the
 /// commit, for its changes to be told under -- where the range is held
