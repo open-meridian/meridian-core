@@ -1,9 +1,351 @@
-//! A writer's look at the database's timeline (M2 4.6): what its tests make
-//! it know its database by.
+//! A writer's look at the database's timeline, and what its start adopts
+//! (M2 4.6): its token is good in a database only on the identity it was
+//! made good on. The group's own row ([`own_row`]) keeps the two together,
+//! as the raise wrote them, and the writer holds the same pair
+//! ([`meridian_changes::Fence::pair`]). No range's head says either. Every
+//! group looks, and takes again, for itself.
 
 use super::*;
+use meridian_changes::groups::Groups;
+use meridian_changes::timeline::{
+    good_here, look, Look, NotGood, Timeline, DATABASE_TIMELINE, IDENTITY, NOT_GOOD_HERE,
+    NOT_RETAKEN,
+};
+use meridian_changes::token::Token;
+use meridian_changes::TookOver;
+
+type Raised = std::result::Result<(Token, String), postgres::Error>;
+/// Each plugin shard as the database numbering the takes holds it
+/// ([`PostgresStore::numbered_shards`]).
+pub(super) type Numbered = BTreeMap<(String, u32), meridian_changes::shard_fence::Held>;
+
+/// Where `groups`' group keeps its own row in database `here`: none is the
+/// `control` head, some that row of `lake_writer_group`. Group 0's is the
+/// control head in database 0, and wherever there is one group. In a
+/// database past the first the group that leads it raises that head to its
+/// own token (`leads_database`), so group 0's there is `lake_writer_group`
+/// row 0: a row two groups write says neither's token.
+pub(super) fn own_row(groups: Groups, here: u32) -> Option<i32> {
+    let control = groups.holds_control() && (here == 0 || !groups.several());
+    (!control).then_some(groups.mine() as i32)
+}
+
+/// A writer group's own row: its token, and the identity it was raised on,
+/// empty where the raise that wrote it kept none.
+pub(super) struct GroupRow {
+    pub token: Token,
+    pub good_on: String,
+}
+
+/// The database's identity now, and `groups`' group's own row in it, none
+/// where it has none, read by one statement with no lock.
+pub(super) fn group_row(
+    client: &mut impl GenericClient,
+    groups: Groups,
+    here: u32,
+) -> std::result::Result<(String, Option<GroupRow>), postgres::Error> {
+    let own = match own_row(groups, here) {
+        None => {
+            "SELECT generation, epoch, database_identity FROM lake_change_head
+              WHERE $1::integer IS NULL AND partition = 'control'"
+        }
+        Some(_) => {
+            "SELECT generation, epoch, database_identity FROM lake_writer_group
+              WHERE writer_group = $1::integer"
+        }
+    };
+    let row = client.query_one(
+        &format!(
+            "SELECT now.identity, own.generation, own.epoch, own.database_identity
+               FROM (SELECT {IDENTITY} AS identity) AS now LEFT JOIN ({own}) AS own ON true"
+        ),
+        &[&own_row(groups, here)],
+    )?;
+    let own = row
+        .get::<_, Option<i32>>(1)
+        .zip(row.get::<_, Option<i64>>(2))
+        .map(|(generation, epoch)| GroupRow {
+            token: meridian_changes::captured::stored(generation, epoch),
+            good_on: row.get(3),
+        });
+    Ok((row.get(0), own))
+}
+
+/// The identity `groups`' own row now keeps in `tx`, beside the token the
+/// raise in `tx` has just set it to: the server's. Every group's row, at
+/// one group, as their tokens are.
+pub(super) fn keep_identity(
+    tx: &mut Transaction<'_>,
+    groups: Groups,
+    here: u32,
+) -> std::result::Result<String, postgres::Error> {
+    if !groups.several() {
+        tx.execute(
+            &format!("UPDATE lake_writer_group SET database_identity = {IDENTITY}"),
+            &[],
+        )?;
+    }
+    let kept = match own_row(groups, here) {
+        None => tx.query_one(
+            &format!(
+                "UPDATE lake_change_head SET database_identity = {IDENTITY}
+                  WHERE partition = 'control' RETURNING database_identity"
+            ),
+            &[],
+        ),
+        Some(group) => tx.query_one(
+            &format!(
+                "UPDATE lake_writer_group SET database_identity = {IDENTITY}
+                  WHERE writer_group = $1 RETURNING database_identity"
+            ),
+            &[&group],
+        ),
+    }?;
+    Ok(kept.get(0))
+}
 
 impl PostgresStore {
+    /// Whether what this writer presents was made good on `now`, the
+    /// identity the statement that locked the head answered (M2 3.3).
+    /// Refused to be asked again otherwise, nothing written, and the next
+    /// connection looks; on an older timeline than the one held, `tx`'s
+    /// connection is dropped, and nothing is brought forward.
+    pub(super) fn good_here(
+        &self,
+        tx: &mut Transaction<'_>,
+        good_on: Option<&str>,
+        now: &str,
+    ) -> Result<()> {
+        match good_here(good_on, now) {
+            Ok(()) => return Ok(()),
+            Err(NotGood::Older) => meridian_changes::timeline::discard(tx),
+            Err(NotGood::Look) => self.watch.unsettled(),
+        }
+        Err(StoreError::Unavailable(NOT_GOOD_HERE.into()))
+    }
+
+    /// The raise a takeover and a look both make in `tx`: this writer's
+    /// group's heads and own row ([`raise`]), then the control head of a
+    /// database its group leads, and, on a new timeline, the shard rows it
+    /// lacks. Answers the token, and the identity it is good on.
+    pub(super) fn raise_here(
+        &self,
+        tx: &mut Transaction<'_>,
+        by: &TookOver,
+        numbered: &Numbered,
+    ) -> Raised {
+        let (token, identity) = raise(tx, by, self.groups, self.retakes_as, self.database)?;
+        // A group past the first leading its database writes that
+        // database's control partition under its own epoch: raised with its
+        // own row, never down, so its deposed leader is fenced there at
+        // once (step 3d; the review's M1; R3).
+        if self.leads_database && !self.groups.holds_control() {
+            tx.execute(
+                "UPDATE lake_change_head SET epoch = $1, generation = $2
+                  WHERE partition = 'control' AND (generation, epoch) < ($2, $1)",
+                &[
+                    &(token.epoch as i64),
+                    &i32::try_from(token.generation).unwrap_or(i32::MAX),
+                ],
+            )?;
+        }
+        // Every plugin shard this database holds no row of made from
+        // database 0's, in the raise's transaction (review c5a H1, L1). A
+        // row it holds is never raised: every raise commits on the
+        // synchronous standby (c5a2 N1), so one below database 0's is a
+        // take still being raised, and an honest write's replay before that
+        // take's raise passes (c5a3 H1).
+        if by.why == DATABASE_TIMELINE {
+            let made = meridian_changes::shard_fence::seat(
+                tx,
+                meridian_changes::shard_fence::LAKE,
+                numbered,
+            )?;
+            if made > 0 {
+                tracing::warn!(
+                    made,
+                    "plugin shards' fence rows this database lacked made from database 0's on the new timeline"
+                );
+            }
+        }
+        Ok((token, identity))
+    }
+
+    /// What [`Self::raise_here`] makes shard rows from, read before its
+    /// transaction: none is held across another database's answer.
+    pub(super) fn numbered_for(&self, by: &TookOver) -> Result<Numbered> {
+        if by.why == DATABASE_TIMELINE {
+            self.numbered_shards()
+        } else {
+            Ok(Numbered::new())
+        }
+    }
+
+    /// Follow the database's timeline on `conn` for this writer (M2 4.6):
+    /// the pair it holds compared with its group's row, one look at a time.
+    /// Nothing where it writes under no token.
+    pub(super) fn follow_on(&self, conn: &mut Connection) -> Result<Timeline> {
+        let _alone = self.watch.alone();
+        let (mine, held) = self.fence.pair();
+        if mine.epoch == 0 {
+            return Ok(Timeline::Same);
+        }
+        let retake = meridian_changes::seat::retake_of(self.retakes_as);
+        let decide = |now: &str, row: Option<GroupRow>, seated: bool| {
+            look(mine, held.as_deref(), now, row.map(|row| row.token), seated)
+        };
+        let (now, row) = group_row(&mut **conn, self.groups, self.database).map_err(unavailable)?;
+        let by = match decide(&now, row, retake.is_some()) {
+            Look::Same | Look::InRecovery => {
+                self.watch.settled(&now);
+                return Ok(Timeline::Same);
+            }
+            Look::Older => {
+                meridian_changes::timeline::discard(&mut **conn);
+                return Err(StoreError::Unavailable(
+                    "the connection reached an older timeline than the one this writer holds: \
+                     ask again"
+                        .into(),
+                ));
+            }
+            Look::NotMine(above) => {
+                self.watch.settled(&now);
+                return Ok(Timeline::NotMine(above.epoch));
+            }
+            // Its take, not raised here yet: raised now, nothing taken
+            // again. With what the writer learnt since of the ranges there.
+            Look::Raise => {
+                self.learn_above(conn)?;
+                self.fence.awaiting(self.groups.mine())
+            }
+            // The seat taken again through the record under a fresh epoch,
+            // with no lock and no transaction held across its call. Not
+            // taken again: nothing raised, nothing settled. Taken again, no
+            // commit passes here until the raise below commits.
+            Look::Retake => {
+                let mut by = by_this_member(DATABASE_TIMELINE);
+                if let Some(retake) = &retake {
+                    match retake(&by, mine.epoch) {
+                        Ok(taken) => {
+                            by.token = Some(taken.token);
+                            by.items = taken.items;
+                        }
+                        Err(why) => {
+                            self.watch.unsettled();
+                            return Ok(Timeline::NotRetaken(why));
+                        }
+                    }
+                    self.fence.hold_taken(&by);
+                }
+                by
+            }
+        };
+        // How the raise ends: another writer's row found above under the
+        // lock, or raised.
+        enum Looked {
+            NotMine(u64),
+            Raised(Token, String),
+        }
+        let first = held.is_none();
+        // A seat taken again for a new timeline whose raise a look before
+        // this one could not commit is that timeline's raise still.
+        let moved = by.why == DATABASE_TIMELINE;
+        let numbered = self.numbered_for(&by)?;
+        transaction::write_ending(
+            conn,
+            unavailable,
+            |tx| {
+                // The lock order's first step (`raise`): every raise here
+                // waits at it, so the group's row stands as read under it.
+                // The record has said whose the seat is, where it was taken
+                // again; where not, another writer may have raised since.
+                if first || retake.is_none() {
+                    tx.execute(
+                        "SELECT 1 FROM lake_change_head WHERE partition = 'control' FOR UPDATE",
+                        &[],
+                    )
+                    .map_err(unavailable)?;
+                    let (now, row) =
+                        group_row(&mut **tx, self.groups, self.database).map_err(unavailable)?;
+                    if let Look::NotMine(above) = decide(&now, row, false) {
+                        return Ok(Looked::NotMine(above.epoch));
+                    }
+                }
+                let (token, identity) = self.raise_here(tx, &by, &numbered).map_err(unavailable)?;
+                Ok(Looked::Raised(token, identity))
+            },
+            |looked, commit| match looked {
+                Looked::NotMine(epoch) => Ok(Timeline::NotMine(epoch)),
+                Looked::Raised(token, identity) => {
+                    // Its own raise is its pair, both parts as the raise
+                    // answered them, before the raise can be read (R9).
+                    self.fence
+                        .adopt_committing_on(token, identity.clone(), || commit.commit())
+                        .map_err(unavailable)?;
+                    self.watch.settled(&identity);
+                    if !moved {
+                        tracing::info!(
+                            epoch = token.epoch,
+                            identity,
+                            "the lake's database had no raise of this writer's: raised under the token it holds"
+                        );
+                        return Ok(Timeline::First);
+                    }
+                    meridian_changes::timeline::count_raised();
+                    tracing::warn!(
+                        epoch = token.epoch,
+                        identity,
+                        "the lake's database is on a new timeline: the epoch is raised, and followers past it reload"
+                    );
+                    Ok(Timeline::Moved(token.epoch))
+                }
+            },
+        )
+    }
+
+    /// Learn, from the record, each open head this group owns here above
+    /// the token held for it (M2 7.1: the refreshed map is the learn): one
+    /// a move opened in this database since the take, before the writer
+    /// raises its other heads here. One that is not this writer's to learn
+    /// stays unlearnt, and refuses the raise as another's.
+    fn learn_above(&self, conn: &mut Connection) -> Result<()> {
+        let heads = conn
+            .query(
+                "SELECT dataset, writer_group, generation, epoch FROM lake_partition
+                  WHERE state = 'open' ORDER BY dataset",
+                &[],
+            )
+            .map_err(unavailable)?;
+        for head in heads.iter().filter(|head| owned_in_row(self.groups, head)) {
+            let range: String = head.get(0);
+            let held = meridian_changes::captured::stored(head.get(2), head.get(3));
+            if held > self.fence.token_of(&range) {
+                self.learn_from_record(&range)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the seat over at a start whose group's row was not made good on
+    /// the identity its database has now (M2 4.6, "a start"): through the
+    /// record where this process's writer holds its seat there.
+    pub(super) fn start_on_a_new_timeline(&self) -> Result<u64> {
+        let mut by = by_this_member(DATABASE_TIMELINE);
+        if let Some(retake) = meridian_changes::seat::retake_of(self.retakes_as) {
+            let taken = retake(&by, 0)
+                .map_err(|why| StoreError::Unavailable(format!("{NOT_RETAKEN}: {why}")))?;
+            by.token = Some(taken.token);
+            by.items = taken.items;
+        }
+        crate::store::Store::take_over(self, &by)
+    }
+
+    /// Hold the record's answer to a take before its raise here (M2 3.3):
+    /// between the two, no commit passes here under the token before it.
+    pub fn hold_taken(&self, by: &TookOver) {
+        self.fence.hold_taken(by);
+    }
+
     /// What this writer knows its database by, made `identity`: what a
     /// failover leaves it holding (tests).
     #[doc(hidden)]
@@ -12,8 +354,4 @@ impl PostgresStore {
         self.watch.settled(identity);
         self.fence.known_by(identity);
     }
-
-    /// Hold the record's answer to a take before its raise here: nothing is
-    /// held yet.
-    pub fn hold_taken(&self, _by: &meridian_changes::TookOver) {}
 }

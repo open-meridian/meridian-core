@@ -137,7 +137,8 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
         .unwrap()
         .retaking_as("lake-seat-test-retake");
     assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
-    assert_eq!(writer.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::Same);
+    writer.known_by("another/00000001");
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -195,7 +196,8 @@ fn a_connection_taken_while_another_re_takes_the_lakes_seat_waits_for_the_re_tak
         .unwrap()
         .retaking_as("lake-seat-test-window");
     assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
-    assert_eq!(writer.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::Same);
+    writer.known_by("another/00000001");
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -390,10 +392,15 @@ fn leading_database_one(urls: &[Scratch], generation: i32, epoch: i64) -> Postgr
     let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     admin
         .execute(
-            "INSERT INTO lake_writer_group (writer_group, epoch, origin, generation)
-             VALUES (1, $1, 'a test', $2)
-             ON CONFLICT (writer_group)
-             DO UPDATE SET epoch = EXCLUDED.epoch, generation = EXCLUDED.generation",
+            &format!(
+                "INSERT INTO lake_writer_group
+                    (writer_group, epoch, origin, generation, database_identity)
+                 VALUES (1, $1, 'a test', $2, {})
+                 ON CONFLICT (writer_group)
+                 DO UPDATE SET epoch = EXCLUDED.epoch, generation = EXCLUDED.generation,
+                               database_identity = EXCLUDED.database_identity",
+                meridian_changes::timeline::IDENTITY
+            ),
             &[&epoch, &generation],
         )
         .unwrap();

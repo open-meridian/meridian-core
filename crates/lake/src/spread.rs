@@ -1633,6 +1633,11 @@ impl Store for Spread {
     }
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
+        // The record's answer, held in every database before any raise: until
+        // each one's raise commits, no commit passes there (M2 3.3).
+        for store in &self.stores {
+            store.hold_taken(by);
+        }
         // One transaction per database, in parallel (M2 4.1 step 2): home;
         // each database the record names for one of the group's items, its
         // items raised there and only there. A take not answered with its
