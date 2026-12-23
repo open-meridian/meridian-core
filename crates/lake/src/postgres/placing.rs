@@ -211,7 +211,7 @@ impl PostgresStore {
     /// writer finds its head held above the token it holds for it (M2 2.3:
     /// a token per item, from the record; 4.2 step 5; 7.1: the refreshed
     /// map is the learn; DL 2026-12-20, ruling A): a range moved into this
-    /// writer's group, its head opened under the switch's token. Three
+    /// writer's group, its head opened under the switch's token. Four
     /// ways:
     ///
     /// - **Learnt** where the row is open naming this writer's group and
@@ -222,7 +222,11 @@ impl PostgresStore {
     ///   never learns its successor's token.
     /// - **Refused** -- nothing learnt, and the head decides as before --
     ///   where the record is not wired, holds no row of it, or its row
-    ///   names another group or database, a move, or a seat taken since.
+    ///   names another group or database, a move, or a seat another holds.
+    /// - **Asked again** where the seat is this same member's at another
+    ///   token than the one it holds: its own later take, made for another
+    ///   of its databases, deposes nobody (4.1 step 4). Never compared, and
+    ///   the look comes forward (4.6).
     /// - **Not read** where the record does not answer: that item's write
     ///   alone is refused, to be asked again, naming the control database
     ///   and the item -- never compared, so never fenced, and its writer
@@ -265,12 +269,17 @@ impl PostgresStore {
         };
         let now = meridian_changes::seat::now(&mut client, &seat)
             .map_err(|failed| unread(silent_where_cancelled(failed)))?;
-        if now.holder.as_deref() == Some(seated.holder.as_str())
-            && (now.generation, now.epoch) == (seated.seat.generation, seated.seat.epoch)
-        {
-            self.fence.learn(item, row.token, row.database);
-            self.groups.assign(item, Some(mine));
+        if now.holder.as_deref() != Some(seated.holder.as_str()) {
+            return Ok(());
         }
+        if (now.generation, now.epoch) != (seated.seat.generation, seated.seat.epoch) {
+            self.watch.unsettled();
+            return Err(StoreError::Unavailable(meridian_changes::seat::held_since(
+                item, &seat, &now,
+            )));
+        }
+        self.fence.learn(item, row.token, row.database);
+        self.groups.assign(item, Some(mine));
         Ok(())
     }
 

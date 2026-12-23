@@ -443,3 +443,97 @@ fn a_re_take_refused_since_another_member_took_the_seat_is_seen_as_fenced() {
         "its member never steps down"
     );
 }
+
+/// A take whose answer was lost, read back as landed, and its seat taken
+/// again by `since` before its items are read: planted on the read-back's
+/// session, by a function of the same name earlier on its search path. How
+/// the member's take again came back.
+fn read_back_with_a_take_since(tag: &str, since: &str) -> meridian_changes::seat::NotTaken {
+    let url = record_at(tag);
+    seeded(&url, "street", 1);
+    let seat = Seat {
+        store: "street".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let mut setup = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let schema: String = setup
+        .query_one("SELECT current_schema()", &[])
+        .unwrap()
+        .get(0);
+    let lost = format!("{schema}_lost");
+    let _dropped = DroppedAfter((*url).to_string(), lost.clone());
+    setup
+        .batch_execute(&format!(
+            "CREATE SCHEMA {lost};
+             CREATE FUNCTION {lost}.ownership_take_seat(store text, writer_group integer,
+                 writer_groups integer, expected_holder text, expected_epoch bigint,
+                 holder text, why text)
+             RETURNS TABLE (generation integer, epoch bigint) LANGUAGE sql AS $$
+                 SELECT NULL::integer, 0::bigint
+             $$;
+             CREATE FUNCTION {lost}.ownership_list_items(s text, g integer)
+             RETURNS TABLE (watermark bigint, seat_epoch bigint, item text,
+                 writer_group integer, database integer, state text, target_group integer,
+                 target_database integer, generation integer, epoch bigint,
+                 closed_sequence bigint) LANGUAGE plpgsql AS $$
+             DECLARE held record;
+             BEGIN
+                 SELECT * INTO held FROM {schema}.ownership_seat_now(s, g);
+                 PERFORM {schema}.ownership_take_seat(s, g, held.writer_groups, held.holder,
+                                                      held.epoch, '{since}', 'since');
+                 RETURN QUERY SELECT * FROM {schema}.ownership_list_items(s, g);
+             END $$;"
+        ))
+        .unwrap();
+    let connect = {
+        let at = url.to_string();
+        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string())
+    };
+    let first = meridian_changes::seat::take(&connect, &seat, "street-0_1", "its start").unwrap();
+    let sessions = std::sync::Arc::new(AtomicU64::new(0));
+    let (opened, landing) = (std::sync::Arc::clone(&sessions), seat.clone());
+    let seats = Seats::through(
+        seat,
+        move || {
+            if opened.fetch_add(1, Ordering::SeqCst) == 1 {
+                // The take whose answer was lost, landed.
+                meridian_changes::seat::take(&connect, &landing, "street-0_1", "landed")
+                    .map_err(|not| not.to_string())?;
+            }
+            let mut client = connect()?;
+            client
+                .batch_execute(&format!("SET search_path = {lost}, {schema}"))
+                .map_err(|e| e.to_string())?;
+            Ok(client)
+        },
+        Look::waiting(),
+    );
+    let refused =
+        as_a_member(|| seats.take_again("street-0_1", "a new database timeline", first.epoch))
+            .expect_err("not the token read back: the seat was taken since");
+    assert_eq!(sessions.load(Ordering::SeqCst), 2, "taken, then read back");
+    refused
+}
+
+/// M2 4.1 step 4, 4.6: only another member's take deposes a writer. A take
+/// again whose answer was lost, and the seat taken since by this same member
+/// for another of its databases, is a failure to be asked again. Before, the
+/// epoch alone was compared, and the seat's own holder stepped down.
+#[test]
+fn a_seat_this_member_took_again_since_its_read_back_is_not_another_members() {
+    let refused = read_back_with_a_take_since("read_back_own", "street-0_1");
+    assert!(!refused.another_took(), "{refused}");
+    assert!(!refused.refused(), "asked again: {refused}");
+    assert!(refused.to_string().contains("ask again"), "{refused}");
+    assert!(!meridian_changes::fenced_seen(), "its holder steps down");
+}
+
+/// The other side of it: taken since by another member, this one is
+/// deposed.
+#[test]
+fn a_seat_another_member_took_since_its_read_back_is_the_others() {
+    let refused = read_back_with_a_take_since("read_back_other", "street-0_2");
+    assert!(refused.another_took(), "{refused}");
+    assert!(meridian_changes::fenced_seen(), "deposed");
+}

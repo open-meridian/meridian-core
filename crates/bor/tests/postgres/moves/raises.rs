@@ -460,3 +460,51 @@ fn a_partition_short_of_its_close_stays_held_once_every_database_is_taken() {
 fn a_partition_short_of_its_close_stays_held_once_its_silent_database_is_raised() {
     short_of_its_close_stays_held("bor-raise-test-short-silent", true);
 }
+
+/// M2 4.1 step 4, 4.6: the seat taken again by this same member for another
+/// of its databases, that take not held here yet, and a partition opened at
+/// its token. The act is refused to be asked again and the look comes
+/// forward, which takes the seat as a raise lost here asks. Before, the head
+/// was compared under the take before, and its own member stepped down.
+#[test]
+fn a_partition_opened_under_this_members_own_later_take_is_no_other_writers() {
+    let component = "bor-raise-test-own";
+    let s = serving("bor_raise_own", component);
+    let seat = |by: &meridian_changes::TookOver| assignment::Mover {
+        holder: by.member.clone(),
+        seat: by.token.expect("a token"),
+    };
+    let seated = Arc::new(std::sync::Mutex::new(seat(&s.first)));
+    let store = PostgresStore::connect(&s.url, 4)
+        .unwrap()
+        .with_groups(Groups::new(1, 2).unwrap())
+        .with_partitions(8)
+        .retaking_as(component);
+    let held = Arc::clone(&seated);
+    store.places_through_record(
+        super::super::placing::opener(&s.record),
+        Arc::new(move || Some(held.lock().unwrap().clone())),
+    );
+    store.take_over(&s.first).expect("raised already");
+    super::super::moved_in::take_of(&s.record, 1, "bor-1");
+    let opened = s.store.open_from_record(&s.moved);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    s.row_lowered();
+    meridian_changes::seat::retake_through(component, {
+        let record = s.record.to_string();
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let by = super::super::moved_in::take_of(&record, 1, "bor-1");
+            *seated.lock().unwrap() = seat(&by);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    let refused = super::super::seats::act_once(&store, &s.account)
+        .expect_err("not under the take before")
+        .to_string();
+    assert!(refused.contains("ask again"), "{refused}");
+    assert!(!meridian_changes::fenced_seen(), "its own member's take");
+    super::super::seats::act_once(&store, &s.account).expect("taken again, and written");
+}

@@ -453,3 +453,56 @@ fn a_range_opened_above_a_take_before_its_raise_is_learnt_and_raised_past() {
     assert_eq!(range_row(&a.urls[1], &partition), was, "as it was opened");
     written(&*a.ones[1], &partition, "after").expect("written");
 }
+
+/// M2 4.1 step 4, 4.6: the seat taken again by this same member for another
+/// of its databases, that take not held here yet, and a range opened at its
+/// token. The write is refused to be asked again and the look comes forward,
+/// which takes the seat as a raise lost here asks. Before, the range was
+/// compared under the take before, and its own member stepped down.
+#[test]
+fn a_range_opened_under_this_members_own_later_take_is_no_other_writers() {
+    let component = "lake-raise-test-own";
+    let (a, record, partition, _) = moved_across_then("lake_raise_own", |_, _, _| {});
+    let record = Arc::new(record);
+    let by = take_items_of(&record, 1, "lake-1");
+    let seat = |by: &meridian_changes::TookOver| assignment::Mover {
+        holder: by.member.clone(),
+        seat: by.token.expect("a token"),
+    };
+    let seated = Arc::new(std::sync::Mutex::new(seat(&by)));
+    let store = PostgresStore::connect(&a.urls[1], 4)
+        .unwrap()
+        .with_groups(Groups::new(1, 2).unwrap())
+        .with_databases(2)
+        .in_database(1)
+        .retaking_as(component);
+    let held = Arc::clone(&seated);
+    store.places_through_record(
+        opener(&record),
+        Arc::new(move || Some(held.lock().unwrap().clone())),
+    );
+    store.take_over(&by).expect("raised at its start");
+    take_items_of(&record, 1, "lake-1");
+    sweep(&a, &record);
+    assert_eq!(range_row(&a.urls[1], &partition).3, "open");
+    session(&a.urls[1])
+        .execute(
+            "UPDATE lake_writer_group SET epoch = epoch - 1 WHERE writer_group = 1",
+            &[],
+        )
+        .unwrap();
+    meridian_changes::seat::retake_through(component, {
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let by = take_items_of(&record, 1, "lake-1");
+            *seated.lock().unwrap() = seat(&by);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    let refused = written(&store, &partition, "between").expect_err("not under the take before");
+    assert!(refused.contains("ask again"), "{refused}");
+    assert!(!meridian_changes::fenced_seen(), "its own member's take");
+    written(&store, &partition, "after").expect("looked at, taken again, and written");
+}

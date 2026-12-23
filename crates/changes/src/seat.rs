@@ -492,8 +492,10 @@ fn taking_on(
     }) {
         Ok((Some(token), _)) => {
             // Its items read back in one snapshot with the seat's epoch:
-            // where the seat has moved on since, another took it, and its
-            // tokens are not this member's (M2 2.3).
+            // where the seat has moved on since, its tokens are not that
+            // take's (M2 2.3). Another took it where another holds it; taken
+            // again by this same member, or not read, it is asked again (4.1
+            // step 4).
             match crate::assignment::list(&mut again, &seat.store, Some(seat.writer_group)) {
                 Ok(listed) if listed.seat_epoch == Some(token.epoch) => {
                     *first = None;
@@ -502,14 +504,33 @@ fn taking_on(
                         items: listed.items,
                     })
                 }
-                Ok(listed) => Err(NotTaken::AnotherTook(format!(
-                    "{REFUSED} not taken: the take's answer was lost ({words}), and the seat read \
-                     back at epoch {token} is at epoch {} now: another took it",
-                    listed
-                        .seat_epoch
-                        .map_or_else(|| "none".to_string(), |epoch| epoch.to_string()),
-                    token = token.epoch,
-                ))),
+                Ok(_) => {
+                    let lost = format!(
+                        "not taken: the take's answer was lost ({words}), and the seat read back \
+                         at epoch {}",
+                        token.epoch
+                    );
+                    match now(&mut again, seat) {
+                        Ok(since) if moved_to_another(&since, &read, holder) => {
+                            Err(NotTaken::AnotherTook(format!(
+                                "{REFUSED} {lost} is at epoch {} now: another took it",
+                                since.epoch
+                            )))
+                        }
+                        since => {
+                            first.get_or_insert(read);
+                            Err(NotTaken::Failed(match since {
+                                Ok(since) => format!(
+                                    "{lost} is at epoch {} now, no other member's: ask again",
+                                    since.epoch
+                                ),
+                                Err(failed) => {
+                                    format!("{lost} has moved on, and is not read since: {failed}")
+                                }
+                            }))
+                        }
+                    }
+                }
                 Err(failed) => Err(NotTaken::Failed(format!(
                     "{words}; not known which items the seat holds: the read-back failed: {failed}"
                 ))),
@@ -530,6 +551,18 @@ fn taking_on(
             )))
         }
     }
+}
+
+/// The words a write of `item` is refused with, to be asked again, where the
+/// record holds `seat` as this same member's at `now`, another token than
+/// the one it took it under: its own take since, not answered or not held
+/// here yet.
+pub fn held_since(item: &str, seat: &Seat, now: &Now) -> String {
+    format!(
+        "{item}'s token is not learnt: the seat {}/{} is this member's at generation {} epoch {}, \
+         a take of its own it does not hold here yet: ask again",
+        seat.store, seat.writer_group, now.generation, now.epoch
+    )
 }
 
 /// The words every take of a seat is refused with while the control

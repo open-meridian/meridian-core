@@ -505,7 +505,10 @@ impl PostgresStore {
 
     /// Whether `row` is open naming this writer's group, whose seat this
     /// member still holds ([`Self::mine_to_learn`]), whatever database it
-    /// names.
+    /// names. Refused, to be asked again, where the seat is this same
+    /// member's at another token than the one it holds: its own later take,
+    /// made for another of its databases, deposes nobody (M2 4.1 step 4).
+    /// Never compared, and the look comes forward (4.6).
     fn my_seats(&self, partition: &str, row: &Assigned) -> Result<bool> {
         if row.moving_to.is_some() || row.writer_group != self.groups.mine() {
             return Ok(false);
@@ -524,8 +527,16 @@ impl PostgresStore {
         let mut client = (placing.open)().map_err(|failed| unlearnt(partition, silent(&failed)))?;
         let now = meridian_changes::seat::now(&mut client, &seat)
             .map_err(|failed| unlearnt(partition, silent_where_cancelled(failed)))?;
-        Ok(now.holder.as_deref() == Some(held.holder.as_str())
-            && (now.generation, now.epoch) == (held.seat.generation, held.seat.epoch))
+        if now.holder.as_deref() != Some(held.holder.as_str()) {
+            return Ok(false);
+        }
+        if (now.generation, now.epoch) != (held.seat.generation, held.seat.epoch) {
+            self.watch.unsettled();
+            return Err(StoreError::Unavailable(meridian_changes::seat::held_since(
+                partition, &seat, &now,
+            )));
+        }
+        Ok(true)
     }
 
     /// `partition` moved into this writer's group, opened here by this
