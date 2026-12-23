@@ -703,8 +703,9 @@ A member set's rollout. With a standby, a new member may start beside the
 writer: it waits as a standby, the writer hands its lease over as it stops,
 and the epoch fences anything it began. With none, the one writer stops
 before the new one starts, wherever the component takes a seat: one started
-beside it would take the seat, and each then restarts the other in turn
-(tools/chart_no_surge.py). The launcher alone takes this only where leased.
+beside it would take the seat, and each would then step down and start again
+in turn (tools/chart_no_surge.py). The launcher alone takes this only where
+leased.
 Takes a dict: component, values.
 */}}
 {{- define "meridian-runtime.memberStrategy" -}}
