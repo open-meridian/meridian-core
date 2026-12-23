@@ -5011,14 +5011,21 @@ def groups_lowering_refused(s, what):
     prove one store's (review c5s, L4) -- and nothing changes: no revision,
     and no store member's pod, epoch, partition's group or place in the
     write-ahead stream moves, through the upgrades and a while after."""
+    lowering_refused(s, what, [((f"{store}.writerGroups=1",), f"{store}.writerGroups is 1")
+                               for store in ("lake", "bor")])
+
+
+def lowering_refused(s, what, asked):
+    """Each upgrade of `asked`, (its settings, what its refusal says), refused
+    by the chart, and nothing changed by any (groups_lowering_refused)."""
     print(f"T: {what}", flush=True)
     before_revision = revision()
     members, rows, partitions = groups_held()
-    for store in ("lake", "bor"):
-        upgraded = upgrade(f"{store}.writerGroups=1")
+    for sets, says in asked:
+        upgraded = upgrade(*sets)
         said = upgraded.stderr.decode(errors="replace")
-        s.check(upgraded.returncode != 0 and f"{store}.writerGroups is 1" in said and "can't lower them yet" in said,
-                f"{what}: {store}.writerGroups lowered alone, the upgrade refused, saying why"
+        s.check(upgraded.returncode != 0 and says in said and "can't lower them yet" in said,
+                f"{what}: an upgrade to {' '.join(sets)} refused, saying why"
                 + (" (it applied)" if upgraded.returncode == 0 else f": {said[-400:]}"))
     time.sleep(30)
     s.check(revision() == before_revision, f"{what}: the release's revision unchanged")
@@ -8701,6 +8708,13 @@ def moves(s, dash):
         an_abort(s, dash, "lake", UNSPLIT, 1, "digest")
     if moved_p0:
         an_abort(s, dash, "bor", "P0", 0, "lag")
+    # With several databases a store's counts are not lowered yet, in either
+    # profile: the chart reads both from the running lake. Asked once the
+    # writers' restarts have settled, which the moves above may have caused.
+    writers_restarts()
+    lowering_refused(s, "rebalance: the lake's counts lowered at two databases", [(
+        ("lake.writerGroups=1", "lake.databases=1"),
+        "lake.writerGroups is 1 and lake.databases 1, but this deployment's lake runs 2 writer groups on 2 databases")])
 
 
 FAILURES = {

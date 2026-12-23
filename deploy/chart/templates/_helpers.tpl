@@ -607,49 +607,78 @@ A count above it is refused. Takes a dict: top, component, values.
 {{- end -}}
 
 {{/*
-A store's writer groups are raised in ha, not lowered yet: an upgrade whose
-<store>.writerGroups
-is below the count the store's writers run at now is refused before
-anything changes, saying why. The book's, in the ha profile, or where the
-running book is ha: its group-0 writer and its standby take a lease
-(MERIDIAN_LEASE_NAME), so ha moved to tolerant and lowered in one upgrade
-is refused too, as the lake's is by its running stream (review c5s, L5).
-The lake's,
-wherever its write-ahead stream is on before or after the upgrade -- the
-ha profile, JetStream at three in tolerant, or a running writer that reads
-the stream (MERIDIAN_LAKE_WRITE_AHEAD), so ha moved to tolerant and lowered
-in one upgrade is refused too. The count, the stream and the lease are
-read live from the store's group-0 writer Deployment (MERIDIAN_WRITER_GROUPS,
-said only with several groups), so it holds for `meridian upgrade-deployment` and
-`helm upgrade` alike. An install, an unchanged count, a raise and a
-lowering with no stream (tolerant) are never refused, nor where nothing can
-be read (`helm template`, a client dry run). Takes a dict: top, component,
-values.
+What a store runs at now, as JSON: its writer groups and its databases, and
+whether its writer reads the lake's write-ahead stream (`streaming`) and
+takes a lease (`leased`), as an ha member does. Read live from its group-0
+writer Deployment (MERIDIAN_WRITER_GROUPS and MERIDIAN_<STORE>_DATABASES,
+each said only above 1; MERIDIAN_LAKE_WRITE_AHEAD; MERIDIAN_LEASE_NAME), so
+it holds for `meridian upgrade-deployment` and `helm upgrade` alike. One
+group on one database where nothing can be read: an install, `helm
+template`, a client dry run. Takes a dict: top, component.
 */}}
-{{- define "meridian-runtime.writerGroupsNotLowered" -}}
-{{- $groups := int (include "meridian-runtime.writerGroups" .) -}}
-{{- $ha := eq (include "meridian-runtime.profile" .top) "ha" -}}
-{{- $streamed := and (eq .component "lake") (gt (int (include "meridian-runtime.jetstreamReplicas" .top)) 0) -}}
+{{- define "meridian-runtime.runningCounts" -}}
 {{- $live := lookup "apps/v1" "Deployment" .top.Release.Namespace (printf "%s-%s" (include "meridian-runtime.fullname" .top) .component) -}}
-{{- $running := 1 -}}
-{{- $streaming := false -}}
-{{- $leased := false -}}
+{{- $databases := printf "MERIDIAN_%s_DATABASES" (upper .component) -}}
+{{- $running := dict "groups" 1 "databases" 1 "streaming" false "leased" false -}}
 {{- range (dig "spec" "template" "spec" "containers" (list) (default (dict) $live)) -}}
 {{- range (.env | default list) -}}
-{{- if eq .name "MERIDIAN_WRITER_GROUPS" -}}{{- $running = int .value -}}{{- end -}}
-{{- if eq .name "MERIDIAN_LAKE_WRITE_AHEAD" -}}{{- $streaming = true -}}{{- end -}}
-{{- if eq .name "MERIDIAN_LEASE_NAME" -}}{{- $leased = true -}}{{- end -}}
+{{- if eq .name "MERIDIAN_WRITER_GROUPS" -}}{{- $_ := set $running "groups" (int .value) -}}{{- end -}}
+{{- if eq .name $databases -}}{{- $_ := set $running "databases" (int .value) -}}{{- end -}}
+{{- if eq .name "MERIDIAN_LAKE_WRITE_AHEAD" -}}{{- $_ := set $running "streaming" true -}}{{- end -}}
+{{- if eq .name "MERIDIAN_LEASE_NAME" -}}{{- $_ := set $running "leased" true -}}{{- end -}}
 {{- end -}}
+{{- end -}}
+{{- toJson $running -}}
+{{- end -}}
+
+{{/*
+Refuses an upgrade that lowers a count a store can't lower yet, before
+anything changes, saying why. A raise and an unchanged count are never
+refused.
+
+- Its writer groups or its databases, in any profile, where it runs more
+  than one database.
+- Its writer groups in ha. The book's in the ha profile, or where the
+  running book is ha (it takes a lease), so ha moved to tolerant and lowered
+  in one upgrade is refused too (review c5s, L5). The lake's wherever its
+  write-ahead stream is on before or after the upgrade: the ha profile,
+  JetStream at three in tolerant, or a running writer that reads the stream.
+
+Takes a dict: component; running (runningCounts); asked, a dict of groups
+and databases; ha and streamed, of what is asked.
+*/}}
+{{- /* INTERIM(v32): lowering a store's writer groups or databases is refused where it runs several databases, since a writer still stopping could go on writing data another group took over; only the chart refuses it, from the running Deployment, so counts lowered by an apply that reads no cluster (helm template, GitOps), by a rollback, or by a first upgrade onto the ownership record applied so, are not refused and silently leave two writers on one item, or a dropped database's items read as empty and its accounts begun again in another, until rows part 6 refuses a lowering while a going group holds data */}}
+{{- define "meridian-runtime.countsNotLowered" -}}
+{{- $store := .component -}}
+{{- $called := ternary "lake" "book" (eq $store "lake") -}}
+{{- $groups := int .asked.groups -}}
+{{- $databases := int .asked.databases -}}
+{{- $running := int .running.groups -}}
+{{- $on := int .running.databases -}}
+{{- if and (gt $on 1) (or (lt $groups $running) (lt $databases $on)) -}}
+{{- fail (printf "%s.writerGroups is %d and %s.databases %d, but this deployment's %s runs %d writer groups on %d databases. With more than one database, this release can raise either count but can't lower them yet: a writer still stopping could go on writing data another group took over, and what a database taken away holds would not be served. Keep %s.writerGroups at %d or more and %s.databases at %d or more. Nothing was changed." $store $groups $store $databases $called $running $on $store $running $store $on) -}}
 {{- end -}}
 {{- if lt $groups $running -}}
-{{- if eq .component "lake" -}}
-{{- if or $ha $streamed $streaming -}}
+{{- if eq $store "lake" -}}
+{{- if or .ha .streamed .running.streaming -}}
 {{- fail (printf "lake.writerGroups is %d, but this deployment's lake runs %d writer groups. In the ha profile, this release can raise the lake's writer groups but can't lower them yet: a group taken away could leave writes it had acknowledged unrecorded. Keep lake.writerGroups at %d or more. Nothing was changed." $groups $running $running) -}}
 {{- end -}}
-{{- else if or $ha $leased -}}
+{{- else if or .ha .running.leased -}}
 {{- fail (printf "bor.writerGroups is %d, but this deployment's book runs %d writer groups. In the ha profile, this release can raise the book's writer groups but can't lower them yet. Keep bor.writerGroups at %d or more. Nothing was changed." $groups $running $running) -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+countsNotLowered of what a store runs now and what this render asks. Takes
+a dict: top, component, values.
+*/}}
+{{- define "meridian-runtime.storeCountsNotLowered" -}}
+{{- $running := include "meridian-runtime.runningCounts" . | fromJson -}}
+{{- $asked := dict "groups" (int (include "meridian-runtime.writerGroups" .)) "databases" (int (include "meridian-runtime.storeDatabases" .)) -}}
+{{- $ha := eq (include "meridian-runtime.profile" .top) "ha" -}}
+{{- $streamed := gt (int (include "meridian-runtime.jetstreamReplicas" .top)) 0 -}}
+{{- include "meridian-runtime.countsNotLowered" (dict "component" .component "running" $running "asked" $asked "ha" $ha "streamed" $streamed) -}}
 {{- end -}}
 
 {{/*

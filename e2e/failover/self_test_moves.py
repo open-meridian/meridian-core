@@ -934,6 +934,7 @@ class Moved:
 
     def __init__(self, also=(), held=True):
         self.asked, self.aborts, self.tools, self.held = [], [], [], held
+        self.lowered = []
         self.said = Checks()
         self.dbs = {None: sqlite3.connect(":memory:"), 1: sqlite3.connect(":memory:")}
         for db in self.dbs.values():
@@ -1022,6 +1023,7 @@ class Moved:
         stood_in = {
             "psql": self.psql, "database_pod": lambda component, d: d or None, "a_move": self.a_move,
             "an_abort": lambda s, dash, store, name, target, cause: self.aborts.append((name, target, cause)),
+            "lowering_refused": lambda s, what, asked: self.lowered.extend(sets for sets, _ in asked),
             "upgrade_kept": self.upgraded, "happens": lambda ready, *_, **__: bool(ready()),
             "run": lambda *_, **__: types.SimpleNamespace(returncode=0), "all_ready": lambda: True,
             "store_databases": lambda store: [(0, None), (1, 1)], "driver_pod": lambda instance: instance,
@@ -1058,6 +1060,7 @@ class TheRebalanceClassMovesAHalfAndADatasetNeverSplit(unittest.TestCase):
                 self.assertEqual([(target, where) for name, target, where in stores.asked if name == "P0"],
                                  [(0, (0, 0)), (1, (0, 1))])
                 self.assertEqual(stores.aborts, [(run.UNSPLIT, 1, "digest"), ("P0", 0, "lag")])
+                self.assertEqual(stores.lowered, [("lake.writerGroups=1", "lake.databases=1")])
 
     def test_a_lake_that_moves_a_half_to_another_database_fails_the_class(self):
         said = Moved(held=False).moves()

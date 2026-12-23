@@ -4069,6 +4069,9 @@ chart-check:
 		|| { echo "chart-check FAILED: the lake's writer group 1 in ha does not take a Lease of its own, check-meridian-runtime-lake-group-1" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set bor.writerGroups=0 >/dev/null 2>&1 \
 		&& { echo "chart-check FAILED: bor.writerGroups=0 rendered; a store has one writer group at least" >&2; exit 1; }; true
+	@# A store's counts lowered (decided 2026-12-23): refused in ha, and with
+	@# several databases in every profile (tools/chart_counts.py).
+	@$(PY) tools/chart_counts.py .chart-scratch $(HELM_TEMPLATE)
 	@# Step 3d, stage B (section 6.3; MERIDIAN_BOR_PARTITIONS ruled
 	@# 2026-11-13): bor.partitions, 1 by default, told to every bor member
 	@# and the migrate Job, which makes the partitions' head rows; 0 and 65
