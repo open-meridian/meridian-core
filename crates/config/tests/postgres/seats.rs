@@ -238,7 +238,7 @@ fn account(id: &str) -> AccountRecord {
 }
 
 /// A takeover handed the record's answer `(generation, epoch)` for `member`.
-fn handed(member: &str, token: (i32, i64)) -> meridian_changes::TookOver {
+pub(super) fn handed(member: &str, token: (i32, i64)) -> meridian_changes::TookOver {
     meridian_changes::TookOver {
         member: member.to_string(),
         token: Some(meridian_changes::token::Token {

@@ -1087,5 +1087,8 @@ mod transaction_async;
 #[path = "postgres/migrate_once.rs"]
 mod migrate_once;
 
+#[path = "postgres/identity.rs"]
+mod identity;
+
 #[path = "postgres/conformance.rs"]
 mod conformance;

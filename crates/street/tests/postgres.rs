@@ -2875,6 +2875,9 @@ fn both_stores_record_a_new_rows_flags_as_false() {
 #[path = "postgres/conformance.rs"]
 mod conformance;
 
+#[path = "postgres/identity.rs"]
+mod identity;
+
 /// 4b-ii: a writer whose seat was not taken again through the record on a
 /// new database timeline (M2 4.6) commits nothing there: the store refuses
 /// until a look re-takes it.

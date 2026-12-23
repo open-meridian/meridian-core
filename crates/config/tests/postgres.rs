@@ -26,7 +26,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A suffix no earlier run used: a process's id repeats in a fresh
 /// container, and the test database keeps every schema a run made.
-/// The clock and the process: two processes read one nanosecond.
+/// The clock and the process both: two processes read one nanosecond.
 fn unique() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -4102,6 +4102,10 @@ mod conformance;
 
 #[path = "postgres/install_jobs.rs"]
 mod install_jobs;
+
+#[path = "postgres/identity.rs"]
+mod identity;
+
 #[path = "postgres/item_tokens.rs"]
 mod item_tokens;
 #[path = "postgres/ownership.rs"]

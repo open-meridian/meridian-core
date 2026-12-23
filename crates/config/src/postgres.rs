@@ -302,6 +302,20 @@ impl PostgresStore {
         &self.watch
     }
 
+    /// What this writer knows its database by, made `identity`: what a
+    /// failover leaves it holding (tests).
+    #[doc(hidden)]
+    pub fn known_by(&self, identity: &str) {
+        let _alone = self.watch.alone();
+        self.watch.settled(identity);
+        self.fence.known_by(identity);
+    }
+
+    /// The record's answer to a take, held before its raise (tests).
+    /// Nothing yet: a take hands the store nothing until its raise commits.
+    #[doc(hidden)]
+    pub fn hold_taken(&self, _by: &meridian_changes::TookOver) {}
+
     /// Follow the database's timeline (contract v30, stage C; the
     /// resilience spec's section 3): on a new one the epoch is raised, as a
     /// takeover raises it, and adopted, the takeover recorded with that
