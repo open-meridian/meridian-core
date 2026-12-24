@@ -47,7 +47,7 @@ use prost::Message as _;
 use crate::lease::{Elector, KubeLeases, Leases, Settings, Standing};
 use crate::{now_ns, var};
 
-mod asked;
+pub(crate) mod asked;
 mod kept;
 mod minding;
 mod refused;

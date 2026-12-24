@@ -22,6 +22,7 @@ pub mod record;
 pub mod resilience;
 pub mod scrub;
 pub mod shards;
+pub mod waited;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -210,6 +211,11 @@ pub const WAIT_AGAIN_AFTER: Duration = Duration::from_secs(2);
 /// enough that somebody reading the log during an upgrade sees it, rarely
 /// enough that a minute's migration is not a page of the same line.
 pub const WAIT_SAY_EVERY: Duration = Duration::from_secs(20);
+
+/// The pause between two tries of a wait in place ([`waited`]).
+pub(crate) async fn again_after() {
+    tokio::time::sleep(WAIT_AGAIN_AFTER).await;
+}
 
 /// Why something a component needs is not there to be used.
 #[derive(Debug)]
@@ -1240,15 +1246,7 @@ pub fn install_budget(component: &str, held: u64) -> Result<(), String> {
 async fn bus_from_env_budgeted(instance_id: &str, write_ahead: bool) -> Result<Arc<Bus>, String> {
     let backend: Arc<dyn Backend> = match var("MERIDIAN_BROKER_URL") {
         Some(url) => {
-            let mut waiting = Waiting::new("the broker");
-            let broker = loop {
-                match NatsBackend::connect(&url).await {
-                    Ok(broker) => break broker,
-                    Err(failed) => waiting.not_yet(&format!("it could not be reached: {failed}")),
-                }
-                tokio::time::sleep(WAIT_AGAIN_AFTER).await;
-            };
-            waiting.over();
+            let broker = waited::reached("the broker", || NatsBackend::connect(&url)).await;
             tracing::info!("connected to the broker");
             Arc::new(broker)
         }
@@ -1268,15 +1266,10 @@ async fn bus_from_env_budgeted(instance_id: &str, write_ahead: bool) -> Result<A
     let Some(url) = var("MERIDIAN_BROKER_URL").filter(|_| write_ahead) else {
         return Ok(Arc::new(bus));
     };
-    let mut waiting = Waiting::new("the lake's write-ahead stream");
-    let stream = loop {
-        match meridian_bus::write_ahead::WriteAhead::connect(&url, Arc::clone(&backend)).await {
-            Ok(stream) => break stream,
-            Err(failed) => waiting.not_yet(&format!("it could not be reached: {failed}")),
-        }
-        tokio::time::sleep(WAIT_AGAIN_AFTER).await;
-    };
-    waiting.over();
+    let stream = waited::reached("the lake's write-ahead stream", || {
+        meridian_bus::write_ahead::WriteAhead::connect(&url, Arc::clone(&backend))
+    })
+    .await;
     tracing::info!("the plugin's lake writes go by the lake's write-ahead stream");
     Ok(Arc::new(
         bus.with_backend(meridian_bus::write_ahead::BACKEND, Arc::new(stream))

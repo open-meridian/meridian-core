@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use meridian_lake::store::StoreError;
 use meridian_lake::PostgresStore;
+use meridian_member::waited::Settled;
 use meridian_member::{
     bus_from_env, clock, now_ns, on_runtime, report_inward_forever, required, shutdown, var,
     wait_for_store, Ready, Wait,
@@ -489,7 +490,31 @@ fn run() -> Result<(), String> {
         // A standby told to stop holds nothing and stops at once; a stop
         // that lands while it takes the lease lets the take finish, then
         // gives the lease up (ruled 2026-11-15).
-        let Some(holding) = member.wait_to_write_unless(&bus, &mut told).await? else {
+        // The write-ahead stream's own connection, where the chart says the
+        // lake writes ahead: made before the Lease is asked for, and waited
+        // for as the bus's first is, so a broker server away for its roll
+        // costs a standby a wait and never a writer its process (run
+        // 51675426015: made once after the take, one server's name gone,
+        // and the lake ended holding its Lease). Made once, the client
+        // library makes it again by itself. A wait at start only: a
+        // connection lost later is no gate on the Lease (M2 4.1.2's
+        // registered limit stands). Not ready meanwhile, and said so.
+        let stream_url = match write_ahead_on() {
+            true => Some(required("MERIDIAN_BROKER_URL")?),
+            false => None,
+        };
+        let mut stopping = told.clone();
+        let stream = stream_url.as_deref().map(|url| {
+            meridian_member::waited::reached_before_lease(
+                "the write-ahead stream's broker",
+                &mut stopping,
+                move || meridian_bus::NatsBackend::client(url),
+            )
+        });
+        let lease = member.wait_to_write_unless(&bus, &mut told);
+        let Some((stream, holding)) =
+            meridian_member::waited::first_then_lease(stream, lease).await?
+        else {
             tracing::info!("stopping");
             return Ok(());
         };
@@ -805,19 +830,53 @@ fn run() -> Result<(), String> {
         // raised to the highest its takes' records name before it serves: a
         // database that lost a raise, or joined later, holds it (review c5a
         // H1, L1).
-        let reseating = Arc::clone(&store);
-        match tokio::task::spawn_blocking(move || reseating.reseat_shards()).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(raised)) => tracing::warn!(
+        // Tried again in place where its database did not answer -- the
+        // store's `Unavailable`, by its type; any other failure ends the
+        // start as before -- its Lease renewed meanwhile, a stop heard.
+        // With a Lease, one lease duration with no attempt through and it
+        // steps down, its Lease given back: a seated writer that cannot
+        // serve holds it no longer than that and one try's own bound: a
+        // connection made within 5 s and each statement answered within
+        // the serving session's 5 s (meridian_changes::serving). With
+        // none, it waits as any start does.
+        let within = holding
+            .took_over()
+            .then(|| meridian_member::member::seen_every_and_within().1);
+        let reseated = tokio::task::block_in_place(|| {
+            meridian_member::waited::settled_unless(
+                "the plugin shards' epochs to be raised to their records'",
+                &told,
+                within,
+                || {
+                    store.reseat_shards().map_err(|failed| match failed {
+                        StoreError::Unavailable(_) => Wait::NotYet(failed.to_string()),
+                        other => Wait::Refused(format!(
+                            "the plugin shards' epochs were not raised to their records': {other}"
+                        )),
+                    })
+                },
+            )
+        })?;
+        match reseated {
+            None => {
+                tracing::info!("stopping");
+                holding.release().await;
+                return Ok(());
+            }
+            Some(Settled::Done(0)) => {}
+            Some(Settled::Done(raised)) => tracing::warn!(
                 raised,
                 "plugin shards' epochs raised to their records' as the lake starts"
             ),
-            Ok(Err(failed)) => {
-                return Err(format!(
-                    "the plugin shards' epochs were not raised to their records': {failed}"
-                ))
+            Some(Settled::OutPast(failed)) => {
+                holding
+                    .stepping_down()
+                    .now(&format!(
+                        "the plugin shards' epochs were not raised to their records' within one \
+                         lease duration: {failed}"
+                    ))
+                    .await
             }
-            Err(failed) => return Err(format!("the plugin shards' raise did not run: {failed}")),
         }
         // Every handler and subscription in place before this returns.
         let lake =
@@ -832,11 +891,7 @@ fn run() -> Result<(), String> {
         // it, each batch recorded with the stream's position, by this
         // member alone while it writes. The chart says so where the broker
         // keeps JetStream; `tolerant` has none.
-        if write_ahead_on() {
-            let url = required("MERIDIAN_BROKER_URL")?;
-            let client = meridian_bus::NatsBackend::client(&url)
-                .await
-                .map_err(|failed| format!("the write-ahead stream's broker: {failed}"))?;
+        if let Some(client) = stream {
             // The broker's largest message, as it says it: the stream
             // holds at least 16 of them.
             let max_payload = u64::try_from(client.server_info().max_payload).unwrap_or(u64::MAX);
