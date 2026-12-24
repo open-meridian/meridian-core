@@ -5,6 +5,7 @@
 
 use super::deposed::once_at;
 use super::*;
+use std::time::Duration;
 
 /// `then` run once by a mover's stop, however often it stops.
 fn once(then: impl FnOnce() + Send + 'static) -> impl Fn() + Send + Sync + 'static {
@@ -126,4 +127,124 @@ fn an_open_another_mover_made_first_leaves_no_hold() {
         let served = zero.item_served(&dataset);
         assert!(served.is_ok(), "{which}: open, and held: {served:?}");
     }
+}
+
+/// A record whose server takes connections and answers nothing.
+fn never_answers() -> (
+    std::net::TcpListener,
+    Arc<meridian_lake::partition_moves::OpenRecord>,
+) {
+    let hangs = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = hangs.local_addr().unwrap().port();
+    let open = move || {
+        postgres::Client::connect(
+            &format!("postgres://meridian@127.0.0.1:{port}/record?sslmode=disable"),
+            postgres::NoTls,
+        )
+        .map_err(|failed| failed.to_string())
+    };
+    (hangs, Arc::new(open))
+}
+
+/// A write to a range opened above its writer's token learns the token from
+/// the record under the dataset's lock: one that never answers refuses it
+/// in time.
+#[test]
+fn a_write_whose_record_never_answers_is_refused_in_time() {
+    let (a, record, partition, _) = moved_across_then("lake-rule-hangs", |_, _, _| ());
+    no_stream(&a);
+    sweep(&a, &record);
+    assert_eq!(range_row(&a.urls[1], &partition).3, "open");
+    let store = Arc::clone(&a.ones[1]);
+    let (hangs, open) = never_answers();
+    store.places_through_record(open, Arc::new(|| None));
+    let (said, wrote) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let row = trade(&partition, "late", "BTC-USD", 31);
+        let _ = said.send(
+            store
+                .record(&partition, vec![row], 4_000)
+                .map(|_| ())
+                .map_err(|failed| failed.to_string()),
+        );
+    });
+    let refused = wrote
+        .recv_timeout(Duration::from_secs(5))
+        .expect("answered in time, its record never answering")
+        .expect_err("written with its record silent");
+    assert!(
+        refused.contains(meridian_changes::seat::CONTROL_SILENT),
+        "{refused}"
+    );
+    drop(hangs);
+}
+
+/// Review of session 10, finding 1: a write to a range short of its last
+/// move's close asks the record once, before its transaction, and is
+/// refused there on that answer: the record is not read under the
+/// dataset's lock.
+#[test]
+fn a_write_to_a_range_short_of_its_close_asks_the_record_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (a, record, partition, closed) = moved_across_then("lake-rule-once", |url, of, whole| {
+        back_at(url, of, whole - 1, "open")
+    });
+    no_stream(&a);
+    let store = &a.ones[1];
+    let (open, asked) = (opener(&record), Arc::new(AtomicUsize::new(0)));
+    let counted = Arc::clone(&asked);
+    store.places_through_record(
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            open()
+        }),
+        Arc::new(|| None),
+    );
+    store
+        .take_over(&take_items_of(&record, 1, "lake-1"))
+        .unwrap();
+    let before = asked.load(Ordering::SeqCst);
+    let row = trade(&partition, "late", "BTC-USD", 31);
+    let words = store
+        .record(&partition, vec![row], 4_000)
+        .expect_err("short of its close")
+        .to_string();
+    both_said(&words, closed, closed - 1);
+    assert_eq!(asked.load(Ordering::SeqCst) - before, 1, "{words}");
+}
+
+/// The same review, finding 5: a range this writer holds as the record had
+/// it, whose row here names another group since, is that group's: retention
+/// over the dataset does not wait for a silent record about it.
+#[test]
+fn a_removal_does_not_ask_about_a_held_range_another_group_owns() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (a, record, partition, _) = moved_across_then("lake-rule-removal", |url, of, whole| {
+        back_at(url, of, whole - 1, "open")
+    });
+    no_stream(&a);
+    let store = &a.ones[1];
+    let (open, silent) = (opener(&record), Arc::new(AtomicBool::new(false)));
+    let now_silent = Arc::clone(&silent);
+    store.places_through_record(
+        Arc::new(move || match now_silent.load(Ordering::SeqCst) {
+            true => Err("no answer".into()),
+            false => open(),
+        }),
+        Arc::new(|| None),
+    );
+    store
+        .take_over(&take_items_of(&record, 1, "lake-1"))
+        .unwrap();
+    assert!(store.item_served(&partition).is_err(), "held");
+    session(&a.urls[1])
+        .execute(
+            "UPDATE lake_partition SET writer_group = 0 WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap();
+    store.read_owners().unwrap();
+    silent.store(true, Ordering::SeqCst);
+    let removed = meridian_lake::Store::remove_before(&**store, &partition, 1, "a test", 5_000);
+    assert!(removed.is_ok(), "{removed:?}");
 }
