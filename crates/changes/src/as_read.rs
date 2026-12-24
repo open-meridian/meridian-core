@@ -152,31 +152,18 @@ impl AsRead {
         })
     }
 
-    /// The token writer group `writer_group`'s seat of this store is held at
-    /// now: for an act on an item another group than its row's writes.
-    pub fn seat_of(&self, writer_group: u32) -> Result<Token, String> {
-        let seat = Seat {
-            writer_group,
-            ..self.seat.clone()
-        };
-        let held = self.asked(move |client, _| seat::now(client, &seat))?;
-        Ok(Token {
-            generation: held.generation,
-            epoch: held.epoch,
-        })
-    }
-
-    /// What `read` reads in the record, in time, on the session kept for the
-    /// acts made on this reading, or on a new one.
-    fn asked<T: Send + 'static>(
-        &self,
-        read: impl Fn(&mut postgres::Client, &Self) -> Result<T, String> + Send + 'static,
-    ) -> Result<T, String> {
+    /// Whether the record still says what this act goes by, or why the act
+    /// is not made: its row or its actor's seat changed, or the record silent.
+    pub fn still(&self) -> Result<(), String> {
         let ask = self.clone();
-        in_time(move || {
+        let (row, held) = in_time(move || {
+            let read = |client: &mut postgres::Client| {
+                let row = assignment::now(client, &ask.item)?;
+                Ok::<_, String>((row, seat::now(client, &ask.seat)?))
+            };
             let kept = ask.session.lock().ok().and_then(|mut kept| kept.take());
             if let Some(mut client) = kept {
-                if let Ok(answer) = read(&mut client, &ask) {
+                if let Ok(answer) = read(&mut client) {
                     if let Ok(mut kept) = ask.session.lock() {
                         *kept = Some(client);
                     }
@@ -184,20 +171,11 @@ impl AsRead {
                 }
             }
             let mut client = (ask.open)().map_err(|failed| silent(&failed))?;
-            let answer = read(&mut client, &ask).map_err(silent_where_cancelled)?;
+            let answer = read(&mut client).map_err(silent_where_cancelled)?;
             if let Ok(mut kept) = ask.session.lock() {
                 *kept = Some(client);
             }
             Ok(answer)
-        })
-    }
-
-    /// Whether the record still says what this act goes by, or why the act
-    /// is not made: its row or its actor's seat changed, or the record silent.
-    pub fn still(&self) -> Result<(), String> {
-        let (row, held) = self.asked(|client, ask| {
-            let row = assignment::now(client, &ask.item)?;
-            Ok((row, seat::now(client, &ask.seat)?))
         })?;
         let item = &self.item.item;
         if row.as_ref() != Some(&self.row) {
