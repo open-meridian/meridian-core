@@ -726,26 +726,41 @@ fn two_lake_databases(
     Vec<Arc<PostgresStore>>,
     meridian_lake::spread::Spread,
 ) {
+    two_lake_databases_as(bound.map(|ms| (1, ms)), None)
+}
+
+/// [`two_lake_databases`], the bound on the sessions of the database
+/// `bounded` names, and each store re-taking as `retakes_as` where given.
+pub(super) fn two_lake_databases_as(
+    bounded: Option<(usize, u32)>,
+    retakes_as: Option<&'static str>,
+) -> (
+    Vec<Scratch>,
+    Vec<Arc<PostgresStore>>,
+    meridian_lake::spread::Spread,
+) {
     clocked();
     let urls = two_databases();
     let stores: Vec<Arc<PostgresStore>> = urls
         .iter()
         .enumerate()
         .map(|(d, url)| {
-            let url = match (d, bound) {
-                (1, Some(ms)) => {
+            let url = match bounded {
+                Some((silent, ms)) if silent == d => {
                     let joined = if url.contains('?') { '&' } else { '?' };
                     format!("{url}{joined}options=-c%20statement_timeout%3D{ms}")
                 }
                 _ => url.to_string(),
             };
-            Arc::new(
-                PostgresStore::connect(&url, 4)
-                    .unwrap()
-                    .with_groups(Groups::one())
-                    .with_databases(2)
-                    .in_database(d as u32),
-            )
+            let store = PostgresStore::connect(&url, 4)
+                .unwrap()
+                .with_groups(Groups::one())
+                .with_databases(2)
+                .in_database(d as u32);
+            Arc::new(match retakes_as {
+                Some(component) => store.retaking_as(component),
+                None => store,
+            })
         })
         .collect();
     let spread = meridian_lake::spread::Spread::new(stores.clone(), Groups::one());
