@@ -480,12 +480,20 @@ async fn sent(
     key: &str,
     subject: &str,
 ) -> Result<meridian_domain::v1::RecordObservationsReply, String> {
-    use prost::Message;
     let write = a_callers_write(dataset, key, subject, 1, 0).envelope;
+    sent_rows(bus, write.payload).await
+}
+
+/// `payload`, a request to record trades, sent to a member itself.
+async fn sent_rows(
+    bus: &meridian_bus::Bus,
+    payload: Vec<u8>,
+) -> Result<meridian_domain::v1::RecordObservationsReply, String> {
+    use prost::Message;
     bus.call_stamped(
         meridian_lake::service::RECORD_TRADES,
         "meridian.v1.RecordTradesRequest",
-        write.payload,
+        payload,
         None,
         Some(Duration::from_secs(20)),
         &meridian_bus::Stamp {
@@ -922,7 +930,7 @@ fn held_in(dataset: &str, database: u32, closed: Option<u64>) -> assignment::Ite
 /// until a person acts -- short of its last move's close here -- is refused
 /// by name, and holds nothing behind it: the next write is recorded (M2 6.2;
 /// the ruling of 2026-12-24). What is passed over is warned of, with its
-/// dataset, its rows and why.
+/// dataset, its rows and why, whether or not the lake would keep it.
 #[test]
 fn a_write_to_a_dataset_held_unserved_elsewhere_holds_no_write_behind_it() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -941,25 +949,28 @@ fn a_write_to_a_dataset_held_unserved_elsewhere_holds_no_write_behind_it() {
             ..meridian_changes::TookOver::unnamed("a test")
         })
         .unwrap();
-    let (_served, mut writer) = streaming(member, &[&near, &far]);
-    let heard = Heard::default();
-    let refused = tracing::subscriber::with_default(heard.clone(), || {
-        writer.take(vec![a_callers_write(&far, "p1", &on_far, 1, 5_000)])
-    })
-    .expect("passed over, its caller refused");
-    let refused = refused[0].1.as_ref().expect_err("held unserved").clone();
-    let warned = heard.0.lock().unwrap().clone();
-    assert!(
-        warned.iter().any(|line| line.contains("passed over")
-            && line.contains(&format!("dataset=\"{far}\""))
-            && line.contains("rows=1")
-            && line.contains("until it is copied again")),
-        "what is passed over is said: {warned:?}"
-    );
-    assert!(
-        refused.contains(&far) && refused.contains("until it is copied again"),
-        "{refused}"
-    );
+    let (served, mut writer) = streaming(member, &[&near, &far]);
+    let passed_over = |writer: &mut meridian_lake::write_ahead::Writer, key, sequence| {
+        let heard = Heard::default();
+        let refused = tracing::subscriber::with_default(heard.clone(), || {
+            writer.take(vec![a_callers_write(&far, key, &on_far, sequence, 5_000)])
+        })
+        .expect("passed over, its caller refused");
+        let refused = refused[0].1.as_ref().expect_err("held unserved").clone();
+        let warned = heard.0.lock().unwrap().clone();
+        assert!(
+            warned.iter().any(|line| line.contains("passed over")
+                && line.contains(&format!("dataset=\"{far}\""))
+                && line.contains("rows=1")
+                && line.contains("until it is copied again")),
+            "what is passed over is said, of {key}: {warned:?}"
+        );
+        assert!(
+            refused.contains(&far) && refused.contains("until it is copied again"),
+            "{refused}"
+        );
+    };
+    passed_over(&mut writer, "p1", 1);
     writer
         .take(vec![a_callers_write(&near, "p2", &on_near, 2, 5_000)])
         .expect("taken")
@@ -969,6 +980,9 @@ fn a_write_to_a_dataset_held_unserved_elsewhere_holds_no_write_behind_it() {
     assert_eq!(writer.next(), 3);
     assert_eq!(versions(&lake.urls[1], &far, "p1"), 0);
     assert_eq!(versions(&lake.urls[0], &near, "p2"), 1);
+    served.configured(&not_kept(&far));
+    passed_over(&mut writer, "p3", 3);
+    assert_eq!(writer.next(), 4);
 }
 
 /// A dataset begun in another database since the writer looked for it: its
@@ -1206,13 +1220,15 @@ fn a_new_key_about_a_record_that_stays_is_written_beside_a_silent_database_holdi
     assert_eq!(versions(&urls[0], &dataset, "h1"), 0, "begun again");
 }
 
-/// The rows of a dataset the lake serves and doesn't keep have no history,
-/// so each sent to a member goes by its own subject alone, and is served with
-/// the aliases unread. From the stream they go as kept ones do, since two
-/// groups can hold different licences for a moment: the batch is refused,
-/// its place not moved, and taken once the aliases are read.
+/// The rows of a dataset the lake serves and doesn't keep go as kept ones
+/// do, since a key can hold an anchor from when it was kept, and two groups
+/// can hold different licences for a moment. With the aliases unread, one
+/// sent to a member is refused, UNAVAILABLE, and a batch of the stream too,
+/// its place not moved; each is served once they are read. The ruling of
+/// 2026-12-24 reversed e17ad295's
+/// `rows_served_and_not_kept_are_served_while_the_aliases_are_unread`.
 #[test]
-fn rows_served_and_not_kept_are_served_while_the_aliases_are_unread() {
+fn rows_served_and_not_kept_are_refused_while_the_aliases_are_unread() {
     use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _on = runtime.enter();
@@ -1247,10 +1263,14 @@ fn rows_served_and_not_kept_are_served_while_the_aliases_are_unread() {
         matches!(held, Err(StoreError::Unavailable(_))) && writer.next() == 1,
         "{held:?}"
     );
+    let refused = direct.expect_err("sent to a member");
+    let at = refused.find("[refusal-status").expect(&refused);
+    let (status, ..) = meridian_bus::read_refusal_status(&refused[at..]).expect(&refused);
+    assert_eq!(status, meridian_bus::RefusalStatus::Unavailable);
     writer.reread().unwrap();
     let taken = writer.take(vec![write]);
-    let direct = direct.expect("sent to a member");
-    assert_eq!(direct.recorded, 1, "{direct:?}");
+    let direct = runtime.block_on(sent(&bus, &dataset, "u1", &high));
+    assert_eq!(direct.expect("sent again").recorded, 1);
     let taken = taken.expect("taken from the stream").remove(0).1;
     assert!(taken.is_ok(), "{taken:?}");
     for key in ["u1", "u2"] {
@@ -1258,22 +1278,33 @@ fn rows_served_and_not_kept_are_served_while_the_aliases_are_unread() {
     }
 }
 
-/// The same, one group writing the dataset's ranges in two databases.
+/// The same, one group writing the dataset's ranges in two databases:
+/// `rows_served_and_not_kept_go_to_their_databases_while_the_aliases_are_unread`
+/// reversed.
 #[test]
-fn rows_served_and_not_kept_go_to_their_databases_while_the_aliases_are_unread() {
+fn rows_served_and_not_kept_are_refused_between_databases_while_the_aliases_are_unread() {
     let (a, high, member) = one_group_in_two_databases("unkept-two");
     let mut silence = postgres::Client::connect(&a.urls[0], postgres::NoTls).unwrap();
-    silence
-        .batch_execute("ALTER TABLE lake_alias RENAME TO lake_alias_away")
-        .unwrap();
-    let rows = vec![
-        trade(&a.dataset, "u1", &a.low, 7_101),
-        trade(&a.dataset, "u2", &high, 7_102),
-    ];
-    let served = member
-        .serve_unkept(&a.dataset, rows, &["reporting-1".to_string()], None, 3_000)
-        .expect("served by their own subjects");
-    assert_eq!(served.rows.len(), 2);
+    let mut renamed = |from: &str, to: &str| {
+        silence
+            .batch_execute(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap()
+    };
+    let serve = || {
+        let rows = vec![
+            trade(&a.dataset, "u1", &a.low, 7_101),
+            trade(&a.dataset, "u2", &high, 7_102),
+        ];
+        member.serve_unkept(&a.dataset, rows, &["reporting-1".to_string()], None, 3_000)
+    };
+    renamed("lake_alias", "lake_alias_away");
+    let refused = serve().map(|served| served.rows.len());
+    renamed("lake_alias_away", "lake_alias");
+    assert!(
+        matches!(refused, Err(StoreError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert_eq!(serve().expect("the aliases read").rows.len(), 2);
 }
 
 /// `dataset` served and not kept.

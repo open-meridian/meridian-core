@@ -292,9 +292,8 @@ impl Spread {
     /// head's, for a range this member's group writes; this member's own
     /// for another group's, which its store hands on. One for every row
     /// where the dataset's ranges are in one database. Refused where its
-    /// rows' ranges are not read ([`crate::service::ranges_of_rows`]);
-    /// those of rows not `kept` need no read.
-    fn write_dbs(&self, dataset: &str, rows: &[Observation], kept: bool) -> Result<Vec<u32>> {
+    /// rows' ranges are not read ([`crate::service::ranges_of_rows`]).
+    fn write_dbs(&self, dataset: &str, rows: &[Observation]) -> Result<Vec<u32>> {
         let mine = self.groups.mine();
         let own = meridian_changes::databases::of_group(mine, self.count());
         let leaves = crate::range::leaves(&self.groups.ranges_of(dataset));
@@ -321,15 +320,12 @@ impl Spread {
         if distinct.len() <= 1 {
             return Ok(vec![distinct.first().copied().unwrap_or(own); rows.len()]);
         }
-        let ranges = if kept {
+        Ok(
             crate::service::ranges_of_rows(self.groups, self, dataset, rows)?
-        } else {
-            crate::service::ranges_of_unkept(self.groups, dataset, rows)
-        };
-        Ok(ranges
-            .into_iter()
-            .map(|range| dbs.get(&range).copied().unwrap_or(own))
-            .collect())
+                .into_iter()
+                .map(|range| dbs.get(&range).copied().unwrap_or(own))
+                .collect(),
+        )
     }
 
     /// `parts` of `dataset` written where each row's range's head is, by
@@ -337,8 +333,7 @@ impl Spread {
     /// parts in several databases merged. A part found moved home is
     /// routed again (the same-group fence), never refused for it.
     ///
-    /// `kept` where the lake keeps the rows ([`Self::write_dbs`]). Each
-    /// part's plugin shard stamp, by its place in `parts`, goes with
+    /// Each part's plugin shard stamp, by its place in `parts`, goes with
     /// every database's piece of it (step 3d, checkpoint 5, item 32): each
     /// database checks it against its own `lake_shard_fence`.
     fn routed(
@@ -346,7 +341,6 @@ impl Spread {
         dataset: &str,
         parts: Vec<Vec<Observation>>,
         shards: &[Option<ShardStamp>],
-        kept: bool,
         write: impl Fn(
             &PostgresStore,
             Vec<Vec<Observation>>,
@@ -365,7 +359,7 @@ impl Spread {
             }
             let mut by_db: BTreeMap<u32, Vec<(usize, Vec<Observation>)>> = BTreeMap::new();
             for (at, rows) in pending.drain(..) {
-                let dbs = match self.write_dbs(dataset, &rows, kept) {
+                let dbs = match self.write_dbs(dataset, &rows) {
                     Ok(dbs) => dbs,
                     Err(failed) => {
                         refused(&mut answers[at], failed);
@@ -420,6 +414,7 @@ impl Spread {
                         }
                         Ok(recorded) => match &mut answers[at] {
                             Some(Ok(into)) => merged(dataset, into, recorded),
+                            // INTERIM(v32): a write's rows of one dataset recorded in one database beside a refusal of the rest in another are answered by the refusal alone and are not published live, so live readers hear them only by catching up, and sent again they are found unchanged and not published either; until what a database recorded is published whatever another refused
                             Some(Err(_)) => {}
                             none => *none = Some(Ok(recorded)),
                         },
@@ -952,7 +947,7 @@ impl Spread {
 impl Store for Spread {
     fn record(&self, dataset: &str, rows: Vec<Observation>, now_ns: i64) -> Result<Recorded> {
         // Where each range's head is (step 3d; ruled 2026-11-14).
-        self.routed(dataset, vec![rows], &[], true, |store, mut parts, _| {
+        self.routed(dataset, vec![rows], &[], |store, mut parts, _| {
             vec![store.record(dataset, parts.pop().unwrap_or_default(), now_ns)]
         })
         .pop()
@@ -966,7 +961,7 @@ impl Store for Spread {
         shards: &[Option<ShardStamp>],
         now_ns: i64,
     ) -> Vec<Result<Recorded>> {
-        self.routed(dataset, parts, shards, true, |store, parts, shards| {
+        self.routed(dataset, parts, shards, |store, parts, shards| {
             store.record_parts(dataset, parts, shards, now_ns)
         })
     }
@@ -983,7 +978,6 @@ impl Store for Spread {
             dataset,
             vec![rows],
             &[shard.cloned()],
-            false,
             |store, mut parts, shards| {
                 vec![store.serve_unkept(
                     dataset,
@@ -1199,11 +1193,7 @@ impl Store for Spread {
                 if answers[at].is_some() {
                     continue;
                 }
-                if self
-                    .write_dbs(dataset, rows, true)?
-                    .iter()
-                    .all(|d| *d == own)
-                {
+                if self.write_dbs(dataset, rows)?.iter().all(|d| *d == own) {
                     places.push(at);
                     here.push((dataset.clone(), rows.clone()));
                     continue;
@@ -1214,7 +1204,6 @@ impl Store for Spread {
                         dataset,
                         vec![std::mem::take(rows)],
                         &[shard],
-                        true,
                         |store, parts, shards| store.record_parts(dataset, parts, shards, now_ns),
                     )
                     .pop()

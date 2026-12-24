@@ -216,7 +216,7 @@ pub fn owner_of_write(
 /// subject, except for a key restated under the record that replaced its
 /// first version's subject: its anchor is read from `store`, in one look
 /// for the batch, and only where the dataset's open ranges span groups.
-/// Refused where [`ranges_of_rows`] is.
+/// Refused where [`anchors_of_rows`] is.
 pub fn owners_of_rows(
     groups: meridian_changes::groups::Groups,
     store: &dyn Store,
@@ -232,32 +232,10 @@ pub fn owners_of_rows(
         .collect())
 }
 
-/// [`owners_of_rows`], for rows served and not kept: by
-/// [`ranges_of_unkept`], which reads nothing.
-fn owners_of_unkept(
-    groups: meridian_changes::groups::Groups,
-    dataset: &str,
-    rows: &[Observation],
-) -> Vec<u32> {
-    if let Some(group) = whole_owner(groups, dataset) {
-        return vec![group; rows.len()];
-    }
-    ranges_of_unkept(groups, dataset, rows)
-        .iter()
-        .map(|range| groups.owner_by(range, dataset))
-        .collect()
-}
-
 /// The open range each of `rows` of `dataset` goes to, as this member last
-/// read its ranges (step 3d; ruling 2 of 2026-11-14): its key's anchor's --
-/// its subject's hash, or, for a subject an alias stays as, the anchor its
-/// key was first recorded under -- the dataset itself where it has none.
-///
-/// The aliases or the anchors unread, the rows' ranges are not known, and
-/// the write is refused, UNAVAILABLE, to be asked again: never taken for no
-/// alias or no anchor (M2 section 5 rule 8; the ruling of 2026-12-23). By
-/// its new subject alone a restated row's own group passed it over, and one
-/// group writing both ranges began it again in the wrong one.
+/// read its ranges (step 3d; ruling 2 of 2026-11-14): its anchor's
+/// ([`anchors_of_rows`]), the dataset itself where it has none. Refused
+/// where that is.
 pub fn ranges_of_rows(
     groups: meridian_changes::groups::Groups,
     store: &dyn Store,
@@ -265,45 +243,57 @@ pub fn ranges_of_rows(
     rows: &[Observation],
 ) -> crate::store::Result<Vec<String>> {
     let open = crate::range::leaves(&groups.ranges_of(dataset));
-    if open.is_empty() {
-        return Ok(vec![dataset.to_string(); rows.len()]);
-    }
-    let unread = |failed| crate::store::StoreError::range_unread(dataset, &failed);
-    let stays: BTreeSet<String> = store.aliases().map_err(unread)?.into_values().collect();
-    let probe: Vec<(i16, String)> = rows
-        .iter()
-        .filter(|row| stays.contains(row.subject()))
-        .map(|row| (row.data_type().code(), row.meta().row_key.clone()))
-        .collect();
-    let anchors = if probe.is_empty() {
+    Ok(anchors_of_rows(groups, store, dataset, rows)?
+        .into_iter()
+        .map(|anchor| holding(&open, dataset, anchor))
+        .collect())
+}
+
+/// The anchor each of `rows` of `dataset` goes by: its subject's hash, or,
+/// for a subject an alias stays as, the anchor its key was first recorded
+/// under. The one rule for the group a row is routed to, the database it is
+/// written in and the range it is served in, whether or not the lake keeps
+/// it (the ruling of 2026-12-24): a key can hold an anchor from when its
+/// dataset was kept, and by two rules one group takes a row the store then
+/// finds another's. A row recorded is placed by the anchor its key is held
+/// under, whichever subject it names.
+///
+/// Nothing is read of a dataset this member knows no ranges of. The aliases
+/// or the anchors unread, the rows' ranges are not known, and the write is
+/// refused, UNAVAILABLE, to be asked again: never taken for no alias or no
+/// anchor (M2 section 5 rule 8; the ruling of 2026-12-23). By its new
+/// subject alone a restated row's own group passed it over, and one group
+/// writing both ranges began it again in the wrong one.
+pub(crate) fn anchors_of_rows(
+    groups: meridian_changes::groups::Groups,
+    store: &dyn Store,
+    dataset: &str,
+    rows: &[Observation],
+) -> crate::store::Result<Vec<u16>> {
+    let held = if groups.ranges_of(dataset).is_empty() {
         BTreeMap::new()
     } else {
-        store.anchors(dataset, &probe).map_err(unread)?
+        let unread = |failed| crate::store::StoreError::range_unread(dataset, &failed);
+        let stays: BTreeSet<String> = store.aliases().map_err(unread)?.into_values().collect();
+        let restated: Vec<(i16, String)> = rows
+            .iter()
+            .filter(|row| stays.contains(row.subject()))
+            .map(|row| (row.data_type().code(), row.meta().row_key.clone()))
+            .collect();
+        if restated.is_empty() {
+            BTreeMap::new()
+        } else {
+            store.anchors(dataset, &restated).map_err(unread)?
+        }
     };
     Ok(rows
         .iter()
         .map(|row| {
-            let anchor = anchors
-                .get(&(row.data_type().code(), row.meta().row_key.clone()))
+            held.get(&(row.data_type().code(), row.meta().row_key.clone()))
                 .copied()
-                .unwrap_or_else(|| crate::range::hash(row.subject()));
-            holding(&open, dataset, anchor)
+                .unwrap_or_else(|| crate::range::hash(row.subject()))
         })
         .collect())
-}
-
-/// [`ranges_of_rows`], for rows the lake serves and does not keep: they have
-/// no history, so each goes to its own subject's hash's, as it is placed
-/// there ([`Store::serve_unkept`]), and no alias is read.
-pub(crate) fn ranges_of_unkept(
-    groups: meridian_changes::groups::Groups,
-    dataset: &str,
-    rows: &[Observation],
-) -> Vec<String> {
-    let open = crate::range::leaves(&groups.ranges_of(dataset));
-    rows.iter()
-        .map(|row| holding(&open, dataset, crate::range::hash(row.subject())))
-        .collect()
 }
 
 /// The range of `open`, `dataset`'s open ones, holding `anchor`; the dataset
@@ -770,6 +760,17 @@ fn row_keys(rows: &[Observation]) -> Vec<(i16, String)> {
     rows.iter()
         .map(|row| (row.data_type().code(), row.meta().row_key.clone()))
         .collect()
+}
+
+/// `rows` of `dataset` refused as the stream's place moves past them, said:
+/// their caller may hear nothing of it.
+fn passed_over(dataset: &str, rows: usize, failed: &crate::store::StoreError) {
+    tracing::warn!(
+        dataset,
+        rows,
+        %failed,
+        "a write in the stream is passed over, its rows here not all recorded or served"
+    );
 }
 
 /// A store's refusal of a write as its plugin hears it: a restatement the
@@ -2473,8 +2474,7 @@ impl Lake {
         for (dataset, rows) in by_dataset {
             // Each row by its range's group (ruling 2 of 2026-11-14): a
             // dataset split across groups is split by them.
-            let owners = self
-                .owners_of(&config, &dataset, &rows)
+            let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows)
                 .map_err(crate::store::StoreError::on_the_bus)?;
             let mut split: BTreeMap<u32, Vec<Observation>> = BTreeMap::new();
             for (row, group) in rows.into_iter().zip(owners) {
@@ -2552,6 +2552,7 @@ impl Lake {
             // Every row handed was taken: a group whose view of the ranges
             // differs from this member's may have left some (step 3d).
             let handed_rows: usize = parts.iter().map(|(_, rows)| rows.len()).sum();
+            // INTERIM(v32): the answer of a group handed rows is a count of its own rows of the whole write, by its own view of the ranges, compared with the count handed and never row by row, so where its view differs from this member's the two can match and the write is answered a success with a row recorded nowhere: two ranges moved in opposite directions, or one moved, the group handed it naming another whose own rows of the write are counted instead; ended by v32 item 3, which deletes the hand-off
             let taken = (reply.recorded + reply.restated + reply.unchanged) as usize;
             if taken < handed_rows && std::time::Instant::now() < until {
                 if let Err(failed) = self.read_owners_again() {
@@ -2560,8 +2561,7 @@ impl Lake {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 let mut again: BTreeMap<u32, Parts> = BTreeMap::new();
                 for (dataset, rows) in parts {
-                    let owners = self
-                        .owners_of(&config, &dataset, &rows)
+                    let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows)
                         .map_err(crate::store::StoreError::on_the_bus)?;
                     let mut split: BTreeMap<u32, Vec<Observation>> = BTreeMap::new();
                     for (row, owner) in rows.into_iter().zip(owners) {
@@ -2684,23 +2684,6 @@ impl Lake {
             self.flag_closed_days(dataset, rows);
         }
         Ok(by_dataset)
-    }
-
-    /// The writer group each of `rows` of `dataset`, sent to a member
-    /// itself, goes to, by whether `config` keeps them: [`owners_of_rows`],
-    /// or [`owners_of_unkept`]. Never the stream's rule: there each group
-    /// takes its own rows by its own settings, with nobody counting them.
-    fn owners_of(
-        &self,
-        config: &DataConfig,
-        dataset: &str,
-        rows: &[Observation],
-    ) -> crate::store::Result<Vec<u32>> {
-        if config.licence(dataset).kept {
-            owners_of_rows(self.groups, self.store.as_ref(), dataset, rows)
-        } else {
-            Ok(owners_of_unkept(self.groups, dataset, rows))
-        }
     }
 
     /// One dataset's rows of a batch written: kept, with its change log's
@@ -3204,14 +3187,8 @@ impl Lake {
                             self.publish_changes(dataset, &recorded, None, now);
                             self.published(dataset, &recorded, &mut said);
                         }
-                        // Its caller may hear nothing of it: said here.
                         Err(failed) => {
-                            tracing::warn!(
-                                dataset,
-                                rows,
-                                %failed,
-                                "a write in the stream is passed over, its rows here not all recorded"
-                            );
+                            passed_over(dataset, *rows, &failed);
                             refused.get_or_insert(refusal_of(failed, write.field, &write.keys));
                         }
                     }
@@ -3236,10 +3213,15 @@ impl Lake {
                     // 6.7, "an answer accounts for every row", not row 24's.
                     return Err(crate::write_ahead::unaccounted(counted, write.sent.kept));
                 }
+                // INTERIM(v32): a row of the stream served and not kept is served once the stream's place has moved past its write, so where its serve is then refused (its range moved or held since its owners were read, its database not answering, or the aliases or anchors that place it unread), with a warning in the log, or is never tried (another part of its write refused first, or this member stopped between the two), no reader is served it; ended by v32.2, which takes the stream off the write path
                 for (dataset, rows) in write.unkept {
+                    let count = rows.len();
                     let served = self
                         .write_one(&dataset, rows, &write.want_id, write.shard.as_ref(), now)
-                        .map_err(|failed| refusal_of(failed, write.field, &write.keys))?;
+                        .map_err(|failed| {
+                            passed_over(&dataset, count, &failed);
+                            refusal_of(failed, write.field, &write.keys)
+                        })?;
                     self.published(&dataset, &served, &mut said);
                 }
                 let reply = self.answered(said, &write.want_id, &write.envelope, now)?;
@@ -4224,6 +4206,7 @@ impl Lake {
         now: i64,
     ) {
         let mut wants = self.wants.lock().expect("wants poisoned");
+        // INTERIM(v32): a want is open in the memory of writer group 0's member alone, so where the write answering it is handed whole to another group, as its range moved while it was held, that group settles nothing and the want stays open with its rows recorded: one asked once is asked again by the next read a minute on, a read waiting on it is not told, and a gap's want is withdrawn and its gap marked unrecovered after ten minutes; ended by v32 item 3, which deletes the hand-off
         let Some(open) = wants.open.get_mut(want_id) else {
             return;
         };

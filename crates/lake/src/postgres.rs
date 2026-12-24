@@ -2506,7 +2506,9 @@ impl PostgresStore {
         // Adopted before a connection is taken: one store never waits on
         // itself for a second (step 3a).
         self.epoch_now()?;
-        self.asked_first(dataset, parts.iter().flatten(), true)?;
+        self.asked_first(dataset, || {
+            self.recorded_by(dataset, parts.iter().flatten())
+        })?;
         let mut conn = self.conn()?;
         self.prepare(&mut conn, &[dataset])?;
         self.placed_first(&mut conn, &[dataset])?;
@@ -3506,7 +3508,9 @@ impl PostgresStore {
         let datasets: Vec<&str> = datasets.into_iter().collect();
         for of in &datasets {
             let parts = batch.parts.iter().filter(|(dataset, _)| dataset == of);
-            self.asked_first(of, parts.flat_map(|(_, rows)| rows), true)?;
+            self.asked_first(of, || {
+                self.recorded_by(of, parts.flat_map(|(_, rows)| rows))
+            })?;
         }
         let mut conn = self.conn()?;
         self.prepare(&mut conn, &datasets)?;
@@ -4327,7 +4331,9 @@ impl Store for PostgresStore {
         if !several {
             self.owned(dataset)?;
         }
-        self.asked_first(dataset, rows.iter(), false)?;
+        // Read before the transaction, as its rows were routed here.
+        let anchors = crate::service::anchors_of_rows(self.groups, self, dataset, &rows)?;
+        self.asked_first(dataset, || Ok(anchors.iter().copied().collect()))?;
         let mut conn = self.conn()?;
         self.placed_first(&mut conn, &[dataset])?;
         transaction::write(&mut conn, unavailable, |tx| {
@@ -4337,8 +4343,8 @@ impl Store for PostgresStore {
                 return Err(StoreError::ShardFenced(fenced));
             }
             lock_dataset(tx, dataset)?;
-            // Each row in the open range of its first subject's hash, as a kept
-            // row is placed (step 3d): numbered there, its values kept nowhere.
+            // Each row in the open range holding its anchor (step 3d):
+            // numbered there, its values kept nowhere.
             // With several groups, each range's row taken as a batch takes it,
             // and the rows refused whole where one is held by a move's switch
             // or another group's: the lake routes them again (section 6.8).
@@ -4348,8 +4354,7 @@ impl Store for PostgresStore {
                 (open_ranges(&mut **tx, dataset)?, BTreeMap::new())
             };
             let mut by_range: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
-            for row in rows {
-                let anchor = crate::range::hash(row.subject());
+            for (row, anchor) in rows.into_iter().zip(anchors) {
                 by_range
                     .entry(crate::range::placed(dataset, &ranges, anchor).into_owned())
                     .or_default()

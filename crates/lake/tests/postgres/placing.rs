@@ -552,7 +552,7 @@ fn a_head_opened_between_a_looks_learn_and_its_raise_costs_one_look() {
 /// Two members' broker: a write handed to a writer group is answered by
 /// the member that serves it, and noted.
 #[derive(Default)]
-struct Handing {
+pub(super) struct Handing {
     inner: meridian_bus::MemoryBackend,
     serving: std::sync::Mutex<std::collections::BTreeMap<u32, meridian_bus::Handler>>,
     handed: std::sync::Mutex<Vec<u32>>,
