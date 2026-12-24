@@ -65,7 +65,10 @@ impl PostgresStore {
     /// `read` is none only where no record is wired. `tx` stands idle no
     /// longer than [`ACT_BOUND`] from here on. An open at `under` meeting a
     /// row held above it is fenced, whatever the record says or whether it
-    /// answers (M2 3.3, lower; 4.1 step 4). `act` names the act to a test ([`at_look`]).
+    /// answers (M2 3.3, lower; 4.1 step 4). `tx` commits on the synchronous
+    /// standby where this database has one, though the lake's batches do not
+    /// (4.2 step 2). `act` names the act to a test ([`at_look`]).
+    // INTERIM(v32): a move's commit whose wait for the standby was cancelled is taken as made, since no notice handler is installed to see the warning, and is lost only by a failover to a server without it, until v32 item 2's own connection driver reads it
     pub(super) fn lock_as_read(
         &self,
         act: &str,
@@ -77,7 +80,8 @@ impl PostgresStore {
         at_look(act, partition).map_err(StoreError::Unavailable)?;
         tx.batch_execute(&format!(
             "SET LOCAL lock_timeout = {bound};
-             SET LOCAL idle_in_transaction_session_timeout = {bound}",
+             SET LOCAL idle_in_transaction_session_timeout = {bound};
+             SET LOCAL synchronous_commit = on",
             bound = ACT_BOUND.as_millis()
         ))
         .map_err(unavailable)?;

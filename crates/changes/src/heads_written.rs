@@ -124,7 +124,10 @@ const BOOK: Store = Store {
 
 const LAKE: Store = Store {
     source: "lake/src",
-    waits: &[],
+    waits: &[
+        ("postgres/heads.rs", "lock_as_read"),
+        ("postgres/moves.rs", "switch_range_within"),
+    ],
     tables: &[
         Table {
             table: "lake_partition",
@@ -539,4 +542,36 @@ fn a_write_added_past_the_one_way_is_found() {
             );
         }
     }
+}
+
+/// An act of a move committed without the synchronous standby, in a store
+/// whose sessions leave it out, is found: the one way without it, a switch
+/// begun without it, and an act that takes it off again.
+#[test]
+fn an_act_that_does_not_wait_for_the_standby_is_found() {
+    for (at, _) in LAKE.waits {
+        let mut files = shipped(LAKE.source);
+        let text = files.get_mut(*at).unwrap();
+        *text = text.replace("synchronous_commit", "commit_delay");
+        let faults = faults(&LAKE, &files);
+        let words = "commits without the synchronous standby";
+        assert!(
+            faults
+                .iter()
+                .any(|it| it.contains(at) && it.contains(words)),
+            "{faults:?}"
+        );
+    }
+    let mut files = shipped(LAKE.source);
+    files.insert(
+        "astray.rs".to_string(),
+        "fn astray(&self) {\n    self.lock_as_read(act, tx, p, read, None)?;\n    \
+         tx.batch_execute(\"SET LOCAL synchronous_commit = local\");\n}\n"
+            .to_string(),
+    );
+    let faults = faults(&LAKE, &files);
+    assert!(
+        matches!(faults.as_slice(), [one] if one.contains("sets what the one way's commit waits for")),
+        "{faults:?}"
+    );
 }

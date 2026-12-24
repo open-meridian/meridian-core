@@ -544,7 +544,8 @@ impl PostgresStore {
         let taken = tx
             .execute(
                 "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true),
-                        set_config('idle_in_transaction_session_timeout', $1, true)",
+                        set_config('idle_in_transaction_session_timeout', $1, true),
+                        set_config('synchronous_commit', 'on', true)",
                 &[&bounded],
             )
             .and_then(|_| {
