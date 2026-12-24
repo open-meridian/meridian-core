@@ -35,16 +35,21 @@ pub(crate) fn take_raised(
         items: items.clone(),
         ..meridian_changes::TookOver::unnamed("a test's mover")
     };
-    for store in stores {
-        let Ok(heads) = store.heads_held() else {
-            continue;
+    for (d, store) in stores.iter().enumerate() {
+        // A database the record names for none is not asked: it may be silent.
+        let named = |held: &&meridian_changes::assignment::ItemToken| {
+            held.assigned.database == Some(d as u32)
         };
-        let below = items.iter().any(|held| {
-            let (row, head) = (&held.assigned, heads.get(&held.item));
-            row.database == Some(store.database_number())
-                && head.is_some_and(|head| {
-                    head.token < row.token && (!head.let_go || row.moving_to.is_some())
-                })
+        let here: Vec<_> = items.iter().filter(named).collect();
+        let heads = match here.is_empty() {
+            true => continue,
+            false => store.heads_held().unwrap(),
+        };
+        let below = here.iter().any(|held| {
+            let row = &held.assigned;
+            heads.get(&held.item).is_some_and(|head| {
+                head.token < row.token && (!head.let_go || row.moving_to.is_some())
+            })
         });
         if below {
             store.take_over(&by).expect("its take raised");
