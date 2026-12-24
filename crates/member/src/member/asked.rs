@@ -1,46 +1,34 @@
 //! What a standby's look at its Lease and its following of its writer's
-//! change log tell each other (DL 2026-12-23, "A leased component's roll
-//! across a grammar change"; M2 2.5).
+//! change log tell each other (M2 2.5, 4.1.2; DL 2026-12-23, "The roll
+//! across the grammar, third round").
 //!
-//! **Ready by the Lease's holder.** A standby is ready while the member
-//! now holding the Lease has never answered it; once that holder has
-//! answered, only while its lag is under `<store>.readyLagMs`. Across the
-//! bus's grammar change (M5 3.1) a writer of the release before cannot be
-//! asked, and a standby ready only while answered was never ready beside
-//! one: the Deployment kept the old writer for good (PR 254, run
-//! 51472980591). Keyed on the holder, not on the standby's start: a standby
-//! answered by one holder is ready again when the Lease passes to one that
-//! cannot answer it.
+//! **One predicate, used twice.** A standby may take the Lease, and is
+//! ready, where the broker took its last ask of its writer on the
+//! connection it has now ([`Asked::not_taking`]). Ready needs the broker
+//! to have held the tail's subscription too ([`held`]), and rests on its
+//! database having answered before it stood by (its schema verified at its
+//! start).
 //!
-//! What it is ready on while unanswered: its database answered before it
-//! stood by (its schema verified at its start), and the broker held the
-//! tail's subscription once ([`held`]). What readiness no longer says of a
-//! standby: that it has heard its writer. Its lag still says it, in its
-//! report and `member.json`, and its log says it once a holder.
+//! **Whether the writer answers is no part of it.** A standby applies
+//! nothing it hears, and its following is dropped when it takes the Lease:
+//! its lag says nothing of its take. Across the bus's grammar change (M5
+//! 3.1) a writer of the release before cannot be asked, and a standby
+//! ready only while answered was never ready beside one: the Deployment
+//! kept the old writer for good (PR 254, run 51472980591). Its lag is
+//! reported as before, in its report and `member.json`, and not judged. A
+//! reader keeps the lag's rule alone: it serves from what it applied.
 //!
-//! An answer is counted the holder's: the reply names no member. Where
-//! another member answers the ask -- a writer that lost its Lease and has
-//! not ended yet, or with several writer groups another group's writer --
-//! the holder seen then is held to have answered.
-//!
-//! A reader keeps the lag's rule alone: it serves from what it applied, so
-//! unanswered is not fresh.
-//!
-//! **The gate on the Lease** (M2 4.1.2, with `refused.rs`: never one
-//! without the other). A standby whose ask the broker refused on its
-//! present connection doesn't take the Lease. Its following tells its look
-//! what became of each ask ([`Asked::asked`]): the publish taken by its
-//! server, or refused, by the bus's count of refused publishes on that
-//! connection read before and after it ([`Bus::refused`]). The look takes
-//! the Lease only where the last ask was taken on the connection the
-//! member has now ([`Asked::not_taking`]): on a connection on which nothing
-//! has been asked yet it waits for the ask, a second away. A writer that
-//! stepped down refused comes back as this standby, on a new connection,
-//! and would otherwise take its own released Lease at its first look,
-//! before its first ask was refused, and step down again, for ever. With
-//! every member refused the Lease stays free: no seat moves and no
-//! `change` row is written, and the first member whose connection reaches
-//! a server that takes its ask takes it.
+//! **The verdict** ([`Asked::asked`]). Its following tells its look what
+//! became of each ask: the publish taken by its server, or refused, by the
+//! bus's count of refused publishes on that connection read before and
+//! after it ([`Bus::refused`]). On a connection on which nothing has been
+//! asked yet it waits for the ask, a second away: a writer that stepped
+//! down refused (`refused.rs`: never one without the other) comes back as
+//! this standby, on a new connection, and would otherwise take its own
+//! released Lease at its first look, before its first ask was refused, and
+//! step down again, for ever. With every member refused the Lease stays
+//! free: no seat moves and no `change` row is written, and the first
+//! member whose connection reaches a server that takes its ask takes it.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -86,15 +74,6 @@ pub(crate) const NOT_ASKING: &str =
 
 #[derive(Default)]
 struct Said {
-    /// The Lease's holder as the standby last saw it: empty where nobody
-    /// holds it, or it has not been seen.
-    holder: String,
-    /// The holder seen when the writer's change log last answered: none
-    /// before any answer.
-    answered: Option<String>,
-    /// The holder it last said it was ready beside, unanswered: said once
-    /// for each.
-    said_unanswered: Option<String>,
     /// What became of its last ask.
     ask: Ask,
     /// Whether its following last said ready.
@@ -151,41 +130,17 @@ impl Asked {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The Lease names `holder` at this look: empty where it names nobody.
-    pub(crate) fn see(&self, holder: &str) {
-        let mut said = self.said();
-        if said.holder != holder {
-            said.holder = holder.to_string();
-        }
-    }
-
     /// Whether the member following is ready, at one ask of its writer:
-    /// `answered` whether that ask was, `within` whether its lag is under
-    /// its bound, `tail_held` whether the broker has held the tail's
-    /// subscription. A `reader` is ready by its lag alone.
-    pub(crate) fn ready(&self, [answered, within, tail_held]: [bool; 3], reader: bool) -> bool {
-        let mut said = self.said();
-        if answered {
-            said.answered = Some(said.holder.clone());
-        }
-        let by_this_holder = said.answered.as_deref() == Some(said.holder.as_str());
-        let ready = if reader || by_this_holder {
+    /// `within` whether its lag is under its bound, `tail_held` whether the
+    /// broker has held the tail's subscription. A standby is ready where it
+    /// could take the Lease; a `reader` by its lag alone.
+    pub(crate) fn ready(&self, [within, tail_held]: [bool; 2], reader: bool) -> bool {
+        let ready = if reader {
             within
         } else {
-            tail_held
+            tail_held && self.not_taking().is_none()
         };
-        if ready
-            && !reader
-            && !by_this_holder
-            && said.said_unanswered.as_deref() != Some(&said.holder)
-        {
-            tracing::info!(
-                writer = %said.holder,
-                "a standby: ready, its writer has not answered it"
-            );
-            said.said_unanswered = Some(said.holder.clone());
-        }
-        said.ready = ready;
+        self.said().ready = ready;
         ready
     }
 

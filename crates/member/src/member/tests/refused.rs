@@ -314,11 +314,15 @@ async fn standbys_the_broker_refuses_take_no_free_lease_and_the_first_whose_ask_
 }
 
 /// A standby's following tells its look what became of each ask, by the
-/// bus's count of refused publishes read around it: refused, it takes
-/// nothing; its connection made again, nothing is asked yet; its ask
-/// taken there, it may take the Lease.
+/// bus's count of refused publishes read around it, and is ready by the
+/// same verdict (the review of ebbdb1e5..13e80b34, F1). Refused, it takes
+/// nothing and is not ready, though the broker holds its tail: before, it
+/// was ready and gated at once, and its Deployment removed the last writer
+/// that could serve. Its connection made again, nothing is asked on it
+/// yet, and it is not ready then either. Its ask taken there, it may take
+/// the Lease and is ready.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_standbys_following_tells_its_look_what_became_of_each_ask() {
+async fn a_standby_the_broker_refuses_is_not_ready_and_is_once_its_ask_is_taken() {
     let (broker, bus) = a_broker("refused-ask");
     broker.refuses_asks.store(true, Ordering::SeqCst);
     let seen = Arc::new(Asked::asking(&bus, "book"));
@@ -329,16 +333,23 @@ async fn a_standbys_following_tells_its_look_what_became_of_each_ask() {
         None,
         Some(Arc::clone(&seen)),
     ));
-    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    // Past the first ask's second and the next: refused.
+    tokio::time::sleep(Duration::from_millis(2_600)).await;
     assert_eq!(seen.not_taking(), Some(NotTaking::Refused));
+    assert!(!seen.is_ready(), "refused on its connection: not ready");
     broker.made_again(0, false);
     assert_eq!(seen.not_taking(), Some(NotTaking::NotAskedYet));
+    assert!(
+        !seen.ready([true, true], false),
+        "nothing asked on the connection it has now: not ready"
+    );
     tokio::time::sleep(Duration::from_millis(2_100)).await;
     assert_eq!(
         seen.not_taking(),
         None,
         "asked on this connection, and taken"
     );
+    assert!(seen.is_ready(), "its ask taken, nobody answering: ready");
     following.abort();
 }
 
@@ -350,9 +361,9 @@ async fn a_standbys_following_tells_its_look_what_became_of_each_ask() {
 /// broker and one Lease.
 ///
 /// A writer the broker refuses steps down, its Lease given up. The same
-/// member comes back a standby at the server that refuses it, and takes
-/// nothing. Its connection made at a server that takes its ask, it takes
-/// the Lease.
+/// member comes back a standby at the server that refuses it, takes
+/// nothing and is not ready. Its connection made at a server that takes
+/// its ask, it is ready, and takes the Lease once it is free.
 #[tokio::test(start_paused = true)]
 async fn a_refused_writer_steps_down_comes_back_a_standby_that_takes_nothing_and_takes_its_lease_once_its_ask_is_taken(
 ) {
@@ -428,8 +439,17 @@ async fn a_refused_writer_steps_down_comes_back_a_standby_that_takes_nothing_and
         Some(String::new()),
         "back a standby, refused: it takes nothing"
     );
-    // A server that takes its ask.
+    assert!(!seen.is_ready(), "and is not ready");
+    // A standby of the release before takes the free Lease, and a server
+    // takes this member's ask: it is ready beside a writer that never
+    // answers it.
+    super::standing::named(&api, "bor-old_1");
     broker.made_again(0, false);
+    tokio::time::sleep(5 * SECOND).await;
+    assert!(seen.is_ready(), "its ask taken on its connection: ready");
+    assert!(!back.is_finished(), "the Lease is another's");
+    // That writer is removed by the roll, its Lease released.
+    super::standing::named(&api, "");
     assert_eq!(
         tokio::time::timeout(10 * SECOND, back)
             .await

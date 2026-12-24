@@ -45,7 +45,7 @@ fn seed_not_passed() -> NotSeated {
 }
 
 /// The Lease of `api` named to `holder`, as another member's write.
-fn named(api: &Unreliable, holder: &str) {
+pub(super) fn named(api: &Unreliable, holder: &str) {
     let mut held = api.held.lock().unwrap();
     let current = held.as_mut().unwrap();
     current.holder = holder.into();

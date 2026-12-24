@@ -1,6 +1,7 @@
-//! A standby's readiness by its Lease's holder (M2 2.5; DL 2026-12-23, "A
-//! leased component's roll across a grammar change", point 1): the four of
-//! the CTO's list.
+//! A standby is ready while it could take its Lease, whether or not its
+//! writer answers it, and a reader by its lag (M2 2.5; DL 2026-12-23, "The
+//! roll across the grammar, third round"). What the broker refuses it is
+//! in `tests/refused.rs`, on a broker that refuses.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -42,10 +43,9 @@ fn a_writer_answering_while(bus: &Bus, answers: &Arc<AtomicBool>) {
     });
 }
 
-/// A standby of the book following on `bus`, its Lease naming `holder`.
-fn a_standby(bus: &Arc<Bus>, holder: &str) -> (Arc<Asked>, tokio::task::JoinHandle<()>) {
+/// A standby of the book following on `bus`.
+fn a_standby(bus: &Arc<Bus>) -> (Arc<Asked>, tokio::task::JoinHandle<()>) {
     let seen = Arc::new(Asked::default());
-    seen.see(holder);
     let following = tokio::spawn(follow_as(
         Arc::clone(bus),
         "book",
@@ -61,13 +61,13 @@ const PAST_ITS_BOUND: Duration = Duration::from_millis(2_600);
 
 /// PR 254's stall (run 51472980591): across the bus's grammar change the
 /// writer holding the Lease cannot be asked. Nothing serves its change log
-/// here, and the standby is ready well past its bound: the member now
-/// holding the Lease has never answered it. Before, it was ready for its
-/// bound and never again, and its Deployment kept the old writer for good.
+/// here, its server takes the ask, and the standby is ready well past its
+/// bound: it could take the Lease. Before, it was ready for its bound and
+/// never again, and its Deployment kept the old writer for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_standby_the_leases_holder_never_answered_is_ready_past_its_bound() {
+async fn a_standby_whose_ask_is_taken_and_never_answered_is_ready_past_its_bound() {
     let bus = a_bus("asked-never-answered");
-    let (seen, following) = a_standby(&bus, "bor-old-writer_1");
+    let (seen, following) = a_standby(&bus);
     tokio::time::sleep(PAST_ITS_BOUND).await;
     assert!(
         seen.is_ready(),
@@ -76,51 +76,30 @@ async fn a_standby_the_leases_holder_never_answered_is_ready_past_its_bound() {
     following.abort();
 }
 
-/// Once the holder has answered, today's rule: silent for longer than the
-/// bound, the standby is not ready.
+/// Whether the writer answers is no part of a standby's readiness (DL
+/// 2026-12-23, third round): it applies nothing it hears, and its lag is
+/// reported, not judged. Answered and then left silent past its bound, it
+/// is ready, and says its lag. Before, it was not ready, by a rule keyed
+/// on who had answered it, which the reply does not say.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_standby_its_holder_answered_and_then_left_silent_is_not_ready() {
+async fn a_standby_its_writer_answered_and_then_left_silent_is_ready_and_reports_its_lag() {
     let bus = a_bus("asked-answered-then-silent");
     let answers = Arc::new(AtomicBool::new(true));
     a_writer_answering_while(&bus, &answers);
-    let (seen, following) = a_standby(&bus, "bor-writer_1");
+    let (seen, following) = a_standby(&bus);
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert!(seen.is_ready(), "answered: ready");
     answers.store(false, Ordering::SeqCst);
     tokio::time::sleep(PAST_ITS_BOUND).await;
     assert!(
-        !seen.is_ready(),
-        "the holder that answered it is silent past its bound: not ready"
-    );
-    following.abort();
-}
-
-/// The CTO's amendment: answered by holder A, then the Lease names B, who
-/// never answers. Ready: B has never answered it. Keyed on the standby's
-/// start ("answered once"), it turned not ready for good here, and the
-/// Deployment kept B.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_standby_answered_by_one_holder_is_ready_beside_the_next_that_never_answers() {
-    let bus = a_bus("asked-next-holder");
-    let answers = Arc::new(AtomicBool::new(true));
-    a_writer_answering_while(&bus, &answers);
-    let (seen, following) = a_standby(&bus, "bor-a_1");
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert!(seen.is_ready(), "answered by A: ready");
-    // A is gone, and the Lease names B, of the release before.
-    answers.store(false, Ordering::SeqCst);
-    seen.see("bor-b_2");
-    tokio::time::sleep(PAST_ITS_BOUND).await;
-    assert!(
         seen.is_ready(),
-        "B, now holding the Lease, has never answered it: ready"
+        "its writer is silent past its bound, and it could take the Lease: ready"
     );
-    // And B answering once, then silent, is today's rule again.
-    answers.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    answers.store(false, Ordering::SeqCst);
-    tokio::time::sleep(PAST_ITS_BOUND).await;
-    assert!(!seen.is_ready(), "B answered, and is silent: not ready");
+    let lag = super::super::said().lag_ms();
+    assert!(
+        lag >= READY_LAG.as_millis() as u64,
+        "its lag is reported as before: {lag} ms"
+    );
     following.abort();
 }
 
@@ -143,7 +122,6 @@ impl meridian_bus::read_after::Position for Nothing {
 async fn a_reader_its_writer_never_answered_is_not_ready() {
     let bus = a_bus("asked-reader");
     let seen = Arc::new(Asked::default());
-    seen.see("bor-old-writer_1");
     let following = tokio::spawn(follow_as(
         Arc::clone(&bus),
         "book",

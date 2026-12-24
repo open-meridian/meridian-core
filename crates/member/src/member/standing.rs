@@ -33,17 +33,16 @@ pub(crate) struct StandingBy {
 impl StandingBy {
     /// Stand by until this member holds its lease, or is told to stop:
     /// whether it holds it. Meanwhile it reports as a standby and follows
-    /// its writer's change log, ready while the member now holding the
-    /// Lease has never answered it and, once that holder has, while its lag
-    /// is under its bound (M2 2.5); holding the lease, it is a writer not
-    /// yet ready, and follows nobody.
+    /// its writer's change log, ready while it could take the Lease (M2
+    /// 2.5; `asked.rs`); holding the lease, it is a writer not yet ready,
+    /// and follows nobody.
     pub(crate) async fn until_held<L: Leases>(
         &self,
         elector: &mut Elector<L>,
         told: &mut tokio::sync::watch::Receiver<bool>,
     ) -> bool {
-        // What its look at the Lease and its following tell each other:
-        // the holder, and what became of its ask (`asked.rs`). The
+        // What its following tells its look at the Lease: what became of
+        // its ask (`asked.rs`). The
         // launcher's standby follows and asks nobody: no gate is on its
         // Lease, and its writer is never stepped down refused.
         let seen = self
@@ -121,8 +120,8 @@ impl StandingBy {
 /// Told to stop, it is heard between looks; where the look just finished
 /// took the lease, the lease is given up before this returns.
 ///
-/// `seen` is told the Lease's holder at each look: what this standby's
-/// following is ready by (`asked.rs`).
+/// `seen` is what this standby's following says became of its asks: the
+/// gate on its take (`asked.rs`).
 pub(crate) async fn stand_by_seeing<L: Leases>(
     elector: &mut Elector<L>,
     look_every: Duration,
@@ -131,11 +130,6 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
     newer: Option<Arc<NewerLook>>,
     seen: Option<&Asked>,
 ) -> bool {
-    let see = |holder: &str| {
-        if let Some(seen) = seen {
-            seen.see(holder);
-        }
-    };
     let mut said_waiting = false;
     let mut said_refused = false;
     let mut said_deferring = false;
@@ -179,12 +173,8 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         } else {
             // Watched, never taken, while the newer member may take it.
             match elector.watch(Instant::now()).await {
-                Ok(Some(holder)) => {
-                    see(&holder);
-                    free_since = None;
-                }
+                Ok(Some(_)) => free_since = None,
                 Ok(None) => {
-                    see("");
                     let since = *free_since.get_or_insert_with(tokio::time::Instant::now);
                     if !said_deferring {
                         tracing::info!(
@@ -226,7 +216,6 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
             if !mine {
                 match watched {
                     Ok(Some(holder)) => {
-                        see(&holder);
                         if !said_waiting {
                             tracing::info!(
                                 component,
@@ -237,7 +226,6 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                         }
                     }
                     Ok(None) => {
-                        see("");
                         if why == NotTaking::Refused && !said_refused {
                             tracing::warn!(component, "a standby: {NOT_ASKING}");
                             said_refused = true;
@@ -266,7 +254,6 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 return true;
             }
             Ok(Standing::HeldBy(holder)) => {
-                see(&holder);
                 if !said_waiting {
                     tracing::info!(
                         component,

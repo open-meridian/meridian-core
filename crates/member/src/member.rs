@@ -9,8 +9,7 @@
 //! always has, and recovers by restart. With one (`<store>.standby` above 0)
 //! each member starts as a **standby**: it connects, verifies its schema,
 //! holds no lease, serves nothing, and follows its writer's change log --
-//! ready while the member now holding the Lease has never answered it, and
-//! once that holder has, only while its lag is under `<store>.readyLagMs`
+//! ready while it could take the Lease, its lag reported and not judged
 //! (`member/asked.rs`) -- until it takes the lease. Then it raises the epoch on its partitions (the store's
 //! `take_over`, which fences the old writer's next commit), records that it
 //! took over, and serves as the writer. A writer restarted comes back as the
@@ -2288,10 +2287,10 @@ async fn follow(
     follow_as(bus, domain, bound, following, None).await
 }
 
-/// [`follow`], a standby's told the Lease's holder as it sees it, `seen`:
-/// ready while that holder has never answered it (M2 2.5;
-/// `member/asked.rs`). A reader, and a following told no holder, keep the
-/// lag's rule alone.
+/// [`follow`], a standby's telling its look at the Lease what became of
+/// each ask, by `seen`: ready while it could take the Lease (M2 2.5;
+/// `member/asked.rs`). A reader, and a following with none, keep the lag's
+/// rule alone.
 async fn follow_as(
     bus: Arc<Bus>,
     domain: &'static str,
@@ -2636,10 +2635,7 @@ async fn follow_as(
                 said().set_lag_ms(lag);
                 let within = Duration::from_millis(lag) < bound;
                 crate::mark_ready(match &seen {
-                    Some(seen) => seen.ready(
-                        [answered_now, within, tail_is_held],
-                        following.is_some(),
-                    ),
+                    Some(seen) => seen.ready([within, tail_is_held], following.is_some()),
                     None => within,
                 });
                 // Held past the next tick by a read: the next a second from
