@@ -255,7 +255,7 @@ fn a_range_written_past_its_close_by_the_group_it_left_is_named_for_a_person() {
 }
 
 /// A write to one is refused as held for a reason read, which only a person
-/// ends: told from one to a database that did not answer, so the stream
+/// ends, and not past the next sweep once they have: told from one to a database that did not answer, so the stream
 /// does not wait behind it (M2 6.2; the ruling of 2026-12-24).
 #[test]
 fn a_write_to_a_range_named_for_a_person_is_refused_for_a_reason_read() {
@@ -266,14 +266,36 @@ fn a_write_to_a_range_named_for_a_person_is_refused_for_a_reason_read() {
             &[&range],
         )
         .unwrap();
-    mover(&zero, Settings::default())
-        .through_record(opener(&record), taken_by(&record, "lake-0-next"))
-        .sweep();
-    let rows = vec![trade(&range, "held", "BTC-USD", 11)];
-    let refused = zero.record(&range, rows, 2_000).expect_err("held");
+    let mover = mover(&zero, Settings::default())
+        .through_record(opener(&record), taken_by(&record, "lake-0-next"));
+    mover.sweep();
+    let write = || {
+        let rows = vec![trade(&range, "held", "BTC-USD", 11)];
+        zero.record(&range, rows, 2_000)
+    };
+    let refused = write().expect_err("held");
     assert!(
         matches!(&refused, meridian_lake::StoreError::Unserved(words)
             if words.contains("reconciled")),
+        "{refused:?}"
+    );
+    // Reconciled by a person: the sweep's own hold of it ends, and a write
+    // is told whose it is.
+    let group = now(&record, &range).writer_group as i32;
+    session(&url)
+        .execute(
+            "UPDATE lake_partition SET head = head - 1, writer_group = $2 WHERE dataset = $1",
+            &[&range, &group],
+        )
+        .unwrap();
+    mover.sweep();
+    assert_eq!(zero.item_served(&range), Ok(()));
+    let refused = write().expect_err("another group's");
+    assert!(
+        matches!(
+            &refused,
+            meridian_lake::StoreError::NotOwned { group: 1, .. }
+        ),
         "{refused:?}"
     );
 }

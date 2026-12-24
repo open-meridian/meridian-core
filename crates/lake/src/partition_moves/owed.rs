@@ -374,7 +374,11 @@ impl Mover {
             row.writer_group
         );
         if let Some(here) = row.database.and_then(|d| self.stores.get(d as usize)) {
-            here.hold_stated(partition, meridian_changes::not_served(partition, &why));
+            here.hold_owed(
+                partition,
+                meridian_changes::not_served(partition, &why),
+                true,
+            );
         }
         Some(AsIs::Held)
     }
