@@ -2335,12 +2335,34 @@ impl Lake {
             let mut held = BTreeMap::new();
             for (dataset, rows) in mine {
                 let kept = self.groups.several().then(|| rows.clone());
-                match self.write_one(&dataset, rows, want_id, shard.as_ref(), now) {
+                let every_row = rows.len() == keys.len();
+                let wrote = self.write_one(&dataset, rows, want_id, shard.as_ref(), now);
+                let held_on = std::time::Instant::now() < until;
+                // "Another group's" as the store says it is of a part, and
+                // marks the request to be handed on whole (section 6.7). A
+                // part routed again below spends the mark, and so does any
+                // other answer: left standing, a refusal of another part is
+                // replaced by that group's success, which counts its own
+                // rows alone. It stands where this answer is the write's
+                // own and every row of it is that group's; and in a write
+                // handed here, which the bus refuses by it, to be asked
+                // again, and never hands on.
+                let handed_on = !held_on
+                    && matches!(
+                        &wrote,
+                        Err(crate::store::StoreError::NotOwned { partition, .. })
+                            if meridian_bus::owners::handed()
+                                || (every_row && *partition == dataset)
+                    );
+                if !handed_on {
+                    meridian_bus::owners::answered_here();
+                }
+                match wrote {
                     Ok(done) => self.published(&dataset, &done, &mut said),
                     Err(
                         failed @ (crate::store::StoreError::Held(_)
                         | crate::store::StoreError::NotOwned { .. }),
-                    ) if std::time::Instant::now() < until => {
+                    ) if held_on => {
                         tracing::debug!(dataset, %failed, "a write's rows held: routed again");
                         held.insert(dataset, kept.unwrap_or_default());
                     }
@@ -2353,12 +2375,6 @@ impl Lake {
             std::thread::sleep(std::time::Duration::from_millis(20));
             pending = held;
             again = true;
-        }
-        // Every part written here or by its owner, and counted: a part the
-        // store said another group's on the way was routed there since, so
-        // the write is never handed on whole after it (section 6.7).
-        if again {
-            meridian_bus::owners::answered_here();
         }
         // A write with rows answered with none of them counted: never
         // meant, and seen right after a range's move between databases (PR

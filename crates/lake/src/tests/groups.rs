@@ -223,6 +223,17 @@ async fn write(
     prices: Vec<Price>,
     want_id: &str,
 ) -> Result<RecordObservationsReply, String> {
+    write_within(g, to, prices, want_id, Duration::from_secs(10)).await
+}
+
+/// [`write`], its caller waiting `wait`.
+async fn write_within(
+    g: &Groups2,
+    to: usize,
+    prices: Vec<Price>,
+    want_id: &str,
+    wait: Duration,
+) -> Result<RecordObservationsReply, String> {
     g.broker.to.store(to, Ordering::SeqCst);
     g.client
         .call_stamped(
@@ -234,7 +245,7 @@ async fn write(
             }
             .encode_to_vec(),
             None,
-            Some(Duration::from_secs(10)),
+            Some(wait),
             &Stamp::default(),
         )
         .await
@@ -569,4 +580,109 @@ fn a_writes_owner_is_read_from_its_request_first() {
         Some(1),
         "a range is its dataset's group's"
     );
+}
+
+/// A caller's wait that leaves a held write no hold at all
+/// ([`meridian_changes::moves::hold_now`]): its first "another group's" is
+/// its last.
+const NO_HOLD: Duration = Duration::from_millis(500);
+
+/// A write its store said another group's, then refused as it was routed
+/// again -- its rows' ranges unread -- is refused, and handed to nobody.
+/// Before, the bus still handed it whole to the group the store had said,
+/// which took its own row of the two and answered a success: the other was
+/// recorded nowhere, and its sender told it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_refused_as_it_is_routed_again_is_never_answered_by_another_group() {
+    let g = two_groups();
+    let dataset = "coinbase-1:hourly";
+    let hash = crate::range::hash;
+    let other = [USD, USDC, AAPL, LOCAL]
+        .into_iter()
+        .find(|subject| (hash(subject) >= 0x8000) != (hash(BTC) >= 0x8000))
+        .unwrap();
+    // Three ranges: one with BTC's row, one with the other's, and one with
+    // neither, group 0's to every member, so each routing reads the aliases.
+    // The other's is group 0's; group 1's member has not seen it move, and
+    // takes both rows for its own.
+    let ranges = match hash(other) {
+        0..0x4000 => [(0x8000, 0xffff), (0, 0x3fff), (0x4000, 0x7fff)],
+        0x4000..0x8000 => [(0x8000, 0xffff), (0x4000, 0x7fff), (0, 0x3fff)],
+        0x8000..0xc000 => [(0, 0x7fff), (0x8000, 0xbfff), (0xc000, 0xffff)],
+        _ => [(0, 0x7fff), (0xc000, 0xffff), (0x8000, 0xbfff)],
+    };
+    for (view, groups) in g.views.iter().zip([[1, 0, 0], [1, 1, 0]]) {
+        for ((lo, hi), group) in ranges.into_iter().zip(groups) {
+            view.assign(&format!("{dataset}/{lo:04x}-{hi:04x}"), Some(group));
+        }
+    }
+    g.store.say_moved_once(dataset, 0);
+    // Read once to route the write, and again to route it again.
+    g.store.fail_aliases_read(2);
+    let mut theirs = price(dataset, "theirs", "8");
+    theirs.meta.as_mut().unwrap().subjects[0].entity_id = other.into();
+    let answered = write(&g, 1, vec![price(dataset, "mine", "7"), theirs], "").await;
+    let handed = g.broker.handed.lock().unwrap().clone();
+    let refused = answered.expect_err("a row of it is recorded nowhere");
+    assert!(refused.contains("could not be read"), "{refused}");
+    assert!(handed.is_empty(), "handed on to {handed:?}");
+    assert_eq!(g.store.heads().unwrap().get(dataset), None);
+}
+
+/// A write of two datasets whose hold is over as its store says the first
+/// another group's is refused: the second is this group's, and not written
+/// yet. Before, it was handed on whole, and answered a success by the group
+/// that took the first alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_only_a_part_of_which_is_another_groups_is_never_handed_on_whole() {
+    let g = two_groups();
+    // Daily is group 0's, and group 1's member has not seen it.
+    g.views[1].assign("coinbase-1:daily", Some(1));
+    g.store.say_moved_once("coinbase-1:daily", 0);
+    let prices = vec![
+        price("coinbase-1:daily", "k", "7"),
+        price("coinbase-1:hourly", "k", "8"),
+    ];
+    let answered = write_within(&g, 1, prices, "", NO_HOLD).await;
+    let handed = g.broker.handed.lock().unwrap().clone();
+    let refused = answered.expect_err("hourly's row is recorded nowhere");
+    assert!(refused.contains("writer group 0's to write"), "{refused}");
+    assert!(handed.is_empty(), "handed on to {handed:?}");
+    assert!(g.store.heads().unwrap().is_empty(), "nothing recorded");
+}
+
+/// A write of one dataset, whole another group's as its hold ends, is still
+/// handed on whole and answered by that group: every row of it is its.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_wholly_another_groups_as_its_hold_ends_is_handed_on_whole() {
+    let g = two_groups();
+    g.views[1].assign("coinbase-1:daily", Some(1));
+    g.store.say_moved_once("coinbase-1:daily", 0);
+    let prices = vec![
+        price("coinbase-1:daily", "a", "7"),
+        price("coinbase-1:daily", "b", "8"),
+    ];
+    let reply = write_within(&g, 1, prices, "", NO_HOLD).await.unwrap();
+    assert_eq!(reply.recorded, 2, "both its rows");
+    assert_eq!(*g.broker.handed.lock().unwrap(), vec![0]);
+}
+
+/// A write handed to a group that, its ranges' owners read again, owns none
+/// of it is handed on whole to the group the record names, though it was
+/// handed here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_handed_to_a_group_the_record_no_longer_names_is_handed_on_whole() {
+    let g = two_groups_routing(true);
+    let (asked, handed_to) = (g.views[0], g.views[1]);
+    handed_to.assign("coinbase-1:hourly", Some(0));
+    g.store.on_owners_read(move || {
+        asked.assign("coinbase-1:hourly", Some(0));
+    });
+    let prices = vec![
+        price("coinbase-1:hourly", "a", "7"),
+        price("coinbase-1:hourly", "b", "8"),
+    ];
+    let reply = write(&g, 0, prices, "").await.unwrap();
+    assert_eq!(reply.recorded, 2, "both its rows");
+    assert_eq!(*g.broker.handed.lock().unwrap(), vec![1, 0]);
 }

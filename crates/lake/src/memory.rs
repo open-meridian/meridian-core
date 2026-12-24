@@ -58,6 +58,9 @@ pub struct MemoryStore {
     /// once, as a store whose view of a range was stale refuses it.
     #[cfg(test)]
     said_moved: Mutex<Option<(String, u32)>>,
+    /// The read of the aliases that fails, counted down to it.
+    #[cfg(test)]
+    aliases_fail_in: Mutex<Option<usize>>,
     /// A dataset whose writes are refused as held until a time, as a store
     /// refuses a range a move is switching.
     #[cfg(test)]
@@ -89,6 +92,13 @@ impl MemoryStore {
     #[cfg(test)]
     pub(crate) fn say_moved_once(&self, dataset: &str, group: u32) {
         *self.said_moved.lock().unwrap() = Some((dataset.to_string(), group));
+    }
+
+    /// Fail the `nth` read of the aliases from now, that one alone: what a
+    /// store does whose database stops answering between two rounds.
+    #[cfg(test)]
+    pub(crate) fn fail_aliases_read(&self, nth: usize) {
+        *self.aliases_fail_in.lock().unwrap() = Some(nth);
     }
 
     /// Refuse `dataset`'s writes as held for `long` from now: what a store
@@ -1022,6 +1032,14 @@ impl Store for MemoryStore {
     }
 
     fn aliases(&self) -> Result<BTreeMap<String, String>> {
+        #[cfg(test)]
+        {
+            let mut left = self.aliases_fail_in.lock().unwrap();
+            *left = left.map(|reads| reads - 1);
+            if left.take_if(|reads| *reads == 0).is_some() {
+                return Err(StoreError::Unavailable("the aliases are unread".into()));
+            }
+        }
         Ok(self.lock().aliases.clone())
     }
 
