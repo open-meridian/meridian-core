@@ -146,12 +146,18 @@ STORES_BINARIES = ["meridian-bor", "meridian-conductor", "meridian-dashboard", "
 # report = 19.8, half again 29.7, so 30; the tests leg the rest, 31.1 - 17.8
 # = 13.3, half again 19.95, so 20. Re-set by that rule, down as well as up,
 # once they have green runs of their own.
+SIM_TIMEOUT = 28
 STAGE_LEGS = [
     {"stage": "settings-page", "artifacts": "images settings-binary", "images": "runtime settings-binary",
      "binaries": ["meridian-dashboard"]},
     {"stage": "tests dashboards", "artifacts": "images test-images", "images": "runtime tests interop", "timeout": 20,
      "binaries": EVERY_BINARY},
     {"stage": "stores", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
+    # The ownership model's heavy searches (make test-sim-ownership): linked
+    # into no binary, so a pull request runs it by the rule for crates/sim
+    # below. Twice its measured run: the sixteen searches alone, 831 s in the
+    # 4-CPU build VM (2026-12-19), so 28 minutes.
+    {"stage": "sim", "artifacts": "test-images", "images": "tests", "timeout": SIM_TIMEOUT, "binaries": []},
     {"stage": "sdk first-run image", "artifacts": "images cluster-images",
      "images": "runtime interop version-check analytics", "binaries": EVERY_BINARY},
 ]
@@ -333,6 +339,8 @@ RULES: list[tuple[list[str], dict]] = [
     (["proto/*", "codegen/*", "Dockerfile.codegen", "e2e/interop/*", "e2e/book/*", "deploy/harness/*",
       "deploy/nats/*", "deploy/contract/*", "crates/analytics-engine/reference_cases/*"],
      {"stages": ["sdk first-run image"], "harness": ["lake", "orders", "tickets"]}),
+    # The ownership model: its heavy searches, beside its unit tests.
+    (["crates/sim/*"], {"stages": ["sim"]}),
     # Each store's suites.
     (["e2e/lake/*", "e2e/prepared/*", "e2e/activity/*"], {"harness": ["lake"]}),
     (["e2e/orders/*", "e2e/access-per-role/*", "e2e/plugin-area/*"], {"harness": ["orders"]}),

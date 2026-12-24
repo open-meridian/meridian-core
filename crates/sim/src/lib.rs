@@ -29,6 +29,15 @@
 //! - [`routing`]: "not the owner" -- a request is served only by its
 //!   item's owner, with one re-route.
 //!
+//! The exhaustive `ownership` model (M2 7.3; roadmap v32 item 1), checked
+//! by stateright over every interleaving within each scope's bounds, M2 as
+//! written green but for its named readings, and each of M2 7.2's planted
+//! variants red:
+//!
+//! - [`ownership`]: one owner per item, no stale write, no token twice, the
+//!   shape order, nothing acknowledged lost, every move ended, the
+//!   generation, reconcile, and no decision from a stale fold.
+//!
 //! [`seeding`] holds what a seed decides and the rule that keeps it so:
 //! every select in a model is biased, and no model uses tokio's `watch`.
 //!
@@ -49,6 +58,7 @@ mod seeding;
 mod timeline;
 
 mod noreplay;
+mod ownership;
 mod record;
 mod routing;
 mod token;
