@@ -692,6 +692,7 @@ pub(crate) fn command_store(
     // refused it. Every other act records the head in force.
     ctx.control_sequence = match &ctx.control {
         crate::kill_gate::ControlRead::Read { sequence, .. } => *sequence,
+        // INTERIM(v32): database 0 silent, an act no pause covers, on an account of another database, is refused unavailable for the control sequence its entry records, until v32's B2 decides it on the sequence held in memory within its bound (M2 section 5 rule 5)
         _ => store.control_head()?.unwrap_or(0),
     };
     // Its plugin shard and epoch, as its sidecar stamped it (step 3d,

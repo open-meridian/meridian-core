@@ -1311,6 +1311,7 @@ impl Store for Spread {
     }
 
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
+        // INTERIM(v32): each database is asked, database 0 first, so an act naming an order, a placement, an execution or a booking and no account is refused unavailable while one asked before its own is silent, until v32's B2
         for store in &self.stores {
             if let Some(owner) = store.owner(record, id)? {
                 return Ok(Some(owner));
@@ -1374,6 +1375,7 @@ impl Store for Spread {
     }
 
     fn expiring(&self, now_ns: i64) -> Result<Vec<(String, String)>> {
+        // INTERIM(v32): the pass reads every database, and the control head in database 0, so while one is silent it fails and an order past its expiry stays working in the book, in a healthy database too, until rows PR 1b
         Ok(self
             .each_written(|store| store.expiring(now_ns))?
             .into_iter()
