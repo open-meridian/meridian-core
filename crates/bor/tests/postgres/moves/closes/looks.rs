@@ -382,7 +382,16 @@ fn settled(moved: &MovedAcross, change: Change, serves: bool) {
             );
         }
     }
-    later.finish_or_undo();
+    // A sweep waits 750 ms for the record and for the store's other
+    // databases under a head's lock, and leaves to the next sweep what it
+    // was not answered for: the next sweep is run here.
+    let mut swept = String::new();
+    for _ in 0..40 {
+        swept = said_by(|| format!("{:?}", later.finish_or_undo()));
+        if !swept.contains("not answered within") {
+            break;
+        }
+    }
     let row = now(&moved.record, partition);
     assert_eq!(row.moving_to, None, "its move is still under way");
     let here = row.database.unwrap() as usize;
@@ -392,7 +401,10 @@ fn settled(moved: &MovedAcross, change: Change, serves: bool) {
         return;
     }
     let (store, opened) = moved.open_asked();
-    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    assert!(
+        matches!(opened, Ok(Some(_))),
+        "{opened:?}\nthe sweep before it said: {swept}"
+    );
     later.let_go_copies(partition).unwrap();
     assert_eq!(written_in(moved), [here], "open");
     let holding: Vec<usize> = (0..moved.urls.len())
