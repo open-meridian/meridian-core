@@ -122,6 +122,31 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         self.assertEqual(second.copies_past(cut, {"P0": 60}), cut)
         self.assertEqual(second.moved_in_read("76|P2\n9|drive-data:drive|x"), {"P2": 76, "drive-data:drive|x": 9})
 
+    def test_a_close_past_the_cut_of_an_item_already_there_is_the_fault(self):
+        # The review of PR 257, finding 2: P0 was moved into the killed
+        # database before the kill and closed at 76 there; the promoted
+        # standby holds 60, so it lost the end of the copy, and the item is
+        # unserved until it is copied again (M2 4.2 step 5). A product that
+        # opens it at 60 and commits 61 to 76 under the old token is the
+        # fault check 5 is for, never a move's copy.
+        def past(rows, cut):
+            read = {}
+            for item, sequence, epoch in sorted(rows):
+                if sequence > cut.get(item, (0,))[0]:
+                    first, at, many, every = read.get(item, (sequence, epoch, 0, []))
+                    read[item] = (first, at, many + 1, sorted({*every, epoch}))
+            return read
+        cut, group_of, there = {"P0": (60, 40, "open")}, {"P0": 1}, {"P0": 1}
+        rows = [("P0", sequence, 40) for sequence in range(61, 77)]
+        judged = second.copies_past(cut, {"P0": 76}, there)
+        self.assertEqual(judged, cut, "an item already there is judged from the cut")
+        self.names(second.commit_faults(cut, past(rows, judged), group_of, TAKES), "P0", "sequence 61", "epoch 40")
+        self.names(second.close_faults(cut, {"P0": 76}, there), "P0", "76", "60")
+        # An item a move brought in since the kill is still excused, and one
+        # already there whose close the standby holds is no fault.
+        self.assertEqual(second.copies_past(cut, {"P2": 76}, there)["P2"], (76, 0, "open"))
+        self.assertEqual(second.close_faults(cut, {"P2": 76, "P0": 60}, there), [])
+
     def test_the_cut_is_what_a_standby_held_twice_with_all_it_received(self):
         heads, cut = {"P0": (90, 40, "open")}, second.Cut()
         cut.read((True, True, "0/9"), heads)

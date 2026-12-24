@@ -296,16 +296,33 @@ def away_faults(store, placed, heads):
     return [f"wanted every written item of the {store} in its owner's home database, read {named(away)}"] if away else []
 
 
-def copies_past(cut, moved_in):
+def copies_past(cut, moved_in, there=()):
     """5: where check 5 judges each item from. `cut` is the heads the
     promoted standby held, `moved_in` each item a move brought into this
-    database since, with the sequence its source closed at (`moved_in_read`).
-    Up to that sequence the database holds the move's copy of what was
-    committed elsewhere, under the epochs it was committed at there: no
-    commit on this timeline. Its own commits begin past it."""
-    past = {item: (max(at, moved_in.get(item, 0)), epoch, state) for item, (at, epoch, state) in cut.items()}
-    past.update({item: (closed, 0, "open") for item, closed in moved_in.items() if item not in cut})
+    database, with the sequence its source closed at (`moved_in_read`),
+    `there` the items the record placed in it before the kill. Up to that
+    sequence the database holds the move's copy of what was committed
+    elsewhere, under the epochs it was committed at there: no commit on
+    this timeline. Its own commits begin past it. Only an item brought in
+    since the kill is excused so: one already `there` was moved in before
+    it, the row keeps its close for good, and it is judged from the cut
+    (`close_faults`)."""
+    since = {item: closed for item, closed in moved_in.items() if item not in there}
+    past = {item: (max(at, since.get(item, 0)), epoch, state) for item, (at, epoch, state) in cut.items()}
+    past.update({item: (closed, 0, "open") for item, closed in since.items() if item not in cut})
     return past
+
+
+def close_faults(cut, moved_in, there):
+    """5: an item the record placed in the killed database before the kill
+    (`there`) whose move closed past the head the promoted standby held for
+    it (`cut`). The standby lost the end of the copy: the item is unserved
+    until it is copied again (M2 4.2 step 5), and anything committed for it
+    past the cut is a commit on the new timeline, judged by `commit_faults`."""
+    return [f"wanted {item}, in this database before the kill, held to its move's close, sequence {closed}, read "
+            f"the promoted standby's head at {cut.get(item, (0,))[0]}: the end of its copy is lost"
+            for item, closed in sorted(moved_in.items())
+            if item in there and closed > cut.get(item, (0,))[0]]
 
 
 def work_faults(store, placed, written, rows, seats, d=KILLED):
@@ -640,8 +657,10 @@ def lose(s, h, store, item):
     # 5 and 7: each database's change log past what it held.
     cut = cuts[promoted].heads
     moved_in = moved_in_read(h.psql(moved_in_sql(store, KILLED)))
-    past, logs = changes_past(h, store, copies_past(cut, moved_in), promoted) if cut is not None else ({}, {})
-    faults = commit_faults(cut, past, of_component(was["placed"], store, KILLED), read["takes"], logs)
+    there = of_component(was["placed"], store, KILLED)
+    past, logs = changes_past(h, store, copies_past(cut, moved_in, there), promoted) if cut is not None else ({}, {})
+    faults = commit_faults(cut, past, there, read["takes"], logs)
+    faults += close_faults(cut, moved_in, there) if cut is not None else []
     s.check(not faults, f"{what} database: nothing committed on the new timeline under the old token ({said_by(faults)})")
     name, times = item
     past, logs = changes_past(h, store, first_heads, first)
