@@ -447,3 +447,121 @@ fn the_calls_context() -> crate::decide::Context {
         ..Default::default()
     }
 }
+
+// ── What is refused is never refused for good (PR 257, the book's close) ──
+
+/// One call at 2.50, of multiplier 100: 250.00 of gross, to `account`.
+fn one_calls_worth(account: &str) -> Allocation {
+    Allocation {
+        account_id: account.into(),
+        quantity: d("1"),
+        average_price: usd("2.50"),
+        gross_amount: usd("250.00"),
+        net_amount: usd("250.00"),
+        ..Default::default()
+    }
+}
+
+/// The executions booked as the order's, whole, to `allocations`.
+async fn booked(
+    w: &Wired,
+    order_id: &str,
+    execution_ids: Vec<String>,
+    allocations: Vec<Allocation>,
+) -> Result<Booking, String> {
+    send_from(
+        &w.bus,
+        BOOK_ORDER,
+        "meridian.v1.BookOrderRequest",
+        &BookOrderRequest {
+            order_id: order_id.into(),
+            execution_ids,
+            allocations,
+            hand_off: false,
+            idempotency_key: String::new(),
+        },
+        &everywhere(TRADER),
+    )
+    .await
+    .map(|reply| BookingReply::decode(&reply[..]).unwrap().booking.unwrap())
+}
+
+/// A user whose write scope is every account's.
+fn everywhere(subject: &'static str) -> As {
+    As {
+        scope: None,
+        ..person(subject)
+    }
+}
+
+/// The sweep of what bookings owe, as the process runs it.
+fn swept_children(w: &Wired) -> usize {
+    tokio::task::block_in_place(|| {
+        crate::booking_service::sweep_children(&w.bus, w.store.as_ref()).unwrap()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_booking_of_a_multiplier_owed_its_post_is_held_and_then_posted_by_the_sweep() {
+    // The sweep reads no record. It decides a post and a hold by the
+    // booking's own children and time, never by its executions' gross: a
+    // booking of a call of multiplier 100 is posted by it as a share's is.
+    let w = wired();
+    instrument_store(&w);
+    waits(&w, OTHER, false).await;
+    let (order, placement) = placed(&w, call_order(), "1").await;
+    let mut filled = fill(&placement, "1", "VENUE-SWEEP-1");
+    filled.price = usd("2.50");
+    let execution = execute(&w, &filled).await.unwrap().execution.unwrap();
+    order_command(
+        &w,
+        crate::booking_service::SET_ALLOCATION_INSTRUCTION,
+        "meridian.v1.SetAllocationInstructionRequest",
+        &SetAllocationInstructionRequest {
+            order_id: order.order_id.clone(),
+            allocation_instruction: Some(AllocationInstruction {
+                lines: vec![AllocationLine {
+                    account_id: OTHER.into(),
+                    quantity: d("1"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            reason: "the client's account".into(),
+            idempotency_key: String::new(),
+        },
+        &everywhere(PM),
+    )
+    .await
+    .unwrap();
+    // The writer stops before the child: the booking is owed its post.
+    w.store
+        .crash_when(Some(Box::new(|_, key| key.starts_with("allocation-in:"))));
+    let booking = booked(
+        &w,
+        &order.order_id,
+        vec![execution.execution_id],
+        vec![one_calls_worth(OTHER)],
+    )
+    .await
+    .unwrap();
+    let held = || {
+        let book = w.store.book(ACC).unwrap();
+        book.ledger.bookings[&booking.booking_id].clone()
+    };
+    assert!(!held().posted && held().held_alert.is_empty());
+    // Past its bound the sweep holds it, its alert raised.
+    w.clock.advance(crate::booking::PENDING_BOUND_NS + 1);
+    assert_eq!(swept_children(&w), 1);
+    assert!(!held().posted && !held().held_alert.is_empty());
+    // The child can be made: the same sweep makes it and posts the booking.
+    w.store.crash_when(None);
+    assert_eq!(swept_children(&w), 2, "the child, and the post");
+    assert!(held().posted);
+    assert_eq!(
+        cash_of(&w),
+        "0",
+        "250.00 out by the fill, and to the client"
+    );
+    assert_eq!(swept_children(&w), 0, "nothing owed");
+}
