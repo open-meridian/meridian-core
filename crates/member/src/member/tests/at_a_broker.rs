@@ -459,6 +459,92 @@ async fn standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_rea
     second.looking.abort();
 }
 
+/// The review of b925dfdd..19d5d6f6, finding 3(b): a refused tail at a real
+/// server, where a refusal is counted against the subject the server
+/// named, not, as on the stand-in before, against every topic alike. A
+/// standby as `moved`, started as a member starts one
+/// ([`StandingBy::until_held_seeing`]), at the server that takes its asks
+/// and refuses its change log's tail: refused by the tail's own count,
+/// with no publish counted refused, it is never ready there and leaves the
+/// free Lease; after a lease duration it makes its connection again, and
+/// again where it lands at that server, and takes the Lease at a server
+/// that holds its tail, never at the one that refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the test broker's three-server cluster: make test-broker runs it"]
+async fn a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held() {
+    let (backend, bus) = at_the_cluster("moved").await;
+    let api = Unreliable::default();
+    let seen = Arc::new(Asked::asking(&bus, "moved"));
+    let standing_by = StandingBy {
+        bus: Arc::clone(&bus),
+        component: "bor",
+        domain: Some("moved"),
+        ready_lag: 5 * SECOND,
+        look_every: SECOND,
+        newer: None,
+    };
+    let (mut elector, gate) = (a_member(&api, "moved-b_1", LEASE), Arc::clone(&seen));
+    let began = Instant::now();
+    let standing = tokio::spawn(async move {
+        let (_never, mut told) = tokio::sync::watch::channel(false);
+        standing_by
+            .until_held_seeing(&mut elector, &mut told, Some(gate))
+            .await
+    });
+    let tail = meridian_changes::every_changes_topic("moved");
+    let asked = meridian_changes::read_changes_topic("moved");
+    assert!(
+        happens(5 * SECOND, || seen.not_taking() == Some(NotTaking::Refused)).await,
+        "its tail at {REFUSES} was not read as refused: {:?}, its tail's count {:?}",
+        seen.not_taking(),
+        bus.refused(&tail)
+    );
+    let first = seen.refusals().connection;
+    // Under a lease duration from its start: on its first connection yet.
+    while began.elapsed() < LEASE - SECOND {
+        let (of_the_tail, of_its_asks) = (bus.refused(&tail), bus.refused(&asked));
+        assert_eq!(of_the_tail.connection, first, "its connection changed");
+        assert!(
+            of_the_tail.subscriptions > 0,
+            "refused, and not by its tail's own count: {of_the_tail:?}"
+        );
+        assert_eq!(
+            of_its_asks.publishes, 0,
+            "its asks are taken at {REFUSES}: {of_its_asks:?}"
+        );
+        assert_eq!(seen.not_taking(), Some(NotTaking::Refused));
+        assert!(!ready(), "its tail refused, and the process ready");
+        assert_eq!(holder(&api), None, "its tail refused, the Lease taken");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A lease duration refused at each landing at the refusing server, a
+    // third of them by the library's choice: fourteen at the most here.
+    let took = tokio::time::timeout(90 * SECOND, standing).await;
+    let (connection, server) = backend.connection();
+    println!(
+        "a tail refused at {REFUSES} to the take at {server}: {:?}, {} connection(s) made again",
+        began.elapsed(),
+        connection - first
+    );
+    assert!(
+        matches!(took, Ok(Ok(true))),
+        "no Lease taken {:?} on: its look says {:?} at {server}",
+        began.elapsed(),
+        seen.not_taking()
+    );
+    assert_ne!(
+        server, REFUSES,
+        "it took the Lease where its tail is refused"
+    );
+    assert!(connection > first, "it made its connection again");
+    assert!(
+        began.elapsed() >= LEASE,
+        "taken {:?} in: under a lease duration refused",
+        began.elapsed()
+    );
+    assert_eq!(holder(&api), Some("moved-b_1".into()));
+}
+
 /// The second pass's finding 6, read then and shown here: the client's
 /// `force_reconnect` returns when the command is queued, and the member
 /// waits a lease duration for the connection's number to change. A

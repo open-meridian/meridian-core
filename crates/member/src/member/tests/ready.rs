@@ -257,8 +257,9 @@ async fn a_standby_whose_tail_is_refused_makes_its_connection_again_and_takes_th
             .finish(),
     );
     let (broker, bus) = a_broker("ready-tail-refused");
-    // Its server refuses its tail's subscription; the next holds it.
-    broker.subscriptions.store(1, Ordering::SeqCst);
+    // Its server refuses its tail's subscription, and no other of its
+    // own; the next holds it.
+    broker.tails.store(1, Ordering::SeqCst);
     broker.next.lock().unwrap().push_back((0, false));
     let api = Unreliable::default();
     let seen = Arc::new(Asked::asking(&bus, "book"));
@@ -326,7 +327,7 @@ async fn a_tails_refusal_counted_after_the_broker_said_held_is_read_at_the_next_
     tokio::time::sleep(3 * SECOND).await;
     assert!(ready(), "ready beside its writer, its tail held");
     // Counted now, on the connection it has.
-    broker.subscriptions.store(1, Ordering::SeqCst);
+    broker.tails.store(1, Ordering::SeqCst);
     tokio::time::sleep(SECOND + Duration::from_millis(100)).await;
     assert!(
         !ready(),
@@ -871,12 +872,65 @@ async fn nothing_says_ready_after_a_standby_takes_its_lease() {
     }
 }
 
+/// The review of b925dfdd..19d5d6f6, finding 3(a): "stopped and not waited
+/// for", where it can be told from "stopped". On several threads, the
+/// verdict's task is inside a poll -- its ask holding its thread for two
+/// and a half seconds before its server takes it -- while the look, on
+/// another, takes the Lease its writer gave up: the task is stopped in
+/// that poll, and the poll still ends by saying the standby ready. The
+/// standing-by waits for it to have stopped before the member says
+/// anything as a writer, so nothing says ready after. On the one thread of
+/// the test above a stopped task is never inside a poll, and that test
+/// passes with the wait taken out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_says_ready_after_a_standby_takes_its_lease_with_its_verdict_inside_a_poll() {
+    let (broker, bus) = a_broker("ready-stopped-in-a-poll");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    until("ready", ready).await;
+    // Its next ask holds its task's thread; once it does, its writer gives
+    // the Lease up, for a look within the second.
+    *broker.holds_an_ask.lock().unwrap() = Duration::from_millis(2_500);
+    until("an ask holding its thread", || {
+        broker.holding.load(Ordering::SeqCst)
+    })
+    .await;
+    named(&api, "");
+    assert_eq!(
+        tokio::time::timeout(4 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "it takes the Lease given up"
+    );
+    let took = Instant::now();
+    while took.elapsed() < 3 * SECOND {
+        assert!(
+            !ready(),
+            "ready {} ms after it took the Lease: said by a verdict stopped inside its poll and \
+             not waited for, over the writer's own word",
+            took.elapsed().as_millis()
+        );
+        assert_eq!(said().mode(), Mode::Writer.as_str());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A task of a standing-by that ends by itself is never silent: the
 /// standing-by ends with it, not ready. A standby whose tail's
 /// subscription ends -- its following returns -- stands by no longer and
 /// is not ready, and its log says which task ended. Left standing by, its
 /// verdict said "ready" on a tail nobody heard, and its lag stayed at its
-/// last value.
+/// last value. The subscription ends once the standby has said ready (the
+/// review of b925dfdd..19d5d6f6, finding 3(c)): ended at its first poll,
+/// nothing had said ready yet, and the test passed with nothing saying
+/// "not ready" as the standing-by ended.
 #[tokio::test(start_paused = true)]
 async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
     let logged = Warned::default();
@@ -891,7 +945,7 @@ async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
             .finish(),
     );
     let (broker, bus) = a_broker("ready-ended");
-    broker.ends_subscriptions.store(true, Ordering::SeqCst);
+    *broker.ending.lock().unwrap() = Some(meridian_bus::MemoryBackend::new());
     let api = Unreliable::default();
     let mut writer = a_member(&api, "bor-old_1");
     assert_eq!(
@@ -900,6 +954,8 @@ async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
     );
     let seen = Arc::new(Asked::asking(&bus, "book"));
     let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    until("ready", ready).await;
+    drop(broker.ending.lock().unwrap().take());
     assert_eq!(
         tokio::time::timeout(3 * SECOND, standing)
             .await
@@ -907,8 +963,56 @@ async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
         Ok(Some(false)),
         "its following ended: it stands by no longer, holding nothing"
     );
+    assert!(!ready(), "not ready as it ends, having been ready");
     assert_eq!(logged.count("a task of its standing-by ended by itself"), 1);
     assert_eq!(logged.count("ended=\"following\""), 1);
+    let ended = tokio::time::Instant::now();
+    while ended.elapsed() < 3 * SECOND {
+        assert!(!ready(), "and nothing says it ready after");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(holder(&api), Some("bor-old_1".into()));
+}
+
+/// The review of b925dfdd..19d5d6f6, finding 3(d): a verdict that panics
+/// is a task that ended by itself. A standby ready beside its writer, its
+/// verdict's task then panicking at an ask: the standing-by ends with it,
+/// not ready, its log naming the task, and nothing says ready after. Left
+/// standing by, the last word of a verdict nobody makes any more -- ready
+/// -- stood for good.
+#[tokio::test(start_paused = true)]
+async fn a_standing_by_whose_verdict_panics_ends_not_ready() {
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (broker, bus) = a_broker("ready-panicked");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    until("ready", ready).await;
+    broker.panics_asks.store(true, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(3 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(false)),
+        "its verdict panicked: it stands by no longer, holding nothing"
+    );
+    assert_eq!(logged.count("a task of its standing-by ended by itself"), 1);
+    assert_eq!(logged.count("ended=\"verdict\""), 1);
     let ended = tokio::time::Instant::now();
     while ended.elapsed() < 3 * SECOND {
         assert!(!ready(), "and nothing says it ready after");

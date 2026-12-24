@@ -2039,8 +2039,9 @@ test-broker: network runtime-image tests-image
 	@# The seat's one property on the three-server cluster (DL 2026-12-23,
 	@# the roll across the grammar, third round): a writer one server
 	@# refuses and the next holds keeps its Lease, one every server refuses
-	@# gives it up once, standbys a server refuses take nothing, and a
-	@# connection made again is counted afresh. Each makes members until
+	@# gives it up once, standbys a server refuses take nothing, a
+	@# connection made again is counted afresh, and a standby whose tail one
+	@# server refuses takes the Lease only where it is held. Each makes members until
 	@# the client library has picked the server it needs, so they take a
 	@# minute or two; what each saw is printed (--nocapture).
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=broker-seat tests \
@@ -2049,13 +2050,15 @@ test-broker: network runtime-image tests-image
 		member::tests::at_a_broker::a_writer_every_server_refuses_gives_its_lease_up_once \
 		member::tests::at_a_broker::standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_reads_as_taken \
 		member::tests::at_a_broker::a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it \
+		member::tests::at_a_broker::a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held \
 		>.test-broker-seat.log 2>&1 \
 		|| { echo "test-broker FAILED: the seat at a real broker. The last 60 lines, and the whole of it in .test-broker-seat.log:" >&2; \
 		     tail -60 .test-broker-seat.log >&2; exit 1; }
 	@for ran in a_writer_refused_at_one_server_and_held_at_the_next_keeps_its_lease \
 			a_writer_every_server_refuses_gives_its_lease_up_once \
 			standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_reads_as_taken \
-			a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it; do \
+			a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it \
+			a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held; do \
 		grep -q "$$ran" .test-broker-seat.log \
 			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-seat.log)" >&2; exit 1; }; \
 	done

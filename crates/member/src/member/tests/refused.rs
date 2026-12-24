@@ -15,14 +15,20 @@ use super::super::standing::stand_by_seeing;
 use super::*;
 
 /// A broker's server as one member's bus sees it: the connection the
-/// member has now, the refusals of its subscription counted on it, and
-/// whether it refuses the member's asks. An ask it refuses is dropped, so
+/// member has now, the refusals counted on it of its subscriptions -- a
+/// change log's tail apart from every other, as the bus counts each
+/// subject's alone -- and whether it refuses the member's asks. An ask it refuses is dropped, so
 /// its asker hears nothing for as long as it waits, as at a real server;
 /// the refusal is counted when `says` says.
 pub(super) struct Broker {
     inner: meridian_bus::MemoryBackend,
     connection: AtomicU64,
+    /// The refusals of its subscription to any topic but a change log's
+    /// tail: `read-changes`, which a writer serves.
     pub(super) subscriptions: AtomicU64,
+    /// And of its subscription to a change log's tail, which a standby
+    /// follows ([`is_a_tail`]). None on a connection just made.
+    pub(super) tails: AtomicU64,
     pub(super) refuses_asks: AtomicBool,
     publishes: Arc<AtomicU64>,
     pub(super) says: std::sync::Mutex<Says>,
@@ -45,8 +51,22 @@ pub(super) struct Broker {
     /// real one does (the bus's `nats/subscribing.rs`, `made`).
     subscribed: std::sync::Mutex<std::collections::HashSet<String>>,
     pub(super) asked_for_one_not_subscribed: AtomicBool,
-    /// Whether a subscription made from now on ends at once.
-    pub(super) ends_subscriptions: AtomicBool,
+    /// Where a subscription made while this holds one is made: it ends
+    /// when this is taken out and dropped.
+    pub(super) ending: std::sync::Mutex<Option<meridian_bus::MemoryBackend>>,
+    /// How long the next ask holds the thread that polls it before its
+    /// server takes it, and whether it has begun to: its asker's task is
+    /// inside that poll meanwhile, and what it does as the ask returns is
+    /// done in the same poll.
+    pub(super) holds_an_ask: std::sync::Mutex<Duration>,
+    pub(super) holding: AtomicBool,
+    /// Whether an ask panics in the task that makes it.
+    pub(super) panics_asks: AtomicBool,
+}
+
+/// Whether `topic` is a change log's tail, every partition's.
+fn is_a_tail(topic: &str) -> bool {
+    topic.ends_with(".internal.changes.*")
 }
 
 /// When a server's refusal of an ask is counted.
@@ -71,11 +91,10 @@ impl meridian_bus::Backend for Broker {
     }
     fn subscribe(&self, pattern: &str) -> meridian_bus::Subscription {
         self.subscribed.lock().unwrap().insert(pattern.to_string());
-        if self.ends_subscriptions.load(Ordering::SeqCst) {
-            // Of a backend that is gone as this returns.
-            return meridian_bus::MemoryBackend::new().subscribe(pattern);
+        match &*self.ending.lock().unwrap() {
+            Some(ending) => ending.subscribe(pattern),
+            None => self.inner.subscribe(pattern),
         }
-        self.inner.subscribe(pattern)
     }
     fn subscribe_shared(&self, pattern: &str, group: &str) -> meridian_bus::Subscription {
         self.inner.subscribe_shared(pattern, group)
@@ -90,6 +109,15 @@ impl meridian_bus::Backend for Broker {
         timeout: Duration,
     ) -> meridian_bus::Answer<'a> {
         Box::pin(async move {
+            assert!(
+                !self.panics_asks.load(Ordering::SeqCst),
+                "an ask that panics in its asker's task"
+            );
+            let held = std::mem::take(&mut *self.holds_an_ask.lock().unwrap());
+            if !held.is_zero() {
+                self.holding.store(true, Ordering::SeqCst);
+                std::thread::sleep(held);
+            }
             if self.lost.load(Ordering::SeqCst) {
                 tokio::time::sleep(timeout).await;
                 return Err(meridian_bus::BusError::Timeout {
@@ -119,10 +147,10 @@ impl meridian_bus::Backend for Broker {
             })
         })
     }
-    fn refused(&self, _: &str) -> Refusals {
+    fn refused(&self, topic: &str) -> Refusals {
         Refusals {
             connection: self.connection.load(Ordering::SeqCst),
-            subscriptions: self.subscriptions.load(Ordering::SeqCst),
+            subscriptions: self.refused_of(topic),
             publishes: self.publishes.load(Ordering::SeqCst),
             lost: self.lost.load(Ordering::SeqCst),
         }
@@ -150,7 +178,7 @@ impl meridian_bus::Backend for Broker {
                     detail: "the connection is gone".into(),
                 });
             }
-            match self.subscriptions.load(Ordering::SeqCst) {
+            match self.refused_of(topic) {
                 0 => Ok(()),
                 _ => Err(meridian_bus::BusError::HandlerFailed {
                     topic: topic.to_string(),
@@ -162,12 +190,22 @@ impl meridian_bus::Backend for Broker {
 }
 
 impl Broker {
+    /// The refusals counted of the member's subscription to `topic`.
+    fn refused_of(&self, topic: &str) -> u64 {
+        if is_a_tail(topic) {
+            self.tails.load(Ordering::SeqCst)
+        } else {
+            self.subscriptions.load(Ordering::SeqCst)
+        }
+    }
+
     /// The member's connection made again, at a server that refuses
     /// `subscriptions` of its change log's and, where `asks`, its asks.
     pub(super) fn made_again(&self, subscriptions: u64, asks: bool) {
         self.connection.fetch_add(1, Ordering::SeqCst);
         self.lost.store(false, Ordering::SeqCst);
         self.subscriptions.store(subscriptions, Ordering::SeqCst);
+        self.tails.store(0, Ordering::SeqCst);
         self.publishes.store(0, Ordering::SeqCst);
         self.refuses_asks.store(asks, Ordering::SeqCst);
     }
@@ -180,6 +218,7 @@ pub(super) fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
         inner: meridian_bus::MemoryBackend::new(),
         connection: AtomicU64::new(1),
         subscriptions: AtomicU64::new(0),
+        tails: AtomicU64::new(0),
         refuses_asks: AtomicBool::new(false),
         publishes: Arc::default(),
         says: std::sync::Mutex::default(),
@@ -190,7 +229,10 @@ pub(super) fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
         lost: AtomicBool::new(false),
         subscribed: std::sync::Mutex::default(),
         asked_for_one_not_subscribed: AtomicBool::new(false),
-        ends_subscriptions: AtomicBool::new(false),
+        ending: std::sync::Mutex::default(),
+        holds_an_ask: std::sync::Mutex::default(),
+        holding: AtomicBool::new(false),
+        panics_asks: AtomicBool::new(false),
     });
     let bus = Arc::new(Bus::single(
         named,
