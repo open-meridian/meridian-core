@@ -14160,6 +14160,9 @@ async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
 #[path = "postgres/seats.rs"]
 mod seats;
 
+#[path = "postgres/attempts.rs"]
+mod attempts;
+
 #[path = "postgres/generations.rs"]
 mod generations;
 

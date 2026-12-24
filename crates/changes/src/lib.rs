@@ -650,6 +650,26 @@ impl Fence {
         self.stopped.store(true, Ordering::SeqCst);
     }
 
+    /// Hold no token and no identity from here: the seat's token, each
+    /// item's, where the take placed each and what it left unserved, all
+    /// dropped, as before any take. What each store of a member does where
+    /// its attempt at a seat did not come through though this store's raise
+    /// committed (the take-over's rule A, CTO 2026-12-24): until its next
+    /// raise it follows no timeline and re-takes nothing; its heads stay
+    /// where the raise left them, and the next seat's higher epoch raises
+    /// them again. Not [`Fence::stop`]: a fence told to stop stays so, and
+    /// this one commits again once a take is adopted.
+    pub fn forget_taken(&self) {
+        let mut items = self.items();
+        items.clear();
+        self.unserved().clear();
+        self.placed().clear();
+        *self.held() = token::Token {
+            generation: 0,
+            epoch: 0,
+        };
+    }
+
     /// Whether [`Fence::stop`] was called.
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)

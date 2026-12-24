@@ -544,6 +544,16 @@ fn two_book_databases(
     count: u32,
     bound: Option<u32>,
 ) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
+    two_book_databases_as(count, bound.map(|ms| (1, ms)), None)
+}
+
+/// [`two_book_databases`], the bound on the sessions of the database
+/// `bounded` names, and each store re-taking as `retakes_as` where given.
+pub(super) fn two_book_databases_as(
+    count: u32,
+    bounded: Option<(usize, u32)>,
+    retakes_as: Option<&'static str>,
+) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
     let urls: Vec<Scratch> = (0..2)
         .map(|_| {
             let (url, migrated) = isolated();
@@ -555,18 +565,20 @@ fn two_book_databases(
         .iter()
         .enumerate()
         .map(|(d, url)| {
-            let url = match (d, bound) {
-                (1, Some(ms)) => {
+            let url = match bounded {
+                Some((silent, ms)) if silent == d => {
                     let joined = if url.contains('?') { '&' } else { '?' };
                     format!("{url}{joined}options=-c%20statement_timeout%3D{ms}")
                 }
                 _ => url.to_string(),
             };
-            Arc::new(
-                PostgresStore::connect(&url, 2)
-                    .unwrap()
-                    .with_partitions(count),
-            )
+            let store = PostgresStore::connect(&url, 2)
+                .unwrap()
+                .with_partitions(count);
+            Arc::new(match retakes_as {
+                Some(component) => store.retaking_as(component),
+                None => store,
+            })
         })
         .collect();
     // Placing and looking its accounts up in the book's record at its
@@ -579,7 +591,7 @@ fn two_book_databases(
 }
 
 /// `with_items`, each item in the database the record names for it.
-fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
+pub(super) fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
     let mut by = with_items(
         epoch,
         &items
@@ -593,7 +605,7 @@ fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::To
     by
 }
 
-fn epoch_in(url: &str, partition: &str) -> i64 {
+pub(super) fn epoch_in(url: &str, partition: &str) -> i64 {
     postgres::Client::connect(url, postgres::NoTls)
         .unwrap()
         .query_one(

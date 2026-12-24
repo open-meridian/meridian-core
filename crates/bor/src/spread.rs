@@ -1059,7 +1059,18 @@ impl Store for Spread {
     }
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
-        self.raise_all(by)
+        // An attempt that does not come through leaves no store of its
+        // member holding a token or an identity (the take-over's rule A,
+        // CTO 2026-12-24): `raise_all` answers an error only after every
+        // database's raise answered, and each that committed adopted. Left
+        // so, that store's next connection on a new timeline re-took the
+        // seat through the record from the next attempt's reach, no Lease
+        // read; or, the seat another's since, was never handed out again.
+        self.raise_all(by).inspect_err(|_| {
+            for store in &self.stores {
+                store.forget_taken();
+            }
+        })
     }
 
     fn head_epoch(&self) -> Result<u64> {

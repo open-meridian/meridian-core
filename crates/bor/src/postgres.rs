@@ -314,6 +314,17 @@ impl PostgresStore {
         self
     }
 
+    /// Hold no token and no identity of a take from here
+    /// ([`meridian_changes::Fence::forget_taken`]): what this store does
+    /// where its member's attempt at a seat did not come through (the
+    /// take-over's rule A). Under the watch's own exclusion, so no look at
+    /// the timeline reads a fence half dropped, and none in flight re-takes
+    /// after it.
+    pub(crate) fn forget_taken(&self) {
+        let _alone = self.watch.alone();
+        self.fence.forget_taken();
+    }
+
     /// The store's watch on its database's identity: what a test marks
     /// moved, as a connection reaching a new timeline does.
     #[doc(hidden)]
