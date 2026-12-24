@@ -143,6 +143,9 @@ pub struct Context {
     /// The lake did not answer that read in time: the fill is refused to
     /// be tried again, never priced at a factor nobody read.
     pub factors_unavailable: bool,
+    /// For an accept, by execution: the same read for each pool's fill its
+    /// report took no factor for, its record or the lake not answering then.
+    pub accepted_factors: BTreeMap<String, (meridian_pb::v1::Decimal, crate::orders::FactorRow)>,
     /// Step 3d (section 6.3): the partition of each account a booking
     /// allocates to, as the service read it before the lock (empty where not
     /// placed yet); its legs then balance through each partition's clearing

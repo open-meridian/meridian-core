@@ -709,3 +709,150 @@ async fn the_backfill_reads_the_record_of_every_execution_it_asks_about() {
     });
     assert_eq!(backfilled, Ok(1), "the bond's booking");
 }
+
+/// A venue's fill of 500,000 of the pool at 98, on no order, stating no
+/// factor.
+fn pool_on_no_order(venue_id: &str) -> ReportExecutionRequest {
+    let mut done = unmatched("500000", venue_id, Side::Buy);
+    done.instrument_id = POOL.into();
+    done.price = usd("98.00");
+    done
+}
+
+/// `execution` accepted onto a new order.
+async fn accepted_new(w: &Wired, execution: &Execution) -> Result<AcceptExecutionReply, String> {
+    let id = execution.execution_id.as_str();
+    accept(w, &[id], to_new_order("core"), &person(TRADER)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pools_fill_on_no_order_is_accepted_at_its_factor_though_its_record_was_not_read() {
+    // The instrument store away, the book cannot tell the fill is a pool's
+    // and takes no factor for it: it is kept, moving nothing. Its accept is
+    // of 500,000 x 0.505 x 0.98, 247,450.00: never 490,000.00, the face
+    // priced as though no factor applied.
+    let w = wired();
+    let away = instrument_store(&w);
+    lake_answering(&w, Arc::new(AtomicBool::new(true)));
+    waits(&w, ACC, false).await;
+    away.store(true, Ordering::SeqCst);
+    let reported = execute(&w, &pool_on_no_order("POOL-NONE-1")).await.unwrap();
+    away.store(false, Ordering::SeqCst);
+    let execution = reported.execution.unwrap();
+    assert!(execution.factor_taken.is_none());
+    let reply = accepted_new(&w, &execution).await.unwrap();
+    assert_eq!(cash_of(&w), "-247450.00");
+    // Kept with the fill, so its booking grosses it as its cash moved.
+    let accepted = &reply.executions[0];
+    assert_eq!(read(&accepted.factor_taken), "0.505");
+    let booking = booked(
+        &w,
+        &accepted.order_id,
+        vec![accepted.execution_id.clone()],
+        vec![Allocation {
+            account_id: ACC.into(),
+            quantity: d("500000"),
+            average_price: usd("98.00"),
+            gross_amount: usd("247450.00"),
+            net_amount: usd("247450.00"),
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(booking.state, BookingState::Booked as i32);
+    // And a rebuild from the journal holds what the book does.
+    let journal = w.store.journal(ACC).unwrap();
+    let replayed = crate::Book::replay(ACC, &journal[0].partition.clone(), &journal).unwrap();
+    assert_eq!(
+        replayed.ledger.executions[&execution.execution_id].factor_taken,
+        "0.505"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_of_a_pools_fill_waits_for_the_factor_its_report_did_not_take() {
+    // The lake silent, and then holding no row: the accept is refused, to
+    // be sent again or naming the factor, and accepted once one is
+    // published. Never priced as though none applied.
+    let w = wired();
+    instrument_store(&w);
+    waits(&w, ACC, false).await;
+    let reported = execute(&w, &pool_on_no_order("POOL-NONE-2")).await.unwrap();
+    let execution = reported.execution.unwrap();
+    let refused = accepted_new(&w, &execution).await.unwrap_err();
+    assert!(refused.contains("sent again"), "{refused}");
+    let publishing = Arc::new(AtomicBool::new(false));
+    lake_answering(&w, publishing.clone());
+    let refused = accepted_new(&w, &execution).await.unwrap_err();
+    assert_eq!(named(&refused), vec!["factor_used"], "{refused}");
+    assert_eq!(cash_of(&w), "0", "no cash moved");
+    publishing.store(true, Ordering::SeqCst);
+    accepted_new(&w, &execution).await.unwrap();
+    assert_eq!(cash_of(&w), "-247450.00");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_pools_fill_is_refused_whenever_its_record_was_not_read() {
+    // The handler asks the lake for no factor where the record was not
+    // read ("not read" is not "not a pool"): the refusal always follows.
+    let w = wired();
+    let away = instrument_store(&w);
+    lake_answering(&w, Arc::new(AtomicBool::new(true)));
+    let pool = ProposeOrderRequest {
+        instrument_id: POOL.into(),
+        price_basis: PriceBasis::PercentOfPar as i32,
+        limit_price: usd("98.50"),
+        ..buy("500000")
+    };
+    let (_, placement) = placed(&w, pool, "500000").await;
+    let mut filled = fill(&placement, "500000", "POOL-PLACED-1");
+    filled.price = usd("98.00");
+    away.store(true, Ordering::SeqCst);
+    let refused = execute(&w, &filled).await.unwrap_err();
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::ReferenceUnavailable),
+        "{refused}"
+    );
+    assert_eq!(executions(&w), 0, "nothing recorded");
+    away.store(false, Ordering::SeqCst);
+    // Read, and matched under the lock to a pool the handler did not read.
+    let ctx = answered_without_the_instrument();
+    let refused = under_the_lock(&w, "fill:POOL-PLACED-1", |book, head| {
+        crate::order_decide::report_execution(book, head, &ctx, &filled)
+    })
+    .unwrap_err();
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::ReferenceUnavailable),
+        "{refused}"
+    );
+    execute(&w, &filled).await.unwrap();
+    assert_eq!(cash_of(&w), "-247450.00");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_provisional_factor_taken_at_the_accept_is_awaited_by_the_lot_it_opens() {
+    // The factor taken at the accept is the latest before its month's, the
+    // month's unpublished: its lot waits for that month as one a placed
+    // fill opened does, and the revision finds the fill.
+    let w = wired();
+    instrument_store(&w);
+    waits(&w, ACC, false).await;
+    let mut done = pool_on_no_order("POOL-NONE-3");
+    done.settlement_date = "2025-11-12".into();
+    let execution = execute(&w, &done).await.unwrap().execution.unwrap();
+    let rows = lake_holding(&w);
+    rows.lock().unwrap().push(factor_row("202509", "0.505", 1));
+    let reply = accepted_new(&w, &execution).await.unwrap();
+    assert_eq!(reply.executions[0].factor_month_awaited, "202510");
+    let lots = pool_lots(&w);
+    assert_eq!(lots.len(), 1);
+    assert_eq!(lots[0].factor_month_awaited, "202510");
+    rows.lock().unwrap().push(factor_row("202510", "0.49", 1));
+    assert_eq!(swept(&w), 1);
+    // 500,000 x 0.98 x 0.49.
+    assert_eq!(cash_of(&w), "-240100.00");
+    assert!(pool_lots(&w)[0].factor_month_awaited.is_empty());
+}

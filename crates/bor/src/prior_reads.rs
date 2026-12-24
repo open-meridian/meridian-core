@@ -8,7 +8,7 @@
 use meridian_bus::Bus;
 
 use crate::decide::Context;
-use crate::service::references;
+use crate::service::{latest_factor, references, settlement_month, FactorRead};
 use crate::store::{Store, StoreError, CONTROL_ACCOUNT};
 
 /// What the instrument store says of the order's instrument, and of each of
@@ -51,6 +51,43 @@ pub(crate) fn order_records(
     ctx.reference_unavailable |= found.unavailable;
     ctx.references_answered()
         .map_err(|failed| failed.on_the_bus())
+}
+
+/// The factor of each pool's or tranche's fill an accept names that holds
+/// none, read before the lock as its report reads it (W11.11): the report
+/// took none where the instrument store or the lake did not answer it, or
+/// no row was published yet. The lock refuses to price one still without.
+pub(crate) fn factors_to_accept(
+    bus: &Bus,
+    store: &dyn Store,
+    account: &str,
+    execution_ids: &[String],
+    ctx: &mut Context,
+) -> Result<(), String> {
+    let book = store.book(account).map_err(|failed| failed.on_the_bus())?;
+    for id in execution_ids {
+        let Some(held) = book.ledger.executions.get(id) else {
+            continue;
+        };
+        let execution = &held.execution;
+        let pooled = ctx.is_pooled(&execution.instrument_id);
+        if held.factor().is_some() || !pooled.map_err(|failed| failed.on_the_bus())? {
+            continue;
+        }
+        let month = settlement_month(&[
+            &execution.settlement_date,
+            &execution.computed_settlement_date,
+            &execution.trade_date,
+        ]);
+        match month.map(|month| latest_factor(bus, &execution.instrument_id, &month)) {
+            Some(FactorRead::Taken(factor, row)) => {
+                ctx.accepted_factors.insert(id.clone(), (factor, row));
+            }
+            Some(FactorRead::Unavailable) => ctx.factors_unavailable = true,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The escape hatch's setting in force (W11.36), read from the control

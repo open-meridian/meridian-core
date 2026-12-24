@@ -3408,7 +3408,11 @@ fn trade_lines(
                 .get(&execution.execution_id)
                 .and_then(orders::ExecutionHeld::factor)
         })
-        .or_else(|| ctx.factor_taken.filter(|_| pooled));
+        .or_else(|| ctx.factor_taken.filter(|_| pooled))
+        .or_else(|| Some(ctx.accepted_factors.get(&execution.execution_id)?.0));
+    if pooled && factor.is_none() {
+        return Err(crate::factors::none_taken(ctx));
+    }
     let multiplier = ctx.fill_multiplier(&execution.instrument_id, factor.as_ref())?;
     let pooled_cents = |field: &str, value: Exact| -> Result<Exact> {
         if pooled {
@@ -4209,18 +4213,7 @@ fn factor_holds(
             ));
         }
     } else if !bust && ctx.factor_taken.is_none() && ctx.is_pooled(instrument)? {
-        if ctx.factors_unavailable {
-            return Err(StoreError::Unavailable(
-                "the lake did not answer for the pool's latest factor in time; nothing was \
-                 recorded, and the same fill may be sent again"
-                    .into(),
-            ));
-        }
-        return Err(malformed(
-            &["factor_used"],
-            "a pool's or a tranche's fill states the factor it was done at, or takes the latest \
-             one the agency published for its settlement month, and the lake holds none (986)",
-        ));
+        return Err(crate::factors::none_taken(ctx));
     }
     Ok(())
 }
@@ -4233,8 +4226,9 @@ fn factor_taken(
     request: &ReportExecutionRequest,
     instrument: &str,
 ) -> (String, orders::FactorRow) {
-    // The handler takes one for a pool's record it read; a record not read
-    // has none taken for it, and is refused where it is priced.
+    // The handler takes one for a pool's record it read. A record not read
+    // has none taken: a placed fill of it is refused already, and one on no
+    // order prices nothing, its accept taking the factor.
     if request.factor_used.is_some() || !ctx.is_pooled(instrument).unwrap_or(false) {
         return (String::new(), orders::FactorRow::default());
     }
@@ -6074,6 +6068,7 @@ pub fn accept_execution(
         execution.sleeve = sleeve.clone();
         trade_dates.insert(execution.trade_date.clone());
         let own = if orders::moves_position(&execution) {
+            acts.extend(crate::factors::taken_at_accept(ctx, &execution));
             trade_lines(book, ctx, &order_id, &execution, &lines)?
         } else {
             Vec::new()

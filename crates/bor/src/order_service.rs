@@ -40,6 +40,7 @@ use prost::Message;
 
 use crate::decide::{Context, Made};
 use crate::order_decide as orders;
+use crate::prior_reads::factors_to_accept;
 use crate::service::{command_store, context_of, decode, references, scope_of, Clock, Deciding};
 use crate::store::{
     mark_of, page_limit, watermark_of, Decided, HistoryRead, InstructionsRead, LocatesRead,
@@ -1370,6 +1371,13 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 ctx.reference_unavailable = found.unavailable;
                 ctx.references_answered()
                     .map_err(|failed| failed.on_the_bus())?;
+                factors_to_accept(
+                    &bus2,
+                    store.as_ref(),
+                    &account,
+                    &request.execution_ids,
+                    &mut ctx,
+                )?;
             }
             ctx.local_record_orders = crate::booking_service::local_record_orders(store.as_ref())
                 .map_err(|failed| failed.on_the_bus())?;
