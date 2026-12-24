@@ -1,13 +1,68 @@
 //! A standby's readiness is the process's own, what Kubernetes reads: the
-//! readiness file and `SERVING`, never only what its following last said
-//! ([`Asked::is_ready`]). The review of ebbdb1e5..c2c7e322, F1, F5 and F7.
+//! readiness file and `SERVING`, never only what its verdict last said
+//! ([`Asked::is_ready`]). The review of ebbdb1e5..c2c7e322, F1 and F5; and
+//! its verdict on a task of its own, beside its following and its look
+//! (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own"; the
+//! review of c2c7e322..b925dfdd, findings 6 to 8).
 
-use super::super::asked::NotTaking;
-use super::refused::{a_broker, a_standby_looking, holder, SECOND};
+use super::super::asked::{verdict, NotTaking};
+use super::refused::{a_broker, a_member, a_standby_looking, holder, Broker, Says, SECOND};
+use super::standing::named;
 use super::*;
 
 /// The lag a member is ready under here: a third of a second.
 const READY_LAG: Duration = Duration::from_millis(300);
+
+/// The lease's duration here (`a_member`).
+const LEASE: Duration = Duration::from_secs(6);
+
+/// A store's standby as [`StandingBy::until_held_seeing`] starts one, its
+/// look aside: its tail subscribed to, then its verdict and its following,
+/// both ended with this. Named as the follow loop was while it made the
+/// verdict: `at_a_broker.rs` starts its standbys by this name.
+pub(in super::super) async fn follow_as(
+    bus: Arc<Bus>,
+    domain: &'static str,
+    bound: Duration,
+    following: Option<Following>,
+    seen: Option<Arc<Asked>>,
+) {
+    assert!(following.is_none(), "a reader has no verdict");
+    let seen = seen.expect("a standby's verdict");
+    let tail = bus.subscribe_every(&meridian_changes::every_changes_topic(domain));
+    tokio::join!(
+        verdict(Arc::clone(&bus), domain, seen),
+        follow_tail(bus, domain, bound, None, false, tail)
+    );
+}
+
+/// The book's standby `named` on the lease of `api` and on `bus`, as a
+/// member runs one ([`StandingBy::until_held_seeing`]), looking every
+/// second: its task, ended when it holds the lease or stands by no longer.
+fn standing_by_on(
+    api: &Unreliable,
+    named: &str,
+    bus: &Arc<Bus>,
+    seen: &Arc<Asked>,
+    newer: Option<Arc<NewerLook>>,
+) -> tokio::task::JoinHandle<bool> {
+    let standing_by = StandingBy {
+        bus: Arc::clone(bus),
+        component: "bor",
+        domain: Some("book"),
+        ready_lag: READY_LAG,
+        look_every: SECOND,
+        newer,
+    };
+    let (mut elector, seen) = (a_member(api, named), Arc::clone(seen));
+    tokio::spawn(async move {
+        // Never told to stop.
+        let (_never, mut told) = tokio::sync::watch::channel(false);
+        standing_by
+            .until_held_seeing(&mut elector, &mut told, Some(seen))
+            .await
+    })
+}
 
 /// The review's F1. A standby whose ask is taken, with a page missed and
 /// the read of it slow: behind past its bound, it stays ready, since it
@@ -73,18 +128,18 @@ async fn a_standby_behind_past_its_bound_through_a_slow_read_stays_ready_and_say
 }
 
 /// The review's F5: ready and the take are one predicate. A standby whose
-/// ask the broker takes and whose change log's tail it does not hold,
+/// ask the broker takes and whose change log's tail it has not settled,
 /// beside a Lease left free by a writer that died: it is not ready, and it
 /// takes nothing. The tail held, it is ready and takes the seat, within
-/// the broker's settling of it, the second its following waits before
-/// asking the broker again, and a look. Before, ready needed the tail and
-/// the take did not: never ready, it took the Lease at its first look.
+/// the broker's settling of it, the second before its verdict asks the
+/// broker again, and a look. Before, ready needed the tail and the take
+/// did not: never ready, it took the Lease at its first look.
 #[tokio::test(start_paused = true)]
 async fn a_standby_whose_tail_the_broker_does_not_hold_is_not_ready_and_takes_no_free_lease_until_it_is(
 ) {
     let (broker, bus) = a_broker("ready-tail");
-    // The broker refuses its subscription.
-    broker.subscriptions.store(1, Ordering::SeqCst);
+    // The broker does not settle its subscription.
+    broker.unsettled.store(true, Ordering::SeqCst);
     let seen = Arc::new(Asked::asking(&bus, "book"));
     let following = tokio::spawn(follow_as(
         Arc::clone(&bus),
@@ -108,9 +163,14 @@ async fn a_standby_whose_tail_the_broker_does_not_hold_is_not_ready_and_takes_no
         None,
         "and what is not ready takes no free Lease: one predicate"
     );
+    assert_eq!(
+        broker.reconnects.load(Ordering::SeqCst),
+        0,
+        "not settled is no refusal: its connection is not made again for it"
+    );
     // The broker holds it now, settling in 300 ms.
     *broker.settles_in.lock().unwrap() = Duration::from_millis(300);
-    broker.subscriptions.store(0, Ordering::SeqCst);
+    broker.unsettled.store(false, Ordering::SeqCst);
     let held = tokio::time::Instant::now();
     assert!(
         tokio::time::timeout(3 * SECOND, looking)
@@ -192,11 +252,272 @@ fn a_deferring_standbys_log_does_not_say_it_could_take_the_lease() {
         seen.asked(now, now, true);
         assert!(seen.tail_held(now, now));
         seen.defers(true);
-        assert!(seen.ready(true, false), "ready, as registered");
+        assert!(seen.ready(), "ready, as registered");
         assert_eq!(logged.count(READY), 0, "it could not: its look defers");
         assert_eq!(logged.count(READY_DEFERRING), 1);
         seen.defers(false);
-        assert!(seen.ready(true, false));
+        assert!(seen.ready());
         assert_eq!(logged.count(READY), 1, "its look defers no longer");
     });
+}
+
+/// The book's standby `bor-b_1` beside its writer `bor-old_1`, ready, as
+/// its following's reads begin to hang: four partitions to read back, the
+/// writer's epoch risen, each read answered too late. Its follow loop is
+/// in those reads for 20 s, 5 s a read.
+async fn a_standby_whose_followings_reads_hang(
+    named: &str,
+) -> (
+    Arc<Broker>,
+    Unreliable,
+    Arc<Record>,
+    Arc<Asked>,
+    tokio::task::JoinHandle<bool>,
+) {
+    let partitions = ["P0", "P1", "P2", "P3"];
+    let record = Record::of(&partitions.map(|partition| (partition, 3)));
+    let (broker, bus) = a_broker(named);
+    meridian_changes::serve(&bus, "book", record.clone());
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    until("the standby's interest", || {
+        meridian_changes::followed(&bus, "book")
+    })
+    .await;
+    until("ready", ready).await;
+    for partition in partitions {
+        meridian_changes::publish(&bus, "book", 2, &[record.change(partition, 3)]);
+    }
+    until("each partition heard", || {
+        said().partitions().len() == partitions.len()
+    })
+    .await;
+    record.shape(|shape| {
+        shape.control_epoch = 3;
+        shape.hang_read_backs = true;
+    });
+    until("the read-back begun", || {
+        !record.shape.lock().unwrap().hung.is_empty()
+    })
+    .await;
+    (broker, api, record, seen, standing)
+}
+
+/// The review of c2c7e322..b925dfdd, findings 6 and 7: a standby's verdict
+/// waits on none of its following's reads. Its follow loop in a read-back
+/// that hangs, its writer renews its Lease a last time and is gone, and
+/// the standby's connection is made again: it asks each second all the
+/// same, on the connection made too, and takes the Lease as it lapses,
+/// within a lease duration and two looks of that last renewal. Before, the
+/// follow loop made the verdict between its reads: nothing was asked for
+/// the 20 s of the read-back, the connection made had no verdict, and the
+/// lapsed Lease no taker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_whose_followings_reads_hang_asks_each_second_and_takes_a_lapsed_lease() {
+    let (broker, api, record, seen, standing) =
+        a_standby_whose_followings_reads_hang("ready-hang").await;
+    // Its writer's last renewal; its own connection made again.
+    named(&api, "bor-old_1");
+    let renewed = Instant::now();
+    let asked = record.shape.lock().unwrap().controls;
+    broker.made_again(0, false);
+    let took = tokio::time::timeout(LEASE + 2 * SECOND, standing).await;
+    let asks = record.shape.lock().unwrap().controls - asked;
+    println!(
+        "its following's reads hanging: {asks} ask(s) and the take in {:?}",
+        renewed.elapsed()
+    );
+    assert!(
+        matches!(took, Ok(Ok(true))),
+        "no Lease taken {:?} after its writer's last renewal, a lease duration and two looks: \
+         {asks} ask(s) were made meanwhile, and its look says {:?}",
+        renewed.elapsed(),
+        seen.not_taking()
+    );
+    assert_eq!(holder(&api), Some("bor-b_1".into()));
+    assert!(
+        asks >= 5,
+        "{asks} ask(s) in the {:?} its following's reads hung: one a second was wanted",
+        renewed.elapsed()
+    );
+}
+
+/// The review of c2c7e322..b925dfdd, finding 8: "no connection to the
+/// broker now: not ready" holds while a read goes on. The same standby,
+/// its follow loop in a read-back that hangs, loses its connection: the
+/// process is not ready within two seconds. Before, its readiness was said
+/// at the end of the follow loop's turn alone, and it stayed ready, with
+/// no connection, until the reads returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_whose_connection_is_lost_while_its_followings_reads_hang_is_not_ready_within_two_seconds(
+) {
+    let (broker, _api, _record, seen, standing) =
+        a_standby_whose_followings_reads_hang("ready-hang-lost").await;
+    assert!(ready(), "ready beside its writer, its reads hanging");
+    broker.lost.store(true, Ordering::SeqCst);
+    let lost = Instant::now();
+    while ready() && lost.elapsed() < 2 * SECOND {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    println!("its connection lost to not ready: {:?}", lost.elapsed());
+    assert!(
+        !ready(),
+        "the process is still ready {:?} after its connection was lost: its look says {:?}",
+        lost.elapsed(),
+        seen.not_taking()
+    );
+    assert_eq!(seen.not_taking(), Some(NotTaking::NoConnection));
+    standing.abort();
+}
+
+/// The review of c2c7e322..b925dfdd, finding 6: on a connection made again
+/// the tail is asked for beside the first ask, not after it. A standby
+/// ready beside its writer; its connection is made again at a server whose
+/// first ask hears nothing for its second and which settles the tail in
+/// 950 ms, as the writer gives its Lease up. It takes the Lease within the
+/// tenth of a second in which it finds the connection, the ask's second,
+/// and a look. Before, the tail was asked for once the first ask on the
+/// connection had returned, and only between the follow loop's asks, each
+/// a second of hearing nothing: 6.95 s here.
+#[tokio::test(start_paused = true)]
+async fn a_connection_made_again_asks_for_its_tail_beside_its_first_ask() {
+    let (broker, bus) = a_broker("ready-beside");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    // A twentieth of a second past its third turn and look.
+    tokio::time::sleep(3 * SECOND + Duration::from_millis(50)).await;
+    assert!(ready(), "ready beside its writer");
+    *broker.says.lock().unwrap() = Says::Never;
+    *broker.settles_in.lock().unwrap() = Duration::from_millis(950);
+    broker.made_again(0, true);
+    named(&api, "");
+    let made = tokio::time::Instant::now();
+    let took = tokio::time::timeout(20 * SECOND, standing).await;
+    let after = made.elapsed();
+    println!(
+        "a connection made again to the take: {} ms",
+        after.as_millis()
+    );
+    assert!(matches!(took, Ok(Ok(true))), "it takes the free Lease");
+    assert!(
+        after <= Duration::from_millis(100) + 2 * SECOND,
+        "taken {after:?} after its connection was made again: the tenth of a second to find \
+         it, its ask's second beside the tail's 950 ms, and a look were wanted"
+    );
+    assert_eq!(holder(&api), Some("bor-b_1".into()));
+}
+
+/// The tail's subscription is made before the broker is first asked
+/// whether it holds it: a broker answers "held" of a subject nobody has
+/// subscribed to (the bus's `nats/subscribing.rs`), and the standby would
+/// read ready, and take the Lease, on a tail it never subscribed to. The
+/// follow loop subscribed on the line before it asked; with the verdict on
+/// a task of its own, the standing-by subscribes before it starts either.
+#[tokio::test(start_paused = true)]
+async fn a_standbys_tail_is_subscribed_to_before_the_broker_is_asked_whether_it_holds_it() {
+    let (broker, bus) = a_broker("ready-subscribed-first");
+    let api = Unreliable::default();
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    assert_eq!(
+        tokio::time::timeout(3 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "it takes the free Lease"
+    );
+    assert!(
+        !broker.asked_for_one_not_subscribed.load(Ordering::SeqCst),
+        "the broker was asked whether it holds a tail nobody had subscribed to yet: it says \
+         \"held\" of that, and the standby is ready on it"
+    );
+}
+
+/// A standby that took the Lease is a writer not yet serving, and nothing
+/// says "ready" after that: its verdict's task is stopped, and waited for,
+/// before the member says anything as a writer. Left running, or stopped
+/// and not waited for, it said the standby ready a turn later, over the
+/// writer's own word (a local run: the street's writer served, said
+/// "standby", and the takeover's member set never settled).
+#[tokio::test(start_paused = true)]
+async fn nothing_says_ready_after_a_standby_takes_its_lease() {
+    let (_broker, bus) = a_broker("ready-stopped");
+    let api = Unreliable::default();
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    assert_eq!(
+        tokio::time::timeout(3 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "it takes the free Lease"
+    );
+    let took = tokio::time::Instant::now();
+    while took.elapsed() < 3 * SECOND {
+        assert!(
+            !ready(),
+            "ready {} ms after it took the Lease: a writer not yet serving",
+            took.elapsed().as_millis()
+        );
+        assert_eq!(said().mode(), Mode::Writer.as_str());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A task of a standing-by that ends by itself is never silent: the
+/// standing-by ends with it, not ready. A standby whose tail's
+/// subscription ends -- its following returns -- stands by no longer and
+/// is not ready, and its log says which task ended. Left standing by, its
+/// verdict said "ready" on a tail nobody heard, and its lag stayed at its
+/// last value.
+#[tokio::test(start_paused = true)]
+async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (broker, bus) = a_broker("ready-ended");
+    broker.ends_subscriptions.store(true, Ordering::SeqCst);
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    assert_eq!(
+        tokio::time::timeout(3 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(false)),
+        "its following ended: it stands by no longer, holding nothing"
+    );
+    assert_eq!(logged.count("a task of its standing-by ended by itself"), 1);
+    assert_eq!(logged.count("ended=\"following\""), 1);
+    let ended = tokio::time::Instant::now();
+    while ended.elapsed() < 3 * SECOND {
+        assert!(!ready(), "and nothing says it ready after");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(holder(&api), Some("bor-old_1".into()));
 }

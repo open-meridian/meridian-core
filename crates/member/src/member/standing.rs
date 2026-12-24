@@ -2,14 +2,15 @@
 //! again, where it gave the lease back because the record refused its seat
 //! for what time settles (M2 2.5: "v32 members come up and stand by").
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use meridian_bus::Bus;
 
-use super::asked::{NotTaking, NOT_ASKING};
+use super::asked::{verdict, NotTaking, NOT_ASKING};
 use super::{
-    follow_as, give_up_if_mine, member_name, report_forever, said, Asked, Mode, NewerLook,
+    follow_tail, give_up_if_mine, member_name, report_forever, said, Asked, Mode, NewerLook,
     RELEASE_TRIED_EVERY, STEP_DOWN_RELEASE,
 };
 use crate::lease::{Elector, Leases, Standing};
@@ -42,8 +43,8 @@ impl StandingBy {
         elector: &mut Elector<L>,
         told: &mut tokio::sync::watch::Receiver<bool>,
     ) -> bool {
-        // What its following tells its look at the Lease: what became of
-        // its ask (`asked.rs`). The
+        // What its verdict tells its look at the Lease: what became of
+        // its ask and of its tail (`asked.rs`). The
         // launcher's standby follows and asks nobody: no gate is on its
         // Lease, and its writer is never stepped down refused.
         let seen = self
@@ -52,8 +53,17 @@ impl StandingBy {
         self.until_held_seeing(elector, told, seen).await
     }
 
-    /// [`Self::until_held`], its look and its following telling each other
+    /// [`Self::until_held`], its look and its verdict telling each other
     /// by `seen`: its own, or one a test reads.
+    ///
+    /// A store's standby runs two tasks beside its look, for as long as it
+    /// stands by: its verdict, which alone says its readiness
+    /// ([`verdict`]), and its following, which says its lag. Neither ends
+    /// by itself; one that did -- the tail's subscription ended, a panic
+    /// -- would leave a verdict nobody makes, or a lag nobody says, with
+    /// the last word standing. So the end of either ends the standing-by,
+    /// as a stop does: not ready, the look finished and a Lease it took
+    /// given up, and false.
     pub(crate) async fn until_held_seeing<L: Leases>(
         &self,
         elector: &mut Elector<L>,
@@ -62,40 +72,82 @@ impl StandingBy {
     ) -> bool {
         said().set_mode(Mode::Standby);
         let reporting = tokio::spawn(report_forever(Arc::clone(&self.bus), self.component));
-        let following = self.domain.zip(seen.clone()).map(|(domain, seen)| {
-            tokio::spawn(follow_as(
+        let mut tasks = Vec::new();
+        if let Some((domain, seen)) = self.domain.zip(seen.clone()) {
+            // Subscribed before its verdict first asks the broker for it:
+            // the broker answers "held" of a subject nobody subscribed to.
+            let tail = self
+                .bus
+                .subscribe_every(&meridian_changes::every_changes_topic(domain));
+            let verdict = verdict(Arc::clone(&self.bus), domain, seen);
+            let following = follow_tail(
                 Arc::clone(&self.bus),
                 domain,
                 self.ready_lag,
                 None,
-                Some(seen),
-            ))
-        });
-        if following.is_none() {
+                false,
+                tail,
+            );
+            tasks.push(("verdict", tokio::spawn(verdict)));
+            tasks.push(("following", tokio::spawn(following)));
+        } else {
             // Nothing to follow: a standby of the launcher is ready while it
             // waits.
             crate::mark_ready(true);
         }
-        let holds = stand_by_seeing(
-            elector,
-            self.look_every,
-            self.component,
-            told,
-            self.newer.clone(),
-            seen.as_deref(),
-        )
-        .await;
-        // Stopped, and waited for: a follower aborted mid-poll on another
+        // The look hears a stop, or the end of a task, between looks, and
+        // is never dropped where it stands ([`stand_by_seeing`]).
+        let (stop, mut stopped) = tokio::sync::watch::channel(*told.borrow());
+        let holds = {
+            let look = stand_by_seeing(
+                elector,
+                self.look_every,
+                self.component,
+                &mut stopped,
+                self.newer.clone(),
+                seen.as_deref(),
+            );
+            tokio::pin!(look);
+            let mut telling = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    heard = told.changed(), if telling => match heard {
+                        Ok(()) => {
+                            stop.send_if_modified(|stop| {
+                                let before = *stop;
+                                *stop |= *told.borrow();
+                                *stop != before
+                            });
+                        }
+                        // Nobody left to tell it.
+                        Err(_) => telling = false,
+                    },
+                    ended = ended_first(&mut tasks), if !tasks.is_empty() => {
+                        tracing::error!(
+                            component = self.component,
+                            ended,
+                            "a standby: a task of its standing-by ended by itself: not ready, and \
+                             standing by no longer"
+                        );
+                        stopped_and_waited_for(std::mem::take(&mut tasks)).await;
+                        crate::mark_ready(false);
+                        stop.send_replace(true);
+                    }
+                    holds = &mut look => break holds,
+                }
+            }
+        };
+        // Stopped, and waited for: a task aborted mid-poll on another
         // thread still finished that poll, and its readiness written then
         // -- mode "standby", maybe not ready -- landed after the writer's
         // own (a local run: the street's writer served, said "standby"
-        // and the takeover's member set never settled). Its report as a
-        // standby too: one left running each time it stood by would report
-        // beside the next.
-        for task in following.into_iter().chain([reporting]) {
-            task.abort();
-            let _ = task.await;
-        }
+        // and the takeover's member set never settled). The verdict's
+        // task is the one that writes it now. Its report as a standby too:
+        // one left running each time it stood by would report beside the
+        // next.
+        tasks.push(("report", reporting));
+        stopped_and_waited_for(tasks).await;
         if !holds {
             return false;
         }
@@ -111,6 +163,30 @@ impl StandingBy {
     }
 }
 
+type Task = (&'static str, tokio::task::JoinHandle<()>);
+
+/// The name of the first of `tasks` to end, which is taken out of them.
+async fn ended_first(tasks: &mut Vec<Task>) -> &'static str {
+    let ended = std::future::poll_fn(|context| {
+        for (at, (_, task)) in tasks.iter_mut().enumerate() {
+            if std::pin::Pin::new(task).poll(context).is_ready() {
+                return std::task::Poll::Ready(at);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await;
+    tasks.remove(ended).0
+}
+
+/// Each of `tasks` stopped, and waited for until it has.
+async fn stopped_and_waited_for(tasks: Vec<Task>) {
+    for (_, task) in tasks {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
 /// Stand by on a lease until this member holds it, or is told to stop:
 /// whether it holds it.
 ///
@@ -121,8 +197,8 @@ impl StandingBy {
 /// Told to stop, it is heard between looks; where the look just finished
 /// took the lease, the lease is given up before this returns.
 ///
-/// `seen` is what this standby's following says became of its asks: the
-/// gate on its take (`asked.rs`).
+/// `seen` is what this standby's verdict says became of its ask and its
+/// tail: the gate on its take (`asked.rs`).
 pub(crate) async fn stand_by_seeing<L: Leases>(
     elector: &mut Elector<L>,
     look_every: Duration,

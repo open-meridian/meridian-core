@@ -10,7 +10,8 @@ use std::time::Duration;
 use meridian_bus::Bus;
 use prost::Message as _;
 
-use super::super::{follow_as, Apply, Followed, Following};
+use super::super::tests::follow_as;
+use super::super::{follow, Apply, Followed, Following};
 use super::Asked;
 
 /// The lag a member is ready under here: a third of a second, so two asks
@@ -43,7 +44,7 @@ fn a_writer_answering_while(bus: &Bus, answers: &Arc<AtomicBool>) {
     });
 }
 
-/// A standby of the book following on `bus`.
+/// A standby of the book on `bus`: its verdict and its following.
 fn a_standby(bus: &Arc<Bus>) -> (Arc<Asked>, tokio::task::JoinHandle<()>) {
     let seen = Arc::new(Asked::default());
     let following = tokio::spawn(follow_as(
@@ -119,12 +120,13 @@ impl meridian_bus::read_after::Position for Nothing {
 }
 
 /// A reader keeps today's rule: it serves from what it applied, so never
-/// answered is not fresh, and it is not ready past its bound.
+/// answered is not fresh, and it is not ready past its bound. It has no
+/// verdict: its following says its readiness, the process's own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reader_its_writer_never_answered_is_not_ready() {
     let bus = a_bus("asked-reader");
-    let seen = Arc::new(Asked::default());
-    let following = tokio::spawn(follow_as(
+    crate::mark_ready(true);
+    let following = tokio::spawn(follow(
         Arc::clone(&bus),
         "book",
         READY_LAG,
@@ -133,9 +135,11 @@ async fn a_reader_its_writer_never_answered_is_not_ready() {
             apply: Arc::new(Nothing),
             primary: Arc::new(Nothing),
         }),
-        Some(Arc::clone(&seen)),
     ));
     tokio::time::sleep(PAST_ITS_BOUND).await;
-    assert!(!seen.is_ready(), "a reader never answered is not ready");
+    assert!(
+        !super::super::SERVING.load(Ordering::SeqCst),
+        "a reader never answered is not ready"
+    );
     following.abort();
 }

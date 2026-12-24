@@ -23,28 +23,35 @@ pub(super) struct Broker {
     inner: meridian_bus::MemoryBackend,
     connection: AtomicU64,
     pub(super) subscriptions: AtomicU64,
-    refuses_asks: AtomicBool,
+    pub(super) refuses_asks: AtomicBool,
     publishes: Arc<AtomicU64>,
-    says: std::sync::Mutex<Says>,
+    pub(super) says: std::sync::Mutex<Says>,
     /// How many times the member made its connection again itself, and
     /// the servers those land on, in order: what each refuses of its
     /// change log's subscription, and whether its asks. With none left,
     /// the same server again.
-    reconnects: AtomicU64,
-    next: std::sync::Mutex<std::collections::VecDeque<(u64, bool)>>,
+    pub(super) reconnects: AtomicU64,
+    pub(super) next: std::sync::Mutex<std::collections::VecDeque<(u64, bool)>>,
     /// Whether the broker fails to settle a subscription asked of it: the
     /// connection gone again.
-    unsettled: AtomicBool,
+    pub(super) unsettled: AtomicBool,
     /// How long the broker takes to settle a subscription asked of it.
     pub(super) settles_in: std::sync::Mutex<Duration>,
     /// Whether the member's connection is lost, the next not made yet: its
     /// asks hear nothing, and nothing is said of them.
-    lost: AtomicBool,
+    pub(super) lost: AtomicBool,
+    /// The subjects subscribed to, and whether the broker was asked for
+    /// one nobody had subscribed to yet: it answers "held" of it, as a
+    /// real one does (the bus's `nats/subscribing.rs`, `made`).
+    subscribed: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub(super) asked_for_one_not_subscribed: AtomicBool,
+    /// Whether a subscription made from now on ends at once.
+    pub(super) ends_subscriptions: AtomicBool,
 }
 
 /// When a server's refusal of an ask is counted.
 #[derive(Clone, Copy, Default, PartialEq)]
-enum Says {
+pub(super) enum Says {
     /// As the ask is made: before its asker stops waiting.
     #[default]
     AtOnce,
@@ -63,6 +70,11 @@ impl meridian_bus::Backend for Broker {
         self.inner.publish(topic, envelope)
     }
     fn subscribe(&self, pattern: &str) -> meridian_bus::Subscription {
+        self.subscribed.lock().unwrap().insert(pattern.to_string());
+        if self.ends_subscriptions.load(Ordering::SeqCst) {
+            // Of a backend that is gone as this returns.
+            return meridian_bus::MemoryBackend::new().subscribe(pattern);
+        }
         self.inner.subscribe(pattern)
     }
     fn subscribe_shared(&self, pattern: &str, group: &str) -> meridian_bus::Subscription {
@@ -127,6 +139,10 @@ impl meridian_bus::Backend for Broker {
     }
     fn subscribed_to<'a>(&'a self, topic: &'a str) -> meridian_bus::Settled<'a> {
         Box::pin(async move {
+            if !self.subscribed.lock().unwrap().contains(topic) {
+                self.asked_for_one_not_subscribed
+                    .store(true, Ordering::SeqCst);
+            }
             let settles_in = *self.settles_in.lock().unwrap();
             tokio::time::sleep(settles_in).await;
             if self.unsettled.load(Ordering::SeqCst) {
@@ -172,6 +188,9 @@ pub(super) fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
         unsettled: AtomicBool::new(false),
         settles_in: std::sync::Mutex::default(),
         lost: AtomicBool::new(false),
+        subscribed: std::sync::Mutex::default(),
+        asked_for_one_not_subscribed: AtomicBool::new(false),
+        ends_subscriptions: AtomicBool::new(false),
     });
     let bus = Arc::new(Bus::single(
         named,
@@ -491,7 +510,7 @@ async fn a_take_after_a_gated_stretch_names_the_member_it_watched_release_the_le
 }
 
 /// The book's member `named` on the lease of `api`: 2 s a renew, 6 s.
-fn a_member(api: &Unreliable, named: &str) -> Elector<Unreliable> {
+pub(super) fn a_member(api: &Unreliable, named: &str) -> Elector<Unreliable> {
     Elector::new(
         api.clone(),
         crate::lease::Settings {
@@ -678,7 +697,7 @@ async fn a_standby_the_broker_refuses_is_not_ready_and_is_once_its_ask_is_taken(
     broker.made_again(0, false);
     assert_eq!(seen.not_taking(), Some(NotTaking::NotAskedYet));
     assert!(
-        !seen.ready(true, false),
+        !seen.ready(),
         "nothing asked on the connection it has now: not ready"
     );
     tokio::time::sleep(Duration::from_millis(2_100)).await;
@@ -838,7 +857,7 @@ async fn a_standby_with_no_connection_to_the_broker_is_not_ready_and_takes_no_fr
     seen.asked(on(1), on(1), true);
     assert!(seen.tail_held(on(1), on(1)));
     assert_eq!(seen.not_taking(), None);
-    assert!(seen.ready(true, false));
+    assert!(seen.ready());
     // The connection is lost, the next not made: at once it takes nothing,
     // whatever its last ask said.
     broker.lost.store(true, Ordering::SeqCst);
@@ -856,7 +875,7 @@ async fn a_standby_with_no_connection_to_the_broker_is_not_ready_and_takes_no_fr
             ..on(1)
         };
         seen.asked(lost, lost, false);
-        assert!(!seen.ready(true, false), "no connection now: not ready");
+        assert!(!seen.ready(), "no connection now: not ready");
         tokio::time::sleep(Duration::from_millis(1_100)).await;
     }
     assert_eq!(logged.count(NOT_READY_NO_CONNECTION), 1, "said once");
@@ -868,17 +887,14 @@ async fn a_standby_with_no_connection_to_the_broker_is_not_ready_and_takes_no_fr
     // Made again, at a server that takes its ask: nothing asked on it yet.
     broker.made_again(0, false);
     assert_eq!(seen.not_taking(), Some(NotTaking::NotAskedYet));
-    assert!(!seen.ready(true, false));
+    assert!(!seen.ready());
     seen.asked(on(2), on(2), true);
     assert!(
-        !seen.ready(true, false),
+        !seen.ready(),
         "the tail was held on the connection before, not on this one"
     );
     assert!(seen.tail_held(on(2), on(2)));
-    assert!(
-        seen.ready(true, false),
-        "its ask taken on the connection made: ready"
-    );
+    assert!(seen.ready(), "its ask taken on the connection made: ready");
     assert!(
         tokio::time::timeout(3 * SECOND, looking)
             .await
@@ -971,10 +987,10 @@ fn a_standbys_log_says_why_it_is_not_ready_once_each_time_it_changes() {
             READY,
         ];
         // Nothing asked yet; then refused, three asks running.
-        assert!(!seen.ready(true, false));
+        assert!(!seen.ready());
         for _ in 0..3 {
             seen.asked(on(1, 0), on(1, 1), false);
-            assert!(!seen.ready(true, false));
+            assert!(!seen.ready());
         }
         assert_eq!(counts(all), [1, 1, 0, 0]);
         assert_eq!(
@@ -985,21 +1001,21 @@ fn a_standbys_log_says_why_it_is_not_ready_once_each_time_it_changes() {
         // Its connection made again: nothing asked on it; then its ask
         // taken, the tail not held yet; then held: ready, said once.
         broker.made_again(0, false);
-        assert!(!seen.ready(true, false));
+        assert!(!seen.ready());
         assert_eq!(said("INFO", NOT_READY_NOT_ASKED, 2), 1);
         seen.asked(on(2, 0), on(2, 0), true);
         for _ in 0..3 {
-            assert!(!seen.ready(true, false));
+            assert!(!seen.ready());
         }
         assert!(seen.tail_held(on(2, 0), on(2, 0)));
         for _ in 0..3 {
-            assert!(seen.ready(true, false));
+            assert!(seen.ready());
         }
         assert_eq!(counts(all), [2, 1, 1, 1]);
         assert_eq!(said("INFO", READY, 2), 1);
         // Refused again on the same connection: said again, it changed.
         seen.asked(on(2, 0), on(2, 1), false);
-        assert!(!seen.ready(true, false));
+        assert!(!seen.ready());
         assert_eq!(counts(all), [2, 2, 1, 1]);
     });
 }

@@ -1,22 +1,20 @@
-//! What a standby's look at its Lease and its following of its writer's
-//! change log tell each other (M2 2.5, 4.1.2; DL 2026-12-23, "The roll
-//! across the grammar, third round").
+//! What a standby's look at its Lease and its verdict tell each other (M2
+//! 2.5, 4.1.2; DL 2026-12-23, "The roll across the grammar, third round"
+//! and "PR 254, a standby's verdict on a task of its own").
 //!
 //! **One predicate, used twice.** A standby may take the Lease, and is
-//! ready, where the broker took its last ask of its writer on the
-//! connection it has now ([`Asked::not_taking`]); with no connection now,
-//! neither. A connection that drops turns it not ready from its next ask
-//! until the first ask taken on the connection made, about a second after
-//! it, and moves no seat: its writer's Lease is not its to take, a free
-//! one waits for a member the broker takes, and a writer keeps its own
-//! through the gap (M5 7.2). With the broker down for every member and
-//! the writer gone, the Lease stays free until a member's connection is
-//! made and its ask taken. Both need the broker to hold the tail's
-//! subscription on that connection too ([`held`]; the review of
-//! ebbdb1e5..c2c7e322, F5: ready needed it and the take did not, so a
-//! standby whose tail was refused was never ready and took a free Lease),
-//! and rest on its database having answered before it stood by (its
-//! schema verified at its start).
+//! ready, where the broker took its last ask of its writer and holds its
+//! change log's tail on the connection it has now ([`Asked::not_taking`]);
+//! with no connection now, neither. A connection that drops turns it not
+//! ready within a second, until an ask is taken and the tail held on the
+//! connection made -- both begun as that connection is seen, the tail's
+//! check taking the broker's settling of it -- and moves no seat: its
+//! writer's Lease is not its to take, a free one waits for a member the
+//! broker takes, and a writer keeps its own through the gap (M5 7.2). With
+//! the broker down for every member and the writer gone, the Lease stays
+//! free until a member's connection is made and its ask taken. Both rest
+//! on its database having answered before it stood by (its schema verified
+//! at its start).
 //!
 //! **Whether the writer answers is no part of it.** A standby applies
 //! nothing it hears, and its following is dropped when it takes the Lease:
@@ -24,27 +22,38 @@
 //! 3.1) a writer of the release before cannot be asked, and a standby
 //! ready only while answered was never ready beside one: the Deployment
 //! kept the old writer for good (PR 254, run 51472980591). Its lag is
-//! reported as before, in its report and `member.json`, and not judged. A
-//! reader keeps the lag's rule alone: it serves from what it applied.
+//! reported as before, by its following, in its report and `member.json`,
+//! and not judged. A reader keeps the lag's rule alone: it serves from
+//! what it applied.
 //!
-//! **The verdict** ([`Asked::asked`]). Its following tells its look what
-//! became of each ask: the publish taken by its server, or refused, by the
-//! bus's count of refused publishes on that connection read before and
-//! after it ([`Bus::refused`]); only an answer, or nobody serving the
+//! **The verdict is made on a task of its own** ([`verdict`]), one for
+//! each time a member stands by, which alone says a standby's readiness.
+//! It reads no record and no database and nothing of the following, whose
+//! reads once stood before each ask. Each second it asks its writer, and
+//! asks the broker for the tail where it is not held on this connection,
+//! side by side. What became of each is kept with the connection it was
+//! seen on, so a connection made again needs nothing cleared: what was
+//! seen on another counts for nothing on this one.
+//!
+//! **An ask** ([`Asked::asked`]) is taken by its server, or refused, by
+//! the bus's count of refused publishes on that connection read before
+//! and after it ([`Bus::refused`]); only an answer, or nobody serving the
 //! topic, clears a refusal there. On a connection on which nothing has been
-//! asked yet it waits for the ask, a second away: a writer that stepped
-//! down refused (`refused.rs`: never one without the other) comes back as
-//! this standby, on a new connection, and would otherwise take its own
-//! released Lease at its first look, before its first ask was refused, and
-//! step down again, for ever. With every member refused the Lease stays
-//! free: no seat moves and no `change` row is written, and the first
-//! member whose connection reaches a server that takes its ask takes it.
+//! asked yet it waits for the ask: a writer that stepped down refused
+//! (`refused.rs`: never one without the other) comes back as this standby,
+//! on a new connection, and would otherwise take its own released Lease at
+//! its first look, before its first ask was refused, and step down again,
+//! for ever. With every member refused the Lease stays free: no seat moves
+//! and no `change` row is written, and the first member whose connection
+//! reaches a server that takes its ask takes it.
 //!
 //! **A refused standby makes its connection again** once a lease duration
-//! ([`Asked::move_if_refused`]), until a server takes its ask: nothing
-//! else moves a member from a server that answers its heartbeats and
-//! refuses it.
+//! ([`Asked::move_if_refused`]), in its look's task, so never beside a
+//! take, until a server takes its ask: nothing else moves a member from a
+//! server that answers its heartbeats and refuses it.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -52,8 +61,8 @@ use tokio::time::Instant;
 
 use meridian_bus::{Bus, Refusals};
 
-/// A standby's look at its Lease and its following, each telling the
-/// other: one for each time it stands by.
+/// A standby's look at its Lease and its verdict, each telling the other:
+/// one for each time it stands by.
 #[derive(Default)]
 pub(crate) struct Asked {
     said: Mutex<Said>,
@@ -74,6 +83,18 @@ enum Ask {
     Taken(u64),
     /// Its server refused the publish.
     Refused(u64),
+}
+
+/// What the broker said of a standby's change log's tail, by the connection
+/// it was asked on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Tail {
+    /// Not asked yet, not held yet, or the connection was made again while
+    /// it was asked.
+    #[default]
+    NotYet,
+    /// The broker holds its subscription.
+    Held(u64),
 }
 
 /// Why a standby takes no free Lease at this look.
@@ -112,19 +133,18 @@ pub(crate) const NOT_READY_NO_CONNECTION: &str =
     "a standby: not ready, it has no connection to the broker now";
 pub(crate) const NOT_READY_TAIL: &str =
     "a standby: not ready, the broker does not hold its change log's tail yet";
-
 #[derive(Default)]
 struct Said {
     /// What became of its last ask.
     ask: Ask,
-    /// Whether its following last said ready.
+    /// Whether its verdict last said ready.
     ready: bool,
     /// What its log last said of its readiness, on which connection.
     logged: Option<(&'static str, u64)>,
     /// Since when it has been refused on the connection it has.
     refused: super::refused::RefusedSince,
-    /// The connection the broker held its change log's tail on.
-    tail: Option<u64>,
+    /// What the broker said of its change log's tail.
+    tail: Tail,
     /// Whether its look defers to a member at the record's count.
     defers: bool,
 }
@@ -179,21 +199,30 @@ impl Asked {
     }
 
     /// Why this standby takes no free Lease now: none where its last ask
-    /// was taken by its server on the connection it has now. With no
-    /// connection now it takes none, whatever its last ask said: the
-    /// broker takes its traffic on none (the coordinator, 2026-12-23).
+    /// was taken by its server, and its tail held, on the connection it
+    /// has now. With no connection now it takes none, whatever its last
+    /// ask said: the broker takes its traffic on none (the coordinator,
+    /// 2026-12-23).
     pub(crate) fn not_taking(&self) -> Option<NotTaking> {
+        self.judged().0
+    }
+
+    /// [`Self::not_taking`], and what its log says of it.
+    fn judged(&self) -> (Option<NotTaking>, &'static str) {
         let now = self.refusals();
         if now.lost {
-            return Some(NotTaking::NoConnection);
+            return (Some(NotTaking::NoConnection), NOT_READY_NO_CONNECTION);
         }
         let said = self.said();
-        match said.ask {
-            Ask::Taken(on) if on == now.connection => {
-                (said.tail != Some(on)).then_some(NotTaking::TailNotHeld)
-            }
-            Ask::Refused(on) if on == now.connection => Some(NotTaking::Refused),
-            _ => Some(NotTaking::NotAskedYet),
+        let on = now.connection;
+        if said.ask == Ask::Refused(on) {
+            (Some(NotTaking::Refused), NOT_READY_REFUSED)
+        } else if said.ask != Ask::Taken(on) {
+            (Some(NotTaking::NotAskedYet), NOT_READY_NOT_ASKED)
+        } else if said.tail != Tail::Held(on) {
+            (Some(NotTaking::TailNotHeld), NOT_READY_TAIL)
+        } else {
+            (None, READY)
         }
     }
 
@@ -204,7 +233,7 @@ impl Asked {
     pub(crate) fn tail_held(&self, before: Refusals, after: Refusals) -> bool {
         let one = before.connection == after.connection && !before.lost && !after.lost;
         if one {
-            self.said().tail = Some(after.connection);
+            self.said().tail = Tail::Held(after.connection);
         }
         one
     }
@@ -220,13 +249,14 @@ impl Asked {
     /// Whether the broker held the tail on the connection it has now.
     pub(crate) fn tail_is_held(&self) -> bool {
         let now = self.refusals();
-        !now.lost && self.said().tail == Some(now.connection)
+        !now.lost && self.said().tail == Tail::Held(now.connection)
     }
 
     /// A standby's look, made `at`: refused on the connection it has for
     /// `duration`, a lease's, it makes its connection again, for a server
     /// that takes its ask (M2 4.1.2) -- once a lease duration, the count
-    /// beginning again with each.
+    /// beginning again with each. In its look's task, so never beside a
+    /// take.
     pub(crate) async fn move_if_refused(&self, component: &str, at: Instant, duration: Duration) {
         let refused = self.not_taking() == Some(NotTaking::Refused);
         let on = self.refusals().connection;
@@ -285,28 +315,20 @@ impl Asked {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether the member following is ready, at one ask of its writer:
-    /// `within` whether its lag is under its bound. A standby is ready
-    /// where it could take the Lease ([`Self::not_taking`]); a `reader` by
-    /// its lag alone.
+    /// Whether this standby is ready, said in its log where it changed:
+    /// where it could take the Lease ([`Self::not_taking`]). Only its
+    /// verdict's task says it ([`verdict`]).
     // INTERIM(v33): a node lost with a store's writer and its standby's broker server on it has never been run: the standby takes the Lease only once its connection is made again and an ask taken there, by reading about 2 s more beside a lapse of 6 s; no 10 s is claimed for the node class before the case runs (DL 2026-12-23, "PR 254's last points", 1)
     // INTERIM(v33): neither `meridian status` nor `doctor` names a store whose Lease is free because no member has a connection to the broker ("no writer: no member has a connection to the broker"); the member's log and its readiness reason say it, until the CLI's next release
     // INTERIM(v33): a standby beside a live writer of its own release that has stopped answering reads ready, its lag reported and not judged; a roll then replaces the frozen writer (DL 2026-12-23, third round)
-    pub(crate) fn ready(&self, within: bool, reader: bool) -> bool {
-        if reader {
-            self.said().ready = within;
-            return within;
-        }
+    pub(crate) fn ready(&self) -> bool {
         let connection = self.refusals().connection;
-        let why = match self.not_taking() {
-            Some(NotTaking::NoConnection) => NOT_READY_NO_CONNECTION,
-            Some(NotTaking::Refused) => NOT_READY_REFUSED,
-            Some(NotTaking::NotAskedYet) => NOT_READY_NOT_ASKED,
-            Some(NotTaking::TailNotHeld) => NOT_READY_TAIL,
-            None if self.said().defers => READY_DEFERRING,
-            None => READY,
-        };
+        let (not_taking, why) = self.judged();
         let mut said = self.said();
+        let why = match not_taking {
+            None if said.defers => READY_DEFERRING,
+            _ => why,
+        };
         said.ready = why == READY || why == READY_DEFERRING;
         if said.logged != Some((why, connection)) {
             said.logged = Some((why, connection));
@@ -319,7 +341,7 @@ impl Asked {
         said.ready
     }
 
-    /// Whether its following last said ready: what a test reads, the
+    /// Whether its verdict last said ready: what a test reads, the
     /// process's own readiness being every test's.
     #[cfg(test)]
     pub(crate) fn is_ready(&self) -> bool {
@@ -334,18 +356,108 @@ pub(crate) fn taken<T>(asked: &Result<T, meridian_bus::BusError>) -> bool {
     matches!(asked, Ok(_) | Err(meridian_bus::BusError::NoHandler(_)))
 }
 
-/// Returns once the broker holds `topic`'s subscription on `bus`
-/// ([`Bus::subscribed_to`]), asked again every second until it does: for a
-/// standby, on one connection, told to `seen` ([`Asked::tail_held`]).
-pub(crate) async fn held(bus: &Bus, topic: &str, seen: Option<&Asked>) {
+/// How often a standby's verdict looks for a connection made again: the
+/// bus says one by its number alone, read with no round trip, as
+/// [`Asked::refused_past`] waits for it.
+const CONNECTION_READ_EVERY: Duration = Duration::from_millis(100);
+
+/// What a verdict has in flight, and what it read of its connection
+/// before it began.
+type Begun<T> = Pin<Box<dyn Future<Output = (Refusals, T)> + Send>>;
+
+/// Resolves with what `begun` holds, and never while it holds nothing.
+async fn done<T>(begun: &mut Option<Begun<T>>) -> (Refusals, T) {
+    match begun {
+        Some(begun) => begun.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// A standby's verdict on whether it could take its Lease, on a task of
+/// its own, one for each time a member of `domain` stands by: it alone
+/// says the standby's readiness (DL 2026-12-23, "PR 254, a standby's
+/// verdict on a task of its own"). The tail's subscription is made before
+/// it starts: the broker answers "held" of a subject nobody subscribed to.
+///
+/// Each second it says its readiness, begins an ask of its writer where
+/// none is out, and asks the broker for the tail where it is not held on
+/// this connection and no such asking is out. It says its readiness again
+/// as each ends, and awaits nothing else: no record, no database, nothing
+/// of the following, whose reads -- up to 5 s each, a read-back of every
+/// partition one after another -- stood before each ask while the follow
+/// loop made them, a connection made again meanwhile left with no verdict
+/// and a lapsed Lease with no taker (the review of c2c7e322..b925dfdd,
+/// findings 6 to 8). Readiness is said every second, changed or not:
+/// `member.json` carries the lag, and only that writes it.
+///
+/// A connection made again, found by its number: the ask and the tail's
+/// asking that were out are dropped -- neither could say anything of this
+/// connection -- and one of each is begun at once on it. Nothing is
+/// cleared: what was seen on another connection counts for nothing on this
+/// one ([`Asked::not_taking`]).
+///
+/// It never ends by itself; [`super::standing`] stops it, and waits for it
+/// to have stopped, before the member that took the Lease says anything as
+/// a writer.
+pub(crate) async fn verdict(bus: Arc<Bus>, domain: &'static str, seen: Arc<Asked>) {
+    let tail = meridian_changes::every_changes_topic(domain);
+    let ask = || -> Begun<bool> {
+        let (bus, before) = (Arc::clone(&bus), seen.refusals());
+        Box::pin(async move { (before, taken(&super::ask_writer(&bus, domain).await)) })
+    };
+    let ask_for_the_tail = || -> Begun<Result<(), meridian_bus::BusError>> {
+        let (bus, tail, before) = (Arc::clone(&bus), tail.clone(), seen.refusals());
+        Box::pin(async move { (before, bus.subscribed_to(&tail).await) })
+    };
+    let mut asking: Option<Begun<bool>> = None;
+    let mut asking_for_the_tail: Option<Begun<Result<(), meridian_bus::BusError>>> = None;
+    let mut on = seen.refusals();
+    let mut turn = tokio::time::interval(super::ASK_EVERY);
+    turn.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut read = tokio::time::interval(CONNECTION_READ_EVERY);
+    read.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let before = seen.map(Asked::refusals);
-        let held = bus.subscribed_to(topic).await.is_ok();
-        match seen.zip(before) {
-            Some((seen, before)) if held && seen.tail_held(before, seen.refusals()) => return,
-            None if held => return,
-            _ => tokio::time::sleep(Duration::from_secs(1)).await,
+        tokio::select! {
+            _ = turn.tick() => {
+                // Said first: what the turn begins says nothing yet.
+                crate::mark_ready(seen.ready());
+                if asking.is_none() {
+                    asking = Some(ask());
+                }
+                if asking_for_the_tail.is_none() && !seen.tail_is_held() {
+                    asking_for_the_tail = Some(ask_for_the_tail());
+                }
+                continue;
+            }
+            (before, taken) = done(&mut asking) => {
+                asking = None;
+                seen.asked(before, seen.refusals(), taken);
+            }
+            (before, held) = done(&mut asking_for_the_tail) => {
+                asking_for_the_tail = None;
+                let after = seen.refusals();
+                #[allow(clippy::single_match)]
+                match held {
+                    Ok(()) => {
+                        seen.tail_held(before, after);
+                    }
+                    // Not held: asked again at the next turn.
+                    Err(_) => {}
+                }
+            }
+            _ = read.tick() => {
+                let now = seen.refusals();
+                if (now.connection, now.lost) == (on.connection, on.lost) {
+                    continue;
+                }
+                if now.connection != on.connection {
+                    asking = Some(ask());
+                    asking_for_the_tail = Some(ask_for_the_tail());
+                }
+                on = now;
+            }
         }
+        crate::mark_ready(seen.ready());
     }
 }
 
