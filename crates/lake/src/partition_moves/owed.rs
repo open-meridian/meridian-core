@@ -24,8 +24,9 @@ enum Owed<'a> {
     /// its close, asked of that row again under its own lock.
     From(back_open::Owed, &'a Arc<PostgresStore>, u32),
     /// Its open owed to a writer group past the count, its copy here whole
-    /// at the close: moved on from it. None where its source is in another
-    /// database, else the group its row here names.
+    /// at the close, or its own rows after an undone move: moved on from
+    /// them. None where its source is in another database, else a group
+    /// whose row this is.
     On(Option<u32>),
     /// To be held unserved in each of these databases' stores, so named:
     /// what the databases hold is a mismatch, or one did not answer.
@@ -62,27 +63,38 @@ impl Row {
 /// `partition`'s row in `store`'s database, waited for until `by`, and never
 /// longer than a read of the record under a lock is.
 pub(super) fn row_held(store: &Arc<PostgresStore>, partition: &str, by: Deadline) -> Row {
+    Row(read_by(store, partition, by, |asked, of| {
+        let tip = asked.range_tip(of)?;
+        Ok(tip.zip(asked.token_held(of)?))
+    }))
+}
+
+/// What `read` answers of `partition` in `store`'s database, waited for
+/// until `by`, or why it did not.
+pub(super) fn read_by<T: Send + 'static>(
+    store: &Arc<PostgresStore>,
+    partition: &str,
+    by: Deadline,
+    read: impl FnOnce(&PostgresStore, &str) -> Result<T> + Send + 'static,
+) -> std::result::Result<T, String> {
     let (answer, answered) = std::sync::mpsc::channel();
     let (asked, of) = (Arc::clone(store), partition.to_string());
     let ask = move || {
-        let read = meridian_changes::as_read::elsewhere_in_time(move || {
-            let tip = asked.range_tip(&of)?;
-            Ok::<_, StoreError>(tip.zip(asked.token_held(&of)?))
-        });
+        let read = meridian_changes::as_read::elsewhere_in_time(move || read(&asked, &of));
         let _ = answer.send(read.and_then(|read| read.map_err(|failed| failed.to_string())));
     };
     let left = by.left();
-    Row(match std::thread::Builder::new().spawn(ask) {
+    match std::thread::Builder::new().spawn(ask) {
         Ok(_) => answered
             .recv_timeout(left)
             .unwrap_or_else(|_| Err("not answered in time".into())),
         Err(failed) => Err(failed.to_string()),
-    })
+    }
 }
 
 /// The words a range is held in whose open is owed to a writer group past
 /// the count, and why it is not moved on.
-fn past_the_count(partition: &str, row: &Assigned, why: &str) -> String {
+pub(super) fn past_the_count(partition: &str, row: &Assigned, why: &str) -> String {
     let group = row.writer_group;
     let why = format!(
         "its open is owed to writer group {group}, past the count of them, and {why}: raise the \
@@ -155,10 +167,8 @@ impl Mover {
             }
             Owed::Hold(words, ..) => Err(StoreError::Unavailable(words)),
             Owed::On(left) => {
-                let count = self.groups.count();
-                let placed =
-                    || meridian_changes::groups::owner(crate::range::dataset_of(partition), count);
-                let to = to.filter(|to| *to < count).unwrap_or_else(placed);
+                let to = to.filter(|to| *to < self.groups.count());
+                let to = to.unwrap_or_else(|| self.placed(partition));
                 self.moved_on(partition, row, here, (left, to), asked)
                     .map(Some)
             }
@@ -213,9 +223,13 @@ impl Mover {
     /// [`Self::owed`], and what follows where the group its open is owed to
     /// is past the count, lowered since: nobody writes for that group, so
     /// nothing is opened for it. Its copy `here`, whole at the close, is
-    /// what the range is moved on from; one that is not, or a source back
-    /// open, is held until the group is back. An undone move's reopen is no
-    /// such open: its rows are its group's own, moved by the count after.
+    /// what the range is moved on from; one that is not, one open there with
+    /// its let-go lost, or a source back open, is held until the group is
+    /// back. An undone move's reopen is
+    /// moved on too where the count places the range in this database: open
+    /// under its old group, it would be the placed one's at once, whose
+    /// place is past writes the old group never took. Placed in another,
+    /// it is opened, and the count's move takes its group's place there.
     fn owed_now(
         &self,
         partition: &str,
@@ -228,9 +242,27 @@ impl Mover {
         if row.writer_group < self.groups.count() {
             return Ok(owed);
         }
-        let whole =
-            tip.is_some_and(|tip| tip.held == tip.head && row.closed_sequence == Some(tip.head));
+        let reaches = tip.is_some_and(|tip| tip.held == tip.head);
+        let whole = reaches && row.closed_sequence == tip.map(|tip| tip.head);
+        let placed = || self.database_of(self.placed(partition));
         Ok(match owed {
+            Owed::Reopen if whole && Arc::ptr_eq(placed(), here) => {
+                Owed::On(Some(row.writer_group))
+            }
+            Owed::Reopen => {
+                let why = match whole {
+                    true => "the count places it in another database",
+                    false => "its row there is not let go at its last move's close",
+                };
+                let words = past_the_count(partition, row, why);
+                Owed::Hold(words, self.beside(here, Vec::new()), Found::Waits)
+            }
+            // Its let-go lost: only its group's writer raises what is open.
+            Owed::Switch(..) if tip.is_some_and(|tip| !tip.let_go) => {
+                let why = "its row there is open at the close, its let-go lost";
+                let words = past_the_count(partition, row, why);
+                Owed::Hold(words, self.beside(here, Vec::new()), Found::Waits)
+            }
             Owed::Switch(source, left) if whole => {
                 Owed::On(Some(left).filter(|_| Arc::ptr_eq(source, here)))
             }
@@ -245,6 +277,130 @@ impl Mover {
             }
             owed => owed,
         })
+    }
+
+    /// A move of `partition` where the record places it in a group past the
+    /// count and it is open there: the group the count places it in raises
+    /// and writes it, and no move takes it from there.
+    // INTERIM(v32): a range open under a writer group past a lowered count keeps that group's name in the ownership record, is moved by nothing, and is written by the group the count places it in above the record's token for the row (I1, I2), until the count is raised again; ended by rows part 6, a lowering refused while a going group holds an item
+    ///
+    /// Refused, naming the count to go back to.
+    pub(super) fn moved_past_the_count(&self, partition: &str) -> Result<()> {
+        let Some(row) = self.assigned_now(partition)? else {
+            return Ok(());
+        };
+        let group = row.writer_group;
+        if group < self.groups.count() {
+            return Ok(());
+        }
+        let tip = self
+            .database_named(partition, row.database)?
+            .range_tip(partition)?;
+        if tip.is_none_or(|tip| tip.let_go) {
+            return Ok(());
+        }
+        Err(StoreError::FailedPrecondition {
+            field: "partition",
+            words: format!(
+                "{partition} is not moved: the ownership record names writer group {group} for it, \
+                 past the count of them, and the group the count places it in writes it: raise the \
+                 count of writer groups to {} again",
+                group + 1
+            ),
+        })
+    }
+
+    /// Whether the sweep leaves `partition`, its open `row`'s head `head`,
+    /// where it is written: past the count, as [`Self::moved_past_the_count`]; or
+    /// written past its last move's close under the name of the group that
+    /// move took it from, which a lowered count let go on. That one no
+    /// group serves: held by name, for a person.
+    // INTERIM(v32): a range written past a move's close by the group it left, its let-go lost and the count lowered between, is served by no group once the count is raised again, and is named by the sweep for a person; ended by rows part 6, a lowering refused while a going group holds an item
+    pub(super) fn left_written(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        head: Option<&Head>,
+    ) -> bool {
+        let Some(head) = head.filter(|head| !head.let_go) else {
+            return false;
+        };
+        let past = |closed| head.sequence > closed;
+        let count = self.groups.count();
+        if row.writer_group >= count {
+            let named = head.writer_group == Some(row.writer_group);
+            return row
+                .closed_sequence
+                .is_none_or(|closed| past(closed) || named && head.sequence == closed);
+        }
+        let Some(named) = head.writer_group.filter(|named| *named != row.writer_group) else {
+            return false;
+        };
+        if !row.closed_sequence.is_some_and(past) {
+            return false;
+        }
+        let why = format!(
+            "its row there is written past its last move's close by writer group {named}, which \
+             that move took it from for group {}: opened nowhere until it is reconciled",
+            row.writer_group
+        );
+        if let Some(here) = row.database.and_then(|d| self.stores.get(d as usize)) {
+            here.hold_one(partition, meridian_changes::not_served(partition, &why));
+        }
+        true
+    }
+
+    /// How many ranges stand past the count, said where that changed.
+    pub(super) fn say_past(&self, past: usize) {
+        let before = self.past.swap(past, std::sync::atomic::Ordering::Relaxed);
+        if past != before {
+            let count = self.groups.count();
+            tracing::warn!(
+                past,
+                count,
+                "ranges whose rows name a writer group past the count are written by the groups \
+                 it places them in, and moved by nothing until it is raised again"
+            );
+        }
+    }
+
+    /// A move onward of `partition`, its row's group past the count, looked
+    /// at once more under the lock of its row in `source` just before the
+    /// record's switch at `closing`: let go still, whole at the row's close
+    /// and at its token. Any other move goes by its let-go.
+    pub(super) fn let_go_still(
+        &self,
+        source: &PostgresStore,
+        partition: &str,
+        read: &AsRead,
+        closing: u64,
+    ) -> std::result::Result<(), String> {
+        let row = read.row();
+        if row.writer_group < self.groups.count() {
+            return Ok(());
+        }
+        let stands = |tip: Option<RangeTip>, _| {
+            let let_go = tip.is_some_and(|tip| {
+                tip.let_go && !tip.closed && tip.held == tip.head && tip.head == closing
+            });
+            Ok(let_go
+                && row.closed_sequence == Some(closing)
+                && source.token_held(partition)? == Some(row.token))
+        };
+        match source.under_its_lock(partition, read, stands, |_| ()) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!(
+                "{partition} is not switched: its row in {} is not let go as this move left it",
+                source.named_here()
+            )),
+            Err(failed) => Err(failed.to_string()),
+        }
+    }
+
+    /// The writer group the count places `partition` in.
+    fn placed(&self, partition: &str) -> u32 {
+        let dataset = crate::range::dataset_of(partition);
+        meridian_changes::groups::owner(dataset, self.groups.count())
     }
 
     /// `partition` moved on from its copy `here`, whole at its last move's

@@ -24,6 +24,10 @@ mod elsewhere;
 mod looks;
 #[path = "closes/lower.rs"]
 mod lower;
+#[path = "closes/onward.rs"]
+mod onward;
+#[path = "closes/source_token.rs"]
+mod source_token;
 #[path = "closes/strays.rs"]
 mod strays;
 #[path = "closes/taken_back.rs"]
@@ -34,6 +38,8 @@ mod unheld;
 mod unrecorded;
 #[path = "closes/waits.rs"]
 mod waits;
+#[path = "closes/written_past.rs"]
+mod written_past;
 
 pub(super) fn session(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()

@@ -222,6 +222,7 @@ fn a_range_moved_home_to_group_0_is_written_by_its_writer_under_the_records_toke
     let dataset = written_by(&one, 1, "learnhome");
     zero.pin_owners().unwrap();
     let record = record_of("lake_learn_home_record", &dataset, 2, (1, 0));
+    seated(&one, &record, 1, "lake-1");
     let seat = seated(&zero, &record, 0, "lake-0");
     let ended = mover(&zero, &record, seat)
         .run(&dataset, 0, &Asked::default())
@@ -649,14 +650,16 @@ fn an_unnamed_range_is_named_by_the_records_row_never_by_its_members_count() {
     let dataset = written_by(&one, 1, "pinrecord");
     assert_eq!(named_rows(&url, &dataset), (1, vec![]), "written unnamed");
     let record = record_of("lake_pin_record", &dataset, 2, (0, 0));
-    let seat = seated(&zero, &record, 0, "lake-0");
-    seated(&one, &record, 1, "lake-1");
+    // Named before the take, which then raises it, as at a writer's start.
+    zero.places_through_record(opener(&record), Arc::new(|| None));
     let pinned = zero.pin_owners();
     assert_eq!(
         (pinned.as_ref().ok(), named_rows(&url, &dataset)),
         (Some(&1), (0, vec![0])),
         "named group 0, the record's, not its rendezvous owner at two groups, group 1: {pinned:?}"
     );
+    let seat = seated(&zero, &record, 0, "lake-0");
+    seated(&one, &record, 1, "lake-1");
     one.read_owners().unwrap();
     let by_one = one
         .record(&dataset, vec![trade(&dataset, "w1", "BTC-USD", 20)], 2_000)
@@ -691,6 +694,33 @@ fn an_unnamed_range_is_named_by_the_records_row_never_by_its_members_count() {
     one.read_owners().unwrap();
     one.record(&dataset, vec![trade(&dataset, "w2", "BTC-USD", 30)], 3_000)
         .expect("written by group 1, the record's group for it now");
+}
+
+/// A range the record gives group 1, its rendezvous owner group 0, named by
+/// group 0 only after group 1 took its seat: no take raised it under a name
+/// it did not have, so its move waits, refused to be asked again, until
+/// group 1's next take (M2 4.2 step 2).
+#[test]
+fn a_range_named_after_its_groups_take_is_moved_after_the_next_take() {
+    let (url, zero, one) = two_groups("lake-pin-after");
+    let dataset = written_by(&zero, 0, "pinafter");
+    let record = record_of("lake_pin_after", &dataset, 2, (1, 0));
+    seated(&one, &record, 1, "lake-1");
+    let seat = seated(&zero, &record, 0, "lake-0");
+    assert_eq!(zero.pin_owners().unwrap(), 1);
+    assert_eq!(named_rows(&url, &dataset), (0, vec![1]), "the record's");
+    let mover = mover(&zero, &record, seat);
+    for _ in 0..2 {
+        let swept = mover.sweep();
+        assert!(swept.is_empty(), "{swept:?}");
+        let row = now(&record, &dataset);
+        assert_eq!((row.writer_group, row.moving_to), (1, None), "undone");
+        assert_eq!(range_row(&url, &dataset).3, "open");
+    }
+    seated(&one, &record, 1, "lake-1-next");
+    let swept = mover.sweep();
+    assert!(matches!(&swept[..], [Ended::Moved(_)]), "{swept:?}");
+    assert_eq!(now(&record, &dataset).writer_group, 0);
 }
 
 /// CTO 2026-12-22, change 1: a split's child, which the record holds no

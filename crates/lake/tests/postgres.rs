@@ -4376,7 +4376,7 @@ fn a_held_answer_is_counted_at_what_it_holds() {
 fn isolated(tag: &str) -> (Scratch, PostgresStore) {
     clocked();
     let schema = unique(tag).replace(['-', ':'], "_").to_lowercase();
-    let url = own_schema(&schema);
+    let url = moves::raised::made(0, own_schema(&schema));
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");
     store
         .migrate(&SystemClock)
@@ -6818,7 +6818,7 @@ fn databases(count: usize) -> Vec<Scratch> {
                 .unwrap()
                 .migrate(&SystemClock)
                 .unwrap();
-            made
+            moves::raised::made(d, made)
         })
         .collect()
 }

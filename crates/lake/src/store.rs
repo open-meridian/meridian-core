@@ -866,7 +866,8 @@ pub struct Listed {
 /// as one read finds it ([`Store::least_point`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeastPoint {
-    /// None where no point is kept.
+    /// The least point, or place of a group past the count that a range's
+    /// row still names; none where there is neither.
     pub at: Option<u64>,
     /// Every range's group, state and token in each database: another where
     /// a range was let go or opened since.

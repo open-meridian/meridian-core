@@ -38,7 +38,8 @@ pub(super) fn at_place(url: &str, group: u32, sequence: i64) {
         .execute(
             "INSERT INTO lake_write_ahead (stream, sequence, at_ns, committed_at_ns)
              VALUES ($1, $2, $2, $2)
-             ON CONFLICT (stream) DO UPDATE SET sequence = EXCLUDED.sequence",
+             ON CONFLICT (stream) DO UPDATE
+                SET sequence = EXCLUDED.sequence, at_ns = EXCLUDED.at_ns",
             &[&group_key(&stream_key(STREAM, IDENTITY), group), &sequence],
         )
         .unwrap();

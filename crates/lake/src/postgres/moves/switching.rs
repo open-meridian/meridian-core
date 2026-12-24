@@ -2,6 +2,7 @@
 //! switch never does with it: let go of a source, or point over a row,
 //! that says more was held (M2 4.2 step 5; I7).
 
+use meridian_changes::assignment::Assigned;
 use meridian_changes::back_open::{Held, Owed, State};
 
 use super::*;
@@ -95,6 +96,9 @@ impl PostgresStore {
     ) -> Result<std::result::Result<(), postgres::Error>> {
         let locked = self.lock_as_read("lake.look.let-go", tx, partition, read, None)?;
         self.not_open_under(locked.held.as_ref(), partition, opened)?;
+        if let Some(read) = read {
+            self.at_its_token(locked.held.as_ref(), partition, read.row())?;
+        }
         let Some((target, back)) = across else {
             let let_go = "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1";
             return Ok(tx.execute(let_go, &[&partition]).map(|_| ()));
@@ -136,6 +140,26 @@ impl RangeTip {
 }
 
 impl PostgresStore {
+    /// `partition`'s row here, as `held` read it under its lock, held at
+    /// the whole token of the record's `row`, where that is `moving` (M2 4.2
+    /// step 2): a take of its group's seat answered by the record and not
+    /// yet raised here would find it moved past, and one raised and lost
+    /// with a failover leaves an older writer's rows after it. Refused to be
+    /// asked again. Asked where a source is let go and, the same act, where
+    /// it is found let go before the record's switch; never of an undo.
+    fn at_its_token(&self, held: Option<&Head>, partition: &str, row: &Assigned) -> Result<()> {
+        let held = held.map(|held| held.token).unwrap_or_default();
+        if row.moving_to.is_none() || held == row.token {
+            return Ok(());
+        }
+        Err(StoreError::Unavailable(format!(
+            "range {partition}'s row in {} is held at {held}, and the ownership record moves it \
+             at {}: a take of its writer group is not raised here yet; ask again",
+            self.named_here(),
+            row.token
+        )))
+    }
+
     /// `partition`'s row here, as `held` read it under its lock, never
     /// pointed over at `closing` where it is past that: opened and written
     /// since the copy was asked for, by a mover after this one, or let go

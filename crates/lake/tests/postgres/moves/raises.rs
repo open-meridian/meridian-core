@@ -444,15 +444,19 @@ fn a_range_short_of_its_close_stays_held_once_its_silent_database_is_raised() {
 fn opened_above(tag: &str) -> (Across, String, meridian_changes::TookOver, Scratch) {
     let (a, record, partition, _) = moved_across_then(tag, |_, _, _| {});
     sweep(&a, &record);
-    let by = take_items_of(&record, 1, "lake-1");
     let mover = a
         .mover()
         .through_record(opener(&record), taken_by(&record, "lake-0-later"));
-    for group in [0, 1] {
+    let moved = |group: u32| {
         assert!(mover.begin(&partition));
         let ran = mover.run(&partition, group, &Asked::default());
         assert!(matches!(ran, Ok(Ended::Moved(_))), "to {group}: {ran:?}");
-    }
+    };
+    // Away before the take: no move lets go of a source its take has not
+    // raised.
+    moved(0);
+    let by = take_items_of(&record, 1, "lake-1");
+    moved(1);
     let (group, epoch, generation, state) = range_row(&a.urls[1], &partition);
     assert_eq!((group, state.as_str()), (1, "open"));
     assert!((generation, epoch) > stored(&by), "opened above the take");

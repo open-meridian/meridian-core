@@ -144,3 +144,154 @@ fn a_stray_written_after_it_was_compared_is_not_let_go() {
     let left = made.rows()[2].clone().unwrap();
     assert_eq!((left.3.as_str(), left.4), ("open", made.closed - 1));
 }
+
+/// A second row at `second` in both databases, the record's close there.
+fn closed_at(made: &Beside, second: i64) {
+    for database in [0, 2] {
+        session(&made.urls[database])
+            .batch_execute(&format!(
+                "CREATE TEMP TABLE next AS SELECT * FROM lake_row WHERE partition = '{range}';
+                 UPDATE next SET sequence = {second}, row_key = row_key || '-next';
+                 INSERT INTO lake_row SELECT * FROM next;
+                 UPDATE lake_partition SET head = {second} WHERE dataset = '{range}'",
+                range = made.range
+            ))
+            .unwrap();
+    }
+    in_record(made, &format!("closed_sequence = {second}"));
+}
+
+/// How often `then` ran, at each compare of the range's rows.
+fn at_each_compare(
+    made: &Beside,
+    then: impl Fn() + Send + Sync + 'static,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    let compared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&compared);
+    points::arm(
+        "lake.stray.kept",
+        &made.range,
+        Arc::new(move |_: &str| {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            then();
+            Ok(())
+        }),
+    );
+    compared
+}
+
+const DIFFERS: &str = "UPDATE lake_row SET body = body || '\\x00'::bytea WHERE partition = $1";
+
+/// A mismatch is compared once, and again only where a head it was found at
+/// has changed: every sweep holds the range all the same.
+#[test]
+fn a_mismatch_is_compared_again_only_where_a_head_changes() {
+    let (made, mover) = stray("lake-stray-once");
+    change_rows(&made, 2, DIFFERS);
+    let compared = at_each_compare(&made, || ());
+    let count = || compared.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..3 {
+        mover.finish_or_undo();
+        made.held_for(made.said(), "the two differ there");
+    }
+    assert_eq!(count(), 1, "compared at each sweep");
+    made.set(2, "epoch = epoch + 1");
+    mover.finish_or_undo();
+    points::disarm("lake.stray.kept", &made.range);
+    assert_eq!(count(), 2, "not compared at its other token");
+}
+
+/// However long it is compared, a move of another range goes on.
+#[test]
+fn a_move_does_not_wait_for_a_compare() {
+    let (made, mover) = stray("lake-stray-apart");
+    let mover = Arc::new(mover);
+    let (another, went) = (Arc::clone(&mover), Arc::new(std::sync::Mutex::new(None)));
+    let answered = Arc::clone(&went);
+    at_each_compare(&made, move || {
+        let (said, ran) = std::sync::mpsc::channel();
+        let another = Arc::clone(&another);
+        std::thread::spawn(move || {
+            let ran = another.run("coinbase-1:no-such-range", 1, &Asked::default());
+            said.send(ran.is_err()).ok();
+        });
+        let ran = ran.recv_timeout(std::time::Duration::from_secs(5));
+        *answered.lock().unwrap() = Some(ran.is_ok());
+    });
+    let_go(&made, &mover);
+    points::disarm("lake.stray.kept", &made.range);
+    assert_eq!(*went.lock().unwrap(), Some(true), "it waited");
+}
+
+/// Retention removes the oldest rows of one database as the two are
+/// compared: no mismatch, and the next sweep compares them again.
+#[test]
+fn rows_removed_as_a_stray_is_compared_are_no_mismatch() {
+    for d in [0, 2] {
+        let (made, mover) = stray(&format!("lake-stray-aged{d}"));
+        closed_at(&made, 2);
+        let (url, range) = (made.urls[d].to_string(), made.range.clone());
+        at_each_compare(&made, move || {
+            let mut client = session(&url);
+            client
+                .batch_execute("SET session_replication_role = replica")
+                .unwrap();
+            let oldest = "DELETE FROM lake_row WHERE partition = $1 AND sequence = 1";
+            client.execute(oldest, &[&range]).unwrap();
+        });
+        let before = made.rows();
+        mover.finish_or_undo();
+        points::disarm("lake.stray.kept", &made.range);
+        assert_eq!(made.rows(), before, "let go on what was not alike");
+        assert_eq!(made.zeros[0].item_served(&made.range), Ok(()), "held");
+        let_go(&made, &mover);
+    }
+}
+
+/// A difference past the sequences one statement digests is one.
+#[test]
+fn a_stray_whose_last_row_differs_far_on_is_held() {
+    let (made, mover) = stray("lake-stray-far");
+    closed_at(&made, 1_000_001);
+    change_rows(&made, 2, &format!("{DIFFERS} AND sequence > 1"));
+    stays_held(&made, &mover, "the two differ there");
+}
+
+/// Every row up to the stray's head aged out where the record names the
+/// range, which was written on there: nothing to compare. Let go, its own
+/// rows kept, and the range served; one row left as old, it is compared.
+#[test]
+fn a_stray_the_named_range_has_aged_out_is_let_go_and_keeps_its_rows() {
+    for all in [true, false] {
+        let (made, mover) = stray("lake-stray-out");
+        closed_at(&made, 2);
+        session(&made.urls[0])
+            .batch_execute(&format!(
+                "CREATE TEMP TABLE next AS SELECT * FROM lake_row
+                  WHERE partition = '{range}' AND sequence = 2;
+                 UPDATE next SET sequence = 3, row_key = row_key || '-on';
+                 INSERT INTO lake_row SELECT * FROM next;
+                 UPDATE lake_partition SET head = 3 WHERE dataset = '{range}'",
+                range = made.range
+            ))
+            .unwrap();
+        // Unlike the named range's, were they compared.
+        change_rows(&made, 2, DIFFERS);
+        let aged = if all { 3 } else { 2 };
+        let aged = format!("DELETE FROM lake_row WHERE partition = $1 AND sequence < {aged}");
+        change_rows(&made, 0, &aged);
+        if !all {
+            stays_held(&made, &mover, "the two differ there");
+            continue;
+        }
+        let_go(&made, &mover);
+        let kept: i64 = session(&made.urls[2])
+            .query_one(
+                "SELECT count(*) FROM lake_row WHERE partition = $1",
+                &[&made.range],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(kept, 2, "its rows");
+    }
+}

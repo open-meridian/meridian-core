@@ -46,10 +46,16 @@ const TAKES_BACK: &str = " takes back ";
 /// The least place a point kept here holds in the stream kept as `stream`,
 /// whichever range and writer group it is for; one that says nothing is
 /// taken back ([`NOTHING`]) holds none. And the ranges' rows it is read
-/// beside, in one statement.
+/// beside, in one statement. The place too of each group past the count of
+/// `groups` that a range's row let go here names: its writer passes nothing
+/// more, and the range's writes wait there. One open is written on by the
+/// group the count places it in, from that group's place. Where it has none, a
+/// range let go in the database `homed` says is that group's waits from the
+/// stream's first write.
 pub(in crate::postgres) fn least_point(
     client: &mut impl GenericClient,
     stream: &str,
+    (groups, homed): (u32, &dyn Fn(u32) -> bool),
 ) -> Result<LeastPoint> {
     let of_a_group = format!("{stream}.group-");
     let read = client
@@ -64,10 +70,22 @@ pub(in crate::postgres) fn least_point(
             &[&NOTHING, &TAKES_BACK, &point_key(stream, ""), &of_a_group],
         )
         .map_err(unavailable)?;
+    let mut at = read.get::<_, Option<i64>>(0).map(|at| at as u64);
+    let past = client
+        .query(
+            "SELECT DISTINCT writer_group FROM lake_partition
+              WHERE writer_group >= $1 AND closed_at IS NULL AND state = 'let-go'",
+            &[&(groups as i32)],
+        )
+        .map_err(unavailable)?;
+    for row in past {
+        let group = row.get::<_, i32>(0) as u32;
+        let place = stream_position(client, &crate::write_ahead::group_key(stream, group))?;
+        let place = place.map(|at| at.sequence).or(homed(group).then_some(0));
+        at = at.into_iter().chain(place).min();
+    }
     Ok(LeastPoint {
-        at: read
-            .get::<_, Option<i64>>(0)
-            .map(|sequence| sequence as u64),
+        at,
         ranges: vec![read.get(1)],
     })
 }
