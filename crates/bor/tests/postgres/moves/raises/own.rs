@@ -198,7 +198,8 @@ fn raised_above(url: &str, was: u64) -> Vec<u64> {
     postgres::Client::connect(url, postgres::NoTls)
         .unwrap()
         .query(
-            "SELECT epoch FROM book_writer_took_over WHERE epoch > $1 ORDER BY epoch",
+            "SELECT epoch FROM book_writer_took_over
+              WHERE epoch > $1 AND member <> 'bor-0' ORDER BY epoch",
             &[&(was as i64)],
         )
         .unwrap()

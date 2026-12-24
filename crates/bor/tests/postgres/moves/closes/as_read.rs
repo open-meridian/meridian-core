@@ -9,7 +9,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 /// `then` run once, where an act on `partition` first reaches `point`.
-fn once_at(point: &'static str, partition: &str, then: impl Fn(&str) + Send + Sync + 'static) {
+pub(super) fn once_at(
+    point: &'static str,
+    partition: &str,
+    then: impl Fn(&str) + Send + Sync + 'static,
+) {
     points::arm(
         point,
         partition,

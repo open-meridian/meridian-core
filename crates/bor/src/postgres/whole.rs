@@ -8,6 +8,8 @@
 
 use super::*;
 use meridian_changes::as_read::AsRead;
+use meridian_changes::assignment::Assigned;
+use meridian_changes::token::Token;
 
 /// Whether an entry or the mark, `marked`, says that a head at `sequence`
 /// holds whole what its partition's last move closed at `closed`. An entry
@@ -83,20 +85,24 @@ impl PostgresStore {
     }
 
     /// `partition`'s source here, let go at `closing` by the move `read`
-    /// holds moving, marked `whole` again before the record undoes that
-    /// move, or not before the record switches it: refused, and the record
-    /// left as it is, where the head is not let go at `closing` any more. It
-    /// was whole when the move was intended, and nothing is let go of it
-    /// while the record holds it moving: its accounts let go say so in its
-    /// digest's place.
+    /// holds moving, as it is left before the record ends that move: marked
+    /// whole again before an undo, and no more before a switch to another
+    /// database. Refused, and the record left as it is, where the head is
+    /// not let go at `closing` any more, or, before a switch, is not at the
+    /// record's token ([`PostgresStore::at_the_records_token`]). It was
+    /// whole when the move was intended, and nothing is let go of it while
+    /// the record holds it moving: its accounts let go say so in its
+    /// digest's place. Undone past the count of writer groups at its row's
+    /// close, it names the row's group again: its open is owed as it was.
     // INTERIM(v32): a failover of the source's database to before its copy's last commit, while a move out is intended, leaves an earlier stay's head let go at the same close, which the undo marks whole and opens without the accounts placed since; ended by the mark naming the item's epoch, by its own proposal
     pub(crate) fn mark_source(
         &self,
         partition: &str,
         read: &AsRead,
         closing: u64,
-        whole: bool,
+        before: Before,
     ) -> Result<()> {
+        let row = read.row();
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
             let held =
@@ -108,14 +114,52 @@ impl PostgresStore {
                     self.named_here()
                 )));
             };
-            if held.whole != whole && held.digest != placing::ACCOUNTS_LET_GO {
-                mark(tx, partition, whole)?;
+            let whole = match before {
+                Before::Undo => true,
+                Before::Switch { across } => {
+                    self.at_the_records_token(partition, &held, read)?;
+                    held.whole && !across
+                }
+            };
+            let owed =
+                before == Before::Undo && left_owed(row, closing, held.token, self.groups.count());
+            let names = Some(row.writer_group)
+                .filter(|_| owed)
+                .or(held.writer_group);
+            let marked = held.digest != placing::ACCOUNTS_LET_GO;
+            if marked && (held.whole, held.writer_group) != (whole, names) {
+                tx.execute(
+                    "UPDATE book_partition_head SET copy_whole = $2, writer_group = $3
+                      WHERE partition = $1",
+                    &[&partition, &whole, &names.map(|group| group as i32)],
+                )
+                .map_err(unavailable)?;
             } else {
                 tx.undo();
             }
             Ok(())
         })
     }
+}
+
+/// What the record is about to do with a move whose source is let go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Before {
+    Undo,
+    /// Its switch, to another database or within one.
+    Switch {
+        across: bool,
+    },
+}
+
+/// Whether a move of a partition let go at `closing`, undone back to its
+/// `row`, leaves that head let go: its last move closed there, and its open
+/// is owed to a writer group past the `count`. Nobody writes for that group,
+/// so the next sweep moves it on instead. A head whose `token` is above the
+/// row's was open, raised by the group the count places it in, and is opened
+/// again.
+pub(crate) fn left_owed(row: &Assigned, closing: u64, token: Token, count: u32) -> bool {
+    row.writer_group >= count && row.closed_sequence == Some(closing) && token <= row.token
 }
 
 /// `partition`'s head made here let go at 0, at epoch 0 and not marked,

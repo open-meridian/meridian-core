@@ -177,13 +177,18 @@ fn a_raise_holds_a_partition_whose_head_is_gone() {
 #[test]
 fn a_hold_by_a_close_since_replaced_ends_at_the_next_open_here() {
     let moved = super::lower::open_across("bor_holds_replaced");
+    let was = head(&moved.urls[1], &moved.partition).1;
     let by = super::super::super::moved_in::take_of(&moved.record, 1, "bor-1-next");
+    let first = moved.targets_store();
+    first
+        .take_over(&by)
+        .expect("raised, then lost with the rest");
     let ran = moved.moved_back();
     assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
     losing(&moved.urls[1])
         .execute(
-            "UPDATE book_partition_head SET state = 'open' WHERE partition = $1",
-            &[&moved.partition],
+            "UPDATE book_partition_head SET state = 'open', epoch = $2 WHERE partition = $1",
+            &[&moved.partition, &was],
         )
         .unwrap();
     super::lower::end_lost(&moved.urls[1], &moved.partition);

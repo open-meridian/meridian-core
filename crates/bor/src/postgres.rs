@@ -54,6 +54,7 @@ pub(crate) use placing::ACCOUNTS_LET_GO;
 mod seed;
 pub(crate) mod whole;
 pub use conservation::{conservation_is_on, conservation_once};
+pub(crate) use heads::not_changed;
 pub use seed::SeedHeld;
 
 thread_local! {
@@ -4944,18 +4945,10 @@ fn raise(
         // An item the record names in another database is raised there,
         // where its data lives, not here (M2 2.2, A11; 4.1 step 2). The
         // control head is group 0's own row in every database, whichever
-        // one the item is placed in (3.3).
+        // one the item is placed in (3.3). One the record holds moving is
+        // raised with the rest: left at an older token, the writer before
+        // this one would go on writing it.
         .filter(|partition| partition == CONTROL_PARTITION || !by.lives_elsewhere(partition, here))
-        // Nor one the record holds moving: open here still, or again, its
-        // switch may be to come, at the close its mover read. Left below
-        // this writer's token, it admits nothing until the move is finished
-        // or undone (M2 4.1 step 2; 4.2, Crashes).
-        .filter(|partition| {
-            let moves = |held: &meridian_changes::assignment::ItemToken| {
-                held.item == *partition && held.assigned.moving_to.is_some()
-            };
-            !by.items.iter().any(moves)
-        })
         // Nor one the take did not answer and the record places in another
         // group or database, as read before this transaction (`placed_away`).
         .filter(|partition| !away.contains(partition))
@@ -5677,7 +5670,7 @@ impl PostgresStore {
     /// projection's table is replaced; their rows take the source's
     /// placement; their entries are added by their own keys, `partition`'s
     /// left to the change log's copy. `staged` names the transaction's
-    /// temporary tables, one name a call.
+    /// temporary tables, one name a call. `goes_on` is asked before each.
     fn copy_accounts(
         source: &mut Transaction<'_>,
         target: &mut Transaction<'_>,
@@ -5685,6 +5678,7 @@ impl PostgresStore {
         tables: &[&str],
         partition: &str,
         staged: &str,
+        goes_on: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         use std::io::{Read, Write};
         if accounts.is_empty() {
@@ -5692,6 +5686,7 @@ impl PostgresStore {
         }
         let theirs = format!("account_id = ANY({})", text_array(accounts));
         for table in tables {
+            goes_on()?;
             let (kept, on_conflict) = match *table {
                 "book_account" => (
                     theirs.clone(),
@@ -6054,6 +6049,12 @@ impl PostgresStore {
                                 &copied_tables,
                                 partition,
                                 "warmed",
+                                &|| {
+                                    not_changed(
+                                        partition,
+                                        switching.map(|switching| switching.read),
+                                    )
+                                },
                             )?;
                             Ok((at, warmed_accounts))
                         },
@@ -6188,6 +6189,7 @@ impl PostgresStore {
                                 &copied_tables,
                                 partition,
                                 "switched",
+                                &|| Ok(()),
                             )?;
                             Self::copy_accounts(
                                 current,
@@ -6196,6 +6198,7 @@ impl PostgresStore {
                                 &["book_account"],
                                 partition,
                                 "switched",
+                                &|| Ok(()),
                             )?;
                             Ok((stale, placed))
                         },
@@ -6901,15 +6904,23 @@ impl PostgresStore {
         }
         let mut conn = self.conn()?;
         let epoch = transaction::write(&mut conn, unavailable, |tx| {
-            let held = self.lock_as_read("book.look.reopen", tx, partition, read, Some(token))?;
+            // Past the count, the group that writes it raised it above the
+            // record's token for the row, and is not fenced by that.
+            let past = read.is_some_and(|read| read.row().writer_group >= self.groups.count());
+            let under = Some(token).filter(|_| !past);
+            let held = self.lock_as_read("book.look.reopen", tx, partition, read, under)?;
             let closed = read.and_then(|read| read.row().closed_sequence);
-            if held.is_some_and(|held| !whole::known_whole(closed, held.sequence, held.whole)) {
+            if held
+                .as_ref()
+                .is_some_and(|held| !whole::known_whole(closed, held.sequence, held.whole))
+            {
                 return Err(StoreError::Unavailable(whole::not_whole_words(
                     partition,
                     &self.named_here(),
                 )));
             }
             settled()?;
+            let token = self.reopened_at(partition, token, held.as_ref(), read);
             let reopened = tx
                 .execute(
                     "UPDATE book_partition_head

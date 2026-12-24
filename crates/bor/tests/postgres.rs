@@ -4312,6 +4312,11 @@ async fn m11_a_move_by_hand_to_another_database_waits_for_the_rollout() {
     let recorded = record
         .get()
         .expect("the book's record, made by its members");
+    blocking(|| {
+        let ones = [one.database(0).clone(), one.database(1).clone()];
+        let seat = placing::held_now(recorded, 1, 2)().expect("group 1's seat");
+        moves::movers::take_raised(&ones, recorded, &seat);
+    });
     let mover = Arc::new(
         Mover::new(
             vec![zero.database(0).clone(), zero.database(1).clone()],
@@ -7097,6 +7102,11 @@ async fn a_book_partition_moved_between_databases_under_load_is_copied_and_switc
         (bus, spread)
     };
     let ((bus_zero, zero), (bus_one, one)) = blocking(|| (member(0), member(1)));
+    blocking(|| {
+        let ones = [one.database(0).clone(), one.database(1).clone()];
+        let seat = placing::held_now(record.get().unwrap(), 1, 2)().expect("group 1's seat");
+        moves::movers::take_raised(&ones, record.get().unwrap(), &seat);
+    });
     let groups = Groups::new(0, 2).unwrap();
     // A partition of group 1's, in database 1, and accounts placed in it.
     // P4: a partition no takeover test's lock names.
@@ -8751,6 +8761,11 @@ async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partit
     blocking(|| {
         Store::adopt(zero.as_ref()).unwrap();
         Store::adopt(one.as_ref()).unwrap();
+        // Its take raised where its partitions are still written.
+        let recorded = record.get().unwrap();
+        let ones = [one.database(0).clone(), one.database(1).clone()];
+        let seat = placing::held_now(recorded, 1, 2)().expect("group 1's seat");
+        moves::movers::take_raised(&ones, recorded, &seat);
     });
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let load = [

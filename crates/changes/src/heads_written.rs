@@ -110,7 +110,7 @@ const BOOK: Store = Store {
                 "postgres/whole.rs",
                 "mark",
                 1,
-                "called by a copy's first act and `mark_source`, under their lock",
+                "called by a copy's first act, under its lock",
             ),
         ],
     }],

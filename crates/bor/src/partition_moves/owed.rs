@@ -134,8 +134,11 @@ impl Mover {
             partition,
             &read,
             |tip| {
+                let whole = tip
+                    .as_ref()
+                    .is_some_and(|tip| tip.held == tip.head && tip.whole && of_the_copy(row, tip));
                 let owed = self.let_go_owed(partition, row, here, tip)?;
-                Ok(self.or_moved_on(partition, row, owed))
+                Ok(self.or_moved_on(partition, row, owed, whole))
             },
             |owed| {
                 self.settled(partition);
@@ -175,14 +178,15 @@ impl Mover {
     }
 
     /// `owed` where the group `row` names is past the count, lowered since:
-    /// nobody writes for it, so nothing is opened for it. Its copy whole at
+    /// nobody writes for it, so nothing is opened for it. Its copy `whole` at
     /// the close is what it is moved on from; one that is not, or a source
     /// back open, is held until the group is back. An undone move's reopen
     /// is no such open: moved by the count after.
-    fn or_moved_on(&self, partition: &str, row: &Assigned, owed: Owed) -> Owed {
+    fn or_moved_on(&self, partition: &str, row: &Assigned, owed: Owed, whole: bool) -> Owed {
         let there = match &owed {
             _ if row.writer_group < self.groups.count() => return owed,
-            Owed::Switched => return Owed::On,
+            Owed::Switched if whole => return Owed::On,
+            Owed::Switched => Vec::new(),
             Owed::Finished(there, _) => vec![*there],
             Owed::Copied(_) => Vec::new(),
             _ => return owed,
