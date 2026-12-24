@@ -511,6 +511,11 @@ impl Store for MemoryStore {
         Ok(self.lock().write_ahead.get(stream).copied())
     }
 
+    /// None: nothing moves between databases here.
+    fn least_point(&self, _: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
     fn write_ahead_carried(&self, from: &str, to: &str, made_ns: i64) -> Result<bool> {
         let mut held = self.lock();
         if held.write_ahead.contains_key(to) {

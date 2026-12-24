@@ -2190,6 +2190,11 @@ test-jetstream: network runtime-image tests-image
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
 	@grep -q 'a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-owed-open tests \
+		run-tests -p meridian-lake --test postgres -- --ignored --exact moves::closes::age_bound::a_lower_age_bound_drops_no_write_an_open_still_owed_takes_again \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_lower_age_bound_drops_no_write_an_open_still_owed_takes_again' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_lower_age_bound_drops_no_write_an_open_still_owed_takes_again did not run (.test-jetstream.log)" >&2; exit 1; }
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-byte-bound-ages tests \
 		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out \
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)

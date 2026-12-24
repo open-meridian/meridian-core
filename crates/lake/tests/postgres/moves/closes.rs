@@ -6,6 +6,8 @@
 use super::*;
 use meridian_changes::moves::points;
 
+#[path = "closes/age_bound.rs"]
+mod age_bound;
 #[path = "closes/as_read.rs"]
 mod as_read;
 #[path = "closes/begun.rs"]
@@ -405,10 +407,9 @@ pub(super) fn row_gone(url: &str, partition: &str) {
         .unwrap();
 }
 
-/// Copied again by one sweep and opened under the record's token, with the
-/// source's digest at its close; its group's writer, which took its seat
-/// before the sweep, writes to it with no take since.
-fn served_again(a: &Across, record: &Scratch, partition: &str, closed: i64) {
+/// Group 1's writer with its seat taken in `record`, and its take raised in
+/// database 1.
+fn group_1_seated(a: &Across, record: &Scratch) {
     let one = &a.ones[1];
     let by = take_items_of(record, 1, "lake-1");
     let seated = assignment::Mover {
@@ -417,6 +418,14 @@ fn served_again(a: &Across, record: &Scratch, partition: &str, closed: i64) {
     };
     one.places_through_record(opener(record), Arc::new(move || Some(seated.clone())));
     one.take_over(&by).expect("group 1's take raised");
+}
+
+/// Copied again by one sweep and opened under the record's token, with the
+/// source's digest at its close; its group's writer, which took its seat
+/// before the sweep, writes to it with no take since.
+fn served_again(a: &Across, record: &Scratch, partition: &str, closed: i64) {
+    let one = &a.ones[1];
+    group_1_seated(a, record);
     sweep(a, record);
     let source = a.zeros[0].range_tip(partition).unwrap().expect("a row");
     let target = a.zeros[1].range_tip(partition).unwrap().expect("a row");

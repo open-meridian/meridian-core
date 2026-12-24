@@ -34,7 +34,30 @@ pub(super) struct TakeBack<'a> {
 /// database, for the group whose place is kept under `key`: a row of the
 /// range's own, never the group's place, nor another range's point.
 fn point_key(key: &str, partition: &str) -> String {
-    format!("{key} takes back {partition}")
+    format!("{key}{TAKES_BACK}{partition}")
+}
+
+/// What parts a point's key from the group's: no group's key holds a space.
+const TAKES_BACK: &str = " takes back ";
+
+/// The least place a point kept here holds in the stream kept as `stream`,
+/// whichever range and writer group it is for; one that says nothing is
+/// taken back ([`NOTHING`]) holds none.
+pub(in crate::postgres) fn least_point(
+    client: &mut impl GenericClient,
+    stream: &str,
+) -> Result<Option<u64>> {
+    let of_a_group = format!("{stream}.group-");
+    Ok(client
+        .query_one(
+            "SELECT min(sequence) FROM lake_write_ahead
+              WHERE sequence > $1 AND strpos(stream, $2) > 0
+                AND (starts_with(stream, $3) OR starts_with(stream, $4))",
+            &[&NOTHING, &TAKES_BACK, &point_key(stream, ""), &of_a_group],
+        )
+        .map_err(unavailable)?
+        .get::<_, Option<i64>>(0)
+        .map(|sequence| sequence as u64))
 }
 
 /// The place a point holds where its range moves home within its group:

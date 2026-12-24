@@ -3844,6 +3844,10 @@ impl Store for PostgresStore {
             }))
     }
 
+    fn least_point(&self, stream: &str) -> Result<Option<u64>> {
+        moves::least_point(&mut *self.conn()?, stream)
+    }
+
     fn write_ahead_carried(&self, from: &str, to: &str, made_ns: i64) -> Result<bool> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {

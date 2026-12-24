@@ -15,6 +15,7 @@ mod switching;
 mod take_back;
 
 pub use switching::Switching;
+pub(super) use take_back::least_point;
 use take_back::{stream_position, take_back, TakeBack};
 
 /// Where a range stands in one database, as a move reads it: its head, the

@@ -1039,6 +1039,15 @@ impl Store for Spread {
         self.furthest_position(key, group)
     }
 
+    fn least_point(&self, stream: &str) -> Result<Option<u64>> {
+        let mut least = None;
+        for store in &self.stores {
+            let point = store.least_point(stream)?;
+            least = least.into_iter().chain(point).min();
+        }
+        Ok(least)
+    }
+
     fn range_between(&self, dataset: &str) -> Result<bool> {
         if self.stores.len() == 1 {
             return Ok(false);

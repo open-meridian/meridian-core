@@ -8,10 +8,10 @@ use meridian_bus::write_ahead::STREAM;
 use meridian_lake::write_ahead::{group_key, stream_key};
 use meridian_lake::Store;
 
-const IDENTITY: i64 = 7_000;
+pub(super) const IDENTITY: i64 = 7_000;
 
 /// Group `group`'s place, or a point kept for it, in database `url`.
-fn place(url: &str, group: u32) -> Option<i64> {
+pub(super) fn place(url: &str, group: u32) -> Option<i64> {
     session(url)
         .query_opt(
             "SELECT sequence FROM lake_write_ahead WHERE stream = $1",
@@ -22,7 +22,7 @@ fn place(url: &str, group: u32) -> Option<i64> {
 }
 
 /// The point `range` keeps in `url` for `group`'s open of it.
-fn point(url: &str, group: u32, range: &str) -> Option<i64> {
+pub(super) fn point(url: &str, group: u32, range: &str) -> Option<i64> {
     let key = group_key(&stream_key(STREAM, IDENTITY), group);
     session(url)
         .query_opt(
@@ -33,7 +33,7 @@ fn point(url: &str, group: u32, range: &str) -> Option<i64> {
         .map(|row| row.get(0))
 }
 
-fn at_place(url: &str, group: u32, sequence: i64) {
+pub(super) fn at_place(url: &str, group: u32, sequence: i64) {
     session(url)
         .execute(
             "INSERT INTO lake_write_ahead (stream, sequence, at_ns, committed_at_ns)
@@ -46,7 +46,7 @@ fn at_place(url: &str, group: u32, sequence: i64) {
 
 /// [`across_recorded`] in `ha`: group 0 at 1 in the stream, group 1 at 3,
 /// having passed the range's writes 2 and 3 as not its own.
-fn streamed(tag: &str) -> (Across, Scratch, String) {
+pub(super) fn streamed(tag: &str) -> (Across, Scratch, String) {
     let (a, record, partition) = across_recorded(tag);
     for store in a.zeros.iter().chain(&a.ones) {
         store.in_stream(IDENTITY);
@@ -56,7 +56,7 @@ fn streamed(tag: &str) -> (Across, Scratch, String) {
     (a, record, partition)
 }
 
-fn moved(a: &Across, record: &Scratch, partition: &str) {
+pub(super) fn moved(a: &Across, record: &Scratch, partition: &str) {
     let mover = a.mover().through_record(opener(record), mover_of(record));
     assert!(mover.begin(partition));
     let ran = mover.run(partition, 1, &Asked::default());
@@ -64,7 +64,7 @@ fn moved(a: &Across, record: &Scratch, partition: &str) {
 }
 
 /// `then` with every switch of `partition` stopped between its two commits.
-fn stopped_between(partition: &str, then: impl FnOnce()) {
+pub(super) fn stopped_between(partition: &str, then: impl FnOnce()) {
     points::arm(
         "lake.switch.between",
         partition,
@@ -74,7 +74,7 @@ fn stopped_between(partition: &str, then: impl FnOnce()) {
     points::disarm("lake.switch.between", partition);
 }
 
-fn state_of(url: &str, partition: &str) -> String {
+pub(super) fn state_of(url: &str, partition: &str) -> String {
     range_row(url, partition).3
 }
 

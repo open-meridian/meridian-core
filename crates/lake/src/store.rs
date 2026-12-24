@@ -1236,6 +1236,14 @@ pub trait Store: Send + Sync {
         self.write_ahead_position(key)
     }
 
+    /// The least place a take-back point holds in the write-ahead stream
+    /// kept as `stream`, over every range, writer group and database: where
+    /// a move between databases takes its target back to at an open it may
+    /// still owe (spec 6.1). None where none is kept; an error where a
+    /// database does not answer, never less than all of them. Every store
+    /// says its own, as [`Store::read_owners_again`].
+    fn least_point(&self, stream: &str) -> Result<Option<u64>>;
+
     /// Whether a range of `dataset` is between two databases (step 3d;
     /// sections 6.4 and 6.8): a move's switch has let it go where it was,
     /// and its target has not opened it yet. Nobody commits its rows

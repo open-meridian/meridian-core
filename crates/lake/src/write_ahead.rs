@@ -188,28 +188,43 @@ pub fn group_key(stream: &str, group: u32) -> String {
 /// the stream's age bound is held to, since a write is dropped unrecorded
 /// where any group whose rows it carries has not passed it. Each group's
 /// position as its database keeps it -- a group with none takes the stream
-/// from its first -- and any place kept under a group's key beside a
-/// move's pointer in another's: where a switch between databases takes its
-/// target back to, at its open. One group, `mine`. Read through
-/// [`Lake::group_position`], as an answer spanning groups reads them.
+/// from its first -- and any place kept under a group's key in another's
+/// database. And each range's take-back point: where a switch between
+/// databases takes its target back to, at an open it still owes
+/// ([`Lake::least_point`]). Read through [`Lake::group_position`], as an
+/// answer spanning groups reads them. A database that does not answer gives
+/// no lowest place, never one without it.
+///
+/// The places are read on both sides of the points. An open deletes its
+/// point as it takes its target's place back, and a let-go keeps one as its
+/// source may go on past it: read once, either could fall between the two
+/// reads and be in neither. A place read before a point was kept is at most
+/// that point, and one read after it was used is where the open took it.
 pub fn lowest_place(lake: &Lake, base: &str, mine: u64) -> Result<u64, StoreError> {
     let groups = lake.groups();
-    let mut lowest = mine;
-    for group in 0..groups.count() {
-        let key = group_key(base, group);
-        for kept_by in 0..groups.count() {
-            if (group, kept_by) == (groups.mine(), groups.mine()) {
-                continue;
+    let places = || -> Result<u64, StoreError> {
+        let mut lowest = mine;
+        for group in 0..groups.count() {
+            let key = group_key(base, group);
+            for kept_by in 0..groups.count() {
+                let place = match lake.group_position(&key, kept_by)? {
+                    Some(at) => at.sequence + 1,
+                    None if kept_by == group && group != groups.mine() => 1,
+                    None => continue,
+                };
+                lowest = lowest.min(place);
             }
-            let place = match lake.group_position(&key, kept_by)? {
-                Some(at) => at.sequence + 1,
-                None if kept_by == group => 1,
-                None => continue,
-            };
-            lowest = lowest.min(place);
         }
+        Ok(lowest)
+    };
+    let before = places()?;
+    if cfg!(debug_assertions) {
+        // A test moves a range here, between the reads.
+        meridian_changes::moves::points::reached("lake.lowest.places", base)
+            .map_err(StoreError::Unavailable)?;
     }
-    Ok(lowest)
+    let point = lake.least_point(base)?.map_or(mine, |at| at + 1);
+    Ok(before.min(point).min(places()?))
 }
 
 /// An answer this group gives once other groups have committed their own
