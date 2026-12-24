@@ -17,14 +17,27 @@ use super::*;
 /// A broker's server as one member's bus sees it: the connection the
 /// member has now, the refusals of its subscription counted on it, and
 /// whether it refuses the member's asks. An ask it refuses is dropped, so
-/// its asker hears nothing for as long as it waits, as at a real server,
-/// and the refusal is counted as it is made.
+/// its asker hears nothing for as long as it waits, as at a real server;
+/// the refusal is counted when `says` says.
 struct Broker {
     inner: meridian_bus::MemoryBackend,
     connection: AtomicU64,
     subscriptions: AtomicU64,
     refuses_asks: AtomicBool,
-    publishes: AtomicU64,
+    publishes: Arc<AtomicU64>,
+    says: std::sync::Mutex<Says>,
+}
+
+/// When a server's refusal of an ask is counted.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Says {
+    /// As the ask is made: before its asker stops waiting.
+    #[default]
+    AtOnce,
+    /// A quarter of a second after its asker stopped waiting.
+    Late,
+    /// Never: the client dropped the event.
+    Never,
 }
 
 impl meridian_bus::Backend for Broker {
@@ -55,8 +68,18 @@ impl meridian_bus::Backend for Broker {
                 // Taken, and nobody serves it.
                 return Err(meridian_bus::BusError::NoHandler(topic.to_string()));
             }
-            self.publishes.fetch_add(1, Ordering::SeqCst);
+            let says = *self.says.lock().unwrap();
+            if says == Says::AtOnce {
+                self.publishes.fetch_add(1, Ordering::SeqCst);
+            }
             tokio::time::sleep(timeout).await;
+            if says == Says::Late {
+                let publishes = Arc::clone(&self.publishes);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    publishes.fetch_add(1, Ordering::SeqCst);
+                });
+            }
             Err(meridian_bus::BusError::Timeout {
                 topic: topic.to_string(),
                 timeout_ms: timeout.as_millis() as u64,
@@ -91,7 +114,8 @@ fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
         connection: AtomicU64::new(1),
         subscriptions: AtomicU64::new(0),
         refuses_asks: AtomicBool::new(false),
-        publishes: AtomicU64::new(0),
+        publishes: Arc::default(),
+        says: std::sync::Mutex::default(),
     });
     let bus = Arc::new(Bus::single(
         named,
@@ -350,6 +374,118 @@ async fn a_standby_the_broker_refuses_is_not_ready_and_is_once_its_ask_is_taken(
         "asked on this connection, and taken"
     );
     assert!(seen.is_ready(), "its ask taken, nobody answering: ready");
+    following.abort();
+}
+
+/// The review of ebbdb1e5..13e80b34, F3, its two cases. On one connection
+/// only an answer, or the broker saying nobody serves the topic, clears a
+/// refusal: an ask that hears nothing leaves the last verdict standing,
+/// and one that hears nothing with a refusal counted on this connection is
+/// refused. Before, the verdict was "the count rose across this ask", so:
+/// a connection dropped under a refused member (its count cleared, its
+/// number the same until the next is made) read as taken at the next ask,
+/// and so did every ask whose refusal was counted after it returned.
+#[test]
+fn an_ask_that_hears_nothing_never_clears_a_refusal_on_its_connection() {
+    let on = |connection: u64, publishes: u64| Refusals {
+        connection,
+        publishes,
+        ..Refusals::default()
+    };
+    // Refused; then the connection drops and the count with it.
+    let seen = Asked::default();
+    seen.asked(on(0, 0), on(0, 1), false);
+    seen.asked(on(0, 0), on(0, 0), false);
+    assert_eq!(
+        seen.not_taking(),
+        Some(NotTaking::Refused),
+        "nothing heard, on the connection it was refused on: still refused"
+    );
+    // A first ask hears nothing and nothing is counted; its refusal is
+    // counted after it returned, and the next ask reads it on both sides.
+    let seen = Asked::default();
+    seen.asked(on(0, 0), on(0, 0), false);
+    assert_eq!(seen.not_taking(), None, "never refused: taken");
+    seen.asked(on(0, 1), on(0, 1), false);
+    assert_eq!(
+        seen.not_taking(),
+        Some(NotTaking::Refused),
+        "nothing heard, a refusal counted on this connection: refused"
+    );
+    // An answer, or nobody serving it, clears it; a member never refused
+    // keeps "taken" through asks that hear nothing (a frozen writer, a
+    // broker that is down: neither blocks a takeover).
+    seen.asked(on(0, 1), on(0, 1), true);
+    assert_eq!(seen.not_taking(), None, "shown taken: cleared");
+    let seen = Asked::default();
+    for _ in 0..3 {
+        seen.asked(on(0, 0), on(0, 0), false);
+    }
+    assert_eq!(seen.not_taking(), None);
+}
+
+/// F3 by a standby's own following, at a server that says each refusal a
+/// quarter of a second after the ask stopped waiting: from its second ask
+/// on it is refused, and stays so. Before, every ask read as taken and the
+/// gate stood open: the member took the Lease, stepped down refused, and
+/// came back to take it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standby_whose_refusals_are_said_late_is_refused_from_its_second_ask() {
+    let (broker, bus) = a_broker("refused-late");
+    broker.refuses_asks.store(true, Ordering::SeqCst);
+    *broker.says.lock().unwrap() = Says::Late;
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let following = tokio::spawn(follow_as(
+        Arc::clone(&bus),
+        "book",
+        Duration::from_secs(5),
+        None,
+        Some(Arc::clone(&seen)),
+    ));
+    // Its second ask ends three seconds on: each waits its second out.
+    for at_ms in [3_500, 4_500, 5_500] {
+        let wait = if at_ms == 3_500 { 3_500 } else { 1_000 };
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        assert_eq!(
+            seen.not_taking(),
+            Some(NotTaking::Refused),
+            "{at_ms} ms on, each refusal counted after its ask returned"
+        );
+    }
+    following.abort();
+}
+
+/// F3 by a standby's own following, its connection lost under it: refused,
+/// then its count cleared with the connection, its asks hearing nothing
+/// and nothing more counted. It stays refused until a connection is made
+/// on which an ask is taken. Before, the gate opened in the gap, and a
+/// member took the Lease, raised the epoch and wrote a `change` row, to
+/// step down a lease duration later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_standby_whose_connection_drops_stays_refused_through_the_gap() {
+    let (broker, bus) = a_broker("refused-gap");
+    broker.refuses_asks.store(true, Ordering::SeqCst);
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let following = tokio::spawn(follow_as(
+        Arc::clone(&bus),
+        "book",
+        Duration::from_secs(5),
+        None,
+        Some(Arc::clone(&seen)),
+    ));
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    assert_eq!(seen.not_taking(), Some(NotTaking::Refused));
+    // The connection drops: the count is cleared, the connection's number
+    // stays until the next is made, and nothing is said of an ask.
+    *broker.says.lock().unwrap() = Says::Never;
+    broker.publishes.store(0, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(3_100)).await;
+    assert_eq!(
+        seen.not_taking(),
+        Some(NotTaking::Refused),
+        "its connection down: no ask was taken, and the gate stays shut"
+    );
+    assert!(!seen.is_ready());
     following.abort();
 }
 

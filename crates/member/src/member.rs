@@ -2466,11 +2466,10 @@ async fn follow_as(
                 let ticked = Instant::now();
                 let before = seen.as_ref().map(|seen| seen.refusals());
                 let asked = ask_writer(&bus, domain).await;
-                let answered_now = asked.is_ok();
                 if let (Some(seen), Some(before)) = (&seen, before) {
-                    seen.asked(before, seen.refusals(), answered_now);
+                    seen.asked(before, seen.refusals(), asked::taken(&asked));
                 }
-                match asked {
+                match asked.map_err(|failed| failed.to_string()) {
                     Ok(epoch) => {
                         // The writer's epoch rose -- a takeover, or a new
                         // database timeline (contract v30, stage C): every
@@ -3110,7 +3109,7 @@ fn held_on_purpose() -> bool {
 
 /// Ask the writer's change log, for its control partition from its head:
 /// cheap, and it is the interest that keeps the tail published.
-async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, String> {
+async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, meridian_bus::BusError> {
     let asked = meridian_changes::ReadChangesRequest {
         partition: meridian_changes::CONTROL.to_string(),
         after_sequence: i64::MAX as u64,
@@ -3124,11 +3123,13 @@ async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, String> {
             None,
             Some(ASK_EVERY),
         )
-        .await
-        .map_err(|failed| failed.to_string())?;
+        .await?;
     meridian_changes::ReadChangesReply::decode(body.as_slice())
         .map(|reply| reply.epoch)
-        .map_err(|failed| failed.to_string())
+        .map_err(|failed| meridian_bus::BusError::HandlerFailed {
+            topic: meridian_changes::read_changes_topic(domain),
+            detail: failed.to_string(),
+        })
 }
 
 /// What a follower last applied of a partition: the change's sequence, its

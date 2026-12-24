@@ -21,7 +21,8 @@
 //! **The verdict** ([`Asked::asked`]). Its following tells its look what
 //! became of each ask: the publish taken by its server, or refused, by the
 //! bus's count of refused publishes on that connection read before and
-//! after it ([`Bus::refused`]). On a connection on which nothing has been
+//! after it ([`Bus::refused`]); only an answer, or nobody serving the
+//! topic, clears a refusal there. On a connection on which nothing has been
 //! asked yet it waits for the ask, a second away: a writer that stepped
 //! down refused (`refused.rs`: never one without the other) comes back as
 //! this standby, on a new connection, and would otherwise take its own
@@ -52,7 +53,8 @@ enum Ask {
     /// Nothing asked yet, or the connection was made again while it was.
     #[default]
     NotYet,
-    /// Its server took the publish: answered, or heard by nobody.
+    /// Its server took the publish, or has never refused one on this
+    /// connection.
     Taken(u64),
     /// Its server refused the publish.
     Refused(u64),
@@ -102,14 +104,27 @@ impl Asked {
     }
 
     /// An ask of the writer was made, `before` and `after` what
-    /// [`Self::refusals`] read on each side of it, and `answered` or not.
-    pub(crate) fn asked(&self, before: Refusals, after: Refusals, answered: bool) {
-        self.said().ask = if before.connection != after.connection {
+    /// [`Self::refusals`] read on each side of it, and `taken` whether it
+    /// showed its server took it ([`taken`]).
+    ///
+    /// On one connection only an ask shown taken clears a refusal. One
+    /// that heard nothing leaves the last verdict standing, and with a
+    /// refusal counted on this connection it is refused: a connection
+    /// dropped under a refused member clears the count and keeps its
+    /// number until the next is made, and a server may say its refusal
+    /// after the ask stopped waiting. A member never refused keeps "taken"
+    /// through asks that hear nothing, so a frozen writer or a broker that
+    /// is down blocks no takeover. What is left: one ask's second in which
+    /// a first refusal said late reads as taken.
+    pub(crate) fn asked(&self, before: Refusals, after: Refusals, taken: bool) {
+        let on = after.connection;
+        let mut said = self.said();
+        said.ask = if before.connection != on {
             Ask::NotYet
-        } else if !answered && after.publishes > before.publishes {
-            Ask::Refused(after.connection)
+        } else if !taken && (after.publishes > 0 || said.ask == Ask::Refused(on)) {
+            Ask::Refused(on)
         } else {
-            Ask::Taken(after.connection)
+            Ask::Taken(on)
         };
     }
 
@@ -150,6 +165,13 @@ impl Asked {
     pub(crate) fn is_ready(&self) -> bool {
         self.said().ready
     }
+}
+
+/// Whether an ask shows its server took it: answered, or the broker said
+/// nobody serves the topic. A server that refuses the publish drops it,
+/// and its asker hears nothing.
+pub(crate) fn taken<T>(asked: &Result<T, meridian_bus::BusError>) -> bool {
+    matches!(asked, Ok(_) | Err(meridian_bus::BusError::NoHandler(_)))
 }
 
 /// Returns once the broker holds `topic`'s subscription on `bus`
