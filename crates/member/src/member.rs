@@ -52,12 +52,16 @@ mod kept;
 mod minding;
 mod refused;
 mod standing;
+mod taking;
 
 use asked::Asked;
 use minding::minding;
 #[cfg(test)]
 use minding::MINDED;
 use standing::StandingBy;
+#[cfg(test)]
+use taking::given_back_where_refused;
+use taking::NotSeated;
 
 /// The exit a member steps down with: its pod's restart brings it back as
 /// the standby.
@@ -868,10 +872,9 @@ impl Member {
             return Ok(Some(Holding {
                 elector: None,
                 component: self.component,
-                serving_on: ServingOn::default(),
                 seats: self.seats.clone(),
                 holder: self.holder.clone(),
-                standing_by: None,
+                ..Holding::sole_of(self.component)
             }));
         };
         let api = KubeLeases::in_cluster(settings.renew)?;
@@ -891,10 +894,10 @@ impl Member {
         Ok(Some(Holding {
             elector: Some(Arc::new(tokio::sync::Mutex::new(elector))),
             component: self.component,
-            serving_on: ServingOn::default(),
             seats: self.seats.clone(),
             holder,
             standing_by: Some(standing_by),
+            ..Holding::sole_of(self.component)
         }))
     }
 }
@@ -934,6 +937,8 @@ pub struct Holding {
     /// How it stood by on its lease, where it holds one: how it stands by
     /// again where its seat take is refused for what time settles.
     standing_by: Option<StandingBy>,
+    /// Its renewals of its lease, from its take (`taking.rs`).
+    renewals: Arc<taking::Renewals>,
 }
 
 /// The member a lease's holder names: its pod's name, before the process's
@@ -979,10 +984,18 @@ impl Holding {
     /// no lease and no record named: what a test starts a writer with.
     #[cfg(any(test, feature = "fakes"))]
     pub fn sole(component: &'static str) -> Self {
+        Self::sole_of(component)
+    }
+
+    /// A hold with no lease, no record named and nothing renewed yet: what
+    /// every hold is made from.
+    fn sole_of(component: &'static str) -> Self {
+        let serving_on = ServingOn::default();
         Self {
             elector: None,
             component,
-            serving_on: ServingOn::default(),
+            renewals: Arc::new(taking::Renewals::of(component, &serving_on)),
+            serving_on,
             seats: None,
             holder: String::new(),
             standing_by: None,
@@ -1078,13 +1091,13 @@ impl Holding {
         stamped: S,
         adopt: A,
         mut reach: R,
-        take_over: T,
+        mut take_over: T,
     ) -> Result<Option<u64>, String>
     where
         S: FnOnce() -> Result<bool, String>,
         A: FnOnce() -> Result<u64, String>,
         R: FnMut() -> Result<(), String>,
-        T: FnOnce(&meridian_changes::TookOver) -> Result<u64, String>,
+        T: FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
     {
         if !self.took_over() {
             let Some(by) = (match &self.seats {
@@ -1110,13 +1123,17 @@ impl Holding {
                 self.component
             ));
         };
-        let seated = seated_holding_its_lease(elector, standing_by, told, |by| {
-            self.seated_once_reached(by, &mut reach)
-        })?;
-        let Some(by) = seated else {
+        let seated = taking::seated_and_raised(
+            elector,
+            (standing_by, &self.renewals),
+            told,
+            || {},
+            |by| self.seated_once_reached(by, &mut reach),
+            &mut take_over,
+        )?;
+        let Some((by, epoch)) = seated else {
             return Ok(None);
         };
-        let epoch = take_over(&by)?;
         tracing::info!(
             component = self.component,
             epoch,
@@ -1268,6 +1285,7 @@ impl Holding {
             refused: not.refused(),
             another: not.another_took(),
             not_yet: not.not_yet(),
+            no_right: false,
         })?;
         let token = taken.token;
         tracing::info!(
@@ -1544,59 +1562,6 @@ impl Holding {
     }
 }
 
-/// Why a writer that took its lease was not seated: its words, and whether
-/// the record refused its seat
-/// ([`meridian_changes::seat::NotTaken::Refused`]) -- typed where the take
-/// came back, never read out of the words (review-b1-pr2-r2-b L1).
-#[derive(Debug)]
-pub(crate) struct NotSeated {
-    pub(crate) words: String,
-    pub(crate) refused: bool,
-    /// Another member took the seat since this take read it
-    /// ([`meridian_changes::seat::NotTaken::AnotherTook`]).
-    pub(crate) another: bool,
-    /// The record refused it for what time settles
-    /// ([`meridian_changes::seat::NotTaken::NotYet`]).
-    pub(crate) not_yet: bool,
-}
-
-impl NotSeated {
-    /// Not seated, and no refusal of the seat by the record.
-    fn unsettled(words: String) -> Self {
-        Self {
-            words,
-            refused: false,
-            another: false,
-            not_yet: false,
-        }
-    }
-}
-
-/// A taker whose seat take the record refused gives its lease back before
-/// it ends (the coordinator's ruling, 2026-12-13).
-/// Only a refusal ([`NotSeated::refused`]: the record answered, and the
-/// seat is not this member's to take -- its count is not the record's, or
-/// another took it): holding the lease on, it would take nothing while its
-/// standby waited the lease out (PR CI 49106160552, reconfigure "ha groups
-/// raised": the lake's group 1 taken as lapsed 7 s later). A take that did
-/// not reach its store's database or the record keeps its lease: a
-/// database down for everyone moves none (M2 4.1.1(a)). So does one whose
-/// login may not call the take: every member of the store has that login,
-/// and none would take what this one gave back.
-pub(crate) async fn given_back_where_refused<L: Leases>(
-    elector: Option<&tokio::sync::Mutex<Elector<L>>>,
-    component: &str,
-    not: &NotSeated,
-) {
-    if let (Some(elector), true) = (elector, not.refused) {
-        tracing::warn!(
-            component,
-            "its seat take was refused: giving its lease back before it ends"
-        );
-        release_on_stop(elector, component).await;
-    }
-}
-
 /// The takeover this member makes now, for `why`, from `previous`: its seat
 /// not taken yet.
 fn taking_over(why: &str, previous: String) -> meridian_changes::TookOver {
@@ -1620,79 +1585,6 @@ fn taking_over_by_its_lease<L: Leases>(elector: &Elector<L>) -> meridian_changes
         holder_member(&from)
     };
     taking_over(why, previous)
-}
-
-/// A writer that took its lease, seated through the record by `seat` (M2
-/// 4.1 step 1). Where the record refuses the take for what time settles --
-/// the store's seed not passed, its shape not seeded, no raise named for
-/// the control database's identity (M2 2.5: "v32 members come up and stand
-/// by") -- it gives its lease back and, at the earliest
-/// [`crate::WAIT_AGAIN_AFTER`] later, stands by again as it did the first
-/// time ([`StandingBy::until_held`]: following its writer, ready while its
-/// lag is under its bound) until it takes the lease again; then it tries
-/// again. Each try is handed the takeover of the lease as it holds it then:
-/// why it last took it, and from whom, which the store records (M2 2.4).
-/// It never ends its process for that (review rows PR 1 R4 F4). Every other
-/// refusal ends it as before, its lease given back
-/// ([`given_back_where_refused`]); a take that did not reach its store's
-/// database or the record ends it keeping its lease. None where `told` --
-/// to stop -- says so before it is seated: it holds no lease then, one it
-/// still held given up as on any planned stop ([`release_on_stop`]; ruled
-/// 2026-11-15). Blocking: for a caller off the runtime's threads
-/// (`block_in_place`).
-pub(crate) fn seated_holding_its_lease<L: Leases>(
-    elector: &tokio::sync::Mutex<Elector<L>>,
-    standing_by: &StandingBy,
-    told: &tokio::sync::watch::Receiver<bool>,
-    mut seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
-) -> Result<Option<meridian_changes::TookOver>, String> {
-    let component = standing_by.component;
-    // Blocking, as the take is: the caller is off the runtime's threads
-    // (`block_in_place`).
-    let runtime = tokio::runtime::Handle::current();
-    let mut given_back = false;
-    let seated = crate::wait_within_unless(
-        &format!("{component}'s seat in the ownership record"),
-        None,
-        crate::WAIT_AGAIN_AFTER,
-        Some(told),
-        || {
-            if given_back {
-                let held = runtime.block_on(async {
-                    let mut held = elector.lock().await;
-                    held.stand_by_again();
-                    standing_by.until_held(&mut held, &mut told.clone()).await
-                });
-                if !held {
-                    return Err(crate::Wait::NotYet(format!(
-                        "{component} stood by and holds no lease"
-                    )));
-                }
-                given_back = false;
-            }
-            let by = runtime.block_on(async { taking_over_by_its_lease(&*elector.lock().await) });
-            let not = match seat(by) {
-                Ok(by) => return Ok(by),
-                Err(not) => not,
-            };
-            runtime.block_on(given_back_where_refused(Some(elector), component, &not));
-            if !not.not_yet {
-                return Err(crate::Wait::Refused(not.words));
-            }
-            tracing::warn!(
-                component,
-                why = %not.words,
-                "a standby again: its seat take waits on what time settles; it takes the lease again later"
-            );
-            said().set_mode(Mode::Standby);
-            given_back = true;
-            Err(crate::Wait::NotYet(not.words))
-        },
-    )?;
-    if seated.is_none() && !given_back {
-        runtime.block_on(release_on_stop(elector, component));
-    }
-    Ok(seated)
 }
 
 /// A writer's lease given up on a planned stop ([`Holding::release`]): read

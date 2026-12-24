@@ -11,7 +11,7 @@ use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leased_writer_told_to_stop_before_its_first_seat_take_gives_its_lease_up() {
     let api = Unreliable::default();
-    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
+    let elector = Arc::new(tokio::sync::Mutex::new(holding_on(&api).await));
     let (_tell, told) = tokio::sync::watch::channel(true);
     let mut tried = 0;
     let seated = tokio::task::block_in_place(|| {
@@ -35,12 +35,13 @@ async fn a_leased_writer_told_to_stop_before_its_first_seat_take_gives_its_lease
 }
 
 /// The refusal of a take whose store's seed has not passed.
-fn seed_not_passed() -> NotSeated {
+pub(super) fn seed_not_passed() -> NotSeated {
     NotSeated {
         words: "seat take refused: the store's seed has not passed".into(),
         refused: true,
         another: false,
         not_yet: true,
+        no_right: false,
     }
 }
 
@@ -89,7 +90,7 @@ pub(super) fn standing_by_as_the_lake(bus: Arc<Bus>) -> StandingBy {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_leased_writer_standing_by_again_follows_its_writer_and_is_ready() {
     let api = Unreliable::default();
-    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
+    let elector = Arc::new(tokio::sync::Mutex::new(holding_on(&api).await));
     let bus = a_bus_whose_writer_answers("member-test-standing-by-again");
     let (_tell, told) = tokio::sync::watch::channel(false);
     crate::mark_ready(false);
@@ -153,7 +154,7 @@ async fn a_leased_writer_standing_by_again_follows_its_writer_and_is_ready() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_leased_writer_seated_after_standing_by_again_records_the_take_it_holds_by() {
     let api = Unreliable::default();
-    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
+    let elector = Arc::new(tokio::sync::Mutex::new(holding_on(&api).await));
     let bus = a_bus_whose_writer_answers("member-test-take-it-holds-by");
     let (_tell, told) = tokio::sync::watch::channel(false);
     // Another member takes the lease given back, and never renews it.

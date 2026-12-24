@@ -9,6 +9,8 @@ mod ready;
 pub(super) use ready::{count, follow_as};
 mod refused;
 mod standing;
+mod taking;
+use taking::seated_holding_its_lease;
 
 /// A writer's log of one partition, `P0`, whose head the test moves.
 struct Log {
@@ -2898,76 +2900,6 @@ async fn a_standby_never_takes_the_free_lease_while_the_record_answers_another_c
     );
 }
 
-/// The coordinator's ruling (2026-12-13, PR CI 49106160552): a taker whose
-/// seat take the record refused gives its lease back before it ends, so the
-/// next member takes a released lease at its next look, not a lapsed one a
-/// lease's duration later.
-#[tokio::test(start_paused = true)]
-async fn a_taker_whose_seat_take_is_refused_gives_its_lease_back() {
-    let api = Unreliable::default();
-    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
-    let refused = NotSeated {
-        words: "lake took nothing: its seat lake/1 was not taken through the ownership record: \
-                seat take refused: not the owner: this member of lake runs at 2 writer groups, \
-                the record's count is 1 (shape 3)"
-            .into(),
-        refused: true,
-        another: false,
-        not_yet: false,
-    };
-    given_back_where_refused(Some(&elector), "lake", &refused).await;
-    assert_eq!(
-        api.holder(),
-        "",
-        "the refused taker left its Lease to lapse: its standby waits it out"
-    );
-}
-
-/// ... and only then: a take that did not reach its store's database, or
-/// whose record was not reached, keeps its lease -- a database down for
-/// everyone moves no lease (M2 4.1.1(a)).
-#[tokio::test(start_paused = true)]
-async fn a_taker_that_did_not_reach_the_record_keeps_its_lease() {
-    let api = Unreliable::default();
-    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
-    for failed in [
-        "lake took nothing: its store's database is not reached, and a seat is taken only while it is: refused",
-        "lake took nothing: its seat lake/1 was not taken through the ownership record: the connect to the record: refused",
-    ] {
-        let not = NotSeated {
-            words: failed.into(),
-            refused: false,
-            another: false,
-            not_yet: false,
-        };
-        given_back_where_refused(Some(&elector), "lake", &not).await;
-        assert_eq!(api.holder(), "bor-a_1", "{failed}");
-    }
-}
-
-/// review-b1-pr2-r2-b L1: the give-back goes by the take's typed outcome,
-/// never by its words. A login with no EXECUTE on the take is not a seat
-/// refusal -- the record answered nothing about the seat -- and keeps its
-/// lease, as a record not reached does, whatever its words hold: every
-/// member of the store has the same login, and none would take what this
-/// one gave back. Before, words holding "seat take refused:" gave it back.
-#[tokio::test(start_paused = true)]
-async fn a_taker_whose_login_may_not_call_the_take_keeps_its_lease() {
-    let api = Unreliable::default();
-    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
-    let not = NotSeated {
-        words: "lake took nothing: its seat lake/1 was not taken through the ownership record: \
-                seat take refused: this login holds no EXECUTE on ownership_take_seat: \
-                permission denied for function ownership_take_seat"
-            .into(),
-        refused: false,
-        another: false,
-        not_yet: false,
-    };
-    given_back_where_refused(Some(&elector), "lake", &not).await;
-    assert_eq!(api.holder(), "bor-a_1", "{not:?}");
-}
-
 /// Review rows PR 1 R4 F4 (M2 2.5: "v32 members come up and stand by"): a
 /// writer that took its lease and whose seat take waits on what time
 /// settles -- its store's seed not passed -- gives the lease back and stands
@@ -2977,7 +2909,7 @@ async fn a_taker_whose_login_may_not_call_the_take_keeps_its_lease() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leased_writer_whose_take_waits_on_its_seed_stands_by_and_takes_its_seat_unrestarted() {
     let api = Unreliable::default();
-    let elector = tokio::sync::Mutex::new(holding_on(&api).await);
+    let elector = Arc::new(tokio::sync::Mutex::new(holding_on(&api).await));
     let (_tell, told) = tokio::sync::watch::channel(false);
     let bus = standing::a_bus_whose_writer_answers("member-test-seed-waited-on");
     let standing_by = standing::standing_by_as_the_lake(bus);
@@ -2991,6 +2923,7 @@ async fn a_leased_writer_whose_take_waits_on_its_seed_stands_by_and_takes_its_se
                     refused: true,
                     another: false,
                     not_yet: true,
+                    no_right: false,
                 });
             }
             Ok(meridian_changes::TookOver::unnamed("seated"))
@@ -3013,6 +2946,7 @@ async fn a_leased_writer_whose_take_waits_on_its_seed_stands_by_and_takes_its_se
                 refused: true,
                 another: true,
                 not_yet: false,
+                no_right: false,
             })
         })
     });
@@ -3156,10 +3090,9 @@ async fn a_writer_with_no_lease_steps_down_once_its_epoch_is_passed() {
     let holding = Holding {
         elector: None,
         component: "lake",
-        serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        standing_by: None,
+        ..Holding::sole_of("lake")
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3199,10 +3132,9 @@ async fn a_writer_fenced_while_it_serves_on_answers_ask_again_until_another_serv
     let holding = Holding {
         elector: None,
         component: "bor",
-        serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        standing_by: None,
+        ..Holding::sole_of("bor")
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3269,10 +3201,9 @@ async fn a_writer_fenced_while_it_serves_on_ends_at_the_serve_ons_own_bound() {
     let holding = Holding {
         elector: None,
         component: "lake",
-        serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        standing_by: None,
+        ..Holding::sole_of("lake")
     };
     let head = Arc::new(AtomicU64::new(5));
     let (said, mut heard) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3341,10 +3272,9 @@ async fn a_writers_periodic_looks_are_made_one_at_a_time() {
     let holding = Holding {
         elector: None,
         component: "lake",
-        serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        standing_by: None,
+        ..Holding::sole_of("lake")
     };
     holding.keep_or(
         || 5,
@@ -4169,10 +4099,9 @@ async fn a_writer_fenced_while_it_serves_on_commits_nothing_more_through_any_dat
     let holding = Holding {
         elector: None,
         component: "bor",
-        serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        standing_by: None,
+        ..Holding::sole_of("bor")
     };
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
@@ -4254,10 +4183,9 @@ async fn a_writer_handing_every_write_on_fenced_while_it_serves_on_refuses_to_be
     let holding = Holding {
         elector: None,
         component: "bor",
-        serving_on: ServingOn::default(),
         seats: None,
         holder: String::new(),
-        standing_by: None,
+        ..Holding::sole_of("bor")
     };
     let head = Arc::new(AtomicU64::new(5));
     let reading = Arc::clone(&head);
@@ -4485,10 +4413,9 @@ fn a_writer_whose_seat_was_not_taken_takes_nothing() {
     let holding = Holding {
         elector: None,
         component: "seat-test-unreached",
-        serving_on: ServingOn::default(),
         seats: Some(seats.clone()),
         holder: "seat-test-a_1".into(),
-        standing_by: None,
+        ..Holding::sole_of("seat-test-unreached")
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding
@@ -4515,10 +4442,9 @@ fn a_seat_holder_with_a_lease_and_no_seat_takes_nothing() {
     let holding = |component: &'static str| Holding {
         elector: None,
         component,
-        serving_on: ServingOn::default(),
         seats: None,
         holder: "seat-test-b_1".into(),
-        standing_by: None,
+        ..Holding::sole_of(component)
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding("bor")
@@ -4560,10 +4486,9 @@ fn a_writer_that_cannot_reach_its_stores_database_takes_no_seat() {
     let holding = Holding {
         elector: None,
         component: "seat-test-reach",
-        serving_on: ServingOn::default(),
         seats: Some(seats),
         holder: "seat-test-c_1".into(),
-        standing_by: None,
+        ..Holding::sole_of("seat-test-reach")
     };
     let by = meridian_changes::TookOver::unnamed("the writer's lease lapsed");
     let said = holding
