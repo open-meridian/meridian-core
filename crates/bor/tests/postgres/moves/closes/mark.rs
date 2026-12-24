@@ -146,6 +146,35 @@ fn a_move_is_neither_finished_nor_undone_from_a_source_not_at_its_close() {
     }
 }
 
+/// A take of the source's group while the record moves the partition out,
+/// its head open again, its let-go lost: not raised, so nothing is written
+/// at a close the switch may still go by. The move undone, the next write
+/// raises it and is served.
+#[test]
+fn a_take_raises_no_head_whose_partition_the_record_moves() {
+    let moved = moved_across("bor_mark_taken", 2);
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let to = |state: &str, target: &str| {
+        super::back_open::in_record(
+            &moved,
+            &format!("state = '{state}', target_group = {target}, target_database = {target}"),
+        );
+    };
+    to("moving", "0");
+    let was = head(&moved.urls[1], &moved.partition);
+    let by = super::super::super::moved_in::take_of(&moved.record, 1, "bor-1-again");
+    let store = moved.targets_store();
+    store.take_over(&by).expect("its other heads raised");
+    assert_eq!(head(&moved.urls[1], &moved.partition), was, "raised");
+    let act = || super::super::super::seats::act_once(store.as_ref(), &moved.account);
+    let refused = act().expect_err("refused while it moves").to_string();
+    assert!(refused.contains(&moved.partition), "{refused}");
+    assert_eq!(head(&moved.urls[1], &moved.partition), was, "written");
+    to("open", "NULL");
+    act().expect("served once the move is undone");
+}
+
 /// A store from before the mark: a head open where its partition is written
 /// or places an account is marked, so a take serves it at its close; one as
 /// its database was made is not, and stays held where a close is recorded.

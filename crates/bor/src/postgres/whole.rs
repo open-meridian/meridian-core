@@ -17,6 +17,7 @@ use meridian_changes::as_read::AsRead;
 /// A partition held by this is served once it is copied again from the one
 /// other database that holds it whole; where none does, nothing ends it.
 // INTERIM(v32): a book partition at its last move's close whose head is not marked whole, and that no other database holds whole, stays held though its accounts may all be there; ended by the mover comparing them with the record's, which answers one account at a time and not a partition's
+// INTERIM(v32): a book partition whose move was switched with its close recorded by an image without the mark -- moved empty before the upgrade, or across databases by an older mover during its roll -- is held for good though it is whole; ended by releasing the recorded close and the mark together, none before both are on main
 pub(crate) fn known_whole(closed: Option<u64>, sequence: u64, marked: bool) -> bool {
     closed.is_none_or(|closed| marked || sequence > closed)
 }
@@ -83,6 +84,7 @@ impl PostgresStore {
     /// was whole when the move was intended, and nothing is let go of it
     /// while the record holds it moving: its accounts let go say so in its
     /// digest's place.
+    // INTERIM(v32): a failover of the source's database to before its copy's last commit, while a move out is intended, leaves an earlier stay's head let go at the same close, which the undo marks whole and opens without the accounts placed since; ended by the mark naming the item's epoch, by its own proposal
     pub(crate) fn mark_source(
         &self,
         partition: &str,

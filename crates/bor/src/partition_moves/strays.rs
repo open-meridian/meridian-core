@@ -24,6 +24,7 @@ impl Mover {
     /// names, as `listed`, let go there or held as a mismatch. Whether
     /// nothing is left against the partition: not so where a database was
     /// not listed, or the one the row names is not open under it yet.
+    // INTERIM(v32): a partition is served at a new generation before its row is compared with every database, so a restore's lost change is found only by this look, once it is open; ended by the restore reconciling each item before it is served
     pub(super) fn strays(&self, partition: &str, row: &Assigned, listed: &Listed) -> Result<bool> {
         let here = row.database.unwrap_or(0) as usize;
         let (mut clear, mut mismatch) = (true, None);

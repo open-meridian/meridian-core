@@ -4946,6 +4946,16 @@ fn raise(
         // control head is group 0's own row in every database, whichever
         // one the item is placed in (3.3).
         .filter(|partition| partition == CONTROL_PARTITION || !by.lives_elsewhere(partition, here))
+        // Nor one the record holds moving: open here still, or again, its
+        // switch may be to come, at the close its mover read. Left below
+        // this writer's token, it admits nothing until the move is finished
+        // or undone (M2 4.1 step 2; 4.2, Crashes).
+        .filter(|partition| {
+            let moves = |held: &meridian_changes::assignment::ItemToken| {
+                held.item == *partition && held.assigned.moving_to.is_some()
+            };
+            !by.items.iter().any(moves)
+        })
         // Nor one the take did not answer and the record places in another
         // group or database, as read before this transaction (`placed_away`).
         .filter(|partition| !away.contains(partition))
