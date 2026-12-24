@@ -115,7 +115,8 @@ impl Said {
         self.waiting.lock().expect("said poisoned").clone()
     }
     /// It waits on `why` (step 3d): reported degraded until it is
-    /// [`Said::done_waiting`].
+    /// [`Said::done_waiting`] -- while it reports: none goes out between a
+    /// Lease taken and the first serve (registered in taking.rs).
     pub fn set_waiting(&self, why: impl Into<String>) {
         *self.waiting.lock().expect("said poisoned") = why.into();
     }
@@ -1309,7 +1310,7 @@ impl Holding {
     /// What a member whose `reach` failed says: the record is not called.
     fn unreached(&self, failed: &str) -> String {
         let component = self.component;
-        format!("{component} took nothing: its store's database is not reached, and a seat is taken only while it is: {failed}")
+        format!("{component} took nothing: its store's database did not answer in a way it can go on, and a seat is taken only once it does: {failed}")
     }
 
     /// `by` with its seat's token, for a writer that took its lease: its

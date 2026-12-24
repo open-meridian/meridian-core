@@ -221,13 +221,14 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
 ///   nobody's: nothing is written to its store, nothing is sent to the
 ///   record, and it stands by again. Before, a retry after a raise that
 ///   failed took the seat from a successor its renewal had not read yet.
-/// - **An attempt that got nothing through is said in its report**
-///   (`waiting`, which `status` shows), in the words of its last such
-///   attempt, whichever step failed -- its Lease not read, the reach, the
-///   naming, the seat take, the raise -- from the first until it serves or
-///   stands by again (rule 1051; the CTO, 2026-12-24, rule C): tried again
-///   for ever, it would otherwise say why only in its log. Set in one
-///   place and cleared in one ([`no_longer_said`]).
+/// - **An attempt that got nothing through sets `waiting`**, in the words
+///   of its last such attempt, whichever step failed -- its Lease not read,
+///   the reach, the naming, the seat take, the raise -- from the first
+///   until it serves or stands by again (the CTO, 2026-12-24, rule C); not
+///   where its Lease was given back under its reach. No report carries it
+///   until v33: none is sent between the Lease and the first serve, so the
+///   reason is in its log alone (registered at [`given_back_unreached`]).
+///   Set in one place and cleared in one ([`no_longer_said`]).
 /// - **Refused for what time settles** -- the store's seed not passed, its
 ///   shape not seeded, no raise named for the control database's identity
 ///   (M2 2.5: "v32 members come up and stand by") -- it gives its lease
@@ -256,7 +257,7 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
 /// | the member's last token (`Seats`, `taken`) | kept from a take that won though its raise failed: what a re-take holds |
 /// | the registered re-take | kept for the process: called only by a store holding a token, on a new timeline |
 /// | renewals | running until its Lease is given back or it ends |
-/// | `waiting` | the words of its last attempt that got nothing through |
+/// | `waiting` | the words of its last attempt that got nothing through: set, read by no report until v33 |
 ///
 /// Every other refusal ends it as before, its lease given back
 /// ([`given_back_where_refused`]); a take never made
@@ -288,7 +289,7 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
     let mut taken = renewals.since();
     let mut unreached: Option<String> = None;
     let mut given_back = false;
-    // Whether its report says why its last attempt got nothing through.
+    // Whether `waiting` says why its last attempt got nothing through.
     let mut attempt_said = false;
     let held = || runtime.block_on(its_own_still(elector, component));
     let seated = crate::wait_within_unless(
@@ -388,8 +389,9 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
                 }
             };
             if !not.refused && !not.no_right {
-                // The one place its report is told why (rule C): every step
-                // of an attempt that got nothing through ends here.
+                // The one place `waiting` is told why (rule C): an attempt
+                // that got nothing through ends here, whichever step failed,
+                // but for one whose Lease was given back under its reach.
                 said().set_waiting(not.words.clone());
                 attempt_said = true;
                 if taken.elapsed() < duration {
@@ -430,7 +432,7 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
     Ok(seated)
 }
 
-/// A member whose report said why its last attempt got nothing through
+/// A member whose `waiting` said why its last attempt got nothing through
 /// says it no more: it serves, or stands by again. The one place that
 /// clears what [`seated_and_raised`] set.
 fn no_longer_said(attempt_said: &mut bool) {
@@ -507,9 +509,10 @@ async fn let_go_reaching<L: Leases>(
 /// again (M2 4.1.1): a member that can reach the store's database takes
 /// it. With the database down for everyone the Lease passes from member to
 /// member; no seat moves and no `change` row is written (4.1.1(a)).
-// INTERIM(v33): with a store's database down for every member, the store's Lease passes from member to member about every 7 s (one lease duration, then the next member's look), each pod turning not ready as it takes it and ready again as it stands by; no seat moves and no `change` row is written (M2 4.1.1(a)); 4.1.1(d)'s limit, whose proposal is owed (DL 2026-12-24, "PR 254, a take-over while the database changes its primary")
-// INTERIM(v33): an attempt that fails for a reason that lasts and no type tells -- a right its login is not granted yet (SQLSTATE 42501) among them -- at its store's reach, the pin, the pin's read of the record, the owners' read, the list of its items inside the take or the raise, is tried again for as long as it lasts, the member saying why in its report (`waiting`), and is seated with no restart once the cause goes; only a failing raise, its seat take succeeding, writes rows: each such attempt takes the seat again, so the record gains an ownership `change` row about every 2 s, about 43,000 a day for each store failing so; a failing reach, pin, owners' read or list writes none; either way the store's Lease gains a transition about every 7 s; no cap and no backoff (a backoff inside one grant saves about three takes in 6 s, and a bound across grants needs something members share); ended by the proposal owed for M2 4.1.1(d), which also asks whether a member that reads the seat as its own at its epoch under the same grant need take it again (the CTO, 2026-12-24, batch d point 3, and rule B's second ruling)
-// INTERIM(v33): one cause, a right its login is not granted yet (SQLSTATE 42501: a migration's grant lands in a second step, after the schema a member waited for), has two outcomes: at the seat take's own call and at its session's look it ends the member (`NotSeated::no_right`; DL 2026-12-24 05:17 point 1), and everywhere else in an attempt it is waited out, so the same window can restart a member there today; ended by a ruling that makes the two one, taken with the proposal owed for M2 4.1.1(d), or sooner if the roll count (rolls.py) ever shows a restart from it (the CTO, 2026-12-24, rule B's second ruling, condition 1)
+// INTERIM(v33): with a store's database down for every member, the store's Lease passes from member to member, about every 7 s where the reach fails at once (one lease duration, then the next member's look) and lying free between where each waits up to 30 s for a pooled connection (r2d2's default) after giving it back, each pod turning not ready as it takes it and ready again as it stands by; no seat moves and no `change` row is written (M2 4.1.1(a)); 4.1.1(d)'s limit, whose proposal is owed (DL 2026-12-24, "PR 254, a take-over while the database changes its primary")
+// INTERIM(v33): an attempt that fails for a reason that lasts and no type tells -- a right its login is not granted yet (SQLSTATE 42501) among them -- at its store's reach, the pin, the pin's read of the record, the owners' read, the list of its items inside the take or the raise, is tried again for as long as it lasts, the member saying why in its log alone, and is seated with no restart once the cause goes; only a failing raise, its seat take succeeding, writes rows: each such attempt takes the seat again, so the record gains an ownership `change` row about every 2 s, about 43,000 a day for each store failing so; a failing reach, pin, owners' read or list writes none; one refused so at the raise in a database that is not its home is not tried again: the member serves without that database's items, refused by name, until a request for one, refused as not served, raises it once more; either way the store's Lease gains a transition about every 7 s where the reach fails at once; no cap and no backoff (a backoff inside one grant saves about three takes in 6 s, and a bound across grants needs something members share); ended by the proposal owed for M2 4.1.1(d), which also asks whether a member that reads the seat as its own at its epoch under the same grant need take it again (the CTO, 2026-12-24, batch d point 3, and rule B's second ruling)
+// INTERIM(v33): one cause, a right its login is not granted yet (SQLSTATE 42501: a migration's grant lands in a second step, after the schema a member waited for), has two outcomes: at the seat take's own call, at the first read of the seat, at the connect itself and at its session's look it ends the member (`NotSeated::no_right`; DL 2026-12-24 05:17 point 1), and everywhere else in an attempt it is waited out, so the same window can restart a member there today; ended by a ruling that makes the two one, taken with the proposal owed for M2 4.1.1(d), or sooner if the roll count (rolls.py) ever shows a restart from it (the CTO, 2026-12-24, rule B's second ruling, condition 1)
+// INTERIM(v33): no report is sent between a member's taking its store's Lease and its first serve, so why it does not get through is in its log alone: `waiting` is set and nothing reads it, and a reach that outlasts the Lease does not set it; what is seen meanwhile is no writer for the store, its standbys' reports healthy with no reason, and the Lease's transitions, where before the container's restarts showed it; rule 1051's "recovers by itself" is met and its "explained" is not; ended by a report from the Lease to the first serve, with its owner and its mode, in the proposal owed for M2 4.1.1(d), which also rules whether the words outlive a stand-by (the CTO, 2026-12-24, the take-over's third look, findings 1 and 2)
 // INTERIM(v33): nothing bounds a seat take or a raise as a whole, and a Lease is never released under one in flight, a raise waiting for a connection of the store's pool included: by reading, the seat take is 5 s to connect and up to eight statements of 5 s (45 s), with a read-back of up to 30 s more where its answer was lost, and the raise up to 30 s for a pooled connection (r2d2's default; `meridian_changes::pool` sets none) and 5 s a statement; so a holder whose take or raise hangs beside a standby that reaches the database keeps its Lease one lease duration and up to that sum, 6 s + 75 s at the take's worst (the coordinator and the CTO, 2026-12-24)
 async fn given_back_unreached<L: Leases>(
     elector: &tokio::sync::Mutex<Elector<L>>,

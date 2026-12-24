@@ -130,8 +130,8 @@ impl Spread {
         if !silent.is_empty() {
             tracing::warn!(
                 databases = ?silent.keys().collect::<Vec<_>>(),
-                "a lake database did not answer the takeover's raise: its datasets are refused \
-                 by name until it answers, and the others' are served"
+                "a lake database was not raised by the takeover: its datasets are refused by \
+                 name until it is, and the others' are served"
             );
         }
         let unserved = self.unraised.keep(by, silent);

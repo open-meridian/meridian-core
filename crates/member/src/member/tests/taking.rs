@@ -150,8 +150,8 @@ fn a_ready_standby(api: &Unreliable, named: &str) -> tokio::task::JoinHandle<boo
 /// A take that reached nothing: its store's database not answering.
 fn nothing_reached() -> NotSeated {
     NotSeated::unsettled(
-        "lake took nothing: its store's database is not reached, and a seat is taken only while \
-         it is: db error: FATAL: the database system is shutting down"
+        "lake took nothing: its store's database did not answer in a way it can go on, and a seat \
+         is taken only once it does: db error: FATAL: the database system is shutting down"
             .into(),
     )
 }
@@ -454,8 +454,8 @@ async fn a_stop_between_attempts_or_in_one_releases_the_lease_and_takes_it_no_mo
 }
 
 /// What a `reach` that hangs says once it gives up (r2d2's words).
-const NOT_REACHED: &str = "lake took nothing: its store's database is not reached, and a seat is \
-                           taken only while it is: timed out waiting for connection";
+const NOT_REACHED: &str = "lake took nothing: its store's database did not answer in a way it \
+                           can go on, and a seat is taken only once it does: timed out waiting for connection";
 
 /// R3 while an attempt is only reaching its database (the CTO, 2026-12-24,
 /// 04:24): `reach` sends nothing to the record, so it is no take in
@@ -785,7 +785,7 @@ async fn a_taker_that_did_not_reach_the_record_keeps_its_lease() {
     let api = Unreliable::default();
     let elector = tokio::sync::Mutex::new(holding_on(&api).await);
     for failed in [
-        "lake took nothing: its store's database is not reached, and a seat is taken only while it is: refused",
+        "lake took nothing: its store's database did not answer in a way it can go on, and a seat is taken only once it does: refused",
         "lake took nothing: its seat lake/1 was not taken through the ownership record: the connect to the record: refused",
     ] {
         let not = NotSeated {

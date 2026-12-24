@@ -55,9 +55,9 @@ impl PostgresStore {
     /// The writer group the record's row names for each of the lake's
     /// items -- under a move, its source's, which owns it until the switch
     /// (M2 4.2) -- in one statement; none where no record is wired. Nothing
-    /// is named by a record not read. A session not opened is refused
-    /// naming the control database's silence, and so is a read that ran
-    /// past its timeout; one refused for a right its login lacks (SQLSTATE
+    /// is named by a record not read. A session not opened, or
+    /// not passed by its look, is refused naming the control database's
+    /// silence, and so is a read that ran past its timeout; one refused for a right its login lacks (SQLSTATE
     /// 42501, by its type where [`Self::names_through_record`] is wired) is
     /// never called silence: its words are the server's, its code kept,
     /// naming the right (the take-over's rule B as re-ruled, condition 2;
