@@ -526,6 +526,9 @@ fn a_one_group_lake_raises_a_dataset_the_record_holds_no_row_of_once_it_answers(
     assert!(matches!(fenced, Err(StoreError::Fenced(_))), "{fenced:?}");
     assert_eq!(store.range_tip(&dataset).unwrap(), holds, "nothing written");
     write(&next, &dataset, "o3").expect("written by the next");
+    // The re-take is kept for as long as the process, and it holds the
+    // record: its last clone is never dropped.
+    record.drop_now();
 }
 
 /// R3 F3 (M2 3.3 N1, the token the record answered for that act; liveness):
