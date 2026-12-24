@@ -480,7 +480,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             ctx.reference_unavailable = found.unavailable;
             // Contract v24: the escape hatch's setting (W11.36), and a
             // block's members read from their own accounts (W11.1).
-            ctx.local_record_orders = crate::booking_service::local_record_orders(store.as_ref());
+            ctx.local_record_orders = crate::booking_service::local_record_orders(store.as_ref())
+                .map_err(|failed| failed.on_the_bus())?;
             if !request.block_member_order_ids.is_empty() {
                 ctx.members = crate::booking_service::member_views(
                     store.as_ref(),
@@ -509,7 +510,9 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 .as_ref()
                 .filter(|link| !link.parent_order_id.is_empty())
             {
-                if let Ok(Some(parent_account)) = store.owner(Record::Order, &link.parent_order_id)
+                if let Some(parent_account) = store
+                    .owner(Record::Order, &link.parent_order_id)
+                    .map_err(|failed| failed.on_the_bus())?
                 {
                     if parent_account != request.account_id {
                         return Err(StoreError::Malformed {
@@ -790,7 +793,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut ctx = context_of(&envelope, clock.as_ref());
             // Contract v26 (W11.8, W11.38): the agents' guard in force.
             ctx.agent_orders_demo_only =
-                crate::booking_service::agent_orders_demo_only(store.as_ref());
+                crate::booking_service::agent_orders_demo_only(store.as_ref())
+                    .map_err(|failed| failed.on_the_bus())?;
             ctx.control = crate::kill_gate::read_control(store.as_ref());
             let account = owner_of(store.as_ref(), Record::Order, &request.order_id)
                 .map_err(|f| f.on_the_bus())?;
@@ -1168,7 +1172,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 decode(&envelope, "meridian.v1.PickPlacementQuoteRequest")?;
             let mut ctx = context_of(&envelope, clock.as_ref());
             ctx.agent_orders_demo_only =
-                crate::booking_service::agent_orders_demo_only(store.as_ref());
+                crate::booking_service::agent_orders_demo_only(store.as_ref())
+                    .map_err(|failed| failed.on_the_bus())?;
             ctx.control = crate::kill_gate::read_control(store.as_ref());
             let account = owner_of(store.as_ref(), Record::Placement, &request.placement_id)
                 .map_err(|f| f.on_the_bus())?;
@@ -1344,17 +1349,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             // Where each execution named is, read before the account's lock
             // is taken: an execution in another account is never in this
             // account's book.
-            let owners: std::collections::BTreeMap<String, String> = request
-                .execution_ids
-                .iter()
-                .filter_map(|id| {
-                    store
-                        .owner(Record::Execution, id)
-                        .ok()
-                        .flatten()
-                        .map(|account| (id.clone(), account))
-                })
-                .collect();
+            let owners = execution_owners(store.as_ref(), &request.execution_ids)
+                .map_err(|failed| failed.on_the_bus())?;
             let elsewhere = |id: &str| owners.get(id).cloned();
             // Contract v24 (row e3): the fills' instrument's record, read for
             // whether it is a local record, and the escape hatch's setting.
@@ -1366,15 +1362,23 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                     .first()
                     .map(String::as_str)
                     .unwrap_or_default(),
-            );
+            )
+            .map_err(|failed| failed.on_the_bus())?;
+            // The record prices each fill's lines (559, 986, 987) and says
+            // whether it is local: unread, the accept is sent again.
             if let Some(instrument) = instrument {
                 let found = references(&bus2, &[instrument], ctx.received_at_ns);
                 ctx.records = found.records;
+                ctx.reference_unavailable = found.unavailable;
+                ctx.references_answered()
+                    .map_err(|failed| failed.on_the_bus())?;
             }
-            ctx.local_record_orders = crate::booking_service::local_record_orders(store.as_ref());
+            ctx.local_record_orders = crate::booking_service::local_record_orders(store.as_ref())
+                .map_err(|failed| failed.on_the_bus())?;
             // Contract v26 (W11.23, W11.38): the agents' guard in force.
             ctx.agent_orders_demo_only =
-                crate::booking_service::agent_orders_demo_only(store.as_ref());
+                crate::booking_service::agent_orders_demo_only(store.as_ref())
+                    .map_err(|failed| failed.on_the_bus())?;
             act(
                 &bus2,
                 store.as_ref(),
@@ -1411,17 +1415,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             // Where each execution named is, read before the account's lock
             // is taken: an execution in another account is never in this
             // account's book.
-            let owners: std::collections::BTreeMap<String, String> = request
-                .execution_ids
-                .iter()
-                .filter_map(|id| {
-                    store
-                        .owner(Record::Execution, id)
-                        .ok()
-                        .flatten()
-                        .map(|account| (id.clone(), account))
-                })
-                .collect();
+            let owners = execution_owners(store.as_ref(), &request.execution_ids)
+                .map_err(|failed| failed.on_the_bus())?;
             let elsewhere = |id: &str| owners.get(id).cloned();
             act(
                 &bus2,
@@ -1571,12 +1566,33 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
 
 /// The instrument an execution is of, read from its account's journal
 /// before the lock (contract v24, row e3).
-fn execution_instrument(store: &dyn Store, account: &str, execution_id: &str) -> Option<String> {
-    let book = store.book(account).ok()?;
-    book.ledger
+/// A book not read is never "no execution" (M2 section 5 rule 8).
+fn execution_instrument(
+    store: &dyn Store,
+    account: &str,
+    execution_id: &str,
+) -> crate::store::Result<Option<String>> {
+    let book = store.book(account)?;
+    Ok(book
+        .ledger
         .executions
         .get(execution_id)
-        .map(|held| held.execution.instrument_id.clone())
+        .map(|held| held.execution.instrument_id.clone()))
+}
+
+/// The account each execution named is in, read before the lock; one the
+/// book holds nowhere is left out. A read not answered is never that.
+fn execution_owners(
+    store: &dyn Store,
+    ids: &[String],
+) -> crate::store::Result<std::collections::BTreeMap<String, String>> {
+    let mut owners = std::collections::BTreeMap::new();
+    for id in ids {
+        if let Some(account) = store.owner(Record::Execution, id)? {
+            owners.insert(id.clone(), account);
+        }
+    }
+    Ok(owners)
 }
 
 /// The book's own expiry (W11.13, row i4): every order whose time in force
@@ -1592,7 +1608,11 @@ pub fn expire_due(bus: &Bus, store: &Arc<dyn Store>) -> Result<usize, String> {
             event_time_ns: now,
             received_at_ns: now,
             committed_at_ns: now,
-            control_sequence: store.control_head().ok().flatten().unwrap_or(0),
+            // Never recorded as none because its read failed.
+            control_sequence: store
+                .control_head()
+                .map_err(|failed| failed.to_string())?
+                .unwrap_or(0),
             ..Default::default()
         };
         let outcome = store.act(

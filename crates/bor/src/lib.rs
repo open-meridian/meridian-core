@@ -70,6 +70,7 @@ pub mod order_service;
 pub mod orders;
 pub mod partition_moves;
 pub mod postgres;
+mod prior_reads;
 pub mod reader;
 pub mod reads;
 pub mod service;

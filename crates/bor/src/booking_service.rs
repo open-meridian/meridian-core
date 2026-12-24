@@ -37,6 +37,8 @@ use prost::Message;
 use crate::book::Book;
 use crate::booking::{self, ChildMove, MemberView};
 use crate::decide::{Context, Made};
+use crate::prior_reads::order_records;
+pub use crate::prior_reads::{agent_orders_demo_only, local_record_orders};
 use crate::service::{command_store, context_of, decode, references, scope_of, Clock};
 use crate::store::{
     mark_of, page_limit, Acted, AlertsRead, AttributesRead, BookingsRead, Decided, Record, Scope,
@@ -139,24 +141,6 @@ fn owner(store: &dyn Store, record: Record, id: &str, named: &str) -> Result<Str
         .ok_or_else(|| StoreError::Invalid(format!("the book holds no record {id}")).on_the_bus())
 }
 
-/// What the instrument store says of the order's instrument, read before
-/// the lock: a series' multiplier (559) and from contract v29 a debt
-/// record's, whose fills are priced per 100 of face (986, 987), so a
-/// booking's executions gross as their fills did.
-fn order_records(bus: &Bus, store: &dyn Store, account: &str, order_id: &str, ctx: &mut Context) {
-    let Ok(book) = store.book(account) else {
-        return;
-    };
-    let Some(held) = book.ledger.orders.get(order_id) else {
-        return;
-    };
-    let mut named: Vec<String> = vec![held.order.instrument_id.clone()];
-    named.extend(held.order.legs.iter().map(|leg| leg.instrument_id.clone()));
-    named.retain(|id| !id.is_empty());
-    let found = references(bus, &named, ctx.received_at_ns);
-    ctx.records.extend(found.records);
-}
-
 /// Each account's attributes, read before the lock (W11.27): which are
 /// marked error accounts or allocation accounts. Refused where a read is
 /// not answered -- the ownership record silent for an account not found
@@ -249,17 +233,14 @@ pub fn member_views(
     Ok(views)
 }
 
-/// The escape hatch's setting in force (W11.36), read from the control
-/// partition: `None` before anything stated it, which reads as on.
-pub fn local_record_orders(store: &dyn Store) -> Option<bool> {
-    let book = store.book(CONTROL_ACCOUNT).ok()?;
-    book.ledger.local_record_orders
-}
-
 /// The setting with its count (W11.37): the live orders across the
 /// deployment whose instrument's record is provisional, naming no account
 /// and no order.
-pub fn local_record_orders_setting(bus: &Bus, store: &dyn Store) -> LocalRecordOrdersSetting {
+pub fn local_record_orders_setting(
+    bus: &Bus,
+    store: &dyn Store,
+) -> crate::store::Result<LocalRecordOrdersSetting> {
+    let allows = local_record_orders(store)?.unwrap_or(true);
     let instruments = store.live_order_instruments().unwrap_or_default();
     let mut distinct: Vec<String> = instruments.clone();
     distinct.sort();
@@ -269,10 +250,10 @@ pub fn local_record_orders_setting(bus: &Bus, store: &dyn Store) -> LocalRecordO
         .iter()
         .filter(|id| found.records.get(*id).is_some_and(|says| says.provisional))
         .count();
-    LocalRecordOrdersSetting {
-        allows_local_record_orders: local_record_orders(store).unwrap_or(true),
+    Ok(LocalRecordOrdersSetting {
+        allows_local_record_orders: allows,
         open_order_count: count as i64,
-    }
+    })
 }
 
 const NOTHING_OWED: &str = "the child entry was made already";
@@ -728,18 +709,14 @@ pub async fn sweep_forever(bus: Arc<Bus>, store: Arc<dyn Store>, every: Duration
     }
 }
 
-/// The agents' guard as the control partition states it (contract v26,
-/// W11.38): `None` before anything stated it, which reads as on.
-pub fn agent_orders_demo_only(store: &dyn Store) -> Option<bool> {
-    let book = store.book(CONTROL_ACCOUNT).ok()?;
-    book.ledger.agent_orders_demo_only
-}
-
 /// The upgrade's record of the agents' guard on (contract v26, W11.38,
 /// decisions/031): once, the book's own act, at the moment it ran. Says
 /// whether it recorded it.
 pub fn backfill_agent_orders_demo_only(bus: &Bus, store: &dyn Store) -> Result<bool, String> {
-    if agent_orders_demo_only(store).is_some() {
+    if agent_orders_demo_only(store)
+        .map_err(|f| f.to_string())?
+        .is_some()
+    {
         return Ok(false);
     }
     let now = bus.clock().now_ns();
@@ -793,7 +770,10 @@ pub fn backfill_agent_orders_demo_only(bus: &Bus, store: &dyn Store) -> Result<b
 /// decisions/031): once, the book's own act, at the moment it ran. Says
 /// whether it recorded it.
 pub fn backfill_local_record_orders(bus: &Bus, store: &dyn Store) -> Result<bool, String> {
-    if local_record_orders(store).is_some() {
+    if local_record_orders(store)
+        .map_err(|f| f.to_string())?
+        .is_some()
+    {
         return Ok(false);
     }
     let now = bus.clock().now_ns();
@@ -929,7 +909,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let members = block_members(store.as_ref(), &account, &request.order_id)?;
             ctx.members =
                 member_views(store.as_ref(), &members).map_err(|failed| failed.on_the_bus())?;
-            order_records(&bus2, store.as_ref(), &account, &request.order_id, &mut ctx);
+            order_records(&bus2, store.as_ref(), &account, &request.order_id, &mut ctx)?;
             let decided_ctx = ctx.clone();
             let booked = std::sync::Mutex::new(None::<(String, Book)>);
             let answer = act(
@@ -989,7 +969,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 "booking_id",
             )?;
             let order_id = booking_order(store.as_ref(), &account, &request.booking_id)?;
-            order_records(&bus2, store.as_ref(), &account, &order_id, &mut ctx);
+            order_records(&bus2, store.as_ref(), &account, &order_id, &mut ctx)?;
             act(
                 &bus2,
                 store.as_ref(),
@@ -1036,7 +1016,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let members = block_members(store.as_ref(), &account, &order_id)?;
             ctx.members =
                 member_views(store.as_ref(), &members).map_err(|failed| failed.on_the_bus())?;
-            order_records(&bus2, store.as_ref(), &account, &order_id, &mut ctx);
+            order_records(&bus2, store.as_ref(), &account, &order_id, &mut ctx)?;
             let decided_ctx = ctx.clone();
             let corrected = std::sync::Mutex::new(None::<(Book, Book)>);
             let answer = act(
@@ -1299,11 +1279,13 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                     Ok((made, reply))
                 },
             )
-            .map(|(kind, _)| {
-                // The count as of the answer, read after the entry commits.
+            .map(|(kind, committed)| {
+                // The count as of the answer, read after the entry commits;
+                // where that read fails, the answer the commit made.
+                let read = local_record_orders_setting(&bus2, store.as_ref());
                 (
                     kind,
-                    local_record_orders_setting(&bus2, store.as_ref()).encode_to_vec(),
+                    read.map_or(committed, |setting| setting.encode_to_vec()),
                 )
             })
         });
@@ -1343,6 +1325,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 "meridian.v1.AgentOrdersDemoOnlySetting".to_string(),
                 AgentOrdersDemoOnlySetting {
                     agent_orders_demo_only: agent_orders_demo_only(reading.as_ref())
+                        .map_err(|failed| failed.on_the_bus())?
                         .unwrap_or(true),
                 }
                 .encode_to_vec(),
@@ -1356,7 +1339,9 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             decode(&envelope, "meridian.v1.ReadLocalRecordOrdersRequest")?;
         Ok((
             "meridian.v1.LocalRecordOrdersSetting".to_string(),
-            local_record_orders_setting(&asking, reading.as_ref()).encode_to_vec(),
+            local_record_orders_setting(&asking, reading.as_ref())
+                .map_err(|failed| failed.on_the_bus())?
+                .encode_to_vec(),
         ))
     });
 

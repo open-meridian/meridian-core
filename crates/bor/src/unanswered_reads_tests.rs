@@ -170,3 +170,143 @@ async fn a_fill_naming_no_account_is_kept_unplaced_while_the_instrument_store_is
     let kept = execute(&w, &unmapped).await.unwrap().unplaced.unwrap();
     assert_eq!(kept.reason, UnplacedReason::UnmappedVenueAccount as i32);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_is_never_priced_at_one_because_the_instrument_store_did_not_answer() {
+    // A venue's fill on no order, accepted onto a new one: the accept
+    // writes the fill's lines, by its record's multiplier (row e3).
+    let w = wired();
+    let away = instrument_store(&w);
+    waits(&w, ACC, false).await;
+    let mut done = unmatched("1", "VENUE-AWAY-3", Side::Buy);
+    done.instrument_id = CALL_230.into();
+    done.price = usd("2.50");
+    let execution = execute(&w, &done).await.unwrap().execution.unwrap();
+    away.store(true, Ordering::SeqCst);
+    let id = execution.execution_id.as_str();
+    let refused = accept(&w, &[id], to_new_order("core"), &person(TRADER))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::ReferenceUnavailable),
+        "{refused}"
+    );
+    assert_eq!(cash_of(&w), "0", "no cash moved");
+    away.store(false, Ordering::SeqCst);
+    accept(&w, &[id], to_new_order("core"), &person(TRADER))
+        .await
+        .unwrap();
+    assert_eq!(cash_of(&w), "-250.00");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_booking_never_grosses_its_fills_at_one_because_the_instrument_store_did_not_answer() {
+    // A booking's executions gross as their fills did (559): one call at
+    // 2.50 is 250.00 of gross, and a booking stating that is not refused
+    // as unbalanced because the record was not read.
+    let w = wired();
+    let away = instrument_store(&w);
+    let (order, placement) = placed(&w, call_order(), "1").await;
+    let mut filled = fill(&placement, "1", "VENUE-AWAY-4");
+    filled.price = usd("2.50");
+    let execution = execute(&w, &filled).await.unwrap().execution.unwrap();
+    let booking = BookOrderRequest {
+        order_id: order.order_id.clone(),
+        execution_ids: vec![execution.execution_id],
+        allocations: vec![Allocation {
+            account_id: ACC.into(),
+            quantity: d("1"),
+            average_price: usd("2.50"),
+            gross_amount: usd("250.00"),
+            net_amount: usd("250.00"),
+            ..Default::default()
+        }],
+        hand_off: false,
+        idempotency_key: String::new(),
+    };
+    let book = |booking: BookOrderRequest| {
+        let w = &w;
+        async move {
+            send_from(
+                &w.bus,
+                BOOK_ORDER,
+                "meridian.v1.BookOrderRequest",
+                &booking,
+                &person(TRADER),
+            )
+            .await
+        }
+    };
+    away.store(true, Ordering::SeqCst);
+    let refused = book(booking.clone()).await.unwrap_err();
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::ReferenceUnavailable),
+        "{refused}"
+    );
+    away.store(false, Ordering::SeqCst);
+    book(booking).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_is_refused_to_be_sent_again_while_its_accounts_book_is_not_read() {
+    // The fill names its placement and no instrument: the book read before
+    // the lock finds it. That read failing is never "no instrument".
+    let w = wired();
+    instrument_store(&w);
+    let (_, placement) = placed(&w, call_order(), "1").await;
+    let mut filled = fill(&placement, "1", "VENUE-AWAY-5");
+    filled.price = usd("2.50");
+    w.store.unreadable(Some(ACC));
+    let refused = execute(&w, &filled).await.unwrap_err();
+    w.store.unreadable(None);
+    assert!(refused.contains("unavailable"), "{refused}");
+    assert_eq!(executions(&w), 0, "nothing recorded");
+    execute(&w, &filled).await.unwrap();
+    assert_eq!(cash_of(&w), "-250.00");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_escape_hatch_turned_off_is_never_read_as_on_because_its_read_failed() {
+    // W11.36: the admin turned orders on local records off. The control
+    // partition unreadable, a proposal on one is refused to be asked again,
+    // never admitted by the setting's default.
+    let w = wired();
+    waits(&w, ACC, false).await;
+    send_from(
+        &w.bus,
+        crate::booking_service::SET_LOCAL_RECORD_ORDERS,
+        "meridian.v1.SetLocalRecordOrdersRequest",
+        &SetLocalRecordOrdersRequest {
+            allows_local_record_orders: false,
+            reason: "orders only on the platform's records".into(),
+            idempotency_key: String::new(),
+        },
+        &As {
+            person: Some(ADMIN),
+            allowed: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let local = ProposeOrderRequest {
+        instrument_id: LOCAL.into(),
+        ..buy("10")
+    };
+    w.store.unreadable(Some(crate::store::CONTROL_ACCOUNT));
+    let refused = propose(&w, &local).await.unwrap_err();
+    w.store.unreadable(None);
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::DatabaseUnavailable),
+        "{refused}"
+    );
+    let refused = propose(&w, &local).await.unwrap_err();
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::LocalRecordNotAllowed),
+        "{refused}"
+    );
+}
