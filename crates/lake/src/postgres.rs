@@ -30,6 +30,7 @@ mod moves;
 mod pinned;
 mod placing;
 mod seed;
+pub(crate) use heads::at_look;
 pub use moves::{Head, RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
 
