@@ -23,7 +23,7 @@ pub(in super::super) fn made(database: usize, url: Scratch) -> Scratch {
 /// has ever raised, its group's writer having taken over in the record since.
 /// An open one naming another group, or short of its last move's close, is
 /// passed by. No trigger a test watches its rows with sees it.
-fn raised(record: &str, taker: u32) {
+pub(super) fn raised(record: &str, taker: Option<u32>) {
     let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
     let listed = assignment::list(&mut client, "lake", None).unwrap();
     MADE.with_borrow(|made| {
@@ -47,7 +47,7 @@ fn raised(record: &str, taker: u32) {
                         &held.item,
                         &(row.token.generation as i32),
                         &(row.token.epoch as i64),
-                        &(row.writer_group == taker),
+                        &(Some(row.writer_group) == taker),
                         &(row.writer_group as i32),
                         &(row.closed_sequence.unwrap_or(0) as i64),
                     ],
@@ -67,11 +67,12 @@ pub(super) fn taken_of(
     writer_groups: u32,
 ) -> Arc<assignment::Seated> {
     let seated = seat_of(record, holder, writer_groups);
-    raised(record, 0);
+    raised(record, Some(0));
     seated
 }
 
-/// [`taken_of`], no head raised: for a test that sets its heads by hand.
+/// [`taken_of`], no head raised but those no take ever has: for a test that
+/// sets its heads by hand.
 pub(super) fn seat_of(
     record: &Scratch,
     holder: &str,
@@ -84,6 +85,7 @@ pub(super) fn seat_of(
         writer_groups,
     };
     let token = meridian_changes::seat::take(&*open, &seat, holder, "a test's mover").unwrap();
+    raised(record, None);
     let holder = holder.to_string();
     Arc::new(move || {
         Some(assignment::Mover {

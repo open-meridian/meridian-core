@@ -259,6 +259,7 @@ fn a_move_by_a_mover_whose_seat_was_taken_again_is_intended_and_switched_at_its_
             .token;
     assert!(again > taken, "{again:?} {taken:?}");
     *held.lock().unwrap() = Some(again);
+    raised::raised(&record, Some(0));
     let changed = causes(&record, &dataset);
     let reason = "spread the lake over both writer groups";
     let ended = mover.run(

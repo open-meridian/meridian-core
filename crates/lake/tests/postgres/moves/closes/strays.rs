@@ -195,7 +195,7 @@ fn a_mismatch_is_compared_again_only_where_a_head_changes() {
         made.held_for(made.said(), "the two differ there");
     }
     assert_eq!(count(), 1, "compared at each sweep");
-    made.set(2, "epoch = epoch - 1");
+    made.set(2, "epoch = epoch + 1");
     mover.finish_or_undo();
     points::disarm("lake.stray.kept", &made.range);
     assert_eq!(count(), 2, "not compared at its other token");
