@@ -6631,6 +6631,11 @@ impl PostgresStore {
                 read,
                 compared.then_some(token),
             )?;
+            // Held as a mismatch by the mover beside this writer, under this
+            // lock: its to settle, and no open's.
+            if let Some(why) = self.fence.mismatch(partition) {
+                return Err(StoreError::Unavailable(why));
+            }
             let closed = read.and_then(|read| read.row().closed_sequence);
             if compared
                 && held.is_some_and(|held| {
@@ -6802,7 +6807,7 @@ impl PostgresStore {
             self.fence
                 .learn(partition, token, Some(self.database_number()));
         }
-        self.serve([partition]);
+        self.fence.serve_opened(partition);
         Ok(opened)
     }
 
@@ -6979,6 +6984,17 @@ impl PostgresStore {
     /// held already ([`meridian_changes::Fence::hold_one`]).
     pub fn hold_one(&self, item: &str, why: String) {
         self.fence.hold_one(item, why);
+    }
+
+    /// Hold `partition` as its mover found it, its last move still owed
+    /// ([`meridian_changes::Fence::hold_owed`]).
+    pub(crate) fn hold_owed(&self, partition: &str, why: String, mismatch: bool) {
+        self.fence.hold_owed(partition, why, mismatch);
+    }
+
+    /// The mover found nothing more against `partition`.
+    pub(crate) fn settled(&self, partition: &str) {
+        self.fence.settled(partition);
     }
 
     /// Hold `partition` unserved here as a move holds it, from its let-go

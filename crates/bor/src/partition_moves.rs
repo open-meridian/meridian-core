@@ -263,6 +263,7 @@ impl Mover {
         if let Some(refused) = self.short_of_close(partition, &read, source)? {
             return Err(refused);
         }
+        self.nothing_owed(partition, &read)?;
         let to = (target, to_database);
         let why = if asked.reason.trim().is_empty() {
             "moved by the changed count of writer groups".to_string()
@@ -742,7 +743,12 @@ impl Mover {
         }
         meridian_changes::moves::points::reached("book.reopen.asked", partition)
             .map_err(StoreError::Unavailable)?;
-        let settled = || self.open_nowhere_else(partition, here);
+        let settled = || {
+            let tip = tip.as_ref().ok_or_else(|| {
+                StoreError::Unavailable(format!("{partition} has no head to reopen"))
+            })?;
+            self.open_nowhere_else(partition, row, here, tip)
+        };
         let reopened = source.reopen_settled(
             partition,
             row.writer_group,

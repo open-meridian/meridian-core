@@ -29,6 +29,8 @@ mod reopens;
 mod unheld;
 #[path = "closes/unrecorded.rs"]
 mod unrecorded;
+#[path = "closes/writers_open.rs"]
+mod writers_open;
 
 /// A session on `url` that may take entries out, as a failover that lost
 /// them would.
@@ -655,19 +657,32 @@ fn let_go_past_its_close(tag: &str) -> (Scratch, Scratch, String, i64) {
     (url, record, partition, past)
 }
 
-/// Its chain whole from 0, it is this database's own history: opened where
-/// it let go, at no earlier sequence.
+/// One sweep of the book in `url` alone, by group 0's next member.
+fn swept_alone(url: &Scratch, record: &Scratch) {
+    let mover = taken_by(record, "bor-0-next");
+    let stores = super::super::moved_in::members_stores(&[url], record, 0);
+    let groups = stores[0].groups();
+    mover_over(stores, groups, record, mover).finish_or_undo();
+}
+
+/// Its chain whole from 0, it is this database's own history: its writer
+/// leaves it to the mover, whose sweep opens it where it let go, at no
+/// earlier sequence.
 #[test]
-fn a_head_let_go_past_its_close_opens_where_it_let_go() {
+fn a_head_let_go_past_its_close_is_opened_where_it_let_go_by_the_sweep() {
     let (url, record, partition, past) = let_go_past_its_close("bor_close_past");
+    let was = head(&url, &partition);
     let (store, opened) =
         super::super::moved_in::open_asked_of_its_writer(&[&url], &record, &partition);
-    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let refused = opened.expect_err("the mover's to open").to_string();
+    assert!(refused.contains(&partition), "{refused}");
+    assert_eq!(head(&url, &partition), was);
+    swept_alone(&url, &record);
     let tip = store.tip(&partition).unwrap().expect("a head");
     assert!(!tip.let_go && tip.head as i64 == past, "{tip:?}");
 }
 
-/// Its chain broken, it is not.
+/// Its chain broken, neither opens it.
 #[test]
 fn a_head_let_go_past_its_close_with_a_broken_chain_opens_nothing() {
     let (url, record, partition, _) = let_go_past_its_close("bor_close_past_broken");
@@ -679,10 +694,10 @@ fn a_head_let_go_past_its_close_with_a_broken_chain_opens_nothing() {
         )
         .unwrap();
     assert!(broken > 0);
-    let (store, opened) =
+    swept_alone(&url, &record);
+    let (_, opened) =
         super::super::moved_in::open_asked_of_its_writer(&[&url], &record, &partition);
     assert!(opened.is_err(), "{opened:?}");
-    assert!(store.serves(&partition).is_err(), "held unserved");
     assert_eq!(head(&url, &partition).3, "let-go");
 }
 

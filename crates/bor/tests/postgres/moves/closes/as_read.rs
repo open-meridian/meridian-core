@@ -72,7 +72,14 @@ fn an_account_placed_writes_no_entry() {
 fn an_open_overtaken_by_a_move_back_opens_nothing() {
     let moved = moved_across("bor_rule_open", 2);
     let (back, record) = (mover_by(&moved, "bor-0-back"), moved.record.to_string());
+    let urls: Vec<String> = moved.urls.iter().map(|url| url.to_string()).collect();
     once_at("book.open.asked", &moved.partition, move |partition| {
+        // Opened by another process of its writer's: a move leaves one still
+        // owed its open as it is.
+        let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+        let (_, opened) =
+            super::super::super::moved_in::open_asked_of_its_writer(&urls, &record, partition);
+        assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
         stopped(&back, &record, partition, 0);
     });
     let (_, opened) = moved.open_asked();

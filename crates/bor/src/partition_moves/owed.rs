@@ -24,8 +24,52 @@ enum Owed {
     /// Its last move finished from this database, whose head of it is back
     /// open and names this writer group.
     Finished(usize, u32),
-    /// To be held unserved here and in these other databases, so named.
+    /// To be held unserved here and in these other databases, so named: what
+    /// they hold is a mismatch.
     Held(String, Vec<usize>),
+    /// To be held here until a database that did not answer, so named, does.
+    Unread(String),
+}
+
+/// What an `open` row's partition is owed by its head as listed
+/// ([`Mover::owed`]).
+enum Due {
+    Nothing,
+    /// Its copy again, at this close.
+    CopyAgain(u64),
+    /// Its open, or its last move's finish.
+    LetGo,
+    /// Its open over a head whose let-go alone was lost.
+    Switched,
+}
+
+/// What `row`'s partition is owed where its `head` in the database the row
+/// names is so.
+fn due(row: &Assigned, head: Option<&Head>) -> Due {
+    let Some(head) = head else {
+        return row.closed_sequence.map_or(Due::Nothing, Due::CopyAgain);
+    };
+    match row.closed_sequence {
+        Some(closed)
+            if head.sequence < closed
+                || (head.accounts_let_go && head.sequence == closed)
+                || (!head.let_go
+                    && !whole::known_whole(Some(closed), head.sequence, head.whole)) =>
+        {
+            Due::CopyAgain(closed)
+        }
+        _ if head.let_go => Due::LetGo,
+        Some(closed)
+            if head.sequence == closed
+                && head.token < row.token
+                && head
+                    .writer_group
+                    .is_some_and(|named| named != row.writer_group) =>
+        {
+            Due::Switched
+        }
+        _ => Due::Nothing,
+    }
 }
 
 /// Where a partition is copied again from.
@@ -36,6 +80,8 @@ enum Again {
     From(usize, u32),
     /// None, or more than one: to be held unserved with these words.
     Held(String),
+    /// Not known, a database not having answered: held so until it does.
+    Unread(String),
 }
 
 impl Mover {
@@ -61,11 +107,16 @@ impl Mover {
             &read,
             |tip| self.let_go_owed(partition, row, here, tip),
             |owed| {
-                if let Owed::Held(words, there) = owed {
-                    for there in there {
-                        self.stores[*there].hold_one(partition, words.clone());
+                self.settled(partition);
+                match owed {
+                    Owed::Held(words, there) => {
+                        for there in there {
+                            self.stores[*there].hold_owed(partition, words.clone(), true);
+                        }
+                        named.hold_owed(partition, words.clone(), true);
                     }
-                    named.hold_one(partition, words.clone());
+                    Owed::Unread(words) => named.hold_owed(partition, words.clone(), false),
+                    _ => {}
                 }
             },
         )?;
@@ -81,7 +132,15 @@ impl Mover {
             Owed::Copied(closed) => self.copy_again(partition, row, here, closed),
             Owed::Switched => self.open_switched(partition, row, here),
             Owed::Reopened => self.reopen(partition, row),
-            Owed::Held(words, _) => Err(StoreError::Unavailable(words)),
+            Owed::Held(words, _) | Owed::Unread(words) => Err(StoreError::Unavailable(words)),
+        }
+    }
+
+    /// This mover's own holds of `partition` end, whichever database's store
+    /// has one: what it found since is nothing against it, or is held anew.
+    fn settled(&self, partition: &str) {
+        for store in &self.stores {
+            store.settled(partition);
         }
     }
 
@@ -97,8 +156,21 @@ impl Mover {
         let Some(tip) = tip.filter(|tip| tip.let_go) else {
             return Ok(Owed::Nothing);
         };
-        if let Some(there) = self.open_elsewhere(partition, here)? {
-            return self.back_open(partition, row, here, there);
+        let of = partition.to_string();
+        let held = self.each_elsewhere(self.asked_of(row, here, &tip), move |store| {
+            Ok((held_in(store, &of)?, open_in(store, &of)?))
+        });
+        let held = match held {
+            Ok(held) => held,
+            Err(silent) => {
+                let why = format!("whether it is opened in book database {here} is not known: ");
+                let words = meridian_changes::not_served(partition, &(why + &silent));
+                return Ok(Owed::Unread(words));
+            }
+        };
+        let (held, open): (Vec<_>, Vec<_>) = held.into_iter().unzip();
+        if let Some(there) = opened_in(&open, here) {
+            return self.back_open(partition, row, here, there, &held);
         }
         // Not known to hold what its last move copied: what an earlier
         // stay left there at the same close, the copy lost.
@@ -108,9 +180,7 @@ impl Mover {
         // A copy's head, let go at the row's close naming its group: the
         // target of a move the record switched whose open failed
         // (`Switched::LetGo`).
-        let the_copys =
-            row.closed_sequence == Some(tip.head) && tip.writer_group == Some(row.writer_group);
-        Ok(if tip.held != tip.head || the_copys {
+        Ok(if tip.held != tip.head || of_the_copy(row, &tip) {
             Owed::Switched
         } else {
             Owed::Reopened
@@ -126,15 +196,9 @@ impl Mover {
         row: &Assigned,
         here: usize,
         there: usize,
+        held: &[Option<Held>],
     ) -> Result<Owed> {
-        let of = partition.to_string();
-        let held = self.elsewhere(move |stores| {
-            stores
-                .iter()
-                .map(|store| held_in(store, &of))
-                .collect::<Result<Vec<_>>>()
-        })?;
-        Ok(match back_open::source_of(row, here, &held) {
+        Ok(match back_open::source_of(row, here, held) {
             Ok(source) => {
                 let named = self.stores[source]
                     .tip(partition)?
@@ -157,29 +221,46 @@ impl Mover {
         })
     }
 
-    /// The database other than `here` that holds `partition`'s head open and
-    /// written, past sequence 0 or an account placed at it; none where none
-    /// does. One not read in time is no answer.
-    fn open_elsewhere(&self, partition: &str, here: usize) -> Result<Option<usize>> {
-        let of = partition.to_string();
-        self.elsewhere(move |stores| {
-            for (d, other) in stores.iter().enumerate().filter(|(d, _)| *d != here) {
-                let Some(tip) = other.tip(&of)?.filter(|tip| !tip.let_go) else {
-                    continue;
-                };
-                if tip.head > 0 || !other.accounts_in(&of)?.is_empty() {
-                    return Ok(Some(d));
-                }
-            }
-            Ok(None)
-        })
+    /// The databases asked before `partition`'s head let go in `here`, its
+    /// `row`'s database, is opened there. For the copy its last move made,
+    /// every one: its source may be back open. For any other let-go, the
+    /// one its head names, where it was let go toward; none where it names
+    /// another group than the row's here, as a move within one database
+    /// leaves it, which waits for no other; every one where it says neither.
+    fn asked_of(&self, row: &Assigned, here: usize, tip: &Tip) -> Vec<usize> {
+        let named = tip
+            .writer_group
+            .filter(|to| *to < self.groups.count() && !of_the_copy(row, tip));
+        let count = self.stores.len() as u32;
+        let toward = named.map(|to| meridian_changes::databases::of_group(to, count) as usize);
+        match toward {
+            Some(there) if there != here => vec![here, there],
+            Some(_) if named != Some(row.writer_group) => vec![here],
+            _ => (0..self.stores.len()).collect(),
+        }
     }
 
-    /// Refused where `partition`, about to be opened in database `here`, is
-    /// open in another ([`Self::open_elsewhere`]): asked under the lock of
-    /// the head it is opened at.
-    pub(super) fn open_nowhere_else(&self, partition: &str, here: usize) -> Result<()> {
-        match self.open_elsewhere(partition, here)? {
+    /// Refused where `partition`, about to be opened in database `here` from
+    /// its head there as `tip` was, is open in another that is asked of it
+    /// ([`Self::asked_of`]): asked under the lock of that head.
+    pub(super) fn open_nowhere_else(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        here: usize,
+        tip: &Tip,
+    ) -> Result<()> {
+        let of = partition.to_string();
+        let held = self
+            .each_elsewhere(self.asked_of(row, here, tip), move |store| {
+                Ok((held_in(store, &of)?, open_in(store, &of)?))
+            })
+            .map_err(StoreError::Unavailable)?;
+        let open: Vec<bool> = held
+            .into_iter()
+            .map(|(_, open): (Option<Held>, _)| open)
+            .collect();
+        match opened_in(&open, here) {
             Some(there) => Err(StoreError::Unavailable(open_in_both(
                 partition,
                 here,
@@ -187,6 +268,37 @@ impl Mover {
                 None,
             ))),
             None => Ok(()),
+        }
+    }
+
+    /// What `one` reads in each database of `asked`, and nothing for the
+    /// others, under a head's lock in one of them: waited for as a read of
+    /// the record there is. One that does not answer, or not in time, is no
+    /// answer for any, and is named.
+    fn each_elsewhere<T: Clone + Default + Send + 'static>(
+        &self,
+        asked: Vec<usize>,
+        one: impl Fn(&PostgresStore) -> Result<T> + Send + 'static,
+    ) -> std::result::Result<Vec<T>, String> {
+        let stores = self.stores.clone();
+        let reading = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let order = std::sync::atomic::Ordering::SeqCst;
+        let at = Arc::clone(&reading);
+        let read = meridian_changes::as_read::elsewhere_in_time(move || {
+            let mut read = vec![T::default(); stores.len()];
+            for d in asked {
+                at.store(d, order);
+                read[d] = one(&stores[d])?;
+            }
+            Ok(read)
+        });
+        let silent = |failed: String| {
+            let place = self.stores[reading.load(order)].named_here();
+            format!("{place} did not answer ({failed}); asked again by the next sweep")
+        };
+        match read {
+            Ok(read) => read.map_err(|failed: StoreError| silent(failed.to_string())),
+            Err(failed) => Err(silent(failed)),
         }
     }
 
@@ -222,32 +334,41 @@ impl Mover {
         meridian_changes::moves::points::reached("book.owed.listed", partition)
             .map_err(StoreError::Unavailable)?;
         let here = row.database.unwrap_or(0) as usize;
-        let Some(head) = head else {
-            return match row.closed_sequence {
-                Some(closed) => self.copy_again(partition, row, here, closed),
-                None => Ok(()),
-            };
+        match due(row, head) {
+            Due::Nothing => Ok(()),
+            Due::CopyAgain(closed) => self.copy_again(partition, row, here, closed),
+            Due::LetGo => self.open_let_go(partition, row),
+            Due::Switched => self.open_switched(partition, row, here),
+        }?;
+        self.settled(partition);
+        Ok(())
+    }
+
+    /// Refused where `partition`, about to be moved from its `row`, is still
+    /// owed its last move, or its undoing, once what the sweep does of it is
+    /// done here ([`Self::owed`]): a move by hand or by the count has no
+    /// shorter way to that head than the sweep's.
+    pub(super) fn nothing_owed(&self, partition: &str, row: &Assigned) -> Result<()> {
+        if row.moving_to.is_some() {
+            return Ok(());
+        }
+        let named = self.named(partition, row.database.unwrap_or(0) as usize)?;
+        let owes = || -> Result<Option<Option<Head>>> {
+            let head = named.heads_held()?.remove(partition);
+            let owes = !matches!(due(row, head.as_ref()), Due::Nothing);
+            Ok(owes.then_some(head))
         };
-        match row.closed_sequence {
-            Some(closed)
-                if head.sequence < closed
-                    || (head.accounts_let_go && head.sequence == closed)
-                    || (!head.let_go
-                        && !whole::known_whole(Some(closed), head.sequence, head.whole)) =>
-            {
-                self.copy_again(partition, row, here, closed)
-            }
-            _ if head.let_go => self.open_let_go(partition, row),
-            Some(closed)
-                if head.sequence == closed
-                    && head.token < row.token
-                    && head
-                        .writer_group
-                        .is_some_and(|named| named != row.writer_group) =>
-            {
-                self.open_switched(partition, row, here)
-            }
-            _ => Ok(()),
+        let Some(head) = owes()? else {
+            return Ok(());
+        };
+        self.owed(partition, row, head.as_ref())?;
+        match owes()? {
+            None => Ok(()),
+            Some(_) => Err(StoreError::Unavailable(format!(
+                "{partition} is not moved yet: its writer has still to open it in {}, where its \
+                 last move placed it; ask again",
+                named.named_here()
+            ))),
         }
     }
 
@@ -275,14 +396,17 @@ impl Mover {
             &reading,
             |tip| self.whole_at(partition, row, here, closed, tip),
             |again| {
-                if let Again::Held(words) = again {
-                    to.hold_one(partition, words.clone());
+                self.settled(partition);
+                match again {
+                    Again::Held(words) => to.hold_owed(partition, words.clone(), true),
+                    Again::Unread(words) => to.hold_owed(partition, words.clone(), false),
+                    _ => {}
                 }
             },
         )?;
         match again {
             Again::Whole => Ok(()),
-            Again::Held(words) => Err(StoreError::Unavailable(words)),
+            Again::Held(words) | Again::Unread(words) => Err(StoreError::Unavailable(words)),
             Again::From(there, from) => self.switch_owed(
                 partition,
                 &reading,
@@ -363,8 +487,8 @@ impl Mover {
             {
                 let why = format!("the two differ at its last move's close {closed}");
                 let words = open_in_both(partition, here, &[there], Some(&why));
-                source.hold_one(partition, words.clone());
-                to.hold_one(partition, words.clone());
+                source.hold_owed(partition, words.clone(), true);
+                to.hold_owed(partition, words.clone(), true);
                 Err(StoreError::Unavailable(words))
             }
             Ended::Aborted(..) => Err(StoreError::Unavailable(format!(
@@ -392,44 +516,52 @@ impl Mover {
             return Ok(Again::Whole);
         }
         let (of, under) = (partition.to_string(), row.token);
-        let as_read = row.clone();
-        let (whole, read, why) = self.elsewhere(move |stores| {
-            let mut whole = Vec::new();
-            let mut read = Vec::new();
-            let held: Result<Vec<_>> = stores.iter().map(|store| held_in(store, &of)).collect();
-            let mut why = back_open::none_past(closed, &held?).err();
-            for (d, store) in stores.iter().enumerate() {
-                let head = store.heads_held()?.remove(&of).unwrap_or_default();
-                let tip = store.tip(&of)?.unwrap_or_default();
-                read.push((
-                    if head.accounts_let_go {
-                        format!("{}, its accounts let go,", store.named_here())
-                    } else {
-                        store.named_here()
-                    },
-                    tip.head.min(tip.held),
-                ));
-                // A head let go, or open under an older token: every database
-                // is made with one of each partition. At 0 an entry can't tell
-                // them apart, and what the partition holds is its accounts: an
-                // open head there places one.
-                let left = head.let_go
-                    || (head.token < under && (closed > 0 || !store.accounts_in(&of)?.is_empty()));
-                if d != here
-                    && left
-                    && (tip.head, tip.held) == (closed, closed)
-                    && tip.head_digest == tip.held_digest
-                {
-                    if !head.let_go {
-                        let place = store.named_here();
-                        let of = back_open::of_this_generation(&as_read, &place, head.token);
-                        why = why.or(of.err());
-                    }
-                    whole.push((d, tip.writer_group));
-                }
+        // A head let go, or open under an older token: every database is made
+        // with one of each partition. At 0 an entry can't tell them apart, and
+        // what the partition holds is its accounts: an open head there places
+        // one.
+        let each = self.each_elsewhere((0..self.stores.len()).collect(), move |store| {
+            let head = store.heads_held()?.remove(&of).unwrap_or_default();
+            let left = head.let_go
+                || (head.token < under && (closed > 0 || !store.accounts_in(&of)?.is_empty()));
+            let tip = store.tip(&of)?.unwrap_or_default();
+            Ok(Some((held_in(store, &of)?, head, left, tip)))
+        });
+        let each = match each {
+            Ok(each) => each,
+            Err(silent) => {
+                let why = format!("it is not copied again at its last move's close {closed}: ");
+                let words = meridian_changes::not_served(partition, &(why + &silent));
+                return Ok(Again::Unread(words));
             }
-            Ok((whole, read, why))
-        })?;
+        };
+        let held: Vec<Option<Held>> = each
+            .iter()
+            .map(|read| read.as_ref().and_then(|(held, ..)| held.clone()))
+            .collect();
+        let mut why = back_open::none_past(closed, &held).err();
+        let (mut whole, mut read) = (Vec::new(), Vec::new());
+        for (d, (_, head, left, tip)) in each.into_iter().flatten().enumerate() {
+            let place = self.stores[d].named_here();
+            if d != here
+                && left
+                && (tip.head, tip.held) == (closed, closed)
+                && tip.head_digest == tip.held_digest
+            {
+                if !head.let_go {
+                    let of = back_open::of_this_generation(row, &place, head.token);
+                    why = why.or(of.err());
+                }
+                whole.push((d, tip.writer_group));
+            }
+            read.push((
+                match head.accounts_let_go {
+                    true => format!("{place}, its accounts let go,"),
+                    false => place,
+                },
+                tip.head.min(tip.held),
+            ));
+        }
         Ok(match whole[..] {
             [(source, from)] if why.is_none() => {
                 Again::From(source, from.unwrap_or(row.writer_group))
@@ -457,6 +589,27 @@ fn held_in(store: &PostgresStore, partition: &str) -> Result<Option<Held>> {
     }
     let head = store.heads_held()?.remove(partition).unwrap_or_default();
     Ok(Some(tip.held_in(&store.named_here(), head.token)))
+}
+
+/// Whether a head let go as `tip` is the copy the last move of `row`'s
+/// partition made: at the row's close, naming its group.
+fn of_the_copy(row: &Assigned, tip: &Tip) -> bool {
+    row.closed_sequence == Some(tip.head) && tip.writer_group == Some(row.writer_group)
+}
+
+/// Whether `store` holds `partition`'s head open and written, past sequence
+/// 0 or an account placed at it.
+fn open_in(store: &PostgresStore, partition: &str) -> Result<bool> {
+    let tip = store.tip(partition)?.filter(|tip| !tip.let_go);
+    Ok(match tip {
+        Some(tip) => tip.head > 0 || !store.accounts_in(partition)?.is_empty(),
+        None => false,
+    })
+}
+
+/// The first database other than `here` that is `open`.
+fn opened_in(open: &[bool], here: usize) -> Option<usize> {
+    (0..open.len()).find(|d| *d != here && open[*d])
 }
 
 /// The words `partition` is held unserved with where the record names

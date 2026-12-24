@@ -10,22 +10,22 @@ use super::*;
 
 /// `moved`, from database 0 to group 1 in database 1 and not opened there,
 /// with a third database, its source open again as a writer's take left it.
-fn beside(moved: MovedAcross) -> MovedAcross {
+pub(super) fn beside(moved: MovedAcross) -> MovedAcross {
     moved.set(0, "state = 'open', writer_group = 0, generation = 1");
     moved
 }
 
 /// What a sweep changes: each database's head and its accounts.
-type Heads = Vec<(Option<(i64, String, i32, i64)>, Vec<String>)>;
+pub(super) type Heads = Vec<(Option<(i64, String, i32, i64)>, Vec<String>)>;
 
 impl MovedAcross {
-    fn set(&self, d: usize, what: &str) {
+    pub(super) fn set(&self, d: usize, what: &str) {
         let set = format!("UPDATE book_partition_head SET {what} WHERE partition = $1");
         let mut client = losing(&self.urls[d]);
         assert_eq!(client.execute(&set, &[&self.partition]).unwrap(), 1);
     }
 
-    fn heads(&self) -> Heads {
+    pub(super) fn heads(&self) -> Heads {
         let head = |url: &Scratch| {
             losing(url)
                 .query_opt(
@@ -46,7 +46,27 @@ impl MovedAcross {
         let before = self.heads();
         self.sweep("bor-0-next");
         assert_eq!(self.heads(), before, "a head changed");
-        self.said(1)
+        let words = self.said(1);
+        self.whole_sweep("bor-0-next");
+        assert_eq!(self.heads(), before, "a head changed by the count's moves");
+        words
+    }
+
+    /// The control group's whole sweep with several groups: what each item
+    /// is owed, then the moves by the count.
+    fn whole_sweep(&self, holder: &str) {
+        let bus = meridian_bus::Bus::single(
+            "bor-whole-sweep",
+            Arc::new(meridian_bus::MemoryBackend::new()),
+            Arc::new(meridian_clock::SystemClock),
+        );
+        let mover = mover_over(
+            self.stores.clone(),
+            self.stores[0].groups(),
+            &self.record,
+            taken_by(&self.record, holder),
+        );
+        meridian_bor::partition_moves::rebalance(&bus, self.stores[0].as_ref(), &mover);
     }
 
     fn said(&self, d: usize) -> String {
@@ -61,6 +81,17 @@ impl MovedAcross {
             assert!(words.contains(said), "{said} not said: {words}");
         }
         assert_eq!(self.said(0), words, "the source's side");
+        // Nor does its own writer's process open a head that is not the copy.
+        let copy = self.stores[1].tip(&self.partition).unwrap().expect("one");
+        let row = now(&self.record, &self.partition);
+        if !copy.whole || row.closed_sequence != Some(copy.head) {
+            let before = self.heads();
+            let (store, opened) = self.open_asked();
+            assert!(opened.is_err(), "opened by its writer: {opened:?}");
+            let written = super::super::super::seats::act_once(store.as_ref(), &self.account);
+            assert!(written.is_err(), "written: {written:?}");
+            assert_eq!(self.heads(), before, "a head changed");
+        }
     }
 
     /// One sweep lets the source go at the close, the record as it was, and
@@ -88,7 +119,7 @@ impl MovedAcross {
     }
 }
 
-fn in_record(moved: &MovedAcross, what: &str) {
+pub(super) fn in_record(moved: &MovedAcross, what: &str) {
     let set = format!("UPDATE ownership_assignment SET {what} WHERE store = 'bor' AND item = $1");
     let mut client = losing(&moved.record);
     assert_eq!(client.execute(&set, &[&moved.partition]).unwrap(), 1);
@@ -281,6 +312,31 @@ fn not_finished_where_a_database_does_not_answer() {
         .batch_execute("ALTER TABLE head_away RENAME TO book_partition_head")
         .unwrap();
     assert_eq!(moved.heads(), before, "a head changed");
+    let words = moved.said(1);
+    assert!(
+        words.contains("book database 2 did not answer"),
+        "the silent one is not named: {words}"
+    );
+    // It answers again: the next sweep finishes the move.
+    moved.is_finished();
+}
+
+/// A move within one database, switched and its open not made: the sweep
+/// opens it, a third database silent. It has no other to ask.
+#[test]
+fn a_move_within_one_database_waits_for_no_other() {
+    let moved = written_in_the_first("bor_beside_within", 3);
+    moved.set(0, "state = 'let-go', copy_whole = true, writer_group = 1");
+    in_record(&moved, "closed_sequence = 2");
+    losing(&moved.urls[2])
+        .batch_execute("ALTER TABLE book_partition_head RENAME TO head_away")
+        .unwrap();
+    moved.sweep("bor-0-next");
+    let state = head(&moved.urls[0], &moved.partition).3;
+    losing(&moved.urls[2])
+        .batch_execute("ALTER TABLE head_away RENAME TO book_partition_head")
+        .unwrap();
+    assert_eq!(state, "open");
 }
 
 /// 6: the two hold other entries at the same close.

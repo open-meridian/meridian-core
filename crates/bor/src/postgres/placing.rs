@@ -558,9 +558,11 @@ impl PostgresStore {
     /// opened there, and only where it is let go here exactly there, as the
     /// copy's last commit left it, its own chain compared with its last
     /// entry's digest, no other database asked: a silent one holds no open.
-    /// A head let go further on than the record's close is this database's
-    /// own, of a move undone since (4.2, Abort): opened where it let go.
-    /// Either is opened only where its own digest is its last entry's
+    /// Any other head let go -- its row keeping no close, or let go past it
+    /// -- is refused, to be asked again, and nothing is written: whether it
+    /// is a move undone (4.2, Abort) or one the record lost is the mover's
+    /// to find, which reads the other databases.
+    /// It is opened only where its own digest is its last entry's
     /// ([`Self::open_under`]): the partition back at a close it left this
     /// database at, its copy lost, stands let go there with its entries and
     /// none of its accounts. A head open here already under the row's token is answered as it is.
@@ -606,15 +608,14 @@ impl PostgresStore {
             );
         }
         let closing = match row.closed_sequence {
-            Some(closed) => closed.max(tip.head),
-            // No switch wrote one: at the last entry held here.
-            None => tip.held,
+            Some(closed) if tip.head <= closed => closed,
+            closed => return Err(self.left_to_the_mover(partition, tip.head, closed)),
         };
         // By the head, the copy's last commit here: the entries alone may be
         // whole, and the accounts copied after them lost.
-        let holds = match row.closed_sequence {
-            Some(_) => tip.held.min(tip.head),
-            None => tip.held,
+        let holds = match tip.head == closing {
+            true => tip.held,
+            false => tip.held.min(tip.head),
         };
         if holds != closing {
             let words = meridian_changes::assignment::not_the_close(
@@ -657,6 +658,23 @@ impl PostgresStore {
             "a partition moved into this writer group is opened by its writer from the record"
         );
         Ok(epoch)
+    }
+
+    /// Why `partition`, let go here at `sequence`, is not its writer's to
+    /// open: it is not the copy of the last move, which `closed` there.
+    fn left_to_the_mover(&self, partition: &str, sequence: u64, closed: Option<u64>) -> StoreError {
+        let close = closed.map_or_else(
+            || "the record keeps no close of a move of it".to_string(),
+            |closed| format!("its last move closed at {closed}"),
+        );
+        StoreError::Unavailable(meridian_changes::not_served(
+            partition,
+            &format!(
+                "its head in {} is let go at sequence {sequence}, and {close}: opened by its \
+                 mover's next sweep, once the other databases are read; ask again",
+                self.named_here()
+            ),
+        ))
     }
 
     /// This database, as this store's messages name it.
