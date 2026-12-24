@@ -186,17 +186,8 @@ fn elapsed() -> Duration {
 /// schedule drawn from `seed` cuts, holds and heals their links to the API
 /// server. Every window each member held, and how many times the lease
 /// changed hands.
-fn election(seed: u64, seconds: u64) -> (Vec<Window>, usize) {
-    let windows: Rc<RefCell<Vec<Window>>> = Rc::default();
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(seconds + 30))
-        .tick_duration(Duration::from_millis(10))
-        .min_message_latency(Duration::from_millis(1))
-        .max_message_latency(Duration::from_millis(40))
-        .rng_seed(seed)
-        .build();
-    let lease: Rc<RefCell<Option<Record>>> = Rc::default();
-    let kept = Rc::clone(&lease);
+/// The API server, a host of its own, keeping the one Lease in `kept`.
+fn serve(sim: &mut turmoil::Sim<'_>, kept: Rc<RefCell<Option<Record>>>) {
     sim.host("api", move || {
         let held = Rc::clone(&kept);
         async move {
@@ -220,6 +211,19 @@ fn election(seed: u64, seconds: u64) -> (Vec<Window>, usize) {
             }
         }
     });
+}
+
+fn election(seed: u64, seconds: u64) -> (Vec<Window>, usize) {
+    let windows: Rc<RefCell<Vec<Window>>> = Rc::default();
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(seconds + 30))
+        .tick_duration(Duration::from_millis(10))
+        .min_message_latency(Duration::from_millis(1))
+        .max_message_latency(Duration::from_millis(40))
+        .rng_seed(seed)
+        .build();
+    let lease: Rc<RefCell<Option<Record>>> = Rc::default();
+    serve(&mut sim, Rc::clone(&lease));
     for member in MEMBERS {
         let windows = Rc::clone(&windows);
         sim.host(member, move || {
@@ -345,4 +349,215 @@ fn a_run_is_the_same_run_for_the_same_seed() {
             .collect::<Vec<_>>()
     };
     assert_eq!(at(&a), at(&b));
+}
+
+// ── A broker that refuses (M2 4.1.2; DL 2026-12-23, "A leased component's
+// roll across a grammar change", and its third round) ────────────────────
+//
+// A model of the rule, not the member's code: the real `Elector` over the
+// same simulated API server, and beside it a broker of three servers, each
+// of which takes or refuses a member's change log traffic. A member is on
+// one server at a time, so what it is refused is its own, and its
+// connection's: made again, it is on another server, which may take it.
+//
+// - **The gate.** A standby takes the Lease only on a connection whose
+//   server takes its ask; refused, it watches, and once a lease duration
+//   makes its connection again.
+// - **The release, by this cause.** A writer refused on its connection for
+//   one lease duration makes its connection again; refused there too it
+//   releases its Lease and comes back as a standby; taken, it goes on.
+//
+// Not modelled: the second an ask takes (a member here knows at once what
+// its server does), and a connection on which nothing has been asked yet.
+
+/// What a run of the model saw.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Refusing {
+    /// Each take of the Lease: who, when, and whether its server refused it.
+    takes: Vec<(&'static str, Duration, bool)>,
+    /// Each release by this cause: who and when.
+    releases: Vec<(&'static str, Duration)>,
+    /// Who held the Lease at the end, and whether its server refused it.
+    last: Option<(String, bool)>,
+}
+
+/// Three members under a broker whose servers refuse as `refuses` says at
+/// each second (`refuses(second)[server]`), for `seconds`, with the gate or
+/// the planted variant without it.
+fn refused_election(
+    seed: u64,
+    seconds: u64,
+    gate: bool,
+    refuses: fn(u64) -> [bool; 3],
+) -> Refusing {
+    let saw: Rc<RefCell<Refusing>> = Rc::default();
+    let on: Rc<RefCell<[usize; 3]>> = Rc::new(RefCell::new([0; 3]));
+    let mut sim = turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(seconds + 30))
+        .tick_duration(Duration::from_millis(10))
+        .min_message_latency(Duration::from_millis(1))
+        .max_message_latency(Duration::from_millis(40))
+        .rng_seed(seed)
+        .build();
+    let lease: Rc<RefCell<Option<Record>>> = Rc::default();
+    serve(&mut sim, Rc::clone(&lease));
+    for (index, member) in MEMBERS.into_iter().enumerate() {
+        let (saw, on) = (Rc::clone(&saw), Rc::clone(&on));
+        sim.host(member, move || {
+            let (saw, on) = (Rc::clone(&saw), Rc::clone(&on));
+            async move {
+                let settings = || Settings {
+                    name: "release-lake".into(),
+                    holder: member.into(),
+                    renew: Duration::from_secs(2),
+                    duration: Duration::from_secs(6),
+                };
+                let elector = |settings: Settings| {
+                    Elector::new(
+                        Net {
+                            within: settings.renew,
+                        },
+                        settings,
+                    )
+                };
+                let duration = settings().duration;
+                let mut draw = Draw(seed.wrapping_mul(31).wrapping_add(index as u64));
+                on.borrow_mut()[index] = draw.below(3) as usize;
+                let mut member_elector = elector(settings());
+                let (mut writing, mut since) = (false, None::<Duration>);
+                loop {
+                    tokio::time::sleep(member_elector.settings().look_every()).await;
+                    let at = elapsed();
+                    let now = tokio::time::Instant::now().into_std();
+                    let refused = |on: &Rc<RefCell<[usize; 3]>>| {
+                        refuses(elapsed().as_secs())[on.borrow()[index]]
+                    };
+                    // Refused on one connection for a lease duration: the
+                    // connection made again, on another server.
+                    let mut again = false;
+                    if refused(&on) {
+                        let from = *since.get_or_insert(at);
+                        if at - from >= duration {
+                            let next = (on.borrow()[index] + 1 + draw.below(2) as usize) % 3;
+                            on.borrow_mut()[index] = next;
+                            (since, again) = (None, true);
+                        }
+                    } else {
+                        since = None;
+                    }
+                    if writing && again && refused(&on) {
+                        // Refused there too: the release, by this cause.
+                        member_elector.release(at.as_nanos() as i64).await;
+                        saw.borrow_mut().releases.push((member, at));
+                        member_elector = elector(settings());
+                        writing = false;
+                        continue;
+                    }
+                    if !writing && gate && refused(&on) {
+                        let _ = member_elector.watch(now).await;
+                        continue;
+                    }
+                    let held = matches!(
+                        member_elector.look(now, at.as_nanos() as i64).await,
+                        Ok(Standing::Held)
+                    );
+                    if held && !writing {
+                        saw.borrow_mut().takes.push((member, at, refused(&on)));
+                    }
+                    writing = held;
+                }
+            }
+        });
+    }
+    sim.client("clock", async move {
+        tokio::time::sleep(Duration::from_secs(seconds)).await;
+        Ok(())
+    });
+    sim.run().expect("the simulation runs");
+    let mut saw = saw.borrow().clone();
+    saw.last = lease
+        .borrow()
+        .as_ref()
+        .filter(|record| !record.holder.is_empty())
+        .map(|record| {
+            let index = MEMBERS.iter().position(|m| *m == record.holder);
+            let refused = index.is_none_or(|i| refuses(seconds)[on.borrow()[i]]);
+            (record.holder.clone(), refused)
+        });
+    saw
+}
+
+fn every_server(_: u64) -> [bool; 3] {
+    [true; 3]
+}
+
+fn all_but_the_last(_: u64) -> [bool; 3] {
+    [true, true, false]
+}
+
+/// A broker rolled back under its members: its first server refuses from
+/// 30 s, its second from 60 s, its third never.
+fn rolled_one_at_a_time(second: u64) -> [bool; 3] {
+    [second >= 30, second >= 60, false]
+}
+
+#[test]
+fn a_broker_that_refuses_every_member_moves_no_seat() {
+    for seed in 0..12 {
+        let saw = refused_election(seed, 120, true, every_server);
+        assert_eq!(
+            saw,
+            Refusing::default(),
+            "seed {seed}: every member refused, and the Lease was taken or released"
+        );
+    }
+}
+
+#[test]
+fn the_first_member_a_server_takes_holds_the_lease_and_the_takes_are_bounded() {
+    for seed in 0..12 {
+        // Two servers refuse for good: a member on one of them makes its
+        // connection again each lease duration until the third takes it.
+        let saw = refused_election(seed, 120, true, all_but_the_last);
+        assert_eq!(
+            (saw.takes.len(), saw.releases.len()),
+            (1, 0),
+            "seed {seed}: one take, on the server that takes, and no release: {saw:?}"
+        );
+        assert!(
+            !saw.takes[0].2 && saw.takes[0].1 < Duration::from_secs(60),
+            "seed {seed}: taken while refused, or not within the bound: {saw:?}"
+        );
+        // A broker rolled under them: a writer refused on one connection and
+        // taken on the next moves no seat; refused on both it releases, once
+        // for each server that turned, and the seat ends on a server that
+        // takes its holder.
+        let saw = refused_election(seed, 180, true, rolled_one_at_a_time);
+        assert!(
+            saw.releases.len() <= 2 && saw.takes.len() == saw.releases.len() + 1,
+            "seed {seed}: a release for each server that turned at most, and a take after each: \
+             {saw:?}"
+        );
+        assert!(
+            saw.takes.iter().all(|(_, _, refused)| !refused),
+            "seed {seed}: a member took the Lease on a server that refused it: {saw:?}"
+        );
+        assert!(
+            matches!(&saw.last, Some((_, false))),
+            "seed {seed}: at the end no member holds the Lease on a server that takes it: {saw:?}"
+        );
+    }
+}
+
+/// The planted variant: the release without its gate. The member that
+/// released takes its own Lease back and releases again, for as long as
+/// the broker refuses it, a `change` row each time.
+#[test]
+fn without_the_gate_a_broker_that_refuses_every_member_moves_the_seat_again_and_again() {
+    let saw = refused_election(3, 120, false, every_server);
+    assert!(
+        saw.takes.len() >= 5 && saw.releases.len() >= 4,
+        "the variant with no gate was not caught: {saw:?}"
+    );
+    assert!(saw.takes.iter().all(|(_, _, refused)| *refused));
 }
