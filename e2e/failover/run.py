@@ -9863,7 +9863,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         + ("; the members judged pod by pod" if across else ""))
     if not settled:
         not_settled(s, "the rollback")
-        ROLLS.end(s, "the rollback", across=across, but=held)
+        ROLLS.end(s, "the rollback", across=across, but=held, broker=not one_way)
         raise SystemExit("the deployment did not settle after the rollback")
     # Across the grammar change each store's kept writer is refused by the
     # rolled-back broker and steps down, and a published standby takes its
@@ -9899,7 +9899,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     if dash and not across:
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
-    ROLLS.end(s, "the rollback", across=across, but=held)
+    ROLLS.end(s, "the rollback", across=across, but=held, broker=not one_way)
     # Across the grammar change the conductor's rollout may stand stalled, a
     # copy of each release running: its users are read after the second
     # upgrade, as a held workload's are.
