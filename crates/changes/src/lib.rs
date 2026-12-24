@@ -38,6 +38,7 @@ pub use meridian_domain::v1::{Change, ReadChangesReply, ReadChangesRequest};
 use prost::Message;
 
 pub mod account;
+pub mod as_read;
 pub mod assignment;
 pub mod busy;
 pub mod captured;

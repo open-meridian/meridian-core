@@ -1,0 +1,182 @@
+//! What an act on a head goes by, asked of the ownership record again under
+//! that head's lock (M2 4.2, 3.3): the item's row, and after it the seat of
+//! whoever acts. The order says what neither alone does: a seat unchanged
+//! after the row was read is one no later holder acted under before it.
+//!
+//! The record is another database, so its locks and a store's can wait for
+//! each other where no database sees it. Every read of it here ends in
+//! [`ANSWERS_WITHIN`], whatever its server does.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use crate::assignment::{self, Assigned, Item, Mover};
+use crate::seat::{self, silent, silent_where_cancelled, Seat};
+use crate::token::Token;
+
+/// How a session on the record is opened.
+pub type OpenRecord = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
+
+/// How long a read of the record made under a store's lock is waited for:
+/// below the second a store's own transaction may stand idle, so the act is
+/// refused by name and its locks let go by itself.
+pub const ANSWERS_WITHIN: Duration = Duration::from_millis(750);
+
+/// The reads given up on and still waiting on their server, at most: past
+/// it a read is refused unasked, so a record that takes connections and
+/// never answers can't gather threads.
+const UNANSWERED_AT_MOST: usize = 32;
+
+static ASKING: AtomicUsize = AtomicUsize::new(0);
+
+/// `ask`'s answer, waited for no longer than [`ANSWERS_WITHIN`]: past it the
+/// record is silent. The ask itself ends when its connection does.
+pub fn in_time<T: Send + 'static>(
+    ask: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct Asking;
+    impl Drop for Asking {
+        fn drop(&mut self) {
+            ASKING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let before = ASKING.fetch_add(1, Ordering::SeqCst);
+    let asking = Asking;
+    if before >= UNANSWERED_AT_MOST {
+        return Err(silent(&format!("{before} reads of it are not answered")));
+    }
+    let (answer, answered) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("record-read".into())
+        .spawn(move || {
+            let _asking = asking;
+            let _ = answer.send(ask());
+        })
+        .map_err(|failed| silent(&failed.to_string()))?;
+    answered.recv_timeout(ANSWERS_WITHIN).unwrap_or_else(|_| {
+        Err(silent(&format!(
+            "not answered within {} ms",
+            ANSWERS_WITHIN.as_millis()
+        )))
+    })
+}
+
+/// The item's row and the actor's seat as an act read them.
+#[derive(Clone)]
+pub struct AsRead {
+    open: Arc<OpenRecord>,
+    item: Item,
+    row: Assigned,
+    seat: Seat,
+    actor: Mover,
+    /// One session for the acts made on one reading.
+    session: Arc<Mutex<Option<postgres::Client>>>,
+}
+
+impl AsRead {
+    pub fn new(open: Arc<OpenRecord>, item: Item, row: Assigned, seat: Seat, actor: Mover) -> Self {
+        Self {
+            open,
+            item,
+            row,
+            seat,
+            actor,
+            session: Arc::default(),
+        }
+    }
+
+    /// The row this act goes by.
+    pub fn row(&self) -> &Assigned {
+        &self.row
+    }
+
+    /// As after this move's switch, which answered `token` at `closing`: open
+    /// in its target. A row that was open already, its open owed, stays it.
+    pub fn switched(&self, token: Token, closing: u64) -> Self {
+        let mut next = self.clone();
+        if let Some((group, database)) = self.row.moving_to {
+            next.row = Assigned {
+                writer_group: group,
+                database: Some(database),
+                moving_to: None,
+                token,
+                closed_sequence: Some(closing),
+            };
+        }
+        next
+    }
+
+    /// As after this move's abort: open where it was, its token unchanged.
+    pub fn aborted(&self) -> Self {
+        let mut next = self.clone();
+        next.row.moving_to = None;
+        next
+    }
+
+    /// Whether the record still says what this act goes by, or why the act
+    /// is not made: its row or its actor's seat changed, or the record silent.
+    pub fn still(&self) -> Result<(), String> {
+        let ask = self.clone();
+        let (row, held) = in_time(move || {
+            let read = |client: &mut postgres::Client| {
+                let row = assignment::now(client, &ask.item)?;
+                Ok::<_, String>((row, seat::now(client, &ask.seat)?))
+            };
+            let kept = ask.session.lock().ok().and_then(|mut kept| kept.take());
+            if let Some(mut client) = kept {
+                if let Ok(answer) = read(&mut client) {
+                    if let Ok(mut kept) = ask.session.lock() {
+                        *kept = Some(client);
+                    }
+                    return Ok(answer);
+                }
+            }
+            let mut client = (ask.open)().map_err(|failed| silent(&failed))?;
+            let answer = read(&mut client).map_err(silent_where_cancelled)?;
+            if let Ok(mut kept) = ask.session.lock() {
+                *kept = Some(client);
+            }
+            Ok(answer)
+        })?;
+        let item = &self.item.item;
+        if row.as_ref() != Some(&self.row) {
+            return Err(format!(
+                "the ownership record's row of {item} changed since it was read: nothing done on \
+                 what it said"
+            ));
+        }
+        if held.holder.as_deref() != Some(self.actor.holder.as_str())
+            || (held.generation, held.epoch) != (self.actor.seat.generation, self.actor.seat.epoch)
+        {
+            return Err(format!(
+                "{} no longer holds the seat it acts on {item} by: nothing done by it",
+                self.actor.holder
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that takes a connection and never answers is silent in time.
+    #[test]
+    fn a_record_that_never_answers_is_silent_in_time() {
+        let hangs = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "postgres://nobody@{}/record?sslmode=disable",
+            hangs.local_addr().unwrap()
+        );
+        let began = std::time::Instant::now();
+        let asked = in_time(move || {
+            postgres::Client::connect(&url, postgres::NoTls)
+                .map(|_| ())
+                .map_err(|failed| failed.to_string())
+        });
+        assert!(asked.unwrap_err().contains(seat::CONTROL_SILENT));
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+}
