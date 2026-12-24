@@ -65,7 +65,7 @@ const PAST_ITS_BOUND: Duration = Duration::from_millis(2_600);
 /// bound: it could take the Lease. Before, it was ready for its bound and
 /// never again, and its Deployment kept the old writer for good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_standby_whose_ask_is_taken_and_never_answered_is_ready_past_its_bound() {
+async fn a_standby_the_leases_holder_never_answered_is_ready_past_its_bound() {
     let bus = a_bus("asked-never-answered");
     let (seen, following) = a_standby(&bus);
     tokio::time::sleep(PAST_ITS_BOUND).await;
@@ -78,11 +78,13 @@ async fn a_standby_whose_ask_is_taken_and_never_answered_is_ready_past_its_bound
 
 /// Whether the writer answers is no part of a standby's readiness (DL
 /// 2026-12-23, third round): it applies nothing it hears, and its lag is
-/// reported, not judged. Answered and then left silent past its bound, it
-/// is ready, and says its lag. Before, it was not ready, by a rule keyed
-/// on who had answered it, which the reply does not say.
+/// reported, not judged. Answered by one holder and then left silent past
+/// its bound -- that holder frozen, or the Lease passed to one that cannot
+/// answer it, which the reply never told apart -- it is ready, and says
+/// its lag. Before, it was ready beside the next holder and not beside a
+/// silent one, by a rule keyed on who had answered it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_standby_its_writer_answered_and_then_left_silent_is_ready_and_reports_its_lag() {
+async fn a_standby_answered_by_one_holder_is_ready_beside_the_next_that_never_answers() {
     let bus = a_bus("asked-answered-then-silent");
     let answers = Arc::new(AtomicBool::new(true));
     a_writer_answering_while(&bus, &answers);
