@@ -525,6 +525,7 @@ impl PostgresStore {
     }
 
     fn conn(&self) -> Result<Connection> {
+        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does and is refused naming no database, so its caller's deadline answers first, until rows PR 1b refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A new database timeline met, or a commit refused on one: looked at
         // before this connection is used (M2 4.6). What holds a commit to
@@ -2367,6 +2368,11 @@ impl PostgresStore {
     /// 2026-11-24, findings 1 and 3): on a connection waited for
     /// [`HEAD_CHECKOUT`] at most, each statement given as long, and any
     /// failure the act's refusal to be asked again -- never an answer.
+    /// The bound is on the wait for a connection and on the statement, not
+    /// on the pool's own check of an idle session it hands out: one of a
+    /// database gone silent since is held until the network ends it
+    /// (`tcp_user_timeout`, 5 s in the cluster), each idle session once.
+    // INTERIM(v32): the pool's check of an idle session is outside this read's bound, so the first reads of a database gone silent wait for the network to end each idle session (`tcp_user_timeout`) and not for HEAD_CHECKOUT, until the whole checkout is bounded (the review of PR 257's hand-on, finding 3)
     fn asked<T>(
         &self,
         account_id: &str,

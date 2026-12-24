@@ -8933,7 +8933,10 @@ fn databases_placing(
 }
 
 /// [`databases_placing`], each member reaching database `d` at what `at`
-/// answers for it and its URL: through a test's own listener, say.
+/// answers for it and its URL: through a test's own listener, say. The
+/// members' sessions on the record are reached the same way, asked as
+/// `count`, the number past the last database's; the seats are taken, and
+/// the mover moves, on the record itself.
 fn databases_reached(
     count: usize,
     interval: Option<u64>,
@@ -8959,6 +8962,12 @@ fn databases_reached(
     // items, and its stores taken over by the take (M2 4.1 steps 1-2), as
     // bor-bin's holding does.
     let record = placing::book_record_placing("bor_databases", 2, count as u32, placed);
+    let looked_up: Arc<meridian_bor::partition_moves::OpenRecord> = {
+        let record = at(count, &record);
+        Arc::new(move || {
+            postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
+        })
+    };
     let seats = [
         placing::seat_taken(&record, 0, 2),
         placing::seat_taken(&record, 1, 2),
@@ -8982,7 +8991,9 @@ fn databases_reached(
             })
             .collect();
         let (seated, by) = &seats[group as usize];
-        placing::through_record(&stores, &record, seated);
+        for store in &stores {
+            store.places_through_record(Arc::clone(&looked_up), Arc::clone(seated));
+        }
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores, groups));
         Store::take_over(spread.as_ref(), by).expect("its seat's items taken over");
         let bus = Arc::new(Bus::single(

@@ -2422,6 +2422,29 @@ def where_kept(ids, each):
     return {(kind, i): tuple(d for d, held in enumerate(each[kind]) if i in held) for kind, i in ids}
 
 
+# How many times a loss is read again before it fails a run, and how long
+# between two reads.
+LOSS_READ_AGAIN = 3
+LOSS_READ_EVERY_S = 2
+
+
+def kept_read_again(ids, each, pod=None):
+    """`each` (driver_kept_each), read again while one of `ids` ((kind, id)
+    pairs) is at home in none of its store's databases: a loss is read
+    again before it fails the run. Each database is read on its own, so an
+    account between its close in one and its open in another, or opened
+    between the two reads, is at home in neither for that read (the review
+    of PR 257's hand-on). A key found at home in a later read is counted
+    where that read found it; what an earlier read found stays."""
+    for _ in range(LOSS_READ_AGAIN):
+        if all(where_kept(ids, each).values()):
+            break
+        time.sleep(LOSS_READ_EVERY_S)
+        again = driver_kept_each(pod)
+        each = {kind: [held | more for held, more in zip(each[kind], again[kind])] for kind in each}
+    return each
+
+
 def kept_by_database(acked, each):
     """Per store, how many of the acknowledged writes each of its databases
     holds, and how many none holds: counts only."""
@@ -2452,7 +2475,7 @@ def moved_and_kept(s, what, sampled):
     left behind in a database it left counts for nothing (the review's M2)
     -- and some are in database 1: the run shows writes moving, none
     vanishing (CI 43788516279 read the first database alone)."""
-    now = where_kept(set(sampled), driver_kept_each())
+    now = where_kept(set(sampled), kept_read_again({key for key, was in sampled.items() if was}, driver_kept_each()))
     for store, kinds in KEPT_KINDS.items():
         mine = [key for key in sampled if key[0] in kinds]
         shifts = {}
@@ -2483,9 +2506,12 @@ def store_rpo(since_ms=0, pod=None, each=None):
     for in the book's and the lake's own rows, in every database of each
     (read after what was acknowledged, so nothing acknowledged after is
     counted). Says the acknowledgements since `since_ms`, what is newly
-    lost (in none of them), and how many each database holds."""
+    lost (in none of them, read again before it is counted:
+    kept_read_again), and how many each database holds."""
     acked = driver_acked()
     each = each if each is not None else driver_kept_each(pod)
+    each = kept_read_again({(kind, i) for kind in KEPT_SQL for i in acked.get(kind, {})
+                            if i not in DRIVER_LOST[kind]}, each, pod)
     kept = driver_kept(each=each)
     said = {}
     for name, kinds in (("book", ("order", "placement")), ("lake", ("price",))):

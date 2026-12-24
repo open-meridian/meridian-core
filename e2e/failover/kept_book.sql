@@ -13,6 +13,17 @@
 -- row, whose head there was never written: its rows are copies from then
 -- on, and never count for a target that lost them.
 --
+-- What this read can miss, and what it can find missing that is not:
+-- - a source left open and written after a move home failed (a head left
+--   written behind the move's pointers, for good: `Spread::follow_owner`'s
+--   words in crates/bor/src/spread.rs) counts its copies `home`, and where
+--   two databases both serve an account a loss in one is hidden by the
+--   other;
+-- - each database is read on its own, so an account between its close in
+--   one and its open in another, or opened between the two reads, is at
+--   home in neither for that read: run.py reads a loss again before it
+--   fails the run (`kept_read_again`).
+--
 -- {table} and {key}: book_order and order_id, book_placement and
 -- placement_id (run.py's KEPT_SQL; crates/bor/tests/postgres/kept.rs reads
 -- this file against the book's own moves).
