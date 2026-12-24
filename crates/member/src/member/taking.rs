@@ -221,11 +221,13 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
 ///   nobody's: nothing is written to its store, nothing is sent to the
 ///   record, and it stands by again. Before, a retry after a raise that
 ///   failed took the seat from a successor its renewal had not read yet.
-/// - **A raise that fails is said in its report** (`waiting`, which
-///   `status` shows), in the raise's own words, from the first failed
-///   attempt until it serves or stands by again (rule 1051; the CTO,
-///   2026-12-24): tried again for ever, it would otherwise say why only
-///   in its log.
+/// - **An attempt that got nothing through is said in its report**
+///   (`waiting`, which `status` shows), in the words of its last such
+///   attempt, whichever step failed -- its Lease not read, the reach, the
+///   naming, the seat take, the raise -- from the first until it serves or
+///   stands by again (rule 1051; the CTO, 2026-12-24, rule C): tried again
+///   for ever, it would otherwise say why only in its log. Set in one
+///   place and cleared in one ([`no_longer_said`]).
 /// - **Refused for what time settles** -- the store's seed not passed, its
 ///   shape not seeded, no raise named for the control database's identity
 ///   (M2 2.5: "v32 members come up and stand by") -- it gives its lease
@@ -240,6 +242,21 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
 /// - Its renewals stop before its Lease is given back, and before it ends:
 ///   a renewal is a look, and a look takes a free Lease, outside the gate
 ///   its standing-by takes it through (M2 4.1.2).
+///
+/// What an attempt that did not come through leaves in the process (the
+/// take-over's rule A, CTO 2026-12-24: review 2's findings 1 and 2 came
+/// from state nobody had listed):
+///
+/// | State | After such an attempt |
+/// |---|---|
+/// | each store's fence (token, items, where placed, unserved) | none: dropped by the store's spread where its raise answered an error, though one database's committed (`Spread::take_over`, `Fence::forget_taken`). One store's own raise adopts last, after its commit, and cannot fail holding one |
+/// | each store's watch (identity seen, moved) | kept: set by connections and by a look that settled, never by the attempt; with no token nothing follows it |
+/// | the spread's databases not raised | untouched: kept only by a raise that answered |
+/// | the seat its lost take read (`Seats`, `first`) | kept until a take wins or a new grant (`granted`) |
+/// | the member's last token (`Seats`, `taken`) | kept from a take that won though its raise failed: what a re-take holds |
+/// | the registered re-take | kept for the process: called only by a store holding a token, on a new timeline |
+/// | renewals | running until its Lease is given back or it ends |
+/// | `waiting` | the words of its last attempt that got nothing through |
 ///
 /// Every other refusal ends it as before, its lease given back
 /// ([`given_back_where_refused`]); a take never made
@@ -271,8 +288,8 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
     let mut taken = renewals.since();
     let mut unreached: Option<String> = None;
     let mut given_back = false;
-    // Whether its report says why its raise fails.
-    let mut raise_said = false;
+    // Whether its report says why its last attempt got nothing through.
+    let mut attempt_said = false;
     let held = || runtime.block_on(its_own_still(elector, component));
     let seated = crate::wait_within_unless(
         &format!("{component}'s seat in the ownership record"),
@@ -300,7 +317,7 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
             if let Some(why) = unreached.take_if(|_| taken.elapsed() >= duration) {
                 runtime.block_on(given_back_unreached(elector, renewals, component, &why));
                 given_back = true;
-                no_longer_said(&mut raise_said);
+                no_longer_said(&mut attempt_said);
                 return Err(crate::Wait::NotYet(why));
             }
             // Its Lease read first: `reach` writes its store's owners, and
@@ -320,7 +337,7 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
                     let _ = returned.send(());
                     if runtime.block_on(letting_go).unwrap_or(false) {
                         given_back = true;
-                        no_longer_said(&mut raise_said);
+                        no_longer_said(&mut attempt_said);
                         return Err(crate::Wait::NotYet(reached.err().unwrap_or_else(|| {
                             format!(
                                 "{component} reached its store's database only once its lease was given back"
@@ -352,7 +369,7 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
                     });
                     said().set_mode(Mode::Standby);
                     given_back = true;
-                    no_longer_said(&mut raise_said);
+                    no_longer_said(&mut attempt_said);
                     return Err(crate::Wait::NotYet(why));
                 }
                 Ok(true) => {
@@ -361,20 +378,20 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
                     match seat(by) {
                         Ok(by) => match raise(&by) {
                             Ok(epoch) => {
-                                no_longer_said(&mut raise_said);
+                                no_longer_said(&mut attempt_said);
                                 return Ok((by, epoch));
                             }
-                            Err(failed) => {
-                                said().set_waiting(failed.clone());
-                                raise_said = true;
-                                NotSeated::unsettled(failed)
-                            }
+                            Err(failed) => NotSeated::unsettled(failed),
                         },
                         Err(not) => not,
                     }
                 }
             };
             if !not.refused && !not.no_right {
+                // The one place its report is told why (rule C): every step
+                // of an attempt that got nothing through ends here.
+                said().set_waiting(not.words.clone());
+                attempt_said = true;
                 if taken.elapsed() < duration {
                     unreached = Some(not.words.clone());
                 } else {
@@ -382,7 +399,7 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
                         elector, renewals, component, &not.words,
                     ));
                     given_back = true;
-                    no_longer_said(&mut raise_said);
+                    no_longer_said(&mut attempt_said);
                 }
                 return Err(crate::Wait::NotYet(not.words));
             }
@@ -400,7 +417,7 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
             );
             said().set_mode(Mode::Standby);
             given_back = true;
-            no_longer_said(&mut raise_said);
+            no_longer_said(&mut attempt_said);
             Err(crate::Wait::NotYet(not.words))
         },
     )?;
@@ -413,10 +430,11 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
     Ok(seated)
 }
 
-/// A member whose report said why its raise fails says it no more: it
-/// serves, or stands by again.
-fn no_longer_said(raise_said: &mut bool) {
-    if std::mem::take(raise_said) {
+/// A member whose report said why its last attempt got nothing through
+/// says it no more: it serves, or stands by again. The one place that
+/// clears what [`seated_and_raised`] set.
+fn no_longer_said(attempt_said: &mut bool) {
+    if std::mem::take(attempt_said) {
         said().done_waiting();
     }
 }

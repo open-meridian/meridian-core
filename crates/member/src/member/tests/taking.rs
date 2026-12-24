@@ -906,6 +906,40 @@ async fn a_raise_that_keeps_failing_is_said_in_the_report_until_one_succeeds() {
     taker.renewals.stop().await;
 }
 
+/// Rule C (the CTO, 2026-12-24; review 2's finding 6): a leased member
+/// whose attempt got nothing through says why in its report's `waiting`
+/// whichever step failed -- the reach (and the naming, which runs with
+/// it), the seat take, the raise -- within one attempt, and no longer once
+/// it serves. Before, only a failed raise was said, and a member cycling
+/// on its reach or its seat take said why only in its log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn an_attempt_that_fails_at_any_step_is_said_in_the_report_until_it_serves() {
+    for step in ["reach", "seat", "raise"] {
+        let why = format!("the lake's {step} got nothing through [sqlstate 57P01]");
+        let taker = a_taker().await;
+        let (_tell, told) = tokio::sync::watch::channel(false);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let attempts = std::cell::Cell::new(0);
+        let fails = |at: &str| (at == step && attempts.get() == 1).then(|| why.clone());
+        let seated = taker.take_reaching(
+            Taker::lake(&format!("member-test-said-{step}")),
+            &told,
+            || {},
+            || {
+                attempts.set(attempts.get() + 1);
+                seen.borrow_mut().push(said().waiting());
+                fails("reach").map_or(Ok(()), Err)
+            },
+            |by| fails("seat").map_or(Ok(by), |why| Err(NotSeated::unsettled(why))),
+            |_| fails("raise").map_or(Ok(7), Err),
+        );
+        assert!(matches!(seated, Ok(Some((_, 7)))), "{step}: {seated:?}");
+        assert_eq!(seen.into_inner(), [String::new(), why.clone()], "{step}");
+        assert_eq!(said().waiting(), "", "{step}: said still, once it serves");
+        taker.renewals.stop().await;
+    }
+}
+
 /// R4's wire (the take-over review, "R4's wire is untested"): the leased
 /// half of `Holding::epoch` tells its seat of each new Lease grant, so the
 /// seat a lost take read under the last grant is forgotten. Its record is
