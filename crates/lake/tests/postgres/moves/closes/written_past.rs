@@ -253,3 +253,27 @@ fn a_range_written_past_its_close_by_the_group_it_left_is_named_for_a_person() {
     let words = zero.item_served(&range).expect_err("held");
     assert!(words.contains("reconciled"), "{words}");
 }
+
+/// A write to one is refused as held for a reason read, which only a person
+/// ends: told from one to a database that did not answer, so the stream
+/// does not wait behind it (M2 6.2; the ruling of 2026-12-24).
+#[test]
+fn a_write_to_a_range_named_for_a_person_is_refused_for_a_reason_read() {
+    let (url, zero, range, record) = let_go_lost("lake-past-stated");
+    session(&url)
+        .execute(
+            "UPDATE lake_partition SET head = head + 1 WHERE dataset = $1",
+            &[&range],
+        )
+        .unwrap();
+    mover(&zero, Settings::default())
+        .through_record(opener(&record), taken_by(&record, "lake-0-next"))
+        .sweep();
+    let rows = vec![trade(&range, "held", "BTC-USD", 11)];
+    let refused = zero.record(&range, rows, 2_000).expect_err("held");
+    assert!(
+        matches!(&refused, meridian_lake::StoreError::Unserved(words)
+            if words.contains("reconciled")),
+        "{refused:?}"
+    );
+}

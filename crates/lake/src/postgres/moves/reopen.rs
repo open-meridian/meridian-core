@@ -88,7 +88,7 @@ impl PostgresStore {
             Ok(token.epoch)
         });
         if let Some(words) = short {
-            self.hold_one(partition, words);
+            self.hold_stated(partition, words);
         }
         let epoch = epoch?;
         self.groups.assign(partition, Some(group));

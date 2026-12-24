@@ -587,7 +587,7 @@ impl PostgresStore {
         if row.placed_away(mine, count, self.database) {
             // In this writer's own other database, it is nobody else's to
             // record: asked again, never passed over by the stream.
-            // INTERIM(v32): where a failover left a range short of its last move's close in the database the ownership record places it in, and another failover reopened its old row, further on, in another database of the same writer group, each write to it goes to the further one and is refused here, UNAVAILABLE naming the range and the record's database, and that group's stream stops behind it, until the range's mover has copied it again from the one other database holding it whole at that close, or, where not exactly one does, until a person restores it
+            // INTERIM(v32): where a failover left a range short of its last move's close in the database the ownership record places it in, and another failover reopened its old row, further on, in another database of the same writer group, each write to it goes to the further one and is refused here, UNAVAILABLE naming the range and the record's database, and that group's stream stops behind it, until the range's mover has copied it again from the one other database holding it whole at that close, or, where not exactly one does or a database holds it past that close, until a person restores it
             let words = elsewhere(item, &row);
             return Err(match row.names_another(mine, count) {
                 true => StoreError::Unserved(words),

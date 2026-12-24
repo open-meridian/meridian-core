@@ -99,6 +99,33 @@ fn a_move_whose_source_let_go_short_of_the_close_is_not_finished() {
     );
 }
 
+/// A range not reopened as short of its last move's close is held for a
+/// reason read, as one its writer's take finds short is: a write that finds
+/// it open there since is told from one to a database that did not answer.
+#[test]
+fn a_range_not_reopened_as_short_of_its_close_is_held_for_a_reason_read() {
+    let (url, zero, dataset, record, closed) =
+        moved_within_one_database_then_lost("lake_lower_stated", "let-go");
+    let intent = assignment::Change::Intent {
+        read: now(&record, &dataset),
+        to: (0, 0),
+        why: "a test's move back".into(),
+    };
+    let by = taken_by(&record, "lake-0-next");
+    let seated = by().expect("seated");
+    assignment::set(&*opener(&record), &item(&dataset), &intent, &seated).unwrap();
+    mover(&zero, Settings::default())
+        .through_record(opener(&record), by)
+        .finish_or_undo();
+    let opened = "UPDATE lake_partition SET state = 'open', writer_group = 0 WHERE dataset = $1";
+    session(&url).execute(opened, &[&dataset]).unwrap();
+    let rows = vec![trade(&dataset, "short", "BTC-USD", 11)];
+    match zero.record(&dataset, rows, 2_000).expect_err("held") {
+        meridian_lake::StoreError::Unserved(words) => both_said(&words, closed, closed - 1),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A range open in database 1, its source let go whole in database 0.
 fn open_across(tag: &str) -> (Across, Scratch, String, i64) {
     let (a, record, partition, closed) = moved_across_then(tag, |_, _, _| ());
