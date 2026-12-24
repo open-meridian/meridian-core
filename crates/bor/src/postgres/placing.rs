@@ -158,15 +158,24 @@ impl PostgresStore {
         if !crate::store::is_account(account_id) || self.partitions < 2 {
             return self.found(account_id);
         }
-        match self.recorded_now(account_id)? {
-            None => self.found(account_id),
-            Some(Some(held)) if !self.groups.owns(&held.partition) => {
+        match self.recorded_now(account_id) {
+            Ok(None) => self.found(account_id),
+            Ok(Some(Some(held))) if !self.groups.owns(&held.partition) => {
                 Ok(Found::Elsewhere(held.partition))
             }
-            Some(_) => {
+            Ok(Some(_)) => {
                 let here = self.account_row_asked(account_id)?;
                 self.found_beside(account_id, here)
             }
+            // The record did not answer (M2 6.1): this database's own row
+            // settles it where it holds one, as before the record was
+            // asked first -- a row naming a partition written here is
+            // answered with no record read. No row, or the row unread, is
+            // refused naming the control database: never "not placed".
+            Err(silent) => match self.account_row_asked(account_id) {
+                Ok(Some(here)) => self.found_beside(account_id, Some(here)),
+                _ => Err(silent),
+            },
         }
     }
 
