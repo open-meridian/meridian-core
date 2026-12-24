@@ -742,3 +742,110 @@ async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
     }
     assert_eq!(holder(&api), Some("bor-old_1".into()));
 }
+
+/// A stop heard while its look is taking the Lease (the handover of
+/// 19d5d6f6, "what a reviewer should look at hardest", 1). The look is
+/// never dropped where it stands: the write that takes the Lease lands,
+/// and the look, which hears a stop through its standing-by, gives the
+/// Lease up before the standing-by ends, and its log says ready no more.
+/// Not held here: what the process's own readiness reads once it stands by
+/// no longer. A stop leaves it as its verdict last said, so this test
+/// cannot tell a verdict left running from one stopped.
+#[tokio::test(start_paused = true)]
+async fn a_standby_told_to_stop_while_its_look_takes_the_lease_gives_it_up_and_says_ready_no_more()
+{
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (_broker, bus) = a_broker("ready-stopped-taking");
+    // Each read and each write of the Lease takes 400 ms.
+    let api = Unreliable {
+        latency: Duration::from_millis(400),
+        ..Unreliable::default()
+    };
+    // Its Lease is there and free: its writer took it and gave it up.
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    writer.release(now_ns()).await;
+    assert_eq!(holder(&api).as_deref(), Some(""), "the Lease is free");
+    let (written, landed) = (
+        api.writes_begun.load(Ordering::SeqCst),
+        api.landed.lock().unwrap().len(),
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing_by = StandingBy {
+        bus: Arc::clone(&bus),
+        component: "bor",
+        domain: Some("book"),
+        ready_lag: READY_LAG,
+        look_every: SECOND,
+        newer: None,
+    };
+    let (stop, mut told) = tokio::sync::watch::channel(false);
+    let (mut elector, gate) = (a_member(&api, "bor-b_1"), Arc::clone(&seen));
+    let standing = tokio::spawn(async move {
+        standing_by
+            .until_held_seeing(&mut elector, &mut told, Some(gate))
+            .await
+    });
+    // Until its take's write is begun, and not yet landed.
+    let began = tokio::time::Instant::now();
+    while api.writes_begun.load(Ordering::SeqCst) == written {
+        assert!(
+            began.elapsed() < 10 * SECOND,
+            "it never began to take the free Lease: {:?}",
+            seen.not_taking()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        (holder(&api).as_deref(), api.landed.lock().unwrap().len()),
+        (Some(""), landed),
+        "its take is out, and has not landed"
+    );
+    stop.send_replace(true);
+    assert_eq!(
+        tokio::time::timeout(10 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(false)),
+        "told to stop: it stands by no longer, and holds nothing"
+    );
+    assert_eq!(
+        api.landed.lock().unwrap().len(),
+        landed + 2,
+        "its take landed, and its release after"
+    );
+    assert_eq!(
+        holder(&api).as_deref(),
+        Some(""),
+        "the Lease it took is given up"
+    );
+    assert_eq!(
+        logged.count("told to stop as it took the lease: giving it up"),
+        1
+    );
+    let said_ready = logged.count("a standby: ready");
+    tokio::time::sleep(5 * SECOND).await;
+    assert_eq!(
+        logged.count("a standby: ready"),
+        said_ready,
+        "its verdict said ready after it stood by no longer"
+    );
+    assert_eq!(
+        holder(&api).as_deref(),
+        Some(""),
+        "and nothing took it since"
+    );
+}

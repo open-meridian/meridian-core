@@ -3489,6 +3489,9 @@ struct Unreliable {
     /// How long a read's answer and a write's request each take.
     latency: Duration,
     landed: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    /// How many writes to a Lease that is there were begun, answered or
+    /// not yet.
+    writes_begun: Arc<AtomicU64>,
 }
 
 /// Whether one more of `failures` is met now, counting it down.
@@ -3534,6 +3537,7 @@ impl Leases for Unreliable {
         _name: &str,
         record: &crate::lease::Record,
     ) -> Result<crate::lease::Wrote, String> {
+        self.writes_begun.fetch_add(1, Ordering::SeqCst);
         if met(&self.writes_failing) {
             return Err("error sending request for url".into());
         }
