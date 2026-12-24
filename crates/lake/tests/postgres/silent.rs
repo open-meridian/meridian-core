@@ -1163,3 +1163,76 @@ fn a_new_key_about_a_record_that_stays_is_written_beside_a_silent_database_holdi
         .expect("another group's to record");
     assert_eq!(versions(&urls[0], &dataset, "h1"), 0, "begun again");
 }
+
+/// The rows of a dataset the lake serves and doesn't keep have no history,
+/// so each goes by its own subject alone: with the aliases unread they are
+/// served, sent to a member or taken from the stream. Before, they were
+/// refused until the aliases were read.
+#[test]
+fn rows_served_and_not_kept_are_served_while_the_aliases_are_unread() {
+    use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let (url, zero, _one, dataset, lower, _, low, high) = two_groups_and_a_split("unkept");
+    let mover = Mover::new(
+        vec![zero.clone()],
+        zero.groups(),
+        Settings::default(),
+        Arc::new(SystemClock),
+    );
+    assert!(mover.begin(&lower));
+    let ended = mover.run(&lower, 1, &Asked::default()).unwrap();
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    zero.keep_alias(&low, &high, 2_500).unwrap();
+    let member = Arc::new(
+        PostgresStore::connect(&a_second_each(&url), 2)
+            .unwrap()
+            .with_groups(zero.groups()),
+    );
+    member.adopt().unwrap();
+    member.read_owners().unwrap();
+    let (bus, served) = ha_lake_and_bus(member.clone(), member.groups(), "coinbase-1", &dataset);
+    served.configured(&not_kept(&dataset));
+    let mut writer =
+        meridian_lake::write_ahead::Writer::start(served, "LAKE_WRITE_AHEAD", 0).unwrap();
+    let silence = unread(&url, "lake_alias");
+    let direct = runtime.block_on(sent(&bus, &dataset, "u1", &high));
+    let taken = writer.take(vec![a_callers_write(&dataset, "u2", &high, 1, 5_000)]);
+    drop(silence);
+    let direct = direct.expect("sent to a member");
+    assert_eq!(direct.recorded, 1, "{direct:?}");
+    let taken = taken.expect("taken from the stream").remove(0).1;
+    assert!(taken.is_ok(), "{taken:?}");
+    for key in ["u1", "u2"] {
+        assert_eq!(versions(&url, &dataset, key), 0, "{key} kept");
+    }
+}
+
+/// The same, one group writing the dataset's ranges in two databases.
+#[test]
+fn rows_served_and_not_kept_go_to_their_databases_while_the_aliases_are_unread() {
+    let (a, high, member) = one_group_in_two_databases("unkept-two");
+    let mut silence = postgres::Client::connect(&a.urls[0], postgres::NoTls).unwrap();
+    silence
+        .batch_execute("ALTER TABLE lake_alias RENAME TO lake_alias_away")
+        .unwrap();
+    let rows = vec![
+        trade(&a.dataset, "u1", &a.low, 7_101),
+        trade(&a.dataset, "u2", &high, 7_102),
+    ];
+    let served = member
+        .serve_unkept(&a.dataset, rows, &["reporting-1".to_string()], None, 3_000)
+        .expect("served by their own subjects");
+    assert_eq!(served.rows.len(), 2);
+}
+
+/// `dataset` served and not kept.
+fn not_kept(dataset: &str) -> meridian_domain::v1::EntitlementsChangedEvent {
+    let mut event = kept(&[dataset]);
+    event.licences = vec![meridian_pb::v1::DatasetLicence {
+        dataset: dataset.to_string(),
+        kept: false,
+        ..Default::default()
+    }];
+    event
+}

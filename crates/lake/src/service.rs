@@ -232,6 +232,22 @@ pub fn owners_of_rows(
         .collect())
 }
 
+/// [`owners_of_rows`], for rows served and not kept: by
+/// [`ranges_of_unkept`], which reads nothing.
+fn owners_of_unkept(
+    groups: meridian_changes::groups::Groups,
+    dataset: &str,
+    rows: &[Observation],
+) -> Vec<u32> {
+    if let Some(group) = whole_owner(groups, dataset) {
+        return vec![group; rows.len()];
+    }
+    ranges_of_unkept(groups, dataset, rows)
+        .iter()
+        .map(|range| groups.owner_by(range, dataset))
+        .collect()
+}
+
 /// The open range each of `rows` of `dataset` goes to, as this member last
 /// read its ranges (step 3d; ruling 2 of 2026-11-14): its key's anchor's --
 /// its subject's hash, or, for a subject an alias stays as, the anchor its
@@ -271,11 +287,31 @@ pub fn ranges_of_rows(
                 .get(&(row.data_type().code(), row.meta().row_key.clone()))
                 .copied()
                 .unwrap_or_else(|| crate::range::hash(row.subject()));
-            open.iter()
-                .find(|(range, _)| range.holds(anchor))
-                .map_or_else(|| dataset.to_string(), |(range, _)| range.partition.clone())
+            holding(&open, dataset, anchor)
         })
         .collect())
+}
+
+/// [`ranges_of_rows`], for rows the lake serves and does not keep: they have
+/// no history, so each goes to its own subject's hash's, as it is placed
+/// there ([`Store::serve_unkept`]), and no alias is read.
+pub(crate) fn ranges_of_unkept(
+    groups: meridian_changes::groups::Groups,
+    dataset: &str,
+    rows: &[Observation],
+) -> Vec<String> {
+    let open = crate::range::leaves(&groups.ranges_of(dataset));
+    rows.iter()
+        .map(|row| holding(&open, dataset, crate::range::hash(row.subject())))
+        .collect()
+}
+
+/// The range of `open`, `dataset`'s open ones, holding `anchor`; the dataset
+/// itself where none does.
+fn holding(open: &[(crate::range::Open, u32)], dataset: &str, anchor: u16) -> String {
+    open.iter()
+        .find(|(range, _)| range.holds(anchor))
+        .map_or_else(|| dataset.to_string(), |(range, _)| range.partition.clone())
 }
 
 /// The group owning every open range of `dataset`, as this member last read
@@ -2407,10 +2443,12 @@ impl Lake {
         let coordinates = again || !handed || (!want_id.is_empty() && self.groups.holds_control());
         let mut mine: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
         let mut theirs: BTreeMap<u32, Vec<(String, Vec<Observation>)>> = BTreeMap::new();
+        let config = self.config();
         for (dataset, rows) in by_dataset {
             // Each row by its range's group (ruling 2 of 2026-11-14): a
             // dataset split across groups is split by them.
-            let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows)
+            let owners = self
+                .owners_of(&config, &dataset, &rows)
                 .map_err(crate::store::StoreError::on_the_bus)?;
             let mut split: BTreeMap<u32, Vec<Observation>> = BTreeMap::new();
             for (row, group) in rows.into_iter().zip(owners) {
@@ -2468,7 +2506,6 @@ impl Lake {
             }
             return Ok(Some(mine));
         }
-        let config = self.config();
         // A part a group did not take whole -- its view of the ranges
         // differs from this member's: a range moved between -- is routed
         // again by the owners read again, within the hold, never refused
@@ -2497,7 +2534,8 @@ impl Lake {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 let mut again: BTreeMap<u32, Parts> = BTreeMap::new();
                 for (dataset, rows) in parts {
-                    let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows)
+                    let owners = self
+                        .owners_of(&config, &dataset, &rows)
                         .map_err(crate::store::StoreError::on_the_bus)?;
                     let mut split: BTreeMap<u32, Vec<Observation>> = BTreeMap::new();
                     for (row, owner) in rows.into_iter().zip(owners) {
@@ -2620,6 +2658,21 @@ impl Lake {
             self.flag_closed_days(dataset, rows);
         }
         Ok(by_dataset)
+    }
+
+    /// The writer group each of `rows` of `dataset` goes to, by whether
+    /// `config` keeps them: [`owners_of_rows`], or [`owners_of_unkept`].
+    fn owners_of(
+        &self,
+        config: &DataConfig,
+        dataset: &str,
+        rows: &[Observation],
+    ) -> crate::store::Result<Vec<u32>> {
+        if config.licence(dataset).kept {
+            owners_of_rows(self.groups, self.store.as_ref(), dataset, rows)
+        } else {
+            Ok(owners_of_unkept(self.groups, dataset, rows))
+        }
     }
 
     /// One dataset's rows of a batch written: kept, with its change log's
@@ -3043,7 +3096,7 @@ impl Lake {
                 // they are is not known: the batch is refused whole and
                 // taken again, its place not moved.
                 let rows = if self.groups.several() {
-                    let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows)?;
+                    let owners = self.owners_of(&config, &dataset, &rows)?;
                     let mine: Vec<Observation> = rows
                         .into_iter()
                         .zip(owners)
