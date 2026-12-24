@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use meridian_bus::Bus;
 
@@ -279,7 +279,7 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
     // its own count since another (DL 2026-12-24, "what the third review
     // found, ruled", 2, and "what the fourth review found, ruled", 3).
     let mut answered = Answered::default();
-    let began = tokio::time::Instant::now();
+    let began = meridian_clock::moment();
     let duration = elector.settings().duration;
     // A look that failed may have taken the lease: its write landed and
     // its answer was lost (the review's L2).
@@ -294,7 +294,7 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         // Refused for a lease duration, it makes its connection again
         // (`asked.rs`).
         if let Some(seen) = seen {
-            seen.move_if_refused(component, tokio::time::Instant::now(), duration)
+            seen.move_if_refused(component, meridian_clock::moment(), duration)
                 .await;
         }
         // Whether the record answered a count other than this member's at
@@ -313,12 +313,13 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
             // record's is refused, and its taker would hold the lease
             // taking nothing.
             let looked =
-                tokio::time::timeout(look_every, tokio::task::spawn_blocking(move || look())).await;
+                meridian_clock::within(look_every, tokio::task::spawn_blocking(move || look()))
+                    .await;
             found = match looked {
                 Ok(Ok(Ok(count))) => Some(count),
                 _ => None,
             };
-            let at = tokio::time::Instant::now();
+            let at = meridian_clock::moment();
             if !matches!(found, Some(Count::Own | Count::NoneYet)) {
                 newer_seen = Some(at);
             }
@@ -334,10 +335,10 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
             free_since = None;
         } else {
             // Watched, never taken, while the newer member may take it.
-            match elector.watch(Instant::now()).await {
+            match elector.watch(meridian_clock::steady_moment()).await {
                 Ok(Some(_)) => free_since = None,
                 Ok(None) => {
-                    let since = *free_since.get_or_insert_with(tokio::time::Instant::now);
+                    let since = *free_since.get_or_insert_with(meridian_clock::moment);
                     if !said_deferring && !no_count_yet {
                         tracing::info!(
                             component,
@@ -378,10 +379,10 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
             }
             if newer_seen.is_some() || no_count_yet {
                 tokio::select! {
-                    _ = tokio::time::sleep(look_every) => {}
+                    _ = meridian_clock::wait(look_every) => {}
                     heard = told.changed() => {
                         if heard.is_err() {
-                            tokio::time::sleep(look_every).await;
+                            meridian_clock::wait(look_every).await;
                         }
                     }
                 }
@@ -400,7 +401,7 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         // INTERIM(v33): a writer whose release failed at its step-down ends its process all the same, and its Lease names a process that has ended until it lapses: the store has no writer for up to one lease duration longer; the process that comes back has another name (`<pod>_<start>`), is never found the Lease's own, and takes it through this gate once it lapses (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 4)
         // INTERIM(v33): the gate is read once, before a take that may last two requests of the API server: a connection lost, or made again at a server that refuses this member, while the look reads or writes the Lease is not read again as the look returns holding it, and the seat is then taken on that connection; refused there, it ends only by the writer's step-down, within a lease duration and its reconnect (refused.rs); read again after the take, only a refusal would give the Lease up, a lost connection keeping it (M5 7.2) (the review of b925dfdd..19d5d6f6, finding 5; DL 2026-12-24, "PR 254: what the third review found, ruled", 4)
         if let Some(why) = seen.and_then(Asked::not_taking) {
-            let watched = elector.watch(Instant::now()).await;
+            let watched = elector.watch(meridian_clock::steady_moment()).await;
             let mine = matches!(&watched, Ok(Some(holder)) if *holder == elector.settings().holder);
             if mine && why == NotTaking::Refused {
                 tracing::warn!(
@@ -410,9 +411,9 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 );
                 // Given up as a member stepping down gives its own up, and
                 // stood by on again: it may take it once its ask is taken.
-                let until = tokio::time::Instant::now() + STEP_DOWN_RELEASE;
+                let until = meridian_clock::moment() + STEP_DOWN_RELEASE;
                 let release = elector.release_if_mine_by(now_ns(), until, RELEASE_TRIED_EVERY);
-                let _ = tokio::time::timeout_at(until, release).await;
+                let _ = meridian_clock::by(until, release).await;
                 elector.stand_by_again();
             }
             if !mine || why == NotTaking::Refused {
@@ -436,17 +437,20 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                     Err(_) => {}
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(look_every) => {}
+                    _ = meridian_clock::wait(look_every) => {}
                     heard = told.changed() => {
                         if heard.is_err() {
-                            tokio::time::sleep(look_every).await;
+                            meridian_clock::wait(look_every).await;
                         }
                     }
                 }
                 continue;
             }
         }
-        match elector.look(Instant::now(), now_ns()).await {
+        match elector
+            .look(meridian_clock::steady_moment(), now_ns())
+            .await
+        {
             Ok(Standing::Held) => {
                 if *told.borrow() {
                     tracing::info!(component, "told to stop as it took the lease: giving it up");
@@ -471,11 +475,11 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
             }
         }
         tokio::select! {
-            _ = tokio::time::sleep(look_every) => {}
+            _ = meridian_clock::wait(look_every) => {}
             heard = told.changed() => {
                 // Nobody left to tell it: it waits its look out as before.
                 if heard.is_err() {
-                    tokio::time::sleep(look_every).await;
+                    meridian_clock::wait(look_every).await;
                 }
             }
         }

@@ -402,10 +402,10 @@ impl Asked {
         let (bus, topic, _) = self.asks.as_ref()?;
         let made = async {
             while bus.refused(topic).connection == left {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                meridian_clock::wait(Duration::from_millis(100)).await;
             }
         };
-        tokio::time::timeout(within, made).await.ok()?;
+        meridian_clock::within(within, made).await.ok()?;
         match bus.subscribed_to(topic).await {
             Ok(()) => Some(false),
             Err(meridian_bus::BusError::Unsettled { .. }) => None,
@@ -522,10 +522,8 @@ pub(crate) async fn verdict(bus: Arc<Bus>, domain: &'static str, seen: Arc<Asked
     let mut asking: Option<Begun<bool>> = None;
     let mut asking_for_the_tail: Option<Begun<Result<(), meridian_bus::BusError>>> = None;
     let mut on = seen.refusals();
-    let mut turn = tokio::time::interval(super::ASK_EVERY);
-    turn.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut read = tokio::time::interval(CONNECTION_READ_EVERY);
-    read.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut turn = meridian_clock::every(super::ASK_EVERY);
+    let mut read = meridian_clock::every(CONNECTION_READ_EVERY);
     loop {
         tokio::select! {
             _ = turn.tick() => {

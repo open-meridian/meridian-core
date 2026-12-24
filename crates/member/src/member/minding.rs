@@ -26,11 +26,10 @@ pub(super) async fn minding<T>(
         return read.await;
     };
     tokio::pin!(read);
-    let mut every = tokio::time::interval_at((since + bound).into(), ASK_EVERY);
     // Once a tick from now, never every tick missed since the bound passed:
     // a gap open long is read each second, and each tick missed was said at
     // once, the readiness file written each time (review-c5m2 1).
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut every = meridian_clock::every_from((since + bound).into(), ASK_EVERY);
     loop {
         tokio::select! {
             done = &mut read => return done,

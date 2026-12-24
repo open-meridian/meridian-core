@@ -110,12 +110,12 @@ pub(crate) async fn while_writing<L, D>(
     };
     let mut refused = RefusedSince::default();
     loop {
-        tokio::time::sleep(every).await;
+        meridian_clock::wait(every).await;
         let now = asks.refusals();
         if !refused.look(
             now.subscriptions > 0,
             now.connection,
-            Instant::now(),
+            meridian_clock::moment(),
             duration,
         ) {
             continue;
