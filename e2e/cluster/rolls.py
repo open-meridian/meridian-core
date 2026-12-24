@@ -82,27 +82,50 @@ RUNTIME = "meridian-runtime"
 #   READY     it could take the seat: its pod is ready within the probe's time;
 #   REFUSED   its broker server refuses it: until its server rolls, or it
 #             moves to one that has (MOVES_WITHIN);
-#   SETTLING  a connection being made, asked on and held to: SETTLES_WITHIN;
+#   SETTLING  a connection being made, asked on and held to, or its look's
+#             first read of the ownership record not back: SETTLES_WITHIN;
+#   COUNT     the ownership record answers a writer-group count that is not
+#             its own: until the roll's migrate Job has written the count
+#             (`counted_at`), and COUNT_WITHIN after;
 #   STANDING  a word that is not of its readiness.
 # A word of its readiness is said once each time the reason or the connection
-# changes, its connection's number after; none is said before its first ask
-# returns, when it has never been ready.
+# changes, its connection's number after. The first is said at once, at each
+# start and on each connection made, before the first ask there returns:
+# "nothing asked yet". A new word is a line here, with its kind; a new kind
+# is a name here, its bound in `held_up` (BOUNDED, or by when it begins), and
+# a place in REASONS where it says why a standby could not take the seat.
 STANDBY = "a standby: "
-READY, REFUSED, SETTLING, STANDING = "ready", "refused", "settling", "standing"
+READY, REFUSED, SETTLING, COUNT, STANDING = "ready", "refused", "settling", "count", "standing"
 WORDS = {
     "ready, it could take the lease": READY,
-    "ready, leaving a free lease to a member at the record's writer-group count": READY,
+    # The record not read: it stays ready and leaves a free Lease a lease
+    # duration (asked.rs, the registered interim).
+    "ready, the ownership record was not read: a free lease is left one lease duration": READY,
     "not ready, the broker refused its ask on this connection": REFUSED,
+    # A refused tail moves the connection as a refused ask does.
+    "not ready, the broker refused its change log's tail on this connection": REFUSED,
     "not ready, nothing asked yet on this connection": SETTLING,
     "not ready, it has no connection to the broker now": SETTLING,
+    # A tail not settled yet, and the instant between the ask's answer and
+    # the tail's on each connection.
     "not ready, the broker does not hold its change log's tail yet": SETTLING,
+    # Under one look (standing.rs: a look is given `look_every`, a second),
+    # said only where nothing else keeps it from the Lease.
+    "not ready, the ownership record's writer-group count has not been read yet": SETTLING,
+    "not ready, the ownership record's writer-group count is not this member's": COUNT,
     "following the writer until its lease lapses": STANDING,
     "not asking for the lease: the broker refuses this member on its connection": STANDING,
     "its lease names it, and the broker refuses this member on its connection: giving the lease up": STANDING,
     "its writer-group count is not the ownership record's, or the record was not read; the free lease is left to a "
     "member at the record's count": STANDING,
     "the ownership record was not read within the free lease's duration; taking it at this member's count": STANDING,
+    # Its process then ends, with exit 0, and its pod's restart is the fault
+    # (`restarts_as_ruled`).
+    "a task of its standing-by ended by itself: not ready, and standing by no longer": STANDING,
 }
+# The kinds that say why a standby could not take the seat: a turn to not
+# ready is held to one of them (`not_ready_for`).
+REASONS = (REFUSED, SETTLING, COUNT)
 # The runtime's readiness probe (deploy/chart/templates/_helpers.tpl,
 # readyProbe): every 5 s, with Kubernetes' defaults of three failures and a
 # second's wait for each. A pod turns not ready within three probes of its
@@ -121,16 +144,30 @@ TURNS_WITHIN = PROBE_EVERY * PROBE_FAILURES + PROBE_WAITS + STATUS_WITHIN
 # 0.46 to 0.98 s in 19 standbys of those runs), and the broker settles its
 # tail's subscription within two waits of 5 s (bus nats.rs,
 # SUBSCRIBED_WITHIN) and 2 s for each of its two other servers
-# (OTHER_SERVER_WITHIN); its readiness is said at the next ask.
-FIRST_WORD_WITHIN = 1 + 5 + 5 + 2 * 2 + 1
+# (OTHER_SERVER_WITHIN); its readiness is said as each of the two ends
+# (asked.rs, `verdict`), not at the next ask.
+FIRST_WORD_WITHIN = 1 + 5 + 5 + 2 * 2
 # A connection lost and made again: the client library waits at most 4 s
 # between its tries, and one server may be tried first and not be there
-# (2 s); then asked on and settled as a first one is.
-SETTLES_WITHIN = 4 + 2 + FIRST_WORD_WITHIN
+# (2 s); then asked on and settled as a first one is. Its last second is
+# from when a standby's readiness was said at the next ask: by this sum it
+# would now be 21 s. Left at 22 until it is set again from measured runs.
+SETTLES_WITHIN = 4 + 2 + FIRST_WORD_WITHIN + 1
 # A standby its server refuses makes its connection again after a lease
 # duration (member.rs, MERIDIAN_LEASE_DURATION_SECONDS: 6 s), at a look, one
 # a second: once every server is rolled, none refuses it after that.
 MOVES_WITHIN = 6 + 1
+# A standby at a writer-group count the ownership record does not answer
+# yet waits for the roll's migrate Job to write it: the Job has no deadline
+# (migrate-job.yaml), so no time of the product's bounds that wait, and the
+# run's own check holds the Job to succeeding. Once it is written the
+# standby's look still defers for a lease duration from its last look that
+# answered another count (standing.rs; 6 s), finds that over at a look, one a
+# second, and its readiness is said at its verdict's next turn, one a second.
+COUNT_WITHIN = 6 + 1 + 1
+# The migrate Job's pods, by the label Kubernetes gives a Job's pods, after
+# the release's full name.
+JOB, MIGRATE = "job-name", "-migrate-"
 # So a standby not ready once every server of the broker is rolled is ready
 # within this: it moves, its connection settles, its pod turns.
 RECOVERS_WITHIN = MOVES_WITHIN + SETTLES_WITHIN + TURNS_WITHIN
@@ -158,6 +195,7 @@ def seen(pod):
             "ready": any(c.get("type") == "Ready" and c.get("status") == "True"
                          for c in status.get("conditions") or []),
             "going": bool(meta.get("deletionTimestamp")),
+            "job": meta.get("labels", {}).get(JOB, ""), "done": status.get("phase") == "Succeeded",
             "runs": {c["name"]: (c.get("restartCount", 0),
                                  ((c.get("lastState") or {}).get("terminated") or {}).get("exitCode"))
                      for c in statuses}}
@@ -174,8 +212,9 @@ def look(pods, leases, at):
 
 def changed(before, now):
     """What changed between two looks, each a record: a pod made, ready or
-    not ready, going (its deletion begun) or gone; a container restarted,
-    by how many and how it last ended; a Lease's holder. A StatefulSet's pod
+    not ready, going (its deletion begun) or gone; a Job's pod done (every
+    container of it ended with exit 0); a container restarted, by how many
+    and how it last ended; a Lease's holder. A StatefulSet's pod
     made again under its name, between two looks, is one made."""
     at, events = now["at"], []
     for name, pod in sorted(now["pods"].items()):
@@ -191,6 +230,8 @@ def changed(before, now):
                            "going": pod["going"], "after": before["at"]})
         if pod["going"] and not (was or {}).get("going"):
             events.append({"at": at, "what": "going", "who": name})
+        if pod.get("done") and not (was or {}).get("done"):
+            events.append({"at": at, "what": "done", "who": name})
         for container, (count, ended) in sorted(pod["runs"].items()):
             by = count - (was or {"runs": {}})["runs"].get(container, (0, None))[0]
             if by > 0:
@@ -253,6 +294,18 @@ def brokers_rolled_at(roll, ours, back=True):
         if pods and all(pod["ready"] and not pod["going"] and (ours in pod["images"]) != back for pod in pods.values()):
             return at
     return None
+
+
+def counted_at(roll, full):
+    """When the roll first saw its migrate Job done: a pod of a Job named
+    `<full>-migrate-<revision>`, not done at the roll's first look, every
+    container of it ended with exit 0. The Job writes the ownership record's
+    writer-group count (M2 4.3), and a standby that says the record answers
+    another count is held from there. An earlier revision's Job is kept a
+    day, done before the first look, and is not this roll's. None where the
+    roll never saw one: it failed, is still running, or was not there."""
+    return next((e["at"] for e in roll["events"] if e["what"] == "done"
+                 and roll["pods"].get(e["who"], {}).get("job", "").startswith(f"{full}{MIGRATE}")), None)
 
 
 def taken_once_the_broker_rolled(roll, leased, ours, full):
@@ -435,16 +488,22 @@ def not_ready_for(lines, after):
     for at, kind, text, _ in reversed(of_readiness(words(lines))):
         if kind == READY and at > after:
             continue
-        return (text.removeprefix("not ready, "), at) if kind in (REFUSED, SETTLING) and at >= after - TURNS_WITHIN \
+        return (text.removeprefix("not ready, "), at) if kind in REASONS and at >= after - TURNS_WITHIN \
             else None
     return None
 
 
-def held_up(said, start, end, rolled, turned=False):
+# The kinds held to a time on one connection, whenever said. REFUSED and
+# COUNT are held from when what they wait for was seen (`held_up`).
+BOUNDED = {"": FIRST_WORD_WITHIN, SETTLING: SETTLES_WITHIN, READY: TURNS_WITHIN}
+
+
+def held_up(said, start, end, rolled, turned=False, counted=None):
     """`(faults, told)`: why a standby not ready from `start` to `end` was
     so for longer than its reasons allow, by its words `said`
     (`of_readiness`), and each reason with how long it lasted. `rolled` is
-    when every server of the broker was seen rolled, or nothing.
+    when every server of the broker was seen rolled, or nothing; `counted`
+    when the roll's migrate Job was seen done (`counted_at`), or nothing.
 
     - Before its first word: FIRST_WORD_WITHIN. A pod that `turned` not
       ready is held to a word by `not_ready_for`.
@@ -454,8 +513,12 @@ def held_up(said, start, end, rolled, turned=False):
       may end a connection still settling: the next begins again.
     - Refused by its server: until every server is rolled, and
       MOVES_WITHIN after.
+    - Another writer-group count than the record's: until the migrate Job
+      has written the count, and COUNT_WITHIN after. Where the roll never
+      saw the Job done the word was held to no time, and is a fault.
     - "ready" said and its pod not: TURNS_WITHIN.
-    - And, whatever it says, RECOVERS_WITHIN once every server is rolled."""
+    - And, whatever it says, RECOVERS_WITHIN once every server is rolled:
+      and, where it waited for the record's count, once that was written."""
     before = [word for word in said if word[0] <= start][-1:]
     spoken = [(max(at, start), *what) for at, *what in before + [w for w in said if start < w[0] < end]]
     if not turned and (not spoken or spoken[0][0] > start):
@@ -467,19 +530,30 @@ def held_up(said, start, end, rolled, turned=False):
             runs[-1][2] = until
         else:
             runs.append([kind, at, until, text, on])
-    faults = []
+    faults, waited_for_the_count = [], any(run[0] == COUNT for run in runs)
     for kind, at, until, text, _ in runs:
-        for_, bound = until - at, {"": FIRST_WORD_WITHIN, SETTLING: SETTLES_WITHIN, READY: TURNS_WITHIN}.get(kind)
+        for_, bound = until - at, BOUNDED.get(kind)
         if kind == REFUSED and rolled is not None:
             for_, bound = until - max(at, rolled), MOVES_WITHIN
+        if kind == COUNT and counted is not None:
+            for_, bound = until - max(at, counted), COUNT_WITHIN
+        elif kind == COUNT:
+            faults.append(f"\"{text}\" for {for_:.1f}s, and the roll saw no migrate Job of its own done: the word "
+                          f"was held to no time")
         if bound is not None and for_ > bound:
             faults.append({"": f"its log gives no word of its readiness for {for_:.1f}s, past {bound}s",
                            READY: f"its log said ready {for_:.1f}s before, and its pod was not, past {bound}s",
                            REFUSED: f"refused {for_:.1f}s after every server of the broker was rolled, past {bound}s",
+                           COUNT: f"at another writer-group count than the record's {for_:.1f}s after the migrate "
+                                  f"Job was done, past {bound}s",
                            }.get(kind, f"\"{text}\" and what followed lasted {for_:.1f}s, past {bound}s"))
-    if rolled is not None and end - max(start, rolled) > RECOVERS_WITHIN:
-        faults.append(f"not ready {end - max(start, rolled):.1f}s after every server of the broker was rolled, past "
-                      f"{RECOVERS_WITHIN}s")
+    # What it could not recover before: the broker's roll, and the count's
+    # writing where it waited for that.
+    since = max([start, rolled or start] + ([counted or start] if waited_for_the_count else []))
+    if rolled is not None and end - since > RECOVERS_WITHIN:
+        faults.append(f"not ready {end - since:.1f}s after every server of the broker was rolled"
+                      + (" and the migrate Job done" if since == counted and since != rolled else "")
+                      + f", past {RECOVERS_WITHIN}s")
     return faults, ", ".join(f"\"{text}\" {for_:.1f}s" for text, for_ in lasted.items()) or "nothing said"
 
 
@@ -498,6 +572,7 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None):
     `asking` are the components whose standby asks its writer and says its
     readiness: another's, the launcher's, is ready where it stands by."""
     faults, waited, rolled = [], [], brokers_rolled_at(roll, ours, back=False)
+    counted = counted_at(roll, full)
     began, last = roll["first"]["at"], roll["last"]
     for who, pod in sorted(roll["pods"].items()):
         if pod["component"] not in leased or ours not in pod["images"]:
@@ -542,7 +617,7 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None):
                 if how in ("ready", "end"):
                     faults.append(f"{when}: its log gives no word of it as a standby")
                 continue
-            why, told = held_up(readiness, start, end, rolled, turned)
+            why, told = held_up(readiness, start, end, rolled, turned, counted)
             if how == "end":
                 why.append("still not ready at the roll's end")
             (faults if why else waited).append(f"{when}: {told}" + (f"; {'; '.join(why)}" if why else ""))
@@ -557,9 +632,10 @@ def unready_beside_a_published_holder(roll, leased, ours, full):
     this checkout's image (`ours`) turned not ready, its deletion not
     begun, while a pod of another release held the store's Lease, is a
     fault unless its log, read as it turned, says why it could not
-    (`not_ready_for`): the broker refused its ask, its server not rolled
-    yet; or its server rolled under it -- no connection now, nothing asked
-    yet on the one made, the tail not held there yet. The published writer
+    (`not_ready_for`): the broker refused its ask or its tail, its server
+    not rolled yet; its server rolled under it -- no connection now, nothing
+    asked yet on the one made, the tail not held there yet; or the record
+    answers a writer-group count that is not its own. The published writer
     never answers it, and the standby that was not ready beside one is what
     kept that writer for good (run 51472980591).
 
@@ -589,7 +665,9 @@ def unready_beside_a_published_holder(roll, leased, ours, full):
         if now and not now["going"] and not now["ready"]:
             faults.append(f"{when}, and is still not ready at the roll's end")
         else:
-            refused.append(f"{when}: ready again once its server rolled")
+            refused.append(f"{when}: ready again " + ("once the record answered its count"
+                                                       if meant(f"not ready, {why}") == COUNT
+                                                       else "once its server rolled"))
     return faults, refused
 
 
@@ -833,7 +911,8 @@ class Rolls:
             slow, waited = slow_to_be_ready(roll, self.leased, self.ours, self.full, asking=self.stepping)
             s.check(not slow, f"{what}: no standby of the upgraded release was not ready beside a published holder for "
                     f"longer than each reason its log gives allows (a first word {FIRST_WORD_WITHIN}s, a connection "
-                    f"settling {SETTLES_WITHIN}s, refused {MOVES_WITHIN}s past the broker's roll, ready said "
+                    f"settling {SETTLES_WITHIN}s, refused {MOVES_WITHIN}s past the broker's roll, another "
+                    f"writer-group count {COUNT_WITHIN}s past the migrate Job, ready said "
                     f"{TURNS_WITHIN}s, and {RECOVERS_WITHIN}s in all past the broker's roll), as measured: "
                     f"{'; '.join(slow + waited) or 'none waited'}")
         if across:

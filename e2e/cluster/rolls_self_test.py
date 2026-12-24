@@ -625,6 +625,142 @@ def a_watched_roll_fails_each_planted_fault(holds):
           f"point 2: a second step-down at a broker of one server fails ({s.failed()})")
 
 
+def a_watched_roll_holds_each_new_word_to_its_rule(holds):
+    """The words a standby's verdict on a task of its own brought (the
+    decisions log, 2026-12-23, "PR 254, a standby's verdict on a task of its
+    own", and 2026-12-24, "three rulings on the verdict task as built"), each
+    of its kind and each in a planted roll that fails the one rule the word
+    is held to, with the correct roll beside it. The planted rolls are the
+    review of c2c7e322..b925dfdd's finding 4 again, a wait judged whole,
+    said in the new words; finding 3's rolls stay with the rollback's."""
+    def only(s, *words):
+        failed = s.failed()
+        return len(failed) == 1 and all(word in failed[0] for word in words)
+
+    ready = "ready, it could take the lease"
+    tail_refused = "not ready, the broker refused its change log's tail on this connection"
+    not_read = "ready, the ownership record was not read: a free lease is left one lease duration"
+    not_read_yet = "not ready, the ownership record's writer-group count has not been read yet"
+    another = "not ready, the ownership record's writer-group count is not this member's"
+    ended = "a task of its standing-by ended by itself: not ready, and standing by no longer"
+    for text, kind in ((tail_refused, rolls.REFUSED), (not_read, rolls.READY), (not_read_yet, rolls.SETTLING),
+                       (another, rolls.COUNT), (ended, rolls.STANDING),
+                       ("ready, leaving a free lease to a member at the record's writer-group count", None)):
+        holds(rolls.meant(text) == kind, True,
+              f"\"{text}\" is {kind or 'a word the product no longer says, and not known'} ({rolls.meant(text)})")
+
+    old = [pod("instrument-old-w", THEIRS), pod("instrument-old-s", THEIRS)]
+    holder = {"instrument": "instrument-old-w"}
+    instrument = {"leased": ("instrument",), "stepping": ("instrument",), "upgrade": True}
+    standing = " INFO meridian_member::member::standing: a standby: "
+    stood = [(1.5, stamped(1.5, standing + "following the writer until its lease lapses component=\"instrument\""))]
+
+    def migrate(revision, done):
+        """A migrate Job's pod of the release, as its Job labels it."""
+        job = pod(f"{FULL}-migrate-{revision}-x7k2p", ready=False, component="migrate")
+        job["metadata"]["labels"]["job-name"] = f"{FULL}-migrate-{revision}"
+        job["status"]["phase"] = "Succeeded" if done else "Running"
+        return job
+
+    def waited(until, rolled=0, counted=None, restarted=None, more=2):
+        """`instrument-new-1` not ready from +1s to `until`, the broker's
+        last server rolled at `rolled`; the roll's migrate Job, revision 7,
+        made at +1s and done at `counted`, or never, beside revision 6's,
+        done before the roll; its container restarted at `restarted`,
+        ended with exit 0."""
+        def at(look):
+            again = restarted is not None and look >= restarted
+            return [old[0], *upgraded(3 if look >= rolled else 1), migrate(6, True),
+                    migrate(7, counted is not None and look >= counted),
+                    pod("instrument-new-1", ready=look >= until, restarts=int(again), ended=0 if again else None)]
+        return [([*old, *upgraded(3 if rolled <= 0 else 1), migrate(6, True)], holder)] + [
+            (at(look), holder) for look in range(1, until + more)]
+
+    def one(said, before=(), **how):
+        s, _, _, _ = driven(waited(**how), said={"instrument-new-1": said}, before=before, **instrument)
+        return s
+
+    # A refused tail is a refusal: it lasts until its server rolls, and no
+    # longer than a refused ask may after.
+    refused = [(2.5, word(2.5, tail_refused, level=" WARN"))]
+    back = [(119, word(119, ready, 2))]
+    s = one(stood + refused + back, until=122, rolled=116)
+    holds(s.failed() == [] and any(f"{tail_refused}\" 116.5s" in what for _, what in s.checked), True,
+          f"a tail refused until its server rolled, ready 3 s after, passes, its time printed ({s.failed()})")
+    s = one(stood + refused + back, until=122, rolled=60)
+    holds(only(s, "refused 59.0s after every server of the broker was rolled", f"past {rolls.MOVES_WITHIN}s"), True,
+          f"planted: a tail refused a minute after the broker's last server rolled fails ({s.failed()})")
+
+    # "ready, the record was not read" is ready: its pod is, within a turn.
+    said_ready = [(2.5, word(2.5, not_read))]
+    s = one(stood + said_ready, until=8)
+    holds(s.failed() == [], True, f"ready with the record not read, its pod ready a probe after, passes ({s.failed()})")
+    s = one(stood + said_ready, until=60)
+    holds(only(s, "its log said ready 57.5s before, and its pod was not", f"past {rolls.TURNS_WITHIN}s"), True,
+          f"planted: ready with the record not read a minute before its pod is fails ({s.failed()})")
+
+    # The record's count not read yet: a look's time at its start, and held
+    # with the connection's settling.
+    start = [(2, word(2, "not ready, nothing asked yet on this connection")),
+             (2.4, word(2.4, "not ready, the broker does not hold its change log's tail yet")),
+             (2.5, word(2.5, not_read_yet)), (3.4, word(3.4, ready))]
+    s = one(stood + start, until=8)
+    holds(s.failed() == [] and any(f"{not_read_yet}\" 0.9s" in what for _, what in s.checked), True,
+          f"a start that says the record's count is not read yet for a look passes, its time printed ({s.failed()})")
+    s = one(stood + [(5, word(5, not_read_yet)), (898, word(898, ready))], until=900)
+    holds(only(s, f"{not_read_yet}\" and what followed lasted 893.0s, past {rolls.SETTLES_WITHIN}s"), True,
+          f"planted: the record's count not read for 893 s, then ready, fails ({s.failed()})")
+
+    # Another writer-group count than the record's: for as long as the
+    # roll's migrate Job has not written the count, then a lease duration
+    # and its look. The Job has no deadline, so 100 s of it is no fault,
+    # nor counted against what a standby has once the broker is rolled.
+    at_another = [(2.5, word(2.5, another))]
+    s = one(stood + at_another + [(106.5, word(106.5, ready))], until=108, counted=100)
+    holds(s.failed() == [] and any(f"{another}\" 104.0s" in what for _, what in s.checked), True,
+          f"another count until the migrate Job is done at +100s, ready 6.5 s after, passes, its time printed "
+          f"({s.failed()})")
+    s = one(stood + at_another + [(60, word(60, ready))], until=62, counted=40)
+    holds(only(s, "at another writer-group count than the record's 20.0s after the migrate Job was done, past "
+               f"{rolls.COUNT_WITHIN}s"), True,
+          f"planted: another count for 20 s after the migrate Job was done fails ({s.failed()})")
+    s = one(stood + at_another + [(30, word(30, ready))], until=32)
+    holds(only(s, f"{another}\" for 27.5s", "the roll saw no migrate Job of its own done"), True,
+          f"planted: another count said in a roll whose own migrate Job was never seen done, an earlier revision's "
+          f"done before it, fails: the word was held to nothing ({s.failed()})")
+    s = one(stood + at_another, until=10 ** 6, more=-10 ** 6 + 60, counted=20)
+    holds(only(s, "still not ready at the roll's end", "after the migrate Job was done"), True,
+          f"planted: another count to the roll's end, the migrate Job done, fails ({s.failed()})")
+    # And a turn from ready that says so is one that says why.
+    started = [(0.2, word(0.2, "not ready, nothing asked yet on this connection")), (0.9, word(0.9, ready))]
+    turn = started + [(50, word(50, another)), (66, word(66, ready))]
+
+    def turned(counted):
+        return [([*old, *upgraded()], holder)] + [
+            ([old[0], *upgraded(), migrate(7, counted is not None and look >= counted),
+              pod("instrument-new-1", ready=not 60 <= look < 70), pod("instrument-new-2")], holder)
+            for look in range(1, 73)]
+    s, _, _, _ = driven(turned(60), said={"instrument-new-1": turn, "instrument-new-2": started}, **instrument)
+    holds(s.failed() == [] and any("ready again once the record answered its count" in what for _, what in s.checked),
+          True, f"a turn to not ready that says another count, ready 6 s after the migrate Job, passes ({s.failed()})")
+    s, _, _, _ = driven(turned(None), said={"instrument-new-1": turn, "instrument-new-2": started}, **instrument)
+    holds(only(s, "turned not ready +50s", "the roll saw no migrate Job of its own done"), True,
+          f"planted: the same turn in a roll with no migrate Job seen done fails ({s.failed()})")
+
+    # A task of its standing-by that ended by itself: the word is known, its
+    # process ends with exit 0, and the restart is the fault.
+    over = [(1.6, word(1.6, "not ready, nothing asked yet on this connection")),
+            (3, stamped(3, f"ERROR meridian_member::member::standing: a standby: {ended} component=\"instrument\" "
+                           f"ended=\"verdict\"")),
+            (4.5, stamped(4.5, standing + "following the writer until its lease lapses component=\"instrument\"")),
+            (4.6, word(4.6, "not ready, nothing asked yet on this connection")), (5.5, word(5.5, ready))]
+    s = one(stood + over, before=[("instrument-new-1", [line for _, line in (stood + over)[:3]])], until=8, restarted=4)
+    holds(only(s, "no container of the runtime restarted", "instrument-new-1/instrument restarted 1 time(s), ended "
+               "with exit 0: no container restarts in this roll"), True,
+          f"planted: a standby whose verdict's task ended, its process ended and started again, fails by its restart "
+          f"alone, its word known ({s.failed()})")
+
+
 def the_words_a_standby_says_are_the_list(holds):
     """WORDS against the member's own strings: a word added, dropped or put
     differently in the product is seen here, before a cluster runs."""
@@ -640,6 +776,7 @@ def self_test(holds):
     the_words_a_standby_says_are_the_list(holds)
     the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds)
     a_watched_roll_fails_each_planted_fault(holds)
+    a_watched_roll_holds_each_new_word_to_its_rule(holds)
     a_rollback_across_the_grammar_allows_the_kept_writers_one_step_down_and_no_other_restart(holds)
     an_upgrade_holds_each_standby_ready_beside_a_published_holder(holds)
     a_roll_keeps_which_pod_went_first_and_what_each_said_last(holds)
