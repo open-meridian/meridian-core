@@ -9046,6 +9046,7 @@ impl Lake {
                     if !event.replaced_instrument_id.is_empty() && !stays.is_empty() {
                         // A reader holds what it heard; the writer keeps it,
                         // group 0's (step 3d).
+                        // INTERIM(v32): a replacement heard while database 0 does not answer is warned of here and never kept, so a key first recorded under the replaced record and restated under the one that stays goes by its new subject's hash, to another range, and reads follow no alias; ended by rows PR 1b
                         if self.keeps() {
                             if let Err(failed) =
                                 self.store
