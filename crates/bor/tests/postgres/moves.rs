@@ -598,7 +598,7 @@ fn a_move_finished_at_a_later_generation_fences_the_sources_head_before_the_targ
     // source let go in database 0 and the copy in database 1.
     let deposing = record.to_string();
     points::arm(
-        "book.switch.copied",
+        "book.switch.committed",
         &partition,
         Arc::new(move |_: &str| -> Result<(), String> {
             let url = deposing.clone();
@@ -617,7 +617,7 @@ fn a_move_finished_at_a_later_generation_fences_the_sources_head_before_the_targ
         }),
     );
     let ran = first.run(&partition, 1, &Asked::default());
-    points::disarm("book.switch.copied", &partition);
+    points::disarm("book.switch.committed", &partition);
     assert!(ran.is_err(), "its switch refused: {ran:?}");
     assert_eq!(now(&record, &partition).moving_to, Some((1, 1)));
     let (_, epoch, generation, state) = head(&urls[0], &partition);
@@ -659,7 +659,7 @@ fn a_move_finished_at_a_later_generation_fences_the_sources_head_before_the_targ
     );
     super::moved_in::opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition);
     // The straggler: the source's member reopens it under its old token.
-    let reopened = stores[0].reopen_let_go(&partition, 0, straggler);
+    let reopened = stores[0].reopen_let_go(&partition, 0, straggler, None);
     let open: Vec<usize> = (0..2)
         .filter(|d| head(&urls[*d], &partition).3 == "open")
         .collect();
@@ -1210,15 +1210,11 @@ fn deposed_across(
     by: &str,
 ) -> meridian_bor::postgres::Tip {
     use meridian_changes::moves::points;
-    let first = mover_over(
-        stores.to_vec(),
-        stores[0].groups(),
-        record,
-        mover_of(record),
-    );
+    let groups = stores[0].groups();
+    let first = mover_over(stores.to_vec(), groups, record, mover_of(record));
     let (deposing, by) = (record.to_string(), by.to_string());
     points::arm(
-        "book.switch.copied",
+        "book.switch.committed",
         partition,
         Arc::new(move |_: &str| -> Result<(), String> {
             let url = deposing.clone();
@@ -1237,7 +1233,7 @@ fn deposed_across(
         }),
     );
     let ran = first.run(partition, 1, &Asked::default());
-    points::disarm("book.switch.copied", partition);
+    points::disarm("book.switch.committed", partition);
     assert!(ran.is_err(), "its switch refused: {ran:?}");
     assert_eq!(now(record, partition).moving_to, Some((1, 1)));
     let source = stores[0].tip(partition).unwrap().expect("a head");
@@ -1354,6 +1350,7 @@ fn a_move_between_databases_undone_at_a_later_generation_fences_the_copy_before_
         1,
         &source.head_digest,
         Some(straggler),
+        None,
     );
     assert_eq!(
         open_in(&urls, &partition),

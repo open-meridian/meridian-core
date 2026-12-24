@@ -5,6 +5,8 @@
 
 use super::*;
 
+#[path = "closes/as_read.rs"]
+mod as_read;
 #[path = "closes/forgets.rs"]
 mod forgets;
 #[path = "closes/lower.rs"]
@@ -713,7 +715,9 @@ fn a_source_that_let_its_accounts_go_is_not_copied_from() {
     let moved = moved_across("bor_close_forgotten", 2);
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    moved.stores[0]
+        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .unwrap();
     let source = moved.stores[0].tip(&moved.partition).unwrap().expect("one");
     assert_eq!((source.head, source.let_go), (moved.closed, true));
     moved.accounts_lost();
@@ -819,10 +823,12 @@ fn a_head_whose_accounts_were_let_go_is_not_reopened_and_says_so() {
     let moved = moved_across("bor_close_reopen_gone", 2);
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    moved.stores[0]
+        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .unwrap();
     let token = now(&moved.record, &moved.partition).token;
     let words = moved.stores[0]
-        .reopen_let_go(&moved.partition, 0, token)
+        .reopen_let_go(&moved.partition, 0, token, None)
         .expect_err("reopened without its accounts")
         .to_string();
     assert!(words.contains("accounts were let go"), "{words}");
@@ -902,7 +908,9 @@ fn a_partition_closed_at_0_holds_accounts_and_is_not_copied_from_without_them() 
     );
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    moved.stores[0].forget_partition(&moved.partition).unwrap();
+    moved.stores[0]
+        .forget_partition(&moved.partition, None, &|_| Ok(true))
+        .unwrap();
     // The whole copy lost, its head with it.
     let mut client = losing(&moved.urls[1]);
     for table in ["book_account", "book_partition_head"] {
@@ -984,7 +992,9 @@ fn a_move_is_not_finished_to_a_copy_whose_accounts_were_let_go() {
     points::disarm("book.switch.copied", &partition);
     assert!(ran.is_err(), "its switch refused: {ran:?}");
     assert_eq!(now(&record, &partition).moving_to, Some((1, 1)));
-    stores[1].forget_partition(&partition).unwrap();
+    stores[1]
+        .forget_partition(&partition, None, &|_| Ok(true))
+        .unwrap();
     let ended = mover_over(
         stores.clone(),
         stores[0].groups(),

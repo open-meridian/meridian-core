@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use meridian_changes::as_read::AsRead;
 use meridian_changes::groups::Groups;
 use meridian_changes::transaction;
 use postgres::{GenericClient, Row, Transaction};
@@ -45,6 +46,7 @@ use crate::store::{
 };
 
 mod conservation;
+mod heads;
 mod look;
 mod placing;
 mod seed;
@@ -2504,7 +2506,10 @@ impl PostgresStore {
         let tried = match self.try_batch(partition, batch, decider) {
             // Moved into this writer's group and not opened yet: opened
             // here from the record, then the batch again (M2 4.2 step 5).
-            Err(Unbatched::Opens(row)) => match self.open_moved_in(partition, &row) {
+            Err(Unbatched::Opens(row)) => match self
+                .writers_reading(partition, &row)
+                .and_then(|read| self.open_moved_in(partition, &row, read.as_ref()))
+            {
                 Ok(_) => self.try_batch(partition, batch, decider),
                 Err(failed) => Err(Unbatched::Whole(failed)),
             },
@@ -5449,9 +5454,10 @@ pub struct Switching<'a> {
     /// The record's switch, asked with the sequence the source closed at:
     /// the item's new token, or why not.
     pub switch: &'a dyn Fn(u64) -> std::result::Result<meridian_changes::token::Token, String>,
-    /// The sequence the partition's last move closed at: a source that
-    /// holds less is not let go ([`Switched::Short`]).
-    pub closed: Option<u64>,
+    /// The partition's row in the record and the mover's seat, as the mover
+    /// read them. A source that holds less than the row's close is not let
+    /// go ([`Switched::Short`]).
+    pub read: &'a AsRead,
 }
 
 /// How a move's switch ended (step 3d; section 6.8).
@@ -5875,7 +5881,9 @@ impl PostgresStore {
         let left = |began: std::time::Instant| bound.saturating_sub(began.elapsed());
         let same = std::ptr::eq(self, to);
         let short = |closing: u64| {
-            switching.is_some_and(|switching| switching.closed.is_some_and(|c| closing < c))
+            switching
+                .and_then(|switching| switching.read.row().closed_sequence)
+                .is_some_and(|closed| closing < closed)
         };
         let mut conn = self.conn()?;
         let timed_out = |failed: &postgres::Error| {
@@ -5940,14 +5948,10 @@ impl PostgresStore {
                             at_ns: meridian_changes::now_ns(),
                         }));
                     }
-                    if switching.is_some() {
+                    if let Some(switching) = switching {
                         // Through the record: let go at N here first (4.2
                         // step 2); the switch and the open follow it.
-                        tx.execute(
-                            "UPDATE book_partition_head SET state = 'let-go' WHERE partition = $1",
-                            &[&partition],
-                        )
-                        .map_err(unavailable)?;
+                        self.let_go_as_read(tx, partition, closing, None, switching.read)?;
                         return Ok(Ending::LetGoHere {
                             closing,
                             head_digest: source.head_digest,
@@ -6162,10 +6166,14 @@ impl PostgresStore {
                         // database holds everything before it, a write that
                         // finds it waits, and the open goes by it (M2 4.2
                         // steps 3 and 5).
-                        let bounded = left(began).as_millis().max(1).to_string();
-                        warm.execute("SELECT set_config('lock_timeout', $1, true)", &[&bounded])
-                            .map_err(unavailable)?;
-                        to.point_to(warm, partition, target, closing, &source.head_digest)?;
+                        let read = switching.map(|switching| switching.read);
+                        to.point_to(
+                            warm,
+                            partition,
+                            target,
+                            (closing, &source.head_digest),
+                            read,
+                        )?;
                     }
                     Ok(Ok((source, part, stale, placed)))
                 })?;
@@ -6189,16 +6197,11 @@ impl PostgresStore {
                 if left(began).is_zero() {
                     return Ok(Ending::Answered(Switched::TimedOut));
                 }
-                if switching.is_some() {
+                if let Some(switching) = switching {
                     // Through the record (4.2 steps 2, 4, 5): the source let
                     // go at N; the record's switch, and only then the
                     // target's open.
-                    tx.execute(
-                        "UPDATE book_partition_head SET writer_group = $2, state = 'let-go'
-                          WHERE partition = $1",
-                        &[&partition, &(target as i32)],
-                    )
-                    .map_err(unavailable)?;
+                    self.let_go_as_read(tx, partition, closing, Some(target), switching.read)?;
                     return Ok(Ending::Away {
                         closing,
                         epoch: 0,
@@ -6271,8 +6274,15 @@ impl PostgresStore {
                             epoch: token.epoch,
                         });
                     }
-                    let epoch =
-                        self.open_under(partition, closing, target, &head_digest, Some(token))?;
+                    let read = switch.read.switched(token, closing);
+                    let epoch = self.open_under(
+                        partition,
+                        closing,
+                        target,
+                        &head_digest,
+                        Some(token),
+                        Some(&read),
+                    )?;
                     self.serve([partition]);
                     Ok(Switched::Moved { closing, epoch })
                 }
@@ -6354,7 +6364,11 @@ impl PostgresStore {
                         to.serve([partition]);
                         return Ok(Switched::Moved { closing, epoch });
                     }
-                    match to.open_under(partition, closing, target, &head_digest, token) {
+                    let read = switching
+                        .zip(token)
+                        .map(|(switching, token)| switching.read.switched(token, closing));
+                    let read = read.as_ref();
+                    match to.open_under(partition, closing, target, &head_digest, token, read) {
                         Ok(epoch) => {
                             self.serve([partition]);
                             to.serve([partition]);
@@ -6386,7 +6400,9 @@ impl PostgresStore {
         if let Err(failed) = tx.execute(
             "SELECT pg_advisory_xact_lock($1)
                FROM (SELECT set_config('lock_timeout', $2, true),
-                            set_config('statement_timeout', $2, true)) AS bounded",
+                            set_config('statement_timeout', $2, true),
+                            set_config('idle_in_transaction_session_timeout', $2, true))
+                         AS bounded",
             &[&partition_lock(partition), &bounded],
         ) {
             return if timed_out(&failed) {
@@ -6397,14 +6413,16 @@ impl PostgresStore {
         }
         times.waited = asked.elapsed();
         *locked = Some(std::time::Instant::now());
-        let source = tip_of(tx, partition)?.ok_or_else(|| {
-            StoreError::Unavailable(format!("the book has no partition {partition}"))
-        })?;
+        // The head locked, then read: an open or a reopen takes its lock
+        // alone.
         tx.execute(
             "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
             &[&partition],
         )
         .map_err(unavailable)?;
+        let source = tip_of(tx, partition)?.ok_or_else(|| {
+            StoreError::Unavailable(format!("the book has no partition {partition}"))
+        })?;
         Ok(Some(source))
     }
 
@@ -6473,9 +6491,12 @@ impl PostgresStore {
         tx: &mut Transaction<'_>,
         partition: &str,
         group: u32,
-        closing: u64,
-        digest: &[u8],
+        (closing, digest): (u64, &[u8]),
+        read: Option<&AsRead>,
     ) -> Result<()> {
+        if let Some(held) = self.lock_as_read(tx, partition, read, None)? {
+            self.not_served_since(partition, &held, read)?;
+        }
         let pointed = tx
             .execute(
                 "INSERT INTO book_partition_head (partition, sequence, epoch, origin, writer_group,
@@ -6514,7 +6535,7 @@ impl PostgresStore {
     /// fails as any open that fails: the caller's move fails, or lets the
     /// partition go for the sweep to open.
     pub fn open_at(&self, partition: &str, closing: u64, group: u32, digest: &[u8]) -> Result<u64> {
-        self.open_under(partition, closing, group, digest, None)
+        self.open_under(partition, closing, group, digest, None, None)
     }
 
     /// [`Self::open_at`], under `token` where the record's switch answered
@@ -6529,7 +6550,9 @@ impl PostgresStore {
     /// ([`Self::forget_partition`]) is not opened. Any other, or none, and
     /// the partition is held unserved, naming both sequences (4.2 step 5).
     /// A head open below the token exactly at `closing`, its let-go alone
-    /// lost in a failover, is opened as one let go is.
+    /// lost in a failover, is opened as one let go is. `read` is what the
+    /// open goes by, asked of the record again under the head's lock: a later
+    /// move that let the head go at the same close leaves it reading the same.
     pub fn open_under(
         &self,
         partition: &str,
@@ -6537,7 +6560,10 @@ impl PostgresStore {
         group: u32,
         digest: &[u8],
         token: Option<meridian_changes::token::Token>,
+        read: Option<&AsRead>,
     ) -> Result<u64> {
+        meridian_changes::moves::points::reached("book.open.asked", partition)
+            .map_err(StoreError::Unavailable)?;
         let mut conn = self.conn()?;
         let mut short = None;
         let opened = transaction::write(&mut conn, unavailable, |tx| {
@@ -6560,6 +6586,7 @@ impl PostgresStore {
             let epoch = token.epoch;
             meridian_changes::moves::points::reached("book.open.epoch", partition)
                 .map_err(StoreError::Unavailable)?;
+            self.lock_as_read(tx, partition, read, compared.then_some(token))?;
             // A head this database had none of is made only at or above
             // the greatest generation of its heads, compared in the
             // statement that makes it (M2 3.3; DL 2026-12-18 N1): a mover
@@ -6736,6 +6763,7 @@ impl PostgresStore {
         partition: &str,
         group: u32,
         token: meridian_changes::token::Token,
+        read: Option<&AsRead>,
     ) -> Result<u64> {
         let tip = self.tip(partition)?.ok_or_else(|| {
             StoreError::Unavailable(format!(
@@ -6749,7 +6777,7 @@ impl PostgresStore {
                 self.database_number()
             )));
         }
-        if tip.head_digest == placing::ACCOUNTS_LET_GO {
+        if heads::accounts_not_whole(&tip.head_digest) {
             return Err(StoreError::Unavailable(format!(
                 "{partition}'s accounts were let go in book database {}, its head let go there at \
                  sequence {}, once it was open in another: not reopened without them",
@@ -6788,6 +6816,7 @@ impl PostgresStore {
         }
         let mut conn = self.conn()?;
         let epoch = transaction::write(&mut conn, unavailable, |tx| {
+            self.lock_as_read(tx, partition, read, Some(token))?;
             let reopened = tx
                 .execute(
                     "UPDATE book_partition_head
@@ -6842,23 +6871,20 @@ impl PostgresStore {
     /// the item is named, and the opener does not open. None where nothing
     /// was fenced: no head here, one at that generation or above, or an
     /// open head naming another group, which is not the move's.
-    pub fn fence_head(&self, partition: &str, generation: u32, named: u32) -> Result<Option<bool>> {
+    pub fn fence_head(
+        &self,
+        partition: &str,
+        generation: u32,
+        named: u32,
+        read: Option<&AsRead>,
+    ) -> Result<Option<bool>> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            let Some(held) = tx
-                .query_opt(
-                    "SELECT generation, state, writer_group FROM book_partition_head
-                      WHERE partition = $1 FOR UPDATE",
-                    &[&partition],
-                )
-                .map_err(unavailable)?
-            else {
+            let Some(held) = self.lock_as_read(tx, partition, read, None)? else {
                 return Ok(None);
             };
-            let open = held.get::<_, &str>(1) != meridian_changes::moves::LET_GO;
-            let below = u32::try_from(held.get::<_, i32>(0)).unwrap_or_default() < generation;
-            let the_moves = held.get::<_, Option<i32>>(2) == Some(named as i32);
-            if !below || (open && !the_moves) {
+            let open = !held.let_go;
+            if held.token.generation >= generation || (open && held.writer_group != Some(named)) {
                 return Ok(None);
             }
             tx.execute(
@@ -6953,9 +6979,9 @@ impl PostgresStore {
             .conn()?
             .query(
                 "SELECT partition, state, sequence, generation, epoch, writer_group,
-                        coalesce(last_digest = $1, false)
+                        coalesce(last_digest = ANY($1), false)
                    FROM book_partition_head",
-                &[&placing::ACCOUNTS_LET_GO],
+                &[&[placing::ACCOUNTS_LET_GO, heads::COPY_BEGUN].as_slice()],
             )
             .map_err(unavailable)?
             .iter()
@@ -6973,63 +6999,6 @@ impl PostgresStore {
                 )
             })
             .collect())
-    }
-
-    /// What this database projected of the accounts `partition` places let
-    /// go, their entries kept: the partition moved to another database,
-    /// which holds them whole (as [`Self::forget_moved_out`] for an
-    /// account). Its head let go here keeps the close it let go at and says
-    /// first, in its digest's place, that its accounts are let go
-    /// ([`placing::ACCOUNTS_LET_GO`]): it is neither copied from nor opened after,
-    /// a stop between the two included (M2 4.2 step 5). Says how many
-    /// accounts.
-    ///
-    /// Each account goes in its own transaction, under the head's lock and
-    /// only while the head is still let go and says so: a partition moved
-    /// back meanwhile keeps the rest, and one open here keeps them all.
-    pub fn forget_partition(&self, partition: &str) -> Result<usize> {
-        let accounts = self.accounts_in(partition)?;
-        let mut conn = self.conn()?;
-        let marked = conn
-            .execute(
-                "UPDATE book_partition_head SET last_digest = $2
-                  WHERE partition = $1 AND state = 'let-go'",
-                &[&partition, &placing::ACCOUNTS_LET_GO],
-            )
-            .map_err(unavailable)?;
-        if marked == 0 {
-            return Ok(0);
-        }
-        meridian_changes::moves::points::reached("book.forget.marked", partition)
-            .map_err(StoreError::Unavailable)?;
-        for (gone, account) in accounts.iter().enumerate() {
-            let still = transaction::write(&mut conn, unavailable, |tx| {
-                let still = tx
-                    .query_opt(
-                        "SELECT 1 FROM book_partition_head
-                          WHERE partition = $1 AND state = 'let-go' AND last_digest = $2
-                            FOR UPDATE",
-                        &[&partition, &placing::ACCOUNTS_LET_GO],
-                    )
-                    .map_err(unavailable)?
-                    .is_some();
-                if still {
-                    Self::forget_account(tx, account)?;
-                }
-                Ok(still)
-            })?;
-            if !still {
-                tracing::info!(
-                    partition,
-                    gone,
-                    kept = accounts.len() - gone,
-                    "a partition moved back while its accounts were let go here: the rest are kept"
-                );
-                return Ok(gone);
-            }
-            self.unplace(account);
-        }
-        Ok(accounts.len())
     }
 }
 

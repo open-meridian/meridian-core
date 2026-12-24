@@ -1137,6 +1137,7 @@ fn a_reopen_of_a_let_go_head_under_a_token_before_its_groups_take_is_refused_as_
             generation: 1,
             epoch: 44,
         },
+        None,
     );
     assert!(
         matches!(reopened, Err(meridian_bor::store::StoreError::Fenced(_))),

@@ -38,7 +38,7 @@ fn a_partition_opened_since_the_sweep_listed_it_is_not_held() {
         &partition,
         Arc::new(move |partition: &str| -> Result<(), String> {
             writer
-                .reopen_let_go(partition, row.writer_group, row.token)
+                .reopen_let_go(partition, row.writer_group, row.token, None)
                 .expect("opened by its writer");
             Ok(())
         }),

@@ -648,6 +648,7 @@ impl Mover {
     /// above it. A target's row let go elsewhere at the same head, naming
     /// another group, then names this group again, so its database never
     /// answers the range (as a lost commit's).
+    // INTERIM(v32): in the lake, a mover that lost its seat can still open or let go a range on what it read of the ownership record before, and two writers can then hold it; ended by each such act reading the record again under the range's lock, as the book's do
     // INTERIM(v32): a range, and in a narrower window a book partition, held for an open or a reopen that another mover made first can stay held until the next take; ended by a hold set from what the act answered
     fn reopen(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = self.database_named(partition, row.database)?;

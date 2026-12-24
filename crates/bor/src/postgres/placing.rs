@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use meridian_changes::as_read::{in_time, AsRead};
 use meridian_changes::assignment::{Assigned, Seated};
 use meridian_changes::seat::{silent, silent_where_cancelled};
 
@@ -437,13 +438,16 @@ impl PostgresStore {
         let Some(placing) = self.placing.get() else {
             return Ok(None);
         };
-        let mut client = (placing.open)().map_err(|failed| unlearnt(partition, silent(&failed)))?;
+        let open = Arc::clone(&placing.open);
         let item = meridian_changes::assignment::Item {
             store: "bor".into(),
             item: partition.into(),
         };
-        meridian_changes::assignment::now(&mut client, &item)
-            .map_err(|failed| unlearnt(partition, failed))
+        in_time(move || {
+            let mut client = open().map_err(|failed| silent(&failed))?;
+            meridian_changes::assignment::now(&mut client, &item)
+        })
+        .map_err(|failed| unlearnt(partition, failed))
     }
 
     /// Each open head here naming this writer's group that the take `by`
@@ -551,9 +555,12 @@ impl PostgresStore {
             writer_group: self.groups.mine(),
             writer_groups: self.groups.count(),
         };
-        let mut client = (placing.open)().map_err(|failed| unlearnt(partition, silent(&failed)))?;
-        let now = meridian_changes::seat::now(&mut client, &seat)
-            .map_err(|failed| unlearnt(partition, silent_where_cancelled(failed)))?;
+        let (open, asked) = (Arc::clone(&placing.open), seat.clone());
+        let now = in_time(move || {
+            let mut client = open().map_err(|failed| silent(&failed))?;
+            meridian_changes::seat::now(&mut client, &asked).map_err(silent_where_cancelled)
+        })
+        .map_err(|failed| unlearnt(partition, failed))?;
         if now.holder.as_deref() != Some(held.holder.as_str()) {
             return Ok(false);
         }
@@ -587,7 +594,13 @@ impl PostgresStore {
     /// database at, its copy lost, stands let go there with its entries and
     /// none of its accounts. A head open here already under the row's token is answered as it is.
     /// Anything else holds the item unserved, named. Answers the epoch.
-    pub(crate) fn open_moved_in(&self, partition: &str, row: &Assigned) -> Result<u64> {
+    /// `read` is that row and the seat it is opened by, asked again at the head.
+    pub(crate) fn open_moved_in(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        read: Option<&AsRead>,
+    ) -> Result<u64> {
         let here = self.database_number();
         let mine = self.groups.mine();
         let tip = match (self.tip(partition)?, row.closed_sequence) {
@@ -610,7 +623,14 @@ impl PostgresStore {
             // twice. Or its let-go alone lost, its head open under an older
             // token: opened only exactly at the close.
             let closing = row.closed_sequence.unwrap_or(tip.head);
-            return self.open_under(partition, closing, mine, &tip.head_digest, Some(row.token));
+            return self.open_under(
+                partition,
+                closing,
+                mine,
+                &tip.head_digest,
+                Some(row.token),
+                read,
+            );
         }
         let closing = match row.closed_sequence {
             Some(closed) => closed.max(tip.head),
@@ -648,9 +668,15 @@ impl PostgresStore {
             self.hold_one(partition, words.clone());
             return Err(StoreError::Unavailable(words));
         }
+        let epoch = self.open_under(
+            partition,
+            tip.held,
+            mine,
+            &tip.held_digest,
+            Some(row.token),
+            read,
+        )?;
         self.groups.assign(partition, Some(mine));
-        let epoch =
-            self.open_under(partition, tip.held, mine, &tip.held_digest, Some(row.token))?;
         tracing::info!(
             partition,
             group = mine,
@@ -709,6 +735,34 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// What this writer's open of `partition` goes by: `row`, as read, and
+    /// its own seat as it holds it now. None where no record is wired.
+    pub(super) fn writers_reading(
+        &self,
+        partition: &str,
+        row: &Assigned,
+    ) -> Result<Option<AsRead>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let actor = (placing.seated)()
+            .ok_or_else(|| unlearnt(partition, "this member holds no seat of its group".into()))?;
+        Ok(Some(AsRead::new(
+            Arc::clone(&placing.open),
+            meridian_changes::assignment::Item {
+                store: "bor".into(),
+                item: partition.into(),
+            },
+            row.clone(),
+            meridian_changes::seat::Seat {
+                store: "bor".into(),
+                writer_group: self.groups.mine(),
+                writer_groups: self.groups.count(),
+            },
+            actor,
+        )))
+    }
+
     /// `partition` opened by this writer from the record's row for it --
     /// the handed-on open (M2 4.2 step 5; DL 2026-12-20, ruling A) -- where
     /// the row is open naming this writer's group and this database, and
@@ -722,9 +776,8 @@ impl PostgresStore {
         if !self.mine_to_learn(partition, &row)? {
             return Ok(None);
         }
-        self.fence.learn(partition, row.token, row.database);
-        self.groups.assign(partition, Some(row.writer_group));
-        match self.open_moved_in(partition, &row) {
+        let read = self.writers_reading(partition, &row)?;
+        match self.open_moved_in(partition, &row, read.as_ref()) {
             // Refused at the head as fenced (M2 3.3, lower): a later take
             // of this writer's seat raised the head past the token just
             // learnt, between the seat's read and the open. The token
@@ -734,7 +787,13 @@ impl PostgresStore {
                 self.fence.unlearn_fenced(partition);
                 Err(StoreError::Fenced(fenced))
             }
-            opened => opened.map(Some),
+            Err(failed) => Err(failed),
+            // Learnt from what the open answered, never before it.
+            Ok(epoch) => {
+                self.fence.learn(partition, row.token, row.database);
+                self.groups.assign(partition, Some(row.writer_group));
+                Ok(Some(epoch))
+            }
         }
     }
 
@@ -754,9 +813,10 @@ impl PostgresStore {
         other: &PostgresStore,
         named: u32,
         generation: u32,
+        read: Option<&AsRead>,
     ) -> Result<()> {
         let d = other.database_number();
-        let why = match other.fence_head(partition, generation, named) {
+        let why = match other.fence_head(partition, generation, named, read) {
             Ok(None) | Ok(Some(false)) => return Ok(()),
             Ok(Some(true)) => format!(
                 "its head in book database {d} is open beside its move's, opened from a change \
@@ -778,7 +838,6 @@ impl PostgresStore {
 /// has let the partition's accounts go ([`PostgresStore::forget_partition`];
 /// M2 4.2 step 5): neither copied from nor opened. Never an entry's digest,
 /// nor an empty chain's: a partition closed at 0 can place accounts.
-// INTERIM(v32): accounts let go are deleted by a list read before, so one moved to another partition of that database meanwhile loses its rows there, a copy being made again can be marked let go, and a move back can end in a deadlock; ended by each delete checking its account's partition, and the copy taking the head first
 pub(super) const ACCOUNTS_LET_GO: &[u8] = b"accounts let go";
 
 /// The words `partition` is held unserved with where its head in `place`
@@ -792,6 +851,8 @@ pub(super) fn not_its_last_entrys(
 ) -> String {
     let why = if digest == ACCOUNTS_LET_GO {
         "its accounts were let go there once it was open in another"
+    } else if digest == heads::COPY_BEGUN {
+        "a copy begun there has not ended"
     } else {
         "its digest there is not its last entry's"
     };

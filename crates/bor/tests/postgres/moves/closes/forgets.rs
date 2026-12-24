@@ -5,6 +5,15 @@
 use super::*;
 use meridian_changes::moves::points;
 
+/// Two of one member's acts at once, at the one seat it holds.
+pub(super) fn both_by(moved: &MovedAcross, holder: &str) -> [Mover; 2] {
+    let seat = taken_by(&moved.record, holder);
+    [seat.clone(), seat].map(|seat| {
+        let groups = moved.stores[0].groups();
+        mover_over(moved.stores.clone(), groups, &moved.record, seat)
+    })
+}
+
 fn mover_by(moved: &MovedAcross, holder: &str) -> Mover {
     mover_over(
         moved.stores.clone(),
@@ -23,8 +32,7 @@ fn accounts_are_not_let_go_from_a_partition_moved_back_and_open_there() {
     let moved = moved_across("bor_forget_back", 2);
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    let sweeping = mover_by(&moved, "bor-0-sweeps");
-    let back = mover_by(&moved, "bor-0-back");
+    let [sweeping, back] = both_by(&moved, "bor-0-sweeps");
     points::arm(
         "book.forget.marked",
         &moved.partition,
@@ -57,7 +65,9 @@ fn accounts_of_an_open_partition_are_never_let_go() {
     let was = moved.accounts(1);
     assert!(was.contains(&moved.account), "{was:?}");
     assert_eq!(
-        moved.stores[1].forget_partition(&moved.partition).unwrap(),
+        moved.stores[1]
+            .forget_partition(&moved.partition, None, &|_| Ok(true))
+            .unwrap(),
         0
     );
     assert_eq!(moved.accounts(1), was, "taken from an open partition");
@@ -82,12 +92,12 @@ fn a_copy_whose_head_is_not_read_keeps_its_accounts() {
     assert!(ran.is_err(), "{ran:?}");
     let mut client = losing(&moved.urls[0]);
     client
-        .batch_execute("ALTER TABLE book_entry RENAME TO book_entry_away")
+        .batch_execute("ALTER TABLE book_partition_head RENAME TO heads_away")
         .unwrap();
     assert!(moved.stores[0].tip(&moved.partition).is_err(), "not read");
     moved.sweep("bor-0-undoes");
     client
-        .batch_execute("ALTER TABLE book_entry_away RENAME TO book_entry")
+        .batch_execute("ALTER TABLE heads_away RENAME TO book_partition_head")
         .unwrap();
     assert_eq!(now(&moved.record, &moved.partition).moving_to, None);
     assert!(
