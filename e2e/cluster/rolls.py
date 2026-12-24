@@ -26,7 +26,8 @@ leased component's roll across a grammar change"):
   it on both connections where the log reaches that far, and no more of
   them a store than the broker has servers. Any other restart is a fault;
 - a Job's pod is no member, and is held on a line of its own: every Job of
-  the roll's own revision succeeded with no restart (`jobs_as_ruled`);
+  the roll's own revision, of those the release then has, succeeded with no
+  restart (`jobs_as_ruled`);
 - a pod of the published release restarts by a named allowance alone, which
   ends with the releases that need it (rolls_published.py);
 - no member of this checkout's release takes a store's Lease once every
@@ -343,7 +344,17 @@ def replaced(roll, component=DATABASE):
                    and roll["pods"][e["who"]]["component"] == component})
 
 
-def jobs_as_ruled(roll, ours, full, published, refusing=()):
+def listed(answer):
+    """The release's Jobs as the API answers them, `{name: succeeded}`: none
+    (not an empty one) where it did not."""
+    try:
+        return {job["metadata"]["name"]: bool((job.get("status") or {}).get("succeeded"))
+                for job in json.loads(answer)["items"]}
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def jobs_as_ruled(roll, there, ours, full, published, refusing=()):
     """`(revision, succeeded, faults)`: the revision the roll's own Jobs are
     named by, those that succeeded, and why the rest are not as ruled.
 
@@ -354,6 +365,11 @@ def jobs_as_ruled(roll, ours, full, published, refusing=()):
     the roll before, is held only to not restarting. On the published image
     a restart, or a Job not done, is `published`'s to allow
     (rolls_published.py).
+
+    `there` is the release's own Jobs after the roll (`listed`), which says
+    how many there are: one of this revision that never made a pod, by a
+    quota or a refused admission, is in no look, and is a fault on any image
+    unless the API says it succeeded.
 
     Not judged: the published migrate Job where a rollback crosses a ruled
     migration (`refusing`): the schema is ahead of it as of its stores."""
@@ -372,10 +388,21 @@ def jobs_as_ruled(roll, ours, full, published, refusing=()):
             succeeded.append(pod["job"].removeprefix(f"{full}-"))
         if not wrong or (refusing and ours not in pod["images"] and pod["job"].startswith(f"{full}{MIGRATE}")):
             continue
-        said = roll["jobs"].get(who, [])
+        # Read in more than one call, so put back in the order said.
+        said = sorted(roll["jobs"].get(who, []), key=lambda line: said_at(line) or 0)
         why = published.job(who, pod["component"], said) if ours not in pod["images"] else "of the upgraded release"
         if why:
             faults.append(f"{', '.join(wrong)} ({why}; it last said: {said[-1][:300] if said else 'nothing read'})")
+    if there is None:
+        return revision, succeeded, [*faults, "the release's Jobs were not read, so one that never made a pod is not known"]
+    looked = {pod["job"] for who, pod in jobs.items() if who in made}
+    for name, done in sorted(there.items()):
+        if not revision or name in looked or not (name.startswith(f"{full}-") and name.endswith(f"-{revision}")):
+            continue
+        if done:
+            succeeded.append(name.removeprefix(f"{full}-"))
+        else:
+            faults.append(f"the Job {name} has not succeeded, and the watch saw no pod of it made")
     return revision, succeeded, faults
 
 
@@ -918,6 +945,10 @@ class Watch:
         if self.thread.is_alive():
             self.thread.join(timeout=60)
         self.look()
+        for name, pod in (self.roll["last"] or {"pods": {}})["pods"].items():
+            if pod["job"] and pod["runtime"] and not pod["done"]:
+                # Its last answer, which a read a probe ago may not have.
+                self.said(name, "--all-containers", f"--tail={BEFORE}")
         if self.roll["first"] is None:
             self.roll["first"] = self.roll["last"] = {"at": self.clock(), "pods": {}, "holders": {}}
         return self.roll
@@ -981,6 +1012,17 @@ class Rolls:
         return seats_passed(now["holders"], now["pods"], [c for c in self.leased if c not in but], self.ours,
                             self.full)
 
+    def jobs(self):
+        """The release's Jobs now (`listed`), asked for once a second for
+        FIRST_LOOK_WITHIN until the cluster answers."""
+        began = self.clock()
+        while True:
+            there = listed(self.watch.asked("get", "jobs", "-l", f"app.kubernetes.io/instance={self.release}",
+                                            "-o", "json"))
+            if there is not None or self.clock() - began >= FIRST_LOOK_WITHIN:
+                return there
+            self.wait(1)
+
     def keep_restarts(self, roll, what):
         """Each restarted container of the runtime's last lines, and those
         of each pod that held its store's Lease in the roll -- as read while
@@ -1021,7 +1063,7 @@ class Rolls:
         NATS's one-way step)."""
         roll = self.watch.stop()
         self.keep_restarts(roll, what)
-        self.watch = None
+        there, self.watch = self.jobs(), None
         for line in told(roll):
             self.say(f"    | {what}, watched: {line}")
         for component, pod in sorted(self.kept.items()):
@@ -1039,7 +1081,8 @@ class Rolls:
                    f"\"{REFUSED_BY_THE_BROKER}\" after the watch saw it hold its Lease: {len(allowed)} step-down(s) "
                    f"({'; '.join(allowed) or 'none stepped down'})"
                    if across else "") + (f"; not as ruled: {'; '.join(faults)}" if faults else ""))
-        revision, succeeded, failed = jobs_as_ruled(roll, self.ours, self.full, published, refusing=but)
+        revision, succeeded, failed = jobs_as_ruled(roll, there, self.ours, self.full, published,
+                                                    refusing=but)
         s.check(not failed, f"{what}: every Job of this roll's revision {revision or '(not known)'} succeeded with no "
                 f"restart ({', '.join(succeeded) or 'none'})" + (f"; not as ruled: {'; '.join(failed)}" if failed else ""))
         for line in published.allowed:

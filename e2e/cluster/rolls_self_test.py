@@ -322,16 +322,19 @@ class Checks:
 
 
 def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unanswered=0, published="", kept=None,
-           **how):
+           podless=(), jobs_read=True, **how):
     """`Rolls` driven over `looks` as e2e/failover/run.py drives it, a look
     a second: `(checks, asked, printed, seats)`. `said` is each pod's log,
     `(at, line)` in order, read as far as the look's time; `before` what a
     restarted container said; the first `unanswered` reads of the pods are
-    not answered. Where no look has a Job's pod, the roll's migrate Job is
-    there and done from the second on; `published` is the chart the run came
-    from, and `kept` where the restarted containers' logs go."""
+    not answered. Where no look has a Job's pod, each of the chart's Jobs is
+    there and done from the second on. The release's Jobs are those its pods
+    name, and `podless`, `(name, succeeded)` each; `jobs_read` false and they
+    are not answered. `published` is the chart the run came from, and `kept`
+    where the restarted containers' logs go."""
     if not any("job-name" in p["metadata"]["labels"] for pods, _ in looks for p in pods):
-        looks = looks[:1] + [([*pods, job_pod("migrate-7")], holders) for pods, holders in looks[1:]]
+        jobs = [job_pod(f"{name}-7") for name in ("migrate", "first-run", "settings-key", "dashboard-key")]
+        looks = looks[:1] + [([*pods, *jobs], holders) for pods, holders in looks[1:]]
     now, asked, printed, s = {"at": 0, "waited": 0, "reads": 0}, [], [], Checks()
 
     def kubectl(args, **_):
@@ -344,6 +347,14 @@ def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unan
             if now["reads"] <= unanswered:
                 return SimpleNamespace(returncode=1, stdout="")
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": pods}))
+        if "jobs" in args:
+            succeeded = {f"{FULL}-{name}": done for name, done in podless}
+            for each in (p for p in pods if "job-name" in p["metadata"]["labels"]):
+                name = each["metadata"]["labels"]["job-name"]
+                succeeded[name] = succeeded.get(name, False) or each["status"]["phase"] == "Succeeded"
+            return SimpleNamespace(returncode=0 if jobs_read else 1, stdout=json.dumps({"items": [
+                {"metadata": {"name": name}, "status": {"succeeded": 1} if done else {}}
+                for name, done in succeeded.items()]}))
         if "leases" in args:
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": [
                 {"metadata": {"name": f"{FULL}-{component}"}, "spec": {"holderIdentity": held and f"{held}_17"}}
@@ -881,7 +892,7 @@ def a_roll_holds_its_jobs_to_succeeding_on_a_line_of_their_own(holds):
     holds(s.failed() == [] and any("revision 5" in what and "first-run-5" in what and "migrate-5" in what
                                    for _, what in s.checked), True,
           f"Jobs: a roll whose every Job succeeded passes, each named with the revision ({s.checked})")
-    refused = "ERROR meridian_first_run: the first-run job stopped failed=GET /api/v1/x -> 403 Forbidden: cannot get"
+    refused = "ERROR meridian_first_run: the first-run job stopped failed=GET /api/v1/x -> 403: {\"kind\":\"Status\"}"
     again = job_pod("first-run-5", done=False, restarts=1, ended=1)
     s = rolled([migrate, again], before=[(f"{FULL}-first-run-5-x7k2p", [refused])])
     holds(named(s, "first-run-5-x7k2p/first-run restarted 1 time(s)", "has not succeeded", "-> 403"), True,
@@ -896,6 +907,17 @@ def a_roll_holds_its_jobs_to_succeeding_on_a_line_of_their_own(holds):
     holds(named(s, "migrate-5-aaaaa has not succeeded"), True, f"Jobs, planted: one that succeeded at its second pod fails ({s.failed()})")
     s = rolled([running], [job_pod("first-run-5")])
     holds(named(s, "saw no migrate Job made"), True, f"Jobs, planted: a roll whose migrate Job was never seen fails ({s.failed()})")
+    # The release's own Jobs say which there are: one that never made a pod
+    # is in no look of the pods.
+    s = rolled([migrate], podless=[("first-run-5", False)])
+    holds(named(s, "first-run-5 has not succeeded", "no pod"), True,
+          f"Jobs, planted: one of this revision that never made a pod fails ({s.failed()})")
+    s = rolled([migrate], podless=[("first-run-4", False), ("backup-29432105", False), ("first-run-5", True)])
+    holds(s.failed() == [] and any("first-run-5" in what for _, what in s.checked), True,
+          f"Jobs: another revision's, or a CronJob's, is not this roll's; one that succeeded with no pod seen is "
+          f"({s.failed()})")
+    s = rolled([migrate], jobs_read=False)
+    holds(named(s, "Jobs were not read"), True, f"Jobs, planted: a release whose Jobs were not read fails ({s.failed()})")
     # Another revision's, there from the roll before: its restart is a fault
     # of its own, and its state is not this roll's.
     left = job_pod("first-run-2", done=False)
@@ -957,6 +979,25 @@ def the_published_releases_restarts_are_allowed_by_name_and_no_others(holds):
         holds(s.failed() == [] and any("allowed" in note and line in note and last in note for note in s.noted), True,
               f"published: a writer of it {what}, a database pod replaced, is allowed and printed with its line "
               f"({s.failed()} {s.noted})")
+    ended = "INFO async_nats: event: closed"
+    detail = ["ERROR meridian_bor: the book is unavailable: db error: FATAL: the database system is not accepting "
+              "connections", "DETAIL: Hot standby mode is disabled. [sqlstate 57P03]", ""]
+    for what, said in (("a line of no error after it", [lease, cut, ended]),
+                       ("the database's own detail on lines of their own", [lease, *detail]),
+                       ("an earlier error of another cause", [lease, "ERROR meridian_bor: another cause", cut])):
+        s = rolled(said=said)
+        holds(s.failed() == [], True, f"published: a writer cut off, {what}, is allowed ({s.failed()})")
+    # The proof is the error it ended on: one it recovered from proves nothing.
+    another, pool = "ERROR meridian_bor: another cause", "ERROR r2d2: error connecting to server"
+    for what, said, code in (("cut off, then ended on another cause", [lease, cut, another], 1),
+                             ("a connection refused, then another cause", [lease, pool, another], 1),
+                             ("another cause, then a connection refused", [lease, another, pool], 1),
+                             ("cut off, then a panic", [lease, cut, "thread 'main' panicked at src/main.rs:1:1:"], 1),
+                             ("cut off, then an error with no level", [lease, cut, "Error: another cause"], 1),
+                             ("fenced, then another cause", [seat, fenced, CAUSE], 75),
+                             ("fenced before its own seat", [fenced, seat], 75)):
+        s = rolled(said=said, ended=code)
+        holds(red(s, "-old-1"), True, f"published, planted: {what} fails ({s.failed()})")
     major, minor, build = last.split(".")
     for version in (f"{major}.{minor}.{int(build) + 1}", f"{major}.{int(minor) + 1}.0"):
         s = rolled(version=version)
@@ -984,8 +1025,10 @@ def the_published_releases_restarts_are_allowed_by_name_and_no_others(holds):
         holds(red(s, "-old-1"), True, f"published, planted: a restart {what} fails ({s.failed()})")
 
     # The published chart's Job pods, refused their rights after a rollback.
-    refused = ("Error: GET /api/v1/namespaces/default/secrets/d -> 403 Forbidden: secrets is forbidden: cannot get "
-               "resource secrets")
+    # Its words are its code's (crates/first-run/src/cluster.rs and
+    # crates/first-run-bin at eece34f2): the run's log kept none.
+    refused = ('ERROR meridian_first_run: the first-run job stopped failed=GET /api/v1/namespaces/default/secrets/d -> '
+               '403: {"kind":"Status","status":"Failure","reason":"Forbidden","code":403}')
     w = [pod("bor-old-1", THEIRS), *upgraded()]
 
     def jobs(version=last, image=THEIRS, said=refused, job="first-run-2", previous=()):
@@ -993,7 +1036,8 @@ def the_published_releases_restarts_are_allowed_by_name_and_no_others(holds):
         looks = [(w, {"bor": "bor-old-1"})] + [
             ([*w, job_pod("migrate-2", image=THEIRS), job_pod(job, done=False, image=image, restarts=n, ended=1)],
              {"bor": "bor-old-1"}) for n in (1, 2)]
-        return driven(looks, said={name: [(0, said)]} if said else {}, before=[(name, previous)] if previous else (),
+        lines = [(0, line) for line in ([said] if isinstance(said, str) else said) if line]
+        return driven(looks, said={name: lines}, before=[(name, previous)] if previous else (),
                       published=version, upgrade=True)[0]
     unread = "unable to retrieve container logs for containerd://a24a8af8165f"
     s = jobs(previous=[unread])
@@ -1002,6 +1046,9 @@ def the_published_releases_restarts_are_allowed_by_name_and_no_others(holds):
           f"({s.failed()} {s.noted})")
     for what, how in (("a newer version", {"version": f"{major}.{minor}.{int(build) + 1}"}),
                       ("this checkout's image", {"image": OURS}), ("no 403 said", {"said": "ERROR: another cause"}),
+                      ("a 403 before another cause", {"said": [refused, refused.replace("403", "500")]}),
+                      ("a 403 said after another cause", {"said": [stamped(3, refused.replace("403", "500")),
+                                                                   stamped(1, refused)]}),
                       ("no log read", {"said": "", "previous": [unread]}), ("the migrate Job", {"job": "migrate-2"})):
         s = jobs(**how)
         holds(len(s.failed()) == 1 and "every Job of this roll's revision" in s.failed()[0], True,
