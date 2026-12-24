@@ -259,7 +259,7 @@ impl Mover {
             if row.writer_group == self.groups.mine() && whole_over(row, here, &tip, &held) {
                 return Ok(Owed::Switched);
             }
-            return self.back_open(partition, row, here, there, &held);
+            return self.back_open(partition, row, (here, &tip), there, &held);
         }
         // Not known to hold what its last move copied: what an earlier
         // stay left there at the same close, the copy lost.
@@ -280,22 +280,27 @@ impl Mover {
     }
 
     /// What `partition`, let go in database `here`, which its open `row`
-    /// names, and open in `there`, is owed: its last move finished from its
-    /// source, or a hold.
+    /// names, as `tip`, and open in `there`, is owed: its last move finished
+    /// from its source, or a hold. Two heads that differ at the close are
+    /// held on that alone: copied and compared entry by entry, they would be
+    /// so again at every sweep, its moves waiting.
     fn back_open(
         &self,
         partition: &str,
         row: &Assigned,
-        here: usize,
+        (here, tip): (usize, &Tip),
         there: usize,
         held: &[Option<Held>],
     ) -> Result<Owed> {
         Ok(match back_open::source_of(row, here, held) {
             Ok(source) => {
-                let named = self.stores[source]
-                    .tip(partition)?
-                    .and_then(|tip| tip.writer_group);
-                Owed::Finished(source, named.unwrap_or(row.writer_group))
+                let from = self.stores[source].tip(partition)?.unwrap_or_default();
+                if from.head == tip.head && from.head_digest != tip.head_digest {
+                    let why = differ_at(tip.head);
+                    let words = open_in_both(partition, here, &[source], Some(&why));
+                    return Ok(Owed::Held(words, vec![source]));
+                }
+                Owed::Finished(source, from.writer_group.unwrap_or(row.writer_group))
             }
             Err(why) => {
                 let open = |held: &Option<Held>| {
@@ -611,7 +616,7 @@ impl Mover {
                 if owed == back_open::Owed::Finish
                     && aborted.cause == MoveAbortCause::Digest as i32 =>
             {
-                let why = format!("the two differ at its last move's close {closed}");
+                let why = differ_at(closed);
                 let words = open_in_both(partition, here, &[there], Some(&why));
                 source.hold_owed(partition, words.clone(), true);
                 to.hold_owed(partition, words.clone(), true);
@@ -783,6 +788,12 @@ fn further_on(
 /// The first database other than `here` that is `open`.
 fn opened_in(open: &[bool], here: usize) -> Option<usize> {
     (0..open.len()).find(|d| *d != here && open[*d])
+}
+
+/// Why a move closed at `closed` is not finished from a source that differs
+/// from its copy there.
+fn differ_at(closed: u64) -> String {
+    format!("the two differ at its last move's close {closed}")
 }
 
 /// The words `partition` is held unserved with where the record names

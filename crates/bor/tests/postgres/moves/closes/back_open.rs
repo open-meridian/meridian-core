@@ -373,12 +373,29 @@ fn a_move_within_one_database_waits_for_no_other() {
     assert_eq!(state, "open");
 }
 
-/// 6: the two hold other entries at the same close.
+/// 6: the two hold other entries at the same close: held on their heads
+/// alone, nothing copied to compare them again at each sweep.
 #[test]
 fn not_finished_where_the_two_differ_at_the_close() {
     let moved = beside(moved_across("bor_beside_6", 3));
     moved.set(0, "last_digest = '\\x00'");
+    let copies = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let copied = Arc::clone(&copies);
+    points::arm(
+        "book.copy.accounts",
+        &moved.partition,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            copied.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }),
+    );
     moved.stays_held("the two differ at its last move's close");
+    points::disarm("book.copy.accounts", &moved.partition);
+    assert_eq!(
+        copies.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "copied"
+    );
 }
 
 /// 7: let go past the close in a third database: written there by a move
