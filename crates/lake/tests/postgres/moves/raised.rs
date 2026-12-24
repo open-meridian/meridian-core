@@ -8,12 +8,13 @@ use super::*;
 
 thread_local! {
     /// The lake databases this test made, each by its number in its lake.
-    static MADE: RefCell<Vec<(u32, Scratch)>> = const { RefCell::new(Vec::new()) };
+    /// Their addresses alone: a database is dropped with its test's own.
+    static MADE: RefCell<Vec<(u32, String)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `url`, made as database `database` of this test's lake.
 pub(in super::super) fn made(database: usize, url: Scratch) -> Scratch {
-    MADE.with_borrow_mut(|made| made.push((database as u32, url.clone())));
+    MADE.with_borrow_mut(|made| made.push((database as u32, url.to_string())));
     url
 }
 
@@ -28,7 +29,10 @@ pub(super) fn raised(record: &str, taker: Option<u32>) {
     let listed = assignment::list(&mut client, "lake", None).unwrap();
     MADE.with_borrow(|made| {
         for (database, url) in made {
-            let mut lake = postgres::Client::connect(url, postgres::NoTls).unwrap();
+            // One dropped since has no head.
+            let Ok(mut lake) = postgres::Client::connect(url, postgres::NoTls) else {
+                continue;
+            };
             lake.batch_execute("SET session_replication_role = replica")
                 .unwrap();
             for held in &listed.items {
