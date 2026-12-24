@@ -197,20 +197,24 @@ impl Seats {
         }
     }
 
-    /// Whether this member's writer-group count is not the record's for its
-    /// store (`ownership_seat_now`; the coordinator's ruling, 2026-12-13): a
-    /// standby whose count is not the record's leaves a free lease to one
+    /// What the record answers of its store's writer-group count, to this
+    /// member's (`ownership_seat_now`; the coordinator's ruling, 2026-12-13):
+    /// a standby whose count is not the record's leaves a free lease to one
     /// at the record's count ([`crate::member::Member::deferring_to_newer`]),
     /// since its own take would be refused ("not the owner") and it would
     /// hold the lease taking nothing. A store the record holds no count for
-    /// yet -- its migrate has not seeded it -- is not this member's count
-    /// either. Blocking: the record is read, and only read: no look, so a
-    /// standby raises nothing before it holds the lease.
-    pub fn newer(&self) -> Result<bool, String> {
+    /// yet -- its migrate has not seeded it -- answers none, which is not
+    /// another count ([`crate::member::Count`]). Blocking: the record is
+    /// read, and only read: no look, so a standby raises nothing before it
+    /// holds the lease.
+    pub fn newer(&self) -> Result<crate::member::Count, String> {
         let mut client = (self.open)()?;
         let now = meridian_changes::seat::now(&mut client, &self.seat)
             .map_err(|failed| named(&mut client, &self.seat.store, failed))?;
-        Ok(now.writer_groups != Some(self.seat.writer_groups))
+        Ok(crate::member::Count::of(
+            now.writer_groups,
+            self.seat.writer_groups,
+        ))
     }
 
     /// Take it again for `holder`, its holder now (4.6). Blocking.

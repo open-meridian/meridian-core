@@ -18,6 +18,7 @@ use meridian_member::floor::{
     raise_for_new_timeline, ControlRecord, Floor, Floors, Look, Raised, Reconnecting, IN_RECOVERY,
 };
 use meridian_member::lease::Wrote;
+use meridian_member::member::Count;
 use meridian_member::record::Seats;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -200,39 +201,40 @@ fn seeded(url: &str, store: &str, writer_groups: u32) {
 /// look, there or not when the new members came (the old hole 1), whichever
 /// group's member is at the raised count (hole 3); after a lowering, the
 /// member at the higher count defers. A store the record has no count for
-/// yet is no member's count.
+/// yet answers none, which is not another count (DL 2026-12-24, "PR 254:
+/// what the third review found, ruled", 1).
 #[test]
 fn a_member_at_a_count_not_the_records_defers_and_one_at_it_does_not() {
     let url = record_at("newer");
     let (one, two) = (seats_at(&url, "bor", 0, 1), seats_at(&url, "bor", 0, 2));
     let group_one = seats_at(&url, "bor", 1, 2);
-    assert_eq!(one.newer(), Ok(true), "no count seeded yet");
+    assert_eq!(one.newer(), Ok(Count::NoneYet), "no count seeded yet");
     seeded(&url, "bor", 1);
-    assert_eq!(one.newer(), Ok(false), "at the record's count");
+    assert_eq!(one.newer(), Ok(Count::Own), "at the record's count");
     assert_eq!(
         two.newer(),
-        Ok(true),
+        Ok(Count::Another),
         "at a count the record has not got to"
     );
     // The raise.
     seeded(&url, "bor", 2);
     assert_eq!(
         one.newer(),
-        Ok(true),
+        Ok(Count::Another),
         "a member at the count before the raise took a free lease from one at the record's"
     );
-    assert_eq!(two.newer(), Ok(false));
-    assert_eq!(group_one.newer(), Ok(false));
-    // Another store's count is not this one's.
-    assert_eq!(seats_at(&url, "lake", 0, 1).newer(), Ok(true));
+    assert_eq!(two.newer(), Ok(Count::Own));
+    assert_eq!(group_one.newer(), Ok(Count::Own));
+    // Another store's count is not this one's: it has none yet.
+    assert_eq!(seats_at(&url, "lake", 0, 1).newer(), Ok(Count::NoneYet));
     // The lowering: the rows read alike, the record does not.
     seeded(&url, "bor", 1);
     assert_eq!(
         two.newer(),
-        Ok(true),
+        Ok(Count::Another),
         "after a lowering, the higher count defers"
     );
-    assert_eq!(one.newer(), Ok(false));
+    assert_eq!(one.newer(), Ok(Count::Own));
 }
 
 /// ... and a read of the record that fails is an error, never "not newer":

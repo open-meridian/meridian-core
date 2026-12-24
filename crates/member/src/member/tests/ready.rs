@@ -258,8 +258,9 @@ async fn a_standby_whose_tail_is_refused_makes_its_connection_again_and_takes_th
             .finish(),
     );
     let (broker, bus) = a_broker("ready-tail-refused");
-    // Its server refuses its tail's subscription; the next holds it.
-    broker.subscriptions.store(1, Ordering::SeqCst);
+    // Its server refuses its tail's subscription, and no other of its
+    // own; the next holds it.
+    broker.tails.store(1, Ordering::SeqCst);
     broker.next.lock().unwrap().push_back((0, false));
     let api = Unreliable::default();
     let seen = Arc::new(Asked::asking(&bus, "book"));
@@ -302,10 +303,72 @@ async fn a_standby_whose_tail_is_refused_makes_its_connection_again_and_takes_th
     );
 }
 
+/// The review of b925dfdd..19d5d6f6, finding 7 (DL 2026-12-24, "what the
+/// third review found, ruled", 3): a tail's refusal counted late is read
+/// from the bus's own count at each verdict. A standby ready beside its
+/// writer, the broker having answered that it holds its tail; its server's
+/// refusal of that subscription is counted only then (the client's event
+/// read after the 50 ms the tail's check gives it). Within a turn it is
+/// not ready, saying the tail is refused; it takes no Lease its writer
+/// gives up, and makes its connection again after a lease duration.
+/// Before, a tail once read "held" was never asked of again on that
+/// connection: ready, it took the Lease on a tail it does not hear.
+#[tokio::test(start_paused = true)]
+async fn a_tails_refusal_counted_after_the_broker_said_held_is_read_at_the_next_verdict() {
+    let (broker, bus) = a_broker("ready-tail-refused-late");
+    broker.next.lock().unwrap().push_back((0, false));
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    tokio::time::sleep(3 * SECOND).await;
+    assert!(ready(), "ready beside its writer, its tail held");
+    // Counted now, on the connection it has.
+    broker.tails.store(1, Ordering::SeqCst);
+    tokio::time::sleep(SECOND + Duration::from_millis(100)).await;
+    assert!(
+        !ready(),
+        "ready a turn after its tail's refusal was counted: its look says {:?}",
+        seen.not_taking()
+    );
+    assert_eq!(seen.not_taking(), Some(NotTaking::Refused));
+    // Its writer gives the Lease up.
+    named(&api, "");
+    tokio::time::sleep(3 * SECOND).await;
+    assert_eq!(
+        holder(&api),
+        Some(String::new()),
+        "it took the Lease on a connection that refuses its tail"
+    );
+    assert_eq!(
+        tokio::time::timeout(LEASE + 2 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "refused a lease duration, its connection made again at a server that holds its tail"
+    );
+    assert_eq!(broker.reconnects.load(Ordering::SeqCst), 1, "moved once");
+}
+
+/// The record's answer to a member at a count that is `another`'s, or its
+/// own.
+pub(in super::super) fn count(another: bool) -> Count {
+    if another {
+        Count::Another
+    } else {
+        Count::Own
+    }
+}
+
 /// What a standby's log says of a writer-group count that is not the
 /// ownership record's, and of a record not read (`asked.rs`).
 const ANOTHER_COUNT: &str =
     "a standby: not ready, the ownership record's writer-group count is not this member's";
+const NO_COUNT: &str = "a standby: ready, the ownership record holds no writer-group count for its store yet: it takes no lease until it does";
 const NOT_READ: &str =
     "a standby: ready, the ownership record was not read: a free lease is left one lease duration";
 
@@ -336,7 +399,7 @@ async fn a_standby_at_a_count_the_record_answers_as_another_is_not_ready_and_say
     let seen = Arc::new(Asked::asking(&bus, "book"));
     let another = Arc::new(AtomicBool::new(true));
     let read = Arc::clone(&another);
-    let newer: Arc<NewerLook> = Arc::new(move || Ok(read.load(Ordering::SeqCst)));
+    let newer: Arc<NewerLook> = Arc::new(move || Ok(count(read.load(Ordering::SeqCst))));
     let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
     let began = tokio::time::Instant::now();
     while began.elapsed() < 10 * SECOND {
@@ -374,6 +437,88 @@ async fn a_standby_at_a_count_the_record_answers_as_another_is_not_ready_and_say
         "the record's count its own to the take: {} ms",
         written.elapsed().as_millis()
     );
+}
+
+/// The review of b925dfdd..19d5d6f6, finding 1 (DL 2026-12-24, "what the
+/// third review found, ruled", 1; M2 2.5 and 10.13: "a v32 leased member is
+/// Ready as a standby while it waits for the seed. If its readiness waits
+/// for the seed, the roll deadlocks"). A standby of a store the record
+/// holds no writer-group count for yet -- its migrate has not seeded it --
+/// beside the writer of the release before, which holds the Lease: its ask
+/// taken and its tail held, it is ready, and says so in words of its own.
+/// The writer gone and the Lease free, it still takes nothing, for three
+/// lease durations here. Before, no count read as another count: not ready,
+/// so a roll at maxSurge 1 and maxUnavailable 0 kept the old writer, and a
+/// seed that waits for the old members to go never ran.
+#[tokio::test(start_paused = true)]
+async fn a_standby_of_a_store_the_record_has_not_seeded_is_ready_and_takes_no_lease() {
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (_broker, bus) = a_broker("ready-no-count");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let seeded = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&seeded);
+    let newer: Arc<NewerLook> =
+        Arc::new(move || Ok(Count::of(read.load(Ordering::SeqCst).then_some(2), 2)));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
+    // Its first look and its first ask are within the first second.
+    tokio::time::sleep(2 * SECOND).await;
+    assert!(
+        ready(),
+        "not ready beside the old writer, the record holding no count for its store yet: its \
+         look says {:?}, and the roll that brings the seed stops at it",
+        seen.not_taking()
+    );
+    assert_eq!(logged.count(NO_COUNT), 1, "said once, in its own words");
+    assert_eq!(logged.count(ANOTHER_COUNT), 0, "none is not another");
+    assert_eq!(logged.count(super::super::asked::READY), 0);
+    // The roll stops the old writer: its Lease released.
+    named(&api, "");
+    let freed = tokio::time::Instant::now();
+    while freed.elapsed() < 3 * LEASE {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(ready(), "ready as it waits for the seed");
+        assert_eq!(
+            holder(&api),
+            Some(String::new()),
+            "it took the free Lease {:?} on, with no count to take a seat at",
+            freed.elapsed()
+        );
+    }
+    // The seed passes: its count is the record's, and it takes the Lease.
+    seeded.store(true, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(2 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "at the record's count: it takes the free Lease, within two looks"
+    );
+    assert_eq!(logged.count(ANOTHER_COUNT), 0);
+}
+
+/// What the record's count for a store is to a member at 2: none is not
+/// another.
+#[test]
+fn no_count_in_the_record_is_not_another_count() {
+    assert_eq!(Count::of(None, 2), Count::NoneYet);
+    assert_eq!(Count::of(Some(2), 2), Count::Own);
+    assert_eq!(Count::of(Some(1), 2), Count::Another);
 }
 
 /// And where its look at the record fails it stays ready, as registered
@@ -452,11 +597,11 @@ async fn a_standby_whose_look_has_not_read_the_record_yet_is_not_ready_and_says_
         "its writer holds the Lease"
     );
     let seen = Arc::new(Asked::asking(&bus, "book"));
-    let (answer, answers) = std::sync::mpsc::channel::<bool>();
+    let (answer, answers) = std::sync::mpsc::channel::<Count>();
     let answers = Mutex::new(answers);
     // Its first read waits to be answered; the record's count is its own.
     let newer: Arc<NewerLook> =
-        Arc::new(move || Ok(answers.lock().unwrap().recv().unwrap_or(false)));
+        Arc::new(move || Ok(answers.lock().unwrap().recv().unwrap_or(Count::Own)));
     let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
     let began = std::time::Instant::now();
     while logged.count(NOT_READ_YET) == 0 && began.elapsed() < 2 * SECOND {
@@ -472,7 +617,7 @@ async fn a_standby_whose_look_has_not_read_the_record_yet_is_not_ready_and_says_
     );
     assert_eq!(logged.count("a standby: ready"), 0, "and never ready yet");
     // The read answers: its own count.
-    answer.send(false).expect("its look is reading");
+    answer.send(Count::Own).expect("its look is reading");
     drop(answer);
     tokio::time::sleep(2 * SECOND).await;
     assert!(ready(), "the record's count read, and its own: ready");
@@ -480,6 +625,102 @@ async fn a_standby_whose_look_has_not_read_the_record_yet_is_not_ready_and_says_
     assert_eq!(logged.count(NOT_READ_YET), 1, "said once");
     assert_eq!(holder(&api).as_deref(), Some("bor-old_1"));
     standing.abort();
+}
+
+/// The review of b925dfdd..19d5d6f6, finding 2 (DL 2026-12-24, "what the
+/// third review found, ruled", 2): a member last told "another count"
+/// never falls through to a take on a look that failed. A standby beside a
+/// free Lease, the record answering another count for ten seconds and then
+/// not read for three lease durations: not ready throughout, and the Lease
+/// never taken. Before, the first look that failed took the Lease at once
+/// -- it had been free a lease duration -- at a count the record refuses,
+/// while the member said it was not ready.
+#[tokio::test(start_paused = true)]
+async fn a_standby_last_told_another_count_takes_no_lease_on_a_look_that_fails() {
+    let (_broker, bus) = a_broker("ready-another-then-unread");
+    let api = Unreliable::default();
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    // 0: another count; 1: not read; 2: its own.
+    let answers = Arc::new(AtomicU64::new(0));
+    let read = Arc::clone(&answers);
+    let newer: Arc<NewerLook> = Arc::new(move || match read.load(Ordering::SeqCst) {
+        0 => Ok(Count::Another),
+        1 => Err("the read of the seat (SELECT ownership_seat_now): refused".into()),
+        _ => Ok(Count::Own),
+    });
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < 10 * SECOND + 3 * LEASE {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if began.elapsed() >= 10 * SECOND {
+            answers.store(1, Ordering::SeqCst);
+        }
+        assert_eq!(
+            holder(&api),
+            None,
+            "it took the free Lease {:?} on, last told another count and the record not read \
+             since {:?}: at a count the record refuses",
+            began.elapsed(),
+            began.elapsed().saturating_sub(10 * SECOND)
+        );
+        // Its first look and its first ask are within the first second.
+        assert!(
+            began.elapsed() < 2 * SECOND || !ready(),
+            "ready {:?} on: it takes no Lease",
+            began.elapsed()
+        );
+    }
+    assert_eq!(seen.not_taking(), None, "its ask taken and its tail held");
+    // The record answers its count: the Lease is its to take.
+    answers.store(2, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(LEASE + 2 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "at the record's count: it takes the free Lease"
+    );
+}
+
+/// And for a member never told so, the lease duration runs from the
+/// record's last answer, not from when the Lease became free. A standby
+/// beside a free Lease whose looks at the record fail, but for one at 5 s
+/// that answers its own count: it takes the Lease a lease duration after
+/// that answer, and a look. Before, it took it at 6 s, the Lease free that
+/// long: one second after the record had answered.
+#[tokio::test(start_paused = true)]
+async fn a_look_that_fails_leaves_a_free_lease_a_lease_duration_from_the_records_last_answer() {
+    let (api, mut elector, _tell, mut told) = standing_by(Duration::ZERO);
+    let looks = Arc::new(AtomicU64::new(0));
+    let looked = Arc::clone(&looks);
+    // A look a second: the sixth, at 5 s, answers.
+    let newer: Arc<NewerLook> = Arc::new(move || match looked.fetch_add(1, Ordering::SeqCst) {
+        5 => Ok(Count::Own),
+        _ => Err("the read of the seat (SELECT ownership_seat_now): refused".into()),
+    });
+    let began = tokio::time::Instant::now();
+    let waiting =
+        tokio::spawn(
+            async move { stand_by(&mut elector, SECOND, "bor", &mut told, Some(newer)).await },
+        );
+    let early = tokio::time::timeout(5 * SECOND + LEASE - SECOND / 2, async {
+        while api.held.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        early.is_err(),
+        "it took the free Lease {:?} in, the record last read at 5 s: under a lease duration \
+         after its last answer",
+        began.elapsed()
+    );
+    assert!(waiting.await.unwrap(), "it takes the lease at the bound");
+    let waited = began.elapsed();
+    assert!(
+        waited <= 5 * SECOND + LEASE + SECOND,
+        "it took the lease after {waited:?}: 5 s, one lease duration and a look were wanted"
+    );
 }
 
 /// The book's standby `bor-b_1` beside its writer `bor-old_1`, ready, as
@@ -697,12 +938,65 @@ async fn nothing_says_ready_after_a_standby_takes_its_lease() {
     }
 }
 
+/// The review of b925dfdd..19d5d6f6, finding 3(a): "stopped and not waited
+/// for", where it can be told from "stopped". On several threads, the
+/// verdict's task is inside a poll -- its ask holding its thread for two
+/// and a half seconds before its server takes it -- while the look, on
+/// another, takes the Lease its writer gave up: the task is stopped in
+/// that poll, and the poll still ends by saying the standby ready. The
+/// standing-by waits for it to have stopped before the member says
+/// anything as a writer, so nothing says ready after. On the one thread of
+/// the test above a stopped task is never inside a poll, and that test
+/// passes with the wait taken out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_says_ready_after_a_standby_takes_its_lease_with_its_verdict_inside_a_poll() {
+    let (broker, bus) = a_broker("ready-stopped-in-a-poll");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    until("ready", ready).await;
+    // Its next ask holds its task's thread; once it does, its writer gives
+    // the Lease up, for a look within the second.
+    *broker.holds_an_ask.lock().unwrap() = Duration::from_millis(2_500);
+    until("an ask holding its thread", || {
+        broker.holding.load(Ordering::SeqCst)
+    })
+    .await;
+    named(&api, "");
+    assert_eq!(
+        tokio::time::timeout(4 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "it takes the Lease given up"
+    );
+    let took = Instant::now();
+    while took.elapsed() < 3 * SECOND {
+        assert!(
+            !ready(),
+            "ready {} ms after it took the Lease: said by a verdict stopped inside its poll and \
+             not waited for, over the writer's own word",
+            took.elapsed().as_millis()
+        );
+        assert_eq!(said().mode(), Mode::Writer.as_str());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// A task of a standing-by that ends by itself is never silent: the
 /// standing-by ends with it, not ready. A standby whose tail's
 /// subscription ends -- its following returns -- stands by no longer and
 /// is not ready, and its log says which task ended. Left standing by, its
 /// verdict said "ready" on a tail nobody heard, and its lag stayed at its
-/// last value.
+/// last value. The subscription ends once the standby has said ready (the
+/// review of b925dfdd..19d5d6f6, finding 3(c)): ended at its first poll,
+/// nothing had said ready yet, and the test passed with nothing saying
+/// "not ready" as the standing-by ended.
 #[tokio::test(start_paused = true)]
 async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
     let logged = Warned::default();
@@ -717,7 +1011,7 @@ async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
             .finish(),
     );
     let (broker, bus) = a_broker("ready-ended");
-    broker.ends_subscriptions.store(true, Ordering::SeqCst);
+    *broker.ending.lock().unwrap() = Some(meridian_bus::MemoryBackend::new());
     let api = Unreliable::default();
     let mut writer = a_member(&api, "bor-old_1");
     assert_eq!(
@@ -726,6 +1020,8 @@ async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
     );
     let seen = Arc::new(Asked::asking(&bus, "book"));
     let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    until("ready", ready).await;
+    drop(broker.ending.lock().unwrap().take());
     assert_eq!(
         tokio::time::timeout(3 * SECOND, standing)
             .await
@@ -733,6 +1029,7 @@ async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
         Ok(Some(false)),
         "its following ended: it stands by no longer, holding nothing"
     );
+    assert!(!ready(), "not ready as it ends, having been ready");
     assert_eq!(logged.count("a task of its standing-by ended by itself"), 1);
     assert_eq!(logged.count("ended=\"following\""), 1);
     let ended = tokio::time::Instant::now();
@@ -743,14 +1040,111 @@ async fn a_standing_by_whose_following_ends_by_itself_ends_not_ready() {
     assert_eq!(holder(&api), Some("bor-old_1".into()));
 }
 
+/// The review of b925dfdd..19d5d6f6, finding 3(d): a verdict that panics
+/// is a task that ended by itself. A standby ready beside its writer, its
+/// verdict's task then panicking at an ask: the standing-by ends with it,
+/// not ready, its log naming the task, and nothing says ready after. Left
+/// standing by, the last word of a verdict nobody makes any more -- ready
+/// -- stood for good.
+#[tokio::test(start_paused = true)]
+async fn a_standing_by_whose_verdict_panics_ends_not_ready() {
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (broker, bus) = a_broker("ready-panicked");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    until("ready", ready).await;
+    broker.panics_asks.store(true, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(3 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(false)),
+        "its verdict panicked: it stands by no longer, holding nothing"
+    );
+    assert_eq!(logged.count("a task of its standing-by ended by itself"), 1);
+    assert_eq!(logged.count("ended=\"verdict\""), 1);
+    let ended = tokio::time::Instant::now();
+    while ended.elapsed() < 3 * SECOND {
+        assert!(!ready(), "and nothing says it ready after");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(holder(&api), Some("bor-old_1".into()));
+}
+
+/// A standing-by told to stop says not ready as it returns (the
+/// coordinator's ruling, 2026-12-24, found by the join's session). A
+/// standby ready beside its writer is told to stop: it stands by no
+/// longer, holding nothing, its verdict stopped with it, and the process
+/// is not ready then or after. Before, nothing said so on that path: the
+/// verdict's last word stood, and the process read ready until it exited.
+#[tokio::test(start_paused = true)]
+async fn a_standing_by_told_to_stop_is_not_ready_as_it_returns() {
+    let (_broker, bus) = a_broker("ready-told-to-stop");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing_by = StandingBy {
+        bus: Arc::clone(&bus),
+        component: "bor",
+        domain: Some("book"),
+        ready_lag: READY_LAG,
+        look_every: SECOND,
+        newer: None,
+    };
+    let (stop, mut told) = tokio::sync::watch::channel(false);
+    let (mut elector, gate) = (a_member(&api, "bor-b_1"), Arc::clone(&seen));
+    let standing = tokio::spawn(async move {
+        standing_by
+            .until_held_seeing(&mut elector, &mut told, Some(gate))
+            .await
+    });
+    until("ready", ready).await;
+    stop.send_replace(true);
+    assert_eq!(
+        tokio::time::timeout(3 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(false)),
+        "told to stop: it stands by no longer, and holds nothing"
+    );
+    let ready_at_the_stop = ready();
+    tokio::time::sleep(5 * SECOND).await;
+    assert!(
+        !ready_at_the_stop && !ready(),
+        "standing by no longer, and the process reads ready (as it stopped: \
+         {ready_at_the_stop}; 5 s on: {})",
+        ready()
+    );
+    assert_eq!(holder(&api), Some("bor-old_1".into()));
+}
+
 /// A stop heard while its look is taking the Lease (the handover of
 /// 19d5d6f6, "what a reviewer should look at hardest", 1). The look is
 /// never dropped where it stands: the write that takes the Lease lands,
 /// and the look, which hears a stop through its standing-by, gives the
-/// Lease up before the standing-by ends, and its log says ready no more.
-/// Not held here: what the process's own readiness reads once it stands by
-/// no longer. A stop leaves it as its verdict last said, so this test
-/// cannot tell a verdict left running from one stopped.
+/// Lease up before the standing-by ends. And nothing says ready after: not
+/// its log, and not the process (DL 2026-12-24, "the join's four choices
+/// and its finding", 1).
 #[tokio::test(start_paused = true)]
 async fn a_standby_told_to_stop_while_its_look_takes_the_lease_gives_it_up_and_says_ready_no_more()
 {
@@ -814,6 +1208,7 @@ async fn a_standby_told_to_stop_while_its_look_takes_the_lease_gives_it_up_and_s
         (Some(""), landed),
         "its take is out, and has not landed"
     );
+    assert!(ready(), "its verdict said ready before it was told to stop");
     stop.send_replace(true);
     assert_eq!(
         tokio::time::timeout(10 * SECOND, standing)
@@ -837,11 +1232,18 @@ async fn a_standby_told_to_stop_while_its_look_takes_the_lease_gives_it_up_and_s
         1
     );
     let said_ready = logged.count("a standby: ready");
+    let ready_at_the_stop = ready();
     tokio::time::sleep(5 * SECOND).await;
     assert_eq!(
         logged.count("a standby: ready"),
         said_ready,
         "its verdict said ready after it stood by no longer"
+    );
+    assert!(
+        !ready_at_the_stop && !ready(),
+        "standing by no longer, the Lease given up, and the process reads ready (as it stopped: \
+         {ready_at_the_stop}; 5 s on: {})",
+        ready()
     );
     assert_eq!(
         holder(&api).as_deref(),

@@ -68,9 +68,10 @@ use meridian_bus::{Bus, Refusals};
 #[derive(Default)]
 pub(crate) struct Asked {
     said: Mutex<Said>,
-    /// The bus it asks on and the topic it asks, its writer's change log:
-    /// none where a test tells it each ask itself, on connection 0.
-    asks: Option<(Arc<Bus>, String)>,
+    /// The bus it asks on, the topic it asks, its writer's change log,
+    /// and the topic of that log's tail: none where a test tells it each
+    /// ask itself, on connection 0.
+    asks: Option<(Arc<Bus>, String, String)>,
 }
 
 /// What became of a standby's last ask of its writer, by the connection it
@@ -114,12 +115,17 @@ pub(crate) enum Defers {
     /// "ready" said then was said by a member the record's count forbids
     /// (DL 2026-12-24, "three rulings on the verdict task as built", 1).
     NotLooked,
-    /// The record was not read: it leaves a free Lease one lease duration,
-    /// then takes it at its own count.
+    /// The record was not read: it takes no free Lease until one lease
+    /// duration after the record's last answer, then takes one at its own
+    /// count.
     NotRead,
     /// The record answered a count that is not this member's: it never
-    /// takes the Lease while it does.
+    /// takes the Lease while it does, nor while the record is not read
+    /// after it did.
     AnotherCount,
+    /// The record holds no count for its store yet: it takes no Lease at
+    /// a look that answers so, and nobody else could.
+    NoCountYet,
 }
 
 /// Why a standby takes no free Lease at this look.
@@ -151,6 +157,11 @@ pub(crate) const READY: &str = "a standby: ready, it could take the lease";
 /// leaves a free Lease a lease duration ([`Defers::NotRead`]).
 pub(crate) const READY_NOT_READ: &str =
     "a standby: ready, the ownership record was not read: a free lease is left one lease duration";
+/// And while the record holds no writer-group count for its store yet
+/// ([`Defers::NoCountYet`]): its migrate has not seeded it. Ready, or the
+/// roll that brings the seed's members stops at it (M2 2.5, 10.13; DL
+/// 2026-12-24, "what the third review found, ruled", 1).
+pub(crate) const READY_NO_COUNT: &str = "a standby: ready, the ownership record holds no writer-group count for its store yet: it takes no lease until it does";
 pub(crate) const NOT_READY_REFUSED: &str =
     "a standby: not ready, the broker refused its ask on this connection";
 pub(crate) const NOT_READY_TAIL_REFUSED: &str =
@@ -175,6 +186,9 @@ pub(crate) const NOT_READY_COUNT_NOT_READ_YET: &str =
 struct Said {
     /// What became of its last ask.
     ask: Ask,
+    /// The refused publishes counted at its last ask shown taken, and the
+    /// connection it was taken on: a refusal is one counted since.
+    taken_at: (u64, u64),
     /// Whether its verdict last said ready.
     ready: bool,
     /// What its log last said of its readiness, on which connection.
@@ -195,6 +209,7 @@ impl Asked {
             asks: Some((
                 Arc::clone(bus),
                 meridian_changes::read_changes_topic(domain),
+                meridian_changes::every_changes_topic(domain),
             )),
         }
     }
@@ -203,9 +218,20 @@ impl Asked {
     /// the connection it has now.
     pub(crate) fn refusals(&self) -> Refusals {
         match &self.asks {
-            Some((bus, topic)) => bus.refused(topic),
+            Some((bus, topic, _)) => bus.refused(topic),
             None => Refusals::default(),
         }
+    }
+
+    /// Whether a server has refused its change log's tail on `on`, by the
+    /// bus's own count now, with no round trip: a refusal counted after
+    /// the broker answered that it held the tail is read here, at each
+    /// verdict (DL 2026-12-24, "what the third review found, ruled", 3).
+    fn tail_refused_on(&self, on: u64) -> bool {
+        self.asks.as_ref().is_some_and(|(bus, _, tail)| {
+            let tail = bus.refused(tail);
+            tail.connection == on && !tail.lost && tail.subscriptions > 0
+        })
     }
 
     /// An ask of the writer was made, `before` and `after` what
@@ -214,7 +240,11 @@ impl Asked {
     ///
     /// On one connection only an ask shown taken clears a refusal. One
     /// that heard nothing leaves the last verdict standing, and with a
-    /// refusal counted on this connection it is refused: a connection
+    /// refusal counted on this connection since its last ask shown taken
+    /// there it is refused -- never by the connection's whole count, or
+    /// a refusal an answer cleared came back at the next ask that heard
+    /// nothing (DL 2026-12-24, "what the third review found, ruled", 3): a
+    /// connection
     /// dropped under a refused member clears the count and keeps its
     /// number until the next is made, and a server may say its refusal
     /// after the ask stopped waiting. A member never refused keeps "taken"
@@ -227,11 +257,18 @@ impl Asked {
     pub(crate) fn asked(&self, before: Refusals, after: Refusals, taken: bool) {
         let on = after.connection;
         let mut said = self.said();
+        let counted = match said.taken_at {
+            (at, counted) if at == on => counted,
+            _ => 0,
+        };
         said.ask = if before.connection != on || before.lost || after.lost {
             Ask::NotYet
-        } else if !taken && (after.publishes > 0 || said.ask == Ask::Refused(on)) {
+        } else if !taken && (after.publishes > counted || said.ask == Ask::Refused(on)) {
             Ask::Refused(on)
         } else {
+            if taken {
+                said.taken_at = (on, after.publishes);
+            }
             Ask::Taken(on)
         };
     }
@@ -253,11 +290,12 @@ impl Asked {
         if now.lost {
             return (Some(NotTaking::NoConnection), NOT_READY_NO_CONNECTION);
         }
-        let said = self.said();
         let on = now.connection;
+        let tail_refused = self.tail_refused_on(on);
+        let said = self.said();
         if said.ask == Ask::Refused(on) {
             (Some(NotTaking::Refused), NOT_READY_REFUSED)
-        } else if said.tail == Tail::Refused(on) {
+        } else if said.tail == Tail::Refused(on) || tail_refused {
             (Some(NotTaking::Refused), NOT_READY_TAIL_REFUSED)
         } else if said.ask != Ask::Taken(on) {
             (Some(NotTaking::NotAskedYet), NOT_READY_NOT_ASKED)
@@ -299,7 +337,10 @@ impl Asked {
     /// record's count on that word, and left the Lease to members that
     /// never take it (DL 2026-12-23, "a task of its own", 5; M2 4.3 step
     /// 5: "members at new counts that find no target yet stay unready").
-    // INTERIM(v33): a standby whose look at the ownership record failed leaves a free Lease alone for one lease duration and stays ready, so "ready exactly when it could take the seat" does not hold for it in that time; not ready, every standby of a store would turn not ready at each failed read of the control database (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 5)
+    /// Where the record holds no count yet it takes none either, and is
+    /// ready: both consensuses stand (DL 2026-12-24, "what the third
+    /// review found, ruled", 1).
+    // INTERIM(v33): a standby whose look at the ownership record failed takes no free Lease until one lease duration after the record's last answer and stays ready, so "ready exactly when it could take the seat" does not hold for it in that time; not ready, every standby of a store would turn not ready at each failed read of the control database (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 5)
     pub(crate) fn defers(&self, defers: Defers) {
         self.said().defers = defers;
     }
@@ -336,7 +377,7 @@ impl Asked {
     /// a broker of several servers, maybe at one that takes what this one
     /// refuses. The connection it gave up; none where it could not.
     pub(crate) async fn connect_again(&self, component: &str) -> Option<u64> {
-        let (bus, topic) = self.asks.as_ref()?;
+        let (bus, topic, _) = self.asks.as_ref()?;
         let left = bus.refused(topic).connection;
         tracing::warn!(
             component,
@@ -353,7 +394,7 @@ impl Asked {
     /// it there. None is no verdict: no connection made in time, or the
     /// subscription not settled on it (the connection gone again).
     pub(crate) async fn refused_past(&self, left: u64, within: Duration) -> Option<bool> {
-        let (bus, topic) = self.asks.as_ref()?;
+        let (bus, topic, _) = self.asks.as_ref()?;
         let made = async {
             while bus.refused(topic).connection == left {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -389,9 +430,10 @@ impl Asked {
             (None, Defers::NotLooked) => NOT_READY_COUNT_NOT_READ_YET,
             (None, Defers::AnotherCount) => NOT_READY_ANOTHER_COUNT,
             (None, Defers::NotRead) => READY_NOT_READ,
+            (None, Defers::NoCountYet) => READY_NO_COUNT,
             _ => why,
         };
-        said.ready = why == READY || why == READY_NOT_READ;
+        said.ready = [READY, READY_NOT_READ, READY_NO_COUNT].contains(&why);
         if said.logged != Some((why, connection)) {
             said.logged = Some((why, connection));
             if why == NOT_READY_REFUSED || why == NOT_READY_TAIL_REFUSED {
@@ -467,6 +509,7 @@ pub(crate) async fn verdict(bus: Arc<Bus>, domain: &'static str, seen: Arc<Asked
         let (bus, before) = (Arc::clone(&bus), seen.refusals());
         Box::pin(async move { (before, taken(&super::ask_writer(&bus, domain).await)) })
     };
+    // INTERIM(v33): "tail held" is the bus's answer of every server of the broker it reaches, not of the member's own alone: with one server that takes clients and has lost its routes, each check waits up to 5 s there and ends not settled, and a standby whose connection is made in that time stays "tail not held", not ready and taking nothing, though its own server holds its tail; a roll of the broker one server at a time passes an unreachable server over and clears itself; by reading, not run (the review of b925dfdd..19d5d6f6, finding 6, unsure; DL 2026-12-24, "PR 254: what the third review found, ruled", 4)
     let ask_for_the_tail = || -> Begun<Result<(), meridian_bus::BusError>> {
         let (bus, tail, before) = (Arc::clone(&bus), tail.clone(), seen.refusals());
         Box::pin(async move { (before, bus.subscribed_to(&tail).await) })

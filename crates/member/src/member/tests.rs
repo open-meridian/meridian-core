@@ -6,7 +6,7 @@ use super::*;
 
 mod at_a_broker;
 mod ready;
-pub(super) use ready::follow_as;
+pub(super) use ready::{count, follow_as};
 mod refused;
 mod standing;
 
@@ -2813,7 +2813,7 @@ async fn a_writer_stepping_down_gives_its_own_lease_up_and_never_one_another_too
 #[tokio::test(start_paused = true)]
 async fn a_standby_leaves_a_free_lease_to_a_newer_member_of_its_group() {
     let (api, mut elector, _tell, mut told) = standing_by(Duration::ZERO);
-    let newer: Arc<NewerLook> = Arc::new(|| Ok(true));
+    let newer: Arc<NewerLook> = Arc::new(|| Ok(Count::Another));
     let waiting = tokio::spawn(async move {
         stand_by(
             &mut elector,
@@ -2869,7 +2869,7 @@ async fn a_standby_never_takes_the_free_lease_while_the_record_answers_another_c
     let (api, mut elector, _tell, mut told) = standing_by(Duration::ZERO);
     let seeded = Arc::new(AtomicBool::new(false));
     let read = Arc::clone(&seeded);
-    let newer: Arc<NewerLook> = Arc::new(move || Ok(!read.load(Ordering::SeqCst)));
+    let newer: Arc<NewerLook> = Arc::new(move || Ok(count(!read.load(Ordering::SeqCst))));
     let began = tokio::time::Instant::now();
     let waiting = tokio::spawn(async move {
         stand_by(
