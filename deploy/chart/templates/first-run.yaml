@@ -13,7 +13,10 @@
 */}}
 {{- $full := include "meridian-runtime.fullname" . }}
 {{- $name := printf "%s-first-run" $full }}
-{{- $binding := printf "%s-grant" $name }}
+{{- $binding := printf "%s-rights" $name }}
+{{- /* INTERIM(v33): the grant's former name, cleared by its Job, until no release that made it can be upgraded from directly
+       (first-run.yaml's hook says why it was renamed). */}}
+{{- $former := printf "%s-grant" $name }}
 {{- $database := include "meridian-runtime.databaseSecret" . }}
 {{- $oidc := printf "%s-dashboard-oidc" $full }}
 {{- $ldap := .Values.firstRun.directorySecretName | default (printf "%s-ldap-bind" $full) }}
@@ -56,15 +59,21 @@ rules:
     resourceNames: [{{ printf "%s-database" (include "meridian-runtime.fullname" .) | quote }}]
     verbs: ["get", "patch"]
 {{- end }}
-  # Deleting exactly one binding: its own. This is what makes "gives up its
-  # rights" a thing that happens rather than a thing that was meant.
+  # Deleting exactly one binding, its own, by its name and by its former
+  # one. This is what makes "gives up its rights" a thing that happens rather
+  # than a thing that was meant. Read first, to tell whether the binding
+  # there is this revision's or a later one's.
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["rolebindings"]
     resourceNames: [{{ $binding | quote }}]
+    verbs: ["get", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    resourceNames: [{{ $former | quote }}]
     verbs: ["delete"]
 ---
-# The rights, bound for each install and upgrade and given up by the Job
-# (decisions/016). A hook rather than a release resource, because the Job
+# The rights, bound for each install, upgrade and rollback and given up by
+# the Job (decisions/016). A hook rather than a release resource, because the Job
 # deletes it: Helm's --wait waits for every resource the release names to
 # exist, and failed an upgrade on this binding being gone
 # ("RoleBinding/...-dashboard-key not ready: NotFound", task
@@ -75,6 +84,22 @@ rules:
 # An uninstall leaves a hook behind, so a binding whose Job never finished
 # outlives the release, naming a Role and an account the uninstall removed:
 # it grants nothing, and the next install replaces it.
+#
+# One name at every revision, so each roll replaces the grant before it and
+# nothing older holds rights; the revision on it is what the Job reads. A Job
+# deletes only its own revision's: the Job of an older one, finishing late,
+# leaves the one the next roll made. After the preflight (weight 10), so an
+# upgrade it refuses binds nothing.
+#
+# The name is not the one charts to 0.1.988 gave it (`-grant`). Their Jobs
+# delete that name whatever its revision, and a rollback to such a chart
+# leaves them refused, its hook running at no rollback, until the next
+# upgrade binds their account again: they finish then, and would take this
+# release's grant with them (CI run 51541545223). After a rollback to such a
+# chart, a grant whose Job had not finished stands until the next upgrade.
+#
+# Argo CD renders the chart as revision 1 each time, so there every grant and
+# every Job carries 1, and a Job deletes whichever grant is there, as before.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -82,8 +107,10 @@ metadata:
   labels:
     {{- include "meridian-runtime.labels" . | nindent 4 }}
   annotations:
-    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook": pre-install,pre-upgrade,pre-rollback
+    "helm.sh/hook-weight": "20"
     "helm.sh/hook-delete-policy": before-hook-creation
+    meridian.dev/release-revision: {{ .Release.Revision | quote }}
 subjects:
   - kind: ServiceAccount
     name: {{ $name }}
@@ -146,6 +173,10 @@ spec:
               value: {{ $addresses | quote }}
             - name: MERIDIAN_FIRST_RUN_BINDING
               value: {{ $binding | quote }}
+            - name: MERIDIAN_FIRST_RUN_REVISION
+              value: {{ .Release.Revision | quote }}
+            - name: MERIDIAN_FIRST_RUN_FORMER_BINDING
+              value: {{ $former | quote }}
             - name: MERIDIAN_FIRST_RUN_RESTART
               value: {{ join "," $restart | quote }}
 {{- if .Values.database.brought.enabled }}

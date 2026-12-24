@@ -339,6 +339,8 @@ def main():
             f"the named deployments were restarted: {restarted}")
     s.check("first-run" in state["deleted"],
             "and the Job deleted its own binding, so nothing keeps its rights")
+    s.check("first-run-former" in state["deleted"],
+            "and the one by its former name, which an older chart may have left")
     s.check(state["refused"] == [],
             f"it asked for nothing else: {state['refused']}")
 

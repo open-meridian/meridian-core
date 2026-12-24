@@ -21,7 +21,8 @@ lease) is told the generation floor's ConfigMap and the deployment's ID, its
 account a subject of the floor's RoleBinding (FLOOR_VAR, below).
 
   default   the chart's defaults (the two values the runbook gives): the
-            render equals the file;
+            render equals the file plus FLOOR_CELLS and GRANT_CELLS, the
+            cells it does not carry yet in any profile;
   ha        the ha profile: the render equals the file plus HA_CELLS, the
             cells table L does not carry yet, pinned one by one, so a new
             ha rule fails as a default one does.
@@ -78,6 +79,14 @@ FLOOR_CELLS = sorted(
     (account, "", "configmaps", "{fullname}-generation-floor", verb)
     for account in ("{fullname}-conductor", "{fullname}-launcher")
     for verb in ("get", "update")
+)
+
+# INTERIM(v32): the start-up Jobs' rights on their own grants, in every profile, until table L carries their rows
+# (design matrix/kubernetes-rights.tsv): the grant renamed `-rights`, read before it is deleted. The table's
+# rows for `-grant`, `delete`, stand: the former name, which each Job clears.
+GRANT_CELLS = sorted(
+    ("{fullname}-" + job, "rbac.authorization.k8s.io", "rolebindings", "{fullname}-" + job + "-rights", verb)
+    for job in ("first-run", "settings-key", "dashboard-key") for verb in ("get", "delete")
 )
 
 # The floor's wiring (the restore orchestrator 5.2; M2 6.4; DL 2026-12-21,
@@ -246,7 +255,7 @@ def differences(render: str, table: dict, profile: str, fullname: str) -> list[s
         got = rendered_cells(render, fullname)
     except Unreadable as unreadable:
         return [f"the render is not read as cells: {unreadable}"]
-    want = table_cells(table) | set(FLOOR_CELLS) | (set(HA_CELLS) if profile == "ha" else set())
+    want = table_cells(table) | set(FLOOR_CELLS) | set(GRANT_CELLS) | (set(HA_CELLS) if profile == "ha" else set())
 
     def said(cell: tuple[str, str, str, str, str]) -> str:
         return f"{cell[0]}: {cell[1] or 'core'}/{cell[2]} {cell[3]} {cell[4]}"
@@ -384,7 +393,7 @@ def synthetic(cells: set[tuple[str, str, str, str, str]], fullname: str) -> str:
 
 def self_test() -> int:
     table = json.loads((ROOT / TABLE).read_text())
-    clean = table_cells(table) | set(FLOOR_CELLS)
+    clean = table_cells(table) | set(FLOOR_CELLS) | set(GRANT_CELLS)
     plain = synthetic(clean, FULLNAME)
     ha = synthetic(clean | set(HA_CELLS), FULLNAME)
     first = sorted(clean)[0]
@@ -419,6 +428,10 @@ def self_test() -> int:
         problems.append("FLOOR_CELLS holds a cell the table already gives: the pin goes")
     if not differences(synthetic(clean - {FLOOR_CELLS[0]}, FULLNAME), table, "default", FULLNAME):
         problems.append("planted a default render missing a floor cell, and it passed")
+    if set(GRANT_CELLS) & table_cells(table):
+        problems.append("GRANT_CELLS holds a cell the table already gives: the pin goes")
+    if not differences(synthetic(clean - {GRANT_CELLS[0]}, FULLNAME), table, "default", FULLNAME):
+        problems.append("planted a default render missing a grant's cell, and it passed")
     if floor_wiring(wired(FULLNAME), FULLNAME):
         problems.append(f"the clean floor wiring failed: {floor_wiring(wired(FULLNAME), FULLNAME)}")
     if floor_wiring(tolerant(FULLNAME), FULLNAME):

@@ -24,7 +24,7 @@ use std::sync::RwLock;
 
 use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey, EncodePublicKey};
 use ed25519_dalek::{Signer as _, SigningKey};
-use meridian_first_run::cluster::Cluster;
+use meridian_first_run::cluster::{Cluster, Grant};
 use meridian_pb::v1::{CallerAssertion, CallerClaims};
 use prost::Message;
 
@@ -108,7 +108,7 @@ pub async fn provision(
     cluster: &dyn Cluster,
     secret: &str,
     config_map: &str,
-    binding: &str,
+    grant: &Grant,
     now_ns: i64,
 ) -> Result<Provisioned, String> {
     let outcome: Result<Provisioned, String> = async {
@@ -140,7 +140,7 @@ pub async fn provision(
         Ok(Provisioned::Made(pair.key_id))
     }
     .await;
-    let dropped = cluster.drop_own_rights(binding).await;
+    let dropped = cluster.drop_own_rights(grant).await;
     let outcome = outcome?;
     dropped.map_err(|failed| {
         format!(

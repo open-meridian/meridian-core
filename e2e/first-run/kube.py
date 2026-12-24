@@ -1,7 +1,7 @@
 """The Kubernetes API, as much of it as first run is allowed to use.
 
-Five calls: read and merge-patch a Secret, patch one NetworkPolicy, patch a
-Deployment and its scale, and delete a RoleBinding. Everything else is 404 and
+Six calls: read and merge-patch a Secret, patch one NetworkPolicy, patch a
+Deployment and its scale, and read and delete a RoleBinding. Everything else is 404 and
 is evidence in itself, because a Job that asked for anything else would be
 asking for something its Role does not name.
 
@@ -62,6 +62,14 @@ class Handler(BaseHTTPRequestHandler):
         if found:
             with lock:
                 return self.reply(200, {"data": secrets.get(found.group(1), {})})
+        found = BINDING.match(self.path)
+        if found:
+            # As the chart's hook makes it at release revision 1, which the
+            # Job is told is its own.
+            with lock:
+                gone = found.group(1) in deleted
+            return self.reply(404, {"reason": "NotFound"}) if gone else self.reply(200, {"metadata": {
+                "uid": found.group(1), "annotations": {"meridian.dev/release-revision": "1"}}})
         return self.not_here()
 
     def do_PATCH(self):

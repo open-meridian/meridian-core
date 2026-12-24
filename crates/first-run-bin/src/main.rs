@@ -26,7 +26,7 @@ use meridian_domain::v1::{
     CheckFirstRunAnswerRequest, DatabaseLogin, FirstRunSealingKey, LdapDirectoryAnswer,
     OidcProviderAnswer,
 };
-use meridian_first_run::cluster::ApiServer;
+use meridian_first_run::cluster::{ApiServer, Grant};
 use meridian_first_run::{
     BroughtServer, DatabaseProbe, DirectoryProbe, FirstRun, Names, ProviderProbe, Provision,
     Provisioner, SealingKey,
@@ -63,7 +63,11 @@ fn run() -> Result<(), String> {
         dashboard_oidc_secret: required("MERIDIAN_FIRST_RUN_OIDC_SECRET")?,
         ldap_bind_secret: required("MERIDIAN_FIRST_RUN_LDAP_SECRET")?,
         addresses_secret: required("MERIDIAN_FIRST_RUN_ADDRESSES_SECRET")?,
-        own_binding: required("MERIDIAN_FIRST_RUN_BINDING")?,
+        own_grant: Grant {
+            binding: required("MERIDIAN_FIRST_RUN_BINDING")?,
+            revision: required("MERIDIAN_FIRST_RUN_REVISION")?,
+            former: required("MERIDIAN_FIRST_RUN_FORMER_BINDING")?,
+        },
         restart: list("MERIDIAN_FIRST_RUN_RESTART"),
     };
 

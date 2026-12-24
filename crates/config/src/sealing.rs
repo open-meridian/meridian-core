@@ -35,7 +35,7 @@ use std::sync::RwLock;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use meridian_first_run::cluster::Cluster;
+use meridian_first_run::cluster::{Cluster, Grant};
 use rand::RngCore;
 
 /// In the Secret, and so the file name where it is mounted.
@@ -182,7 +182,7 @@ pub enum Provisioned {
 pub async fn provision(
     cluster: &dyn Cluster,
     secret: &str,
-    binding: &str,
+    grant: &Grant,
 ) -> Result<Provisioned, String> {
     let outcome: Result<Provisioned, String> = async {
         if cluster
@@ -202,7 +202,7 @@ pub async fn provision(
         Ok(Provisioned::Made)
     }
     .await;
-    let dropped = cluster.drop_own_rights(binding).await;
+    let dropped = cluster.drop_own_rights(grant).await;
     let outcome = outcome?;
     dropped.map_err(|failed| {
         format!(

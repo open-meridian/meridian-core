@@ -13,7 +13,8 @@
 //! - **Restart a named Deployment**: what makes a component read what was
 //!   just written.
 //! - **Delete its own RoleBinding**: which is what "gives up its rights"
-//!   means, rather than intends.
+//!   means, rather than intends. Read first, and deleted only where it is
+//!   this release revision's.
 
 use std::collections::BTreeMap;
 
@@ -48,6 +49,29 @@ impl Workload {
     }
 }
 
+/// The annotation a grant carries its release's revision in
+/// (deploy/chart/templates/first-run.yaml).
+const RELEASE_REVISION: &str = "meridian.dev/release-revision";
+
+/// How often a Job reads its grant and finds it made again as it deletes it,
+/// before it ends for its restart to try again: each is another roll's hook.
+const DELETE_TRIES: u32 = 3;
+
+/// A Job's own rights: the one RoleBinding the chart's hook makes for each
+/// install, upgrade and rollback, and the release revision whose Job this is.
+///
+/// The name is the same at every revision, so a revision's hook replaces the
+/// one before it. The revision is what tells a Job its own from the one a
+/// later revision's Job still needs.
+///
+/// INTERIM(v33): `former` is the name the grant had to chart 0.1.988, whose Jobs delete it whatever its revision; its Job clears it, until no release that made that name can be upgraded from directly
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub binding: String,
+    pub revision: String,
+    pub former: String,
+}
+
 /// The calls first run makes, as a trait so its own tests need no cluster.
 #[async_trait::async_trait]
 pub trait Cluster: Send + Sync {
@@ -74,8 +98,13 @@ pub trait Cluster: Send + Sync {
     /// Roll a named Deployment, so it reads what was just written.
     async fn restart(&self, name: &str) -> Result<(), ClusterError>;
 
-    /// Delete this Job's own RoleBinding.
-    async fn drop_own_rights(&self, binding: &str) -> Result<(), ClusterError>;
+    /// Delete this Job's own RoleBinding, and the one by its former name.
+    ///
+    /// Its own is the one that carries its release's revision. Another
+    /// revision's, or one that names none (an older chart's hook made it
+    /// after this Job's release did, or this one's would have replaced it),
+    /// is left for that release's Job, and that is no failure.
+    async fn drop_own_rights(&self, grant: &Grant) -> Result<(), ClusterError>;
 
     /// Whether a named Secret already holds a key.
     ///
@@ -657,25 +686,81 @@ impl Cluster for ApiServer {
             .is_some_and(|value| !value.is_empty()))
     }
 
-    async fn drop_own_rights(&self, binding: &str) -> Result<(), ClusterError> {
+    async fn drop_own_rights(&self, grant: &Grant) -> Result<(), ClusterError> {
+        const RBAC: &str = "/apis/rbac.authorization.k8s.io/v1";
+        // The former name while this Job's own rights still stand: without
+        // them the API answers 403 where nothing is there.
+        self.delete_binding(&grant.former, None).await?;
+        for _ in 0..DELETE_TRIES {
+            let Some(there) = self.object(RBAC, "rolebindings", &grant.binding).await? else {
+                return Ok(());
+            };
+            let metadata = &there["metadata"];
+            let of = metadata["annotations"][RELEASE_REVISION].as_str();
+            if of != Some(grant.revision.as_str()) {
+                tracing::info!(
+                    binding = grant.binding,
+                    revision = grant.revision,
+                    of = of.unwrap_or("a chart that names none"),
+                    "the grant is another release revision's: left for that revision's Job to give up"
+                );
+                return Ok(());
+            }
+            let uid = metadata["uid"].as_str().ok_or_else(|| {
+                ClusterError(format!(
+                    "RoleBinding {} was read with no uid",
+                    grant.binding
+                ))
+            })?;
+            if self.delete_binding(&grant.binding, Some(uid)).await? {
+                return Ok(());
+            }
+        }
+        Err(ClusterError(format!(
+            "RoleBinding {} was made again each of the {DELETE_TRIES} times it was read",
+            grant.binding
+        )))
+    }
+}
+
+impl ApiServer {
+    /// Delete a RoleBinding: only the one of `uid`, where one is given.
+    /// False where another is there by its name (409); one gone already is
+    /// the state this is for.
+    async fn delete_binding(&self, name: &str, uid: Option<&str>) -> Result<bool, ClusterError> {
         let path = format!(
-            "/apis/rbac.authorization.k8s.io/v1/namespaces/{}/rolebindings/{binding}",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/{}/rolebindings/{name}",
             self.namespace
         );
-        let response = self
+        let mut request = self
             .http
             .delete(format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
+            .bearer_auth(&self.token);
+        if let Some(uid) = uid {
+            let only = serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "DeleteOptions",
+                "preconditions": { "uid": uid },
+            });
+            request = request
+                .header("Content-Type", "application/json")
+                .body(only.to_string());
+        }
+        let response = request
             .send()
             .await
             .map_err(|failed| ClusterError(format!("DELETE {path}: {failed}")))?;
-
         let status = response.status().as_u16();
-        // Gone already is the state this call is for, so it is not a failure.
         if (200..300).contains(&status) || status == 404 {
-            return Ok(());
+            return Ok(true);
+        }
+        if status == 409 && uid.is_some() {
+            return Ok(false);
         }
         let detail = response.text().await.unwrap_or_default();
         Err(ClusterError(format!("DELETE {path} -> {status}: {detail}")))
     }
 }
+
+#[cfg(test)]
+mod tests;

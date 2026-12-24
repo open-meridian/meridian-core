@@ -292,6 +292,7 @@ PRE_PUSH_MAP := \
 	deploy/chart/*=chart \
 	tools/check_kubernetes_rights.py=chart \
 	tools/chart_no_surge.py=chart \
+	tools/chart_job_grants.py=chart \
 	Dockerfile=image \
 	tools/notices/*=image \
 	tools/notices-check.sh=image \
@@ -3655,7 +3656,7 @@ chart-check:
 	[ -n "$$role" ] || { echo "chart-check FAILED: found no Role for the dashboard's key Job, so the checks below would prove nothing" >&2; exit 1; }; \
 	echo "$$role" | grep -q '"create"' \
 		&& { echo "chart-check FAILED: the dashboard's key Job may create a resource; RBAC cannot narrow create to a name" >&2; exit 1; }; \
-	[ "$$(echo "$$role" | grep -c 'resourceNames:')" = 3 ] \
+	[ "$$(echo "$$role" | grep -c 'resourceNames:')" = 4 ] \
 		|| { echo "chart-check FAILED: a rule of the dashboard's key Job names no resource" >&2; exit 1; }; \
 	[ "$$(echo "$$rendered" | grep -c 'secretName: check-meridian-runtime-dashboard-signing')" = 1 ] \
 		|| { echo "chart-check FAILED: the dashboard's private key is mounted somewhere besides the dashboard" >&2; exit 1; }; \
@@ -3750,9 +3751,10 @@ chart-check:
 	@# A binding a Job deletes when it gives its rights up (decisions/016) is a
 	@# hook, never a resource of the release: `helm upgrade --wait` waits for
 	@# every resource the release names to exist, and failed on one of these
-	@# being gone (task kernel/upgrading-a-deployment-in-place, fault 2).
+	@# being gone (task kernel/upgrading-a-deployment-in-place, fault 2). The
+	@# former name (-grant) is rendered nowhere: tools/chart_job_grants.py.
 	@rendered="$$($(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check 2>/dev/null)"; \
-	given_up="$$(echo "$$rendered" | grep -A1 'resources: \["rolebindings"\]' | grep resourceNames | tr -d '[]",' | sed 's/.*resourceNames://')"; \
+	given_up="$$(echo "$$rendered" | grep -A1 'resources: \["rolebindings"\]' | grep resourceNames | tr -d '[]",' | sed 's/.*resourceNames://' | grep -v -- '-grant$$')"; \
 	[ "$$(echo $$given_up | wc -w | tr -d ' ')" -ge 3 ] \
 		|| { echo "chart-check FAILED: found fewer bindings given up than the three Jobs that give theirs up, so the check below would prove little" >&2; exit 1; }; \
 	for binding in $$given_up; do \
@@ -4026,6 +4028,23 @@ chart-check:
 		echo "$$plain" | sed "$$plant" | $(PY) tools/check_kubernetes_rights.py default 2>/dev/null \
 			&& { echo "chart-check FAILED: T-K passed the defaults' render with a verb planted ($$plant), so it proves nothing" >&2; exit 1; }; \
 	done; true
+	@# A start-up Job's rights are there whenever its Job is
+	@# (tools/chart_job_grants.py): made at an install, an upgrade and a
+	@# rollback, after the preflight, carrying the release's revision, under a
+	@# name chart 0.1.988's Jobs do not delete (CI run 51541545223). At the
+	@# defaults and in the ha profile; red with the rollback's hook taken out of
+	@# the defaults' render.
+	@$(PY) tools/chart_job_grants.py --self-test >/dev/null || { $(PY) tools/chart_job_grants.py --self-test; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	render() { made="$$($(HELM_TEMPLATE) check deploy/chart "$$@" 2>&1)" \
+		|| { echo "chart-check FAILED: the grants check's render ($$*) did not render: $$made" >&2; return 1; }; \
+		printf '%s\n---\n# chart-check: a render ends\n' "$$made"; }; \
+	plain="$$(render $$base)" || exit 1; \
+	ha="$$(render $$base --set resilience.profile=ha --set key.existingSecret=k --set key.generate=false)" || exit 1; \
+	printf '%s\n%s\n' "$$plain" "$$ha" | $(PY) tools/chart_job_grants.py \
+		|| { echo "chart-check FAILED: a start-up Job can run without its rights" >&2; exit 1; }; \
+	echo "$$plain" | sed 's/,pre-rollback$$//' | $(PY) tools/chart_job_grants.py 2>/dev/null \
+		&& { echo "chart-check FAILED: the grants check passed the defaults' render with no rollback hook, so it proves nothing" >&2; exit 1; }; true
 	@# The generation floor (the restore orchestrator 5.2; M2 6.4): the chart
 	@# makes the ConfigMap, kept, and renders no `data`, so an upgrade's
 	@# merge -- or Argo CD's -- leaves a floor already written as it stands
