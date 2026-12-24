@@ -2306,9 +2306,9 @@ async fn follow_as(
     // A standby's lag is reported, never judged (`minding.rs`).
     let judged = !(seen.is_some() && following.is_none());
     let mut tail = bus.subscribe_every(&tail_topic);
-    // The tail's subscription held at the broker, once: what a standby its
-    // writer has not answered is ready on.
-    let tail_held = asked::held(&bus, &tail_topic);
+    // The tail's subscription held at the broker: for a standby, on the
+    // connection it has now, asked again on each made (`asked.rs`).
+    let tail_held = asked::held(&bus, &tail_topic, seen.as_deref());
     tokio::pin!(tail_held);
     let mut tail_is_held = false;
     let mut at: HashMap<String, u64> = following
@@ -2476,6 +2476,10 @@ async fn follow_as(
                 let asked = ask_writer(&bus, domain).await;
                 if let (Some(seen), Some(before)) = (&seen, before) {
                     seen.asked(before, seen.refusals(), asked::taken(&asked));
+                    if tail_is_held && !seen.tail_is_held() {
+                        tail_is_held = false;
+                        tail_held.set(asked::held(&bus, &tail_topic, Some(seen.as_ref())));
+                    }
                 }
                 match asked.map_err(|failed| failed.to_string()) {
                     Ok(epoch) => {
@@ -2645,7 +2649,7 @@ async fn follow_as(
                 said().set_lag_ms(lag);
                 let within = Duration::from_millis(lag) < bound;
                 crate::mark_ready(match &seen {
-                    Some(seen) => seen.ready([within, tail_is_held], following.is_some()),
+                    Some(seen) => seen.ready(within, following.is_some()),
                     None => within,
                 });
                 // Held past the next tick by a read: the next a second from

@@ -2,6 +2,8 @@
 //! readiness file and `SERVING`, never only what its following last said
 //! ([`Asked::is_ready`]). The review of ebbdb1e5..c2c7e322, F1, F5 and F7.
 
+use super::super::asked::NotTaking;
+use super::refused::{a_broker, a_standby_looking, holder, SECOND};
 use super::*;
 
 /// The lag a member is ready under here: a third of a second.
@@ -66,6 +68,102 @@ async fn a_standby_behind_past_its_bound_through_a_slow_read_stays_ready_and_say
     assert!(
         lag >= 1_000,
         "its lag is reported while the read goes on: {lag} ms at most"
+    );
+    following.abort();
+}
+
+/// The review's F5: ready and the take are one predicate. A standby whose
+/// ask the broker takes and whose change log's tail it does not hold,
+/// beside a Lease left free by a writer that died: it is not ready, and it
+/// takes nothing. The tail held, it is ready and takes the seat, within
+/// the broker's settling of it, the second its following waits before
+/// asking the broker again, and a look. Before, ready needed the tail and
+/// the take did not: never ready, it took the Lease at its first look.
+#[tokio::test(start_paused = true)]
+async fn a_standby_whose_tail_the_broker_does_not_hold_is_not_ready_and_takes_no_free_lease_until_it_is(
+) {
+    let (broker, bus) = a_broker("ready-tail");
+    // The broker refuses its subscription.
+    broker.subscriptions.store(1, Ordering::SeqCst);
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let following = tokio::spawn(follow_as(
+        Arc::clone(&bus),
+        "book",
+        READY_LAG,
+        None,
+        Some(Arc::clone(&seen)),
+    ));
+    let api = Unreliable::default();
+    let looking = a_standby_looking(&api, "bor-b_1", &seen);
+    // Past a lease duration of looks and asks.
+    tokio::time::sleep(8 * SECOND).await;
+    assert_eq!(
+        seen.not_taking(),
+        Some(NotTaking::TailNotHeld),
+        "its ask taken, its tail not held"
+    );
+    assert!(!ready(), "the tail not held: the process is not ready");
+    assert_eq!(
+        holder(&api),
+        None,
+        "and what is not ready takes no free Lease: one predicate"
+    );
+    // The broker holds it now, settling in 300 ms.
+    *broker.settles_in.lock().unwrap() = Duration::from_millis(300);
+    broker.subscriptions.store(0, Ordering::SeqCst);
+    let held = tokio::time::Instant::now();
+    assert!(
+        tokio::time::timeout(3 * SECOND, looking)
+            .await
+            .expect("a dead writer's seat is taken once the tail is held")
+            .expect("its look"),
+        "it holds the lease"
+    );
+    let took = held.elapsed();
+    println!("the tail held to the take: {} ms", took.as_millis());
+    assert!(
+        took <= Duration::from_millis(300) + 2 * SECOND,
+        "taken {took:?} after the broker held the tail: its settling, a second, a look"
+    );
+    assert_eq!(holder(&api), Some("bor-b_1".into()));
+    until("ready", ready).await;
+    following.abort();
+}
+
+/// F5, by connection: the tail held on one connection says nothing of the
+/// next. A standby ready on its connection, its connection made again at a
+/// server that takes its ask and has not settled its tail: not ready, and
+/// no free Lease taken, until the broker holds the tail there. Before, the
+/// tail was asked of the broker once, at the member's start.
+#[tokio::test(start_paused = true)]
+async fn a_connection_made_again_holds_no_tail_until_the_broker_holds_it_there() {
+    let (broker, bus) = a_broker("ready-tail-again");
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let following = tokio::spawn(follow_as(
+        Arc::clone(&bus),
+        "book",
+        READY_LAG,
+        None,
+        Some(Arc::clone(&seen)),
+    ));
+    tokio::time::sleep(3 * SECOND).await;
+    assert_eq!(seen.not_taking(), None, "asked and held on its connection");
+    assert!(ready());
+    // Made again, at a server that refuses its tail's subscription.
+    broker.made_again(1, false);
+    let api = Unreliable::default();
+    let looking = a_standby_looking(&api, "bor-b_1", &seen);
+    tokio::time::sleep(8 * SECOND).await;
+    assert_eq!(seen.not_taking(), Some(NotTaking::TailNotHeld));
+    assert!(!ready(), "the tail was held on the connection before only");
+    assert_eq!(holder(&api), None, "and no free Lease is taken on this one");
+    broker.subscriptions.store(0, Ordering::SeqCst);
+    assert!(
+        tokio::time::timeout(3 * SECOND, looking)
+            .await
+            .expect("taken once the tail is held on this connection")
+            .expect("its look"),
+        "it holds the lease"
     );
     following.abort();
 }

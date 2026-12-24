@@ -11,10 +11,12 @@
 //! one waits for a member the broker takes, and a writer keeps its own
 //! through the gap (M5 7.2). With the broker down for every member and
 //! the writer gone, the Lease stays free until a member's connection is
-//! made and its ask taken. Ready needs the broker
-//! to have held the tail's subscription too ([`held`]), and rests on its
-//! database having answered before it stood by (its schema verified at its
-//! start).
+//! made and its ask taken. Both need the broker to hold the tail's
+//! subscription on that connection too ([`held`]; the review of
+//! ebbdb1e5..c2c7e322, F5: ready needed it and the take did not, so a
+//! standby whose tail was refused was never ready and took a free Lease),
+//! and rest on its database having answered before it stood by (its
+//! schema verified at its start).
 //!
 //! **Whether the writer answers is no part of it.** A standby applies
 //! nothing it hears, and its following is dropped when it takes the Lease:
@@ -83,6 +85,9 @@ pub(crate) enum NotTaking {
     Refused,
     /// It has no connection to the broker now.
     NoConnection,
+    /// The broker does not hold its change log's tail on the connection it
+    /// has now, or has not said so yet.
+    TailNotHeld,
 }
 
 /// What a standby says, once, while the broker refuses its ask and its
@@ -114,6 +119,8 @@ struct Said {
     logged: Option<(&'static str, u64)>,
     /// Since when it has been refused on the connection it has.
     refused: super::refused::RefusedSince,
+    /// The connection the broker held its change log's tail on.
+    tail: Option<u64>,
 }
 
 impl Asked {
@@ -174,11 +181,32 @@ impl Asked {
         if now.lost {
             return Some(NotTaking::NoConnection);
         }
-        match self.said().ask {
-            Ask::Taken(on) if on == now.connection => None,
+        let said = self.said();
+        match said.ask {
+            Ask::Taken(on) if on == now.connection => {
+                (said.tail != Some(on)).then_some(NotTaking::TailNotHeld)
+            }
             Ask::Refused(on) if on == now.connection => Some(NotTaking::Refused),
             _ => Some(NotTaking::NotAskedYet),
         }
+    }
+
+    /// The broker held the tail's subscription, asked with `before` and
+    /// `after` what [`Self::refusals`] read on each side: held on that
+    /// connection where it was one throughout, and on none otherwise.
+    /// Whether it was.
+    pub(crate) fn tail_held(&self, before: Refusals, after: Refusals) -> bool {
+        let one = before.connection == after.connection && !before.lost && !after.lost;
+        if one {
+            self.said().tail = Some(after.connection);
+        }
+        one
+    }
+
+    /// Whether the broker held the tail on the connection it has now.
+    pub(crate) fn tail_is_held(&self) -> bool {
+        let now = self.refusals();
+        !now.lost && self.said().tail == Some(now.connection)
     }
 
     /// A standby's look, made `at`: refused on the connection it has for
@@ -244,11 +272,11 @@ impl Asked {
     }
 
     /// Whether the member following is ready, at one ask of its writer:
-    /// `within` whether its lag is under its bound, `tail_held` whether the
-    /// broker has held the tail's subscription. A standby is ready where it
-    /// could take the Lease; a `reader` by its lag alone.
+    /// `within` whether its lag is under its bound. A standby is ready
+    /// where it could take the Lease ([`Self::not_taking`]); a `reader` by
+    /// its lag alone.
     // INTERIM(v33): a standby beside a live writer of its own release that has stopped answering reads ready, its lag reported and not judged; a roll then replaces the frozen writer (DL 2026-12-23, third round)
-    pub(crate) fn ready(&self, [within, tail_held]: [bool; 2], reader: bool) -> bool {
+    pub(crate) fn ready(&self, within: bool, reader: bool) -> bool {
         if reader {
             self.said().ready = within;
             return within;
@@ -258,7 +286,7 @@ impl Asked {
             Some(NotTaking::NoConnection) => NOT_READY_NO_CONNECTION,
             Some(NotTaking::Refused) => NOT_READY_REFUSED,
             Some(NotTaking::NotAskedYet) => NOT_READY_NOT_ASKED,
-            None if !tail_held => NOT_READY_TAIL,
+            Some(NotTaking::TailNotHeld) => NOT_READY_TAIL,
             None => READY,
         };
         let mut said = self.said();
@@ -290,10 +318,17 @@ pub(crate) fn taken<T>(asked: &Result<T, meridian_bus::BusError>) -> bool {
 }
 
 /// Returns once the broker holds `topic`'s subscription on `bus`
-/// ([`Bus::subscribed_to`]), asked again every second until it does.
-pub(crate) async fn held(bus: &Bus, topic: &str) {
-    while bus.subscribed_to(topic).await.is_err() {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+/// ([`Bus::subscribed_to`]), asked again every second until it does: for a
+/// standby, on one connection, told to `seen` ([`Asked::tail_held`]).
+pub(crate) async fn held(bus: &Bus, topic: &str, seen: Option<&Asked>) {
+    loop {
+        let before = seen.map(Asked::refusals);
+        let held = bus.subscribed_to(topic).await.is_ok();
+        match seen.zip(before) {
+            Some((seen, before)) if held && seen.tail_held(before, seen.refusals()) => return,
+            None if held => return,
+            _ => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
     }
 }
 

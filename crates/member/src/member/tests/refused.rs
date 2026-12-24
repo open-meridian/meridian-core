@@ -19,10 +19,10 @@ use super::*;
 /// whether it refuses the member's asks. An ask it refuses is dropped, so
 /// its asker hears nothing for as long as it waits, as at a real server;
 /// the refusal is counted when `says` says.
-struct Broker {
+pub(super) struct Broker {
     inner: meridian_bus::MemoryBackend,
     connection: AtomicU64,
-    subscriptions: AtomicU64,
+    pub(super) subscriptions: AtomicU64,
     refuses_asks: AtomicBool,
     publishes: Arc<AtomicU64>,
     says: std::sync::Mutex<Says>,
@@ -36,7 +36,7 @@ struct Broker {
     /// connection gone again.
     unsettled: AtomicBool,
     /// How long the broker takes to settle a subscription asked of it.
-    settles_in: std::sync::Mutex<Duration>,
+    pub(super) settles_in: std::sync::Mutex<Duration>,
     /// Whether the member's connection is lost, the next not made yet: its
     /// asks hear nothing, and nothing is said of them.
     lost: AtomicBool,
@@ -148,7 +148,7 @@ impl meridian_bus::Backend for Broker {
 impl Broker {
     /// The member's connection made again, at a server that refuses
     /// `subscriptions` of its change log's and, where `asks`, its asks.
-    fn made_again(&self, subscriptions: u64, asks: bool) {
+    pub(super) fn made_again(&self, subscriptions: u64, asks: bool) {
         self.connection.fetch_add(1, Ordering::SeqCst);
         self.lost.store(false, Ordering::SeqCst);
         self.subscriptions.store(subscriptions, Ordering::SeqCst);
@@ -159,7 +159,7 @@ impl Broker {
 
 /// A member's bus on a broker of its own, on its first connection, nothing
 /// refused.
-fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
+pub(super) fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
     let broker = Arc::new(Broker {
         inner: meridian_bus::MemoryBackend::new(),
         connection: AtomicU64::new(1),
@@ -210,11 +210,11 @@ async fn a_writer_watched(
     (broker, api, elector, serving_on, downs)
 }
 
-fn holder(api: &Unreliable) -> Option<String> {
+pub(super) fn holder(api: &Unreliable) -> Option<String> {
     api.held.lock().unwrap().as_ref().map(|r| r.holder.clone())
 }
 
-const SECOND: Duration = Duration::from_secs(1);
+pub(super) const SECOND: Duration = Duration::from_secs(1);
 
 /// PR 254's rollback (run 51472980591): the conductor's, the lake's and
 /// the street store's upgraded writers, each refused its subscriptions by
@@ -446,6 +446,7 @@ async fn a_lease_that_names_a_refused_member_is_released_and_not_kept() {
         ..Refusals::default()
     };
     seen.asked(taken, taken, true);
+    assert!(seen.tail_held(taken, taken));
     assert!(
         tokio::time::timeout(5 * SECOND, looking).await.is_ok(),
         "its ask taken: it takes the free Lease"
@@ -477,6 +478,7 @@ async fn a_take_after_a_gated_stretch_names_the_member_it_watched_release_the_le
     tokio::time::sleep(3 * SECOND).await;
     let now = seen.refusals();
     seen.asked(now, now, true);
+    assert!(seen.tail_held(now, now));
     let elector = tokio::time::timeout(5 * SECOND, standing)
         .await
         .expect("its ask taken: it takes the free Lease")
@@ -503,7 +505,7 @@ fn a_member(api: &Unreliable, named: &str) -> Elector<Unreliable> {
 
 /// A standby `named` on the free lease of `api`, its look every second
 /// gated by `seen`: its task, ended when it holds the lease.
-fn a_standby_looking(
+pub(super) fn a_standby_looking(
     api: &Unreliable,
     named: &str,
     seen: &Arc<Asked>,
@@ -568,6 +570,7 @@ async fn standbys_the_broker_refuses_take_no_free_lease_and_the_first_whose_ask_
     // (Refused a minute, it made its connection again itself meanwhile.)
     let now = seen.refusals().connection;
     seen.asked(on(now, 0), on(now, 0), false);
+    assert!(seen.tail_held(on(now, 0), on(now, 0)));
     assert_eq!(seen.not_taking(), None);
     tokio::time::sleep(2 * SECOND).await;
     assert_eq!(
@@ -675,7 +678,7 @@ async fn a_standby_the_broker_refuses_is_not_ready_and_is_once_its_ask_is_taken(
     broker.made_again(0, false);
     assert_eq!(seen.not_taking(), Some(NotTaking::NotAskedYet));
     assert!(
-        !seen.ready([true, true], false),
+        !seen.ready(true, false),
         "nothing asked on the connection it has now: not ready"
     );
     tokio::time::sleep(Duration::from_millis(2_100)).await;
@@ -715,6 +718,7 @@ fn an_ask_that_hears_nothing_never_clears_a_refusal_on_its_connection() {
     // A first ask hears nothing and nothing is counted; its refusal is
     // counted after it returned, and the next ask reads it on both sides.
     let seen = Asked::default();
+    assert!(seen.tail_held(on(0, 0), on(0, 0)));
     seen.asked(on(0, 0), on(0, 0), false);
     assert_eq!(seen.not_taking(), None, "never refused: taken");
     seen.asked(on(0, 1), on(0, 1), false);
@@ -729,6 +733,7 @@ fn an_ask_that_hears_nothing_never_clears_a_refusal_on_its_connection() {
     seen.asked(on(0, 1), on(0, 1), true);
     assert_eq!(seen.not_taking(), None, "shown taken: cleared");
     let seen = Asked::default();
+    assert!(seen.tail_held(on(0, 0), on(0, 0)));
     for _ in 0..3 {
         seen.asked(on(0, 0), on(0, 0), false);
     }
@@ -831,8 +836,9 @@ async fn a_standby_with_no_connection_to_the_broker_is_not_ready_and_takes_no_fr
     };
     // Its ask taken on its first connection: it could take the Lease.
     seen.asked(on(1), on(1), true);
+    assert!(seen.tail_held(on(1), on(1)));
     assert_eq!(seen.not_taking(), None);
-    assert!(seen.ready([true, true], false));
+    assert!(seen.ready(true, false));
     // The connection is lost, the next not made: at once it takes nothing,
     // whatever its last ask said.
     broker.lost.store(true, Ordering::SeqCst);
@@ -850,10 +856,7 @@ async fn a_standby_with_no_connection_to_the_broker_is_not_ready_and_takes_no_fr
             ..on(1)
         };
         seen.asked(lost, lost, false);
-        assert!(
-            !seen.ready([true, true], false),
-            "no connection now: not ready"
-        );
+        assert!(!seen.ready(true, false), "no connection now: not ready");
         tokio::time::sleep(Duration::from_millis(1_100)).await;
     }
     assert_eq!(logged.count(NOT_READY_NO_CONNECTION), 1, "said once");
@@ -865,10 +868,15 @@ async fn a_standby_with_no_connection_to_the_broker_is_not_ready_and_takes_no_fr
     // Made again, at a server that takes its ask: nothing asked on it yet.
     broker.made_again(0, false);
     assert_eq!(seen.not_taking(), Some(NotTaking::NotAskedYet));
-    assert!(!seen.ready([true, true], false));
+    assert!(!seen.ready(true, false));
     seen.asked(on(2), on(2), true);
     assert!(
-        seen.ready([true, true], false),
+        !seen.ready(true, false),
+        "the tail was held on the connection before, not on this one"
+    );
+    assert!(seen.tail_held(on(2), on(2)));
+    assert!(
+        seen.ready(true, false),
         "its ask taken on the connection made: ready"
     );
     assert!(
@@ -963,10 +971,10 @@ fn a_standbys_log_says_why_it_is_not_ready_once_each_time_it_changes() {
             READY,
         ];
         // Nothing asked yet; then refused, three asks running.
-        assert!(!seen.ready([true, false], false));
+        assert!(!seen.ready(true, false));
         for _ in 0..3 {
             seen.asked(on(1, 0), on(1, 1), false);
-            assert!(!seen.ready([true, false], false));
+            assert!(!seen.ready(true, false));
         }
         assert_eq!(counts(all), [1, 1, 0, 0]);
         assert_eq!(
@@ -977,20 +985,21 @@ fn a_standbys_log_says_why_it_is_not_ready_once_each_time_it_changes() {
         // Its connection made again: nothing asked on it; then its ask
         // taken, the tail not held yet; then held: ready, said once.
         broker.made_again(0, false);
-        assert!(!seen.ready([true, false], false));
+        assert!(!seen.ready(true, false));
         assert_eq!(said("INFO", NOT_READY_NOT_ASKED, 2), 1);
         seen.asked(on(2, 0), on(2, 0), true);
         for _ in 0..3 {
-            assert!(!seen.ready([true, false], false));
+            assert!(!seen.ready(true, false));
         }
+        assert!(seen.tail_held(on(2, 0), on(2, 0)));
         for _ in 0..3 {
-            assert!(seen.ready([true, true], false));
+            assert!(seen.ready(true, false));
         }
         assert_eq!(counts(all), [2, 1, 1, 1]);
         assert_eq!(said("INFO", READY, 2), 1);
         // Refused again on the same connection: said again, it changed.
         seen.asked(on(2, 0), on(2, 1), false);
-        assert!(!seen.ready([true, true], false));
+        assert!(!seen.ready(true, false));
         assert_eq!(counts(all), [2, 2, 1, 1]);
     });
 }
