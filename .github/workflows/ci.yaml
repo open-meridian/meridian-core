@@ -686,7 +686,13 @@ jobs:
             artifacts: test-images
             images: tests
             timeout: 30
-          - stage: sim
+          # The ownership model's heavy searches, half to a leg (the
+          # Makefile's SIM_LEG_1 and SIM_LEG_2).
+          - stage: sim-1
+            artifacts: test-images
+            images: tests
+            timeout: 28
+          - stage: sim-2
             artifacts: test-images
             images: tests
             timeout: 28

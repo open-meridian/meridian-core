@@ -10,6 +10,11 @@ mod held;
 mod named;
 mod opened;
 mod reopen;
+mod switching;
+mod take_back;
+
+pub use switching::Switching;
+use take_back::{stream_position, take_back, TakeBack};
 
 /// Where a range stands in one database, as a move reads it: its head, the
 /// last row of its own this database holds (its sequence, digest and
@@ -25,6 +30,15 @@ pub struct RangeTip {
     pub held: u64,
     pub held_digest: Vec<u8>,
     pub held_at_ns: i64,
+}
+
+/// A range's row as one of the lake's databases holds it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Head {
+    pub let_go: bool,
+    pub sequence: u64,
+    pub token: meridian_changes::token::Token,
+    pub writer_group: Option<u32>,
 }
 
 /// How long a range's switch between databases took, part by part (step
@@ -47,15 +61,6 @@ pub struct SwitchTimes {
     pub held: std::time::Duration,
 }
 
-/// The ownership record's switch of a move (M2 4.2 step 4), as the mover
-/// asks it: the item's new token, or why not. `named`, where the record
-/// names the target's group and database already: the token its row holds,
-/// which `switch` answers with nothing changed there.
-pub struct Switching<'a> {
-    pub switch: &'a (dyn Fn() -> std::result::Result<meridian_changes::token::Token, String> + 'a),
-    pub named: Option<meridian_changes::token::Token>,
-}
-
 /// How a range's switch ended (section 6.8).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Switched {
@@ -68,6 +73,9 @@ pub enum Switched {
         target: Vec<u8>,
         at_ns: i64,
     },
+    /// The source, held, holds the range through a sequence short of its
+    /// last move's close: nothing let go, the source as it was.
+    Short { holds: u64 },
     /// The switch did not finish within its bound: the source owns.
     TimedOut,
     /// The source let go at `closing`, its row naming the target, and the
@@ -561,6 +569,14 @@ impl PostgresStore {
         }
         let source = range_tip_of(&mut tx, partition)?.unwrap_or_default();
         let closing = source.head;
+        if let Some(switching) = switching {
+            if switching.short(closing) {
+                return Ok(Switched::Short { holds: closing });
+            }
+            if same {
+                switching.not_opened_since(&mut tx, self, partition)?;
+            }
+        }
         let from = source.writer_group.unwrap_or_else(|| {
             self.groups
                 .owner_by(partition, crate::range::dataset_of(partition))
@@ -615,7 +631,7 @@ impl PostgresStore {
                 // a test stops it here.
                 meridian_changes::moves::points::reached("lake.switch.let-go", partition)
                     .map_err(StoreError::Unavailable)?;
-                let token = (switch.switch)().map_err(StoreError::Unavailable)?;
+                let token = (switch.switch)(closing).map_err(StoreError::Unavailable)?;
                 self.groups.assign(partition, Some(target));
                 let taken_back = ours_key
                     .as_deref()
@@ -665,6 +681,22 @@ impl PostgresStore {
                 Err(failed) => Err(unavailable(failed)),
             };
         }
+        // What the target's group is taken back to with the open, or why it is
+        // not opened: before anything is copied or let go.
+        let source_was = take_back::Source {
+            at,
+            let_go: source.let_go,
+            home: from == target,
+            switched: switching.is_some_and(|s| s.named.is_none() && s.read.moving_to.is_none()),
+        };
+        let stream = ours_key.as_deref().zip(identity);
+        let back = match TakeBack::read(&mut tx, stream, (partition, target), source_was)? {
+            Ok(back) => back,
+            Err(words) => {
+                to.hold_stated(partition, words.clone());
+                return Err(StoreError::Unavailable(words));
+            }
+        };
         // The target at N: the range's rows copied up to N while the source
         // is held, both sides' digests taken again from what was compared.
         let part = std::time::Instant::now();
@@ -694,42 +726,16 @@ impl PostgresStore {
         // The latest versions in the range itself are the target's to keep
         // now: this database's let go, so a latest read here never answers
         // one the target has replaced. Its rows stay, read where it went.
-        // A pointer's source keeps, beside it, the place in the stream the
-        // target takes the range's rows from (`at`, under the target's own
-        // key): what the sweep takes it back to where the target's open was
-        // owed (the review's C3 and C4). Its own source's, where this source
-        // is a pointer already, the open owed.
-        let kept = match ours_key.as_deref() {
-            Some(ours_key) if source.let_go => stream_position(&mut tx, ours_key)?,
-            _ => None,
-        };
-        let keep = if from != target { at } else { None };
+        // A pointer's source keeps, beside it, what the target is taken back
+        // to: the sweep's, where the target's open was owed (the review's C3
+        // and C4; [`TakeBack::keep`]).
         let let_go = |tx: &mut postgres::Transaction<'_>| -> Result<()> {
             tx.execute(
                 "DELETE FROM lake_latest WHERE dataset = $1 AND partition = $2",
                 &[&crate::range::dataset_of(partition), &partition],
             )
             .map_err(unavailable)?;
-            match (keep, ours_key.as_deref()) {
-                (Some(at), Some(ours_key)) => tx.execute(
-                    "INSERT INTO lake_write_ahead (stream, sequence, at_ns, committed_at_ns)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (stream) DO UPDATE SET sequence = EXCLUDED.sequence,
-                        at_ns = EXCLUDED.at_ns, committed_at_ns = EXCLUDED.committed_at_ns",
-                    &[
-                        &ours_key,
-                        &(at.sequence as i64),
-                        &at.at_ns,
-                        &meridian_changes::now_ns(),
-                    ],
-                ),
-                (None, Some(ours_key)) if kept.is_some() => tx.execute(
-                    "DELETE FROM lake_write_ahead WHERE stream = $1",
-                    &[&ours_key],
-                ),
-                _ => Ok(0),
-            }
-            .map_err(unavailable)?;
+            back.keep(tx)?;
             tx.execute(
                 "UPDATE lake_partition SET writer_group = $2, state = 'let-go' WHERE dataset = $1",
                 &[&partition, &(target as i32)],
@@ -741,20 +747,12 @@ impl PostgresStore {
             // The same group, home: the target opened first; the source a
             // pointer after, so a write routed there goes home. Through the
             // record, as another group's: let go first (4.2 step 2).
-            let epoch = to.open_moved_in(
-                self,
-                partition,
-                closing,
-                target,
-                ours_key
-                    .as_deref()
-                    .zip(kept)
-                    .zip(identity)
-                    .map(|((key, kept), identity)| (key, Some(kept), identity)),
-            )?;
+            let epoch = to.open_moved_in(self, partition, closing, target, back.place())?;
             let_go(&mut tx)?;
             if let Err(failed) = tx.commit() {
                 tracing::warn!(partition, %failed, "a range moved home: its old row stays its group's, level with home");
+            } else {
+                back.used(self, partition);
             }
             return Ok(Switched::Moved { closing, epoch });
         }
@@ -762,7 +760,8 @@ impl PostgresStore {
         // write that finds it there waits, never committed or fenced; then
         // the source lets go.
         let epoch = group_epoch(&mut *to.conn()?, target)?;
-        to.point_moved_in(self, partition, closing, target)?;
+        let read = switching.map(|switching| switching.read.token);
+        to.point_under(self, partition, closing, target, read)?;
         let_go(&mut tx)?;
         let committed = tx
             .commit()
@@ -797,7 +796,7 @@ impl PostgresStore {
         // Through the record: its switch before the target opens, and the
         // open under the token it answers (4.2 steps 4-5).
         let token = match switching {
-            Some(switch) => Some((switch.switch)().map_err(StoreError::Unavailable)?),
+            Some(switch) => Some((switch.switch)(closing).map_err(StoreError::Unavailable)?),
             None => None,
         };
         let epoch = token.map_or(epoch, |token| token.epoch);
@@ -812,37 +811,10 @@ impl PostgresStore {
             );
             return Ok(Switched::LetGo { closing, epoch });
         }
-        // Home through the record, its group the same: taken back where its
-        // pointer's own source stood, as the open-first path above takes it.
-        let taken_back = if from == target {
-            ours_key
-                .as_deref()
-                .zip(kept)
-                .zip(identity)
-                .map(|((key, kept), identity)| (key, Some(kept), identity))
-        } else {
-            ours_key
-                .as_deref()
-                .zip(identity)
-                .map(|(key, identity)| (key, at, identity))
-        };
-        match to.open_under(self, partition, closing, target, taken_back, token) {
+        match to.open_under(self, partition, closing, target, back.place(), token) {
             Ok(epoch) => {
                 self.serve([partition]);
-                // Taken back: the point kept beside the pointer let go --
-                // another group's only: home, the key is the group's own
-                // place in this database, which `let_go` kept or let go.
-                if let (Some(_), Some(ours_key), true) = (at, ours_key.as_deref(), from != target) {
-                    if let Err(failed) = self.conn().and_then(|mut conn| {
-                        conn.execute(
-                            "DELETE FROM lake_write_ahead WHERE stream = $1",
-                            &[&ours_key],
-                        )
-                        .map_err(unavailable)
-                    }) {
-                        tracing::warn!(partition, %failed, "a moved range's take-back point stays beside its pointer");
-                    }
-                }
+                back.used(self, partition);
                 Ok(Switched::Moved { closing, epoch })
             }
             Err(failed) => {
@@ -907,79 +879,6 @@ pub(crate) fn taken_from_of(
         .iter()
         .map(|row| (row.get(0), row.get::<_, i64>(1) as u64))
         .collect())
-}
-
-/// A writer group's committed place in the write-ahead stream, under `key`.
-fn stream_position(
-    client: &mut impl GenericClient,
-    key: &str,
-) -> Result<Option<WriteAheadPosition>> {
-    Ok(client
-        .query_opt(
-            "SELECT sequence, at_ns FROM lake_write_ahead WHERE stream = $1",
-            &[&key],
-        )
-        .map_err(unavailable)?
-        .map(|row| WriteAheadPosition {
-            sequence: row.get::<_, i64>(0) as u64,
-            at_ns: row.get(1),
-        }))
-}
-
-/// A move's target's place in the write-ahead stream, under `key`, taken
-/// back to the source's `source` where that is earlier, else back by one
-/// write (spec 6.1). Where the source has no place in the stream, to before
-/// the stream's first write (the review of item 191's finding 3): none of
-/// the range's writes in it were committed by the source, and the target
-/// takes them all again. A target with no place is given one there too: it
-/// takes from the stream's first write all the same, with no run counted
-/// before it, and a batch it took on its view from before the switch --
-/// its `after` none -- is refused.
-///
-/// The step back by one where the two are equal (or the target's is
-/// earlier) is deliberate, not an off-by-one: it is a compare-and-set
-/// invalidation. The target's writer holds the position it last committed,
-/// and a batch whose `after` is not the stored position is refused
-/// `StoreError::PositionMoved` (record_write_ahead_batch). Moving the stored
-/// position, always, is what forces that refusal, so the target reads its
-/// place and the ranges' owners again before its next batch and never takes
-/// the range's rows on a view that still names the source. Left equal, a
-/// stale target would go on skipping them. The write it steps back over is
-/// taken again: an idempotent repeat. A place before the stream's first
-/// write is sequence 0 at the switch's time, so a target there already is
-/// moved all the same; the writer reads no time from it.
-fn take_back(
-    client: &mut impl GenericClient,
-    key: &str,
-    source: Option<WriteAheadPosition>,
-) -> Result<()> {
-    let held = client
-        .query_opt(
-            "SELECT sequence, at_ns FROM lake_write_ahead WHERE stream = $1 FOR UPDATE",
-            &[&key],
-        )
-        .map_err(unavailable)?
-        .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)));
-    let now = meridian_changes::now_ns();
-    let (back, back_at) = match (held, source) {
-        (Some((sequence, _)), Some(at)) if (at.sequence as i64) < sequence => {
-            (at.sequence as i64, at.at_ns)
-        }
-        (Some((sequence, at_ns)), Some(_)) if sequence > 1 => (sequence - 1, at_ns),
-        // Before the stream's first write: the source has no place in it,
-        // the target none, or one back at the first.
-        _ => (0, now),
-    };
-    client
-        .execute(
-            "INSERT INTO lake_write_ahead (stream, sequence, at_ns, committed_at_ns)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (stream) DO UPDATE SET sequence = EXCLUDED.sequence,
-                at_ns = EXCLUDED.at_ns, committed_at_ns = EXCLUDED.committed_at_ns",
-            &[&key, &back, &back_at, &now],
-        )
-        .map_err(unavailable)?;
-    Ok(())
 }
 
 impl PostgresStore {
@@ -1386,8 +1285,8 @@ impl PostgresStore {
         };
         // Never brought down (3.3, lower): opened under a token below the
         // row held here -- fenced by a later generation's finish or undo --
-        // refused as fenced, nothing changed; a pointer keeps a fence's
-        // later generation, where the copied row's is earlier. Under the
+        // refused as fenced, nothing changed; a pointer keeps the greater
+        // whole token, the copied row's or the one held here. Under the
         // record's token only a row let go is opened; one opened already
         // under it is answered as it is, nothing written.
         let row = tx
@@ -1400,13 +1299,21 @@ impl PostgresStore {
         let held = row
             .as_ref()
             .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1)));
+        if let_go {
+            self.not_past(row.as_ref(), partition, closing)?;
+            self.not_open_under(row.as_ref(), partition, token)?;
+        }
         if let (Some(mine), false) = (token, let_go) {
-            if let opened::Stands::Opened =
-                opened::stands(row.as_ref(), partition, closing, group, mine)?
-            {
-                drop(tx);
-                self.opened_here(partition, group, token);
-                return Ok(mine.epoch);
+            match opened::stands(row.as_ref(), partition, closing, group, mine)? {
+                opened::Stands::Opens => {}
+                opened::Stands::Opened => {
+                    drop(tx);
+                    self.opened_here(partition, group, token);
+                    return Ok(mine.epoch);
+                }
+                opened::Stands::Short(holds) => {
+                    return Err(self.not_at_the_close(partition, closing, holds));
+                }
             }
         }
         tx.batch_execute(
@@ -1431,7 +1338,7 @@ impl PostgresStore {
         if let (Some(head), true) = (held, let_go) {
             tx.execute(
                 "UPDATE lake_partition SET generation = $2, epoch = $3
-                  WHERE dataset = $1 AND generation < $2",
+                  WHERE dataset = $1 AND (generation, epoch) < ($2, $3)",
                 &[
                     &partition,
                     &i32::try_from(head.generation).unwrap_or(i32::MAX),

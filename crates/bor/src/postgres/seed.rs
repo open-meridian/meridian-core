@@ -133,10 +133,10 @@ impl PostgresStore {
     /// here, since the store's last migrate container decides across its
     /// databases (`ownership_check_seed`). A group holding nothing here is
     /// left out: another of the book's databases seeds it, and the record
-    /// keeps the greatest. The record raises a seat to it only where the
-    /// seat names no holder, and moves its sequence past it either way: a
-    /// partition moved into a group stands above that group's seat, which
-    /// its holder keeps as it took it.
+    /// keeps the greatest. The record raises a seat to it only where no
+    /// take has ever set the seat, and moves its sequence past it either
+    /// way: a partition moved into a group stands above that group's seat,
+    /// which stays as its last holder took it.
     pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
         self.snapshot(|tx| epochs_in(tx, count))
     }

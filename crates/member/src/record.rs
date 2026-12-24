@@ -222,11 +222,25 @@ impl Seats {
     /// of its databases, and one lags the record once another's re-take
     /// raised it, or once a re-take landed whose store transaction did
     /// not. `held` answers only where this `Seats` took nothing yet.
-    pub fn take_again(&self, holder: &str, why: &str, held: u64) -> Result<Token, NotTaken> {
+    pub fn take_again(
+        &self,
+        holder: &str,
+        why: &str,
+        held: u64,
+    ) -> Result<meridian_changes::seat::Taken, NotTaken> {
         let last = *self.taken.lock().unwrap_or_else(|held| held.into_inner());
         let held = last.map_or(held, |token| token.epoch);
         meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why, held)
-            .map(|token| self.took(token))
+            .inspect(|taken| {
+                self.took(taken.token);
+            })
+            .inspect_err(|not| {
+                // Deposed, or as good as: this member steps down (M2 4.1
+                // step 4; 4.6).
+                if not.steps_down() {
+                    meridian_changes::seat_taken_seen();
+                }
+            })
             .map_err(|failed| self.named(failed))
     }
 }
@@ -263,7 +277,7 @@ pub fn raises(component: &str, floor: bool) -> Result<bool, String> {
 /// each writer group's greatest head epoch its migrate found, at
 /// `writer_groups` (M2 2.5; `ownership_seed_seat`): what a store's `migrate`
 /// does last, after its own schema and grants, as the component's own
-/// login. A seat that names a holder is left at the epoch its holder took
+/// login. A seat a take has set is left at the epoch its last holder took
 /// it at, whatever is found ([`meridian_changes::seat::seed`]): its line
 /// here then says a `seat_epoch` below its `from`. Nothing where the URL is
 /// unset, said once. A seed refused -- a

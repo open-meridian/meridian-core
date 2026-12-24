@@ -114,8 +114,8 @@ help:
 GATE := $(PY) tools/gate.py
 #                    stage=GB: the most each stage may hold above where the gate started
 #                    (after the compile: above where the compile left the disk)
-GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores=13 sim=4 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
-GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores=15 sim=7 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
+GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores=13 sim-1=4 sim-2=4 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
+GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores=15 sim-1=7 sim-2=7 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
 # CI's compile budget is 12.5 (the product owner, 2026-11-10): contract 30
 # adds about 0.1 GB to a compile measured at 12.1 on ubuntu-24.04, past the
 # 12.0 it had.
@@ -146,7 +146,7 @@ endif
 # are pushed, each pulling what it runs (.github/workflows/ci.yaml); the
 # harness stage's suites are the e2e-harness jobs. ci-mirror-check holds
 # that to this list: every stage in exactly one CI job.
-ci-local: gate-start stage-checks stage-images stage-compile stage-stores stage-sim stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
+ci-local: gate-start stage-checks stage-images stage-compile stage-stores stage-sim-1 stage-sim-2 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
 	@$(GATE) finish
 	@echo
 	@echo "ci-local: GREEN"
@@ -160,7 +160,7 @@ ci-stage: gate-start $(addprefix stage-,$(STAGE))
 # and build none again, a submake included (IMAGES, above). Only within
 # ci-local: a stage run alone, or by CI, says where its images come from.
 ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
-stage-stores stage-sim stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
+stage-stores stage-sim-1 stage-sim-2 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
 stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
@@ -181,9 +181,15 @@ stage-compile:    gate-begin-compile test-images build
 # stage's, which held test-store before: the most a stage may hold does not
 # grow.
 # The ownership model's heavy searches (test-sim-ownership), from the tests
-# image, on a runner of their own: CI's sim leg.
-stage-sim:        gate-begin-sim test-sim-ownership
-	@$(GATE) end sim
+# image, in two stages, SIM_LEG_1's and SIM_LEG_2's: CI's sim-1 and sim-2
+# legs, side by side, each on a runner of its own. By a submake each, since
+# one make runs a target once.
+stage-sim-1:      gate-begin-sim-1
+	@$(MAKE) --no-print-directory test-sim-ownership SIM_LEG=1
+	@$(GATE) end sim-1
+stage-sim-2:      gate-begin-sim-2
+	@$(MAKE) --no-print-directory test-sim-ownership SIM_LEG=2
+	@$(GATE) end sim-2
 stage-stores:     gate-begin-stores gate-mark-stores test-store
 	@$(GATE) release stores
 	@$(GATE) end stores
@@ -768,25 +774,61 @@ test: tests-image
 # the ownership model's heavy PR searches get their own named target"): at
 # their PR budgets each takes every thread it is given, so they run here, one
 # at a time, under nextest's sim-ownership profile (.config/nextest.toml),
-# within the lib tier's two minutes a test. CI's sim stage runs them from the
-# tests image; the fast gate's rust stage, where a change reaches
-# meridian-sim, from its own build (SIM_FROM=fast: Dockerfile.rust's
-# sim-tests). Each search's states, depth and time are in the log.
+# within that profile's limit a test. The sim-1 and sim-2 stages run them
+# from the tests image, a leg each; the fast gate's rust stage, where a
+# change reaches meridian-sim, every one from its own build (SIM_FROM=fast:
+# Dockerfile.rust's sim-tests). Each search's states, depth and time are in
+# the log.
+#
+# `make test-sim-ownership` runs every search; SIM_LEG=1 or SIM_LEG=2, that
+# leg's alone. Each search is in exactly one leg (ci-tier-check fails on one
+# in neither or in both), and a leg that ran another number of tests than it
+# names fails. One after another they took up to 26.1 minutes of the CI job's
+# 28, and more than 28 once (run 51527790962). The legs are balanced by each
+# search's time in the build VM on 2026-12-23, CI's log giving only their
+# sum: 567 s and 566 s of 1133 (and 407 and 423 of 2026-12-19's 830). A
+# search added joins the shorter leg.
+SIM_LEG_1 := \
+	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red \
+	ownership::tests::record_control \
+	ownership::tests::record_control_one_group \
+	ownership::tests::record_control_twice \
+	ownership::tests::record_control_twice_one_group \
+	ownership::tests::record_lost_move_one_db \
+	ownership::tests::record_restore \
+	ownership::tests::record_restore_twice \
+	ownership::tests::record_restore_twice_one_group
+SIM_LEG_2 := \
+	ownership::tests::record_lost_move \
+	ownership::tests::review2::record_control_twice_shared \
+	ownership::tests::review2::record_lost_move_one_db_shared \
+	ownership::tests::review2::record_lost_move_shared \
+	ownership::tests::review2::record_restore_shared \
+	ownership::tests::review2::the_fence_finds_the_other_head_let_go_and_open \
+	ownership::tests::review2::the_undo_side_fence_alone_is_red
+SIM_LEG ?=
+SIM_LEG_SEARCHES = $(SIM_LEG_$(SIM_LEG))
+SIM_LOG = .test-sim-ownership$(SIM_LEG:%=-%).log
 SIM_FROM ?= tests
 SIM_TESTS_IMAGE := meridian-core-sim-tests:local
+# Under --exact, `ownership::` is no test's whole name and selects none.
 test-sim-ownership: $(if $(filter fast,$(SIM_FROM)),sim-tests-image,tests-image)
+	@[ -z "$(SIM_LEG)" ] || [ $(words $(SIM_LEG_SEARCHES)) -gt 0 ] \
+		|| { echo "test-sim-ownership FAILED: SIM_LEG=$(SIM_LEG) is no leg; they are 1 and 2, and none runs every search" >&2; exit 1; }
 	@mkdir -p .junit
 	@began=$$(date +%s); \
-	if docker run --rm -e NEXTEST_PROFILE=sim-ownership -e MERIDIAN_JUNIT_DIR=/junit -v "$(CURDIR)/.junit:/junit" \
+	if docker run --rm -e NEXTEST_PROFILE=sim-ownership -e MERIDIAN_JUNIT_DIR=/junit -e MERIDIAN_JUNIT_RUN=$(SIM_LEG) -v "$(CURDIR)/.junit:/junit" \
 	    $(if $(filter fast,$(SIM_FROM)),$(SIM_TESTS_IMAGE),$(TESTS_IMAGE)) \
-	    run-tests -p meridian-sim --lib -- --ignored ownership:: >.test-sim-ownership.log 2>&1; then \
-		echo "test-sim-ownership OK: the ownership model's heavy searches pass, each alone, in $$(( $$(date +%s) - began ))s"; \
+	    run-tests -p meridian-sim --lib -- --ignored ownership:: $(if $(SIM_LEG),--exact $(SIM_LEG_SEARCHES)) >$(SIM_LOG) 2>&1; then \
+		echo "test-sim-ownership OK: the ownership model's heavy searches$(SIM_LEG:%=, leg %,) pass, each alone, in $$(( $$(date +%s) - began ))s"; \
 	else \
-		echo "test-sim-ownership FAILED after $$(( $$(date +%s) - began ))s; what failed, and the whole of it in .test-sim-ownership.log:" >&2; \
-		grep -E -A12 -e ' (FAIL|TIMEOUT) \[' -e 'panicked at' -e 'run-tests:' -e 'error:' .test-sim-ownership.log \
+		echo "test-sim-ownership FAILED after $$(( $$(date +%s) - began ))s; what failed, and the whole of it in $(SIM_LOG):" >&2; \
+		grep -E -A12 -e ' (FAIL|TIMEOUT) \[' -e 'panicked at' -e 'run-tests:' -e 'error:' $(SIM_LOG) \
 			| cut -c1-400 | head -200 >&2; \
-		echo "-- the last 30 lines:" >&2; tail -n 30 .test-sim-ownership.log | cut -c1-400 >&2; exit 1; \
+		echo "-- the last 30 lines:" >&2; tail -n 30 $(SIM_LOG) | cut -c1-400 >&2; exit 1; \
 	fi
+	@[ -z "$(SIM_LEG)" ] || grep -qE "Summary .* $(words $(SIM_LEG_SEARCHES)) tests? run: $(words $(SIM_LEG_SEARCHES)) passed" $(SIM_LOG) \
+		|| { echo "test-sim-ownership FAILED: leg $(SIM_LEG) names $(words $(SIM_LEG_SEARCHES)) searches, and the run was:" >&2; grep Summary $(SIM_LOG) >&2; exit 1; }
 
 # meridian-sim's lib test binary from the fast gate's build (Dockerfile.rust's
 # sim-tests), for test-sim-ownership in the rust stage.

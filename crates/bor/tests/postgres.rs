@@ -12,10 +12,12 @@
 //!
 //! One test a process: `make test-store` runs these under cargo-nextest
 //! (tools/run-tests.sh), this binary's tests at once. What two tests
-//! cannot share, they do not: a rebuild takes a lock every test process
-//! shares (`rebuilding`), and a takeover's test a database of its own
-//! (`isolated`), since a takeover ends its database's sessions holding the
-//! partitions' locks. A process a test, because two things hold only that
+//! cannot share, they do not: a test that rebuilds or takes over has a
+//! database of its own (`isolated`). A rebuild holds every partition's lock
+//! while it replays the whole book, which refuses any other test's write
+//! that waits past the hold, and it makes every snapshot again at its own
+//! store's interval; a takeover ends its database's sessions holding those
+//! locks. A process a test, because two things hold only that
 //! way (roadmap v31a item 11; both shown on 2026-11-27, neither ended here):
 //!
 //! - In one libtest process the suite runs out of the database's
@@ -48,54 +50,6 @@ use prost::Message;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A rebuild is the whole book's, every account's (W9.10): it clears every
-/// projection and snapshot and makes them again at its own store's snapshot
-/// interval. These tests share one database and run at once, so a rebuild
-/// by a store at the default interval (1,000) clears the snapshots the
-/// snapshot test's store (every 3) made for its account, and makes none
-/// again for its 12 entries -- the test then found none (`RowCount`, or 0
-/// kept). In a deployment one bor rebuilds, at one interval. The snapshot
-/// test holds this for its whole run, and every other rebuild takes it.
-///
-/// A lock on a file, not a mutex: nextest runs each test in a process of
-/// its own, and this binary's tests at once, so a mutex in one process holds
-/// back no other. The file is named for the test database, which is the
-/// book a rebuild clears; the lock goes with its holder's process, a failed
-/// one's too.
-struct Rebuilding {
-    _held: std::fs::File,
-}
-
-fn rebuilding() -> Rebuilding {
-    let url = url();
-    let database: String = url
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .split('?')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let path = std::env::temp_dir().join(format!("meridian-bor-rebuilds-{database}.lock"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .unwrap_or_else(|failed| panic!("{}: {failed}", path.display()));
-    file.lock()
-        .unwrap_or_else(|failed| panic!("{}: {failed}", path.display()));
-    Rebuilding { _held: file }
-}
-
-/// A rebuild made while no snapshot test is running.
-async fn rebuild(store: &Arc<PostgresStore>) -> usize {
-    let _alone = blocking(rebuilding);
-    blocking(|| store.rebuild()).unwrap()
-}
-
 const PERSON: &str = "https://directory.example.org|8812";
 
 fn unique(tag: &str) -> String {
@@ -104,7 +58,8 @@ fn unique(tag: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{tag}-{now}-{seq}")
+    // The process too: two read one nanosecond, each at its counter's start.
+    format!("{tag}-{now}-{}-{seq}", std::process::id())
 }
 
 fn url() -> String {
@@ -322,9 +277,6 @@ async fn the_journal_refuses_a_sender_changed_once_it_is_kept() {
 /// trigger off for the planting session alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_backfill_takes_each_sender_from_its_cause_and_leaves_a_gap_empty() {
-    // The gap is planted by emptying a cause, which its digest covers: no
-    // rebuild runs until it is put back.
-    let _alone = blocking(rebuilding);
     let (bus, store) = wired();
     let (named, unnamed) = (unique("ACC"), unique("ACC"));
     open(&bus, &named, "INS-AAPL").await;
@@ -482,9 +434,6 @@ async fn the_backfill_gives_the_books_own_entries_the_book_as_sender() {
 /// never ends the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_backfill_counts_a_row_it_cannot_read_and_goes_on() {
-    // An unreadable cause is planted, which its digest covers: no rebuild
-    // runs until it is put back.
-    let _alone = blocking(rebuilding);
     let (bus, store) = wired();
     let base = unique("ACC-bf");
     let (bad, good) = (format!("{base}-a"), format!("{base}-b"));
@@ -821,7 +770,8 @@ async fn reads_answer_in_order_within_their_scope_and_since_a_watermark() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebuild_reproduces_every_projection() {
-    let (bus, store) = wired();
+    let (_url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
     let account = unique("ACC");
     open(&bus, &account, "INS-AAPL").await;
     let recorded = BookEntryReply::decode(
@@ -913,7 +863,7 @@ async fn a_rebuild_reproduces_every_projection() {
     };
     let (before_positions, before_breaks) = blocking(|| (positions(&store), breaks(&store)));
     assert_eq!(read(&before_positions[0].trade_date_quantity), "15.0");
-    rebuild(&store).await;
+    blocking(|| store.rebuild()).unwrap();
     assert_eq!(blocking(|| positions(&store)), before_positions);
     assert_eq!(blocking(|| breaks(&store)), before_breaks);
 
@@ -1003,7 +953,8 @@ fn usd(text: &str) -> Option<Money> {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_order_reaches_its_fill_through_postgres_and_a_rebuild_reproduces_its_records() {
     use meridian_bor::order_service::*;
-    let (bus, store) = wired();
+    let (_url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
     meridian_domain::money::learn("USD", "INS-CASH-USD");
     let account = unique("ACC");
     let scope = Some(vec![account.clone()]);
@@ -1276,7 +1227,7 @@ async fn an_order_reaches_its_fill_through_postgres_and_a_rebuild_reproduces_its
         (aapl.sleeve.as_str(), read(&aapl.trade_date_quantity)),
         ("core", "10".into())
     );
-    rebuild(&store).await;
+    blocking(|| store.rebuild()).unwrap();
     let after = blocking(|| orders(&store));
     assert_eq!(before.orders, after.orders);
     assert_eq!(before.placements, after.placements);
@@ -1952,7 +1903,8 @@ async fn a_key_reused_with_other_bytes_and_no_sender_is_a_conflict() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unmatched_fills_are_found_by_id_listed_by_state_and_rebuilt() {
     use meridian_bor::order_service::*;
-    let (bus, store) = wired();
+    let (_url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
     meridian_domain::money::learn("USD", "INS-CASH-USD");
     let account = unique("ACC-v23");
     let scope = Some(vec![account.clone()]);
@@ -2082,7 +2034,7 @@ async fn unmatched_fills_are_found_by_id_listed_by_state_and_rebuilt() {
         );
     };
     blocking(|| check(&store));
-    rebuild(&store).await;
+    blocking(|| store.rebuild()).unwrap();
     blocking(|| check(&store));
 }
 
@@ -2093,13 +2045,12 @@ async fn unmatched_fills_are_found_by_id_listed_by_state_and_rebuilt() {
 /// again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_and_its_tail_answer_as_the_whole_journal_does() {
-    // No other test's rebuild while this one counts its snapshots.
-    let _alone = blocking(rebuilding);
+    let (url, migrated) = blocking(isolated);
     let store = blocking(|| {
-        let store = PostgresStore::connect(&url(), 8)
+        drop(migrated);
+        let store = PostgresStore::connect(&url, 8)
             .expect("could not reach the test database")
             .with_snapshot_interval(3);
-        store.migrate(&meridian_clock::SystemClock).unwrap();
         Arc::new(store)
     });
     let (bus, store) = wired_with(store);
@@ -2134,7 +2085,7 @@ async fn a_snapshot_and_its_tail_answer_as_the_whole_journal_does() {
         .unwrap();
         watermarks.push(reply.journal.unwrap().sequence);
     }
-    let client = || postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+    let client = || postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let kept: i64 = blocking(|| {
         client()
             .query_one(
@@ -2210,7 +2161,6 @@ async fn a_snapshot_and_its_tail_answer_as_the_whole_journal_does() {
 /// one too, replacing an older format's as at the same entry.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quiet_or_upgraded_account_is_snapshotted_at_start_and_by_a_read() {
-    let _alone = blocking(rebuilding);
     let store = blocking(|| {
         let store = PostgresStore::connect(&url(), 8)
             .expect("could not reach the test database")
@@ -2580,11 +2530,9 @@ async fn a_book_held_at_its_head_is_the_book_the_record_builds() {
 /// itself for a second (found by e2e-book, step 3a).
 #[test]
 fn a_store_of_one_connection_adopts_its_epoch_and_rebuilds() {
-    let migrated = PostgresStore::connect(&url(), 1).unwrap();
-    migrated.migrate(&meridian_clock::SystemClock).unwrap();
+    let (url, migrated) = isolated();
     drop(migrated);
-    let alone = PostgresStore::connect(&url(), 1).unwrap();
-    let _held = rebuilding();
+    let alone = PostgresStore::connect(&url, 1).unwrap();
     alone.rebuild().unwrap();
     assert!(alone.epoch() >= 1);
 }
@@ -2948,7 +2896,7 @@ fn a_new_database_timeline_raises_the_books_epoch() {
     use meridian_changes::timeline::Timeline;
     let (url, store) = isolated();
     let epoch = store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
@@ -2958,6 +2906,7 @@ fn a_new_database_timeline_raises_the_books_epoch() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(epoch + 1));
     assert_eq!(store.epoch(), epoch + 1);
     let why: String = admin
@@ -2981,7 +2930,7 @@ fn a_raise_on_a_new_timeline_is_the_books_epoch_before_its_commit_can_be_read() 
     use meridian_changes::timeline::Timeline;
     let (url, store) = isolated();
     let epoch = store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let hold: i64 = 0x6335_7233;
     admin
@@ -3008,6 +2957,7 @@ fn a_raise_on_a_new_timeline_is_the_books_epoch_before_its_commit_can_be_read() 
                 &[&to],
             )
             .unwrap();
+        store.known_by(to);
     };
     moved(&mut admin, "another/00000002");
     admin
@@ -4525,6 +4475,13 @@ async fn m11_a_write_held_by_a_switch_is_answered_before_its_callers_deadline() 
     assert!(
         refused.contains(&overloaded) && refused.contains("retry="),
         "answered OVERLOADED with a retry-after, never left to time out: {refused}"
+    );
+    // Whose the lock is, the wait cannot say: a rebuild's, a long batch's or
+    // a move's.
+    assert!(
+        !refused.contains("is switching")
+            && refused.contains(&format!("partition {partition}'s lock")),
+        "a move named where any holder's wait ran out: {refused}"
     );
     assert!(
         took < std::time::Duration::from_millis(1_500),
@@ -6096,6 +6053,16 @@ fn apart(url: &str) {
             &[],
         )
         .unwrap();
+    // Group 1's own row, on the identity its writer raised it on (M2 4.6).
+    admin
+        .execute(
+            "INSERT INTO book_writer_group (writer_group, epoch, generation, database_identity)
+             SELECT 1, 20, generation, database_identity FROM book_partition_head
+              WHERE partition = 'control'
+             ON CONFLICT (writer_group) DO UPDATE SET epoch = 20",
+            &[],
+        )
+        .unwrap();
 }
 
 /// Two members of two writer groups over one database, each serving the
@@ -6644,8 +6611,9 @@ async fn an_epoch_an_earlier_move_made_with_no_takeover_is_recorded_before_anyth
         let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
         admin
             .query_one(
-                "INSERT INTO book_writer_group (writer_group, epoch, origin)
-                 SELECT 1, max(epoch) + 1, '' FROM book_partition_head RETURNING epoch",
+                "INSERT INTO book_writer_group (writer_group, epoch, origin, database_identity)
+                 SELECT 1, max(epoch) + 1, '', max(database_identity) FROM book_partition_head
+                 RETURNING epoch",
                 &[],
             )
             .unwrap()
@@ -7832,11 +7800,8 @@ async fn a_partition_moved_away_while_its_group_looks_at_the_timeline_steps_no_m
     blocking(|| {
         let held = Store::epoch(one_store.as_ref());
         assert!(held > 0);
-        let looked = one_store.follow_timeline_from("P4").unwrap();
-        assert!(
-            matches!(looked, Timeline::Same | Timeline::First),
-            "{looked:?}"
-        );
+        let looked = Store::follow_timeline(one_store.as_ref()).unwrap();
+        assert!(matches!(looked, Timeline::Same), "{looked:?}");
         // P4 moved to group 0 between a look's read of its anchor and its
         // follow.
         assert!(mover.begin("P4"));
@@ -7855,7 +7820,7 @@ async fn a_partition_moved_away_while_its_group_looks_at_the_timeline_steps_no_m
         let tip = zero_store.tip("P4").unwrap().unwrap();
         assert_eq!(tip.writer_group, Some(0));
         assert_ne!(tip.epoch, held, "P4 carries group 0's epoch now");
-        let looked = one_store.follow_timeline_from("P4").unwrap();
+        let looked = Store::follow_timeline(one_store.as_ref()).unwrap();
         assert!(
             !matches!(looked, Timeline::NotMine(_)),
             "group 1's member is not deposed by group 0's epoch: {looked:?}"
@@ -7893,6 +7858,9 @@ async fn a_partition_never_written_deposes_no_writer_at_its_groups_look_at_the_t
         admin
             .batch_execute(
                 "UPDATE book_partition_head SET epoch = 20, writer_group = 1 WHERE partition = 'P0';
+                 INSERT INTO book_writer_group (writer_group, epoch, generation, database_identity)
+                 SELECT 1, 20, generation, database_identity FROM book_partition_head
+                  WHERE partition = 'control';
                  UPDATE book_partition_head SET epoch = 10 WHERE partition = 'control'",
             )
             .unwrap();
@@ -7943,7 +7911,7 @@ async fn a_partition_never_written_deposes_no_writer_at_its_groups_look_at_the_t
         }
         let looked = Store::follow_timeline(one_store.as_ref()).unwrap();
         assert!(
-            matches!(looked, Timeline::Same | Timeline::First),
+            matches!(looked, Timeline::Same),
             "anchored on P0: {looked:?}"
         );
         // P0 moved to group 0 by hand: P1 is the first group 1 owns.
@@ -8017,6 +7985,9 @@ fn started_before_its_heads(url: &str, partitions: u32) -> (Arc<GroupsBroker>, [
     admin
         .batch_execute(
             "UPDATE book_partition_head SET epoch = 20, writer_group = 1 WHERE partition = 'P0';
+                 INSERT INTO book_writer_group (writer_group, epoch, generation, database_identity)
+                 SELECT 1, 20, generation, database_identity FROM book_partition_head
+                  WHERE partition = 'control';
              UPDATE book_partition_head SET epoch = 10 WHERE partition = 'control'",
         )
         .unwrap();
@@ -8134,8 +8105,8 @@ async fn a_writer_taken_over_is_found_so_by_heads_made_after_its_takeover_and_it
         }
         assert_eq!(
             Store::follow_timeline(one_store.as_ref()).unwrap(),
-            Timeline::NotMine(10),
-            "the writer taken over is another's by a head made after its takeover"
+            Timeline::NotMine(raised),
+            "the writer taken over is another's by its group's own row"
         );
         let looked = Store::follow_timeline(&successor).unwrap();
         assert!(
@@ -8151,10 +8122,10 @@ async fn a_writer_taken_over_is_found_so_by_heads_made_after_its_takeover_and_it
 /// writer of a third group, at a count of three, taking a partition group 1
 /// owns at a count of two: a lowered count, or a raised one's rollout, the
 /// counts side by side (section 6.3) -- deposes group 1's writer at its
-/// look at the timeline, and is never taken at group 1's epoch by a first
-/// batch (step 3d; section 3; the review of 9c382a7f, finding 3). That
-/// takeover raises no row of group 1's, so its own row alone still reads
-/// as its writer's; the takeover's record at the head's epoch names the
+/// first batch there, and is never taken at group 1's epoch by it (step 3d;
+/// section 3; the review of 9c382a7f, finding 3). That takeover raises no
+/// row of group 1's, which is all a look reads (M2 4.6), so the head's own
+/// compare refuses the batch: the takeover's record at the head's epoch names the
 /// partition, which a head made at the control partition's epoch is by
 /// none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8238,8 +8209,8 @@ async fn a_head_never_written_that_another_groups_takeover_raised_deposes_its_wr
     blocking(move || drop((broker, zero, one, zero_store, one_store, migrated)));
     assert_eq!(
         looked,
-        Timeline::NotMine(raised),
-        "group 1's writer is another's by {taken}, which group 2's takeover raised"
+        Timeline::Same,
+        "the look reads group 1's own row, which group 2's takeover did not raise"
     );
     assert!(
         fenced_by(&written, raised),
@@ -8345,8 +8316,9 @@ async fn a_head_never_written_made_above_its_groups_epoch_deposes_no_writer_and_
 /// not reach -- a third group's, by the switch, while a raised count rolls
 /// out and a member of group 1 still runs at two (section 6.3): the switch
 /// names the head its target's and sets it at that group's epoch, and no
-/// takeover's record names it. It deposes the member at two at its look at
-/// the timeline, and is never taken at group 1's epoch by a first batch:
+/// takeover's record names it. It deposes the member at two at its first
+/// batch there, and is never taken at group 1's epoch by it; a look reads
+/// the group's own row alone (M2 4.6):
 /// that member reads a group past its count as its own rendezvous owner's,
 /// so only the name on the head tells it another writer holds it (step 3d;
 /// section 3; the review of 1dffd174, point 2).
@@ -8457,8 +8429,8 @@ async fn a_head_never_written_moved_to_a_group_past_a_members_count_deposes_its_
     blocking(move || drop((broker, zero, one, zero_store, one_store, migrated)));
     assert_eq!(
         looked,
-        Timeline::NotMine(theirs),
-        "group 1's member at two is another's by {moved}, which the switch gave group 2"
+        Timeline::Same,
+        "the look reads group 1's own row, never {moved}'s head"
     );
     assert!(
         fenced_by(&written, theirs),
@@ -8957,6 +8929,20 @@ fn databases_placing(
     interval: Option<u64>,
     placed: &[(String, u32)],
 ) -> TwoDatabases {
+    databases_reached(count, interval, placed, &|_, url| url.to_string())
+}
+
+/// [`databases_placing`], each member reaching database `d` at what `at`
+/// answers for it and its URL: through a test's own listener, say. The
+/// members' sessions on the record are reached the same way, asked as
+/// `count`, the number past the last database's; the seats are taken, and
+/// the mover moves, on the record itself.
+fn databases_reached(
+    count: usize,
+    interval: Option<u64>,
+    placed: &[(String, u32)],
+    at: &dyn Fn(usize, &str) -> String,
+) -> TwoDatabases {
     use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = (0..count)
@@ -8976,6 +8962,12 @@ fn databases_placing(
     // items, and its stores taken over by the take (M2 4.1 steps 1-2), as
     // bor-bin's holding does.
     let record = placing::book_record_placing("bor_databases", 2, count as u32, placed);
+    let looked_up: Arc<meridian_bor::partition_moves::OpenRecord> = {
+        let record = at(count, &record);
+        Arc::new(move || {
+            postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
+        })
+    };
     let seats = [
         placing::seat_taken(&record, 0, 2),
         placing::seat_taken(&record, 1, 2),
@@ -8984,8 +8976,9 @@ fn databases_placing(
         let groups = Groups::new(group, 2).unwrap();
         let stores: Vec<Arc<PostgresStore>> = urls
             .iter()
-            .map(|url| {
-                let store = PostgresStore::connect(url, 6)
+            .enumerate()
+            .map(|(d, url)| {
+                let store = PostgresStore::connect(&at(d, url), 6)
                     .unwrap()
                     .with_groups(groups)
                     .with_partitions(8);
@@ -8998,7 +8991,9 @@ fn databases_placing(
             })
             .collect();
         let (seated, by) = &seats[group as usize];
-        placing::through_record(&stores, &record, seated);
+        for store in &stores {
+            store.places_through_record(Arc::clone(&looked_up), Arc::clone(seated));
+        }
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores, groups));
         Store::take_over(spread.as_ref(), by).expect("its seat's items taken over");
         let bus = Arc::new(Bus::single(
@@ -9488,13 +9483,10 @@ fn a_look_at_a_new_timeline_and_its_groups_takeover_never_wait_for_each_other() 
         )
         .map(|kept| assert_eq!(kept, 1, "{anchor} is at the epoch its group raised"))
         .unwrap();
+    looking.known_by("another/00000001");
     let (took, looked) = one_behind_the_other(&url, &head_held(&first), takes_over(&successor), {
-        let (looking, anchor) = (Arc::clone(&looking), anchor.clone());
-        move || {
-            looking
-                .follow_timeline_from(&anchor)
-                .map_err(|failed| format!("{failed:?}"))
-        }
+        let looking = Arc::clone(&looking);
+        move || Store::follow_timeline(looking.as_ref()).map_err(|failed| format!("{failed:?}"))
     });
     let took = took.unwrap();
     assert!(took > mine, "{took}");
@@ -9629,13 +9621,10 @@ fn a_look_at_a_new_timeline_and_another_groups_takeover_never_wait_for_each_othe
         )
         .map(|kept| assert_eq!(kept, 1, "{anchor} is at the epoch its group raised"))
         .unwrap();
+    looking.known_by("another/00000001");
     let (took, looked) = one_behind_the_other(&url, &head_held(&first), takes_over(&zero), {
-        let (looking, anchor) = (Arc::clone(&looking), anchor.clone());
-        move || {
-            looking
-                .follow_timeline_from(&anchor)
-                .map_err(|failed| format!("{failed:?}"))
-        }
+        let looking = Arc::clone(&looking);
+        move || Store::follow_timeline(looking.as_ref()).map_err(|failed| format!("{failed:?}"))
     });
     let took = took.expect("group 0's takeover");
     assert!(
@@ -9666,6 +9655,10 @@ fn a_rebuild_and_a_look_at_a_new_timeline_never_wait_for_each_other() {
     migrated.make_partitions(8).unwrap();
     let alone = Arc::new(PostgresStore::connect(&url, 2).unwrap().with_partitions(8));
     let mine = takes_over(&alone)().unwrap();
+    // The rebuild's own store, its token good on this timeline: one whose
+    // token is not is refused before it holds a partition's head (M2 3.3).
+    let rebuilding = PostgresStore::connect(&url, 2).unwrap().with_partitions(8);
+    assert_eq!(rebuilding.adopt().unwrap(), mine);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -9675,13 +9668,11 @@ fn a_rebuild_and_a_look_at_a_new_timeline_never_wait_for_each_other() {
         )
         .map(|kept| assert_eq!(kept, 1, "the control head is at the epoch raised"))
         .unwrap();
+    alone.known_by("another/00000001");
     let (rebuilt, looked) = one_behind_the_other(
         &url,
         &head_held("P1"),
-        {
-            let alone = Arc::clone(&alone);
-            move || Store::rebuild(alone.as_ref()).map_err(|failed| format!("{failed:?}"))
-        },
+        move || Store::rebuild(&rebuilding).map_err(|failed| format!("{failed:?}")),
         {
             let alone = Arc::clone(&alone);
             move || Store::follow_timeline(alone.as_ref()).map_err(|failed| format!("{failed:?}"))
@@ -10893,6 +10884,7 @@ async fn review_a2_a_group_writing_away_follows_that_databases_timeline() {
                 &[],
             )
             .unwrap();
+        one.database(0).known_by("another/00000001");
         let found = Store::follow_timeline(&one).unwrap();
         assert!(matches!(found, Timeline::Moved(_)), "{found:?}");
     });
@@ -10957,6 +10949,7 @@ async fn a_writer_taken_over_at_home_that_follows_another_databases_new_timeline
             &[],
         )
         .unwrap();
+        one.database(0).known_by("another/00000001");
         let looked = Store::follow_timeline(&one).unwrap();
         let Timeline::Moved(taken) = looked else {
             panic!("the gap: database 0's Moved answered, not home's NotMine: {looked:?}");
@@ -14118,6 +14111,9 @@ async fn the_scheduled_check_finds_a_missing_child_across_two_databases() {
 #[path = "postgres/seats.rs"]
 mod seats;
 
+#[path = "postgres/generations.rs"]
+mod generations;
+
 #[path = "postgres/seed.rs"]
 mod seed;
 
@@ -14132,3 +14128,9 @@ mod placing;
 
 #[path = "postgres/moved_in.rs"]
 mod moved_in;
+
+#[path = "postgres/silent.rs"]
+mod silent;
+
+#[path = "postgres/kept.rs"]
+mod kept;

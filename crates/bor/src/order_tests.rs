@@ -248,6 +248,20 @@ async fn send_from<M: Message>(
     })
 }
 
+/// What a fill's handler read of [`CALL_230`] before its lock, for a test
+/// that decides under the lock itself: a record not read is never priced.
+fn the_calls_record_read() -> std::collections::BTreeMap<String, crate::decide::RecordSays> {
+    let says = crate::decide::RecordSays {
+        asset_class: true,
+        currency: true,
+        code: "CHF".into(),
+        instrument_type: InstrumentType::ListedOption as i32,
+        multiplier: Some("100".parse().unwrap()),
+        ..Default::default()
+    };
+    [(CALL_230.to_string(), says)].into_iter().collect()
+}
+
 fn code(detail: &str) -> Option<RefusalReason> {
     meridian_bus::read_refusal(detail).and_then(|(reason, _)| RefusalReason::try_from(reason).ok())
 }
@@ -4183,6 +4197,7 @@ async fn a_leg_recorded_before_contract_31_sent_again_is_answered_with_its_first
     let ctx = crate::decide::Context {
         instance_id: ME.into(),
         received_at_ns: NOW,
+        records: the_calls_record_read(),
         ..Default::default()
     };
     let mut recorded = leg.clone();
@@ -4241,6 +4256,7 @@ async fn a_held_package_execution_whose_entry_the_journal_lacks_is_a_fault_not_a
     let ctx = crate::decide::Context {
         instance_id: ME.into(),
         received_at_ns: NOW,
+        records: the_calls_record_read(),
         ..Default::default()
     };
     let mut leg = one_call(&placement, "LEG-V-6", MultiLegReportingType::Leg);

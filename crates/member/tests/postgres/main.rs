@@ -6,6 +6,7 @@
 //! that module's tests, and a module added here is named by a target or runs
 //! nowhere (tools/check_test_targets.py).
 
+mod control_timeline;
 mod database_rights;
 mod floor;
 mod grants;

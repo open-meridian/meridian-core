@@ -84,18 +84,27 @@ impl PostgresStore {
         Ok(epoch)
     }
 
-    /// The ranges whose row this database holds let go by a move (M2 3.3),
-    /// read at once.
-    pub fn let_go_ranges(&self) -> Result<std::collections::BTreeSet<String>> {
+    /// How this database holds each range's row, read at once.
+    pub fn heads_held(&self) -> Result<std::collections::BTreeMap<String, Head>> {
         Ok(self
             .conn()?
             .query(
-                "SELECT dataset FROM lake_partition WHERE state = 'let-go'",
+                "SELECT dataset, state, head, generation, epoch, writer_group FROM lake_partition",
                 &[],
             )
             .map_err(unavailable)?
             .iter()
-            .map(|row| row.get(0))
+            .map(|row| {
+                (
+                    row.get(0),
+                    Head {
+                        let_go: row.get::<_, &str>(1) == meridian_changes::moves::LET_GO,
+                        sequence: row.get::<_, i64>(2).max(0) as u64,
+                        token: meridian_changes::captured::stored(row.get(3), row.get(4)),
+                        writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),
+                    },
+                )
+            })
             .collect())
     }
 
@@ -140,9 +149,25 @@ impl PostgresStore {
     }
 
     /// Hold `item` unserved by this store's writer, with why, beside those
-    /// held already ([`meridian_changes::Fence::hold_one`]).
+    /// held already ([`meridian_changes::Fence::hold_one`]). In `ha` the
+    /// words say what waits with it: the group's writer goes no further in
+    /// its stream than the range's first write refused.
     pub fn hold_one(&self, item: &str, why: String) {
-        self.fence.hold_one(item, why);
+        self.fence.hold_one(item, self.with_its_stream(why));
+    }
+
+    /// [`Self::hold_one`], for a reason read that may last until a person
+    /// acts ([`meridian_changes::Fence::hold_stated`]).
+    pub fn hold_stated(&self, item: &str, why: String) {
+        self.fence.hold_stated(item, self.with_its_stream(why));
+    }
+
+    /// `why`, a hold's words, and in `ha` what waits with it.
+    pub(super) fn with_its_stream(&self, why: String) -> String {
+        match self.stream_identity() {
+            Some(_) => format!("{why}; its writer group's write-ahead stream waits behind it"),
+            None => why,
+        }
     }
 
     /// The number of the lake database this store writes, of the

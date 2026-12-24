@@ -778,6 +778,22 @@ def self_test() -> int:
     planted = workflow.replace('tools/ci-images.sh save "$RUNNER_TEMP/cluster-images" analytics\n', "", 1)
     assert planted != workflow and any("loads ['analytics'], which ci.yaml saves in no artifact" in m
                                        for m in legs_check(planted, needed))
+    # Each heavy search of the ownership model in exactly one leg: one added
+    # to the model and to no leg, one in both, a name no search has, and a
+    # leg no stage runs, or that another leg's stage runs, each refused.
+    searches = sim_searches(here)
+    assert len(searches) > 1 and sim_check(makefile, searches, stages) == [], sim_check(makefile, searches, stages)
+    assert any("ownership::tests::added is in no leg" in m
+               for m in sim_check(makefile, [*searches, "ownership::tests::added"], stages))
+    first = re.search(r"^SIM_LEG_1 := \\\n\t(\S+)", makefile, re.M).group(1)
+    planted = makefile.replace("SIM_LEG_2 := ", f"SIM_LEG_2 := {first} ", 1)
+    assert any(f"{first} is in SIM_LEG_1 and SIM_LEG_2" in m for m in sim_check(planted, searches, stages))
+    assert any(f"SIM_LEG_1 names {first}, which is no heavy search" in m
+               for m in sim_check(makefile, [s for s in searches if s != first], stages))
+    assert any("SIM_LEG_2 is not run" in m for m in sim_check(makefile, searches, [s for s in stages if s != "sim-2"]))
+    planted = makefile.replace("test-sim-ownership SIM_LEG=2", "test-sim-ownership SIM_LEG=1", 1)
+    assert planted != makefile and any("SIM_LEG_2 is not run" in m for m in sim_check(planted, searches, stages))
+    assert {"sim-1", "sim-2"} <= set(select(["crates/sim/src/ownership/tests.rs"])["stages"])
     for job in ("ci-local", "release-candidate"):
         for gate in GATING:
             block = jobs_of(workflow)[job]

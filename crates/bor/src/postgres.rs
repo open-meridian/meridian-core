@@ -321,6 +321,21 @@ impl PostgresStore {
         &self.watch
     }
 
+    /// What this writer knows its database by, made `identity`: what a
+    /// failover leaves it holding (tests).
+    #[doc(hidden)]
+    pub fn known_by(&self, identity: &str) {
+        let _alone = self.watch.alone();
+        self.watch.settled(identity);
+        self.fence.known_by(identity);
+    }
+
+    /// Hold the record's answer to a take before its raise here
+    /// ([`meridian_changes::Fence::hold_taken`]).
+    pub fn hold_taken(&self, by: &meridian_changes::TookOver) {
+        self.fence.hold_taken(by);
+    }
+
     /// The same store, placing new accounts over `count` partitions (step
     /// 3d; section 6.3).
     pub fn with_partitions(mut self, count: u32) -> Self {
@@ -510,9 +525,11 @@ impl PostgresStore {
     }
 
     fn conn(&self) -> Result<Connection> {
+        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does and is refused naming no database, so its caller's deadline answers first, until rows PR 1b refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
         let mut conn = self.pool.get().map_err(unavailable)?;
-        // A connection opened on a new database timeline: the epoch raised
-        // before this one commits anything there (contract v30, stage C).
+        // A new database timeline met, or a commit refused on one: looked at
+        // before this connection is used (M2 4.6). What holds a commit to
+        // the timeline is its own compare (`try_batch`).
         if self.watch.moved() {
             match self.follow_on(&mut conn) {
                 Err(failed) => {
@@ -532,204 +549,6 @@ impl PostgresStore {
             }
         }
         Ok(conn)
-    }
-
-    /// Follow the database's timeline on `conn` for this writer (contract
-    /// v30, stage C): on a new one every partition's epoch raised as a
-    /// takeover raises it, adopted, and the takeover recorded with that
-    /// cause. Nothing where it writes under no epoch.
-    fn follow_on(&self, conn: &mut Connection) -> Result<meridian_changes::timeline::Timeline> {
-        self.follow_from(conn, None)
-    }
-
-    /// [`Self::follow_on`] from the partition a look read as this group's
-    /// just before (tests: read before a move's switch committed).
-    #[doc(hidden)]
-    pub fn follow_timeline_from(
-        &self,
-        anchor: &str,
-    ) -> Result<meridian_changes::timeline::Timeline> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
-        self.follow_from(&mut conn, Some(anchor))
-    }
-
-    fn follow_from(
-        &self,
-        conn: &mut Connection,
-        seen: Option<&str>,
-    ) -> Result<meridian_changes::timeline::Timeline> {
-        use meridian_changes::timeline::Timeline;
-        let _alone = self.watch.alone();
-        let mine = self.fence.epoch();
-        if mine == 0 {
-            return Ok(Timeline::Same);
-        }
-        let mut by = meridian_changes::TookOver {
-            member: meridian_changes::member().to_string(),
-            previous: String::new(),
-            why: meridian_changes::timeline::DATABASE_TIMELINE.to_string(),
-            at_ns: meridian_changes::now_ns(),
-            token: None,
-            items: Vec::new(),
-        };
-        // Where this process's writer holds its seat through the record, a
-        // new timeline re-takes it there, under a fresh epoch, before the
-        // heads are raised to it (M2 4.6): read with no lock, before the
-        // store's transaction, none held across the record's call. Not
-        // taken again: nothing raised, nothing settled, and the next look
-        // tries again. Taken again, this look raises, whatever moves before
-        // its transaction: `left` stands there.
-        let mut left = None;
-        if let Some(retake) = meridian_changes::seat::retake_of(self.retakes_as) {
-            let anchor = match seen {
-                Some(seen) => Some(seen.to_string()),
-                None => anchor_of(&mut **conn, self.groups, Some(&self.fence))?,
-            };
-            if let Some(anchor) = anchor {
-                left = self.timeline_left(&mut **conn, &anchor)?;
-                if left.is_some() {
-                    match retake(&by, mine) {
-                        Ok(token) => by.token = Some(token),
-                        Err(why) => {
-                            self.watch.unsettled();
-                            return Ok(Timeline::NotRetaken(why));
-                        }
-                    }
-                }
-            }
-        }
-        // How a look ends: nothing kept, or committed, an epoch adopted
-        // around the commit where the look raised it.
-        enum Looked {
-            NoneOwned,
-            Left,
-            Same(String),
-            Found(Timeline, String, Option<meridian_changes::token::Token>),
-        }
-        transaction::write_ending(
-            conn,
-            unavailable,
-            |tx| {
-                let anchor = match seen {
-                    Some(seen) => Some(seen.to_string()),
-                    None => anchor_of(&mut **tx, self.groups, Some(&self.fence))?,
-                };
-                let Some(anchor) = anchor else {
-                    return Ok(Looked::NoneOwned);
-                };
-                // A group past the first anchors on a partition it writes: held
-                // here against a move's switch while it is followed, and read again
-                // under that hold (step 3d; CI 43621875619). A partition moved away
-                // after it was read carries its new group's epoch, which is never
-                // this member's deposer: looked at again at the next look.
-                if !self.groups.holds_control() {
-                    // As it is, with no lock: the same, as it nearly always is,
-                    // takes none, as the first group's look takes none
-                    // (`timeline::follow`). One statement reads whose it is, its
-                    // epoch and the identity kept, so a move's switch is wholly
-                    // before it or after it.
-                    let identity = meridian_changes::timeline::database_identity(&mut **tx)
-                        .map_err(unavailable)?;
-                    let as_it_is = tx
-                        .query_opt(
-                            "SELECT partition, writer_group, epoch, database_identity
-                       FROM book_partition_head WHERE partition = $1 AND state = 'open'",
-                            &[&anchor],
-                        )
-                        .map_err(unavailable)?
-                        .filter(|row| owned_in_row(self.groups, row));
-                    let Some(as_it_is) = as_it_is else {
-                        return Ok(Looked::Left);
-                    };
-                    if left.is_none()
-                        && !identity.is_empty()
-                        && as_it_is.get::<_, i64>(2) as u64 == self.looks_at(&anchor)
-                        && as_it_is.get::<_, String>(3) == identity
-                    {
-                        return Ok(Looked::Same(identity));
-                    }
-                    // Not the same: this look may raise, and `raise` takes the
-                    // control head, then this group's own row, then the heads. So
-                    // both are taken here, in the lock order (`raise`), before
-                    // the anchor, a head, is held (the review of 6ff9564e, finding
-                    // 1, case D: the look held the anchor and waited for the
-                    // group's row, its group's takeover the other way round).
-                    tx.execute(
-                        "SELECT 1 FROM book_partition_head WHERE partition = $1 FOR UPDATE",
-                        &[&CONTROL_PARTITION],
-                    )
-                    .map_err(unavailable)?;
-                    tx.execute(
-                        "SELECT 1 FROM book_writer_group WHERE writer_group = $1 FOR UPDATE",
-                        &[&(self.groups.mine() as i32)],
-                    )
-                    .map_err(unavailable)?;
-                    let still = tx
-                        .query_opt(
-                            "SELECT partition, writer_group FROM book_partition_head
-                      WHERE partition = $1 AND state = 'open' FOR SHARE",
-                            &[&anchor],
-                        )
-                        .map_err(unavailable)?
-                        .is_some_and(|row| owned_in_row(self.groups, &row));
-                    if !still {
-                        return Ok(Looked::Left);
-                    }
-                }
-                let left = match &left {
-                    Some(left) => Some(left.clone()),
-                    None => self.timeline_left(&mut **tx, &anchor)?,
-                };
-                if let Some(left) = left {
-                    self.follow_from_left(tx, &anchor, &left)?;
-                }
-                let (groups, here) = (self.groups, self.database_number());
-                let (found, identity, raised) = meridian_changes::timeline::follow(
-                    tx,
-                    "book_partition_head",
-                    &anchor,
-                    self.looks_at(&anchor),
-                    |tx| raise(tx, &by, groups, self.retakes_as, here),
-                )
-                .map_err(unavailable)?;
-                Ok(Looked::Found(found, identity, raised))
-            },
-            |looked, commit| match looked {
-                Looked::NoneOwned => Ok(Timeline::Same),
-                // Its partition moved away while it looked: on a timeline
-                // met and not settled, no connection is handed out to write
-                // the group's others at their old token.
-                Looked::Left if self.watch.moved() => Err(StoreError::Unavailable(
-                    "the database is on a new timeline, and the partition this writer's look \
-                     read moved away while it looked: ask again"
-                        .into(),
-                )),
-                Looked::Left => Ok(Timeline::Same),
-                Looked::Same(identity) => {
-                    commit.commit().map_err(unavailable)?;
-                    self.watch.settled(&identity);
-                    Ok(Timeline::Same)
-                }
-                Looked::Found(found, identity, raised) => {
-                    // Its own raise is its token, whole as the raise
-                    // answered it, before the raise can be read (R9).
-                    match raised {
-                        Some(token) => self.fence.adopt_committing(token, || commit.commit()),
-                        None => commit.commit(),
-                    }
-                    .map_err(unavailable)?;
-                    if let Timeline::Moved(epoch) = found {
-                        tracing::warn!(
-                            epoch,
-                            identity,
-                            "the book's database is on a new timeline: the epoch is raised, and followers past it reload"
-                        );
-                    }
-                    self.watch.settled(&identity);
-                    Ok(found)
-                }
-            },
-        )
     }
 
     /// The start-up's snapshots (v26's core; W9.10's note "when a snapshot
@@ -2411,6 +2230,11 @@ impl PostgresStore {
             )
             .map_err(unavailable)?
             .map(|row| row.get(0));
+        self.found_beside(account_id, here)
+    }
+
+    /// [`Self::found`], this database's own row of the account read as `here`.
+    fn found_beside(&self, account_id: &str, here: Option<String>) -> Result<Found> {
         // Only an account moves between partitions, and only where the
         // book has several: any other key's row here, or none, is its
         // record, and no other database is asked for it.
@@ -2544,6 +2368,11 @@ impl PostgresStore {
     /// 2026-11-24, findings 1 and 3): on a connection waited for
     /// [`HEAD_CHECKOUT`] at most, each statement given as long, and any
     /// failure the act's refusal to be asked again -- never an answer.
+    /// The bound is on the wait for a connection and on the statement, not
+    /// on the pool's own check of an idle session it hands out: one of a
+    /// database gone silent since is held until the network ends it
+    /// (`tcp_user_timeout`, 5 s in the cluster), each idle session once.
+    // INTERIM(v32): the pool's check of an idle session is outside this read's bound, so the first reads of a database gone silent wait for the network to end each idle session (`tcp_user_timeout`) and not for HEAD_CHECKOUT, until the whole checkout is bounded (the review of PR 257's hand-on, finding 3)
     fn asked<T>(
         &self,
         account_id: &str,
@@ -2768,7 +2597,8 @@ impl PostgresStore {
                 // Held while a move switches the partition (step 3d; section 6.8):
                 // its switch holds the lock, and a batch waits for it at most
                 // `moves.holdSeconds`, then is answered OVERLOADED with a
-                // retry-after.
+                // retry-after. The wait does not say who holds it: a rebuild
+                // and another batch take it too, so the words name no holder.
                 // The bound set in the same statement as the lock, so a batch takes
                 // no more round trips than it did.
                 // Never past the caller's deadline (section 6.8).
@@ -2781,7 +2611,7 @@ impl PostgresStore {
         .map_err(|failed| match failed.code() {
             Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE) => {
                 Unbatched::Whole(StoreError::Held(format!(
-                    "partition {partition} is switching to another writer group: ask again in a moment"
+                    "partition {partition}'s lock was held elsewhere for {hold_ms} ms: ask again in a moment"
                 )))
             }
             _ => whole(failed),
@@ -2791,8 +2621,12 @@ impl PostgresStore {
                 // head row's epoch is its own.
                 let read_head = |tx: &mut postgres::Transaction<'_>| {
                     tx.query_opt(
-                        "SELECT sequence, epoch, last_digest, writer_group, generation, state
-                   FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+                        &format!(
+                            "SELECT sequence, epoch, last_digest, writer_group, generation, state,
+                                    {}
+                               FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+                            meridian_changes::timeline::IDENTITY
+                        ),
                         &[&partition],
                     )
                     .map_err(whole)
@@ -2813,6 +2647,15 @@ impl PostgresStore {
                         })?
                     }
                 };
+                // The database's identity, by the statement that locked the
+                // head (M2 3.3): on another than the one this writer's token
+                // was made good on, nothing here is decided from it.
+                let identity: String = held.get(6);
+                // None made good here yet -- between a take and its raise --
+                // is refused the same: a head let go is not opened either.
+                let (_, good_on) = self.fence.presented(partition);
+                self.good_here(tx, good_on.as_deref(), &identity)
+                    .map_err(Unbatched::Whole)?;
                 // A head let go here, or held above this writer's token for
                 // it: the record's row decides, where the record is wired
                 // (M2 4.2 step 5; 7.1: the refreshed map is the learn; DL
@@ -2832,7 +2675,16 @@ impl PostgresStore {
                     generation: u32::try_from(held.get::<_, i32>(4)).unwrap_or_default(),
                     epoch: held.get::<_, i64>(1) as u64,
                 } > self.fence.token_of(partition);
-                if (let_go || above) && self.looks_up_in_record() {
+                // Open below it: this writer's raise passed it by, or a
+                // failover brought it back. The record says whether it holds
+                // what its last move closed at (M2 4.2 step 5).
+                let below = !let_go
+                    && !above
+                    && meridian_changes::token::Token {
+                        generation: u32::try_from(held.get::<_, i32>(4)).unwrap_or_default(),
+                        epoch: held.get::<_, i64>(1) as u64,
+                    } < self.fence.token_of(partition);
+                if (let_go || above || below) && self.looks_up_in_record() {
                     if let Some(row) = self.row_in_record(partition).map_err(Unbatched::Whole)? {
                         if self
                             .mine_to_learn(partition, &row)
@@ -2840,10 +2692,18 @@ impl PostgresStore {
                         {
                             self.fence.learn(partition, row.token, row.database);
                             self.groups.assign(partition, Some(row.writer_group));
-                            if let_go {
+                            let sequence = held.get::<_, i64>(0).max(0) as u64;
+                            if let_go
+                                || row.short_of_close(partition, "", sequence).is_some()
+                                || placing::never_opened(
+                                    row.closed_sequence,
+                                    held.get(0),
+                                    held.get(1),
+                                )
+                            {
                                 return Err(Unbatched::Opens(row));
                             }
-                        } else if let_go
+                        } else if (let_go || below)
                             && self
                                 .learnt_elsewhere(partition, &row)
                                 .map_err(Unbatched::Whole)?
@@ -2852,7 +2712,7 @@ impl PostgresStore {
                                 partition: partition.to_string(),
                                 group: row.writer_group,
                             }));
-                        } else if let_go
+                        } else if (let_go || below)
                             && row.moving_to.is_none()
                             && row.writer_group != self.groups.mine()
                             && row.writer_group < self.groups.count()
@@ -2929,10 +2789,14 @@ impl PostgresStore {
                 // process and steps its member down.
                 // Compared as tokens, generation then epoch (M2 3.1).
                 // One read of the fence: the token compared is the token
-                // written, both parts (R6; M2 2.3).
+                // written, both parts (R6; M2 2.3), with the identity it was
+                // made good on -- none since a take answered meanwhile, not
+                // raised here yet: refused, and never written.
                 // This writer's token for this item (M2 2.3: a token per
                 // item), the seat's unless the record answered one above it.
-                let token = self.fence.token_of(partition);
+                let (token, good_on) = self.fence.presented(partition);
+                self.good_here(tx, good_on.as_deref(), &identity)
+                    .map_err(Unbatched::Whole)?;
                 let mine = token.epoch;
                 let head_token = meridian_changes::token::Token {
                     generation: u32::try_from(held.get::<_, i32>(4)).unwrap_or_default(),
@@ -2960,7 +2824,7 @@ impl PostgresStore {
                 let to = if unwritten_above {
                     Some(token)
                 } else {
-                    match self.fence.compare_item(partition, head_token) {
+                    match self.fence.compare_presented(token, head_token) {
                         Ok(meridian_changes::Admitted::Held) => None,
                         Ok(meridian_changes::Admitted::Raises(to)) => Some(to),
                         Err(refused) => return Err(Unbatched::Whole(refused.into())),
@@ -2986,7 +2850,7 @@ impl PostgresStore {
                         // Above it and not this writer's to take: refused as
                         // the compare refuses a lower epoch, said to the process.
                         if unwritten_above {
-                            if let Err(refused) = self.fence.compare_item(partition, head_token) {
+                            if let Err(refused) = self.fence.compare_presented(token, head_token) {
                                 return Err(Unbatched::Whole(refused.into()));
                             }
                         }
@@ -3304,14 +3168,9 @@ impl PostgresStore {
             })?;
         }
         if !self.groups.several() {
-            let control = conn
-                .query_one(
-                    "SELECT epoch, generation FROM book_partition_head WHERE partition = $1",
-                    &[&CONTROL_PARTITION],
-                )
-                .map_err(unavailable)?;
-            let epoch: i64 = control.get(0);
-            let generation: i32 = control.get(1);
+            let (now, control) = look::group_row(&mut *conn, 0).map_err(unavailable)?;
+            let control = control.ok_or_else(|| no_epoch_yet(0))?;
+            let epoch = control.token.epoch as i64;
             // One group, its writer starting (ruled 2026-11-18): a
             // partition held at an epoch not the control partition's was
             // another group's before the count was lowered, and is this
@@ -3323,7 +3182,13 @@ impl PostgresStore {
             // with this member the stale one (run 46082830508); gone when
             // v32 items 1 and 3 record the count, ordered, in the ownership
             // record.
-            let _alone = starting.then(|| self.adopting.lock().expect("adopting poisoned"));
+            let _alone = self.adopting.lock().expect("adopting poisoned");
+            // Adopted only on the identity the row's token was made good on
+            // (M2 4.6): on another, taken over.
+            if self.fence.epoch() == 0 && !now.is_empty() && control.good_on != now {
+                drop(conn);
+                return self.start_on_a_new_timeline();
+            }
             if starting && self.fence.epoch() == 0 {
                 let held_apart: bool = conn
                     .query_one(
@@ -3340,7 +3205,7 @@ impl PostgresStore {
             }
             return Ok(self
                 .fence
-                .adopt_once_token(meridian_changes::captured::stored(generation, epoch))
+                .adopt_once_on(control.token, control.good_on)
                 .epoch);
         }
         // Several groups (step 3d; section 6.3): the epoch its partitions
@@ -3352,47 +3217,35 @@ impl PostgresStore {
             return Ok(self.fence.epoch());
         }
         let (mine, others) = epochs_of(&mut *conn, self.groups)?;
-        // The group's own epoch (`book_writer_group`, step 3d): the control
-        // partition's for group 0; a later group's row, kept while it owns
-        // nothing, so a partition moved back to it carries its epoch.
-        let anchor = own_epoch(&mut *conn, self.groups.mine())?;
-        let shared = mine.iter().min() == mine.iter().max();
-        let adopted = match (anchor, mine.first()) {
-            // Its row, and every partition it owns under it.
-            (Some(epoch), _) if mine.iter().all(|e| *e == epoch) && !others.contains(&epoch) => {
-                Some(epoch)
-            }
-            // No row yet (a group writing before `book_writer_group`): its
-            // partitions' shared epoch, recorded as its own.
-            (None, Some(epoch)) if shared && !others.contains(epoch) => {
-                keep_own_epoch(&mut *conn, self.groups.mine(), *epoch)?;
-                Some(*epoch)
-            }
-            _ => None,
-        };
+        // The group's own row (`look::group_row`): the control partition's
+        // for group 0; a later group's own, kept while it owns nothing, so a
+        // partition moved back to it carries its epoch. With none, or one
+        // not made good on the identity its database has now, it is taken
+        // over (M2 4.6).
+        let (now, row) = look::group_row(&mut *conn, self.groups.mine()).map_err(unavailable)?;
+        if row
+            .as_ref()
+            .is_some_and(|row| !now.is_empty() && row.good_on != now)
+        {
+            drop(conn);
+            return self.start_on_a_new_timeline();
+        }
+        // Its row, and every partition it owns under it.
+        let adopted = row.filter(|row| {
+            mine.iter().all(|e| *e == row.token.epoch) && !others.contains(&row.token.epoch)
+        });
         // An epoch no takeover recorded -- one an earlier release's move
         // made for this group (CI 43820357549), or its partitions' shared
         // one no takeover raised -- recorded now as this member's, before
         // anything commits under it (review t7, M1 and L3).
         // Recorded at the generation the epoch is adopted with: a takeover
         // is a token's (R4; M2 2.4).
-        let generation = match adopted {
-            Some(epoch) => generation_at(&mut *conn, epoch)?,
-            None => 0,
-        };
-        if let Some(epoch) = adopted {
-            record_adopted(
-                &mut *conn,
-                self.groups,
-                meridian_changes::token::Token { generation, epoch },
-            )?;
+        if let Some(row) = &adopted {
+            record_adopted(&mut *conn, self.groups, row.token)?;
         }
         drop(conn);
         match adopted {
-            Some(epoch) => Ok(self
-                .fence
-                .adopt_once_token(meridian_changes::token::Token { generation, epoch })
-                .epoch),
+            Some(row) => Ok(self.fence.adopt_once_on(row.token, row.good_on).epoch),
             // Its partitions were assigned to it -- the count changed -- or
             // it has no epoch of its own yet: it takes them over, and its
             // row records the epoch.
@@ -3408,9 +3261,18 @@ impl PostgresStore {
     /// command, so its batch takes it for one in the partition found -- its
     /// first, or the one the record placed it first in (DL 2026-12-20,
     /// rows part 5 item 4, Q1).
-    fn found_for(&self, command: &mut Command) -> Result<String> {
+    ///
+    /// `handing` where this member's view holds the account in another
+    /// group's partition: the record is asked before this database
+    /// ([`Self::found_to_hand_on`]).
+    fn found_for(&self, command: &mut Command, handing: bool) -> Result<String> {
         command.nowhere_else = false;
-        match self.found(&command.account_id)? {
+        let found = if handing {
+            self.found_to_hand_on(&command.account_id)?
+        } else {
+            self.found(&command.account_id)?
+        };
+        match found {
             Found::Opening(to)
                 if self.groups.owns(&to)
                     && !crate::moves::is_book_open(
@@ -3506,7 +3368,7 @@ impl PostgresStore {
             if !self.groups.owns(&partition) {
                 // The guess read again from the record before the act is
                 // handed on: the account may have moved to this group's.
-                let found = self.found_for(&mut command)?;
+                let found = self.found_for(&mut command, true)?;
                 if found != partition {
                     self.place(account_id, &found);
                     partition = found;
@@ -3535,7 +3397,7 @@ impl PostgresStore {
                 Err(StoreError::Moved(now))
                     if now.is_empty() || self.closed_toward_another(&now) =>
                 {
-                    let found = self.found_for(&mut command)?;
+                    let found = self.found_for(&mut command, false)?;
                     self.place(account_id, &found);
                     partition = found;
                 }
@@ -3560,7 +3422,7 @@ impl PostgresStore {
                 // followed; naming the close's, answered from the close.
                 Err(StoreError::Left(to)) => {
                     if self.named_by_record(account_id, &partition) {
-                        let found = self.found_for(&mut command)?;
+                        let found = self.found_for(&mut command, false)?;
                         if found == partition {
                             return Err(StoreError::Held(format!(
                                 "account {account_id} is moving in {partition}: ask again in a moment"
@@ -3898,23 +3760,13 @@ impl Store for PostgresStore {
     }
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
-        let mut conn = self.conn()?;
-        let epoch = transaction::write(&mut conn, unavailable, |tx| {
-            // A deposed writer stopped mid-entry holds the head row it took.
-            if self.groups.several() {
-                // Only its own group's deposed writer: another group's sessions
-                // hold their own partitions, never this group's.
-                end_deposed_holders(tx, self.groups).map_err(unavailable)?;
-            } else {
-                meridian_changes::end_deposed_writers(&mut **tx, &["book_partition_head"])
-                    .map_err(unavailable)?;
-            }
-            raise(tx, by, self.groups, self.retakes_as, self.database_number()).map_err(unavailable)
-        })?;
-        self.fence.adopt_token(epoch);
-        // A token per item, as the record answered them (M2 2.3).
-        self.fence.adopt_taken(by);
-        Ok(epoch.epoch)
+        // The record's answer, held before the raise: between the two, no
+        // commit passes here under the token before it (M2 3.3).
+        self.fence.hold_taken(by);
+        // Not looked at first (`conn`): this raise is what a look would do,
+        // and only it ends the deposed writer's session it may wait for.
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        self.take_over_on(&mut conn, by)
     }
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
@@ -3924,22 +3776,8 @@ impl Store for PostgresStore {
 
     fn head_epoch(&self) -> Result<u64> {
         let mut conn = self.conn()?;
-        if self.groups.several() && !self.groups.holds_control() {
-            // A group past the first: its own row's (step 3d).
-            return Ok(own_epoch(&mut *conn, self.groups.mine())?.unwrap_or(0));
-        }
-        let anchor = anchor_of(&mut *conn, self.groups, None)?;
-        let Some(anchor) = anchor else {
-            return Ok(0);
-        };
-        let epoch: i64 = conn
-            .query_one(
-                "SELECT epoch FROM book_partition_head WHERE partition = $1",
-                &[&anchor],
-            )
-            .map_err(unavailable)?
-            .get(0);
-        Ok(epoch as u64)
+        // Its own row's (step 3d): group 0's is the control partition's.
+        Ok(own_epoch(&mut *conn, self.groups.mine())?.unwrap_or(0))
     }
 
     fn read_changes(
@@ -4404,8 +4242,12 @@ impl Store for PostgresStore {
                 // name, then the other heads by partition, as `raise` takes
                 // them.
                 .query(
-                    "SELECT epoch, generation, partition, state FROM book_partition_head
-                      ORDER BY partition <> $1, partition FOR UPDATE",
+                    &format!(
+                        "SELECT epoch, generation, partition, state, {}
+                           FROM book_partition_head
+                          ORDER BY partition <> $1, partition FOR UPDATE",
+                        meridian_changes::timeline::IDENTITY
+                    ),
                     &[&CONTROL_PARTITION],
                 )
                 .map_err(unavailable)?;
@@ -4415,14 +4257,14 @@ impl Store for PostgresStore {
             for row in epochs {
                 let held = meridian_changes::captured::stored(row.get(1), row.get(0));
                 let partition: String = row.get(2);
+                let (mine, good_on) = self.fence.presented(&partition);
+                self.good_here(tx, good_on.as_deref(), row.get(4))?;
                 // A head a move let go is held by no writer: it refuses the
                 // rebuild, as its pointer epoch did.
                 let let_go = row.get::<_, &str>(3) == meridian_changes::moves::LET_GO;
                 if let_go
-                    || self.fence.compare_item(&partition, held)?
-                        != meridian_changes::Admitted::Held
+                    || self.fence.compare_presented(mine, held)? != meridian_changes::Admitted::Held
                 {
-                    let mine = self.fence.token_of(&partition);
                     return Err(meridian_changes::Fenced { mine, head: held }.into());
                 }
             }
@@ -5021,7 +4863,8 @@ fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
 /// Raise the epoch of every partition `groups`' group owns in `tx` -- every
 /// partition and every group's own row, with one group -- past every epoch
 /// the book holds, and record
-/// who raised it and why (step 3b, `WriterTookOver`): answer the epoch. What
+/// who raised it and why (step 3b, `WriterTookOver`): answer the token, and
+/// the database's identity it is good on, kept on the group's own row. What
 /// a takeover does, and a writer on a new database timeline (contract v30,
 /// stage C). Another group's partitions keep theirs (step 3d).
 ///
@@ -5043,10 +4886,11 @@ fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
 fn raise(
     tx: &mut postgres::Transaction<'_>,
     by: &meridian_changes::TookOver,
+    away: &std::collections::BTreeSet<String>,
     groups: Groups,
     retakes_as: &str,
     here: u32,
-) -> std::result::Result<meridian_changes::token::Token, postgres::Error> {
+) -> std::result::Result<(meridian_changes::token::Token, String), postgres::Error> {
     // The lock order (above), whichever group raises. First the
     // control partition's head: every raise in a database waits here for
     // the one before it, holding nothing, so no two wait for each other
@@ -5078,21 +4922,38 @@ fn raise(
     // them wherever the database sorts it, and is held already.
     let owned: Vec<String> = tx
         .query(
-            "SELECT partition, writer_group FROM book_partition_head ORDER BY partition FOR UPDATE",
+            "SELECT partition, writer_group, sequence, state, epoch FROM book_partition_head
+              ORDER BY partition FOR UPDATE",
             &[],
         )?
         .iter()
         .filter(|row| owned_in_row(groups, row))
+        // An open head behind the sequence its item's last move closed at:
+        // a failover lost the end of what was compared before the record
+        // named it here. Not raised, so never served short (M2 4.2 step 5;
+        // 4.6); nor one no writer opened since. `hold_short` names it.
+        .filter(|row| {
+            row.get::<_, &str>(3) == meridian_changes::moves::LET_GO
+                || (by
+                    .short_of_close(row.get(0), "", row.get::<_, i64>(2).max(0) as u64)
+                    .is_none()
+                    && !placing::never_opened(by.closed_at(row.get(0)), row.get(2), row.get(4)))
+        })
         .map(|row| row.get::<_, String>(0))
         // An item the record names in another database is raised there,
-        // where its data lives, not here (M2 2.2, A11; 4.1 step 2).
-        .filter(|partition| !by.lives_elsewhere(partition, here))
+        // where its data lives, not here (M2 2.2, A11; 4.1 step 2). The
+        // control head is group 0's own row in every database, whichever
+        // one the item is placed in (3.3).
+        .filter(|partition| partition == CONTROL_PARTITION || !by.lives_elsewhere(partition, here))
+        // Nor one the take did not answer and the record places in another
+        // group or database, as read before this transaction (`placed_away`).
+        .filter(|partition| !away.contains(partition))
         .collect();
     let (generation, epoch): (i32, i64) = match by.token {
         // The record's token (M2 2.3, 4.1 step 2): this group's heads and
         // its own row raised to it, generation then epoch (3.1), none
-        // minted here. Where they hold it already they are raised; above
-        // it, refused, nothing written (3.3, lower).
+        // minted here. Where its own row holds it already they are raised;
+        // above it, refused, nothing written (3.3, lower).
         Some(token) => {
             // Each item the record answered above the seat's token -- one a
             // move raised past it (M2 2.3) -- is raised to its own below,
@@ -5122,6 +4983,8 @@ fn raise(
                 .map_or_else(meridian_changes::token::Token::default, |row| {
                     meridian_changes::captured::stored(row.get(0), row.get(1))
                 });
+            let (_, own) = look::group_row(tx, groups.mine())?;
+            let own = own.map_or_else(Default::default, |row| row.token);
             meridian_changes::captured::raise_items_above(
                 tx,
                 "book_partition_head",
@@ -5147,12 +5010,18 @@ fn raise(
             let Some(to) = meridian_changes::captured::raise_to_token(
                 tx,
                 token,
-                held,
+                (held, own),
                 "book_writer_took_over",
                 &by.member,
             )?
             else {
-                return Ok(token);
+                // Raised here already: good on the identity it was raised
+                // on, as the group's row keeps it, whatever this one is.
+                let (_, row) = look::group_row(tx, groups.mine())?;
+                let good_on = row
+                    .filter(|row| row.token == token)
+                    .map_or_else(String::new, |row| row.good_on);
+                return Ok((token, good_on));
             };
             tx.execute(
                 "UPDATE book_partition_head SET generation = $2, epoch = $3
@@ -5230,7 +5099,12 @@ fn raise(
             &generation,
         ],
     )?;
-    Ok(meridian_changes::captured::stored(generation, epoch))
+    // The identity it is good on, kept beside it (M2 3.3, 4.6).
+    let identity = look::keep_identity(tx, groups)?;
+    Ok((
+        meridian_changes::captured::stored(generation, epoch),
+        identity,
+    ))
 }
 
 /// A takeover made by this store's own writer for `why`, named by this
@@ -5306,127 +5180,6 @@ fn record_adopted(
         "the book's writer adopted an epoch no takeover recorded: recorded now as its takeover"
     );
     Ok(())
-}
-
-/// The partition `groups`' group reads its epoch from: `control` with one
-/// group or for group 0, else the first partition it owns; none where it
-/// owns none.
-///
-/// For a writer holding `fence`, never a head never written at another
-/// epoch than its token for it while its group's own epoch is its seat's
-/// (one a move opened at its item's own is its own): made at the control
-/// partition's for a partition this group owns (`make_partitions`, a raised
-/// `bor.partitions`), it is taken at the group's epoch by its first batch,
-/// by this same rule under its head's lock (`try_batch`), and names no
-/// deposer until then (step 3d; section 6.8; PR CI 46568176771, failover
-/// tolerant: P0 moved to group 0 by hand left P1, never written at the
-/// control partition's epoch, the first group 1 owned, and its writer
-/// stepped down on "the store's epoch is 1, another writer's"). A takeover
-/// of the group raises its own row with every partition it owns, so a
-/// writer taken over, its epoch not its group's, still reads that head as
-/// another's; and a head another group's takeover raised
-/// ([`taken_over`]) is read as that writer's. So is a head that names
-/// another group ([`names_no_other`]): one past this member's count, which
-/// `owned_in_row` reads as its rendezvous owner's, given it by the switch
-/// at its own epoch while a raised count rolls out (section 6.3; the review
-/// of 1dffd174, point 2).
-fn anchor_of(
-    client: &mut impl GenericClient,
-    groups: meridian_changes::groups::Groups,
-    fence: Option<&meridian_changes::Fence>,
-) -> Result<Option<String>> {
-    if groups.holds_control() {
-        return Ok(Some(CONTROL_PARTITION.to_string()));
-    }
-    let heads = client
-        .query(
-            "SELECT partition, writer_group, sequence, epoch, generation
-               FROM book_partition_head
-              WHERE state = 'open' ORDER BY partition",
-            &[],
-        )
-        .map_err(unavailable)?;
-    let owned: Vec<&Row> = heads
-        .iter()
-        .filter(|head| owned_in_row(groups, head))
-        .collect();
-    let unwritten_at_another = |head: &Row| {
-        head.get::<_, i64>(2) == 0
-            && fence.is_some_and(|fence| {
-                head.get::<_, i64>(3) as u64 != fence.token_of(head.get(0)).epoch
-            })
-    };
-    // The first head it owns decides, unless it was never written and is
-    // at another epoch while the group's own is the writer's: only then
-    // are the group's own epoch and the takeovers' records read, once each.
-    let Some(first) = owned.first() else {
-        return Ok(None);
-    };
-    if !unwritten_at_another(first)
-        || own_epoch(client, groups.mine())? != fence.map(|fence| fence.epoch())
-    {
-        return Ok(Some(first.get(0)));
-    }
-    let tokens: Vec<(i32, i64)> = owned
-        .iter()
-        .filter(|head| unwritten_at_another(head))
-        .map(|head| (head.get(4), head.get(3)))
-        .collect();
-    let taken = taken_over(client, &tokens)?;
-    Ok(owned
-        .iter()
-        .find(|head| {
-            !unwritten_at_another(head)
-                || !names_no_other(groups, head)
-                || taken.contains(&(head.get(4), head.get(3), head.get(0)))
-        })
-        .map(|head| head.get(0)))
-}
-
-/// Whether the head `row` (its partition, then its `writer_group`) names
-/// no group but `groups`' own: none, as `make_partitions` makes it, or
-/// this one.
-fn names_no_other(groups: Groups, row: &Row) -> bool {
-    row.get::<_, Option<i32>>(1)
-        .is_none_or(|group| group as u32 == groups.mine())
-}
-
-/// The heads the recorded takeovers at `tokens` (each a generation and an
-/// epoch, as stored) raised, each as its token and its partition: what
-/// [`raised_by_a_takeover`] reads of one head, read of a look's every head
-/// in one query (the review of 1dffd174, point 6: a raised `bor.partitions`
-/// leaves a group tens of heads never written, each asked of at every
-/// look). By the whole token, as that is (R4).
-fn taken_over(
-    client: &mut impl GenericClient,
-    tokens: &[(i32, i64)],
-) -> Result<std::collections::HashSet<(i32, i64, String)>> {
-    let (generations, epochs): (Vec<i32>, Vec<i64>) = tokens.iter().copied().unzip();
-    Ok(client
-        .query(
-            "SELECT generation, epoch, unnest(partitions) FROM book_writer_took_over
-              WHERE (generation, epoch) IN (SELECT * FROM unnest($1::integer[], $2::bigint[]))",
-            &[&generations, &epochs],
-        )
-        .map_err(unavailable)?
-        .iter()
-        .map(|row| (row.get(0), row.get(1), row.get(2)))
-        .collect())
-}
-
-/// The generation the heads and group rows at `epoch` hold, the greatest:
-/// what a writer adopting that epoch at start adopts with it (M2 3.1).
-fn generation_at(client: &mut impl GenericClient, epoch: u64) -> Result<u32> {
-    let generation: i32 = client
-        .query_one(
-            "SELECT greatest(
-                (SELECT coalesce(max(generation), 0) FROM book_partition_head WHERE epoch = $1),
-                (SELECT coalesce(max(generation), 0) FROM book_writer_group WHERE epoch = $1))",
-            &[&(epoch as i64)],
-        )
-        .map_err(unavailable)?
-        .get(0);
-    Ok(u32::try_from(generation).unwrap_or_default())
 }
 
 /// Whether a recorded takeover raised `partition`'s head to `epoch`: the
@@ -5585,6 +5338,17 @@ pub struct Tip {
     pub let_go: bool,
 }
 
+/// A partition's head as one of the book's databases holds it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Head {
+    pub let_go: bool,
+    /// Let go, and this database's accounts of it since ([`placing::ACCOUNTS_LET_GO`]).
+    pub accounts_let_go: bool,
+    pub sequence: u64,
+    pub token: meridian_changes::token::Token,
+    pub writer_group: Option<u32>,
+}
+
 fn tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<Tip>> {
     let Some(head) = client
         .query_opt(
@@ -5701,34 +5465,15 @@ fn epoch_row(client: &mut impl GenericClient, group: u32, held: &str) -> Result<
     Ok(row.map(|row| row.get::<_, i64>(0) as u64))
 }
 
-/// `epoch` recorded as writer group `group`'s own where it has none yet (a
-/// group past the first; group 0's is the control partition's), at the
-/// generation the heads at that epoch hold: both parts from the heads the
-/// epoch was read of, never a live epoch at generation 0 (R1).
-fn keep_own_epoch(client: &mut impl GenericClient, group: u32, epoch: u64) -> Result<()> {
-    if group == 0 {
-        return Ok(());
-    }
-    client
-        .execute(
-            "INSERT INTO book_writer_group (writer_group, epoch, origin, generation)
-             VALUES ($1, $2, $3,
-                     (SELECT coalesce(max(generation), 0) FROM book_partition_head WHERE epoch = $2))
-             ON CONFLICT (writer_group) DO NOTHING",
-            &[
-                &(group as i32),
-                &(epoch as i64),
-                &meridian_changes::origin(),
-            ],
-        )
-        .map_err(unavailable)?;
-    Ok(())
+/// A move's switch through the ownership record (M2 4.2 step 4).
+pub struct Switching<'a> {
+    /// The record's switch, asked with the sequence the source closed at:
+    /// the item's new token, or why not.
+    pub switch: &'a dyn Fn(u64) -> std::result::Result<meridian_changes::token::Token, String>,
+    /// The sequence the partition's last move closed at: a source that
+    /// holds less is not let go ([`Switched::Short`]).
+    pub closed: Option<u64>,
 }
-
-/// The ownership record's switch of a move (M2 4.2 step 4), as the mover
-/// asks it: the item's new token, or why not.
-pub type Switching<'a> =
-    dyn Fn() -> std::result::Result<meridian_changes::token::Token, String> + 'a;
 
 /// How a move's switch ended (step 3d; section 6.8).
 #[derive(Debug, Clone, PartialEq)]
@@ -5742,6 +5487,9 @@ pub enum Switched {
         target: Vec<u8>,
         at_ns: i64,
     },
+    /// The source, held, holds the partition through a sequence short of
+    /// its last move's close: nothing let go, the source as it was.
+    Short { holds: u64 },
     /// The switch did not finish within its bound: the source owns.
     TimedOut,
     /// The source let go at `closing`, its head naming the target, and the
@@ -6147,6 +5895,9 @@ impl PostgresStore {
         let began = std::time::Instant::now();
         let left = |began: std::time::Instant| bound.saturating_sub(began.elapsed());
         let same = std::ptr::eq(self, to);
+        let short = |closing: u64| {
+            switching.is_some_and(|switching| switching.closed.is_some_and(|c| closing < c))
+        };
         let mut conn = self.conn()?;
         let timed_out = |failed: &postgres::Error| {
             matches!(
@@ -6195,6 +5946,9 @@ impl PostgresStore {
                         return Ok(Ending::Answered(Switched::TimedOut));
                     };
                     let closing = source.head;
+                    if short(closing) {
+                        return Ok(Ending::Answered(Switched::Short { holds: closing }));
+                    }
                     let mut target_digest = source.held_digest.clone();
                     if differ {
                         target_digest.push(0xff);
@@ -6302,6 +6056,10 @@ impl PostgresStore {
                         return Ok(Err(Switched::TimedOut));
                     };
                     let closing = source.head;
+                    if short(closing) {
+                        warm.undo();
+                        return Ok(Err(Switched::Short { holds: closing }));
+                    }
                     // The target at N: the change log copied up to N while the
                     // source is held, its chain taken again from where it was
                     // before the hold.
@@ -6416,6 +6174,20 @@ impl PostgresStore {
                         },
                     )?;
                     drop(reading);
+                    let from = source.writer_group.unwrap_or_else(|| {
+                        meridian_changes::groups::owner(partition, self.groups.count())
+                    });
+                    if switching.is_some() || from != target {
+                        // The copy's last commit here, with its accounts: the
+                        // head let go at N naming the target, so with it this
+                        // database holds everything before it, a write that
+                        // finds it waits, and the open goes by it (M2 4.2
+                        // steps 3 and 5).
+                        let bounded = left(began).as_millis().max(1).to_string();
+                        warm.execute("SELECT set_config('lock_timeout', $1, true)", &[&bounded])
+                            .map_err(unavailable)?;
+                        to.point_to(warm, partition, target, closing, &source.head_digest)?;
+                    }
                     Ok(Ok((source, part, stale, placed)))
                 })?;
                 // The target's transaction committed: its accounts are there.
@@ -6439,11 +6211,9 @@ impl PostgresStore {
                     return Ok(Ending::Answered(Switched::TimedOut));
                 }
                 if switching.is_some() {
-                    // Through the record (4.2 steps 2, 4, 5): the target's
-                    // head let go naming the target, so a write that finds
-                    // it there waits; the source let go at N; the record's
-                    // switch, and only then the target's open.
-                    to.point_to(partition, target)?;
+                    // Through the record (4.2 steps 2, 4, 5): the source let
+                    // go at N; the record's switch, and only then the
+                    // target's open.
                     tx.execute(
                         "UPDATE book_partition_head SET writer_group = $2, state = 'let-go'
                           WHERE partition = $1",
@@ -6468,11 +6238,10 @@ impl PostgresStore {
                     .map_err(unavailable)?;
                     return Ok(Ending::Home { closing, epoch });
                 }
-                // Another group's: the target's head let go naming it first,
-                // so a write that finds it there waits, never committed or
-                // fenced; then the source lets go.
+                // Another group's: the target's head was let go naming it
+                // with the copy, so a write that finds it there waits, never
+                // committed or fenced; now the source lets go.
                 let epoch = group_epoch(&mut *to.conn()?, target)?;
-                to.point_to(partition, target)?;
                 tx.execute(
                     "UPDATE book_partition_head SET writer_group = $2, state = 'let-go' WHERE partition = $1",
                     &[&partition, &(target as i32)],
@@ -6511,7 +6280,7 @@ impl PostgresStore {
                     meridian_changes::moves::points::reached("book.switch.let-go", partition)
                         .map_err(StoreError::Unavailable)?;
                     let switch = switching.expect("let go here only through the record");
-                    let token = switch().map_err(StoreError::Unavailable)?;
+                    let token = (switch.switch)(closing).map_err(StoreError::Unavailable)?;
                     self.groups.assign(partition, Some(target));
                     // Another group's: its writer opens it from the record
                     // (M2 4.2 step 5; DL 2026-12-20, ruling A). The mover
@@ -6573,7 +6342,9 @@ impl PostgresStore {
                     // Through the record: its switch before the target opens,
                     // and the open under the token it answers (4.2 steps 4-5).
                     let token = match switching {
-                        Some(switch) => Some(switch().map_err(StoreError::Unavailable)?),
+                        Some(switching) => {
+                            Some((switching.switch)(closing).map_err(StoreError::Unavailable)?)
+                        }
                         None => None,
                     };
                     let epoch = token.map_or(epoch, |token| token.epoch);
@@ -6710,21 +6481,47 @@ impl PostgresStore {
             .map_or(0, |row| row.get(0)))
     }
 
-    /// `partition`'s head here let go, naming writer group `group` (its
-    /// state `let-go`; M2 3.3): nothing commits under it, and a write that
-    /// finds it waits. A head held here keeps its token; one made here is
-    /// made at epoch 0, let go.
-    fn point_to(&self, partition: &str, group: u32) -> Result<()> {
-        self.conn()?
+    /// `partition`'s head here let go at `closing`, its digest `digest`,
+    /// naming writer group `group` (its state `let-go`; M2 3.3), in the
+    /// copy's own last transaction `tx`: nothing commits under it, and a
+    /// write that finds it waits. A head held here keeps its token; one
+    /// made here is made at epoch 0, let go. One here past `closing` holds
+    /// more than the copy -- opened and written since it was asked for, or
+    /// let go further on by an earlier move: refused, nothing of the copy
+    /// kept.
+    fn point_to(
+        &self,
+        tx: &mut Transaction<'_>,
+        partition: &str,
+        group: u32,
+        closing: u64,
+        digest: &[u8],
+    ) -> Result<()> {
+        let pointed = tx
             .execute(
                 "INSERT INTO book_partition_head (partition, sequence, epoch, origin, writer_group,
-                                                  state)
-                 VALUES ($1, 0, 0, $3, $2, 'let-go')
+                                                  state, last_digest)
+                 VALUES ($1, $4, 0, $3, $2, 'let-go', $5)
                  ON CONFLICT (partition) DO UPDATE
-                    SET writer_group = EXCLUDED.writer_group, state = 'let-go'",
-                &[&partition, &(group as i32), &meridian_changes::origin()],
+                    SET writer_group = EXCLUDED.writer_group, state = 'let-go',
+                        sequence = EXCLUDED.sequence, last_digest = EXCLUDED.last_digest
+                  WHERE book_partition_head.sequence <= EXCLUDED.sequence",
+                &[
+                    &partition,
+                    &(group as i32),
+                    &meridian_changes::origin(),
+                    &(closing as i64),
+                    &digest,
+                ],
             )
             .map_err(unavailable)?;
+        if pointed == 0 {
+            return Err(StoreError::Unavailable(format!(
+                "{partition}'s head in book database {} is past sequence {closing}: not copied \
+                 over",
+                self.database_number()
+            )));
+        }
         Ok(())
     }
 
@@ -6745,7 +6542,15 @@ impl PostgresStore {
     /// one (M2 4.2 step 5: the target opens under the new token), else
     /// under the group's token held in this database. Under the record's
     /// token, a head held above it is refused as fenced, nothing changed
-    /// (3.3, lower).
+    /// (3.3, lower), and only a head let go exactly at `closing`, the
+    /// sequence the source closed at, is opened: it is the copy's last
+    /// commit, so with it this database holds the accounts and every entry
+    /// before it. The entries alone do not say so. Its digest is `digest`,
+    /// and its last entry's: one whose accounts were let go here since
+    /// ([`Self::forget_partition`]) is not opened. Any other, or none, and
+    /// the partition is held unserved, naming both sequences (4.2 step 5).
+    /// A head open below the token exactly at `closing`, its let-go alone
+    /// lost in a failover, is opened as one let go is.
     pub fn open_under(
         &self,
         partition: &str,
@@ -6755,6 +6560,7 @@ impl PostgresStore {
         token: Option<meridian_changes::token::Token>,
     ) -> Result<u64> {
         let mut conn = self.conn()?;
+        let mut short = None;
         let opened = transaction::write(&mut conn, unavailable, |tx| {
             tx.batch_execute(&format!(
                 "SET LOCAL lock_timeout = {bound};
@@ -6786,7 +6592,7 @@ impl PostgresStore {
                                                           last_digest, writer_group, generation)
                          SELECT $1::text, $2::bigint, $3::bigint, $4::text, $5::bytea,
                                 $6::integer, $7::integer
-                          WHERE $7::integer >= {}
+                          WHERE ($7::integer >= {} AND NOT $8::boolean)
                              OR EXISTS (SELECT 1 FROM book_partition_head WHERE partition = $1)
                          ON CONFLICT (partition) DO UPDATE
                             SET sequence = EXCLUDED.sequence, epoch = EXCLUDED.epoch,
@@ -6794,7 +6600,13 @@ impl PostgresStore {
                                 writer_group = EXCLUDED.writer_group,
                                 generation = EXCLUDED.generation, state = 'open'
                           WHERE NOT $8::boolean
-                             OR (book_partition_head.state = 'let-go'
+                             OR (book_partition_head.sequence = EXCLUDED.sequence
+                                 AND coalesce(book_partition_head.last_digest, ''::bytea)
+                                     = coalesce(EXCLUDED.last_digest, ''::bytea)
+                                 AND (book_partition_head.state = 'let-go'
+                                      OR (book_partition_head.generation,
+                                          book_partition_head.epoch)
+                                          < (EXCLUDED.generation, EXCLUDED.epoch))
                                  AND (book_partition_head.generation, book_partition_head.epoch)
                                      <= (EXCLUDED.generation, EXCLUDED.epoch))",
                         meridian_changes::captured::greatest_generation_of(BOOK_HEADS)
@@ -6819,12 +6631,16 @@ impl PostgresStore {
             if opened == 0 && compared {
                 let held = tx
                     .query_opt(
-                        "SELECT generation, epoch, state, writer_group, sequence
+                        "SELECT generation, epoch, state, writer_group, sequence,
+                                coalesce(last_digest, ''::bytea)
                            FROM book_partition_head WHERE partition = $1",
                         &[&partition],
                     )
                     .map_err(unavailable)?;
+                let mut holds = 0;
+                let mut words = None;
                 if let Some(held) = held {
+                    holds = held.get::<_, i64>(4).max(0) as u64;
                     let head = meridian_changes::token::Token {
                         generation: u32::try_from(held.get::<_, i32>(0)).unwrap_or_default(),
                         epoch: held.get::<_, i64>(1) as u64,
@@ -6844,6 +6660,64 @@ impl PostgresStore {
                     {
                         return Ok(epoch);
                     }
+                    if holds > closing {
+                        return Err(StoreError::Unavailable(format!(
+                            "{partition}'s head in book database {} is held under {head} at \
+                             sequence {holds}, past its last move's close at {closing}: not \
+                             opened under {token}",
+                            self.database_number(),
+                        )));
+                    }
+                    let its: Vec<u8> = held.get(5);
+                    if holds == closing && its != digest {
+                        words = Some(placing::not_its_last_entrys(
+                            partition,
+                            &self.named_here(),
+                            closing,
+                            &its,
+                        ));
+                    }
+                }
+                let words = words.unwrap_or_else(|| {
+                    meridian_changes::assignment::not_the_close(
+                        partition,
+                        &self.named_here(),
+                        closing,
+                        holds,
+                    )
+                });
+                short = Some(words.clone());
+                return Err(StoreError::Unavailable(words));
+            }
+            if opened == 1 && compared {
+                let (holds, last): (i64, Vec<u8>) = tx
+                    .query_opt(
+                        "SELECT last_sequence, coalesce(digest, ''::bytea) FROM book_entry
+                          WHERE partition = $1 ORDER BY last_sequence DESC LIMIT 1",
+                        &[&partition],
+                    )
+                    .map_err(unavailable)?
+                    .map_or_else(Default::default, |row| (row.get(0), row.get(1)));
+                let words = if holds != closing as i64 {
+                    Some(meridian_changes::assignment::not_the_close(
+                        partition,
+                        &self.named_here(),
+                        closing,
+                        holds.max(0) as u64,
+                    ))
+                } else if last != digest {
+                    Some(placing::not_its_last_entrys(
+                        partition,
+                        &self.named_here(),
+                        closing,
+                        digest,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(words) = words {
+                    short = Some(words.clone());
+                    return Err(StoreError::Unavailable(words));
                 }
             }
             if opened == 0 {
@@ -6854,7 +6728,11 @@ impl PostgresStore {
                 );
             }
             Ok(epoch)
-        })?;
+        });
+        if let Some(words) = short {
+            self.hold_one(partition, words);
+        }
+        let opened = opened?;
         // Opened here: served by this writer (M2 4.2 step 5), which holds
         // the item's token where it is its own group's (2.3: a token per
         // item; DL 2026-12-20, ruling A).
@@ -6890,6 +6768,14 @@ impl PostgresStore {
             return Err(StoreError::Unavailable(format!(
                 "{partition}'s head in book database {} is not let go: nothing to reopen",
                 self.database_number()
+            )));
+        }
+        if tip.head_digest == placing::ACCOUNTS_LET_GO {
+            return Err(StoreError::Unavailable(format!(
+                "{partition}'s accounts were let go in book database {}, its head let go there at \
+                 sequence {}, once it was open in another: not reopened without them",
+                self.database_number(),
+                tip.head
             )));
         }
         // Where a source let go, at the last entry it holds: never a copy's
@@ -7082,29 +6968,87 @@ impl PostgresStore {
         Ok(())
     }
 
-    /// The partitions whose head this database holds let go by a move (M2
-    /// 3.3), read at once.
-    pub fn let_go_heads(&self) -> Result<std::collections::BTreeSet<String>> {
+    /// How this database holds each partition's head, read at once.
+    pub fn heads_held(&self) -> Result<std::collections::BTreeMap<String, Head>> {
         Ok(self
             .conn()?
             .query(
-                "SELECT partition FROM book_partition_head WHERE state = 'let-go'",
-                &[],
+                "SELECT partition, state, sequence, generation, epoch, writer_group,
+                        coalesce(last_digest = $1, false)
+                   FROM book_partition_head",
+                &[&placing::ACCOUNTS_LET_GO],
             )
             .map_err(unavailable)?
             .iter()
-            .map(|row| row.get(0))
+            .map(|row| {
+                (
+                    row.get(0),
+                    Head {
+                        let_go: row.get::<_, &str>(1) == meridian_changes::moves::LET_GO,
+                        accounts_let_go: row.get::<_, &str>(1) == meridian_changes::moves::LET_GO
+                            && row.get(6),
+                        sequence: row.get::<_, i64>(2).max(0) as u64,
+                        token: meridian_changes::captured::stored(row.get(3), row.get(4)),
+                        writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),
+                    },
+                )
+            })
             .collect())
     }
 
     /// What this database projected of the accounts `partition` places let
     /// go, their entries kept: the partition moved to another database,
     /// which holds them whole (as [`Self::forget_moved_out`] for an
-    /// account). Says how many accounts.
+    /// account). Its head let go here keeps the close it let go at and says
+    /// first, in its digest's place, that its accounts are let go
+    /// ([`placing::ACCOUNTS_LET_GO`]): it is neither copied from nor opened after,
+    /// a stop between the two included (M2 4.2 step 5). Says how many
+    /// accounts.
+    ///
+    /// Each account goes in its own transaction, under the head's lock and
+    /// only while the head is still let go and says so: a partition moved
+    /// back meanwhile keeps the rest, and one open here keeps them all.
     pub fn forget_partition(&self, partition: &str) -> Result<usize> {
         let accounts = self.accounts_in(partition)?;
-        for account in &accounts {
-            self.forget_moved_out(account)?;
+        let mut conn = self.conn()?;
+        let marked = conn
+            .execute(
+                "UPDATE book_partition_head SET last_digest = $2
+                  WHERE partition = $1 AND state = 'let-go'",
+                &[&partition, &placing::ACCOUNTS_LET_GO],
+            )
+            .map_err(unavailable)?;
+        if marked == 0 {
+            return Ok(0);
+        }
+        meridian_changes::moves::points::reached("book.forget.marked", partition)
+            .map_err(StoreError::Unavailable)?;
+        for (gone, account) in accounts.iter().enumerate() {
+            let still = transaction::write(&mut conn, unavailable, |tx| {
+                let still = tx
+                    .query_opt(
+                        "SELECT 1 FROM book_partition_head
+                          WHERE partition = $1 AND state = 'let-go' AND last_digest = $2
+                            FOR UPDATE",
+                        &[&partition, &placing::ACCOUNTS_LET_GO],
+                    )
+                    .map_err(unavailable)?
+                    .is_some();
+                if still {
+                    Self::forget_account(tx, account)?;
+                }
+                Ok(still)
+            })?;
+            if !still {
+                tracing::info!(
+                    partition,
+                    gone,
+                    kept = accounts.len() - gone,
+                    "a partition moved back while its accounts were let go here: the rest are kept"
+                );
+                return Ok(gone);
+            }
+            self.unplace(account);
         }
         Ok(accounts.len())
     }
@@ -7288,6 +7232,12 @@ impl PostgresStore {
         let _ = self
             .databases
             .set(stores.iter().map(Arc::downgrade).collect());
+    }
+
+    /// Serve each of `items` still held for the words beside it
+    /// ([`meridian_changes::Fence::serve_held_for`]).
+    pub fn serve_held_for(&self, items: &std::collections::BTreeMap<String, String>) {
+        self.fence.serve_held_for(items);
     }
 
     /// Hold `items` unserved by this store's writer, each with why
@@ -7581,24 +7531,33 @@ impl PostgresStore {
     pub fn forget_moved_out(&self, account_id: &str) -> Result<u64> {
         let mut conn = self.conn()?;
         let gone = transaction::write(&mut conn, unavailable, |tx| {
-            let mut gone = 0;
-            for table in ACCOUNT_TABLES
-                .iter()
-                .filter(|table| **table != "book_entry")
-            {
-                gone += tx
-                    .execute(
-                        &format!("DELETE FROM {table} WHERE account_id = $1"),
-                        &[&account_id],
-                    )
-                    .map_err(unavailable)?;
-            }
-            Ok(gone)
+            Self::forget_account(tx, account_id)
         })?;
+        self.unplace(account_id);
+        Ok(gone)
+    }
+
+    fn unplace(&self, account_id: &str) {
         self.placed
             .lock()
             .expect("placements poisoned")
             .remove(account_id);
+    }
+
+    /// [`Self::forget_moved_out`]'s deletes, in `tx`.
+    fn forget_account(tx: &mut Transaction<'_>, account_id: &str) -> Result<u64> {
+        let mut gone = 0;
+        for table in ACCOUNT_TABLES
+            .iter()
+            .filter(|table| **table != "book_entry")
+        {
+            gone += tx
+                .execute(
+                    &format!("DELETE FROM {table} WHERE account_id = $1"),
+                    &[&account_id],
+                )
+                .map_err(unavailable)?;
+        }
         Ok(gone)
     }
 

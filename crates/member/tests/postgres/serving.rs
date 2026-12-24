@@ -414,14 +414,12 @@ fn a_take_refused_for_what_time_settles_is_not_yet_and_a_final_one_is_not() {
     );
 }
 
-/// Review rows PR 1 R4 F6 (a) (M2 I5 as ruled 2026-12-20): the seed
-/// raising the seat's epoch, its holder kept, between a starting writer's
-/// read and its compare-and-set is no other's take: decided from the seat's
-/// change row, a seed's. The writer waits and takes its seat. Before, the
-/// higher epoch under a holder not its own was "another took it", and the
-/// writer stopped.
+/// Review rows PR 1 R4 F6 (a), as ruled 2026-12-23 (F1): a seed between a
+/// starting writer's read and its compare-and-set leaves a held seat as the
+/// writer read it, whatever epoch it is given, and the writer's first take
+/// wins. A held seat at a higher epoch is always another's take.
 #[test]
-fn a_seed_raised_between_a_writers_read_and_its_take_is_waited_out_never_another_took_it() {
+fn a_seed_between_a_writers_read_and_its_take_leaves_a_held_seat_and_the_first_take_wins() {
     super::floor::deposed_at_its_start_stops_and_never_takes_the_seat_again(
         "seeded_compare",
         super::floor::TookMeanwhile::SeededBeforeTheCompare,

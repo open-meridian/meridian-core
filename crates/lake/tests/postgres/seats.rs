@@ -137,7 +137,8 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
         .unwrap()
         .retaking_as("lake-seat-test-retake");
     assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
-    assert_eq!(writer.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::Same);
+    writer.known_by("another/00000001");
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -175,7 +176,8 @@ fn a_new_timeline_re_takes_the_lakes_seat_before_the_raise() {
             Ok(meridian_changes::token::Token {
                 generation: 1,
                 epoch: 50,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(writer.follow_timeline().unwrap(), Timeline::Moved(50));
@@ -194,7 +196,8 @@ fn a_connection_taken_while_another_re_takes_the_lakes_seat_waits_for_the_re_tak
         .unwrap()
         .retaking_as("lake-seat-test-window");
     assert_eq!(writer.take_over(&token(41)).unwrap(), 41);
-    assert_eq!(writer.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::Same);
+    writer.known_by("another/00000001");
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -217,7 +220,8 @@ fn a_connection_taken_while_another_re_takes_the_lakes_seat_waits_for_the_re_tak
             Ok(meridian_changes::token::Token {
                 generation: 1,
                 epoch: 50,
-            })
+            }
+            .into())
         }),
     );
     writer.timeline_watch().opened("another/00000002");
@@ -388,10 +392,15 @@ fn leading_database_one(urls: &[Scratch], generation: i32, epoch: i64) -> Postgr
     let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
     admin
         .execute(
-            "INSERT INTO lake_writer_group (writer_group, epoch, origin, generation)
-             VALUES (1, $1, 'a test', $2)
-             ON CONFLICT (writer_group)
-             DO UPDATE SET epoch = EXCLUDED.epoch, generation = EXCLUDED.generation",
+            &format!(
+                "INSERT INTO lake_writer_group
+                    (writer_group, epoch, origin, generation, database_identity)
+                 VALUES (1, $1, 'a test', $2, {})
+                 ON CONFLICT (writer_group)
+                 DO UPDATE SET epoch = EXCLUDED.epoch, generation = EXCLUDED.generation,
+                               database_identity = EXCLUDED.database_identity",
+                meridian_changes::timeline::IDENTITY
+            ),
             &[&epoch, &generation],
         )
         .unwrap();
@@ -601,6 +610,7 @@ fn each_dataset_is_raised_to_its_own_token_and_a_batch_compares_with_it() {
                 generation: 1,
                 epoch,
             },
+            closed_sequence: None,
         },
     };
     let by = meridian_changes::TookOver {
@@ -705,14 +715,41 @@ fn two_lake_databases(
     Vec<Arc<PostgresStore>>,
     meridian_lake::spread::Spread,
 ) {
+    two_lake_databases_as("lake", bound)
+}
+
+/// [`two_lake_databases`], its seat re-taken as `component`.
+pub(super) fn two_lake_databases_as(
+    component: &'static str,
+    bound: Option<u32>,
+) -> (
+    Vec<Scratch>,
+    Vec<Arc<PostgresStore>>,
+    meridian_lake::spread::Spread,
+) {
+    lake_databases_as(component, 2, 1, bound)
+}
+
+/// `count` lake databases as [`two_lake_databases_as`] has two, the
+/// sessions of the one numbered `silent` bounded.
+fn lake_databases_as(
+    component: &'static str,
+    count: usize,
+    silent: usize,
+    bound: Option<u32>,
+) -> (
+    Vec<Scratch>,
+    Vec<Arc<PostgresStore>>,
+    meridian_lake::spread::Spread,
+) {
     clocked();
-    let urls = two_databases();
+    let urls = databases(count);
     let stores: Vec<Arc<PostgresStore>> = urls
         .iter()
         .enumerate()
         .map(|(d, url)| {
-            let url = match (d, bound) {
-                (1, Some(ms)) => {
+            let url = match (d == silent, bound) {
+                (true, Some(ms)) => {
                     let joined = if url.contains('?') { '&' } else { '?' };
                     format!("{url}{joined}options=-c%20statement_timeout%3D{ms}")
                 }
@@ -722,8 +759,9 @@ fn two_lake_databases(
                 PostgresStore::connect(&url, 4)
                     .unwrap()
                     .with_groups(Groups::one())
-                    .with_databases(2)
-                    .in_database(d as u32),
+                    .with_databases(count as u32)
+                    .in_database(d as u32)
+                    .retaking_as(component),
             )
         })
         .collect();
@@ -748,6 +786,7 @@ pub(super) fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_
                             generation: 1,
                             epoch: *epoch,
                         },
+                        closed_sequence: None,
                     },
                 },
             )
@@ -892,6 +931,215 @@ fn a_lake_database_silent_at_the_raise_refuses_its_datasets_by_name_and_serves_t
         .unwrap()
         .get(0);
     assert_eq!(at_home, 0, "never written at home, while silent or after");
+}
+
+/// M2 4.1 step 2 beside 4.6: a database silent at the take's raise, the
+/// seat taken again for another database meanwhile, and that take raised in
+/// the silent one by a look once it answers. Its datasets are served from
+/// the next write that needs one, under that take: the one before it, which
+/// the silent database never held, is not raised there any more.
+#[test]
+fn a_lake_database_silent_at_the_raise_is_served_under_the_seat_taken_again_since() {
+    use meridian_changes::timeline::Timeline;
+    let component = "lake-seat-test-silent-again";
+    let (urls, stores, spread) = two_lake_databases_as(component, Some(1000));
+    let there = unique("coinbase-2:daily");
+    let subject = unique("LCL-BTC");
+    let written = |at: i64| {
+        let day = format!("2026-10-{at:02}");
+        let row = close(&there, "a", &subject, &day, at);
+        meridian_lake::Store::record(&spread, &there, vec![row], 10 * at)
+    };
+    assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);
+    assert!(stores[1].adopt().unwrap() > 0);
+    let first = close(&there, "a", &subject, "2026-09-01", 1);
+    stores[1].record(&there, vec![first], 1).unwrap();
+    written(1).expect("both answer");
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(45, &[(&there, 1, 45)]);
+    meridian_lake::Store::take_over(&spread, &by).expect("the answering database is served");
+    written(2).expect_err("its database is silent");
+    meridian_changes::seat::retake_through(component, {
+        let there = there.clone();
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let by = with_items_in(60, &[(&there, 1, 60)]);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    stores[0].known_by("another/00000001");
+    assert_eq!(stores[0].follow_timeline().unwrap(), Timeline::Moved(60));
+    admin.batch_execute("ROLLBACK").unwrap();
+    stores[1].follow_timeline().expect("it answers");
+    assert_eq!(dataset_epoch_in(&urls[1], &there), 60, "raised by its look");
+    written(3).expect("served once its database answers");
+}
+
+/// M2 4.6: a take a silent database's look raised once it answered, lost
+/// there by a failover: the next write that needs one of its datasets takes
+/// the seat again. Before, the same token was raised a second time, on the
+/// new timeline, and a follower past what was lost could not tell.
+#[test]
+fn a_take_a_lake_database_raised_and_lost_is_not_raised_there_twice() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let component = "lake-seat-test-raised-twice";
+    let (urls, stores, spread) = two_lake_databases_as(component, Some(1000));
+    let there = unique("coinbase-2:daily");
+    let subject = unique("LCL-BTC");
+    let written = |at: i64| {
+        let day = format!("2026-10-{at:02}");
+        let row = close(&there, "a", &subject, &day, at);
+        meridian_lake::Store::record(&spread, &there, vec![row], 10 * at)
+    };
+    assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);
+    assert!(stores[1].adopt().unwrap() > 0);
+    let first = close(&there, "a", &subject, "2026-09-01", 1);
+    stores[1].record(&there, vec![first], 1).unwrap();
+    written(1).expect("both answer");
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE lake_change_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(45, &[(&there, 1, 45)]);
+    meridian_lake::Store::take_over(&spread, &by).expect("the answering database is served");
+    admin.batch_execute("ROLLBACK").unwrap();
+    stores[1].follow_timeline().expect("raised by its look");
+    assert_eq!(dataset_epoch_in(&urls[1], &there), 45);
+    let taken = Arc::new(AtomicUsize::new(0));
+    meridian_changes::seat::retake_through(component, {
+        let (there, taken) = (there.clone(), Arc::clone(&taken));
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            taken.fetch_add(1, Ordering::SeqCst);
+            let by = with_items_in(60, &[(&there, 1, 60)]);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    // Its failover, the raise lost.
+    admin
+        .batch_execute(
+            "SET session_replication_role = replica;
+             UPDATE lake_change_head SET epoch = 44 WHERE partition = 'control';
+             UPDATE lake_writer_group SET epoch = 44;
+             UPDATE lake_partition SET epoch = 44;
+             DELETE FROM lake_writer_took_over WHERE epoch = 45;",
+        )
+        .unwrap();
+    stores[1].known_by("another/00000001");
+    written(2).expect("taken again, and served");
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "the seat taken again");
+    assert_eq!(dataset_epoch_in(&urls[1], &there), 60, "a fresh epoch");
+}
+
+/// M2 6.2, E3: the seat taken again for a database on a new timeline, and
+/// database 0 silent after. A database that did not fail over raises that
+/// take asking database 0 nothing, and is read and written. Before, the
+/// take's reason was read as its own: it asked for the plugin shards'
+/// numbers, and was refused for as long as database 0 did not answer.
+#[test]
+fn a_healthy_lake_database_raises_a_re_take_with_database_0_silent() {
+    use meridian_changes::timeline::Timeline;
+    let component = "lake-seat-test-healthy";
+    let (urls, stores, spread) = lake_databases_as(component, 3, 0, Some(1000));
+    let there = unique("coinbase-2:daily");
+    let subject = unique("LCL-BTC");
+    let written = |at: i64| {
+        let day = format!("2026-10-{at:02}");
+        let row = close(&there, "a", &subject, &day, at);
+        meridian_lake::Store::record(&spread, &there, vec![row], 10 * at)
+    };
+    assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);
+    for store in &stores[1..] {
+        assert!(store.adopt().unwrap() > 0);
+    }
+    let first = close(&there, "a", &subject, "2026-09-01", 1);
+    stores[2].record(&there, vec![first], 1).unwrap();
+    written(1).expect("every database answers");
+    let by = with_items_in(45, &[(&there, 2, 45)]);
+    meridian_lake::Store::take_over(&spread, &by).expect("raised");
+    written(2).expect("raised");
+    meridian_changes::seat::retake_through(component, {
+        let there = there.clone();
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let by = with_items_in(60, &[(&there, 2, 60)]);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        })
+    });
+    stores[1].known_by("another/00000001");
+    assert_eq!(stores[1].follow_timeline().unwrap(), Timeline::Moved(60));
+    let mut admin = postgres::Client::connect(&urls[0], postgres::NoTls).unwrap();
+    admin
+        .batch_execute(
+            "BEGIN; LOCK TABLE lake_change_head, lake_shard_fence IN ACCESS EXCLUSIVE MODE",
+        )
+        .unwrap();
+    let read = stores[2].read_dataset(&there, DataType::Price, 0, 0);
+    read.expect("read, database 0 silent");
+    written(3).expect("written, database 0 silent");
+    assert_eq!(dataset_epoch_in(&urls[2], &there), 60, "under the re-take");
+    admin.batch_execute("ROLLBACK").unwrap();
+}
+
+/// M2 4.6: a database failed over without a plugin shard's fence row, and
+/// raised there first by a take made for another reason, a lapsed lease's:
+/// the row is made from database 0's, and the shard's writer before it is
+/// refused. Before, the raise read the take's reason alone, made no row and
+/// kept the new identity, so no look after it made one either: a write
+/// stamped below the shard's epoch made the row itself, and was recorded.
+#[test]
+fn a_lapsed_leases_take_on_a_new_timeline_makes_the_shard_rows_it_lost() {
+    use meridian_lake::store::{ShardStamp, StoreError};
+    let (urls, stores, spread) = lake_databases_as("lake-seat-test-shards", 3, 0, None);
+    let there = unique("coinbase-2:daily");
+    let (subject, instance) = (unique("LCL-BTC"), unique("feed"));
+    assert!(meridian_lake::Store::adopt(&spread).unwrap() > 0);
+    for store in &stores[1..] {
+        assert!(store.adopt().unwrap() > 0);
+    }
+    let written = |at: i64, epoch: u64| {
+        let day = format!("2026-10-{at:02}");
+        let row = close(&there, "a", &subject, &day, at);
+        let stamp = [ShardStamp::of(&instance, 1, epoch)];
+        let mut done = stores[2].record_parts(&there, vec![vec![row]], &stamp, 10 * at);
+        done.remove(0)
+    };
+    let by = with_items_in(45, &[(&there, 2, 45)]);
+    meridian_lake::Store::take_over(&spread, &by).expect("raised");
+    written(1, 9).expect("the shard's writer");
+    postgres::Client::connect(&urls[0], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "INSERT INTO lake_shard_fence (instance, shard, epoch) VALUES ($1, 1, 9)",
+            &[&instance],
+        )
+        .unwrap();
+    postgres::Client::connect(&urls[2], postgres::NoTls)
+        .unwrap()
+        .batch_execute(
+            "DELETE FROM lake_shard_fence;
+             UPDATE lake_change_head SET database_identity = 'another/00000001'
+              WHERE partition = 'control'",
+        )
+        .unwrap();
+    let lapsed = with_items_in(60, &[(&there, 2, 60)]);
+    assert_ne!(lapsed.why, meridian_changes::timeline::DATABASE_TIMELINE);
+    meridian_lake::Store::take_over(&spread, &lapsed).expect("raised");
+    let stale = written(2, 8);
+    assert!(
+        matches!(stale, Err(StoreError::ShardFenced(_))),
+        "{stale:?}"
+    );
+    written(3, 9).expect("the shard's writer, still");
 }
 
 /// T17 per item (M2 2.3, 3.3; rows part 3b): a dataset the record answered

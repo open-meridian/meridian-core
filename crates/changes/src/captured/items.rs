@@ -27,7 +27,7 @@ pub fn raise_items_above(
         let held = stored(row.get(0), row.get(1));
         if held > *token {
             // Refused by name, the transaction ended.
-            raise_to_token(tx, *token, held, took_over, member)?;
+            raise_to_token(tx, *token, (held, held), took_over, member)?;
         }
         if held < *token {
             tx.execute(

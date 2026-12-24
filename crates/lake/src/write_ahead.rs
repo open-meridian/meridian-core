@@ -250,7 +250,7 @@ pub struct Sent {
 /// sends it again -- a row is recorded once by its key, and a row some
 /// group did commit is found unchanged. Never a success: a row no group
 /// committed would be lost in silence.
-/// INTERIM(v32): removed by contract 31's row 24 where a split write's parts come back short; v32 item 3 deletes the hand-off.
+/// INTERIM(v32): removed by contract 31's row 24 where a split write's parts come back short; v32's A2 deletes the hand-off.
 /// A short count with no hand-off is the scale-out spec's 6.7, "an answer
 /// accounts for every row", not row 24's.
 pub fn unaccounted(counted: u32, sent: u32) -> String {
@@ -1031,7 +1031,7 @@ async fn settle_one(
                     sent = wait.sent.kept,
                     "a write of the stream is refused: its answer does not account for every row it sent"
                 );
-                // INTERIM(v32): removed by contract 31's row 24 (a split write's parts come back short); v32 item 3 deletes the hand-off.
+                // INTERIM(v32): removed by contract 31's row 24 (a split write's parts come back short); v32's A2 deletes the hand-off.
                 return Err(unaccounted(counted, wait.sent.kept));
             }
             let again = lake.answer_again(payload, own, others, &wait.dataset)?;
@@ -1057,7 +1057,7 @@ async fn settle_one(
         })
         .map(|again| ("meridian.v1.RecordObservationsReply".to_string(), again))
     } else {
-        // INTERIM(v32): removed by contract 31's row 24 (a split write's parts not in within the hold); v32 item 3 deletes the hand-off.
+        // INTERIM(v32): removed by contract 31's row 24 (a split write's parts not in within the hold); v32's A2 deletes the hand-off.
         Err(meridian_bus::refusal_retrying(
             meridian_pb::v1::RefusalReason::Overloaded as i32,
             meridian_changes::moves::HELD_RETRY_SECONDS,
@@ -1659,16 +1659,20 @@ async fn written_until_gone(
             // Kept to be tried again one write at a time (step 3d, group
             // commit; section 6.5): a batch is at most 512 KiB.
             let each = (batch.len() > 1).then(|| batch.clone());
+            // INTERIM(v32): a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; so do a write to a dataset whose ranges span writer groups, kept by the lake or not, or to one it keeps whose ranges span databases, and every write behind it, while database 0 is silent, its aliases read there, or, for a key about a record that replaced another, while a database holding one of the dataset's open ranges is, and any other too while those do not hold all of them, as before a range has moved home; one to a dataset not kept whose ranges are one writer group's and span databases holds nothing behind it, its rows passed over meanwhile with a warning and served to no reader; such a write sent to a member itself, kept or not, is refused UNAVAILABLE meanwhile, to be sent again; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent green; the cluster check's pause of the lake is not asserted while this stands, and a run that keeps its bound says the registered gap was not met here, never that it is closed
             // Where a move's switch holds it past its bound, each write
             // this group answers is refused for it (review c5r M2).
             let held = writer.held_refusals(&batch);
             let took = taken_past_a_switch(&mut writer, batch).await;
             let took = match (took, each) {
-                // An unexpected database error: each write tried alone, in
-                // the stream's order, so the batch is held up only by the
-                // write it was. One that fails alone too stops here, and the
+                // An unexpected database error: each write tried alone, in the
+                // stream's order. One that fails alone too stops here, and the
                 // writer goes on from the position the lake holds, as ever.
-                (Err(StoreError::Unavailable(failed)), Some(each)) => {
+                // INTERIM(v32): a write to a range this writer holds and does not serve is refused here each time it is taken, with every row written beside it to its dataset's other ranges, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
+                (
+                    Err(StoreError::Unavailable(failed) | StoreError::Unserved(failed)),
+                    Some(each),
+                ) => {
                     tracing::warn!(
                         failed,
                         writes = each.len(),

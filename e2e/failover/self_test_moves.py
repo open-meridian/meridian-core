@@ -262,9 +262,10 @@ class Recorded:
 
     def moved(self, item, was, to, epoch):
         """`item`'s move as the record keeps it: its intent, which mints
-        nothing, and its switch at `epoch` (0043)."""
+        nothing, and its switch at `epoch`, with the sequence its source
+        closed at (0043, 0045)."""
         self.changed(item, was, f"{was} moving to {to}", "count-changed")
-        self.changed(item, f"{was} moving to {to}", f"{to}@{epoch}", "PartitionMoved")
+        self.changed(item, f"{was} moving to {to}", f"{to}@{epoch} closed at 7", "PartitionMoved")
 
     def wrote(self, partition, epoch, many):
         """`many` entries of the book's `partition`, on from its last."""
@@ -392,6 +393,15 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.assertEqual(self.kept.printed, [no_split("two groups rolled"),
                                              "      properties after two groups rolled: book's commits at a move's token: "
                                              "12 on P0 at epoch 96, given to bor's P0"])
+
+    def test_two_closes_said_at_its_token_are_a_fault(self):
+        """The lower one said replaced the other, unseen."""
+        self.kept.wrote("P0", 96, 12)
+        line = 'a partition moved to another writer group partition="P0" from=0 target=1 closing={} epoch=96'
+        with mock.patch.object(run, "MOVES_SAID", {"closes": {}, "opens": {}}):
+            run.closes_in("bor", "\n".join(map(line.format, (5, 3))), run.MOVES_SAID)
+            self.assertEqual(self.kept.broken(), "book: P0's move at epoch 96 closed at 3 and at 5, as its movers said "
+                                                 "it: a token has one close")
 
     def test_a_commit_at_it_at_or_below_the_moves_close_is_a_fault(self):
         """P0 closed at 5: the source's last entry, its place taken at the
@@ -824,6 +834,20 @@ class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
         self.assertEqual(self.said({("bor", False): [self.OPENED.format(13000)], ("bor-group-1", False): [
             self.OPENED.format(12102)]}), ({}, {("bor", "P0", 58): 12102}))
 
+    def test_two_closes_at_one_token_are_a_fault(self):
+        """One switch gives one token, at one close: a second said at it, by
+        this log or another's, is a fault and never replaces the first."""
+        other = self.MOVED.replace("12102", "12090")
+        for logs in ({("bor", False): [self.MOVED, other]}, {("bor", False): [other], ("bor-group-1", False): [self.MOVED]}):
+            kept = {"closes": {}, "opens": {}}
+            self.read(logs, kept=kept)
+            self.assertEqual(run.closes_differ(kept), [("bor", "P0's move at epoch 58 closed at 12090 and at 12102, "
+                                                               "as its movers said it: a token has one close")])
+        kept = {"closes": {}, "opens": {}}
+        self.read({("bor", False): [self.MOVED, self.MOVED, self.OPENED.format(13000), self.OPENED.format(12102)],
+                   ("bor-group-1", False): [self.MOVED]}, kept=kept)
+        self.assertEqual(run.closes_differ(kept), [], "one close said again, and opens, are none")
+
     def test_the_words_are_the_products_own(self):
         source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates")
         text = ""
@@ -1151,6 +1175,75 @@ class ALakeRangeIsNamedTheRecordsGroup(unittest.TestCase):
     def test_a_row_not_named_yet_and_a_range_the_record_holds_no_row_of_are_left_out(self):
         rows = [(0, "drive-data:drive", None), (0, "kraken-1:trades", 1)]
         self.assertEqual(run.lake_groups_differ(self.RECORDED, rows), [])
+
+
+def owner_body(partition, group, epoch):
+    """A `PartitionOwner` as the lake writes it (prost: fields in number
+    order, a default left out): component "lake", the partition, its group,
+    no writer, its epoch."""
+    name = partition.encode()
+    return (b"\x0a\x04lake" + bytes([0x12, len(name)]) + name
+            + (bytes([0x18, group]) if group else b"") + bytes([0x28, epoch]))
+
+
+class TheLakesAssignmentIsRecordedAtItsWritersSweep(unittest.TestCase):
+    """PR CI 51584223733, ha-2: group 0's writer served at 12:51:59.63 and
+    recorded nothing as it started -- the record named both ranges group 0
+    at the raise -- the count's sweep moved drive-data:drive and
+    drive-flood:unkept to group 1 by 12:52:00.10, and the writer's next
+    sweep, 15 s after its first, recorded both at 12:52:14.63. The class
+    counted the control partition's `PartitionOwner`s once, at 12:52:13.63:
+    "0 records". Three runs before it read 2.0 s, 2.1 s and 3.9 s after the
+    record."""
+
+    def recorded(self, bodies, at=14):
+        """The class's check with the cluster stood in for: `bodies` are in
+        the control partition from `at` seconds after its first read."""
+        clock, asked = [0.0], []
+
+        def psql(sql):
+            asked.append(sql)
+            held = bytes.fromhex(re.search(r"decode\('([0-9a-f]+)', 'hex'\) in body", sql).group(1))
+            return str(sum(1 for body in bodies if held in body) if clock[0] >= at else 0)
+
+        def sleep(seconds):
+            clock[0] += seconds
+        said = Checks()
+        with mock.patch.object(run, "psql", psql), \
+                mock.patch.object(run.time, "time", lambda: clock[0]), \
+                mock.patch.object(run.time, "sleep", sleep):
+            there = run.lake_owner_recorded(said, "drive-data:drive")
+        self.assertEqual([ok for ok, _ in said.said], [there])
+        self.assertTrue(all("kind = 'meridian.v1.PartitionOwner'" in sql for sql in asked))
+        return there, said.said[0][1], clock[0]
+
+    BOTH = [owner_body("drive-data:drive", 1, 17), owner_body("drive-flood:unkept", 1, 18)]
+
+    def test_a_record_written_at_the_writers_next_sweep_is_waited_for(self):
+        there, what, waited = self.recorded(self.BOTH, at=14)
+        self.assertTrue(there, what)
+        self.assertIn("1 record(s)", what)
+        self.assertLessEqual(waited, 16)
+
+    def test_the_wait_is_two_of_the_writers_sweeps_and_no_longer(self):
+        self.assertEqual(run.ASSIGN_EVERY_S, 15)
+        there, what, waited = self.recorded(self.BOTH, at=31)
+        self.assertFalse(there)
+        self.assertIn("(0 record(s); 30 s of 30)", what)
+        self.assertLessEqual(waited, 32)
+
+    def test_another_ranges_record_is_not_the_drivers_datasets(self):
+        """The count alone passed on any range's record: the flood's unkept
+        range's, a range's whose name only begins or ends with the
+        driver's, or the driver's own back at group 0."""
+        for body in (owner_body("drive-flood:unkept", 1, 18), owner_body("drive-data:drive/0000-7fff", 1, 17),
+                     owner_body("x-drive-data:drive", 1, 17), owner_body("drive-data:drive", 0, 19),
+                     owner_body("drive-data:drive", 2, 19)):
+            self.assertFalse(self.recorded([body], at=0)[0], body)
+
+    def test_the_record_asked_for_is_the_one_the_lake_writes(self):
+        self.assertIn(run.owner_record("drive-data:drive", 1), owner_body("drive-data:drive", 1, 17))
+        self.assertEqual(run.owner_record("P", 1), b"\x12\x01P\x18\x01")
 
 
 class TheLakesGroupOneHoldsARangeUnderItsToken(unittest.TestCase):

@@ -14,6 +14,8 @@ pub(super) enum Stands {
     /// close: by the mover of its group, a mover deposed meanwhile, or the
     /// next one's sweep. Answered as done, nothing written.
     Opened,
+    /// Not at the close: the sequence it is held at (0 where no row is).
+    Short(u64),
 }
 
 /// `partition`'s row here, as `held` read it under its lock (generation,
@@ -30,13 +32,25 @@ pub(super) fn stands(
     mine: meridian_changes::token::Token,
 ) -> Result<Stands> {
     let Some(row) = held else {
-        return Ok(Stands::Opens);
+        return Ok(Stands::Short(0));
     };
     let head = meridian_changes::captured::stored(row.get(0), row.get(1));
     if head > mine {
         return Err(meridian_changes::Fenced { mine, head }.into());
     }
-    if row.get::<_, &str>(2) == meridian_changes::moves::LET_GO {
+    // Let go at the close, by the copy's last commit here: the database
+    // keeps its commits in order, so with that one every row before it.
+    // Anywhere else, a failover lost the end of the copy (4.2 step 5; 4.6).
+    // Open below the token at the close: the let-go alone was lost.
+    let at = row.get::<_, i64>(4).max(0) as u64;
+    if row.get::<_, &str>(2) == meridian_changes::moves::LET_GO || (head < mine && at < closing) {
+        return Ok(if at == closing {
+            Stands::Opens
+        } else {
+            Stands::Short(at)
+        });
+    }
+    if head < mine && at == closing {
         return Ok(Stands::Opens);
     }
     if head == mine
@@ -52,6 +66,83 @@ pub(super) fn stands(
 }
 
 impl PostgresStore {
+    /// This database, as this store's messages name it.
+    pub(crate) fn named_here(&self) -> String {
+        format!("lake database {}", self.database)
+    }
+
+    /// Range `partition` held here at `holds`, not at the sequence `closed`
+    /// its move's source closed at: held unserved, naming both, until the
+    /// record is asked again before a write and the range is found at its
+    /// close (M2 4.2 step 5; [`PostgresStore::ask_held`]).
+    pub(in crate::postgres) fn not_at_the_close(
+        &self,
+        partition: &str,
+        closed: u64,
+        holds: u64,
+    ) -> StoreError {
+        let words = meridian_changes::assignment::not_the_close(
+            partition,
+            &self.named_here(),
+            closed,
+            holds,
+        );
+        self.fence
+            .hold_as_recorded(partition, self.with_its_stream(words.clone()), true);
+        StoreError::Unserved(words)
+    }
+
+    /// Each item of the take `by` whose open row here is behind the
+    /// sequence its last move closed at, which this writer's raise passed
+    /// by, or that has no row here, held unserved and named with both (M2
+    /// 4.2 step 5).
+    pub(in crate::postgres) fn hold_short(
+        &self,
+        client: &mut impl GenericClient,
+        by: &meridian_changes::TookOver,
+    ) -> Result<()> {
+        let moved: Vec<&str> = by
+            .items
+            .iter()
+            .filter(|held| held.assigned.closed_sequence.is_some())
+            .map(|held| held.item.as_str())
+            .filter(|item| !by.lives_elsewhere(item, self.database))
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let held: BTreeMap<String, (i64, bool)> = client
+            .query(
+                "SELECT dataset, head, state = 'open' FROM lake_partition
+                  WHERE dataset = ANY($1)",
+                &[&moved],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| (row.get(0), (row.get(1), row.get(2))))
+            .collect();
+        for partition in moved {
+            let words = match held.get(partition) {
+                Some((_, false)) => None,
+                Some((head, true)) => {
+                    by.short_of_close(partition, &self.named_here(), (*head).max(0) as u64)
+                }
+                // Its row lost, whatever it closed at: copied again, never
+                // begun again here ([`Self::not_at_the_close`]).
+                None => by.closed_at(partition).map(|closed| {
+                    let here = self.named_here();
+                    meridian_changes::assignment::not_the_close(partition, &here, closed, 0)
+                }),
+            };
+            if let Some(words) = words {
+                tracing::warn!(partition, %words, "a range is behind its last move's close");
+                self.fence
+                    .hold_as_recorded(partition, self.with_its_stream(words), true);
+            }
+        }
+        Ok(())
+    }
+
     /// `partition` opened here for writer group `group`: served by this
     /// writer (M2 4.2 step 5), which holds the range's token where it is
     /// its own group's (2.3: a token per item; DL 2026-12-20, ruling A),

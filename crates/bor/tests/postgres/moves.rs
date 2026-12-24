@@ -283,6 +283,7 @@ async fn a_move_asked_of_the_running_book_is_intended_and_switched_in_the_record
     let again = blocking(|| {
         meridian_changes::seat::take_again(&*open, &seat, "bor-0", "a new timeline", taken.epoch)
             .unwrap()
+            .token
     });
     assert!(again > taken, "{again:?} {taken:?}");
     *held.lock().unwrap() = Some(again);
@@ -1299,6 +1300,8 @@ fn a_move_between_databases_stopped_before_its_switch_is_finished_by_the_next_ho
         "the source stays let go"
     );
     assert_eq!(stores[1].serves(&partition), Ok(()), "served once opened");
+    let there = stores[1].accounts_in(&partition).unwrap();
+    assert_eq!(there, [account], "opened with its accounts");
 }
 
 /// Rows part 4c-v, item 3 (DL 2026-12-19, M2 batch 1219b item 1, the undo's
@@ -1362,7 +1365,7 @@ fn a_move_between_databases_undone_at_a_later_generation_fences_the_copy_before_
 /// Rows part 4c-v, item 4 (M2 4.2, Crashes, after step 4: "the target ...
 /// finishes step 5 from the record"): a move between databases switched in
 /// the record whose target's open then failed (`Switched::LetGo`) leaves
-/// the target's head let go at sequence 0 beside its copy; the target
+/// the target's head let go at the close, its copy's last commit; the target
 /// group's writer opens it from the record at the source's close under the
 /// record's token, and it is served. The mover's sweep opens nothing at
 /// another group's partition (DL 2026-12-20, ruling A). Before 4c-v, no
@@ -1402,7 +1405,10 @@ fn a_target_left_let_go_after_its_switch_is_opened_by_the_sweep_at_the_sources_c
     let source = stores[0].tip(&partition).unwrap().expect("a head");
     assert!(source.let_go, "{source:?}");
     let pointer = stores[1].tip(&partition).unwrap().expect("a head");
-    assert!(pointer.let_go && pointer.head == 0, "{pointer:?}");
+    assert!(
+        pointer.let_go && pointer.head == source.head,
+        "let go at the source's close by the copy's last commit: {pointer:?}"
+    );
     let next = mover_over(
         stores.clone(),
         stores[0].groups(),
@@ -1455,7 +1461,7 @@ fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written
     assert_eq!(now(&record, &partition).moving_to, None);
     assert_eq!(open_in(&urls, &partition), [0]);
     let copy = stores[1].tip(&partition).unwrap().expect("the copy's head");
-    assert!(copy.let_go && copy.held > copy.head, "{copy:?}");
+    assert!(copy.let_go && copy.held == copy.head, "{copy:?}");
     // The target group's writer in its own database.
     let one = Arc::new(
         PostgresStore::connect(&urls[1], 4)
@@ -1483,3 +1489,12 @@ fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written
         "no entry twice: {journal:?}"
     );
 }
+
+#[path = "moves/closes.rs"]
+mod closes;
+
+#[path = "moves/raises.rs"]
+mod raises;
+
+#[path = "moves/seeded.rs"]
+mod seeded;

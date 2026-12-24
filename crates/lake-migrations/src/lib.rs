@@ -234,4 +234,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "head_let_go",
         sql: include_str!("../migrations/0034_head_let_go.sql"),
     },
+    // The identity each writer group's token was made good on, kept on its
+    // own row (M2 3.3, 4.6).
+    Migration {
+        version: 35,
+        name: "writer_group_identity",
+        sql: include_str!("../migrations/0035_writer_group_identity.sql"),
+    },
 ];

@@ -75,20 +75,25 @@ impl Unraised {
     }
 
     /// `database` answered `by`'s raise at last: the items the record names
-    /// there, served from now. None where it was not kept for `by`.
-    pub fn answered(&self, by: &crate::TookOver, database: u32) -> Vec<String> {
+    /// there, each with the words [`Unraised::keep`] had it held with, which
+    /// hold it no more ([`crate::Fence::serve_held_for`]). None where it was
+    /// not kept for `by`.
+    pub fn answered(&self, by: &crate::TookOver, database: u32) -> BTreeMap<String, String> {
         let mut kept = self.kept();
         let Some((held, silent)) = kept.as_mut() else {
-            return Vec::new();
+            return BTreeMap::new();
         };
-        if held != by || silent.remove(&database).is_none() {
-            return Vec::new();
+        if held != by {
+            return BTreeMap::new();
         }
+        let Some(why) = silent.remove(&database) else {
+            return BTreeMap::new();
+        };
         let items = held
             .items
             .iter()
             .filter(|item| item.assigned.database == Some(database))
-            .map(|item| item.item.clone())
+            .map(|item| (item.item.clone(), crate::not_served(&item.item, &why)))
             .collect();
         if silent.is_empty() {
             *kept = None;

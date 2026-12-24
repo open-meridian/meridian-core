@@ -128,6 +128,10 @@ pub const OWNERSHIP_RECORD: &[(i64, &str)] = &[
         44,
         include_str!("../../config/migrations/0044_ownership_answered_identity.sql"),
     ),
+    (
+        45,
+        include_str!("../../config/migrations/0045_ownership_closed_sequence.sql"),
+    ),
 ];
 
 fn made(url: &str, statement: &str) {
@@ -152,8 +156,24 @@ impl std::fmt::Display for Scratch {
     }
 }
 
+impl Scratch {
+    /// What was made dropped now, whoever still holds a clone of this: for
+    /// a test whose stores are never dropped, so the last clone never is
+    /// (one holding sessions that never answer; PO 65). The last clone's
+    /// drop then finds nothing to drop.
+    pub fn drop_now(&self) {
+        self.0.dropped();
+    }
+}
+
 impl Drop for Made {
     fn drop(&mut self) {
+        self.dropped();
+    }
+}
+
+impl Made {
+    fn dropped(&self) {
         let (from, statement) = (self.from.clone(), self.drop.clone());
         // On a thread of its own, so a sync client is never dropped inside
         // a runtime. A store still in a transaction there holds a lock the
