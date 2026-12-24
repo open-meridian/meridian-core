@@ -49,6 +49,7 @@ impl Mover {
         meridian_changes::moves::points::reached("book.owed.asked", partition)
             .map_err(StoreError::Unavailable)?;
         let owed = named.under_its_lock(
+            "book.look.owed",
             partition,
             &read,
             |tip| self.let_go_owed(partition, row, here, tip),
@@ -210,6 +211,7 @@ impl Mover {
         meridian_changes::moves::points::reached("book.again.asked", partition)
             .map_err(StoreError::Unavailable)?;
         let again = to.under_its_lock(
+            "book.look.copy-again",
             partition,
             &reading,
             |tip| self.whole_at(partition, row, here, closed, tip),

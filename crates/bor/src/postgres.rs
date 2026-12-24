@@ -6513,7 +6513,7 @@ impl PostgresStore {
         (closing, digest): (u64, &[u8]),
         read: Option<&AsRead>,
     ) -> Result<()> {
-        if let Some(held) = self.lock_as_read(tx, partition, read, None)? {
+        if let Some(held) = self.lock_as_read("book.look.point-to", tx, partition, read, None)? {
             self.not_served_since(partition, &held, read)?;
         }
         let pointed = tx
@@ -6606,7 +6606,13 @@ impl PostgresStore {
             let epoch = token.epoch;
             meridian_changes::moves::points::reached("book.open.epoch", partition)
                 .map_err(StoreError::Unavailable)?;
-            let held = self.lock_as_read(tx, partition, read, compared.then_some(token))?;
+            let held = self.lock_as_read(
+                "book.look.open",
+                tx,
+                partition,
+                read,
+                compared.then_some(token),
+            )?;
             let closed = read.and_then(|read| read.row().closed_sequence);
             if compared
                 && held.is_some_and(|held| {
@@ -6862,7 +6868,7 @@ impl PostgresStore {
         }
         let mut conn = self.conn()?;
         let epoch = transaction::write(&mut conn, unavailable, |tx| {
-            let held = self.lock_as_read(tx, partition, read, Some(token))?;
+            let held = self.lock_as_read("book.look.reopen", tx, partition, read, Some(token))?;
             let closed = read.and_then(|read| read.row().closed_sequence);
             if held.is_some_and(|held| !whole::known_whole(closed, held.sequence, held.whole)) {
                 return Err(StoreError::Unavailable(whole::not_whole_words(
@@ -6934,7 +6940,8 @@ impl PostgresStore {
     ) -> Result<Option<bool>> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            let Some(held) = self.lock_as_read(tx, partition, read, None)? else {
+            let Some(held) = self.lock_as_read("book.look.fence", tx, partition, read, None)?
+            else {
                 return Ok(None);
             };
             let open = !held.let_go;

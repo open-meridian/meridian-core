@@ -26,14 +26,21 @@ impl PostgresStore {
     /// `read` is none only where no record is wired. `tx` stands idle no
     /// longer than [`OPEN_BOUND`] from here on. An open at `under` meeting a
     /// head held above it is fenced, whatever the record says or whether it
-    /// answers: its writer steps down (M2 3.3, lower; 4.1 step 4).
+    /// answers: its writer steps down (M2 3.3, lower; 4.1 step 4). `act`
+    /// names the act, for a test to stop it before the lock and change what
+    /// the record says: no release build has the stop.
     pub(super) fn lock_as_read(
         &self,
+        act: &'static str,
         tx: &mut Transaction<'_>,
         partition: &str,
         read: Option<&AsRead>,
         under: Option<Token>,
     ) -> Result<Option<Held>> {
+        if cfg!(debug_assertions) {
+            meridian_changes::moves::points::reached(act, partition)
+                .map_err(StoreError::Unavailable)?;
+        }
         let held = lock_head(tx, partition)?;
         if let (Some(held), Some(mine)) = (&held, under) {
             if held.token > mine {
@@ -58,6 +65,7 @@ impl PostgresStore {
     /// follows while the lock is still held, and nothing is written.
     pub(crate) fn under_its_lock<T>(
         &self,
+        act: &'static str,
         partition: &str,
         read: &AsRead,
         decide: impl FnOnce(Option<Tip>) -> Result<T>,
@@ -65,7 +73,7 @@ impl PostgresStore {
     ) -> Result<T> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            self.lock_as_read(tx, partition, Some(read), None)?;
+            self.lock_as_read(act, tx, partition, Some(read), None)?;
             let decided = decide(tip_of(&mut **tx, partition)?)?;
             // Read for longer than the lock is held, it is not held now.
             tx.batch_execute("").map_err(unavailable)?;
@@ -91,7 +99,7 @@ impl PostgresStore {
                 .map_err(StoreError::Unavailable)?;
             let mut conn = self.conn()?;
             transaction::write(&mut conn, unavailable, |tx| {
-                let held = self.lock_as_read(tx, partition, read, None)?;
+                let held = self.lock_as_read("book.look.hold", tx, partition, read, None)?;
                 let same = match (&held, found) {
                     (None, None) => true,
                     (Some(held), Some(tip)) => {
@@ -222,7 +230,7 @@ impl PostgresStore {
         group: Option<u32>,
         read: &AsRead,
     ) -> Result<()> {
-        let held = self.lock_as_read(tx, partition, Some(read), None)?;
+        let held = self.lock_as_read("book.look.let-go", tx, partition, Some(read), None)?;
         let row = read.row();
         if row.moving_to.is_some()
             && held.is_some_and(|held| {
@@ -315,7 +323,7 @@ impl PostgresStore {
             .map_err(StoreError::Unavailable)?;
         let mut conn = self.conn()?;
         let marked = transaction::write(&mut conn, unavailable, |tx| {
-            let held = self.lock_as_read(tx, partition, read, None)?;
+            let held = self.lock_as_read("book.look.forget", tx, partition, read, None)?;
             let Some(held) = held.filter(|held| held.let_go) else {
                 return Ok(false);
             };
@@ -338,7 +346,8 @@ impl PostgresStore {
         let mut gone = 0;
         for (nth, account) in accounts.iter().enumerate() {
             let its = transaction::write(&mut conn, unavailable, |tx| {
-                let held = self.lock_as_read(tx, partition, read, None)?;
+                let held =
+                    self.lock_as_read("book.look.forget-account", tx, partition, read, None)?;
                 if !held.is_some_and(|held| held.let_go && held.digest == placing::ACCOUNTS_LET_GO)
                 {
                     return Ok(None);

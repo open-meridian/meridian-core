@@ -40,20 +40,26 @@ impl PostgresStore {
     /// this database has none, one is made let go at 0, as the copy's last
     /// commit would make it: an account's row names its partition's head.
     pub(crate) fn begin_copy(&self, partition: &str, read: Option<&AsRead>) -> Result<()> {
-        self.first_act(partition, read, true)
+        self.first_act("book.look.copy", partition, read, true)
     }
 
     /// The first act of a move finished from the record: as
     /// [`Self::begin_copy`], the mark kept. What is copied again is entries
     /// alone, and the mark is what says the accounts came with the copy.
     pub(crate) fn begin_finish(&self, partition: &str, read: &AsRead) -> Result<()> {
-        self.first_act(partition, Some(read), false)
+        self.first_act("book.look.finish", partition, Some(read), false)
     }
 
-    fn first_act(&self, partition: &str, read: Option<&AsRead>, copies: bool) -> Result<()> {
+    fn first_act(
+        &self,
+        act: &'static str,
+        partition: &str,
+        read: Option<&AsRead>,
+        copies: bool,
+    ) -> Result<()> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            let Some(held) = self.lock_as_read(tx, partition, read, None)? else {
+            let Some(held) = self.lock_as_read(act, tx, partition, read, None)? else {
                 return match read.map(AsRead::row).filter(|_| copies) {
                     Some(row) => {
                         let to = row.moving_to.map_or(row.writer_group, |(group, _)| group);
@@ -78,7 +84,8 @@ impl PostgresStore {
     pub(crate) fn mark_source(&self, partition: &str, read: &AsRead, whole: bool) -> Result<()> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            let held = self.lock_as_read(tx, partition, Some(read), None)?;
+            let held =
+                self.lock_as_read("book.look.mark-source", tx, partition, Some(read), None)?;
             if held.is_some_and(|held| {
                 held.let_go && held.whole != whole && held.digest != placing::ACCOUNTS_LET_GO
             }) {

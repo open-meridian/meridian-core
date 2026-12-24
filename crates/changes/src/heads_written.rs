@@ -435,11 +435,13 @@ fn a_write_added_past_the_one_way_is_found() {
             ),
             // Written first, and only then the lock and the record.
             (
-                format!("fn astray(&self) {{\n    tx.execute(\"UPDATE {table} SET epoch = 0\", &[]);\n    self.lock_as_read(tx, p, read, None)?;\n}}\n"),
+                format!("fn astray(&self) {{\n    tx.execute(\"UPDATE {table} SET epoch = 0\", &[]);\n    self.lock_as_read(act, tx, p, read, None)?;\n}}\n"),
                 "past the one way",
             ),
+            // Whatever its place among the arguments, the record is none.
             (
-                "fn astray(&self) {\n    self.lock_as_read(tx, p, None, None)?;\n}\n".to_string(),
+                "fn astray(&self) {\n    self.lock_as_read(None, None, None, None, None)?;\n}\n"
+                    .to_string(),
                 "no record",
             ),
         ];
