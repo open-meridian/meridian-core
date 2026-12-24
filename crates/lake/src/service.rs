@@ -2720,6 +2720,7 @@ impl Lake {
             datasets,
             subjects,
         } = said;
+        // INTERIM(v32): every database's heads are read for the place of the datasets written, so a write committed in one that answers is refused, in words with no reason code, while another does not; ended by A2, whose landing test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent stays red until only the written datasets' databases are asked
         let heads = self.store.heads().map_err(|failed| failed.to_string())?;
         reply.watermark = Some(watermark(&heads, &datasets));
         // What the `lake_record_to_delivery_ms` band reads: from the batch

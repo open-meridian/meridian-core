@@ -8764,14 +8764,9 @@ fn ha_lake_over(
     instance: &str,
     dataset: &str,
 ) -> Arc<meridian_lake::service::Lake> {
-    use meridian_domain::v1::{
-        DatasetEntitlement, DatasetRef, EntitlementsChangedEvent, InstrumentRecord,
-        ResolveIdentifierReply, ResolveInstrumentReply,
-    };
+    use meridian_domain::v1::{InstrumentRecord, ResolveIdentifierReply, ResolveInstrumentReply};
     use meridian_lake::service;
-    use meridian_pb::v1::{DatasetDeclaration, ObservationMode};
     use prost::Message;
-    let dataset = dataset.to_string();
     let bus = Arc::new(meridian_bus::Bus::single(
         instance,
         Arc::new(meridian_bus::MemoryBackend::new()),
@@ -8820,33 +8815,48 @@ fn ha_lake_over(
         ))
     });
     let lake = meridian_lake::service::serve_grouped(bus, store, Arc::new(SystemClock), groups);
-    let (instance, key) = dataset.split_once(':').unwrap();
-    lake.configured(&EntitlementsChangedEvent {
-        datasets: vec![DatasetRef {
-            dataset: dataset.clone(),
-            instance_id: instance.into(),
-            vendor: "Coinbase".into(),
-            declaration: Some(DatasetDeclaration {
-                key: key.into(),
-                vendor: "Coinbase".into(),
-                data_types: vec!["meridian.v1.Trade".into()],
-                modes: vec![ObservationMode::Pull as i32],
-                history: 3650,
-                day_time_zone: "Etc/UTC".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }],
-        licences: vec![],
-        entitlements: vec![DatasetEntitlement {
-            dataset: dataset.clone(),
-            instance_id: "reporting-1".into(),
-            allowed: true,
-            ..Default::default()
-        }],
-        changed_at_ns: SystemClock.now_ns(),
-    });
+    lake.configured(&kept(&[dataset]));
     lake
+}
+
+/// `datasets` kept, their trades pulled, and read by one instance.
+fn kept(datasets: &[&str]) -> meridian_domain::v1::EntitlementsChangedEvent {
+    use meridian_domain::v1::{DatasetEntitlement, DatasetRef, EntitlementsChangedEvent};
+    use meridian_pb::v1::{DatasetDeclaration, ObservationMode};
+    EntitlementsChangedEvent {
+        datasets: datasets
+            .iter()
+            .map(|dataset| {
+                let (instance, key) = dataset.split_once(':').unwrap();
+                DatasetRef {
+                    dataset: dataset.to_string(),
+                    instance_id: instance.into(),
+                    vendor: "Coinbase".into(),
+                    declaration: Some(DatasetDeclaration {
+                        key: key.into(),
+                        vendor: "Coinbase".into(),
+                        data_types: vec!["meridian.v1.Trade".into()],
+                        modes: vec![ObservationMode::Pull as i32],
+                        history: 3650,
+                        day_time_zone: "Etc/UTC".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            })
+            .collect(),
+        licences: vec![],
+        entitlements: datasets
+            .iter()
+            .map(|dataset| DatasetEntitlement {
+                dataset: dataset.to_string(),
+                instance_id: "reporting-1".into(),
+                allowed: true,
+                ..Default::default()
+            })
+            .collect(),
+        changed_at_ns: SystemClock.now_ns(),
+    }
 }
 
 /// A lake range moved between writer groups in ha, under load (step 3d;

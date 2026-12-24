@@ -4,6 +4,9 @@
 //! again, and served once the database answers; a read is never answered
 //! empty for it.
 
+use std::collections::BTreeMap;
+use std::time::Duration;
+
 use super::*;
 use meridian_changes::assignment;
 use meridian_changes::groups::{owner, Groups};
@@ -375,4 +378,86 @@ fn a_dataset_the_record_places_at_home_is_written_beside_a_silent_database() {
         "asked the silent database again: {took:?}"
     );
     assert_eq!((lake.rows(0, &named), lake.rows(0, &begun)), (4, 3));
+}
+
+/// How long a caller of the stream's writes waits here for its answer.
+const CALLER_WAITS: Duration = Duration::from_secs(5);
+
+/// `writes`, each its own, taken as the lake's writer takes them from the
+/// stream (`write_forever`): in the stream's order, one refused taken again
+/// from the lake's place in a moment, until all are answered or `within` is
+/// up. Each answer, by its reply subject.
+fn taken_in_order(
+    writer: &mut meridian_lake::write_ahead::Writer,
+    writes: &[meridian_lake::write_ahead::Taken],
+    within: Duration,
+) -> BTreeMap<String, Result<(), String>> {
+    let until = std::time::Instant::now() + within;
+    let mut answered = BTreeMap::new();
+    loop {
+        let next = writer.next();
+        for write in writes.iter().filter(|write| write.sequence >= next) {
+            let Ok(answers) = writer.take(vec![write.clone()]) else {
+                break;
+            };
+            for (to, said) in answers {
+                answered.insert(to.unwrap(), said.map(drop).map_err(|e| format!("{e:?}")));
+            }
+        }
+        if answered.len() == writes.len() || std::time::Instant::now() >= until {
+            return answered;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = writer.reread();
+    }
+}
+
+/// A write to a dataset wholly in the first database is acknowledged within
+/// its caller's wait while the second is silent. It is not yet, for two
+/// causes, each enough alone:
+///
+/// - a writer group takes its writes from one stream, in the stream's
+///   order, so one to the silent database holds every write behind it;
+/// - a write recorded is answered with its datasets' place in the log, read
+///   from every database's heads (`Lake::answered`), so one with nothing
+///   ahead of it is committed and then refused.
+///
+/// Its caller hears DEADLINE_EXCEEDED, OVERLOADED with a retry-after, or
+/// that refusal, and the write may be recorded. Ended by A2, which lands
+/// with this and the cluster's own check of the lake's pause
+/// (e2e/failover/second_database.py).
+#[test]
+#[ignore = "a known gap: a lake write waits for a silent database that does not hold it, until v32's A2"]
+fn a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent() {
+    // The lake's own tasks run on it.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::new();
+    let (far, on_far) = lake.standing_in(1, "ack-far");
+    let (near, on_near) = lake.standing_in(0, "ack-near");
+    let (_record, stores, member) = seated(&lake, &[(&near, 0), (&far, 1)], &[]);
+    let served = ha_lake_over(Arc::new(member), stores[0].groups(), "lake-0", &near);
+    served.configured(&kept(&[&near, &far]));
+    let mut writer =
+        meridian_lake::write_ahead::Writer::start(Arc::clone(&served), "LAKE_WRITE_AHEAD", 0)
+            .unwrap();
+    let wait_ms = CALLER_WAITS.as_millis() as u64;
+    let write = |dataset: &str, subject: &str, n: u64| {
+        a_callers_write(dataset, &format!("ack-{n}"), subject, n, wait_ms)
+    };
+    // Both databases answering, both are.
+    let both = [write(&far, &on_far, 1), write(&near, &on_near, 2)];
+    let answered = taken_in_order(&mut writer, &both, CALLER_WAITS);
+    assert_eq!(answered.len(), 2, "{answered:?}");
+    assert!(answered.values().all(Result::is_ok), "{answered:?}");
+
+    let silent = lake.silent(1);
+    let both = [write(&far, &on_far, 3), write(&near, &on_near, 4)];
+    let answered = taken_in_order(&mut writer, &both, CALLER_WAITS);
+    drop(silent);
+    assert_eq!(
+        answered.get("_INBOX.ack-4"),
+        Some(&Ok(())),
+        "the first database's write waits for the silent one: {answered:?}"
+    );
 }

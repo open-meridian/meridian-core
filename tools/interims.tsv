@@ -72,6 +72,7 @@ v32	crates/lake/src/postgres/moves.rs	read before every read of a dataset over s
 v32	crates/lake/src/postgres/moves/take_back.rs	in ha, a range whose open was lost after its take-back point was used is refused by name and held unserved, its writer group's stream stopped behind it, and it does not recover by itself; so is one moving to another database of its own group's, stopped after its let-go, where the group keeps no place in the stream there; ended by v32 taking the stream off the write path
 v32	crates/lake/src/postgres/moves/take_back.rs	the point is kept for the writer group, not for the range: in ha, where a range's open was lost after its own point was used, and another range moving from the same database to the same group is then stopped after its let-go, the first is opened at the other's place in the stream, and writes to it already answered between the two are taken by neither database; ended by a point each range keeps for itself
 v32	crates/lake/src/postgres/placing.rs	a split's child passed by here while the ownership record is silent is raised at its next write alone, so one not written again keeps the token before this take on the database's new timeline; until each child has a row of its own in the record, which a take answers
+v32	crates/lake/src/service.rs	every database's heads are read for the place of the datasets written, so a write committed in one that answers is refused, in words with no reason code, while another does not; ended by A2, whose landing test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent stays red until only the written datasets' databases are asked
 v32	crates/lake/src/service.rs	marked with contract 31's row 24 (review-p31b-2 F1); v32.2 takes the stream off the write path, and this answer with it.
 v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
 v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
@@ -88,13 +89,14 @@ v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path
 v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/write_ahead.rs	
+v32	crates/lake/src/write_ahead.rs	a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent and the cluster check's pause of the lake green
 v32	crates/lake/src/write_ahead.rs	a write to a range this writer holds and does not serve is refused here each time it is taken, with every row written beside it to its dataset's other ranges, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
-v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts come back short); v32 item 3 deletes the hand-off.
-v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts not in within the hold); v32 item 3 deletes the hand-off.
-v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 where a split write's parts come back short; v32 item 3 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts come back short); v32's A2 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts not in within the hold); v32's A2 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 where a split write's parts come back short; v32's A2 deletes the hand-off.
 v32	crates/lake/src/write_ahead.rs	the ha write rate is bounded by maxBytes / maxAge, 447 KB/s at the defaults, until v32.2 takes the stream off the lake's write path.
 v32	crates/lake/src/write_ahead.rs	v32 takes the stream off the write path, and the lake no
 v32	crates/lake/src/write_ahead.rs	v32 takes the stream off the write path.
