@@ -4,8 +4,11 @@ An ha upgrade run rolls from the published release to this checkout's, back
 and again, so in each roll some pods are the published release's. Those lack
 what this checkout's have: a writer whose database connection is cut while a
 pod of the database's set is replaced ends, where this checkout's stands
-by; and its three start-up Jobs find no grant after a rollback, where this
-checkout's hooks make one (CI run 51541545223). Nothing in the checkout
+by; its lake makes its write-ahead stream's connection once, after its take,
+and ends where a broker server is away for its roll, where this checkout's
+waits for it before it asks for the Lease (CI run 51675426015); and its
+three start-up Jobs find no grant after a rollback, where this checkout's
+hooks make one (CI run 51541545223). Nothing in the checkout
 under test can mend a published image, so these are allowed, and only these
 (the decisions log, 2026-12-24):
 
@@ -16,9 +19,15 @@ under test can mend a published image, so these are allowed, and only these
   (`ended_on`), never an earlier one it recovered from: exit 1 after it said
   it holds the Lease, its binary's own last error the database's connection
   cut or refused (CUT); or exit 75 after it took its own seat, its member's
-  last error that it was fenced (FENCED);
-- where the watch saw a pod of the database's set replaced in that roll, and
-  no more a store than those;
+  last error that it was fenced (FENCED); where the watch saw a pod of the
+  database's set replaced in that roll, and no more a store than those;
+- the lake's writer, proved the same way: exit 1 after it said it holds the
+  Lease, its binary's own last error its write-ahead stream's broker
+  (STREAM); where the watch saw a server of the broker replaced in that
+  roll, and no more than those, counted apart from the database's; said
+  while the watch saw a server gone or not ready (rolls.py, `away_when`);
+  and never where the broker refused its credential (CREDENTIAL). Where the
+  log cut the error before its cause, the allowed line says so;
 - a start-up Job (GRANTED), where the last error it said is a 403.
 
 Nothing of this checkout's image is asked here. rolls.py holds each other
@@ -36,6 +45,13 @@ CUT = re.compile(r"57P01|57P03|the connect to |error connecting to server")
 SEATED = "took the seat through the ownership record"
 FENCED = re.compile(r"stepping down: .*why=\"(another member .*holds the lease|the store's epoch is \d+, past|"
                     r".*was fenced)")
+# The lake's own words, then what the bus says of a client not made: the
+# addresses, and after ADDRESSES the client library's cause (crates/bus/src/
+# backend.rs, HandlerFailed). A refused credential, as async-nats 0.47.0 words
+# it (ConnectErrorKind: AuthorizationViolation, Authentication).
+STREAM = re.compile(r"ERROR +meridian_lake: the write-ahead stream's broker: ")
+ADDRESSES = "` failed: "
+CREDENTIAL = re.compile(r"authorization|authentication|failed signing nonce", re.IGNORECASE)
 GRANTED = ("first-run", "settings-key", "dashboard-key")
 # As crates/first-run/src/cluster.rs words an answer: the status, then a colon.
 REFUSED = " -> 403: "
@@ -85,26 +101,33 @@ def ended_on(lines):
 
 
 def proof(component, event):
-    """The error that shows why a published writer ended, or none."""
+    """`(whose, the error)`: the error that shows why a published writer
+    ended, and the set whose pod's replacement it came of. No error where
+    none shows it."""
     before, who, error = ended_on(event["said"])
-    of, first, cause = {1: (f"meridian_{component}", HOLDS, CUT),
+    whose, cause = ("broker", STREAM) if STREAM.search(error) else ("database", CUT)
+    of, first, cause = {1: (f"meridian_{component}", HOLDS, cause),
                         75: ("meridian_member::member", SEATED, FENCED)}.get(event["exit"], ("", "", None))
-    return error if cause and who == of and cause.search(error) and any(first in line for line in before) else ""
+    shown = cause and who == of and cause.search(error) and any(first in line for line in before)
+    return (whose, error) if shown else ("", "")
 
 
 class Published:
     """One roll's allowance: `version` the published chart's, `replaced` the
-    database's pods the watch saw replaced in it, `stores` the components
-    whose writer it is for. `allowed` is each one allowed, for the log."""
+    pods the watch saw replaced in it, of the database's set and of the
+    broker's, `stores` the components whose writer it is for, `away` whether
+    the watch saw a server of the broker gone or not ready when a log line
+    was said. `allowed` is each one allowed, for the log."""
 
-    def __init__(self, version, replaced, stores):
-        self.version, self.replaced, self.stores = version, replaced, stores
+    def __init__(self, version, replaced, stores, away):
+        self.version, self.replaced, self.stores, self.away = version, replaced, stores, away
         self.allowed, self.count = [], {}
 
     def restart(self, component, event):
         """Why a published member's restart is a fault; nothing where allowed."""
-        shown = proof(component, event)
-        had = self.count.get(component, 0)
+        whose, shown = proof(component, event)
+        had, most = self.count.get((component, whose), 0), len(self.replaced.get(whose, ()))
+        detail = shown.partition(ADDRESSES)[2] if whose == "broker" else ""
         why = lapsed(self.version)
         if not why and component not in self.stores:
             why = "the published release's allowance is for a store's writer only"
@@ -112,17 +135,25 @@ class Published:
             why = "one exit at a time is allowed of the published release: only the last one's words can be read"
         elif not why and not shown:
             why = ("the error it ended on is not shown to be the database cutting it off after it took the Lease "
-                   "(exit 1), nor its being fenced after its own seat (exit 75)")
-        elif not why and not self.replaced:
-            why = "the watch saw no pod of the database's set replaced in this roll"
-        elif not why and had >= len(self.replaced):
-            why = (f"{had} of the {component} allowed already, and {len(self.replaced)} database pod(s) were "
-                   f"replaced in this roll")
+                   "(exit 1), nor its being fenced after its own seat (exit 75), nor the lake's write-ahead stream's "
+                   "broker not reached after it took the Lease (exit 1)")
+        elif not why and not most:
+            why = f"the watch saw no pod of the {whose}'s set replaced in this roll"
+        elif not why and had >= most:
+            why = f"{had} of the {component} allowed already, and {most} {whose} pod(s) were replaced in this roll"
+        elif not why and CREDENTIAL.search(detail):
+            why = f"the broker refused its credential: {detail[:300]}"
+        elif not why and whose == "broker" and not self.away(shown):
+            why = "the watch saw no broker server gone or not ready when it ended"
         if not why:
-            self.count[component] = had + 1
+            self.count[component, whose] = had + 1
+            told = ""
+            if whose == "broker":
+                told = f"; its cause: {detail[:300]}" if detail else (
+                    "; its cause is cut in the log, so a refused credential would read the same")
             self.allowed.append(f"{event['who']}/{event['container']} restarted, exit {event['exit']}, of the "
-                                f"published release {self.version}, {had + 1} of at most {len(self.replaced)} of the "
-                                f"{component} in this roll: {shown[:300]}")
+                                f"published release {self.version}, {had + 1} of at most {most} of the "
+                                f"{component} in this roll for the {whose}'s: {shown[:300]}{told}")
         return why
 
     def job(self, who, component, lines):

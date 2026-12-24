@@ -81,6 +81,7 @@ KEPT_COST = "1000"
 # How a member that stepped down ends (crates/member/src/member.rs,
 # STEPPED_DOWN), and the cause a writer the broker refuses gives
 # (crates/member/src/member/refused.rs, REFUSED_BY_THE_BROKER).
+# INTERIM(v33): this checkout's lake stepping down where its plugin shards' epochs were not raised within one lease duration of its take is ruled (the decisions log, 2026-12-24, batch h point 2) and is red in a watched roll: with one database, as the ha upgrade run has, the step asks nothing, so an allowance here would be code nothing reaches; a run with several databases brings one, held to these terms: the lake only, exit 75, by one, saying the shards' step-down words; its why a cause of the connection's class (CUT's kind, rolls_published.py), never another SQLSTATE; the watch saw it hold the Lease and saw a database pod replaced in that roll, with no more step-downs than those; the next holder took the Lease sooner than a lapse; and the time from its Lease to its step-down is within the stated figure
 STEPPED_DOWN = 75
 REFUSED_BY_THE_BROKER = "the broker refuses this writer's subscriptions"
 # The containers a roll is held to restarting none of: the runtime's, of
@@ -244,14 +245,16 @@ def changed(before, now):
     not ready, going (its deletion begun) or gone; a Job's pod done (every
     container of it ended with exit 0); a container restarted, by how many
     and how it last ended; a Lease's holder. A StatefulSet's pod
-    made again under its name, between two looks, is one made."""
+    made again under its name, between two looks, is one made. `after` is
+    the look before."""
     at, events = now["at"], []
     for name, pod in sorted(now["pods"].items()):
         was = before["pods"].get(name)
         if was and was["uid"] != pod["uid"]:
             was = None
         if was is None:
-            events.append({"at": at, "what": "made", "who": name, "images": pod["images"]})
+            events.append({"at": at, "what": "made", "who": name, "images": pod["images"],
+                           "after": before["at"]})
         elif was["images"] != pod["images"]:
             events.append({"at": at, "what": "image", "who": name, "images": pod["images"]})
         if pod["ready"] != (was or {"ready": False})["ready"]:
@@ -266,7 +269,8 @@ def changed(before, now):
             if by > 0:
                 events.append({"at": at, "what": "restarted", "who": name, "container": container, "by": by,
                                "exit": ended, "runtime": container in pod["runtime"], "said": []})
-    events += [{"at": at, "what": "gone", "who": name} for name in sorted(set(before["pods"]) - set(now["pods"]))]
+    events += [{"at": at, "what": "gone", "who": name, "after": before["at"]}
+               for name in sorted(set(before["pods"]) - set(now["pods"]))]
     for lease in sorted(set(before["holders"]) | set(now["holders"])):
         if before["holders"].get(lease, "") != now["holders"].get(lease, ""):
             events.append({"at": at, "what": "holder", "who": lease, "held": now["holders"].get(lease, "")})
@@ -342,6 +346,30 @@ def replaced(roll, component=DATABASE):
     first look, and made again under their names."""
     return sorted({e["who"] for e in roll["events"] if e["what"] == "made" and e["who"] in roll["first"]["pods"]
                    and roll["pods"][e["who"]]["component"] == component})
+
+
+def away_when(roll, line, component=BROKER):
+    """Whether the watch saw a pod of a component's set gone or not ready
+    when a log line was said: at the look before it or the one after, by
+    the time kubectl puts on the line. A pod replaced between those two
+    looks was gone between them. Never of a line with no time."""
+    at = said_at(line)
+    if at is None:
+        return False
+    for name, pod in roll["first"]["pods"].items():
+        if pod["component"] != component:
+            continue
+        ready = pod["ready"]
+        for event in roll["events"]:
+            if event["who"] != name or event["what"] not in ("made", "ready", "not ready", "gone"):
+                continue
+            if event["what"] != "ready" and event["after"] <= at < event["at"]:
+                return True
+            if event["at"] <= at:
+                ready = event["what"] == "ready"
+        if not ready:
+            return True
+    return False
 
 
 def listed(answer):
@@ -1073,7 +1101,8 @@ class Rolls:
                       else f"{first} went first, as steered" if first else "the roll deleted no pod of it"))
         again = replaced(roll)
         s.note(f"{what}: pods of the database's set replaced in this roll: {len(again)} ({', '.join(again) or 'none'})")
-        published = Published(self.published(), again, self.stepping)
+        published = Published(self.published(), {DATABASE: again, BROKER: replaced(roll, BROKER)}, self.stepping,
+                              lambda line: away_when(roll, line))
         faults, allowed = restarts_as_ruled(roll, self.stepping if across else (), self.ours, self.full,
                                             across=across, refusing=but, published=published)
         s.check(not faults, f"{what}: no container of the runtime restarted"
