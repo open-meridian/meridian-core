@@ -928,8 +928,9 @@ impl PostgresStore {
         // group that writes it, else its writer group's own (step 3d; a
         // range split by a group past the first, CI 43615034712), so a
         // group that does not write `control` is fenced by its own epoch,
-        // never by another group's.
-        if self.groups.mine() == 0 || self.leads_database {
+        // never by another group's: group 0 too, in a database another
+        // group leads (`look::own_row`).
+        if look::own_row(self.groups, self.database).is_none() || self.leads_database {
             epoch = self
                 .compared(
                     tx,
@@ -6080,8 +6081,12 @@ fn raise(
         // group or database, as read before this transaction (`placed_away`).
         .filter(|(dataset, _)| !away.contains_key(dataset))
         .collect();
-    let holds_control = groups.holds_control();
     let own_row = look::own_row(groups, here);
+    // The control head only where it is this group's own row. In a database
+    // another group leads it is that group's (`raise_here`): group 0's raise
+    // there neither compares its token with it nor writes over it (PR 257,
+    // run 51484592394).
+    let raises_control = own_row.is_none();
     let (generation, epoch): (i32, i64) = match by.token {
         // The record's token (M2 2.3, 4.1 step 2): what this raise reaches
         // -- the control head where it holds it, the group's ranges and its
@@ -6137,7 +6142,7 @@ fn raise(
                 .iter()
                 .filter(|(dataset, _)| !above.iter().any(|(item, _)| item == dataset))
                 .map(|(_, token)| *token)
-                .chain(holds_control.then_some(meridian_changes::captured::stored(
+                .chain(raises_control.then_some(meridian_changes::captured::stored(
                     control_generation,
                     control,
                 )))
@@ -6187,7 +6192,7 @@ fn raise(
         .iter()
         .filter(|dataset| by.above_the_seat(dataset).is_none())
         .collect();
-    if holds_control {
+    if raises_control {
         tx.execute(
             "UPDATE lake_change_head SET epoch = $1, generation = $2 WHERE partition = 'control'",
             &[&epoch, &generation],
@@ -6258,7 +6263,7 @@ fn raise(
     }
     let mut partitions = datasets;
     partitions.extend(begun);
-    if holds_control {
+    if raises_control {
         partitions.push(meridian_changes::CONTROL.to_string());
     }
     // Who raised it and why, in the same transaction (step 3b).
