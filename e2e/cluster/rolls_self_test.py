@@ -707,14 +707,19 @@ def a_watched_roll_holds_each_new_word_to_its_rule(holds):
     holds(only(s, "its log said ready 57.5s before, and its pod was not", f"past {rolls.TURNS_WITHIN}s"), True,
           f"planted: ready with the record not read a minute before its pod is fails ({s.failed()})")
 
-    # The record's count not read yet: a look's time at its start, and held
-    # with the connection's settling.
+    # The record's count not read yet: a look's time at its start, or for
+    # as long as every look has failed, and held with the connection's
+    # settling.
     start = [(2, word(2, "not ready, nothing asked yet on this connection")),
              (2.4, word(2.4, "not ready, the broker does not hold its change log's tail yet")),
              (2.5, word(2.5, not_read_yet)), (3.4, word(3.4, ready))]
     s = one(stood + start, until=8)
     holds(s.failed() == [] and any(f"{not_read_yet}\" 0.9s" in what for _, what in s.checked), True,
           f"a start that says the record's count is not read yet for a look passes, its time printed ({s.failed()})")
+    s = one(stood + start[:3] + [(16.5, word(16.5, another)), (26, word(26, ready))], until=28, counted=20)
+    holds(s.failed() == [] and any(f"{not_read_yet}\" 14.0s" in what for _, what in s.checked), True,
+          f"a record that answers after 14 s of failed looks, another count until the migrate Job is done, passes, "
+          f"its time printed ({s.failed()})")
     s = one(stood + [(5, word(5, not_read_yet)), (898, word(898, ready))], until=900)
     holds(only(s, f"{not_read_yet}\" and what followed lasted 893.0s, past {rolls.SETTLES_WITHIN}s"), True,
           f"planted: the record's count not read for 893 s, then ready, fails ({s.failed()})")

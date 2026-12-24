@@ -82,8 +82,8 @@ RUNTIME = "meridian-runtime"
 #   READY     it could take the seat: its pod is ready within the probe's time;
 #   REFUSED   its broker server refuses it: until its server rolls, or it
 #             moves to one that has (MOVES_WITHIN);
-#   SETTLING  a connection being made, asked on and held to, or its look's
-#             first read of the ownership record not back: SETTLES_WITHIN;
+#   SETTLING  a connection being made, asked on and held to, or the
+#             ownership record not having answered it yet: SETTLES_WITHIN;
 #   COUNT     the ownership record answers a writer-group count that is not
 #             its own: until the roll's migrate Job has written the count
 #             (`counted_at`), and COUNT_WITHIN after;
@@ -115,8 +115,13 @@ WORDS = {
     # A tail not settled yet, and the instant between the ask's answer and
     # the tail's on each connection.
     "not ready, the broker does not hold its change log's tail yet": SETTLING,
-    # Under one look (standing.rs: a look is given `look_every`, a second),
-    # said only where nothing else keeps it from the Lease.
+    # The record has never answered it: its first look is out, or each look
+    # has failed (standing.rs, `Answered`), said only where nothing else
+    # keeps it from the Lease. The product bounds it by nothing: it lasts
+    # until the record answers. Where the release migrates its store too,
+    # that comes after the record's own migration and before it stands by,
+    # so what is left is a database not answering. Held here with its
+    # connection's settling: a record silent for longer is a fault.
     "not ready, the ownership record's writer-group count has not been read yet": SETTLING,
     "not ready, the ownership record's writer-group count is not this member's": COUNT,
     "following the writer until its lease lapses": STANDING,
