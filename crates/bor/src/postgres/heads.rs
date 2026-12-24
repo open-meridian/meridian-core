@@ -76,6 +76,7 @@ impl PostgresStore {
                     self.named_here()
                 ))
             })?;
+            // INTERIM(v32): a partition's head is held locked for both waits of an act that asks the record and then the book's other databases, 750 ms each and so about 1.5 s in all, and its writes wait that long behind it; ended by both waits going by one deadline, as the lake's do
             // Each wait under this lock is counted from here on by itself:
             // the record's and another database's end in time one by one,
             // and together would pass what this transaction may stand idle.

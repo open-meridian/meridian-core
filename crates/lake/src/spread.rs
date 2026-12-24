@@ -475,6 +475,7 @@ impl Spread {
                 best = (tip.head, d as u32);
             }
         }
+        // INTERIM(v32): the home's row is taken to stand level where it is only let go, at the head another database holds the range open at (a move home undone after its copy, or one moved out and not written since, its count then lowered), so the range's writes go to the home, which refuses each as moving, and are written nowhere until a move home is made or the count is raised again; ended by rows PR 1b, which asks the ownership record
         if best.1 != home
             && self
                 .database(home)
