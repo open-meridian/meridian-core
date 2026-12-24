@@ -102,6 +102,8 @@ pub struct Mover {
     /// and abort are the record's compare-and-sets, won only by the holder
     /// of the store's group-0 seat at its token.
     record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+    /// Its writer has no record named to it: no move is run.
+    refuses: bool,
     /// How a partition switched in the record to another writer group is
     /// handed to that group's member to open (M2 4.2 step 5; DL
     /// 2026-12-20, ruling A), where set.
@@ -140,6 +142,7 @@ impl Mover {
             rollout: None,
             switched: Mutex::default(),
             record: None,
+            refuses: false,
             handing: None,
         }
     }
@@ -195,6 +198,14 @@ impl Mover {
         self
     }
 
+    /// The mover of a writer no ownership record is named to: each move
+    /// asked of it is refused by name, before anything is let go. Only
+    /// tests run a move with neither this nor [`Self::through_record`].
+    pub fn with_no_record(mut self) -> Self {
+        self.refuses = true;
+        self
+    }
+
     /// The mover as `seated` answers it now: refused by name before its
     /// seat is taken.
     fn seated(seated: &Arc<Seated>) -> std::result::Result<assignment::Mover, String> {
@@ -219,6 +230,15 @@ impl Mover {
         asked: &Asked,
     ) -> Result<Option<Intended>> {
         let Some((open, seated)) = &self.record else {
+            if self.refuses {
+                return Err(StoreError::Precondition {
+                    field: "partition",
+                    words: format!(
+                        "{partition} is not moved: no ownership record is named to this writer \
+                         (MERIDIAN_CONTROL_DATABASE_URL unset), and a move goes by its word"
+                    ),
+                });
+            }
             return Ok(None);
         };
         let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;

@@ -20,6 +20,8 @@ mod lower;
 mod taken_back;
 #[path = "closes/unheld.rs"]
 mod unheld;
+#[path = "closes/unrecorded.rs"]
+mod unrecorded;
 
 pub(super) fn session(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()

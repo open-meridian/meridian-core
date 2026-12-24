@@ -721,7 +721,7 @@ fn run() -> Result<(), String> {
             // at each ask.
             let mover = Arc::new(match holding.mover() {
                 Some((open, seated)) => mover.through_record(open, seated),
-                None => mover,
+                None => mover.with_no_record(),
             });
             meridian_lake::partition_moves::serve(&bus, &mover);
             // At start and each minute after, whatever the count of groups:

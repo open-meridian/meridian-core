@@ -139,6 +139,8 @@ pub struct Mover {
     /// and abort are the record's compare-and-sets, won only by the holder
     /// of the lake's group-0 seat at its token.
     record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+    /// Its writer has no record named to it: no move is run.
+    refuses: bool,
 }
 
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
@@ -182,6 +184,7 @@ impl Mover {
             rollout: None,
             switched: Mutex::default(),
             record: None,
+            refuses: false,
         }
     }
 
@@ -193,6 +196,14 @@ impl Mover {
     /// does not switch.
     pub fn through_record(mut self, open: Arc<OpenRecord>, seated: Arc<Seated>) -> Self {
         self.record = Some((open, seated));
+        self
+    }
+
+    /// The mover of a writer no ownership record is named to: each move
+    /// asked of it is refused by name, before anything is let go. Only
+    /// tests run a move with neither this nor [`Self::through_record`].
+    pub fn with_no_record(mut self) -> Self {
+        self.refuses = true;
         self
     }
 
@@ -223,6 +234,15 @@ impl Mover {
         asked: &Asked,
     ) -> Result<Option<Through>> {
         let Some((open, seated)) = &self.record else {
+            if self.refuses {
+                return Err(StoreError::FailedPrecondition {
+                    field: "partition",
+                    words: format!(
+                        "{partition} is not moved: no ownership record is named to this writer \
+                         (MERIDIAN_CONTROL_DATABASE_URL unset), and a move goes by its word"
+                    ),
+                });
+            }
             return Ok(None);
         };
         let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;

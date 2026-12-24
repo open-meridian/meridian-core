@@ -21,6 +21,8 @@ mod mark;
 mod reopens;
 #[path = "closes/unheld.rs"]
 mod unheld;
+#[path = "closes/unrecorded.rs"]
+mod unrecorded;
 
 /// A session on `url` that may take entries out, as a failover that lost
 /// them would.
