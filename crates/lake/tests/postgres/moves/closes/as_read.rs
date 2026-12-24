@@ -268,3 +268,63 @@ fn a_copy_is_made_again_from_a_source_open_at_epoch_0() {
     assert_eq!(range_row(&a.urls[1], &partition).3, "open");
     assert_eq!(head_of(&a.urls[1], &partition), closed);
 }
+
+/// The same finding: the record gives the held range to another group, and
+/// the row here names it too. The first write that asks ends the hold; one
+/// after it is refused by the row, a silent record or not.
+#[test]
+fn a_hold_ends_where_the_record_and_the_row_name_another_group() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (a, record, partition, _) = moved_across_then("lake-rule-given", |url, of, whole| {
+        back_at(url, of, whole - 1, "open")
+    });
+    no_stream(&a);
+    let store = &a.ones[1];
+    let (open, silent) = (opener(&record), Arc::new(AtomicBool::new(false)));
+    let now_silent = Arc::clone(&silent);
+    store.places_through_record(
+        Arc::new(move || match now_silent.load(Ordering::SeqCst) {
+            true => Err("no answer".into()),
+            false => open(),
+        }),
+        Arc::new(|| None),
+    );
+    store
+        .take_over(&take_items_of(&record, 1, "lake-1"))
+        .unwrap();
+    let write = || {
+        store
+            .record(
+                &partition,
+                vec![trade(&partition, "late", "BTC-USD", 31)],
+                4_000,
+            )
+            .map(|_| ())
+            .expect_err("another group's")
+            .to_string()
+    };
+    session(&record)
+        .execute(
+            "UPDATE ownership_assignment SET writer_group = 0 WHERE store = 'lake' AND item = $1",
+            &[&partition],
+        )
+        .unwrap();
+    // The row here not naming it yet: still held.
+    write();
+    assert!(store.item_served(&partition).is_err(), "held");
+    session(&a.urls[1])
+        .execute(
+            "UPDATE lake_partition SET writer_group = 0 WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap();
+    write();
+    let held = store.item_served(&partition);
+    assert!(held.is_ok(), "another group's, and held here: {held:?}");
+    silent.store(true, Ordering::SeqCst);
+    let words = write();
+    assert!(
+        !words.contains(meridian_changes::seat::CONTROL_SILENT),
+        "waits for a record it does not need: {words}"
+    );
+}

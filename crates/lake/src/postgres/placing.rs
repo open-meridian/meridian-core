@@ -369,7 +369,8 @@ impl PostgresStore {
     /// in another process, may have copied it again or moved it back since.
     /// Refused where the record does not answer. Else its write goes on, and
     /// is answered by the range's row where that names another writer, or by
-    /// [`Self::served_now`].
+    /// [`Self::served_now`]. Another group's by the record and by its row
+    /// here, it is not this writer's to hold: the hold ends.
     pub(super) fn ask_held(&self, item: &str) -> Result<()> {
         if self.placing.get().is_none() || !self.fence.is_held_as_recorded(item) {
             return Ok(());
@@ -384,6 +385,20 @@ impl PostgresStore {
             answered.insert(item.to_string(), row.clone());
         }
         let away = row.filter(|row| row.placed_away(mine, count, self.database));
+        let given = away
+            .as_ref()
+            .filter(|row| row.moving_to.is_none() && row.writer_group != mine)
+            .map(|row| row.writer_group);
+        if let (Some(group), Err(words)) = (given, self.fence.serves(item)) {
+            if self
+                .range_tip(item)?
+                .is_some_and(|tip| tip.writer_group == Some(group))
+            {
+                self.fence
+                    .serve_held_for(&BTreeMap::from([(item.to_string(), words)]));
+                return Ok(());
+            }
+        }
         let placed_here = away.map_or(Ok(()), |row| Err(elsewhere(item, &row)));
         self.fence.record_answered(item, placed_here);
         Ok(())
