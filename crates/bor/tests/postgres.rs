@@ -12,10 +12,12 @@
 //!
 //! One test a process: `make test-store` runs these under cargo-nextest
 //! (tools/run-tests.sh), this binary's tests at once. What two tests
-//! cannot share, they do not: a rebuild takes a lock every test process
-//! shares (`rebuilding`), and a takeover's test a database of its own
-//! (`isolated`), since a takeover ends its database's sessions holding the
-//! partitions' locks. A process a test, because two things hold only that
+//! cannot share, they do not: a test that rebuilds or takes over has a
+//! database of its own (`isolated`). A rebuild holds every partition's lock
+//! while it replays the whole book, which refuses any other test's write
+//! that waits past the hold, and it makes every snapshot again at its own
+//! store's interval; a takeover ends its database's sessions holding those
+//! locks. A process a test, because two things hold only that
 //! way (roadmap v31a item 11; both shown on 2026-11-27, neither ended here):
 //!
 //! - In one libtest process the suite runs out of the database's
@@ -47,54 +49,6 @@ use meridian_domain::v1::*;
 use prost::Message;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// A rebuild is the whole book's, every account's (W9.10): it clears every
-/// projection and snapshot and makes them again at its own store's snapshot
-/// interval. These tests share one database and run at once, so a rebuild
-/// by a store at the default interval (1,000) clears the snapshots the
-/// snapshot test's store (every 3) made for its account, and makes none
-/// again for its 12 entries -- the test then found none (`RowCount`, or 0
-/// kept). In a deployment one bor rebuilds, at one interval. The snapshot
-/// test holds this for its whole run, and every other rebuild takes it.
-///
-/// A lock on a file, not a mutex: nextest runs each test in a process of
-/// its own, and this binary's tests at once, so a mutex in one process holds
-/// back no other. The file is named for the test database, which is the
-/// book a rebuild clears; the lock goes with its holder's process, a failed
-/// one's too.
-struct Rebuilding {
-    _held: std::fs::File,
-}
-
-fn rebuilding() -> Rebuilding {
-    let url = url();
-    let database: String = url
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .split('?')
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    let path = std::env::temp_dir().join(format!("meridian-bor-rebuilds-{database}.lock"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .unwrap_or_else(|failed| panic!("{}: {failed}", path.display()));
-    file.lock()
-        .unwrap_or_else(|failed| panic!("{}: {failed}", path.display()));
-    Rebuilding { _held: file }
-}
-
-/// A rebuild made while no snapshot test is running.
-async fn rebuild(store: &Arc<PostgresStore>) -> usize {
-    let _alone = blocking(rebuilding);
-    blocking(|| store.rebuild()).unwrap()
-}
 
 const PERSON: &str = "https://directory.example.org|8812";
 
@@ -323,9 +277,6 @@ async fn the_journal_refuses_a_sender_changed_once_it_is_kept() {
 /// trigger off for the planting session alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_backfill_takes_each_sender_from_its_cause_and_leaves_a_gap_empty() {
-    // The gap is planted by emptying a cause, which its digest covers: no
-    // rebuild runs until it is put back.
-    let _alone = blocking(rebuilding);
     let (bus, store) = wired();
     let (named, unnamed) = (unique("ACC"), unique("ACC"));
     open(&bus, &named, "INS-AAPL").await;
@@ -483,9 +434,6 @@ async fn the_backfill_gives_the_books_own_entries_the_book_as_sender() {
 /// never ends the run.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_backfill_counts_a_row_it_cannot_read_and_goes_on() {
-    // An unreadable cause is planted, which its digest covers: no rebuild
-    // runs until it is put back.
-    let _alone = blocking(rebuilding);
     let (bus, store) = wired();
     let base = unique("ACC-bf");
     let (bad, good) = (format!("{base}-a"), format!("{base}-b"));
@@ -822,7 +770,8 @@ async fn reads_answer_in_order_within_their_scope_and_since_a_watermark() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebuild_reproduces_every_projection() {
-    let (bus, store) = wired();
+    let (_url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
     let account = unique("ACC");
     open(&bus, &account, "INS-AAPL").await;
     let recorded = BookEntryReply::decode(
@@ -914,7 +863,7 @@ async fn a_rebuild_reproduces_every_projection() {
     };
     let (before_positions, before_breaks) = blocking(|| (positions(&store), breaks(&store)));
     assert_eq!(read(&before_positions[0].trade_date_quantity), "15.0");
-    rebuild(&store).await;
+    blocking(|| store.rebuild()).unwrap();
     assert_eq!(blocking(|| positions(&store)), before_positions);
     assert_eq!(blocking(|| breaks(&store)), before_breaks);
 
@@ -1004,7 +953,8 @@ fn usd(text: &str) -> Option<Money> {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_order_reaches_its_fill_through_postgres_and_a_rebuild_reproduces_its_records() {
     use meridian_bor::order_service::*;
-    let (bus, store) = wired();
+    let (_url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
     meridian_domain::money::learn("USD", "INS-CASH-USD");
     let account = unique("ACC");
     let scope = Some(vec![account.clone()]);
@@ -1277,7 +1227,7 @@ async fn an_order_reaches_its_fill_through_postgres_and_a_rebuild_reproduces_its
         (aapl.sleeve.as_str(), read(&aapl.trade_date_quantity)),
         ("core", "10".into())
     );
-    rebuild(&store).await;
+    blocking(|| store.rebuild()).unwrap();
     let after = blocking(|| orders(&store));
     assert_eq!(before.orders, after.orders);
     assert_eq!(before.placements, after.placements);
@@ -1953,7 +1903,8 @@ async fn a_key_reused_with_other_bytes_and_no_sender_is_a_conflict() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unmatched_fills_are_found_by_id_listed_by_state_and_rebuilt() {
     use meridian_bor::order_service::*;
-    let (bus, store) = wired();
+    let (_url, store) = blocking(isolated);
+    let (bus, store) = wired_with(store);
     meridian_domain::money::learn("USD", "INS-CASH-USD");
     let account = unique("ACC-v23");
     let scope = Some(vec![account.clone()]);
@@ -2083,7 +2034,7 @@ async fn unmatched_fills_are_found_by_id_listed_by_state_and_rebuilt() {
         );
     };
     blocking(|| check(&store));
-    rebuild(&store).await;
+    blocking(|| store.rebuild()).unwrap();
     blocking(|| check(&store));
 }
 
@@ -2094,13 +2045,12 @@ async fn unmatched_fills_are_found_by_id_listed_by_state_and_rebuilt() {
 /// again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_snapshot_and_its_tail_answer_as_the_whole_journal_does() {
-    // No other test's rebuild while this one counts its snapshots.
-    let _alone = blocking(rebuilding);
+    let (url, migrated) = blocking(isolated);
     let store = blocking(|| {
-        let store = PostgresStore::connect(&url(), 8)
+        drop(migrated);
+        let store = PostgresStore::connect(&url, 8)
             .expect("could not reach the test database")
             .with_snapshot_interval(3);
-        store.migrate(&meridian_clock::SystemClock).unwrap();
         Arc::new(store)
     });
     let (bus, store) = wired_with(store);
@@ -2135,7 +2085,7 @@ async fn a_snapshot_and_its_tail_answer_as_the_whole_journal_does() {
         .unwrap();
         watermarks.push(reply.journal.unwrap().sequence);
     }
-    let client = || postgres::Client::connect(&url(), postgres::NoTls).unwrap();
+    let client = || postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let kept: i64 = blocking(|| {
         client()
             .query_one(
@@ -2211,7 +2161,6 @@ async fn a_snapshot_and_its_tail_answer_as_the_whole_journal_does() {
 /// one too, replacing an older format's as at the same entry.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_quiet_or_upgraded_account_is_snapshotted_at_start_and_by_a_read() {
-    let _alone = blocking(rebuilding);
     let store = blocking(|| {
         let store = PostgresStore::connect(&url(), 8)
             .expect("could not reach the test database")
@@ -2581,11 +2530,9 @@ async fn a_book_held_at_its_head_is_the_book_the_record_builds() {
 /// itself for a second (found by e2e-book, step 3a).
 #[test]
 fn a_store_of_one_connection_adopts_its_epoch_and_rebuilds() {
-    let migrated = PostgresStore::connect(&url(), 1).unwrap();
-    migrated.migrate(&meridian_clock::SystemClock).unwrap();
+    let (url, migrated) = isolated();
     drop(migrated);
-    let alone = PostgresStore::connect(&url(), 1).unwrap();
-    let _held = rebuilding();
+    let alone = PostgresStore::connect(&url, 1).unwrap();
     alone.rebuild().unwrap();
     assert!(alone.epoch() >= 1);
 }
@@ -4528,6 +4475,13 @@ async fn m11_a_write_held_by_a_switch_is_answered_before_its_callers_deadline() 
     assert!(
         refused.contains(&overloaded) && refused.contains("retry="),
         "answered OVERLOADED with a retry-after, never left to time out: {refused}"
+    );
+    // Whose the lock is, the wait cannot say: a rebuild's, a long batch's or
+    // a move's.
+    assert!(
+        !refused.contains("is switching")
+            && refused.contains(&format!("partition {partition}'s lock")),
+        "a move named where any holder's wait ran out: {refused}"
     );
     assert!(
         took < std::time::Duration::from_millis(1_500),
