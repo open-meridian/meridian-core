@@ -39,6 +39,7 @@ pub struct Seats {
     taken: Arc<std::sync::Mutex<Option<Token>>>,
     /// The seat as a take of this process's read it, where that take was
     /// refused or lost and the seat could not be read after: until its next
+    /// Lease grant ([`Self::granted_anew`]), or with no lease its next
     /// start, no other holder is taken from (review rows PR 1 R4 F6 b;
     /// [`meridian_changes::seat::take_items_since`]).
     first: Arc<std::sync::Mutex<Option<meridian_changes::seat::Now>>>,
@@ -173,6 +174,18 @@ impl Seats {
         .map_err(|failed| self.named(failed))
     }
 
+    /// A new Lease grant forgets the seat as a take under the last one
+    /// read it ([`Self::first`]): M2 4.1 step 4 bars a member deposed by
+    /// another's compare-and-set from that seat "under the same Lease
+    /// grant" only. Kept across grants, a member that gave its Lease back
+    /// after a take of unknown outcome -- the database's primary changing
+    /// under it -- was answered "another took it" at its next rightful
+    /// take, perhaps hours later, and ended its process (DL 2026-12-24,
+    /// "PR 254, a take-over while the database changes its primary", R4).
+    pub fn granted_anew(&self) {
+        *self.first.lock().unwrap_or_else(|held| held.into_inner()) = None;
+    }
+
     /// `token`, kept as the one this member last took the seat at.
     fn took(&self, token: Token) -> Token {
         *self.taken.lock().unwrap_or_else(|held| held.into_inner()) = Some(token);
@@ -180,19 +193,18 @@ impl Seats {
     }
 
     /// `failed`, named where this member's sessions hold no seat
-    /// ([`named`]), asked on a session of its own -- and only of a failure
-    /// that says its login lacks the right, which is never a refusal of
-    /// the seat and stays [`NotTaken::Failed`]: any other take that fails
-    /// (a refusal, an answer lost across a failover) opens no session more
-    /// than its own, the take's and the read-back's, and is as it was.
+    /// ([`named`]), asked on a session of its own -- and only of a take
+    /// its login lacks the right to call ([`NotTaken::NoRight`], told by
+    /// its type, never its words), which is never a refusal of the seat:
+    /// any other take that fails (a refusal, an answer lost across a
+    /// failover) opens no session more than its own, the take's and the
+    /// read-back's, and is as it was.
     fn named(&self, failed: NotTaken) -> NotTaken {
         match failed {
-            NotTaken::Failed(words) if words.contains(meridian_changes::serving::NO_EXECUTE) => {
-                NotTaken::Failed(match (self.open)() {
-                    Ok(mut client) => named(&mut client, &self.seat.store, words),
-                    Err(_) => words,
-                })
-            }
+            NotTaken::NoRight(words) => NotTaken::NoRight(match (self.open)() {
+                Ok(mut client) => named(&mut client, &self.seat.store, words),
+                Err(_) => words,
+            }),
             other => other,
         }
     }

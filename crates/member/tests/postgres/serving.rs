@@ -440,3 +440,96 @@ fn a_writer_whose_read_after_a_refused_take_failed_never_takes_from_another_hold
         super::floor::TookMeanwhile::BeforeTheCompareUnread,
     );
 }
+
+/// The CTO's ruling of 2026-12-24 on PR 254, R4, test 5 (M2 4.1 step 4: a
+/// member deposed by another's compare-and-set does not take that seat
+/// again "under the same Lease grant"): a new Lease grant forgets the seat
+/// as a take under the last one read it. A member's take is refused,
+/// another having taken the seat between its read and its compare-and-set,
+/// and its read of the seat after fails: under that grant it takes from no
+/// other holder, as before (R4 F6 b). Its Lease given back and granted
+/// anew, it takes the seat. Before, what the lost take read was kept until
+/// the process ended, and its next rightful take, perhaps hours later, was
+/// answered "another took it" and ended the process.
+#[test]
+fn a_new_lease_grant_forgets_the_seat_a_lost_take_read() {
+    use meridian_changes::seat::{NotTaken, Seat};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let url = super::floor::record_at("grant_anew");
+    super::floor::seeded(&url, "street", 1);
+    let seat = Seat {
+        store: "street".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let mut setup = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let schema: String = setup
+        .query_one("SELECT current_schema()", &[])
+        .unwrap()
+        .get(0);
+    let lost = format!("{schema}_lost");
+    let _dropped = super::floor::DroppedAfter((*url).to_string(), lost.clone());
+    // On the member's first session: its first read of the seat is
+    // followed by another member's take, and its second is lost.
+    let once = "coalesce(current_setting('meridian.planted', true), '') = ''";
+    setup
+        .batch_execute(&format!(
+            "CREATE SCHEMA {lost};
+             CREATE FUNCTION {lost}.ownership_seat_now(s text, g integer,
+                 OUT holder text, OUT epoch bigint, OUT generation integer,
+                 OUT writer_groups integer)
+             LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NOT {once} THEN
+                     RAISE EXCEPTION 'the read after the refusal is lost';
+                 END IF;
+                 SELECT n.holder, n.epoch, n.generation, n.writer_groups
+                   INTO holder, epoch, generation, writer_groups
+                   FROM {schema}.ownership_seat_now(s, g) n;
+                 PERFORM set_config('meridian.planted', '1', false);
+                 PERFORM {schema}.ownership_take_seat(s, g, writer_groups, holder, epoch,
+                                                       'street-0_2', 'another start');
+             END $$;"
+        ))
+        .unwrap();
+    let (sessions, at) = (AtomicU64::new(0), url.to_string());
+    let seats = meridian_member::record::Seats::through(
+        seat,
+        move || {
+            let mut client =
+                postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string())?;
+            if sessions.fetch_add(1, Ordering::SeqCst) == 0 {
+                client
+                    .batch_execute(&format!("SET search_path = {lost}, {schema}"))
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(client)
+        },
+        meridian_member::floor::Look::waiting(),
+    );
+    let why = "the writer's lease lapsed";
+    let lost_take = seats.take("street-0_1", why);
+    assert!(
+        matches!(&lost_take, Err(NotTaken::Refused(said)) if said.contains("not read after")),
+        "refused, and the seat not read after: {lost_take:?}"
+    );
+    let same_grant = seats.take("street-0_1", why);
+    assert!(
+        matches!(same_grant, Err(NotTaken::AnotherTook(_))),
+        "under the same grant it takes from no other holder: {same_grant:?}"
+    );
+    seats.granted_anew();
+    let anew = seats.take("street-0_1", why);
+    assert!(
+        anew.is_ok(),
+        "a new Lease grant: the seat is this member's to take: {anew:?}"
+    );
+    let holder: Option<String> = setup
+        .query_one(
+            "SELECT holder FROM ownership_seat WHERE store = 'street' AND writer_group = 0",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(holder.as_deref(), Some("street-0_1"));
+}

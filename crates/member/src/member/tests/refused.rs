@@ -1164,6 +1164,7 @@ async fn a_refused_writer_steps_down_comes_back_a_standby_that_takes_nothing_and
     let said = Arc::clone(&downs);
     super::super::kept::leased(
         Arc::new(tokio::sync::Mutex::new(elector)),
+        false,
         Some((Arc::clone(&bus), "book")),
         ("bor", ServingOn::default()),
         || 5,

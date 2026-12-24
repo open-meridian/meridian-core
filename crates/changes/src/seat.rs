@@ -77,6 +77,11 @@ pub enum Take {
     /// Not made: the login lacks a right the call needs. Nothing written,
     /// and nothing the record said of the seat.
     NoRight(String),
+    /// Not sent: its transaction could not begin. Nothing written, and
+    /// nothing the record said of the seat; a session lost, never a right
+    /// lacked ([`Self::NoRight`]), from which a member tells it by this
+    /// type and not by its words.
+    NotBegun(String),
     /// Not known whether it landed: read back before anything else.
     NotKnown(String),
 }
@@ -111,9 +116,16 @@ pub enum NotTaken {
     /// with no lease that meets it does not take that seat again in the
     /// same process (M2 I5, as ruled 2026-12-20).
     AnotherTook(String),
+    /// The take was not made: the login lacks a right its call needs
+    /// (SQLSTATE 42501). Nothing the record said of the seat, and nothing
+    /// another try settles: every member of the store has that login. A
+    /// leased member ends for it, keeping its lease; every other failure
+    /// it tries again (M2 4.1.1; DL 2026-12-24, "PR 254, a take-over while
+    /// the database changes its primary").
+    NoRight(String),
     /// Nothing the record said of the seat: the record not reached, a
-    /// session not to be used, a read that failed, a right the login
-    /// lacks, a read-back that failed.
+    /// session not to be used, a read that failed, a transaction not
+    /// begun, a read-back that failed.
     Failed(String),
 }
 
@@ -131,6 +143,12 @@ impl NotTaken {
         matches!(self, Self::NotYet(_))
     }
 
+    /// Whether the take was never made for a right its login lacks
+    /// ([`Self::NoRight`]).
+    pub fn no_right(&self) -> bool {
+        matches!(self, Self::NoRight(_))
+    }
+
     /// Whether another member took the seat since this take read it.
     pub fn another_took(&self) -> bool {
         matches!(self, Self::AnotherTook(_))
@@ -143,6 +161,7 @@ impl std::fmt::Display for NotTaken {
             Self::Refused(words)
             | Self::NotYet(words)
             | Self::AnotherTook(words)
+            | Self::NoRight(words)
             | Self::Failed(words) => f.write_str(words),
         }
     }
@@ -459,7 +478,7 @@ fn taking_on(
     let words = match crate::transaction::write_ending(
         &mut client,
         // Not begun: nothing sent, and nothing the record said of the seat.
-        |failed| Take::NoRight(said(&failed)),
+        |failed| Take::NotBegun(said(&failed)),
         |tx| match call(&mut **tx, seat, &read, holder, why) {
             Take::Won(token) => {
                 crate::assignment::list(&mut **tx, &seat.store, Some(seat.writer_group))
@@ -498,7 +517,8 @@ fn taking_on(
             });
         }
         Err(Take::NotYet(words)) => return Err(NotTaken::NotYet(words)),
-        Err(Take::NoRight(words)) => return Err(NotTaken::Failed(words)),
+        Err(Take::NoRight(words)) => return Err(NotTaken::NoRight(words)),
+        Err(Take::NotBegun(words)) => return Err(NotTaken::Failed(words)),
         Err(Take::NotKnown(words)) => words,
         Err(Take::Won(token)) => {
             return Err(NotTaken::Failed(format!(

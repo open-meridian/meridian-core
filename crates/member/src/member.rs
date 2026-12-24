@@ -1127,7 +1127,11 @@ impl Holding {
             elector,
             (standing_by, &self.renewals),
             told,
-            || {},
+            || {
+                if let Some(seats) = &self.seats {
+                    seats.granted_anew();
+                }
+            },
             |by| self.seated_once_reached(by, &mut reach),
             &mut take_over,
         )?;
@@ -1257,7 +1261,7 @@ impl Holding {
         match &self.seats {
             Some(seats) => self.take_seat(seats, by),
             None if meridian_changes::serving::SEAT_HOLDERS.contains(&self.component) => {
-                Err(NotSeated::unsettled(format!(
+                Err(NotSeated::no_right(format!(
                     "{} took nothing: it holds a lease but no seat in the ownership record \
                      ({} unset); a writer that takes over raises only to the record's token",
                     self.component,
@@ -1285,7 +1289,7 @@ impl Holding {
             refused: not.refused(),
             another: not.another_took(),
             not_yet: not.not_yet(),
-            no_right: false,
+            no_right: not.no_right(),
         })?;
         let token = taken.token;
         tracing::info!(
@@ -1461,6 +1465,7 @@ impl Holding {
             .and_then(|by| Some((Arc::clone(&by.bus), by.domain?)));
         kept::leased(
             elector,
+            self.renewals.running(),
             refused_by,
             (component, serving_on),
             mine,

@@ -14,9 +14,12 @@ use crate::lease::{Elector, Leases};
 /// Keep `elector`'s lease as `component`'s writer, stepping down with
 /// `down`. `refused_by` is the bus and the change log's domain of a
 /// store's writer, whose standby's ask is its gate (M2 4.1.2): none for a
-/// writer whose standby asks nobody.
+/// writer whose standby asks nobody. `renewing` says its renewals run
+/// already, begun at its take (`taking.rs`; M2 4.1 step 1): none is begun
+/// beside them.
 pub(crate) fn leased<L, M, E, D>(
     elector: Arc<tokio::sync::Mutex<Elector<L>>>,
+    renewing: bool,
     refused_by: Option<(Arc<Bus>, &'static str)>,
     (component, serving_on): (&'static str, ServingOn),
     mine: M,
@@ -47,6 +50,9 @@ pub(crate) fn leased<L, M, E, D>(
         epoch_now,
         move |component, why| downing(component, why),
     ));
+    if renewing {
+        return;
+    }
     tokio::spawn(renew_while_writing(
         elector,
         component,

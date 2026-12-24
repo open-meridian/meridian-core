@@ -4,8 +4,8 @@
 //! meanwhile. Over the stand-in Leases, on the chart's 6 s Lease renewed
 //! every 2 s, in real time: the take is blocking.
 
-use super::standing::{a_bus_whose_writer_answers, named, seed_not_passed, standing_by_as_the_lake};
 use super::super::taking::{seated_and_raised, Renewals};
+use super::standing::{a_bus_whose_writer_answers, seed_not_passed, standing_by_as_the_lake};
 use super::*;
 
 type Lease = Arc<tokio::sync::Mutex<Elector<Unreliable>>>;
@@ -67,6 +67,18 @@ impl Taker {
         raise: impl FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
     ) -> Result<Option<(meridian_changes::TookOver, u64)>, String> {
         let standing_by = standing_by_as_the_lake(a_bus_whose_writer_answers(bus));
+        self.take_standing(standing_by, told, granted, seat, raise)
+    }
+
+    /// [`Self::take`], standing by again as `standing_by` says.
+    fn take_standing(
+        &self,
+        standing_by: StandingBy,
+        told: &tokio::sync::watch::Receiver<bool>,
+        granted: impl FnMut(),
+        seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
+        raise: impl FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+    ) -> Result<Option<(meridian_changes::TookOver, u64)>, String> {
         tokio::task::block_in_place(|| {
             seated_and_raised(
                 &self.elector,
@@ -97,7 +109,14 @@ fn a_ready_standby(api: &Unreliable, named: &str) -> tokio::task::JoinHandle<boo
     let mut elector = super::refused::a_member(api, named);
     tokio::spawn(async move {
         let (_never, mut told) = tokio::sync::watch::channel(false);
-        stand_by(&mut elector, Duration::from_secs(1), "lake", &mut told, None).await
+        stand_by(
+            &mut elector,
+            Duration::from_secs(1),
+            "lake",
+            &mut told,
+            None,
+        )
+        .await
     })
 }
 
@@ -181,7 +200,10 @@ async fn a_take_that_reached_nothing_is_tried_again_in_place_its_lease_kept_and_
     assert_eq!(attempts, 2);
     let (transitions, landed) = taker.written();
     assert_eq!(transitions, 0, "the Lease was given back and taken again");
-    assert!(landed >= 2, "the Lease was not renewed between its attempts");
+    assert!(
+        landed >= 2,
+        "the Lease was not renewed between its attempts"
+    );
     assert_eq!(taker.downs(), Vec::<String>::new());
     taker.renewals.stop().await;
 }
@@ -207,9 +229,11 @@ async fn a_raise_that_fails_once_is_tried_again_with_its_seat_and_ends_nothing()
         |_| {
             raises += 1;
             if raises == 1 {
-                return Err("the book is unavailable: db error: FATAL: terminating connection \
+                return Err(
+                    "the book is unavailable: db error: FATAL: terminating connection \
                             due to administrator command"
-                    .into());
+                        .into(),
+                );
             }
             Ok(9)
         },
@@ -260,12 +284,15 @@ async fn a_take_that_reaches_nothing_for_a_lease_duration_gives_the_lease_back_b
         matches!(seated, Ok(None)),
         "ended, or seated on nothing: {seated:?}"
     );
+    // Within one lease duration, one attempt's own bound (1.5 s here) and
+    // the standby's look of its take.
     assert!(
-        at >= LEASE,
-        "given back {at:?} after its take: one lease duration was wanted"
+        at >= LEASE && at <= LEASE + Duration::from_secs(4),
+        "the standby held the Lease {at:?} after the take: one lease duration, and no more \
+         than an attempt and its own look past it, was wanted"
     );
     assert!(
-        held_as_each_attempt_ended.len() >= 3
+        held_as_each_attempt_ended.len() >= 2
             && held_as_each_attempt_ended
                 .iter()
                 .all(|holder| holder == "bor-a_1"),
@@ -310,8 +337,11 @@ async fn a_new_lease_grant_is_told_before_its_first_attempt() {
 
 /// The ruling's hazard, test 6: renewals begun at the take stop when the
 /// Lease is given back. A renewal is a look, and a look takes a free
-/// Lease: left running, they took it the moment the member's standing-by
-/// let go of it -- here told to stop -- outside M2 4.1.2's gate, and the
+/// Lease. Here the member stands by again while the record answers another
+/// writer-group count than its own, so its standing-by leaves the free
+/// Lease alone, and is told to stop there: left running, its renewals took
+/// the free Lease the moment its standing-by let go of it -- outside every
+/// rule its standing-by takes it by, M2 4.1.2's gate among them -- and the
 /// process ended holding it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_member_that_gave_its_lease_back_writes_it_no_more_by_its_renewals() {
@@ -320,32 +350,33 @@ async fn a_member_that_gave_its_lease_back_writes_it_no_more_by_its_renewals() {
     let api = taker.api.clone();
     let after = tokio::spawn(async move {
         until("the lease given back", || api.holder().is_empty()).await;
-        // Another holds it while this member stands by again, and is told
-        // to stop there.
-        named(&api, "bor-b_1");
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        tell.send(true).unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        named(&api, "");
         let landed = api.landed.lock().unwrap().len();
+        // Standing by again, from two seconds on; then told to stop.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        tell.send(true).unwrap();
         tokio::time::sleep(Duration::from_secs(5)).await;
         let written = api.landed.lock().unwrap().len() - landed;
         (api.holder(), written)
     });
-    let seated = taker.take(
-        "member-test-taking-6",
+    let deferring = StandingBy {
+        newer: Some(Arc::new(|| Ok(Count::Another))),
+        ..standing_by_as_the_lake(a_bus_whose_writer_answers("member-test-taking-6"))
+    };
+    let seated = taker.take_standing(
+        deferring,
         &told,
         || {},
         |_| Err(seed_not_passed()),
         |_| Ok(7),
     );
     assert!(matches!(seated, Ok(None)), "{seated:?}");
-    assert!(!taker.renewals.running(), "renewing a Lease it gave back");
     assert_eq!(
         after.await.unwrap(),
         (String::new(), 0),
         "it took the free Lease by a renewal, having given it back and been told to stop"
     );
+    assert_eq!(taker.downs(), Vec::<String>::new());
+    assert!(!taker.renewals.running(), "renewing a Lease it gave back");
 }
 
 /// Test 7: a stop between attempts, and in one. The Lease is released as

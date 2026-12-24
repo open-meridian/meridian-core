@@ -529,7 +529,7 @@ fn a_login_without_execute_on_the_take_is_not_a_seat_refusal() {
     };
     let open = || Ok(login.client());
     match meridian_changes::seat::take(&open, &seat, "writer-a", "the writer's lease lapsed") {
-        Err(NotTaken::Failed(words)) => assert!(
+        Err(NotTaken::NoRight(words)) => assert!(
             words.contains("EXECUTE"),
             "the right the login lacks: {words}"
         ),

@@ -182,7 +182,7 @@ fn never_looked() -> Look {
 
 /// The store's count seeded in the record at `writer_groups`, as its migrate
 /// does.
-fn seeded(url: &str, store: &str, writer_groups: u32) {
+pub(super) fn seeded(url: &str, store: &str, writer_groups: u32) {
     let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
     let seat = Seat {
         store: store.into(),
@@ -486,7 +486,7 @@ fn an_identity_in_recovery_raises_nothing_and_takes_nothing() {
 /// A schema a test made beside its scratch one, dropped when the test ends,
 /// passing or not: the store tests leave nothing behind (PO 65,
 /// check-store-leftovers).
-struct DroppedAfter(String, String);
+pub(super) struct DroppedAfter(pub(super) String, pub(super) String);
 
 impl Drop for DroppedAfter {
     fn drop(&mut self) {
