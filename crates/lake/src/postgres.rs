@@ -6744,6 +6744,7 @@ impl PostgresStore {
         if !std::ptr::eq(home.as_ref(), self) {
             let count = self.groups.count();
             let dataset = crate::range::dataset_of(partition);
+            // INTERIM(v32): a home that does not answer is read as holding no such range, so with several databases and no ownership record wired a write here could begin a second history of a range the home holds further on; a deployment's stores are always given the record, whose answer refuses it; ended by B2, where the record alone says where a range is
             return Ok(home.range_tip(partition).ok().flatten().is_some_and(|tip| {
                 !tip.closed
                     && tip
