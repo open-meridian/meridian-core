@@ -29,7 +29,6 @@ use meridian_bus::NatsBackend;
 
 use super::super::asked::{NotTaking, NOT_READY_NO_CONNECTION, READY};
 use super::super::refused::{while_writing, REFUSED_BY_THE_BROKER};
-use super::super::standing::stand_by_seeing;
 use super::*;
 
 /// The server of the test cluster whose grants are behind the others'.
@@ -320,14 +319,24 @@ async fn a_writer_every_server_refuses_gives_its_lease_up_once() {
     );
 }
 
-/// A standby as `asks`, following its writer's change log and looking at
-/// the free Lease of `api` every second: what its following and its look
-/// tell each other, and its look's task, ended when it holds the Lease.
+/// A standby as `asks`, standing by on the Lease of `api` as a member does
+/// ([`StandingBy::until_held_seeing`]), looking every second: what its
+/// verdict and its look tell each other, and its standing by, ended when
+/// it holds the Lease or is told to stop.
 struct Standby {
     backend: Arc<NatsBackend>,
     seen: Arc<Asked>,
     looking: tokio::task::JoinHandle<bool>,
-    following: tokio::task::JoinHandle<()>,
+    stop: tokio::sync::watch::Sender<bool>,
+}
+
+impl Standby {
+    /// Told to stop, and waited for: its verdict and its following end
+    /// with it.
+    async fn stopped(self) {
+        self.stop.send_replace(true);
+        let _ = self.looking.await;
+    }
 }
 
 async fn a_standby_as_asks(api: &Unreliable, named: &str, duration: Duration) -> Standby {
@@ -342,23 +351,26 @@ fn a_standby_of(
     mut elector: Elector<Unreliable>,
 ) -> Standby {
     let seen = Arc::new(Asked::asking(&bus, domain));
-    let following = tokio::spawn(follow_as(
-        Arc::clone(&bus),
-        domain,
-        Duration::from_secs(5),
-        None,
-        Some(Arc::clone(&seen)),
-    ));
+    let standing_by = StandingBy {
+        bus,
+        component: "bor",
+        domain: Some(domain),
+        ready_lag: Duration::from_secs(5),
+        look_every: SECOND,
+        newer: None,
+    };
+    let (stop, mut told) = tokio::sync::watch::channel(false);
     let gate = Arc::clone(&seen);
     let looking = tokio::spawn(async move {
-        let (_never, mut told) = tokio::sync::watch::channel(false);
-        stand_by_seeing(&mut elector, SECOND, "bor", &mut told, None, Some(&gate)).await
+        standing_by
+            .until_held_seeing(&mut elector, &mut told, Some(gate))
+            .await
     });
     Standby {
         backend,
         seen,
         looking,
-        following,
+        stop,
     }
 }
 
@@ -464,10 +476,7 @@ async fn standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_rea
         !second.looking.is_finished(),
         "the other, refused, stands by"
     );
-    for task in [first.following, second.following] {
-        task.abort();
-    }
-    second.looking.abort();
+    second.stopped().await;
 }
 
 /// The second pass's finding 6, read then and shown here: the client's
@@ -485,6 +494,13 @@ async fn standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_rea
 #[ignore = "needs the test broker's three-server cluster: make test-broker runs it"]
 async fn a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it() {
     let api = Unreliable::default();
+    // Its Lease is its writer's, ten minutes from its lapse: it stands by
+    // throughout, and its asks go on at every server it lands at.
+    let mut writer = a_member(&api, "asks-a_1", Duration::from_secs(600));
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
     let standby = a_standby_as_asks(&api, "asks-b_1", Duration::from_secs(600)).await;
     let seen = &standby.seen;
     assert!(
@@ -544,8 +560,6 @@ async fn a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is
                 seen.not_taking()
             );
             assert_eq!(now.publishes, 0, "nothing counted at {server}");
-            // Its lease names nobody: at the first such server it takes
-            // it, as it should, and its look ends; its asks go on.
             taken_elsewhere += 1;
         }
     }
@@ -557,8 +571,12 @@ async fn a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is
         "a connection made again had its number within {slowest:?} at the slowest; \
          {refused_again} landed at {REFUSES} again, {taken_elsewhere} elsewhere"
     );
-    standby.following.abort();
-    standby.looking.abort();
+    assert_eq!(
+        holder(&api),
+        Some("asks-a_1".into()),
+        "its writer's Lease is left alone"
+    );
+    standby.stopped().await;
 }
 
 /// What a [`Relay`] does with a connection.
@@ -650,8 +668,11 @@ impl Relay {
 /// Lease, given up by its writer meanwhile, is not taken at any of its next
 /// looks. Then a connection is made and nothing it says there arrives: a
 /// connection is not an ask taken nor the tail held, so it is not ready and
-/// takes nothing still. Then the broker hears it: it takes the Lease, once,
-/// and is ready, saying so on that later connection.
+/// takes nothing still. Then the broker hears it, its writer back on the
+/// Lease meanwhile: it is ready, saying so on that later connection; and
+/// when the writer gives the Lease up it takes it, once, and is a writer
+/// not yet serving, not ready. It stands by as a member does
+/// ([`StandingBy::until_held_seeing`]), so a Lease taken ends its verdict.
 ///
 /// At the one-server broker, which advertises no other server: at the
 /// cluster the client library would make its connection at one of the
@@ -794,42 +815,64 @@ async fn loses_its_connection(log: Warned) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    // Its writer's process comes back under another name and takes the
+    // Lease, before the broker hears the standby again: a standby that
+    // takes a free Lease is a writer from then, not ready until it serves,
+    // so its readiness as a standby shows beside a Lease that is held.
+    let mut back = a_member(&api, "cut-a_2", minute);
+    assert_eq!(
+        back.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
     // And heard. The heartbeat may be making a connection again: up to 4 s,
-    // then the ask, the tail's settling and the look, a second or so each.
+    // then the ask and the tail's settling, a second or so each.
     relay.carries.send_replace(Carries::All);
     let heard = tokio::time::Instant::now();
     assert!(
-        happens(20 * SECOND, || holder(&api) != free).await,
-        "the broker hears it again, and it never took the free Lease: {:?}, {:?}",
+        happens(20 * SECOND, || ready() && last_word().contains(READY)).await,
+        "back and heard, beside its writer, it is not ready: {:?}, {:?}",
         last_word(),
         at_the_bus()
     );
-    let took = heard.elapsed();
-    assert_eq!(
-        (holder(&api), transitions(&api)),
-        (Some("cut-b_1".into()), taken + 1),
-        "one take, its own"
-    );
-    assert!(
-        happens(5 * SECOND, || ready() && last_word().contains(READY)).await,
-        "back, heard and holding the Lease, it is not ready: {:?}, {:?}",
-        last_word(),
-        at_the_bus()
-    );
+    let ready_again = heard.elapsed();
     let now = at_the_bus();
     assert!(
         now.connection > first && last_word().contains(&format!("connection={}", now.connection)),
         "ready, and not said on the connection it has, made after connection {first}: {:?}, {now:?}",
         last_word()
     );
+    assert_eq!(
+        holder(&api),
+        Some("cut-a_2".into()),
+        "ready, it leaves its writer's Lease alone"
+    );
+    // The writer gives its Lease up: the standby takes it at a look.
+    back.release(now_ns()).await;
+    let released = tokio::time::Instant::now();
+    assert!(
+        happens(5 * SECOND, || holder(&api) != free).await,
+        "the broker hears it again, and it never took the free Lease: {:?}, {:?}",
+        last_word(),
+        at_the_bus()
+    );
+    let took = released.elapsed();
+    assert_eq!(
+        (holder(&api), transitions(&api)),
+        (Some("cut-b_1".into()), taken + 2),
+        "one take after its writer's, its own"
+    );
     assert!(
         standby.looking.await.expect("its look"),
         "it holds the lease"
     );
+    assert!(
+        !ready(),
+        "holding the Lease it is a writer not yet serving, and the process reads ready"
+    );
     println!(
         "its connection said lost {lost:?} after it dropped, the process not ready {unready:?} \
-         after; the free Lease taken {took:?} after the broker heard it again, on connection {}",
+         after; ready {ready_again:?} after the broker heard it again, on connection {}; the free \
+         Lease taken {took:?} after its writer gave it up",
         now.connection
     );
-    standby.following.abort();
 }

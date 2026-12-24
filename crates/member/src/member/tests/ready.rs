@@ -18,8 +18,9 @@ const LEASE: Duration = Duration::from_secs(6);
 
 /// A store's standby as [`StandingBy::until_held_seeing`] starts one, its
 /// look aside: its tail subscribed to, then its verdict and its following,
-/// both ended with this. Named as the follow loop was while it made the
-/// verdict: `at_a_broker.rs` starts its standbys by this name.
+/// both ended with this, for a test that drives its look itself. Named as
+/// the follow loop was while it made the verdict. `at_a_broker.rs` starts
+/// its standbys as a member does, not by this.
 pub(in super::super) async fn follow_as(
     bus: Arc<Bus>,
     domain: &'static str,
