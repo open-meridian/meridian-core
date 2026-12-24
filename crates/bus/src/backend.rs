@@ -921,6 +921,20 @@ pub struct Withdrawn {
 pub type Settled<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), BusError>> + Send + 'a>>;
 
+/// What a server of the broker has refused a member of one topic, on the
+/// connection the member has now ([`Backend::refused`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Refusals {
+    /// The connection counted on, by the client's count of those it has
+    /// made: a refusal said on another is not in these counts.
+    pub connection: u64,
+    /// The refusals of the member's subscription to the topic.
+    pub subscriptions: u64,
+    /// The refusals of a publish to the topic, one for each time a server
+    /// said it: a request refused again is counted again.
+    pub publishes: u64,
+}
+
 /// A transport the bus can route onto.
 ///
 /// Deliberately narrow. Everything above this trait -- routing rules,
@@ -1083,6 +1097,19 @@ pub trait Backend: Send + Sync {
     fn subscribed_to<'a>(&'a self, topic: &'a str) -> Settled<'a> {
         let _ = topic;
         self.subscribed()
+    }
+
+    /// What a server of the broker has refused this member of `topic` on
+    /// the connection it has now ([`Refusals`]): read from a count the
+    /// backend already keeps, with no round trip. A broker that is down or
+    /// restarting refuses nothing: the count is of the connection, and
+    /// begins again with the next.
+    ///
+    /// Defaulted to nothing refused, on connection 0: a backend with no
+    /// wire has no server to refuse it.
+    fn refused(&self, topic: &str) -> Refusals {
+        let _ = topic;
+        Refusals::default()
     }
 
     /// Leave what `what` names, from now on (step 3d, stage T's review,

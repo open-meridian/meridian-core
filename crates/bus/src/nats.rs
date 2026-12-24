@@ -43,7 +43,6 @@ mod refused;
 mod subscribing;
 pub use address::INTERNAL_TLS_CA;
 use address::{credential_in, redacted};
-use refused::refused_a_subscription;
 
 /// Same bound as the in-memory backend, and for the same reason: a subscriber
 /// that has stopped consuming is noticed rather than hidden behind a backlog.
@@ -230,21 +229,13 @@ impl NatsBackend {
                 let (listening, dropped) = (Arc::clone(&listening), Arc::clone(&dropped));
                 let refused = Arc::clone(&refused);
                 async move {
-                    // A subscription the server refused -- this member's
-                    // login may not subscribe there -- is said so here, and
-                    // nowhere else: counted on this connection, so the
-                    // member never says it serves a topic the broker does
-                    // not hold for it.
-                    match &event {
-                        async_nats::Event::ServerError(error) if refused_a_subscription(error) => {
-                            refused.said(refused::subject_refused(&error.to_string()));
-                            tracing::error!(%error, "the broker refused a subscription");
-                        }
-                        async_nats::Event::Connected | async_nats::Event::Disconnected => {
-                            refused.renewed();
-                        }
-                        _ => {}
-                    }
+                    // A subscription or a publish the server refused --
+                    // this member's login may not subscribe or ask there --
+                    // is said so here, and nowhere else: counted on this
+                    // connection (`nats/refused.rs`), so the member never
+                    // says it serves a topic the broker does not hold for
+                    // it.
+                    refused.heard(&event);
                     if matches!(event, async_nats::Event::Disconnected) {
                         let lost = listening.lost();
                         dropped.fetch_add(lost, Ordering::Relaxed);
@@ -724,6 +715,10 @@ impl Backend for NatsBackend {
     /// As [`Backend::subscribed`], refusals judged of `topic`'s alone.
     fn subscribed_to<'a>(&'a self, topic: &'a str) -> crate::backend::Settled<'a> {
         Box::pin(async move { self.settled(Some(&Self::subject(topic))).await })
+    }
+
+    fn refused(&self, topic: &str) -> crate::backend::Refusals {
+        self.refused.now(&Self::subject(topic))
     }
 }
 
