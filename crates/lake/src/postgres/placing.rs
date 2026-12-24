@@ -590,6 +590,8 @@ impl PostgresStore {
                     moving_to: None,
                     token,
                     closed_sequence: None,
+                    // Its insert answers the token alone.
+                    item_epoch: None,
                 })
             }
             Err(NotSet::Failed(words)) => Err(begun_not(words)),

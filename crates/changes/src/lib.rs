@@ -40,6 +40,7 @@ use prost::Message;
 pub mod account;
 pub mod as_read;
 pub mod assignment;
+pub mod back_open;
 pub mod busy;
 pub mod captured;
 #[cfg(feature = "scratch")]
@@ -767,10 +768,12 @@ impl Fence {
                 moving_to: None,
                 token,
                 closed_sequence: None,
+                item_epoch: None,
             };
             match by.items.iter_mut().find(|held| held.item == item) {
                 Some(held) => {
                     assigned.closed_sequence = held.assigned.closed_sequence;
+                    assigned.item_epoch = held.assigned.item_epoch;
                     held.assigned = assigned;
                 }
                 None => by.items.push(assignment::ItemToken { item, assigned }),

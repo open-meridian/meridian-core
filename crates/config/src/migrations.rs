@@ -307,6 +307,13 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0045_ownership_closed_sequence.sql"),
         then: None,
     },
+    // An item's own epoch, answered beside its token (M2 2.3, 4.2 step 5).
+    Migration {
+        version: 46,
+        name: "ownership_item_epoch",
+        sql: include_str!("../migrations/0046_ownership_item_epoch.sql"),
+        then: None,
+    },
 ];
 
 /// Migration 35 (decision 47, decisions/031): each user group and account

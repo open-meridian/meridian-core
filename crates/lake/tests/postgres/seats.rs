@@ -614,6 +614,7 @@ fn each_dataset_is_raised_to_its_own_token_and_a_batch_compares_with_it() {
                 epoch,
             },
             closed_sequence: None,
+            item_epoch: None,
         },
     };
     let by = meridian_changes::TookOver {
@@ -790,6 +791,7 @@ pub(super) fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_
                             epoch: *epoch,
                         },
                         closed_sequence: None,
+                        item_epoch: None,
                     },
                 },
             )

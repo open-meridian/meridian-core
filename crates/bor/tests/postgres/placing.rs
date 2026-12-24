@@ -400,6 +400,7 @@ pub(super) fn member_of_three_on(
                         moving_to: None,
                         token,
                         closed_sequence: None,
+                        item_epoch: None,
                     },
                 })
                 .collect(),

@@ -128,6 +128,8 @@ impl AsRead {
                 moving_to: None,
                 token,
                 closed_sequence: Some(closing),
+                // The switch minted it, above every seat's.
+                item_epoch: self.row.item_epoch.map(|_| token.epoch),
             };
         }
         next

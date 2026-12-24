@@ -86,6 +86,22 @@ pub struct Assigned {
     /// it (M2 2.2; 4.2 step 4): its database holds it whole only from there
     /// on. None where no switch wrote one.
     pub closed_sequence: Option<u64>,
+    /// Its own epoch, which its last switch minted: its token's is the
+    /// greater of this and its group's seat's, and rises with every take of
+    /// that seat. None where the record does not answer it (a record before
+    /// configuration migration 0046): what needs it is then not decided.
+    pub item_epoch: Option<u64>,
+}
+
+/// `row`'s `item_epoch`, by name: none where the record's function has no
+/// such column yet.
+fn item_epoch(row: &postgres::Row) -> Result<Option<u64>, postgres::Error> {
+    const COLUMN: &str = "item_epoch";
+    if !row.columns().iter().any(|column| column.name() == COLUMN) {
+        return Ok(None);
+    }
+    let epoch: Option<i64> = row.try_get(COLUMN)?;
+    Ok(epoch.and_then(|epoch| u64::try_from(epoch).ok()))
 }
 
 impl Assigned {
@@ -182,9 +198,8 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
     const READ: &str = "the read of the item (SELECT ownership_item_now)";
     let row = client
         .query_one(
-            "SELECT writer_group, database, state, target_group, target_database, generation, epoch,
-                    closed_sequence
-               FROM ownership_item_now($1, $2)",
+            // Every column it answers: `item_epoch` is absent before 0046.
+            "SELECT * FROM ownership_item_now($1, $2)",
             &[&item.store, &item.item],
         )
         .map_err(|failed| {
@@ -217,6 +232,7 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
                 epoch: u64::try_from(epoch).unwrap_or_default(),
             },
             closed_sequence: closed.map(|closed| u64::try_from(closed).unwrap_or_default()),
+            item_epoch: item_epoch(&row)?,
         }))
     };
     read().map_err(|failed| format!("{READ}: {}", said(&failed)))
@@ -348,9 +364,8 @@ pub fn list(
     let group = writer_group.map(|group| i32::try_from(group).unwrap_or(i32::MAX));
     let rows = client
         .query(
-            "SELECT watermark, seat_epoch, item, writer_group, database, state, target_group,
-                    target_database, generation, epoch, closed_sequence
-               FROM ownership_list_items($1, $2)",
+            // Every column it answers, as [`now`].
+            "SELECT * FROM ownership_list_items($1, $2)",
             &[&store, &group],
         )
         .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
@@ -390,6 +405,7 @@ pub fn list(
                     closed_sequence: row
                         .try_get::<_, Option<i64>>(10)?
                         .map(|closed| u64::try_from(closed).unwrap_or_default()),
+                    item_epoch: item_epoch(row)?,
                 },
             });
         }
