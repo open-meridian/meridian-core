@@ -447,3 +447,295 @@ fn the_record_is_never_granted_to_the_serving_role_not_even_before_the_narrowing
         );
     }
 }
+
+/// A record in a schema of this test's own, as the configuration store's
+/// migrations leave its functions -- PUBLIC's EXECUTE revoked -- with the
+/// serving and migrating roles of [`two_roles`] and seat holders' logins of
+/// its own, `held` of the `named` made. Its roles are dropped with it.
+struct Narrowed {
+    // Dropped in this order: the roles' rights and what they own, then the schema.
+    roles: Roles,
+    _scratch: Scratch,
+    schema: String,
+    serving: String,
+    logins: Vec<String>,
+    migrator: postgres::Client,
+    admin: postgres::Client,
+}
+
+struct Roles(Vec<String>);
+
+impl Drop for Roles {
+    fn drop(&mut self) {
+        let Ok(mut admin) = postgres::Client::connect(&base_url(), postgres::NoTls) else {
+            return;
+        };
+        for role in &self.0 {
+            let _ = admin.batch_execute(&format!("DROP OWNED BY {role}; DROP ROLE {role}"));
+        }
+    }
+}
+
+impl Narrowed {
+    fn new(tag: &str, named: usize, held: usize) -> Narrowed {
+        let (scratch, _, migrating) = two_roles(tag);
+        let schema = scratch.name().to_string();
+        let serving = format!("{schema}_app");
+        let logins: Vec<String> = (1..=named).map(|n| format!("{schema}_holder{n}")).collect();
+        let mut roles = Roles(vec![serving.clone(), format!("{schema}_migrate")]);
+        let mut admin = postgres::Client::connect(&base_url(), postgres::NoTls).expect("connects");
+        for login in &logins[..held] {
+            admin
+                .batch_execute(&format!("create role {login} login password 'holder-test'"))
+                .expect("a seat holder's login made");
+            roles.0.push(login.clone());
+        }
+        let mut migrator =
+            postgres::Client::connect(&migrating, postgres::NoTls).expect("connects");
+        migrator
+            .batch_execute(
+                "create table ownership_seat (id int);
+                 create sequence ownership_minted;
+                 create function ownership_seat_now(integer) returns integer
+                     language sql as 'select $1';
+                 create function ownership_take_seat(text, integer) returns text
+                     language sql as 'select $1';
+                 create function another() returns integer language sql as 'select 1';
+                 revoke all on function ownership_seat_now(integer) from public;
+                 revoke all on function ownership_take_seat(text, integer) from public;",
+            )
+            .expect("the migrating role makes the record");
+        Narrowed {
+            roles,
+            _scratch: scratch,
+            schema,
+            serving,
+            logins,
+            migrator,
+            admin,
+        }
+    }
+
+    /// What every migrate ends with: the record's rights narrowed.
+    fn narrow(&mut self) {
+        meridian_changes::serving::narrow_the_record_among(
+            &mut self.migrator,
+            &self.serving,
+            &self.logins,
+        )
+        .expect("the record's rights are narrowed");
+    }
+
+    /// One more seat holder's login made, the next of those named.
+    fn make_login(&mut self) {
+        let login = self.logins[self.roles.0.len() - 2].clone();
+        self.admin
+            .batch_execute(&format!("create role {login} login password 'holder-test'"))
+            .expect("a seat holder's login made");
+        self.roles.0.push(login);
+    }
+
+    /// Each record function with every entry of its ACL, sorted: who
+    /// holds what, from whom, and whether to grant on. `None` is no ACL.
+    fn rights(&mut self) -> Vec<(String, Option<Vec<String>>)> {
+        self.admin
+            .query(
+                "SELECT p.proname::text,
+                        (SELECT array_agg(a.grantee::regrole::text || ' ' || a.privilege_type
+                                          || ' from ' || a.grantor::regrole::text
+                                          || CASE WHEN a.is_grantable THEN ' to grant' ELSE '' END)
+                           FROM aclexplode(p.proacl) a)
+                   FROM pg_proc p
+                  WHERE p.pronamespace = $1::text::regnamespace AND p.proname LIKE 'ownership\\_%'
+                  ORDER BY 1",
+                &[&self.schema],
+            )
+            .expect("the record's rights read")
+            .iter()
+            .map(|row| {
+                let mut entries: Option<Vec<String>> = row.get(1);
+                if let Some(entries) = entries.as_mut() {
+                    entries.sort();
+                }
+                (row.get(0), entries)
+            })
+            .collect()
+    }
+
+    /// The narrowed ACL of every record function, with `held` logins made:
+    /// the owner's EXECUTE and each login's, from the owner, and no other.
+    fn narrowed(&self, held: usize) -> Vec<(String, Option<Vec<String>>)> {
+        let owner = format!("{}_migrate", self.schema);
+        let mut entries: Vec<String> = std::iter::once(&owner)
+            .chain(&self.logins[..held])
+            .map(|role| format!("{role} EXECUTE from {owner}"))
+            .collect();
+        entries.sort();
+        ["ownership_seat_now", "ownership_take_seat"]
+            .iter()
+            .map(|name| (name.to_string(), Some(entries.clone())))
+            .collect()
+    }
+
+    /// Each record function's catalog row's version: who wrote it last.
+    fn written(&mut self) -> Vec<(String, String)> {
+        self.admin
+            .query(
+                "SELECT proname::text, xmin::text FROM pg_proc
+                  WHERE pronamespace = $1::text::regnamespace AND proname LIKE 'ownership\\_%'
+                  ORDER BY 1",
+                &[&self.schema],
+            )
+            .expect("the record's functions read")
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    }
+
+    fn by_the_owner(&mut self, statement: &str) {
+        self.migrator.batch_execute(statement).expect(statement);
+    }
+}
+
+#[test]
+fn a_second_narrowing_writes_no_record_function_again() {
+    let mut record = Narrowed::new("again", 3, 3);
+    record.narrow();
+    assert_eq!(record.rights(), record.narrowed(3));
+    let first = record.written();
+    record.narrow();
+    assert_eq!(
+        record.written(),
+        first,
+        "a narrowing that changed no right wrote a record function's catalog row again"
+    );
+    assert_eq!(record.rights(), record.narrowed(3));
+}
+
+#[test]
+fn a_right_given_to_the_serving_role_by_hand_is_taken_at_the_next_narrowing() {
+    let mut record = Narrowed::new("byhand", 2, 2);
+    record.narrow();
+    let serving = record.serving.clone();
+    record.by_the_owner(&format!(
+        "grant execute on function ownership_take_seat(text, integer) to {serving}"
+    ));
+    assert_ne!(record.rights(), record.narrowed(2), "the right was given");
+    record.narrow();
+    assert_eq!(record.rights(), record.narrowed(2));
+    // And one it may grant on, on the record's table and sequence too.
+    record.by_the_owner(&format!(
+        "grant execute on function ownership_seat_now(integer) to {serving} with grant option;
+         grant select on ownership_seat to {serving};
+         grant usage on sequence ownership_minted to {serving}"
+    ));
+    record.narrow();
+    assert_eq!(record.rights(), record.narrowed(2));
+    let holds: bool = record
+        .admin
+        .query_one(
+            "SELECT has_table_privilege($1::text, $2::text, 'SELECT')
+                 OR has_sequence_privilege($1::text, $3::text, 'USAGE')",
+            &[
+                &serving,
+                &format!("{}.ownership_seat", record.schema),
+                &format!("{}.ownership_minted", record.schema),
+            ],
+        )
+        .unwrap()
+        .get(0);
+    assert!(
+        !holds,
+        "the serving role kept a right on the record's table or sequence"
+    );
+}
+
+#[test]
+fn a_logins_missing_execute_is_given_back_at_the_next_narrowing() {
+    let mut record = Narrowed::new("missing", 3, 3);
+    record.narrow();
+    let login = record.logins[1].clone();
+    record.by_the_owner(&format!(
+        "revoke execute on function ownership_take_seat(text, integer) from {login}"
+    ));
+    assert_ne!(record.rights(), record.narrowed(3), "the right was taken");
+    record.narrow();
+    assert_eq!(record.rights(), record.narrowed(3));
+}
+
+#[test]
+fn a_login_made_after_the_first_narrowing_is_granted_at_the_next() {
+    let mut record = Narrowed::new("later", 3, 2);
+    record.narrow();
+    assert_eq!(record.rights(), record.narrowed(2));
+    record.make_login();
+    record.narrow();
+    assert_eq!(record.rights(), record.narrowed(3));
+}
+
+#[test]
+fn an_acl_that_is_not_the_narrowed_one_whole_is_narrowed_as_before() {
+    let mut record = Narrowed::new("whole", 2, 2);
+    // Postgres's default, no ACL at all, which gives PUBLIC: never taken as
+    // narrowed. Each login is granted, and PUBLIC's is the migration's to
+    // revoke, as it was.
+    record.by_the_owner(
+        "create function ownership_item_now(text) returns text language sql as 'select $1'",
+    );
+    assert!(
+        record
+            .rights()
+            .iter()
+            .any(|(name, acl)| name == "ownership_item_now" && acl.is_none()),
+        "a function just made has no ACL"
+    );
+    record.narrow();
+    let owner = format!("{}_migrate", record.schema);
+    let mut default: Vec<String> = [owner.as_str(), "-", &record.logins[0], &record.logins[1]]
+        .iter()
+        .map(|role| format!("{role} EXECUTE from {owner}"))
+        .collect();
+    default.sort();
+    let of = |rights: Vec<(String, Option<Vec<String>>)>, function: &str| {
+        rights
+            .into_iter()
+            .find(|(name, _)| name == function)
+            .unwrap()
+            .1
+    };
+    assert_eq!(
+        of(record.rights(), "ownership_item_now"),
+        Some(default.clone())
+    );
+    // An entry past the narrowed set -- PUBLIC's here, another role's below --
+    // is not narrowed either: both statements are made every time, as before.
+    let first = record.written();
+    record.narrow();
+    let second = record.written();
+    assert_ne!(
+        first[0], second[0],
+        "ownership_item_now, with PUBLIC's entry, was passed over"
+    );
+    assert_eq!(
+        first[1..],
+        second[1..],
+        "the narrowed functions were written again"
+    );
+    assert_eq!(of(record.rights(), "ownership_item_now"), Some(default));
+
+    let serving = record.serving.clone();
+    record.by_the_owner(&format!(
+        "revoke all on function ownership_item_now(text) from public;
+         grant execute on function ownership_item_now(text) to {serving};
+         revoke execute on function ownership_item_now(text) from {}",
+        record.logins[0]
+    ));
+    // As many entries as the narrowed ACL has, and not its set.
+    record.narrow();
+    let mut narrowed: Vec<String> = [owner.as_str(), &record.logins[0], &record.logins[1]]
+        .iter()
+        .map(|role| format!("{role} EXECUTE from {owner}"))
+        .collect();
+    narrowed.sort();
+    assert_eq!(of(record.rights(), "ownership_item_now"), Some(narrowed));
+}
