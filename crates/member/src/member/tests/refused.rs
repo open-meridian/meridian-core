@@ -439,6 +439,42 @@ async fn a_lease_that_names_a_refused_member_is_released_and_not_kept() {
     );
 }
 
+/// A standby that only watched its Lease while it was gated still knows
+/// whom it took a released Lease from: its takeover's record names that
+/// member. Before, a watch kept no name, and a take after a gated stretch
+/// recorded nobody (the first build's handover, point 3).
+#[tokio::test(start_paused = true)]
+async fn a_take_after_a_gated_stretch_names_the_member_it_watched_release_the_lease() {
+    let api = Unreliable::default();
+    let mut old = a_member(&api, "bor-old_1");
+    assert_eq!(old.look(Instant::now(), now_ns()).await, Ok(Standing::Held));
+    let (_broker, bus) = a_broker("refused-watched");
+    // Nothing asked yet on its connection: it watches, and takes nothing.
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = {
+        let (mut elector, seen) = (a_member(&api, "bor-b_1"), Arc::clone(&seen));
+        tokio::spawn(async move {
+            let (_never, mut told) = tokio::sync::watch::channel(false);
+            stand_by_seeing(&mut elector, SECOND, "bor", &mut told, None, Some(&seen)).await;
+            elector
+        })
+    };
+    tokio::time::sleep(3 * SECOND).await;
+    super::standing::named(&api, "");
+    tokio::time::sleep(3 * SECOND).await;
+    let now = seen.refusals();
+    seen.asked(now, now, true);
+    let elector = tokio::time::timeout(5 * SECOND, standing)
+        .await
+        .expect("its ask taken: it takes the free Lease")
+        .unwrap();
+    assert_eq!(
+        elector.took_from(),
+        Some(Some("bor-old_1".to_string())),
+        "taken released, from the member it watched hold it"
+    );
+}
+
 /// The book's member `named` on the lease of `api`: 2 s a renew, 6 s.
 fn a_member(api: &Unreliable, named: &str) -> Elector<Unreliable> {
     Elector::new(

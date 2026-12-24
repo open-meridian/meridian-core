@@ -369,6 +369,10 @@ impl<L: Leases> Elector<L> {
         if changed {
             self.observed = Some((current.clone(), at));
         }
+        // Whom a later take of it released is taken from, as a look keeps.
+        if !current.holder.is_empty() && current.holder != self.settings.holder {
+            self.last_other = Some(current.holder.clone());
+        }
         let seen_at = self.observed.as_ref().map_or(at, |(_, at)| *at);
         let lapse = Duration::from_secs(current.duration_seconds.max(1));
         if current.holder.is_empty() || at.duration_since(seen_at) >= lapse {
