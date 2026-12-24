@@ -12,6 +12,8 @@ mod as_read;
 mod begun;
 #[path = "closes/deposed.rs"]
 mod deposed;
+#[path = "closes/elsewhere.rs"]
+mod elsewhere;
 #[path = "closes/lower.rs"]
 mod lower;
 #[path = "closes/taken_back.rs"]

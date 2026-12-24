@@ -23,6 +23,20 @@ impl PostgresStore {
         token: meridian_changes::token::Token,
         read: Option<&AsRead>,
     ) -> Result<u64> {
+        self.reopen_settled(partition, group, token, read, &|_| Ok(()))
+    }
+
+    /// [`Self::reopen_let_go`], only where `settled` has nothing against the
+    /// row as it is under its lock, asked after the record: what another
+    /// database holds of the range (M2 4.7 step 5).
+    pub(crate) fn reopen_settled(
+        &self,
+        partition: &str,
+        group: u32,
+        token: meridian_changes::token::Token,
+        read: Option<&AsRead>,
+        settled: &dyn Fn(&RangeTip) -> Result<()>,
+    ) -> Result<u64> {
         let database = self.database;
         let mut conn = self.pool.get().map_err(unavailable)?;
         let mut short = None;
@@ -53,6 +67,7 @@ impl PostgresStore {
                     tip.head, tip.held
                 )));
             }
+            settled(&tip)?;
             tx.execute(
                 "UPDATE lake_partition
                     SET state = 'open', writer_group = $2, epoch = $3, generation = $4
@@ -75,6 +90,44 @@ impl PostgresStore {
         // Open again here: served by this writer (M2 4.2, Abort).
         self.serve([partition]);
         Ok(epoch)
+    }
+
+    /// What `decide` makes of `partition`'s row here, none where it has
+    /// none, under that row's lock and once the record is asked again: what
+    /// it reads of another database is read after both (M2 4.2). `then`
+    /// follows while the lock is still held, and nothing is written.
+    pub(crate) fn under_its_lock<T>(
+        &self,
+        partition: &str,
+        read: &AsRead,
+        decide: impl FnOnce(Option<RangeTip>) -> Result<T>,
+        then: impl FnOnce(&T),
+    ) -> Result<T> {
+        let mut conn = self.conn()?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            self.lock_as_read(tx, partition, Some(read), None)?;
+            let decided = decide(range_tip_of(&mut **tx, partition)?)?;
+            // Read for longer than the lock is held, it is not held now.
+            tx.batch_execute("").map_err(unavailable)?;
+            then(&decided);
+            Ok(decided)
+        })
+    }
+
+    /// The token `partition`'s row here is held at, none where it has none.
+    pub(crate) fn token_held(
+        &self,
+        partition: &str,
+    ) -> Result<Option<meridian_changes::token::Token>> {
+        Ok(self
+            .conn()?
+            .query_opt(
+                "SELECT state, head, generation, epoch, writer_group FROM lake_partition
+                  WHERE dataset = $1",
+                &[&partition],
+            )
+            .map_err(unavailable)?
+            .map(|row| Head::of(&row, 0).token))
     }
 
     /// How this database holds each range's row, read at once.
