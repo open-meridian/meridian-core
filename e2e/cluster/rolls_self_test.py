@@ -640,7 +640,7 @@ def a_watched_roll_holds_each_new_word_to_its_rule(holds):
 
     ready = "ready, it could take the lease"
     tail_refused = "not ready, the broker refused its change log's tail on this connection"
-    not_read = "ready, the ownership record was not read: a free lease is left one lease duration"
+    not_read = "ready, the ownership record was not read: a free lease is left until one lease duration after its last answer"
     not_read_yet = "not ready, the ownership record's writer-group count has not been read yet"
     another = "not ready, the ownership record's writer-group count is not this member's"
     ended = "a task of its standing-by ended by itself: not ready, and standing by no longer"

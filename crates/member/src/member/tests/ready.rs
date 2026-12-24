@@ -370,7 +370,7 @@ const ANOTHER_COUNT: &str =
     "a standby: not ready, the ownership record's writer-group count is not this member's";
 const NO_COUNT: &str = "a standby: ready, the ownership record holds no writer-group count for its store yet: it takes no lease until it does";
 const NOT_READ: &str =
-    "a standby: ready, the ownership record was not read: a free lease is left one lease duration";
+    "a standby: ready, the ownership record was not read: a free lease is left until one lease duration after its last answer";
 
 /// F6, settled (DL 2026-12-23, "a task of its own", 5). A standby whose
 /// look at the ownership record answers a writer-group count that is not
@@ -522,10 +522,11 @@ fn no_count_in_the_record_is_not_another_count() {
 }
 
 /// And where its look at the record fails it stays ready, as registered
-/// (`asked.rs`): it leaves a free Lease one lease duration and then takes
-/// it at its own count, and its log says the record was not read, not
-/// that it could take the Lease. Not ready here, every standby of a store
-/// would turn not ready at each failed read of the control database.
+/// (`asked.rs`): it leaves a free Lease until one lease duration after the
+/// record's last answer, then takes it at its own count, and its log says
+/// the record was not read, not that it could take the Lease. Not ready
+/// here, every standby of a store would turn not ready at each failed read
+/// of the control database.
 #[tokio::test(start_paused = true)]
 async fn a_standby_whose_look_at_the_record_fails_stays_ready_and_says_the_record_was_not_read() {
     let logged = Warned::default();

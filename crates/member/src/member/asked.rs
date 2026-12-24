@@ -153,10 +153,12 @@ pub(crate) const NOT_ASKING: &str =
 /// (`connection`): what reads a pod's log holds a standby not ready to one
 /// of these.
 pub(crate) const READY: &str = "a standby: ready, it could take the lease";
-/// What it says instead while the ownership record is not read and it
-/// leaves a free Lease a lease duration ([`Defers::NotRead`]).
+/// What it says instead while the ownership record is not read
+/// ([`Defers::NotRead`]): it leaves a free Lease until one lease duration
+/// after the record's last answer, so one that comes free later than that
+/// is left no time at all.
 pub(crate) const READY_NOT_READ: &str =
-    "a standby: ready, the ownership record was not read: a free lease is left one lease duration";
+    "a standby: ready, the ownership record was not read: a free lease is left until one lease duration after its last answer";
 /// And while the record holds no writer-group count for its store yet
 /// ([`Defers::NoCountYet`]): its migrate has not seeded it. Ready, or the
 /// roll that brings the seed's members stops at it (M2 2.5, 10.13; DL

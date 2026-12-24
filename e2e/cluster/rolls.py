@@ -98,9 +98,10 @@ STANDBY = "a standby: "
 READY, REFUSED, SETTLING, COUNT, STANDING = "ready", "refused", "settling", "count", "standing"
 WORDS = {
     "ready, it could take the lease": READY,
-    # The record not read: it stays ready and leaves a free Lease a lease
-    # duration (asked.rs, the registered interim).
-    "ready, the ownership record was not read: a free lease is left one lease duration": READY,
+    # The record not read: it stays ready and leaves a free Lease until a
+    # lease duration after the record's last answer (asked.rs, the
+    # registered interim).
+    "ready, the ownership record was not read: a free lease is left until one lease duration after its last answer": READY,
     # The record holds no count for its store until the roll's migrate Job has
     # written it: ready meanwhile, or the roll that brings the count stops at
     # it. The Job has no deadline, so no time bounds the word; a pod made
