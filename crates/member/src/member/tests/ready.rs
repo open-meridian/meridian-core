@@ -5,7 +5,8 @@
 //! (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own"; the
 //! review of c2c7e322..b925dfdd, findings 6 to 8).
 
-use super::super::asked::{verdict, NotTaking};
+use super::super::asked::{verdict, Defers, NotTaking};
+use super::super::standing::Answered;
 use super::refused::{a_broker, a_member, a_standby_looking, holder, Broker, Says, SECOND};
 use super::standing::named;
 use super::*;
@@ -521,8 +522,9 @@ fn no_count_in_the_record_is_not_another_count() {
     assert_eq!(Count::of(Some(1), 2), Count::Another);
 }
 
-/// And where its look at the record fails it stays ready, as registered
-/// (`asked.rs`): it leaves a free Lease until one lease duration after the
+/// And where its look at the record fails once the record has answered it,
+/// it stays ready, as registered (`asked.rs`; one never answered is not
+/// ready: the test below): it leaves a free Lease until one lease duration after the
 /// record's last answer, then takes it at its own count, and its log says
 /// the record was not read, not that it could take the Lease. Not ready
 /// here, every standby of a store would turn not ready at each failed read
@@ -543,17 +545,31 @@ async fn a_standby_whose_look_at_the_record_fails_stays_ready_and_says_the_recor
     let (_broker, bus) = a_broker("ready-not-read");
     let api = Unreliable::default();
     let seen = Arc::new(Asked::asking(&bus, "book"));
-    let failing: Arc<NewerLook> =
-        Arc::new(|| Err("the read of the seat (SELECT ownership_seat_now): refused".into()));
-    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(failing));
-    tokio::time::sleep(3 * SECOND).await;
+    // Its own count at its first look, its writer there; then not read, and
+    // the Lease given up.
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let newer = answering(&[Some(Count::Own), None]);
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
+    tokio::time::sleep(SECOND + SECOND / 2).await;
+    let could_take = logged.count(super::super::asked::READY);
+    assert!(could_take <= 1, "said once at most");
+    named(&api, "");
+    tokio::time::sleep(SECOND + SECOND / 2).await;
     assert!(ready(), "the record not read: ready, as registered");
-    assert_eq!(holder(&api), None, "leaving the free Lease meanwhile");
+    assert_eq!(
+        holder(&api).as_deref(),
+        Some(""),
+        "leaving the free Lease meanwhile"
+    );
     assert_eq!(logged.count(NOT_READ), 1);
     assert_eq!(
         logged.count(super::super::asked::READY),
-        0,
-        "it could not take the Lease yet, and does not say so"
+        could_take,
+        "the record not read, it could not take the Lease yet, and does not say so"
     );
     assert_eq!(logged.count(ANOTHER_COUNT), 0);
     assert_eq!(
@@ -626,6 +642,214 @@ async fn a_standby_whose_look_has_not_read_the_record_yet_is_not_ready_and_says_
     assert_eq!(logged.count(NOT_READ_YET), 1, "said once");
     assert_eq!(holder(&api).as_deref(), Some("bor-old_1"));
     standing.abort();
+}
+
+/// The ruling's words over the whole of what a standby's looks found, one
+/// each `every`, the last of them now (DL 2026-12-24, "PR 254: what the
+/// fourth review found, ruled").
+fn ruled(looks: &[Option<Count>], every: Duration) -> Defers {
+    if looks.iter().all(Option::is_none) {
+        return Defers::NotLooked;
+    }
+    if let Some(told) = looks.iter().rposition(|look| *look == Some(Count::Another)) {
+        let own_since = looks[told..].contains(&Some(Count::Own));
+        let since = every * (looks.len() - 1 - told) as u32;
+        if !own_since || since < LEASE {
+            return Defers::AnotherCount;
+        }
+    }
+    match looks[looks.len() - 1] {
+        None => Defers::NotRead,
+        Some(Count::NoneYet) => Defers::NoCountYet,
+        Some(_) => Defers::No,
+    }
+}
+
+/// Why a standby defers is worked out at each look of the record's last
+/// answer and of when it last answered another count, and of nothing else.
+/// Every order of up to four looks -- another count, its own, none yet, a
+/// look that failed -- a second apart, two, three and a lease duration: at
+/// each look what the ruling says of all of them, which the two facts must
+/// carry. The three orders the fourth review found are written out.
+#[test]
+fn why_a_standby_defers_is_worked_out_of_the_records_answers_for_every_order_of_them() {
+    let (another, own) = (Some(Count::Another), Some(Count::Own));
+    let none_yet = Some(Count::NoneYet);
+    let at_the_last = |looks: &[Option<Count>], every: Duration| {
+        let mut at = tokio::time::Instant::now();
+        let mut answered = Answered::default();
+        for look in looks {
+            at += every;
+            answered = answered.after(*look, at, LEASE);
+        }
+        answered.defers(at)
+    };
+    let mut judged = 0;
+    for every in [SECOND, 2 * SECOND, 3 * SECOND, LEASE] {
+        for looks in 1..=4 {
+            for order in 0..4_usize.pow(looks) {
+                let order: Vec<_> = (0..looks)
+                    .map(|n| [another, own, none_yet, None][order / 4_usize.pow(n) % 4])
+                    .collect();
+                assert_eq!(
+                    at_the_last(&order, every),
+                    ruled(&order, every),
+                    "{order:?}, a look each {every:?}"
+                );
+                judged += 1;
+            }
+        }
+    }
+    assert_eq!(judged, 4 * (4 + 16 + 64 + 256));
+    for (looks, every, defers) in [
+        (vec![None, None], SECOND, Defers::NotLooked),
+        (vec![another, own, None], SECOND, Defers::AnotherCount),
+        (vec![another, own, None], 3 * SECOND, Defers::NotRead),
+        (vec![another, own, none_yet], 3 * SECOND, Defers::NoCountYet),
+        (vec![another, none_yet, None], LEASE, Defers::AnotherCount),
+        (vec![own, None], SECOND, Defers::NotRead),
+        (vec![none_yet], SECOND, Defers::NoCountYet),
+        (vec![None, own], SECOND, Defers::No),
+    ] {
+        assert_eq!(at_the_last(&looks, every), defers, "{looks:?} {every:?}");
+    }
+}
+
+/// A look at the record whose n-th answer is the n-th of `answers`, and the
+/// last of them from then on; none is a read that failed.
+fn answering(answers: &[Option<Count>]) -> Arc<NewerLook> {
+    let (answers, looks) = (answers.to_vec(), AtomicU64::new(0));
+    Arc::new(move || {
+        let look = looks.fetch_add(1, Ordering::SeqCst) as usize;
+        answers[look.min(answers.len() - 1)]
+            .ok_or_else(|| "the read of the seat (SELECT ownership_seat_now): refused".into())
+    })
+}
+
+/// The review of 19d5d6f6..f2867b78, finding 1 (DL 2026-12-24, "PR 254:
+/// what the fourth review found, ruled", 1): a standby the record has never
+/// answered is not ready, whether its look has not returned or has failed.
+/// Beside a writer that holds the Lease, its first two looks fail and every
+/// one after answers another count: never ready, and its log says why.
+/// Before, the first look that failed made it ready, and a roll that raises
+/// the count removed a member at the record's count on that word.
+#[tokio::test(start_paused = true)]
+async fn a_standby_the_record_has_never_answered_is_not_ready_though_its_looks_fail() {
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (_broker, bus) = a_broker("ready-never-answered");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let newer = answering(&[None, None, Some(Count::Another)]);
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < 3 * LEASE {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !ready(),
+            "ready {:?} on: the record had not answered it, and then answered another count",
+            began.elapsed()
+        );
+    }
+    assert_eq!(seen.not_taking(), None, "its ask taken and its tail held");
+    assert_eq!(logged.count(NOT_READ_YET), 1, "it says why, once");
+    assert_eq!(logged.count(ANOTHER_COUNT), 1, "and then the other reason");
+    assert_eq!(holder(&api).as_deref(), Some("bor-old_1"));
+    standing.abort();
+}
+
+/// Finding 3 of the same review (the same ruling, 3): told another count,
+/// a standby is not ready until the record has answered its own and one
+/// lease duration has passed since that other, whatever a look in between
+/// says or fails to say. Another count at its looks at 0, 1 and 2 s, its
+/// own at 3 s, a look that fails at 4 s and its own from then: not ready
+/// before 8 s, ready within a look and a turn after. Before, the look that
+/// failed made it ready, which one that answered did not.
+#[tokio::test(start_paused = true)]
+async fn a_look_that_fails_after_another_count_makes_no_standby_ready_early() {
+    let (_broker, bus) = a_broker("ready-another-own-unread");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let (another, own) = (Some(Count::Another), Some(Count::Own));
+    let newer = answering(&[another, another, another, own, None, own]);
+    let began = tokio::time::Instant::now();
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
+    while !ready() {
+        assert!(
+            began.elapsed() < 2 * SECOND + LEASE + 2 * SECOND + SECOND / 2,
+            "not ready {:?} on: the record answers its own count, and a lease duration has passed",
+            began.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        began.elapsed() >= 2 * SECOND + LEASE,
+        "ready {:?} on, the record having last answered another count at 2 s: under a lease \
+         duration after",
+        began.elapsed()
+    );
+    assert_eq!(holder(&api).as_deref(), Some("bor-old_1"));
+    standing.abort();
+}
+
+/// Finding 5 of the same review (the same ruling, 3): "none yet" after
+/// another count clears nothing. The record answers another count, then
+/// none yet, and is then not read for four lease durations beside a free
+/// Lease: never taken, and never ready. It answers its own count: taken.
+/// Before, the Lease was taken one lease duration after "none yet", by a
+/// member the record had never answered its own count.
+#[tokio::test(start_paused = true)]
+async fn a_standby_told_another_count_and_then_none_yet_takes_no_lease_until_its_own() {
+    let (_broker, bus) = a_broker("ready-another-none-yet");
+    let api = Unreliable::default();
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    // Its own count from its thirtieth look, a look a second.
+    let mut answers = vec![None; 30];
+    (answers[0], answers[1]) = (Some(Count::Another), Some(Count::NoneYet));
+    answers.push(Some(Count::Own));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(answering(&answers)));
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < SECOND + 4 * LEASE {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            holder(&api),
+            None,
+            "it took the free Lease {:?} on: told another count, and never its own since",
+            began.elapsed()
+        );
+        assert!(
+            !ready(),
+            "ready {:?} on: it takes no Lease",
+            began.elapsed()
+        );
+    }
+    assert_eq!(seen.not_taking(), None, "its ask taken and its tail held");
+    assert_eq!(
+        tokio::time::timeout(2 * LEASE, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "the record answers its own count: it takes the free Lease"
+    );
 }
 
 /// The review of b925dfdd..19d5d6f6, finding 2 (DL 2026-12-24, "what the

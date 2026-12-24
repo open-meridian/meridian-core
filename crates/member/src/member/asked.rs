@@ -109,19 +109,22 @@ pub(crate) enum Defers {
     /// It does not.
     #[default]
     No,
-    /// Its look has not read the record yet, this time it stands by: not
-    /// ready, in a word of its own, until it has -- within one look. Its
-    /// ask and its tail may be seen before its first look returns, and
-    /// "ready" said then was said by a member the record's count forbids
-    /// (DL 2026-12-24, "three rulings on the verdict task as built", 1).
+    /// The record has never answered it, this time it stands by: its first
+    /// look has not returned, or every look has failed. Not ready, in a
+    /// word of its own, until it has. Its ask and its tail may be seen
+    /// before its first look returns, and "ready" said then was said by a
+    /// member the record's count forbids (DL 2026-12-24, "three rulings on
+    /// the verdict task as built", 1, and "what the fourth review found,
+    /// ruled", 1).
     NotLooked,
-    /// The record was not read: it takes no free Lease until one lease
-    /// duration after the record's last answer, then takes one at its own
-    /// count.
+    /// The record has answered it, and was not read at this look: it takes
+    /// no free Lease until one lease duration after the record's last
+    /// answer, then takes one at its own count.
     NotRead,
-    /// The record answered a count that is not this member's: it never
-    /// takes the Lease while it does, nor while the record is not read
-    /// after it did.
+    /// The record answered a count that is not this member's. It takes
+    /// nothing until the record answers its own, and is not ready until it
+    /// has and one lease duration has passed since that other count,
+    /// whatever a look in between says or fails to say.
     AnotherCount,
     /// The record holds no count for its store yet: it takes no Lease at
     /// a look that answers so, and nobody else could.
@@ -178,8 +181,8 @@ pub(crate) const NOT_READY_TAIL: &str =
 /// ([`Defers::AnotherCount`]): it takes no Lease, so it is not ready.
 pub(crate) const NOT_READY_ANOTHER_COUNT: &str =
     "a standby: not ready, the ownership record's writer-group count is not this member's";
-/// And before its look has first read the record's count
-/// ([`Defers::NotLooked`]), said only where nothing else keeps it from the
+/// And before the record has first answered it, its look not back or every
+/// look failed ([`Defers::NotLooked`]), said only where nothing else keeps it from the
 /// Lease: one of the words above is said otherwise.
 pub(crate) const NOT_READY_COUNT_NOT_READ_YET: &str =
     "a standby: not ready, the ownership record's writer-group count has not been read yet";
@@ -342,7 +345,7 @@ impl Asked {
     /// Where the record holds no count yet it takes none either, and is
     /// ready: both consensuses stand (DL 2026-12-24, "what the third
     /// review found, ruled", 1).
-    // INTERIM(v33): a standby whose look at the ownership record failed takes no free Lease until one lease duration after the record's last answer and stays ready, so "ready exactly when it could take the seat" does not hold for it in that time; not ready, every standby of a store would turn not ready at each failed read of the control database (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 5)
+    // INTERIM(v33): a standby the ownership record has answered, whose look at it then fails, takes no free Lease until one lease duration after the record's last answer and stays ready, so "ready exactly when it could take the seat" does not hold for it in that time; not ready, every standby of a store would turn not ready at each failed read of the control database (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 5); nor does it hold for one the record has never answered, not ready, which takes a free Lease one lease duration after it began to stand by (DL 2026-12-24, "PR 254: what the fourth review found, ruled", 1)
     pub(crate) fn defers(&self, defers: Defers) {
         self.said().defers = defers;
     }

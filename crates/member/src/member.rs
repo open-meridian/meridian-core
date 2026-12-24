@@ -727,10 +727,12 @@ impl Member {
     /// (the coordinator's ruling, 2026-12-13), or cannot tell, it takes no
     /// free lease, leaving it to a member at the record's count. Where it
     /// cannot tell, it takes none until one lease duration after the
-    /// record's last answer; where the record answers another count, or
-    /// last did, never: its take would be refused (PR CI 49106160552; DL
-    /// 2026-12-24, "what the third review found, ruled", 2). Where the record holds no count yet it
-    /// takes none either, and is ready ([`Count::NoneYet`]).
+    /// record's last answer; where the record answers another count, never
+    /// until it answers this member's own: its take would be refused (PR CI
+    /// 49106160552; DL 2026-12-24, "what the third review found, ruled", 2,
+    /// and "what the fourth review found, ruled", 3). Where the record
+    /// holds no count yet it takes none either, and is ready
+    /// ([`Count::NoneYet`]).
     pub fn deferring_to_newer<F>(mut self, look: F) -> Self
     where
         F: Fn() -> Result<Count, String> + Send + Sync + 'static,
