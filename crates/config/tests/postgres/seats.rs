@@ -133,7 +133,11 @@ fn an_equal_token_from_another_writer_is_refused_as_fenced() {
         41,
         "its own, again: raised already"
     );
-    let refused = store
+    // Another process's store holds nothing of it: the database compares.
+    let other = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(other.take_over(&by("writer-a")).unwrap(), 41);
+    let refused = PostgresStore::connect(&url, 1)
+        .unwrap()
         .take_over(&by("writer-b"))
         .expect_err("another writer's token at the epoch held");
     assert!(

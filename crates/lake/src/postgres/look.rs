@@ -374,20 +374,19 @@ impl PostgresStore {
     /// own is not raised: the look takes the seat again. No look runs beside it
     /// ([`meridian_changes::timeline::Watch::alone`]), which would raise the
     /// same take, or a later one, between what is read here and the raise.
-    /// Whether it is raised.
+    /// Whether it is raised; refused as fenced where another's is above it.
     pub fn raise_held(&self, by: &TookOver) -> Result<bool> {
         // The connection first: every writer waiting for a look holds one.
         let mut conn = self.pool.get().map_err(unavailable)?;
         let alone = self.watch.alone();
-        let (held, good_on) = self.fence.pair();
-        let nowhere = good_on.is_none() && self.fence.sent_on().is_none();
-        let unraised = |token| held < token || (held == token && nowhere);
-        if by.token.is_none_or(unraised) && !self.fence.passed() {
+        if self.fence.unraised(by) {
             self.fence.hold_taken(by);
             return self.take_over_on(&mut conn, by).map(|_| true);
         }
         drop(alone);
-        self.follow_on(&mut conn)?;
+        if let Timeline::NotMine(above) = self.follow_on(&mut conn)? {
+            return Err(StoreError::Unavailable(meridian_changes::passed_by(above)));
+        }
         Ok(self.fence.presented_seat().1.is_some())
     }
 

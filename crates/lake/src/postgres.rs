@@ -5832,8 +5832,13 @@ impl Store for PostgresStore {
         self.fence.hold_taken(by);
         // Not looked at first (`conn`): this raise is what a look would do,
         // and only it ends the deposed writer's session it may wait for.
-        let mut conn = self.pool.get().map_err(unavailable)?;
-        self.take_over_on(&mut conn, by)
+        // Unless a look raised it here already: never twice (M2 4.6).
+        if !self.raise_held(by)? {
+            return Err(StoreError::Unavailable(
+                meridian_changes::timeline::NOT_RETAKEN.into(),
+            ));
+        }
+        Ok(self.fence.epoch())
     }
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {

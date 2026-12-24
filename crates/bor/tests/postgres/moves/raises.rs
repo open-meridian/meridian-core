@@ -218,6 +218,17 @@ fn an_open_between_a_starts_take_and_its_raise_leaves_the_raise_sound() {
     }
 }
 
+/// Another member's store of group 1: its own process's, which holds what it
+/// took and nothing of the first one's.
+fn another_members(s: &Serving) -> PostgresStore {
+    let store = PostgresStore::connect(&s.url, 2)
+        .unwrap()
+        .with_groups(Groups::new(1, 2).unwrap())
+        .with_partitions(8);
+    store.places_through_record(super::super::placing::opener(&s.record), Arc::new(|| None));
+    store
+}
+
 /// One token minted twice (review-b1-pr2 A-F1, B-3): the group's own row at
 /// it under another member's takeover is that member's, whatever a
 /// partition's head holds.
@@ -228,8 +239,7 @@ fn a_token_another_member_raised_is_refused_with_a_partition_open_at_it() {
     s.store.take_over(&by).expect("raised");
     let opened = s.store.open_from_record(&s.moved);
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    let refused = s
-        .store
+    let refused = another_members(&s)
         .take_over(&meridian_changes::TookOver {
             member: "bor-1-other".into(),
             ..by.clone()
@@ -248,7 +258,7 @@ fn the_first_raise_at_a_token_wins_over_an_open_at_it() {
     let by = super::super::moved_in::take_of(&s.record, 1, "bor-1-next");
     let opened = s.store.open_from_record(&s.moved);
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
-    s.store
+    another_members(&s)
         .take_over(&meridian_changes::TookOver {
             member: "bor-1-other".into(),
             ..by.clone()
