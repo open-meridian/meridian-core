@@ -2607,3 +2607,71 @@ async fn a_net_whose_member_is_another_groups_is_answered_its_own_success() {
     assert_eq!(link.parent_order_id, net.order_id);
     assert!(order_now(&w, &seller).link.is_none(), "the other's is owed");
 }
+
+/// A correction committed here, the book read after it to work out its
+/// children not answering, is answered its own success: the sweep makes them.
+/// Before, its caller heard that read's refusal, and sent it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_committed_is_answered_its_success_with_its_children_unread() {
+    let w = wired();
+    account(&w, ACC).await;
+    account(&w, OTHER).await;
+    let (order, executions) = filled_in(&w, ACC, "10", &["10"]).await;
+    let mut instruction = AllocationInstruction::default();
+    for (held, quantity) in [(ACC, "10"), (OTHER, "4")] {
+        instruction.lines.push(AllocationLine {
+            account_id: held.into(),
+            quantity: d(quantity),
+            ..Default::default()
+        });
+    }
+    order_command(
+        &w,
+        SET_ALLOCATION_INSTRUCTION,
+        "meridian.v1.SetAllocationInstructionRequest",
+        &SetAllocationInstructionRequest {
+            order_id: order.order_id.clone(),
+            allocation_instruction: Some(instruction),
+            reason: "the client's split".into(),
+            idempotency_key: String::new(),
+        },
+        &anywhere(PM),
+    )
+    .await
+    .unwrap();
+    let whole = vec![allocation(ACC, "10", "2274.10")];
+    let booking = book(&w, &order.order_id, &executions, whole, false)
+        .await
+        .unwrap();
+    hand_off(&w, &booking.booking_id, false).await.unwrap();
+    // Unread from the correction's act on: every read it is decided by is
+    // made before it.
+    let store = Arc::downgrade(&w.store);
+    w.store.crash_when(Some(Box::new(move |account, _| {
+        if let Some(store) = store.upgrade().filter(|_| account == ACC) {
+            store.unreadable(Some(ACC));
+        }
+        false
+    })));
+    let replaced = correct(
+        &w,
+        &CorrectBookingRequest {
+            booking_id: booking.booking_id,
+            kind: BookingCorrectionKind::Replace as i32,
+            allocations: vec![
+                allocation(ACC, "6", "1364.46"),
+                allocation(OTHER, "4", "909.64"),
+            ],
+            reason: "the client's split".into(),
+            ..Default::default()
+        },
+    )
+    .await;
+    w.store.crash_when(None);
+    w.store.unreadable(None);
+    assert_eq!(journalled(&w, OTHER, crate::booking::ALLOCATION_MOVED), 0);
+    let replaced = replaced.expect("a committed correction is answered its success");
+    assert_eq!(replaced.allocations.len(), 2, "committed");
+    sweep_children(&w.bus, w.store.as_ref()).unwrap();
+    assert_eq!(read(&aapl_in(&w, OTHER).unwrap().trade_date_quantity), "4");
+}
