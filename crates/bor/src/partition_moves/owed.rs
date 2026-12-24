@@ -178,6 +178,9 @@ impl Mover {
         if !whole::known_whole(row.closed_sequence, tip.head, tip.whole) {
             return Ok(Owed::Copied(row.closed_sequence.unwrap_or(0)));
         }
+        if let Some((past, words)) = further_on(partition, here, &tip, &held) {
+            return Ok(Owed::Held(words, vec![past]));
+        }
         // A copy's head, let go at the row's close naming its group: the
         // target of a move the record switched whose open failed
         // (`Switched::LetGo`).
@@ -242,8 +245,8 @@ impl Mover {
     }
 
     /// Refused where `partition`, about to be opened in database `here` from
-    /// its head there as `tip` was, is open in another that is asked of it
-    /// ([`Self::asked_of`]): asked under the lock of that head.
+    /// its head there as `tip` was, is open, or held further on, in another
+    /// that is asked of it ([`Self::asked_of`]): asked under the lock of that head.
     pub(super) fn open_nowhere_else(
         &self,
         partition: &str,
@@ -257,19 +260,12 @@ impl Mover {
                 Ok((held_in(store, &of)?, open_in(store, &of)?))
             })
             .map_err(StoreError::Unavailable)?;
-        let open: Vec<bool> = held
-            .into_iter()
-            .map(|(_, open): (Option<Held>, _)| open)
-            .collect();
-        match opened_in(&open, here) {
-            Some(there) => Err(StoreError::Unavailable(open_in_both(
-                partition,
-                here,
-                &[there],
-                None,
-            ))),
-            None => Ok(()),
-        }
+        let (held, open): (Vec<_>, Vec<_>) = held.into_iter().unzip();
+        let refused = match opened_in(&open, here) {
+            Some(there) => Some(open_in_both(partition, here, &[there], None)),
+            None => further_on(partition, here, tip, &held).map(|(_, words)| words),
+        };
+        refused.map_or(Ok(()), |words| Err(StoreError::Unavailable(words)))
     }
 
     /// What `one` reads in each database of `asked`, and nothing for the
@@ -617,6 +613,35 @@ fn open_in(store: &PostgresStore, partition: &str) -> Result<bool> {
         Some(tip) => tip.head > 0 || !store.accounts_in(partition)?.is_empty(),
         None => false,
     })
+}
+
+/// The first database other than `here` that holds `partition` past its
+/// head let go there, as `tip` is, and the words it is held with: it was
+/// written to by a move the record does not hold, and an open here would
+/// start a second history (M2 4.7 step 5).
+fn further_on(
+    partition: &str,
+    here: usize,
+    tip: &Tip,
+    held: &[Option<Held>],
+) -> Option<(usize, String)> {
+    let holds = |held: &Held| held.head.max(held.rows);
+    let (there, past) = held.iter().enumerate().find_map(|(d, held)| {
+        let held = held.as_ref().filter(|held| holds(held) > tip.head)?;
+        (d != here).then_some((d, held))
+    })?;
+    let words = meridian_changes::not_served(
+        partition,
+        &format!(
+            "the record names book database {here}, where its head is let go at {}, and {} holds it \
+             through {}: written after a move the record does not hold, and unserved until it is \
+             reconciled",
+            tip.head,
+            past.place,
+            holds(past)
+        ),
+    );
+    Some((there, words))
 }
 
 /// The first database other than `here` that is `open`.
