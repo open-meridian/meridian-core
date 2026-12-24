@@ -2642,13 +2642,16 @@ impl PostgresStore {
         self.ranges_seen_are(dataset, &ranges);
         let from_latest = self.latest_all(tx)?;
         let latest = latest_of_each(tx, dataset, parts.iter().flatten(), from_latest)?;
-        // The aliases, read only where a key held names another subject.
-        // INTERIM(v32): a key the lake holds no version of, sent twice in one batch under a record and the one that replaced it, is judged with no alias read, so its second row is refused as another record's (INVALID_ARGUMENT naming the subject) with every other row of its write in that database and dataset, and a write in the stream refused so is passed over with a warning in the log; the two sent in two writes, one after the other, are taken; no end is ruled
+        // The aliases, read only where a key is about two subjects: the one
+        // it is held about, or its first row's here, and another row's.
+        let mut about: std::collections::HashMap<(i16, &str), &str> =
+            std::collections::HashMap::new();
         let differs = parts.iter().flatten().any(|row| {
-            !latest.is_empty()
-                && latest
-                    .get(&key_of(row))
-                    .is_some_and(|held| held.row.subject() != row.subject())
+            let key = (row.data_type().code(), row.meta().row_key.as_str());
+            let first = *about.entry(key).or_insert_with(|| {
+                (latest.get(&key_of(row))).map_or(row.subject(), |held| held.row.subject())
+            });
+            first != row.subject()
         });
         let aliases = if differs {
             aliases_in(tx)?

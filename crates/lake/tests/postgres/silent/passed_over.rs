@@ -217,6 +217,29 @@ fn placed(url: &str, dataset: &str, key: &str) -> Vec<(String, i64)> {
         .collect()
 }
 
+/// Each version of `key` of `dataset` the database at `url` holds, in order:
+/// its range, its version and its subject.
+fn each_version(url: &str, dataset: &str, key: &str) -> Vec<(String, i64, String)> {
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query(
+            "SELECT partition, version, subject FROM lake_row
+              WHERE dataset = $1 AND row_key = $2 ORDER BY sequence",
+            &[&dataset, &key],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+/// A new key's row under the first of `subjects` and its restatement under
+/// the second, both in `range`, as [`each_version`] reads them.
+fn begun_and_restated(range: &str, subjects: [&str; 2]) -> [(String, i64, String); 2] {
+    [(1, subjects[0]), (2, subjects[1])]
+        .map(|(version, subject)| (range.to_string(), version, subject.to_string()))
+}
+
 /// Two writer groups' members of a dataset split between them, group 1's the
 /// lower half: key k1 first recorded there under a subject since replaced by
 /// one of the upper half's, group 0's, and k2 the other way about.
@@ -566,10 +589,9 @@ fn no_anchor_is_read_for_a_subject_no_alias_names() {
 /// A key the lake holds no version of, twice in one write under a record
 /// and the one that replaced it, in either order: both rows go by the first,
 /// as the store places them, so one take is asked for the write. It serves
-/// both. Kept, it records both or refuses the write by name, never a part:
-/// the store reads the aliases only against a version it holds, so it hears
-/// the second subject as another record's. Before, each row went by its own
-/// subject, and two groups began the key.
+/// both; kept, it records both, the key begun and then restated. Before, each
+/// row went by its own subject, and two groups began the key; then the store
+/// read no alias for a key it held no version of, and refused the write.
 #[test]
 fn a_new_key_twice_in_one_write_under_two_subjects_is_begun_in_one_range() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -592,16 +614,14 @@ fn a_new_key_twice_in_one_write_under_two_subjects_is_begun_in_one_range() {
         let said = a.taken(&writes, [licence(), licence()]);
         assert_eq!(said.each_ref().map(|(_, next)| *next), [3, 3], "{said:?}");
         if keeps {
-            // n1's group is 1, and n2's 0.
-            for (key, group, range) in [("n1", 1, a.lower.clone()), ("n2", 0, a.upper())] {
-                match &said[group].0 {
-                    Ok(()) => assert_eq!(a.placed(key), [(range, 2)], "{key}: {said:?}"),
-                    Err(refused) => {
-                        assert!(refused.contains(&format!("{key:?}")), "{refused}");
-                        assert_eq!(a.placed(key), [], "{key}: {said:?}");
-                    }
-                }
+            for (rows, range) in [(replaced, a.lower.clone()), (stays, a.upper())] {
+                assert_eq!(
+                    each_version(&a.url, &a.dataset, rows[0].0),
+                    begun_and_restated(&range, rows.map(|(_, subject)| subject)),
+                    "{said:?}"
+                );
             }
+            assert!(said.iter().all(|(said, _)| said.is_ok()), "{said:?}");
         } else {
             let both = [a.lower.clone(), a.upper()];
             assert_eq!(a.caught_up(&a.was), both, "{said:?}");
@@ -617,18 +637,64 @@ fn a_new_key_twice_in_one_write_under_two_subjects_is_begun_in_one_database() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _on = runtime.enter();
     let (a, high, member) = one_group_in_two_databases("twice-apart");
-    for (key, subjects, begun) in [("n1", [&a.low, &high], 1), ("n2", [&high, &a.low], 0)] {
+    let (lower, upper) = (a.lower(), format!("{}/8000-ffff", a.dataset));
+    for (key, subjects, begun, range) in [
+        ("n1", [&*a.low, &*high], 1, &lower),
+        ("n2", [&*high, &*a.low], 0, &upper),
+    ] {
         let rows = subjects.map(|subject| trade(&a.dataset, key, subject, 7_100));
         let said = member.record(&a.dataset, rows.into(), 3_000).map(drop);
-        let held = [0, 1].map(|d| versions(&a.urls[d], &a.dataset, key));
-        let whole = match &said {
-            Ok(()) => 2,
-            Err(StoreError::KeyFixed { row_key, .. }) if row_key == key => 0,
-            Err(refused) => panic!("{refused}"),
-        };
-        assert_eq!(held[begun], whole, "{key} in {held:?}: {said:?}");
-        assert_eq!(held[1 - begun], 0, "{key} in {held:?}: {said:?}");
+        let held = [0, 1].map(|d| each_version(&a.urls[d], &a.dataset, key));
+        assert_eq!(
+            held[begun],
+            begun_and_restated(range, subjects),
+            "{key}: {said:?}"
+        );
+        assert_eq!(held[1 - begun], [], "{key}: {said:?}");
+        assert!(said.is_ok(), "{key}: {said:?}");
     }
+}
+
+/// The same of a dataset in one range, in one write and in two of one batch,
+/// in either order: begun and restated. Before, refused as another record's.
+/// Under two subjects no alias joins it still is, nothing of its write kept,
+/// though an alias names one of them.
+#[test]
+fn a_new_key_twice_in_one_batch_is_recorded_only_where_an_alias_joins_its_subjects() {
+    let store = store();
+    let dataset = unique("coinbase-1:live");
+    let [was, stays, other] = ["LCL-WAS", "INS-STAYS", "INS-OTHER"].map(unique);
+    store.keep_alias(&was, &stays, 1_000).unwrap();
+    let row = |key: &str, subject: &str| trade(&dataset, key, subject, 7_100);
+    for (key, subjects) in [("n1", [&*was, &*stays]), ("n2", [&*stays, &*was])] {
+        let rows = subjects.map(|subject| row(key, subject));
+        let done = store.record(&dataset, rows.into(), 2_000).unwrap();
+        assert_eq!((done.recorded, done.restated), (1, 1), "{key}");
+        let batch = format!("{key}-two");
+        let parts = subjects.map(|subject| vec![row(&batch, subject)]);
+        let done = store.record_parts(&dataset, parts.into(), &[], 2_000);
+        let done = done.into_iter().map(|part| part.unwrap());
+        let done: Vec<_> = done.map(|part| (part.recorded, part.restated)).collect();
+        assert_eq!(done, [(1, 0), (0, 1)], "{batch}");
+        for key in [key, &batch] {
+            assert_eq!(
+                each_version(&test_database(), &dataset, key),
+                begun_and_restated(&dataset, subjects)
+            );
+        }
+    }
+    let head = store.heads().unwrap()[&dataset];
+    for (key, subjects) in [("n3", [&*stays, &*other]), ("n4", [&*other, &*was])] {
+        let mut rows = vec![row(&format!("{key}-beside"), &stays)];
+        rows.extend(subjects.map(|subject| row(key, subject)));
+        match store.record(&dataset, rows, 3_000) {
+            Err(StoreError::KeyFixed { field, row_key, .. }) => {
+                assert_eq!((field, &*row_key), ("meta.subjects[0].entity_id", key));
+            }
+            said => panic!("{key}: {said:?}"),
+        }
+    }
+    assert_eq!(store.heads().unwrap()[&dataset], head, "nothing of them");
 }
 
 /// One write of two datasets, the first kept and refused as its key was
@@ -697,7 +763,8 @@ fn begun_in(urls: &[Scratch], dataset: &str) -> Vec<(String, i64)> {
 /// and the key begun in one range. It is not where the second is routed
 /// before the first is committed: two writer groups leave one of them to
 /// each other, its place past it in both, and one group's two databases
-/// begin the key each.
+/// begin the key each. The acceptance test of v32.2's A2, which takes the
+/// stream off the write path.
 #[test]
 #[ignore = "a known gap: a new key in two writes of the stream under two subjects is routed by what is committed"]
 fn a_new_key_in_two_writes_under_two_subjects_is_begun_in_one_range() {
