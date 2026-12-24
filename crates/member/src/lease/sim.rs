@@ -390,6 +390,17 @@ fn refused_election(
     gate: bool,
     refuses: fn(u64) -> [bool; 3],
 ) -> Refusing {
+    refused_election_of(MEMBERS.len(), seed, seconds, gate, refuses)
+}
+
+/// [`refused_election`] with the first `members` of the three only.
+fn refused_election_of(
+    members: usize,
+    seed: u64,
+    seconds: u64,
+    gate: bool,
+    refuses: fn(u64) -> [bool; 3],
+) -> Refusing {
     let saw: Rc<RefCell<Refusing>> = Rc::default();
     let on: Rc<RefCell<[usize; 3]>> = Rc::new(RefCell::new([0; 3]));
     let mut sim = turmoil::Builder::new()
@@ -401,7 +412,7 @@ fn refused_election(
         .build();
     let lease: Rc<RefCell<Option<Record>>> = Rc::default();
     serve(&mut sim, Rc::clone(&lease));
-    for (index, member) in MEMBERS.into_iter().enumerate() {
+    for (index, member) in MEMBERS.into_iter().take(members).enumerate() {
         let (saw, on) = (Rc::clone(&saw), Rc::clone(&on));
         sim.host(member, move || {
             let (saw, on) = (Rc::clone(&saw), Rc::clone(&on));
@@ -547,6 +558,81 @@ fn the_first_member_a_server_takes_holds_the_lease_and_the_takes_are_bounded() {
             "seed {seed}: at the end no member holds the Lease on a server that takes it: {saw:?}"
         );
     }
+}
+
+/// A rollback across the grammar, whole: every server of the broker turns
+/// to refusing, one at a time, at 30 s, 60 s and 90 s.
+fn every_server_rolled_one_at_a_time(second: u64) -> [bool; 3] {
+    [second >= 30, second >= 60, second >= 90]
+}
+
+/// Whether one rollback can step the same writer down twice (the second
+/// pass's first risk), and how often at most. It can: a writer that
+/// released comes back a standby, and on a server not rolled yet its ask
+/// is taken, so where no other member takes the free Lease first it takes
+/// its own again, and is refused again when that server rolls. Each
+/// release needs a server that turned since the member's take -- a take
+/// is only ever on a server that takes it, and a member leaves a server
+/// only refused there -- so one member releases at most once for each
+/// server of the broker, and all of them together no oftener: three here.
+/// With every server rolled the Lease ends free, and no take was ever on
+/// a server that refused its taker.
+///
+/// Shown on a writer alone, the worst case: the kept writer with no
+/// member of the release rolled back to standing by yet, back as a
+/// standby at its next look. Of 96 seeds 21 release it twice and none
+/// oftener: a member here always moves to another server, so its first
+/// release waits for the second server to turn. A real client may land at
+/// the server it left, which is how the third could come; the bound is
+/// three. With three members of its release beside each other the bound
+/// is the same, and it is for all of them together.
+#[test]
+fn one_rollback_steps_a_member_down_at_most_once_for_each_server_of_the_broker() {
+    let (mut most, mut twice) = (0, Vec::new());
+    for (members, seeds) in [(1, 0..96), (3, 0..48)] {
+        for seed in seeds {
+            let saw =
+                refused_election_of(members, seed, 180, true, every_server_rolled_one_at_a_time);
+            assert!(
+                saw.releases.len() <= 3,
+                "{members} member(s), seed {seed}: more releases than servers that turned: {saw:?}"
+            );
+            assert!(
+                saw.takes.iter().all(|(_, _, refused)| !refused),
+                "{members} member(s), seed {seed}: a take on a server that refused it: {saw:?}"
+            );
+            assert_eq!(
+                saw.last, None,
+                "{members} member(s), seed {seed}: every server refuses, and the Lease is held: \
+                 {saw:?}"
+            );
+            for member in MEMBERS {
+                let released = saw.releases.iter().filter(|r| r.0 == member).count();
+                let took = saw.takes.iter().filter(|t| t.0 == member).count();
+                assert!(
+                    released <= took,
+                    "{members} member(s), seed {seed}: {member} released {released} times on \
+                     {took} takes: {saw:?}"
+                );
+                if members == 1 {
+                    most = most.max(released);
+                    if released >= 2 {
+                        twice.push((seed, released));
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "a writer alone: the most it released in one rollback: {most}; twice or more in {} of 96 \
+         seeds: {twice:?}",
+        twice.len()
+    );
+    assert!(
+        most >= 2,
+        "no seed showed a writer alone released twice in one rollback: the second step-down \
+         was not shown"
+    );
 }
 
 /// The planted variant: the release without its gate. The member that
