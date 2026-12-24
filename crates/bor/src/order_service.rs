@@ -923,36 +923,23 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &request.venue_execution_id,
             );
             // Contract v28 (559): the filled instrument's record, for its
-            // series' multiplier -- named, or its placement's order's.
+            // series' multiplier -- named, or its placement's order's. A
+            // book or a record not read is never "none": the fill is
+            // refused to be sent again (M2 section 5 rule 8; review-pr257 1).
             let filled = if !request.instrument_id.is_empty() {
                 request.instrument_id.clone()
             } else if request.account_id.is_empty() {
                 String::new()
             } else {
-                store
+                let book = store
                     .book(&request.account_id)
-                    .ok()
-                    .and_then(|book| {
-                        let placed = book.ledger.placements.get(&request.placement_id)?;
-                        let order = book.ledger.orders.get(&placed.placement.order_id)?;
-                        Some(order.order.instrument_id.clone())
-                    })
-                    .or_else(|| {
-                        let book = store.book(&request.account_id).ok()?;
-                        Some(
-                            book.ledger
-                                .orders
-                                .get(&request.order_id)?
-                                .order
-                                .instrument_id
-                                .clone(),
-                        )
-                    })
-                    .unwrap_or_default()
+                    .map_err(|failed| failed.on_the_bus())?;
+                orders::instrument_filled(&book, &request)
             };
             if !filled.is_empty() {
-                ctx.records =
-                    references(&bus2, std::slice::from_ref(&filled), ctx.received_at_ns).records;
+                let found = references(&bus2, std::slice::from_ref(&filled), ctx.received_at_ns);
+                ctx.records = found.records;
+                ctx.reference_unavailable = found.unavailable;
             }
             // Contract v29 (W11.11; ruling 986, amended at core stage C): a
             // pool's or a tranche's fill stating no factor takes the latest

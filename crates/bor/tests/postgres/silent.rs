@@ -3,6 +3,9 @@
 //! run 51484592394). What the record names in the others is served.
 
 use super::*;
+use meridian_bor::order_service::{
+    CREATE_PLACEMENT, PROPOSE_ORDER, RELEASE_ORDER, REPORT_EXECUTION,
+};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
@@ -14,6 +17,8 @@ use std::time::{Duration, Instant};
 struct Silence {
     port: u16,
     fallen: Arc<AtomicBool>,
+    /// Set by [`Silence::breaks`]: every session closed, and none taken.
+    broken: Arc<AtomicBool>,
 }
 
 impl Silence {
@@ -30,17 +35,26 @@ impl Silence {
         let port = listener.local_addr().unwrap().port();
         let fallen = Arc::new(AtomicBool::new(false));
         let silent = Arc::clone(&fallen);
+        let broken = Arc::new(AtomicBool::new(false));
+        let closed = Arc::clone(&broken);
         std::thread::spawn(move || {
             for client in listener.incoming().flatten() {
+                if closed.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let silent = Arc::clone(&silent);
+                let closed = Arc::clone(&closed);
                 let upstream = upstream.clone();
                 std::thread::spawn(move || {
                     if !silent.load(Ordering::SeqCst) {
                         if let Ok(server) = TcpStream::connect(&upstream) {
                             let back = (server.try_clone().unwrap(), client.try_clone().unwrap());
-                            let silent_back = Arc::clone(&silent);
-                            std::thread::spawn(move || carry(back.0, back.1, &silent_back));
-                            carry(client, server, &silent);
+                            let (silent_back, closed_back) =
+                                (Arc::clone(&silent), Arc::clone(&closed));
+                            std::thread::spawn(move || {
+                                carry(back.0, back.1, &silent_back, &closed_back)
+                            });
+                            carry(client, server, &silent, &closed);
                             return;
                         }
                     }
@@ -52,7 +66,11 @@ impl Silence {
                 });
             }
         });
-        Silence { port, fallen }
+        Silence {
+            port,
+            fallen,
+            broken,
+        }
     }
 
     /// `url`, reached through this listener.
@@ -66,15 +84,27 @@ impl Silence {
     fn falls(&self) {
         self.fallen.store(true, Ordering::SeqCst);
     }
+
+    /// The database gone, as one whose sessions the network ended is (the
+    /// cluster's `tcp_user_timeout`): each session closed, none taken, so
+    /// a read of it fails where a silent one waits.
+    fn breaks(&self) {
+        self.broken.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Bytes carried from one end to the other until `silent`: then neither
-/// read nor closed.
-fn carry(mut from: TcpStream, mut to: TcpStream, silent: &AtomicBool) {
+/// read nor closed. Until `broken`: then closed.
+fn carry(mut from: TcpStream, mut to: TcpStream, silent: &AtomicBool, broken: &AtomicBool) {
     from.set_read_timeout(Some(Duration::from_millis(20)))
         .unwrap();
     let mut bytes = [0u8; 16 * 1024];
     loop {
+        if broken.load(Ordering::SeqCst) {
+            let _ = from.shutdown(std::net::Shutdown::Both);
+            let _ = to.shutdown(std::net::Shutdown::Both);
+            return;
+        }
         if silent.load(Ordering::SeqCst) {
             loop {
                 std::thread::park();
@@ -186,5 +216,216 @@ async fn served_beside_a_silent_database() -> Result<(), String> {
         Ok(())
     } else {
         Err(late.join("; "))
+    }
+}
+
+/// A listed call of multiplier 100, as the members' instrument store
+/// answers it; every other record stays an equity.
+const CALL: &str = "INS-SILENT-CALL";
+
+fn resolving_the_call(bus: &Bus) {
+    bus.serve(RESOLVE_INSTRUMENT, |envelope| {
+        let asked = ResolveInstrumentRequest::decode(&envelope.payload[..]).unwrap();
+        let call = asked.instrument_id == CALL;
+        Ok((
+            "meridian.v1.ResolveInstrumentReply".into(),
+            ResolveInstrumentReply {
+                found: true,
+                instrument: Some(InstrumentRecord {
+                    instrument_id: asked.instrument_id,
+                    asset_class: if call {
+                        AssetClass::Derivative as i32
+                    } else {
+                        AssetClass::Equity as i32
+                    },
+                    instrument_type: if call {
+                        InstrumentType::ListedOption as i32
+                    } else {
+                        0
+                    },
+                    listed_option: call.then(|| ListedOption {
+                        contract_multiplier: d("100"),
+                        ..Default::default()
+                    }),
+                    currency: "USD".into(),
+                    version: 1,
+                    ..Default::default()
+                }),
+            }
+            .encode_to_vec(),
+        ))
+    });
+}
+
+/// An order-path message through `bus`, its caller waiting `within`.
+async fn order_within<M: Message, R: Message + Default>(
+    bus: &Bus,
+    topic: &str,
+    message: &M,
+    person: Option<&str>,
+    within: Duration,
+) -> Result<R, String> {
+    let payload_type = format!(
+        "meridian.v1.{}",
+        std::any::type_name::<M>().rsplit("::").next().unwrap()
+    );
+    let stamp = Stamp {
+        acting_for_subject: person.unwrap_or_default().to_string(),
+        connectivity_allowed: true,
+        ..Default::default()
+    };
+    bus.call_stamped(
+        topic,
+        &payload_type,
+        message.encode_to_vec(),
+        None,
+        Some(within),
+        &stamp,
+    )
+    .await
+    .map(|(_, reply)| R::decode(&reply[..]).unwrap())
+    .map_err(|failed| failed.to_string())
+}
+
+/// One call proposed and released in `account` through `bus`.
+async fn call_released(bus: &Bus, account: &str, within: Duration) -> Result<Order, String> {
+    let proposed: OrderReply = order_within(
+        bus,
+        PROPOSE_ORDER,
+        &ProposeOrderRequest {
+            account_id: account.to_string(),
+            instrument_id: CALL.into(),
+            sleeve: "core".into(),
+            side: Side::Buy as i32,
+            quantity: d("1"),
+            order_type: OrderType::Limit as i32,
+            limit_price: usd("2.50"),
+            time_in_force: TimeInForce::Day as i32,
+            position_effect: PositionEffect::Open as i32,
+            idempotency_key: unique("propose"),
+            ..Default::default()
+        },
+        Some(PERSON),
+        within,
+    )
+    .await?;
+    let order = proposed.order.unwrap();
+    let released: OrderReply = order_within(
+        bus,
+        RELEASE_ORDER,
+        &ReleaseOrderRequest {
+            order_id: order.order_id.clone(),
+            idempotency_key: String::new(),
+        },
+        Some(PERSON),
+        within,
+    )
+    .await?;
+    Ok(released.order.unwrap())
+}
+
+async fn call_placed(bus: &Bus, order: &Order, within: Duration) -> Result<Placement, String> {
+    let placed: PlacementReply = order_within(
+        bus,
+        CREATE_PLACEMENT,
+        &CreatePlacementRequest {
+            order_id: order.order_id.clone(),
+            connectivity_instance_id: bus.instance_id().to_string(),
+            quantity: d("1"),
+            ..Default::default()
+        },
+        Some(PERSON),
+        within,
+    )
+    .await?;
+    Ok(placed.placement.unwrap())
+}
+
+/// The review of PR 257, findings 1 and 3: the same arrangement, with an
+/// order for a call of multiplier 100 in the partition away from its
+/// owner's home, and database 1 gone ([`Silence::breaks`]: a read of it
+/// fails, as in the cluster, where a silent one waits). A venue's fill
+/// naming its placement and no instrument is never booked at a multiplier
+/// of one because the book read before the lock was not answered: it is
+/// refused to be sent again, UNAVAILABLE. (Booked at 100 would hold the
+/// property too; the read before the lock asks the owner's home first --
+/// `Spread::follow_owner`, an interim -- so today it is refused.)
+#[test]
+fn a_fill_in_the_first_database_is_never_priced_unread_while_its_owners_home_is_silent() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let held = runtime.block_on(priced_beside_a_silent_database());
+    runtime.shutdown_background();
+    if let Err(fault) = held {
+        panic!("{fault}");
+    }
+}
+
+async fn priced_beside_a_silent_database() -> Result<(), String> {
+    let (away, home) = (partition_of(1, 0), partition_of(1, 1));
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    assert_eq!((h.one.1.of(&away), h.one.1.of(&home)), (0, 1));
+    resolving_the_call(&h.one.0);
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let served = accounts_in("ACC-SILENT-F", &away, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    write_within(&h.one.0, &served, "before", SERVED_WITHIN).await?;
+    let order = call_released(&h.one.0, &served, SERVED_WITHIN).await?;
+    let placement = call_placed(&h.one.0, &order, SERVED_WITHIN).await?;
+    silence.breaks();
+    let mut faults = Vec::new();
+    // The fill: refused to be sent again, or booked at its multiplier.
+    let filled: Result<FactReply, String> = order_within(
+        &h.one.0,
+        REPORT_EXECUTION,
+        &ReportExecutionRequest {
+            placement_id: placement.placement_id.clone(),
+            account_id: served.clone(),
+            venue_execution_id: unique("fill"),
+            kind: ExecutionKind::VenueReported as i32,
+            quantity: d("1"),
+            price: usd("2.50"),
+            trade_date: "2026-10-13".into(),
+            settlement_date: "2026-10-14".into(),
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(120),
+    )
+    .await;
+    match filled {
+        Err(refused) if refused.contains("unavailable") => {}
+        Err(other) => faults.push(format!("the fill was not refused UNAVAILABLE: {other}")),
+        Ok(reply) => {
+            let gross = blocking(|| h.zero.1.database(0).journal(&served))
+                .map(|entries| format!("{:?}", entries.last().map(|entry| &entry.body.lines)))
+                .unwrap_or_else(|failed| failed.to_string());
+            // 250.00 on the wire, never 2.50.
+            if !gross.contains("low: 25000,") {
+                faults.push(format!(
+                    "the fill was booked with its record unread: execution {:?}, lines {gross}",
+                    reply.execution.map(|e| e.execution_id)
+                ));
+            }
+        }
+    }
+    if faults.is_empty() {
+        Ok(())
+    } else {
+        Err(faults.join("; "))
     }
 }

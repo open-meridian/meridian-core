@@ -1,0 +1,172 @@
+//! A read that is not answered never decides an act (M2 section 5 rule 8;
+//! the review of PR 257, finding 1): the instrument store away, or a book
+//! not read, is never "no record", and a fill is never priced at a
+//! multiplier of one for it. The act is refused to be sent again, nothing
+//! recorded (`REFUSAL_REASON_REFERENCE_UNAVAILABLE`; the posting rules'
+//! refusal table, ReportExecution).
+
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The instrument store, answering what [`wired`]'s does for a listed
+/// call, a bond, a pool and the francs, until it goes `away`: then every
+/// request fails, as one not answered in time does.
+fn instrument_store(w: &Wired) -> Arc<AtomicBool> {
+    let away = Arc::new(AtomicBool::new(false));
+    let gone = Arc::clone(&away);
+    w.bus.serve(RESOLVE_INSTRUMENT, move |envelope| {
+        if gone.load(Ordering::SeqCst) {
+            return Err("the instrument store is away".into());
+        }
+        let asked = ResolveInstrumentRequest::decode(&envelope.payload[..]).unwrap();
+        let record = |asset_class: AssetClass, currency: &str| InstrumentRecord {
+            instrument_id: asked.instrument_id.clone(),
+            asset_class: asset_class as i32,
+            currency: currency.into(),
+            version: 3,
+            ..Default::default()
+        };
+        let instrument = match asked.instrument_id.as_str() {
+            CHF => Some(record(AssetClass::Cash, "CHF")),
+            CALL_230 => Some(InstrumentRecord {
+                instrument_type: InstrumentType::ListedOption as i32,
+                listed_option: Some(ListedOption {
+                    contract_multiplier: d("100"),
+                    ..Default::default()
+                }),
+                ..record(AssetClass::Derivative, "CHF")
+            }),
+            BOND => Some(InstrumentRecord {
+                instrument_type: InstrumentType::Bond as i32,
+                bond: Some(Bond {
+                    minimum_denomination: d("1000"),
+                    denomination_increment: d("1000"),
+                    ..Default::default()
+                }),
+                ..record(AssetClass::Debt, "CHF")
+            }),
+            POOL => Some(InstrumentRecord {
+                instrument_type: InstrumentType::MbsPool as i32,
+                mbs_pool: Some(MbsPool::default()),
+                ..record(AssetClass::Debt, "CHF")
+            }),
+            _ => None,
+        };
+        Ok((
+            "meridian.v1.ResolveInstrumentReply".into(),
+            ResolveInstrumentReply {
+                found: instrument.is_some(),
+                instrument,
+            }
+            .encode_to_vec(),
+        ))
+    });
+    away
+}
+
+fn call_order() -> ProposeOrderRequest {
+    ProposeOrderRequest {
+        instrument_id: CALL_230.into(),
+        position_effect: PositionEffect::Open as i32,
+        limit_price: usd("2.50"),
+        ..buy("1")
+    }
+}
+
+fn cash(w: &Wired) -> Exact {
+    cash_of(w).parse().unwrap()
+}
+
+fn executions(w: &Wired) -> usize {
+    w.store.book(ACC).unwrap().ledger.executions.len()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_is_never_priced_at_one_because_the_instrument_store_did_not_answer() {
+    // One call of multiplier 100 bought at 2.50 is 250.00, never 2.50. The
+    // fill names its placement and no instrument, as a venue's does.
+    let w = wired();
+    let away = instrument_store(&w);
+    let (_, placement) = placed(&w, call_order(), "1").await;
+    let mut filled = fill(&placement, "1", "VENUE-AWAY-1");
+    filled.price = usd("2.50");
+    filled.idempotency_key = "fill:VENUE-AWAY-1".into();
+    away.store(true, Ordering::SeqCst);
+    let refused = execute(&w, &filled).await.unwrap_err();
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::ReferenceUnavailable),
+        "{refused}"
+    );
+    assert_eq!(executions(&w), 0, "nothing recorded");
+    assert_eq!(cash_of(&w), "0", "no cash moved");
+    // Sent again under its key once the store answers: recorded once, at
+    // its multiplier.
+    away.store(false, Ordering::SeqCst);
+    let first = execute(&w, &filled).await.unwrap().execution.unwrap();
+    assert_eq!(cash_of(&w), "-250.00");
+    // And again, while the store is away once more: the fill is recorded
+    // already, and nothing is recorded twice.
+    away.store(true, Ordering::SeqCst);
+    let _ = execute(&w, &filled).await;
+    away.store(false, Ordering::SeqCst);
+    let again = execute(&w, &filled).await.unwrap().execution.unwrap();
+    assert_eq!(again.execution_id, first.execution_id);
+    assert_eq!(executions(&w), 1, "recorded once");
+    assert_eq!(cash_of(&w), "-250.00");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_debt_records_and_a_pools_fill_wait_for_the_instrument_store_too() {
+    // A bond's fill is per 100 of face; a pool's is at its factor, to the
+    // cent. Neither is priced as a share's while its record is not read.
+    let w = wired();
+    let away = instrument_store(&w);
+    let (_, bond) = placed(&w, bond_order("50000"), "50000").await;
+    let pool = ProposeOrderRequest {
+        instrument_id: POOL.into(),
+        price_basis: PriceBasis::PercentOfPar as i32,
+        limit_price: usd("98.50"),
+        ..buy("1000000")
+    };
+    let (_, pool) = placed(&w, pool, "1000000").await;
+    let mut of_bond = fill(&bond, "50000", "TRACE-AWAY-1");
+    of_bond.price = usd("98.375");
+    of_bond.price_basis = PriceBasis::PercentOfPar as i32;
+    let mut of_pool = fill(&pool, "500000", "POOL-AWAY-1");
+    of_pool.price = usd("98.00");
+    of_pool.factor_used = d("0.5");
+    away.store(true, Ordering::SeqCst);
+    for filled in [&of_bond, &of_pool] {
+        let refused = execute(&w, filled).await.unwrap_err();
+        assert_eq!(
+            code(&refused),
+            Some(RefusalReason::ReferenceUnavailable),
+            "{refused}"
+        );
+    }
+    assert_eq!(executions(&w), 0, "nothing recorded");
+    assert_eq!(cash_of(&w), "0", "no cash moved");
+    away.store(false, Ordering::SeqCst);
+    execute(&w, &of_bond).await.unwrap();
+    // 50,000 of face at 98.375 per 100.
+    assert_eq!(cash(&w), "-49187.5".parse().unwrap());
+    execute(&w, &of_pool).await.unwrap();
+    // 500,000 original face at a factor of 0.5, at 98 per 100: 245,000.
+    assert_eq!(cash(&w), "-294187.5".parse().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_naming_no_account_is_kept_unplaced_while_the_instrument_store_is_away() {
+    // It prices nothing: a fact the book cannot place is kept, never
+    // refused for a record it does not read (requirement 13).
+    let w = wired();
+    let away = instrument_store(&w);
+    let (_, placement) = placed(&w, call_order(), "1").await;
+    let mut unmapped = fill(&placement, "1", "VENUE-AWAY-2");
+    unmapped.account_id = String::new();
+    unmapped.instrument_id = CALL_230.into();
+    away.store(true, Ordering::SeqCst);
+    let kept = execute(&w, &unmapped).await.unwrap().unplaced.unwrap();
+    assert_eq!(kept.reason, UnplacedReason::UnmappedVenueAccount as i32);
+}

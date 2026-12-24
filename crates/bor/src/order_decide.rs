@@ -3869,6 +3869,20 @@ fn date_field(field: &str, text: &str) -> Result<()> {
     ))
 }
 
+/// The instrument a fill naming none is of, as the book holds it: its
+/// placement's order's, else its order's; empty where the book holds
+/// neither.
+pub fn instrument_filled(book: &Book, request: &ReportExecutionRequest) -> String {
+    let orders = &book.ledger.orders;
+    book.ledger
+        .placements
+        .get(&request.placement_id)
+        .and_then(|placed| orders.get(&placed.placement.order_id))
+        .or_else(|| orders.get(&request.order_id))
+        .map(|held| held.order.instrument_id.clone())
+        .unwrap_or_default()
+}
+
 pub fn report_execution(
     book: &Book,
     head: u64,
@@ -4002,6 +4016,8 @@ pub fn report_execution(
         ));
     };
     let order = held(book, &order_id)?;
+    // Its record prices it (559, 986, 987): never priced unread.
+    ctx.references_answered()?;
     factor_holds(ctx, &order.order.instrument_id, request, bust)?;
     let (taken, factor_row) = factor_taken(ctx, request, &order.order.instrument_id);
     let cross = cross_holds(order, request, kind, bust)?;
