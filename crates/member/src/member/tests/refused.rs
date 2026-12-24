@@ -54,12 +54,18 @@ pub(super) struct Broker {
     /// Where a subscription made while this holds one is made: it ends
     /// when this is taken out and dropped.
     pub(super) ending: std::sync::Mutex<Option<meridian_bus::MemoryBackend>>,
-    /// How long the next ask holds the thread that polls it before its
-    /// server takes it, and whether it has begun to: its asker's task is
-    /// inside that poll meanwhile, and what it does as the ask returns is
-    /// done in the same poll.
-    pub(super) holds_an_ask: std::sync::Mutex<Duration>,
+    /// How long the verdict's next ask holds the thread that polls it
+    /// before its server takes it, and whether it has begun to: the
+    /// verdict's task is inside that poll meanwhile, and what it does as
+    /// the ask returns is done in the same poll. The following asks the
+    /// same topic in the same second, so the verdict's ask is known by its
+    /// task ([`Self::verdicts_task`]): the review of 19d5d6f6..f2867b78,
+    /// finding 4.
+    pub(super) holds_the_verdicts_ask: std::sync::Mutex<Duration>,
     pub(super) holding: AtomicBool,
+    /// The task that last asked the broker whether it holds a tail, which
+    /// of a standby's tasks its verdict alone does.
+    verdicts_task: std::sync::Mutex<Option<tokio::task::Id>>,
     /// Whether an ask panics in the task that makes it.
     pub(super) panics_asks: AtomicBool,
 }
@@ -113,10 +119,18 @@ impl meridian_bus::Backend for Broker {
                 !self.panics_asks.load(Ordering::SeqCst),
                 "an ask that panics in its asker's task"
             );
-            let held = std::mem::take(&mut *self.holds_an_ask.lock().unwrap());
+            let asker = tokio::task::try_id();
+            let held = if asker.is_some() && asker == *self.verdicts_task.lock().unwrap() {
+                std::mem::take(&mut *self.holds_the_verdicts_ask.lock().unwrap())
+            } else {
+                Duration::ZERO
+            };
             if !held.is_zero() {
                 self.holding.store(true, Ordering::SeqCst);
-                std::thread::sleep(held);
+                // The poll holds its thread, and the tasks queued behind it on
+                // that worker go to another: the look, woken by the same
+                // tick, else waited the poll out there.
+                tokio::task::block_in_place(|| std::thread::sleep(held));
             }
             if self.lost.load(Ordering::SeqCst) {
                 tokio::time::sleep(timeout).await;
@@ -167,6 +181,9 @@ impl meridian_bus::Backend for Broker {
     }
     fn subscribed_to<'a>(&'a self, topic: &'a str) -> meridian_bus::Settled<'a> {
         Box::pin(async move {
+            if is_a_tail(topic) {
+                *self.verdicts_task.lock().unwrap() = tokio::task::try_id();
+            }
             if !self.subscribed.lock().unwrap().contains(topic) {
                 self.asked_for_one_not_subscribed
                     .store(true, Ordering::SeqCst);
@@ -230,8 +247,9 @@ pub(super) fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
         subscribed: std::sync::Mutex::default(),
         asked_for_one_not_subscribed: AtomicBool::new(false),
         ending: std::sync::Mutex::default(),
-        holds_an_ask: std::sync::Mutex::default(),
+        holds_the_verdicts_ask: std::sync::Mutex::default(),
         holding: AtomicBool::new(false),
+        verdicts_task: std::sync::Mutex::default(),
         panics_asks: AtomicBool::new(false),
     });
     let bus = Arc::new(Bus::single(

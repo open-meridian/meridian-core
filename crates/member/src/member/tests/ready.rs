@@ -961,10 +961,10 @@ async fn nothing_says_ready_after_a_standby_takes_its_lease_with_its_verdict_ins
     let seen = Arc::new(Asked::asking(&bus, "book"));
     let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
     until("ready", ready).await;
-    // Its next ask holds its task's thread; once it does, its writer gives
-    // the Lease up, for a look within the second.
-    *broker.holds_an_ask.lock().unwrap() = Duration::from_millis(2_500);
-    until("an ask holding its thread", || {
+    // Its verdict's next ask holds its task's thread; once it does, its
+    // writer gives the Lease up, for a look within the second.
+    *broker.holds_the_verdicts_ask.lock().unwrap() = Duration::from_millis(2_500);
+    until("the verdict's ask holding its thread", || {
         broker.holding.load(Ordering::SeqCst)
     })
     .await;
