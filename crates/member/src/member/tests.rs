@@ -4,6 +4,7 @@ use meridian_changes::{Change, ChangeLog, Page, ReadChangesReply, ReadError};
 
 use super::*;
 
+mod at_a_broker;
 mod refused;
 mod standing;
 
