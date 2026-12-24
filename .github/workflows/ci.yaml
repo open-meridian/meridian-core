@@ -686,6 +686,10 @@ jobs:
             artifacts: test-images
             images: tests
             timeout: 30
+          - stage: sim
+            artifacts: test-images
+            images: tests
+            timeout: 28
           - stage: sdk first-run image
             artifacts: images cluster-images
             images: runtime interop version-check analytics

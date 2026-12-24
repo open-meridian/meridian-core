@@ -114,8 +114,8 @@ help:
 GATE := $(PY) tools/gate.py
 #                    stage=GB: the most each stage may hold above where the gate started
 #                    (after the compile: above where the compile left the disk)
-GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores=13 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
-GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores=15 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
+GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores=13 sim=4 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
+GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores=15 sim=7 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
 # CI's compile budget is 12.5 (the product owner, 2026-11-10): contract 30
 # adds about 0.1 GB to a compile measured at 12.1 on ubuntu-24.04, past the
 # 12.0 it had.
@@ -146,7 +146,7 @@ endif
 # are pushed, each pulling what it runs (.github/workflows/ci.yaml); the
 # harness stage's suites are the e2e-harness jobs. ci-mirror-check holds
 # that to this list: every stage in exactly one CI job.
-ci-local: gate-start stage-checks stage-images stage-compile stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
+ci-local: gate-start stage-checks stage-images stage-compile stage-stores stage-sim stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
 	@$(GATE) finish
 	@echo
 	@echo "ci-local: GREEN"
@@ -160,7 +160,7 @@ ci-stage: gate-start $(addprefix stage-,$(STAGE))
 # and build none again, a submake included (IMAGES, above). Only within
 # ci-local: a stage run alone, or by CI, says where its images come from.
 ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
-stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
+stage-stores stage-sim stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
 stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
@@ -180,6 +180,10 @@ stage-compile:    gate-begin-compile test-images build
 # there: the tests stage drops that image as it ends. Its budget is the tests
 # stage's, which held test-store before: the most a stage may hold does not
 # grow.
+# The ownership model's heavy searches (test-sim-ownership), from the tests
+# image, on a runner of their own: CI's sim leg.
+stage-sim:        gate-begin-sim test-sim-ownership
+	@$(GATE) end sim
 stage-stores:     gate-begin-stores gate-mark-stores test-store
 	@$(GATE) release stores
 	@$(GATE) end stores
@@ -345,6 +349,8 @@ pre-push-run: gate-start $(addprefix pre-push-,$(PRE_PUSH_STAGES))
 pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage claims-check e2e-harness-check advisories
 	@$(GATE) end checks
 pre-push-rust:     gate-begin-rust fast-rust
+	@case '$(PRE_PUSH_TESTS)' in *'package(meridian-sim)'*) \
+		$(MAKE) --no-print-directory test-sim-ownership SIM_FROM=fast ;; esac
 	@$(GATE) end rust
 pre-push-store:    gate-begin-store gate-mark-store store-suites
 	@$(GATE) release store
@@ -756,6 +762,39 @@ test: tests-image
 		echo "-- the last 120 lines:" >&2; tail -n 120 $$log | cut -c1-400 >&2; \
 		rm -f $$log; exit 1; \
 	fi
+
+# The ownership model's heavy searches (crates/sim/src/ownership/tests.rs,
+# each `#[ignore]` naming this target; decisions log 2026-12-19, "RULING (A):
+# the ownership model's heavy PR searches get their own named target"): at
+# their PR budgets each takes every thread it is given, so they run here, one
+# at a time, under nextest's sim-ownership profile (.config/nextest.toml),
+# within the lib tier's two minutes a test. CI's sim stage runs them from the
+# tests image; the fast gate's rust stage, where a change reaches
+# meridian-sim, from its own build (SIM_FROM=fast: Dockerfile.rust's
+# sim-tests). Each search's states, depth and time are in the log.
+SIM_FROM ?= tests
+SIM_TESTS_IMAGE := meridian-core-sim-tests:local
+test-sim-ownership: $(if $(filter fast,$(SIM_FROM)),sim-tests-image,tests-image)
+	@mkdir -p .junit
+	@began=$$(date +%s); \
+	if docker run --rm -e NEXTEST_PROFILE=sim-ownership -e MERIDIAN_JUNIT_DIR=/junit -v "$(CURDIR)/.junit:/junit" \
+	    $(if $(filter fast,$(SIM_FROM)),$(SIM_TESTS_IMAGE),$(TESTS_IMAGE)) \
+	    run-tests -p meridian-sim --lib -- --ignored ownership:: >.test-sim-ownership.log 2>&1; then \
+		echo "test-sim-ownership OK: the ownership model's heavy searches pass, each alone, in $$(( $$(date +%s) - began ))s"; \
+	else \
+		echo "test-sim-ownership FAILED after $$(( $$(date +%s) - began ))s; what failed, and the whole of it in .test-sim-ownership.log:" >&2; \
+		grep -E -A12 -e ' (FAIL|TIMEOUT) \[' -e 'panicked at' -e 'run-tests:' -e 'error:' .test-sim-ownership.log \
+			| cut -c1-400 | head -200 >&2; \
+		echo "-- the last 30 lines:" >&2; tail -n 30 .test-sim-ownership.log | cut -c1-400 >&2; exit 1; \
+	fi
+
+# meridian-sim's lib test binary from the fast gate's build (Dockerfile.rust's
+# sim-tests), for test-sim-ownership in the rust stage.
+sim-tests-image:
+	@$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target sim-tests --progress=plain -t $(SIM_TESTS_IMAGE) . >.sim-tests-image.log 2>&1 \
+		|| { echo "sim-tests-image FAILED: meridian-sim's tests did not compile. What cargo said, and the whole of it in .sim-tests-image.log:" >&2; \
+		     grep -E -A12 -e 'error(\[E[0-9]+\])?:' .sim-tests-image.log | cut -c1-400 | head -160 >&2; \
+		     echo "-- the last 30 lines:" >&2; tail -n 30 .sim-tests-image.log | cut -c1-400 >&2; exit 1; }
 
 # The store's tests need a database. A build stage has none, and a lightweight
 # in-process substitute is exactly what must not exist: a store that behaves
