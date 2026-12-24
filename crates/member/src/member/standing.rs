@@ -3,12 +3,15 @@
 //! for what time settles (M2 2.5: "v32 members come up and stand by").
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use meridian_bus::Bus;
 
-use super::{follow, member_name, report_forever, said, stand_by, Mode, NewerLook};
-use crate::lease::{Elector, Leases};
+use super::{
+    follow_as, give_up_if_mine, member_name, report_forever, said, Asked, Mode, NewerLook,
+};
+use crate::lease::{Elector, Leases, Standing};
+use crate::now_ns;
 
 /// How a member stands by on its lease, each time it does.
 #[derive(Clone)]
@@ -29,8 +32,10 @@ pub(crate) struct StandingBy {
 impl StandingBy {
     /// Stand by until this member holds its lease, or is told to stop:
     /// whether it holds it. Meanwhile it reports as a standby and follows
-    /// its writer's change log, ready while its lag is under its bound;
-    /// holding the lease, it is a writer not yet ready, and follows nobody.
+    /// its writer's change log, ready while the member now holding the
+    /// Lease has never answered it and, once that holder has, while its lag
+    /// is under its bound (M2 2.5); holding the lease, it is a writer not
+    /// yet ready, and follows nobody.
     pub(crate) async fn until_held<L: Leases>(
         &self,
         elector: &mut Elector<L>,
@@ -38,20 +43,29 @@ impl StandingBy {
     ) -> bool {
         said().set_mode(Mode::Standby);
         let reporting = tokio::spawn(report_forever(Arc::clone(&self.bus), self.component));
+        // What its look at the Lease tells its following: the holder.
+        let seen = Arc::new(Asked::default());
         let following = self.domain.map(|domain| {
-            tokio::spawn(follow(Arc::clone(&self.bus), domain, self.ready_lag, None))
+            tokio::spawn(follow_as(
+                Arc::clone(&self.bus),
+                domain,
+                self.ready_lag,
+                None,
+                Some(Arc::clone(&seen)),
+            ))
         });
         if following.is_none() {
             // Nothing to follow: a standby of the launcher is ready while it
             // waits.
             crate::mark_ready(true);
         }
-        let holds = stand_by(
+        let holds = stand_by_seeing(
             elector,
             self.look_every,
             self.component,
             told,
             self.newer.clone(),
+            Some(&seen),
         )
         .await;
         // Stopped, and waited for: a follower aborted mid-poll on another
@@ -77,5 +91,145 @@ impl StandingBy {
             "this member holds the lease: taking the writer's partitions over"
         );
         true
+    }
+}
+
+/// Stand by on a lease until this member holds it, or is told to stop:
+/// whether it holds it.
+///
+/// A look that is out is always finished, never dropped where it stands:
+/// the write that takes the lease may have landed before its answer is
+/// read, and a member that stopped there would end holding a lease nobody
+/// renews, its store unwritten until the lapse (step 3d, ruled 2026-11-15).
+/// Told to stop, it is heard between looks; where the look just finished
+/// took the lease, the lease is given up before this returns.
+///
+/// `seen` is told the Lease's holder at each look: what this standby's
+/// following is ready by (`asked.rs`).
+pub(crate) async fn stand_by_seeing<L: Leases>(
+    elector: &mut Elector<L>,
+    look_every: Duration,
+    component: &'static str,
+    told: &mut tokio::sync::watch::Receiver<bool>,
+    newer: Option<Arc<NewerLook>>,
+    seen: Option<&Asked>,
+) -> bool {
+    let see = |holder: &str| {
+        if let Some(seen) = seen {
+            seen.see(holder);
+        }
+    };
+    let mut said_waiting = false;
+    let mut said_deferring = false;
+    // When a newer member of its group was last found there, and since
+    // when the lease has been free while this member deferred, each by its
+    // own clock (ruled 2026-11-16).
+    let mut newer_seen: Option<tokio::time::Instant> = None;
+    let mut free_since: Option<tokio::time::Instant> = None;
+    let duration = elector.settings().duration;
+    // A look that failed may have taken the lease: its write landed and
+    // its answer was lost (the review's L2).
+    let mut may_hold = false;
+    loop {
+        if *told.borrow() {
+            if may_hold {
+                give_up_if_mine(elector, component).await;
+            }
+            return false;
+        }
+        // Whether the record answered a count other than this member's at
+        // this look: the deferral never falls through to a take then (the
+        // coordinator's ruling, 2026-12-13; PR CI 49106160552).
+        let mut another_count = false;
+        if let Some(look) = &newer {
+            let look = Arc::clone(look);
+            // A look that fails or does not come back defers, as one that
+            // finds a newer member does (the coordinator's ruling,
+            // 2026-12-13): fails closed. A take at a count not the
+            // record's is refused, and its taker would hold the lease
+            // taking nothing.
+            let found =
+                tokio::time::timeout(look_every, tokio::task::spawn_blocking(move || look())).await;
+            if !matches!(found, Ok(Ok(Ok(false)))) {
+                newer_seen = Some(tokio::time::Instant::now());
+            }
+            another_count = matches!(found, Ok(Ok(Ok(true))));
+        }
+        let deferring = newer_seen.is_some_and(|at| at.elapsed() < duration);
+        if !deferring {
+            free_since = None;
+        } else {
+            // Watched, never taken, while the newer member may take it.
+            match elector.watch(Instant::now()).await {
+                Ok(Some(holder)) => {
+                    see(&holder);
+                    free_since = None;
+                }
+                Ok(None) => {
+                    see("");
+                    let since = *free_since.get_or_insert_with(tokio::time::Instant::now);
+                    if !said_deferring {
+                        tracing::info!(
+                            component,
+                            "a standby: its writer-group count is not the ownership record's, or the record was not read; the free lease is left to a member at the record's count"
+                        );
+                        said_deferring = true;
+                    }
+                    if since.elapsed() >= duration && !another_count {
+                        tracing::warn!(
+                            component,
+                            "a standby: the ownership record was not read within the free lease's duration; taking it at this member's count"
+                        );
+                        newer_seen = None;
+                    }
+                }
+                Err(_) => {}
+            }
+            if newer_seen.is_some() {
+                tokio::select! {
+                    _ = tokio::time::sleep(look_every) => {}
+                    heard = told.changed() => {
+                        if heard.is_err() {
+                            tokio::time::sleep(look_every).await;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        match elector.look(Instant::now(), now_ns()).await {
+            Ok(Standing::Held) => {
+                if *told.borrow() {
+                    tracing::info!(component, "told to stop as it took the lease: giving it up");
+                    give_up_if_mine(elector, component).await;
+                    return false;
+                }
+                return true;
+            }
+            Ok(Standing::HeldBy(holder)) => {
+                see(&holder);
+                if !said_waiting {
+                    tracing::info!(
+                        component,
+                        writer = %holder,
+                        "a standby: following the writer until its lease lapses"
+                    );
+                    said_waiting = true;
+                }
+            }
+            Err(failed) => {
+                may_hold = true;
+                tracing::warn!(component, %failed, "the lease could not be read; looking again");
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(look_every) => {}
+            heard = told.changed() => {
+                // Nobody left to tell it: it waits its look out as before.
+                if heard.is_err() {
+                    tokio::time::sleep(look_every).await;
+                }
+            }
+        }
     }
 }
