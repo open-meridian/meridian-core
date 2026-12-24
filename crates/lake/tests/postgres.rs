@@ -7818,7 +7818,8 @@ fn an_aliased_key_restated_after_a_merge_is_routed_to_its_anchors_range() {
                 member.as_ref(),
                 &dataset,
                 &rows
-            ),
+            )
+            .unwrap(),
             vec![1],
             "routed to the anchor's range's group"
         );

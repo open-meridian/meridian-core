@@ -84,7 +84,22 @@ pub enum StoreError {
     FailedPrecondition { field: &'static str, words: String },
 }
 
+/// What a write is refused with where its rows' ranges could not be read
+/// ([`crate::service::ranges_of_rows`]).
+const RANGE_UNREAD: &str = "the ranges its rows go to could not be read";
+
 impl StoreError {
+    /// A write of `dataset` whose rows' ranges were not read, to be asked
+    /// again. Why is said in the log, not here: the bus reads a cancelled
+    /// query's words as a write refused for load.
+    pub(crate) fn range_unread(dataset: &str, failed: &StoreError) -> StoreError {
+        tracing::warn!(dataset, %failed, "{RANGE_UNREAD}");
+        StoreError::Unavailable(format!(
+            "dataset {dataset}: {RANGE_UNREAD}, so nothing says which writer group records them: \
+             ask again"
+        ))
+    }
+
     /// As the bus carries it to the writer's caller: held past the hold,
     /// OVERLOADED with its retry-after (section 6.8), UNAVAILABLE naming
     /// it where it needs an item its move has not opened; a plugin shard's
@@ -107,6 +122,15 @@ impl StoreError {
                 meridian_bus::refusal(meridian_pb::v1::RefusalReason::ShardFenced as i32, fenced)
             }
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
+            // A row's range not read: refused naming the dataset, to be
+            // asked again (M2 section 5 rule 8).
+            StoreError::Unavailable(words) if words.contains(RANGE_UNREAD) => {
+                meridian_bus::refusal_with_status(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    &[],
+                    words,
+                )
+            }
             StoreError::FailedPrecondition { field, words } => meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::FailedPrecondition,
                 &[field.to_string()],

@@ -582,3 +582,187 @@ fn a_split_datasets_write_names_every_range_or_says_it_is_recorded_and_to_be_sen
         .expect("sent again");
     assert_eq!((again.recorded, again.unchanged), (0, 1));
 }
+
+/// `table` of the database at `url` read by nobody until the session is
+/// ended: one read that fails while the rest of its database answers.
+fn unread(url: &str, table: &str) -> postgres::Client {
+    let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
+    admin
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
+        ))
+        .unwrap();
+    admin
+}
+
+/// `url`, each statement of a session on it given a second.
+fn a_second_each(url: &str) -> String {
+    const BOUND: &str = "options=-c%20statement_timeout%3D1000";
+    // Beside the schema of its own the URL may name.
+    if url.contains("options=") {
+        return url.replace("options=", &format!("{BOUND}%20"));
+    }
+    let joined = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{joined}{BOUND}")
+}
+
+/// A key restated after a merge goes to the range it was first recorded in,
+/// which the lake's aliases and the key's anchor say (step 3d; ruling 2 of
+/// 2026-11-14). Either read failing is never "no alias" or "no anchor" (M2
+/// section 5 rule 8; the ruling of 2026-12-23): the batch of the group
+/// owning that range is refused whole, its place in the stream not moved,
+/// and the row is recorded once the read answers; sent to a member itself,
+/// the write is refused UNAVAILABLE, to be sent again. Before, the row was
+/// taken for the other group's by its new subject, so its own group moved
+/// past it and no group recorded it.
+#[test]
+fn a_row_restated_after_a_merge_is_never_passed_over_while_its_anchor_is_unread() {
+    use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let (url, zero, before, dataset, lower, _, low, high) = two_groups_and_a_split("unread");
+    // First recorded under the low subject, at the times the writes below
+    // restate them with.
+    for n in 1..=2 {
+        let first = trade(&dataset, &format!("k{n}"), &low, 7_000 + n);
+        zero.record(&dataset, vec![first], 2_000 + n).unwrap();
+    }
+    let mover = Mover::new(
+        vec![zero.clone()],
+        zero.groups(),
+        Settings::default(),
+        Arc::new(SystemClock),
+    );
+    assert!(mover.begin(&lower));
+    let ended = mover.run(&lower, 1, &Asked::default()).unwrap();
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    zero.keep_alias(&low, &high, 2_500).unwrap();
+    drop(before);
+    let one = Arc::new(
+        PostgresStore::connect(&a_second_each(&url), 2)
+            .unwrap()
+            .with_groups(Groups::new(1, 2).unwrap()),
+    );
+    one.adopt().unwrap();
+    one.read_owners().unwrap();
+    let (bus, served) = ha_lake_and_bus(one.clone(), one.groups(), "coinbase-1", &dataset);
+    let mut writer =
+        meridian_lake::write_ahead::Writer::start(served, "LAKE_WRITE_AHEAD", 0).unwrap();
+    for (n, table) in [(1, "lake_alias"), (2, "lake_latest")] {
+        let key = format!("k{n}");
+        let write = a_callers_write(&dataset, &key, &high, n, 5_000);
+        let silence = unread(&url, table);
+        let taken = writer.take(vec![write.clone()]).map(drop);
+        let direct = runtime.block_on(sent(&bus, &dataset, &key, &high));
+        drop(silence);
+        assert!(
+            matches!(taken, Err(StoreError::Unavailable(_))),
+            "{table} unread, the row passed over: {taken:?}, next {}",
+            writer.next()
+        );
+        assert_eq!(writer.next(), n, "{table} unread, its place moved");
+        let direct = direct.expect_err("its range was not read");
+        assert!(
+            direct.contains("refusal-status unavailable") && direct.contains(&dataset),
+            "{table}: {direct}"
+        );
+        writer.reread().unwrap();
+        writer.take(vec![write]).expect("taken once it is read");
+        assert_eq!(writer.next(), n + 1);
+        let versions: i64 = postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT max(version) FROM lake_row WHERE partition = $1 AND row_key = $2",
+                &[&lower, &key],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(versions, 2, "{key} recorded in its range once it was read");
+    }
+}
+
+/// The same, one group writing a dataset's ranges in two databases: a key
+/// restated after a merge while the aliases are unread is refused, never
+/// recorded in its new subject's range. Before, it was begun again there, a
+/// second history of it beside its own.
+#[test]
+fn a_row_restated_after_a_merge_is_never_begun_again_in_another_database_while_it_is_unread() {
+    use meridian_lake::partition_moves::{Asked, Ended};
+    let a = across("unread-two", true);
+    let (_, high) = halves_of("unread-two");
+    let lower = format!("{}/0000-7fff", a.dataset);
+    let first = trade(&a.dataset, "k1", &a.low, 7_001);
+    a.zero.record(&a.dataset, vec![first], 2_000).unwrap();
+    let mover = a.mover();
+    assert!(mover.begin(&lower));
+    let ended = mover.run(&lower, 1, &Asked::default()).unwrap();
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    a.zero.keep_alias(&a.low, &high, 2_500).unwrap();
+    // Written on in the second database, then writer group 0's again and not
+    // moved home yet.
+    for store in &a.ones {
+        store.read_owners().unwrap();
+    }
+    let on = trade(&a.dataset, "k2", &a.low, 7_002);
+    a.one.record(&a.dataset, vec![on], 2_600).unwrap();
+    for url in &a.urls {
+        postgres::Client::connect(url, postgres::NoTls)
+            .unwrap()
+            .execute(
+                "UPDATE lake_partition SET writer_group = 0 WHERE dataset = $1",
+                &[&lower],
+            )
+            .unwrap();
+    }
+    let groups = Groups::new(0, 2).unwrap();
+    let stores: Vec<Arc<PostgresStore>> = (0..2)
+        .map(|d| {
+            Arc::new(
+                PostgresStore::connect(&a_second_each(&a.urls[d]), 2)
+                    .unwrap()
+                    .with_groups(groups)
+                    .with_databases(2)
+                    .in_database(d as u32),
+            )
+        })
+        .collect();
+    let member = Spread::new(stores.clone(), groups);
+    member.adopt().unwrap();
+    for store in &stores {
+        store.read_owners().unwrap();
+    }
+    let restated = || vec![trade(&a.dataset, "k1", &high, 7_001)];
+    let histories = || -> Vec<(i64, String)> {
+        (0..2)
+            .flat_map(|d| {
+                postgres::Client::connect(&a.urls[d], postgres::NoTls)
+                    .unwrap()
+                    .query(
+                        "SELECT DISTINCT partition FROM lake_row WHERE row_key = 'k1'",
+                        &[],
+                    )
+                    .unwrap()
+                    .iter()
+                    .map(|row| (d as i64, row.get(0)))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let before = histories();
+    let silence = unread(&a.urls[0], "lake_alias");
+    let refused = member.record(&a.dataset, restated(), 3_000).map(drop);
+    drop(silence);
+    assert_eq!(histories(), before, "begun again: {refused:?}");
+    let refused = refused.expect_err("written where its anchor was not read");
+    assert!(matches!(refused, StoreError::Unavailable(_)), "{refused:?}");
+    assert!(
+        refused
+            .on_the_bus()
+            .starts_with("[refusal-status unavailable]"),
+        "not to be sent again"
+    );
+    member
+        .record(&a.dataset, restated(), 3_000)
+        .expect("recorded once it is read");
+    assert_eq!(histories(), before);
+}

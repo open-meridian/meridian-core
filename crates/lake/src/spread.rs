@@ -252,8 +252,9 @@ impl Spread {
     /// The database each of `rows` of `dataset` is written in: its range's
     /// head's, for a range this member's group writes; this member's own
     /// for another group's, which its store hands on. One for every row
-    /// where the dataset's ranges are in one database.
-    fn write_dbs(&self, dataset: &str, rows: &[Observation]) -> Vec<u32> {
+    /// where the dataset's ranges are in one database. Refused where its
+    /// rows' ranges are not read ([`crate::service::ranges_of_rows`]).
+    fn write_dbs(&self, dataset: &str, rows: &[Observation]) -> Result<Vec<u32>> {
         let mine = self.groups.mine();
         let own = meridian_changes::databases::of_group(mine, self.count());
         let leaves = crate::range::leaves(&self.groups.ranges_of(dataset));
@@ -278,12 +279,14 @@ impl Spread {
             .collect();
         let distinct: std::collections::BTreeSet<u32> = dbs.values().copied().collect();
         if distinct.len() <= 1 {
-            return vec![distinct.first().copied().unwrap_or(own); rows.len()];
+            return Ok(vec![distinct.first().copied().unwrap_or(own); rows.len()]);
         }
-        crate::service::ranges_of_rows(self.groups, self, dataset, rows)
-            .into_iter()
-            .map(|range| dbs.get(&range).copied().unwrap_or(own))
-            .collect()
+        Ok(
+            crate::service::ranges_of_rows(self.groups, self, dataset, rows)?
+                .into_iter()
+                .map(|range| dbs.get(&range).copied().unwrap_or(own))
+                .collect(),
+        )
     }
 
     /// `parts` of `dataset` written where each row's range's head is, by
@@ -317,7 +320,13 @@ impl Spread {
             }
             let mut by_db: BTreeMap<u32, Vec<(usize, Vec<Observation>)>> = BTreeMap::new();
             for (at, rows) in pending.drain(..) {
-                let dbs = self.write_dbs(dataset, &rows);
+                let dbs = match self.write_dbs(dataset, &rows) {
+                    Ok(dbs) => dbs,
+                    Err(failed) => {
+                        answers[at] = Some(Err(failed));
+                        continue;
+                    }
+                };
                 let mut split: BTreeMap<u32, Vec<Observation>> = BTreeMap::new();
                 for (row, d) in rows.into_iter().zip(dbs) {
                     split.entry(d).or_default().push(row);
@@ -1137,7 +1146,7 @@ impl Store for Spread {
         let mut here_shards = Vec::new();
         for (at, (dataset, rows)) in std::mem::take(&mut batch.parts).into_iter().enumerate() {
             let shard = shard_at(&shards, at).cloned();
-            if self.write_dbs(&dataset, &rows).iter().all(|d| *d == own) {
+            if self.write_dbs(&dataset, &rows)?.iter().all(|d| *d == own) {
                 places.push(at);
                 here.push((dataset, rows));
                 here_shards.push(shard);

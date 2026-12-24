@@ -216,39 +216,44 @@ pub fn owner_of_write(
 /// subject, except for a key restated under the record that replaced its
 /// first version's subject: its anchor is read from `store`, in one look
 /// for the batch, and only where the dataset's open ranges span groups.
+/// Refused where [`ranges_of_rows`] is.
 pub fn owners_of_rows(
     groups: meridian_changes::groups::Groups,
     store: &dyn Store,
     dataset: &str,
     rows: &[Observation],
-) -> Vec<u32> {
+) -> crate::store::Result<Vec<u32>> {
     if let Some(group) = whole_owner(groups, dataset) {
-        return vec![group; rows.len()];
+        return Ok(vec![group; rows.len()]);
     }
-    ranges_of_rows(groups, store, dataset, rows)
+    Ok(ranges_of_rows(groups, store, dataset, rows)?
         .iter()
         .map(|range| groups.owner_by(range, dataset))
-        .collect()
+        .collect())
 }
 
 /// The open range each of `rows` of `dataset` goes to, as this member last
 /// read its ranges (step 3d; ruling 2 of 2026-11-14): its key's anchor's --
 /// its subject's hash, or, for a subject an alias stays as, the anchor its
 /// key was first recorded under -- the dataset itself where it has none.
+///
+/// The aliases or the anchors unread, the rows' ranges are not known, and
+/// the write is refused, UNAVAILABLE, to be asked again: never taken for no
+/// alias or no anchor (M2 section 5 rule 8; the ruling of 2026-12-23). By
+/// its new subject alone a restated row's own group passed it over, and one
+/// group writing both ranges began it again in the wrong one.
 pub fn ranges_of_rows(
     groups: meridian_changes::groups::Groups,
     store: &dyn Store,
     dataset: &str,
     rows: &[Observation],
-) -> Vec<String> {
+) -> crate::store::Result<Vec<String>> {
     let open = crate::range::leaves(&groups.ranges_of(dataset));
     if open.is_empty() {
-        return vec![dataset.to_string(); rows.len()];
+        return Ok(vec![dataset.to_string(); rows.len()]);
     }
-    let stays: BTreeSet<String> = store
-        .aliases()
-        .map(|aliases| aliases.into_values().collect())
-        .unwrap_or_default();
+    let unread = |failed| crate::store::StoreError::range_unread(dataset, &failed);
+    let stays: BTreeSet<String> = store.aliases().map_err(unread)?.into_values().collect();
     let probe: Vec<(i16, String)> = rows
         .iter()
         .filter(|row| stays.contains(row.subject()))
@@ -257,12 +262,10 @@ pub fn ranges_of_rows(
     let anchors = if probe.is_empty() {
         BTreeMap::new()
     } else {
-        store.anchors(dataset, &probe).unwrap_or_else(|failed| {
-            tracing::warn!(dataset, %failed, "the restated keys' anchors were not read");
-            BTreeMap::new()
-        })
+        store.anchors(dataset, &probe).map_err(unread)?
     };
-    rows.iter()
+    Ok(rows
+        .iter()
         .map(|row| {
             let anchor = anchors
                 .get(&(row.data_type().code(), row.meta().row_key.clone()))
@@ -272,7 +275,7 @@ pub fn ranges_of_rows(
                 .find(|(range, _)| range.holds(anchor))
                 .map_or_else(|| dataset.to_string(), |(range, _)| range.partition.clone())
         })
-        .collect()
+        .collect())
 }
 
 /// The group owning every open range of `dataset`, as this member last read
@@ -2407,7 +2410,8 @@ impl Lake {
         for (dataset, rows) in by_dataset {
             // Each row by its range's group (ruling 2 of 2026-11-14): a
             // dataset split across groups is split by them.
-            let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows);
+            let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows)
+                .map_err(crate::store::StoreError::on_the_bus)?;
             let mut split: BTreeMap<u32, Vec<Observation>> = BTreeMap::new();
             for (row, group) in rows.into_iter().zip(owners) {
                 split.entry(group).or_default().push(row);
@@ -2493,7 +2497,8 @@ impl Lake {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 let mut again: BTreeMap<u32, Parts> = BTreeMap::new();
                 for (dataset, rows) in parts {
-                    let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows);
+                    let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows)
+                        .map_err(crate::store::StoreError::on_the_bus)?;
                     let mut split: BTreeMap<u32, Vec<Observation>> = BTreeMap::new();
                     for (row, owner) in rows.into_iter().zip(owners) {
                         split.entry(owner).or_default().push(row);
@@ -3034,9 +3039,11 @@ impl Lake {
                 // A dataset whose ranges span groups (step 3d; spec 6.1,
                 // ruling 2 of 2026-11-14): every group's consumer sees the
                 // whole write and commits its own ranges' rows alone; the
-                // rest are their owners' consumers' to commit.
+                // rest are their owners' consumers' to commit. Unread, whose
+                // they are is not known: the batch is refused whole and
+                // taken again, its place not moved.
                 let rows = if self.groups.several() {
-                    let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows);
+                    let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows)?;
                     let mine: Vec<Observation> = rows
                         .into_iter()
                         .zip(owners)
