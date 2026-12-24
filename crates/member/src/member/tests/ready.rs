@@ -228,3 +228,36 @@ async fn a_read_back_whose_reads_hang_leaves_the_loop_for_an_ask_after_one_read(
     assert!(ready(), "and its lag turns no standby not ready meanwhile");
     following.abort();
 }
+
+/// The review's F6, its words: a standby that leaves a free Lease to a
+/// member at the ownership record's writer-group count stays ready (the
+/// register's line in `asked.rs`), and its log does not say it could take
+/// the Lease.
+#[test]
+fn a_deferring_standbys_log_does_not_say_it_could_take_the_lease() {
+    use super::super::asked::{READY, READY_DEFERRING};
+    let logged = Warned::default();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    tracing::dispatcher::with_default(&dispatch, || {
+        let seen = Asked::default();
+        let now = meridian_bus::Refusals::default();
+        seen.asked(now, now, true);
+        assert!(seen.tail_held(now, now));
+        seen.defers(true);
+        assert!(seen.ready(true, false), "ready, as registered");
+        assert_eq!(logged.count(READY), 0, "it could not: its look defers");
+        assert_eq!(logged.count(READY_DEFERRING), 1);
+        seen.defers(false);
+        assert!(seen.ready(true, false));
+        assert_eq!(logged.count(READY), 1, "its look defers no longer");
+    });
+}

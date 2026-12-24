@@ -100,6 +100,10 @@ pub(crate) const NOT_ASKING: &str =
 /// (`connection`): what reads a pod's log holds a standby not ready to one
 /// of these.
 pub(crate) const READY: &str = "a standby: ready, it could take the lease";
+/// What it says instead while it leaves a free Lease to a member at the
+/// ownership record's writer-group count ([`Asked::defers`]).
+pub(crate) const READY_DEFERRING: &str =
+    "a standby: ready, leaving a free lease to a member at the record's writer-group count";
 pub(crate) const NOT_READY_REFUSED: &str =
     "a standby: not ready, the broker refused its ask on this connection";
 pub(crate) const NOT_READY_NOT_ASKED: &str =
@@ -121,6 +125,8 @@ struct Said {
     refused: super::refused::RefusedSince,
     /// The connection the broker held its change log's tail on.
     tail: Option<u64>,
+    /// Whether its look defers to a member at the record's count.
+    defers: bool,
 }
 
 impl Asked {
@@ -203,6 +209,14 @@ impl Asked {
         one
     }
 
+    /// Its look defers, or no longer does, to a member at the ownership
+    /// record's writer-group count (`standing.rs`): it leaves a free Lease
+    /// alone, and its log does not say it could take it.
+    // INTERIM(v33): a standby whose writer-group count is not the ownership record's leaves a free Lease alone and stays ready, so "ready exactly when it could take the seat" does not hold for it; not ready, a roll that changes the count may never remove the members at the record's count (not traced); its log says which (the review of ebbdb1e5..c2c7e322, F6)
+    pub(crate) fn defers(&self, defers: bool) {
+        self.said().defers = defers;
+    }
+
     /// Whether the broker held the tail on the connection it has now.
     pub(crate) fn tail_is_held(&self) -> bool {
         let now = self.refusals();
@@ -275,6 +289,8 @@ impl Asked {
     /// `within` whether its lag is under its bound. A standby is ready
     /// where it could take the Lease ([`Self::not_taking`]); a `reader` by
     /// its lag alone.
+    // INTERIM(v33): a node lost with a store's writer and its standby's broker server on it has never been run: the standby takes the Lease only once its connection is made again and an ask taken there, by reading about 2 s more beside a lapse of 6 s; no 10 s is claimed for the node class before the case runs (DL 2026-12-23, "PR 254's last points", 1)
+    // INTERIM(v33): neither `meridian status` nor `doctor` names a store whose Lease is free because no member has a connection to the broker ("no writer: no member has a connection to the broker"); the member's log and its readiness reason say it, until the CLI's next release
     // INTERIM(v33): a standby beside a live writer of its own release that has stopped answering reads ready, its lag reported and not judged; a roll then replaces the frozen writer (DL 2026-12-23, third round)
     pub(crate) fn ready(&self, within: bool, reader: bool) -> bool {
         if reader {
@@ -287,10 +303,11 @@ impl Asked {
             Some(NotTaking::Refused) => NOT_READY_REFUSED,
             Some(NotTaking::NotAskedYet) => NOT_READY_NOT_ASKED,
             Some(NotTaking::TailNotHeld) => NOT_READY_TAIL,
+            None if self.said().defers => READY_DEFERRING,
             None => READY,
         };
         let mut said = self.said();
-        said.ready = why == READY;
+        said.ready = why == READY || why == READY_DEFERRING;
         if said.logged != Some((why, connection)) {
             said.logged = Some((why, connection));
             if why == NOT_READY_REFUSED {

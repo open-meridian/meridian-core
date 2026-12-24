@@ -273,8 +273,13 @@ async fn a_writer_refused_at_one_server_and_held_at_the_next_keeps_its_lease() {
 /// The release itself at a real broker: a writer every server refuses its
 /// change log's subscription makes its connection again after one lease
 /// duration, is refused there too as the subscription settles, and gives
-/// its Lease up, once, saying why. How long that took from the refusal is
-/// printed: the design's "about 7 to 8 s" at a 6 s lease.
+/// its Lease up, once, saying why. How long that took is asserted: the
+/// design's "about 7 to 8 s" at a 6 s lease -- refused for one lease
+/// duration, then its connection made again and the subscription settled
+/// there, a second each at the most -- and the second after it begins in
+/// which its first refusal is said: 9 s, and never under a lease duration
+/// (the review of ebbdb1e5..c2c7e322, F10: 18 s passed, the figure only
+/// printed).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs the test broker's three-server cluster: make test-broker runs it"]
 async fn a_writer_every_server_refuses_gives_its_lease_up_once() {
@@ -293,9 +298,9 @@ async fn a_writer_every_server_refuses_gives_its_lease_up_once() {
         "its Lease is given up"
     );
     assert!(
-        took < 2 * LEASE + 6 * SECOND,
-        "released {took:?} after the refusal: past a lease duration, the wait for its connection \
-         and the subscription settling"
+        took >= LEASE && took <= LEASE + 3 * SECOND,
+        "released {took:?} after it began: a lease duration, then at most a second each for its \
+         first refusal, its connection made again and the subscription settling there"
     );
     println!(
         "refused at {REFUSES} and at {server}: its lease released {took:?} after it began, on \

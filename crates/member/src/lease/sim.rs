@@ -367,8 +367,24 @@ fn a_run_is_the_same_run_for_the_same_seed() {
 //   one lease duration makes its connection again; refused there too it
 //   releases its Lease and comes back as a standby; taken, it goes on.
 //
-// Not modelled: the second an ask takes (a member here knows at once what
-// its server does), and a connection on which nothing has been asked yet.
+// What the model leaves out, each a way the member's code differs from it
+// (the review of ebbdb1e5..c2c7e322, F9):
+// - the second an ask takes, and a connection on which nothing has been
+//   asked yet: a member here knows at once what its server does, where the
+//   code waits up to 6 s for the connection made and then for the
+//   subscription to settle on it;
+// - one yes or no for two grants: a server here takes or refuses both the
+//   ask's publish and the change log's subscription. In the code an ask
+//   taken and a subscription refused would repeat: take, step down, take;
+// - every failure but a refusal: no broker down, no connection lost, no
+//   API call failed at the release, no link cut in this election. A broker
+//   down for every member with the writer gone is shown by no model;
+// - a member's name: it keeps one after a release. In the code the process
+//   that comes back has another, so a Lease whose release failed must
+//   lapse or be found its own (standing.rs);
+// - where a connection made again lands: here always on another server.
+//   The real client may land where it left, so a writer one server of
+//   three refuses can step down though two would take it.
 
 /// What a run of the model saw.
 #[derive(Debug, Default, Clone, PartialEq)]

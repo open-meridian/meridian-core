@@ -102,6 +102,7 @@ impl Refused {
     /// A server refused a publish to `subject`, where it named one: counted
     /// on the connection now. Whether it is the first of that subject said
     /// on this connection, which is when our own line says it.
+    // INTERIM(v33): a refusal the client library drops from its queue of 128 events is not counted, so a writer whose `read-changes` refusal was dropped keeps its Lease refused; not reached while a writer serves each topic's `any` form only (about 77 requests at the most); ends before owner forms are served, by asking the broker of that one subscription or reading a full queue as no verdict
     pub(super) fn published(&self, subject: Option<String>) -> bool {
         let now = self.connection();
         let mut counted = self.counted();

@@ -72,11 +72,8 @@ async fn an_ask_the_server_refuses_is_counted_on_that_connection_and_not_after_a
     );
     let said = ask().await;
     assert!(
-        matches!(
-            said,
-            Err(BusError::NoHandler(_)) | Err(BusError::Timeout { .. })
-        ),
-        "taken by this server, and served by nobody: {said:?}"
+        matches!(said, Err(BusError::NoHandler(_))),
+        "taken by this server, and served by nobody, which the broker says at once: {said:?}"
     );
     assert_eq!(
         member.refused(&topic).publishes,

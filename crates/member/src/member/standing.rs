@@ -175,6 +175,9 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
             another_count = matches!(found, Ok(Ok(Ok(true))));
         }
         let deferring = newer_seen.is_some_and(|at| at.elapsed() < duration);
+        if let Some(seen) = seen {
+            seen.defers(deferring);
+        }
         if !deferring {
             free_since = None;
         } else {
@@ -214,13 +217,14 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         }
         // The gate (M2 4.1.2; `asked.rs`): a standby whose ask the broker
         // refused on its present connection, that has asked nothing on it
-        // yet, or that has no connection now, watches the Lease and takes
-        // nothing. One that names this member already, by a take whose
+        // yet, whose tail the broker does not hold there, or that has no
+        // connection now, watches the Lease and takes nothing. One that names this member already, by a take whose
         // answer was lost, is released where the member is refused -- no
         // seat is held on a connection that refuses its change log -- and
         // looked at as its own otherwise: no refusal is shown, and a seat
         // does not move for a connection lost or just made (M5 7.2).
-        // INTERIM(v33): a Lease that names a member on a connection where nothing is asked yet, or with none, is kept as its own with no ask taken first; safe because the take that named it passed this gate, and a writer the broker refuses there gives the Lease up within a lease duration and its reconnect (refused.rs)
+        // INTERIM(v33): a Lease that names a member on a connection where nothing is asked yet, the tail is not held yet, or with none, is kept as its own with no ask taken first; safe because the take that named it passed this gate, and a writer the broker refuses there gives the Lease up within a lease duration and its reconnect (refused.rs)
+        // INTERIM(v33): a writer whose release failed at its step-down comes back named by its own unlapsed Lease and keeps it, though refused since the take that named it: it gives the Lease up within a lease duration and its reconnect (refused.rs), one more cycle of about 7 to 8 s for each failed release, until a release succeeds or the Lease lapses in its restart
         if let Some(why) = seen.and_then(Asked::not_taking) {
             let watched = elector.watch(Instant::now()).await;
             let mine = matches!(&watched, Ok(Some(holder)) if *holder == elector.settings().holder);
