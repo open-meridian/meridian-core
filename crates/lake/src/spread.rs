@@ -1214,6 +1214,7 @@ impl Store for Spread {
                 // Refused there: the batch refused whole before its position
                 // commits, and taken again, as this member's own database
                 // refuses it (step 3d; M2 section 5 rule 8).
+                // INTERIM(v32): a row recorded in one database, its batch then refused for another, is found unchanged when the batch is taken again and is not published live a second time, so where the first take stopped before publishing it, live readers hear it only by catching up; until a row found recorded and never published is published as its write is taken again
                 if let Some(refused) = crate::postgres::write_ahead_refusal(done.as_ref().err()) {
                     return Err(refused);
                 }
