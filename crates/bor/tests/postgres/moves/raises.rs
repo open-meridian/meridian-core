@@ -28,6 +28,11 @@ struct Serving {
 }
 
 fn serving(tag: &str, component: &'static str) -> Serving {
+    serving_by(tag, component, str::to_string)
+}
+
+/// The same, its store reaching the database at the URL `by` answers for it.
+fn serving_by(tag: &str, component: &'static str, by: impl FnOnce(&str) -> String) -> Serving {
     let (url, stores, record) = seated_book(tag);
     let moved = group_zeros(&record, 0);
     let account = placed_in(stores[0].as_ref(), &moved, 8);
@@ -39,7 +44,7 @@ fn serving(tag: &str, component: &'static str) -> Serving {
     let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
     assignment::seed(&mut client, &item(&held), 1, 0, 1).unwrap();
     let store = Arc::new(
-        PostgresStore::connect(&url, 4)
+        PostgresStore::connect(&by(&url), 4)
             .unwrap()
             .with_groups(Groups::new(1, 2).unwrap())
             .with_partitions(8)

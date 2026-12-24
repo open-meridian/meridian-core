@@ -175,6 +175,38 @@ fn a_take_raised_again_waits_for_the_look_at_its_database() {
     assert_eq!(is as u64, store.epoch(), "the look's take, raised last");
 }
 
+/// The seat taken again through the record from here on, each take counted.
+fn counted_retakes(component: &'static str, record: &Scratch) -> Arc<std::sync::atomic::AtomicU64> {
+    let takes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (counted, record) = (Arc::clone(&takes), record.to_string());
+    meridian_changes::seat::retake_through(
+        component,
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let by = take_of(&record, 1, "bor-1");
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        }),
+    );
+    takes
+}
+
+/// The epoch of each take raised in `url` above `was`, once for each time.
+fn raised_above(url: &str, was: u64) -> Vec<u64> {
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query(
+            "SELECT epoch FROM book_writer_took_over WHERE epoch > $1 ORDER BY epoch",
+            &[&(was as i64)],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<_, i64>(0) as u64)
+        .collect()
+}
+
 /// Every raise's commit in `url` lost with its answer from here on, until
 /// `answered`: the session ended as it commits.
 fn answers_lost(url: &str) -> postgres::Client {
@@ -205,21 +237,10 @@ fn answered(admin: &mut postgres::Client) {
 fn a_raise_whose_answer_was_lost_is_not_raised_on_another_identity() {
     let component = "bor-raise-test-lost";
     let s = serving("bor_raise_lost", component);
-    let (store, url, record) = (&s.store, s.url.to_string(), s.record.to_string());
-    let was = store.epoch() as i64;
-    let lost = take_of(&record, 1, "bor-1");
-    let takes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    meridian_changes::seat::retake_through(component, {
-        let takes = Arc::clone(&takes);
-        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
-            takes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let by = take_of(&record, 1, "bor-1");
-            Ok(meridian_changes::seat::Taken {
-                token: by.token.expect("a token"),
-                items: by.items,
-            })
-        })
-    });
+    let (store, url, record) = (&s.store, s.url.to_string(), &s.record);
+    let was = store.epoch();
+    let lost = take_of(record, 1, "bor-1");
+    let takes = counted_retakes(component, record);
     let mut admin = answers_lost(&url);
     store.take_over(&lost).expect_err("its answer lost");
     store.known_by("another/00000001");
@@ -241,16 +262,11 @@ fn a_raise_whose_answer_was_lost_is_not_raised_on_another_identity() {
         "nor the look's"
     );
     assert_eq!(store.epoch(), lost.token.unwrap().epoch + 2);
-    let raised: Vec<i64> = admin
-        .query(
-            "SELECT epoch FROM book_writer_took_over WHERE epoch > $1",
-            &[&was],
-        )
-        .unwrap()
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    assert_eq!(raised, [store.epoch() as i64], "the last take alone");
+    assert_eq!(
+        raised_above(&url, was),
+        [store.epoch()],
+        "the last take alone"
+    );
 }
 
 /// The same with the identity unchanged: the take is raised, or found
@@ -259,20 +275,9 @@ fn a_raise_whose_answer_was_lost_is_not_raised_on_another_identity() {
 fn a_raise_whose_answer_was_lost_is_made_again_on_the_same_identity() {
     let component = "bor-raise-test-lost-same";
     let s = serving("bor_raise_lost_same", component);
-    let (store, url, record) = (&s.store, s.url.to_string(), s.record.to_string());
-    let lost = take_of(&record, 1, "bor-1");
-    let takes = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    meridian_changes::seat::retake_through(component, {
-        let takes = Arc::clone(&takes);
-        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
-            takes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let by = take_of(&record, 1, "bor-1");
-            Ok(meridian_changes::seat::Taken {
-                token: by.token.expect("a token"),
-                items: by.items,
-            })
-        })
-    });
+    let (store, url, record) = (&s.store, s.url.to_string(), &s.record);
+    let lost = take_of(record, 1, "bor-1");
+    let takes = counted_retakes(component, record);
     let mut admin = answers_lost(&url);
     store.take_over(&lost).expect_err("its answer lost");
     answered(&mut admin);
@@ -284,4 +289,93 @@ fn a_raise_whose_answer_was_lost_is_made_again_on_the_same_identity() {
         "nothing taken again"
     );
     assert_eq!(store.epoch(), lost.token.unwrap().epoch);
+}
+
+/// A raise of a later take that landed, its answer never heard: its commit
+/// stands, and the session was cut before the store learnt so.
+struct Unheard {
+    made: Serving,
+    url: String,
+    was: u64,
+    lost: u64,
+    takes: Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn unheard(tag: &str, component: &'static str) -> Unheard {
+    let mut way = None;
+    let made = serving_by(tag, component, |url| {
+        way.insert(meridian_changes::unheard::Way::to(url))
+            .url()
+            .to_string()
+    });
+    let way = way.expect("the store's way there");
+    let (store, url, record) = (&made.store, made.url.to_string(), &made.record);
+    let was = store.epoch();
+    let by = take_of(record, 1, "bor-1");
+    let lost = by.token.unwrap().epoch;
+    let takes = counted_retakes(component, record);
+    way.lose_once(
+        &url,
+        &format!("SELECT EXISTS (SELECT 1 FROM book_writer_took_over WHERE epoch = {lost})"),
+    );
+    store.take_over(&by).expect_err("its answer is not heard");
+    assert!(way.lost(), "the raise's own answer");
+    assert_eq!(raised_above(&url, was), [lost], "and it stands");
+    Unheard {
+        made,
+        url,
+        was,
+        lost,
+        takes,
+    }
+}
+
+/// M2 4.6: a raise that landed, its answer lost, and the database the same:
+/// found raised already, so not raised or taken again.
+#[test]
+fn a_raise_that_landed_unheard_is_found_made_on_the_same_identity() {
+    let u = unheard("bor_raise_unheard_same", "bor-raise-test-unheard-same");
+    let (store, own) = (&u.made.store, &u.made.own);
+    store.follow_timeline().expect("looked at");
+    act_once(store.as_ref(), own).expect("found raised, and written");
+    assert_eq!(
+        u.takes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing taken again"
+    );
+    assert_eq!(store.epoch(), u.lost);
+    assert_eq!(raised_above(&u.url, u.was), [u.lost], "raised once");
+}
+
+/// The same with the database failed over since, to one that holds the
+/// raise: its row keeps the identity it was raised on. The seat is taken
+/// again, once, and the take whose answer was lost is not raised here too.
+#[test]
+fn a_raise_that_landed_unheard_is_taken_again_on_another_identity() {
+    let u = unheard("bor_raise_unheard_other", "bor-raise-test-unheard-other");
+    let (store, own) = (&u.made.store, &u.made.own);
+    store.known_by("another/00000001");
+    let kept = postgres::Client::connect(&u.url, postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE book_writer_group SET database_identity = 'another/00000001'
+              WHERE writer_group = 1 AND epoch = $1",
+            &[&(u.lost as i64)],
+        )
+        .unwrap();
+    assert_eq!(kept, 1, "the group's row at the take raised");
+    let looked = store.follow_timeline();
+    assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
+    act_once(store.as_ref(), own).expect("taken again, raised, and written");
+    assert_eq!(
+        u.takes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "taken again once"
+    );
+    assert_eq!(store.epoch(), u.lost + 1);
+    assert_eq!(
+        raised_above(&u.url, u.was),
+        [u.lost, u.lost + 1],
+        "each take raised once"
+    );
 }

@@ -57,9 +57,18 @@ fn serving(
     tag: &str,
     component: &'static str,
 ) -> (Across, Scratch, String, Arc<PostgresStore>, String) {
+    serving_by(tag, component, str::to_string)
+}
+
+/// The same, its store reaching the database at the URL `by` answers for it.
+fn serving_by(
+    tag: &str,
+    component: &'static str,
+    by: impl FnOnce(&str) -> String,
+) -> (Across, Scratch, String, Arc<PostgresStore>, String) {
     let (a, record, partition, _) = moved_across_then(tag, |_, _, _| {});
     let store = Arc::new(
-        PostgresStore::connect(&a.urls[1], 4)
+        PostgresStore::connect(&by(&a.urls[1]), 4)
             .unwrap()
             .with_groups(Groups::new(1, 2).unwrap())
             .with_databases(2)

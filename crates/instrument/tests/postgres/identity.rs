@@ -55,11 +55,15 @@ fn write(store: &PostgresStore) -> Result<(), StoreError> {
 /// settled its look.
 fn seated() -> (Scratch, PostgresStore, postgres::Client) {
     let (url, store) = super::change_log::isolated();
-    assert_eq!(store.take_over(&handed(41)).unwrap(), 41);
-    write(&store).unwrap();
-    store.follow_timeline().unwrap();
-    let admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let admin = settled(&url, &store);
     (url, store, admin)
+}
+
+fn settled(url: &str, store: &PostgresStore) -> postgres::Client {
+    assert_eq!(store.take_over(&handed(41)).unwrap(), 41);
+    write(store).unwrap();
+    store.follow_timeline().unwrap();
+    postgres::Client::connect(url, postgres::NoTls).unwrap()
 }
 
 fn row_keeps_another(admin: &mut postgres::Client) {
@@ -192,4 +196,66 @@ fn a_raise_whose_answer_was_lost_is_made_again_on_the_same_identity() {
     write(&store).expect("raised, and written");
     assert_eq!(taken.load(Ordering::SeqCst), 0, "nothing taken again");
     assert_eq!(store.head_epoch().unwrap(), 50);
+}
+
+/// The epoch of each take raised above the first, once for each time.
+fn raised(admin: &mut postgres::Client) -> Vec<i64> {
+    admin
+        .query(
+            "SELECT epoch FROM instrument_writer_took_over WHERE epoch > 41 ORDER BY epoch",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect()
+}
+
+/// A store as [`seated`]'s whose raise at 50 landed, its answer never heard:
+/// its commit stands, and the session was cut before the store learnt so.
+fn unheard() -> (Scratch, PostgresStore, postgres::Client) {
+    let (url, _) = super::change_log::isolated();
+    let way = meridian_changes::unheard::Way::to(&url);
+    let store = PostgresStore::connect(way.url(), 2).unwrap();
+    let mut admin = settled(&url, &store);
+    way.lose_once(
+        &url,
+        "SELECT EXISTS (SELECT 1 FROM instrument_writer_took_over WHERE epoch = 50)",
+    );
+    store
+        .take_over(&handed(50))
+        .expect_err("its answer is not heard");
+    assert!(way.lost(), "the raise's own answer");
+    assert_eq!(raised(&mut admin), [50], "and it stands");
+    (url, store, admin)
+}
+
+/// M2 4.6: a raise that landed, its answer lost, and the database the same:
+/// found raised already, so not raised or taken again.
+#[test]
+fn a_raise_that_landed_unheard_is_found_made_on_the_same_identity() {
+    let (_url, store, mut admin) = unheard();
+    let taken = retakes(60);
+    store.follow_timeline().expect("looked at");
+    write(&store).expect("found raised, and written");
+    assert_eq!(taken.load(Ordering::SeqCst), 0, "nothing taken again");
+    assert_eq!(store.head_epoch().unwrap(), 50);
+    assert_eq!(raised(&mut admin), [50], "raised once");
+}
+
+/// The same with the database failed over since, to one that holds the
+/// raise: its row keeps the identity it was raised on. The seat is taken
+/// again, once, and the take whose answer was lost is not raised here too.
+#[test]
+fn a_raise_that_landed_unheard_is_taken_again_on_another_identity() {
+    let (_url, store, mut admin) = unheard();
+    let taken = retakes(60);
+    store.known_by(ANOTHER);
+    row_keeps_another(&mut admin);
+    let looked = store.follow_timeline();
+    assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
+    write(&store).expect("taken again, raised, and written");
+    assert_eq!(taken.load(Ordering::SeqCst), 1, "taken again once");
+    assert_eq!(store.head_epoch().unwrap(), 60);
+    assert_eq!(raised(&mut admin), [50, 60], "each take raised once");
 }

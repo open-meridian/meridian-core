@@ -61,6 +61,8 @@ pub mod timeline;
 pub mod tls;
 pub mod token;
 pub mod transaction;
+#[cfg(feature = "scratch")]
+pub mod unheard;
 mod unserved;
 
 /// The most a page of changes holds, encoded (1056: 512 KiB pages).
