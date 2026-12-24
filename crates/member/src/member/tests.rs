@@ -5,6 +5,7 @@ use meridian_changes::{Change, ChangeLog, Page, ReadChangesReply, ReadError};
 use super::*;
 
 mod at_a_broker;
+mod ready;
 mod refused;
 mod standing;
 
@@ -1237,6 +1238,7 @@ async fn a_read_minded_for_a_gap_long_open_says_its_lag_once_a_tick() {
     minding(
         Some(Instant::now() - Duration::from_secs(120)),
         Duration::from_secs(5),
+        true,
         tokio::time::sleep(Duration::from_millis(1_500)),
     )
     .await;

@@ -49,10 +49,14 @@ use crate::{now_ns, var};
 
 mod asked;
 mod kept;
+mod minding;
 mod refused;
 mod standing;
 
 use asked::Asked;
+use minding::minding;
+#[cfg(test)]
+use minding::MINDED;
 use standing::StandingBy;
 
 /// The exit a member steps down with: its pod's restart brings it back as
@@ -2299,6 +2303,8 @@ async fn follow_as(
     seen: Option<Arc<Asked>>,
 ) {
     let tail_topic = meridian_changes::every_changes_topic(domain);
+    // A standby's lag is reported, never judged (`minding.rs`).
+    let judged = !(seen.is_some() && following.is_none());
     let mut tail = bus.subscribe_every(&tail_topic);
     // The tail's subscription held at the broker, once: what a standby its
     // writer has not answered is ready on.
@@ -2376,6 +2382,7 @@ async fn follow_as(
                     minding(
                         since,
                         bound,
+                        judged,
                         check.read_back(&mut unchecked, &mut at, &mut applied, &mut chains, &mut gaps),
                     )
                     .await;
@@ -2437,6 +2444,7 @@ async fn follow_as(
                         minding(
                             since,
                             bound,
+                            judged,
                             read_gap(
                                 &bus,
                                 domain,
@@ -2492,6 +2500,7 @@ async fn follow_as(
                             minding(
                                 since,
                                 bound,
+                                judged,
                                 check.read_back(&mut unchecked, &mut at, &mut applied, &mut chains, &mut gaps),
                             )
                             .await;
@@ -2536,6 +2545,7 @@ async fn follow_as(
                                 let reconciled = minding(
                                     since.or(Some(proved)),
                                     bound,
+                                    judged,
                                     reconcile(
                                         &bus,
                                         domain,
@@ -2596,6 +2606,7 @@ async fn follow_as(
                                 minding(
                                     since,
                                     bound,
+                                    judged,
                                     read_again(
                                         &bus,
                                         domain,
@@ -2748,44 +2759,6 @@ fn behind_since(
         .map(|(_, gap)| gap.since)
         .chain(also.into_iter().flatten())
         .min()
-}
-
-/// A read awaited within the follow loop, the member's readiness kept to its
-/// lag meanwhile: behind since `since`, it says it is unready once that
-/// passes its `bound`, and its lag each second after, not once the read ends
-/// -- a read timing out held the loop, and the member said it was ready, as
-/// the last tick left it, for seconds past its bound (review-c5i M2).
-async fn minding<T>(
-    since: Option<Instant>,
-    bound: Duration,
-    read: impl std::future::Future<Output = T>,
-) -> T {
-    let Some(since) = since else {
-        return read.await;
-    };
-    tokio::pin!(read);
-    let mut every = tokio::time::interval_at((since + bound).into(), ASK_EVERY);
-    // Once a tick from now, never every tick missed since the bound passed:
-    // a gap open long is read each second, and each tick missed was said at
-    // once, the readiness file written each time (review-c5m2 1).
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            done = &mut read => return done,
-            _ = every.tick() => {
-                #[cfg(test)]
-                MINDED.with(|minded| minded.set(minded.get() + 1));
-                said().set_lag_ms(since.elapsed().as_millis() as u64);
-                crate::mark_ready(false);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many times [`minding`] said its lag, on this thread (tests only).
-    static MINDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What a follower holds and is behind on, each partition's: where it
