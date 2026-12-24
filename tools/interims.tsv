@@ -66,7 +66,9 @@ v32	crates/lake/src/hot.rs	a deposed writer that none of M2 section 5 rule 5's s
 v32	crates/lake/src/hot/counts.rs	the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.
 v32	crates/lake/src/memory.rs	the lost stream's test's, gone with the stream on the
 v32	crates/lake/src/partition_moves.rs	a range, and in a narrower window a book partition, held for an open or a reopen that another mover made first can stay held until the next take; ended by a hold set from what the act answered
+v32	crates/lake/src/postgres.rs	a home that does not answer is read as holding no such range, so with several databases and no ownership record wired a write here could begin a second history of a range the home holds further on; a deployment's stores are always given the record, whose answer refuses it; ended by B2, where the record alone says where a range is
 v32	crates/lake/src/postgres.rs	a write to a head above or below its writer's token, and every write to a range held as short of its last move's close until its mover has copied it, though the ownership record was asked before the lock too, reads the record with the dataset's lock held, so the dataset's other writes wait too: up to 5 s to connect to each address and 5 s a statement, which the record's server enforces; a server process that stops answering on a host still up is waited for with no bound, there and by a write to a held range before it takes a lock, which its dataset's next writes in the same process wait behind; until the record's reads have a deadline of their own, and a held range is compared with the answer read before the lock
+v32	crates/lake/src/postgres.rs	a writer group that does not lead this database stamps its entries with the epoch it finds on the control head, the leader's from before its raise once the database has lost the log's end, so one sequence can then name two entries under one epoch; what reads that log past database 0 goes by kind and body, never by sequence or epoch; ended by a sentence in M2 2.2 or 4.6, that a later database's control log promises no token
 v32	crates/lake/src/postgres.rs	gone when v32's ownership record says where a range is
 v32	crates/lake/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/lake/src/postgres.rs	the lake's scrub reads lake_row whole and does not complete past a size; status
@@ -81,9 +83,11 @@ v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 
 v32	crates/lake/src/service.rs	removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/service.rs	removed by contract 31's row 24; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/service.rs	sent by the instance's own credential -- the owner
+v32	crates/lake/src/service.rs	the answer to a write of a dataset split into ranges reads every database's heads, so while any does not answer a write recorded is refused, UNAVAILABLE and saying so, and again each time it is sent, recorded once; until it is ruled what such an answer names of a range whose database is silent
 v32	crates/lake/src/service.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/spread.rs	a stop-gap for a view of the owners read on a timer;
 v32	crates/lake/src/spread.rs	closed-day re-checks and quality assessments go to the database of their dataset, not of the row's range, and a move copies neither, so a split child range moved to another database reads its rows with the old flag, until v32 item 2's stage 2 copies each to every database holding a range of its dataset, through `reconcile`
+v32	crates/lake/src/spread.rs	every database is asked where a range is written until it is settled, so while one does not answer a first look waits its statement's time, and a range neither the writer's take names here nor this writer placed is refused, UNAVAILABLE naming the database, a stream's batch holding it refused whole; a member that takes no seat waits so at each read by the look; ended by rows PR 1b, which asks the ownership record
 v32	crates/lake/src/spread.rs	gone with [`Self::follow_owners`], when v32's
 v32	crates/lake/src/tests/shards.rs	deleted with the reply-inbox check.
 v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path.
@@ -91,13 +95,14 @@ v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path
 v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/write_ahead.rs	
+v32	crates/lake/src/write_ahead.rs	a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent and the cluster check's pause of the lake green
 v32	crates/lake/src/write_ahead.rs	a write to a range this writer holds and does not serve is refused here each time it is taken, with every row written beside it to its dataset's other ranges, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
-v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts come back short); v32 item 3 deletes the hand-off.
-v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts not in within the hold); v32 item 3 deletes the hand-off.
-v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 where a split write's parts come back short; v32 item 3 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts come back short); v32's A2 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts not in within the hold); v32's A2 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 where a split write's parts come back short; v32's A2 deletes the hand-off.
 v32	crates/lake/src/write_ahead.rs	the ha write rate is bounded by maxBytes / maxAge, 447 KB/s at the defaults, until v32.2 takes the stream off the lake's write path.
 v32	crates/lake/src/write_ahead.rs	v32 takes the stream off the write path, and the lake no
 v32	crates/lake/src/write_ahead.rs	v32 takes the stream off the write path.

@@ -569,8 +569,21 @@ pub const GAP_REFETCH_NS: i64 = 10 * 60 * 1_000_000_000;
 #[derive(Default)]
 struct Said {
     reply: RecordObservationsReply,
-    datasets: BTreeSet<String>,
+    /// Each with where the commit of its rows left it
+    /// ([`crate::store::Recorded::left_at`]).
+    datasets: BTreeMap<String, Option<u64>>,
     subjects: Vec<String>,
+}
+
+impl Said {
+    /// `dataset` written, left at `at`: a part of it left at no one place,
+    /// a range's, leaves it at none.
+    fn wrote(&mut self, dataset: String, at: Option<u64>) {
+        self.datasets
+            .entry(dataset)
+            .and_modify(|held| *held = held.zip(at).map(|(held, at)| held.max(at)))
+            .or_insert(at);
+    }
 }
 
 /// The lake's change log, read from its store.
@@ -2537,7 +2550,16 @@ impl Lake {
                 if !config.licence(&dataset).kept {
                     self.hand_to_waiting(want_id, Heard::Served(rows));
                 }
-                said.datasets.insert(dataset);
+                // Named alone, it is whole, and left there by its owner.
+                let ranges: Vec<_> = (reply.watermark.iter())
+                    .flat_map(|watermark| watermark.partitions.iter())
+                    .filter(|at| crate::range::is_of(&at.partition, &dataset))
+                    .collect();
+                let at = match ranges[..] {
+                    [at] if at.partition == dataset && at.sequence > 0 => Some(at.sequence),
+                    _ => None,
+                };
+                said.wrote(dataset, at);
             }
             said.reply.recorded += reply.recorded;
             said.reply.restated += reply.restated;
@@ -2703,7 +2725,40 @@ impl Lake {
             self.trades_recorded
                 .fetch_add(trades, std::sync::atomic::Ordering::Relaxed);
         }
-        said.datasets.insert(dataset.to_string());
+        said.wrote(dataset.to_string(), done.left_at(dataset));
+    }
+
+    /// The place a batch's answer names of each dataset it wrote: where its
+    /// commit left it, with no database asked again, or, of one split into
+    /// ranges, every range's head as each database has it now -- a catch-up
+    /// reads each range after its own sequence, so one not named is heard
+    /// again from its split.
+    fn places(&self, written: &BTreeMap<String, Option<u64>>) -> Result<Watermark, String> {
+        let mut heads: BTreeMap<String, u64> = BTreeMap::new();
+        if written.values().any(Option::is_none) {
+            // INTERIM(v32): the answer to a write of a dataset split into ranges reads every database's heads, so while any does not answer a write recorded is refused, UNAVAILABLE and saying so, and again each time it is sent, recorded once; until it is ruled what such an answer names of a range whose database is silent
+            heads = self.store.heads().map_err(|failed| {
+                // Said here, not in the answer: the bus reads a cancelled
+                // query's words as a write refused for load.
+                tracing::warn!(%failed, "a recorded write's place was not read");
+                meridian_bus::refusal_with_status(
+                    RefusalStatus::Unavailable,
+                    &[],
+                    "this write is committed, but the place of every range of its dataset could \
+                     not be read: send it again, and a row recorded is counted, never recorded \
+                     twice",
+                )
+            })?;
+        }
+        let mut partitions = Vec::new();
+        for (dataset, left_at) in written {
+            let of = match left_at {
+                Some(at) => watermark(&[(dataset.clone(), *at)].into(), &[dataset.clone()].into()),
+                None => watermark(&heads, &[dataset.clone()].into()),
+            };
+            partitions.extend(of.partitions);
+        }
+        Ok(Watermark { partitions })
     }
 
     /// A batch answered once every part is published: its watermark, the
@@ -2720,8 +2775,7 @@ impl Lake {
             datasets,
             subjects,
         } = said;
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
-        reply.watermark = Some(watermark(&heads, &datasets));
+        reply.watermark = Some(self.places(&datasets)?);
         // What the `lake_record_to_delivery_ms` band reads: from the batch
         // sent to its rows published.
         let sent_at = envelope.meta.as_ref().map_or(0, |m| m.published_at_ns);
@@ -2841,17 +2895,17 @@ impl Lake {
         reply.recorded += others.recorded;
         reply.restated += others.restated;
         reply.unchanged += others.unchanged;
-        let mut datasets: BTreeSet<String> = reply
+        // Written by several groups, so in ranges: each read again.
+        let mut datasets: BTreeMap<String, Option<u64>> = reply
             .watermark
             .iter()
             .flat_map(|watermark| watermark.partitions.iter())
-            .map(|at| crate::range::dataset_of(&at.partition).to_string())
+            .map(|at| (crate::range::dataset_of(&at.partition).to_string(), None))
             .collect();
         if !dataset.is_empty() && reply.recorded + reply.restated + reply.unchanged > 0 {
-            datasets.insert(dataset.to_string());
+            datasets.insert(dataset.to_string(), None);
         }
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
-        reply.watermark = Some(watermark(&heads, &datasets));
+        reply.watermark = Some(self.places(&datasets)?);
         Ok(reply.encode_to_vec())
     }
 
@@ -3585,15 +3639,13 @@ impl Lake {
             .store
             .record(lake::EXECUTION_COST_DATASET, rows, self.clock.now_ns())
             .map_err(crate::store::StoreError::on_the_bus)?;
-        let heads = self.store.heads().map_err(|failed| failed.to_string())?;
+        let dataset = lake::EXECUTION_COST_DATASET;
+        let written = [(dataset.to_string(), done.left_at(dataset))].into();
         Ok(RecordObservationsReply {
             recorded: done.recorded,
             restated: done.restated,
             unchanged: done.unchanged,
-            watermark: Some(watermark(
-                &heads,
-                &[lake::EXECUTION_COST_DATASET.to_string()].into(),
-            )),
+            watermark: Some(self.places(&written)?),
             already_recorded: false,
         })
     }

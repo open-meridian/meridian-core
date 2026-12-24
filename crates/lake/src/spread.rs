@@ -420,10 +420,19 @@ impl Spread {
     /// the databases whose open row of it names its owner, the one furthest
     /// on, its owner's home where two stand level -- a move home switched
     /// -- or none has begun it. Once there, it is there until its owner
-    /// changes.
+    /// changes. A database that could not be asked settles nothing: a write
+    /// goes to the home, whose writer asks again and refuses
+    /// ([`PostgresStore`]'s same-group fence).
     pub fn of(&self, partition: &str) -> u32 {
+        self.look_for(partition).0
+    }
+
+    /// [`Self::of`], with why it is not known where no database that
+    /// answered holds `partition` written and one could not be asked: "no
+    /// answer" is never "no row" (M2 section 5 rule 8).
+    fn look_for(&self, partition: &str) -> (u32, Option<StoreError>) {
         if partition == meridian_changes::CONTROL {
-            return 0;
+            return (0, None);
         }
         let dataset = crate::range::dataset_of(partition);
         let owner = self.groups.owner_by(partition, dataset);
@@ -436,13 +445,22 @@ impl Spread {
                 .expect("settled poisoned")
                 .contains(&key)
         {
-            return home;
+            return (home, None);
         }
+        // INTERIM(v32): every database is asked where a range is written until it is settled, so while one does not answer a first look waits its statement's time, and a range neither the writer's take names here nor this writer placed is refused, UNAVAILABLE naming the database, a stream's batch holding it refused whole; a member that takes no seat waits so at each read by the look; ended by rows PR 1b, which asks the ownership record
         let count = self.groups.count();
         let mut best = (0u64, home);
+        let mut unread = None;
         for (d, store) in self.stores.iter().enumerate() {
-            let Ok(Some(tip)) = store.range_tip(partition) else {
-                continue;
+            let tip = match store.range_tip(partition) {
+                Ok(Some(tip)) => tip,
+                Ok(None) => continue,
+                Err(failed) => {
+                    unread = Some(crate::postgres::whereabouts_unread(
+                        partition, d as u32, &failed,
+                    ));
+                    continue;
+                }
             };
             // A row a move let go is where it let go, never where it is
             // written (the review's C3).
@@ -468,10 +486,15 @@ impl Spread {
         {
             best.1 = home;
         }
-        if best.1 == home {
+        // The ownership record's own answer places it as well as every
+        // database's.
+        if owner == self.groups.mine() && self.own().recorded_here(partition) {
+            unread = None;
+        }
+        if best.1 == home && unread.is_none() {
             self.settled.lock().expect("settled poisoned").insert(key);
         }
-        best.1
+        (best.1, unread.filter(|_| best.0 == 0))
     }
 
     /// The databases a read of `dataset` asks first: its owner's home and
@@ -669,8 +692,13 @@ impl Spread {
         answer
     }
 
-    fn holding(&self, partition: &str) -> &Arc<PostgresStore> {
-        self.database(self.of(partition))
+    /// The store a read of `partition` is answered from: refused where a
+    /// database that may hold it could not be asked, never answered empty.
+    fn holding(&self, partition: &str) -> Result<&Arc<PostgresStore>> {
+        match self.look_for(partition) {
+            (_, Some(unread)) => Err(unread),
+            (d, None) => Ok(self.database(d)),
+        }
     }
 
     /// Database 0's own writes: refused on a member whose group writes
@@ -1294,7 +1322,11 @@ impl Store for Spread {
     ) -> Result<Vec<Observation>> {
         let mut by: BTreeMap<u32, Vec<(String, u64, u32)>> = BTreeMap::new();
         for place in places {
-            by.entry(self.of(&place.0)).or_default().push(place.clone());
+            let (d, unread) = self.look_for(&place.0);
+            if let Some(unread) = unread {
+                return Err(unread);
+            }
+            by.entry(d).or_default().push(place.clone());
         }
         if by.len() <= 1 {
             let d = by.keys().next().copied().unwrap_or(0);
@@ -1356,7 +1388,7 @@ impl Store for Spread {
     }
 
     fn lowest_kept(&self, dataset: &str) -> Result<Option<u64>> {
-        self.holding(dataset).lowest_kept(dataset)
+        self.holding(dataset)?.lowest_kept(dataset)
     }
 
     fn set_priority(
@@ -1466,7 +1498,7 @@ impl Store for Spread {
     }
 
     fn dated_range(&self, dataset: &str) -> Result<Option<(String, String)>> {
-        self.holding(dataset).dated_range(dataset)
+        self.holding(dataset)?.dated_range(dataset)
     }
 
     fn dated_on(
@@ -1733,6 +1765,7 @@ impl Store for Spread {
         most_bytes: usize,
     ) -> std::result::Result<ReadChangesReply, ReadError> {
         self.holding(partition)
+            .map_err(|unread| ReadError::Unavailable(unread.to_string()))?
             .read_changes(partition, after, most_bytes)
     }
 }
