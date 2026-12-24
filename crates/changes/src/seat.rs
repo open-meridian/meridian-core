@@ -167,29 +167,45 @@ impl std::fmt::Display for NotTaken {
     }
 }
 
+const READ: &str = "the read of the seat (SELECT ownership_seat_now)";
+
 /// The seat now, read through its function: what a taker reads first.
 pub fn now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, String> {
-    const READ: &str = "the read of the seat (SELECT ownership_seat_now)";
+    read_now(client, seat).map_err(|failed| format!("{READ}: {}", said(&failed)))
+}
+
+/// [`now`] as a take first reads it: a login that may not call the read
+/// (SQLSTATE 42501) is told by its type, as one that may not call the take
+/// is ([`Take::NoRight`]) -- no other try settles it, and its member ends
+/// naming the login not made, where a read that failed is tried again.
+fn first_read(client: &mut postgres::Client, seat: &Seat) -> Result<Now, NotTaken> {
+    read_now(client, seat).map_err(|failed| {
+        let words = format!("{READ}: {}", said(&failed));
+        match failed.as_db_error() {
+            Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
+                NotTaken::NoRight(words)
+            }
+            _ => NotTaken::Failed(words),
+        }
+    })
+}
+
+fn read_now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, postgres::Error> {
     let group = i32::try_from(seat.writer_group).unwrap_or(i32::MAX);
-    let row = client
-        .query_one(
-            "SELECT holder, epoch, generation, writer_groups FROM ownership_seat_now($1, $2)",
-            &[&seat.store, &group],
-        )
-        .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
-    let read = || -> Result<Now, postgres::Error> {
-        let epoch: i64 = row.try_get(1)?;
-        let generation: i32 = row.try_get(2)?;
-        let writer_groups: Option<i32> = row.try_get(3)?;
-        Ok(Now {
-            holder: row.try_get(0)?,
-            // The columns' CHECKs hold them at 0 or more.
-            epoch: u64::try_from(epoch).unwrap_or_default(),
-            generation: u32::try_from(generation).unwrap_or_default(),
-            writer_groups: writer_groups.and_then(|count| u32::try_from(count).ok()),
-        })
-    };
-    read().map_err(|failed| format!("{READ}: {}", said(&failed)))
+    let row = client.query_one(
+        "SELECT holder, epoch, generation, writer_groups FROM ownership_seat_now($1, $2)",
+        &[&seat.store, &group],
+    )?;
+    let epoch: i64 = row.try_get(1)?;
+    let generation: i32 = row.try_get(2)?;
+    let writer_groups: Option<i32> = row.try_get(3)?;
+    Ok(Now {
+        holder: row.try_get(0)?,
+        // The columns' CHECKs hold them at 0 or more.
+        epoch: u64::try_from(epoch).unwrap_or_default(),
+        generation: u32::try_from(generation).unwrap_or_default(),
+        writer_groups: writer_groups.and_then(|count| u32::try_from(count).ok()),
+    })
 }
 
 /// Call the take for `holder`, from the seat as it was `read`, saying `why`.
@@ -440,7 +456,7 @@ fn taking_on(
     first: &mut Option<Now>,
 ) -> Result<Taken, NotTaken> {
     let mut client = open().map_err(NotTaken::Failed)?;
-    let read = now(&mut client, seat).map_err(NotTaken::Failed)?;
+    let read = first_read(&mut client, seat)?;
     if let Some(before) = first.as_ref() {
         if moved_to_another(&mut client, seat, &read, before, holder).map_err(NotTaken::Failed)? {
             return Err(NotTaken::AnotherTook(format!(

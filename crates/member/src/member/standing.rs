@@ -324,6 +324,11 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 newer_seen = Some(at);
             }
             answered = answered.after(found, at, duration);
+            // Its own count again, and nothing told of another: a look
+            // that failed defers no longer (the take-over's handover, (a)).
+            if found == Some(Count::Own) && answered.another.is_none() {
+                newer_seen = None;
+            }
             defers = answered.defers(at);
         }
         let no_count_yet = found == Some(Count::NoneYet);

@@ -909,13 +909,22 @@ async fn a_standby_last_told_another_count_takes_no_lease_on_a_look_that_fails()
 
 /// And for a member never told so, the lease duration runs from the
 /// record's last answer, not from when the Lease became free. A standby
-/// beside a free Lease whose looks at the record fail, but for one at 5 s
-/// that answers its own count: it takes the Lease a lease duration after
-/// that answer, and a look. Before, it took it at 6 s, the Lease free that
-/// long: one second after the record had answered.
+/// whose looks at the record fail, but for one at 5 s that answers its own
+/// count, its writer releasing the Lease half a second after that answer:
+/// it takes the Lease a lease duration after the answer, and a look.
+/// Before, it counted from when it saw the Lease free, a second later. (The
+/// Lease is held at the answer since the take-over's handover, (a): an own
+/// count answered beside a free Lease takes it at that look.)
 #[tokio::test(start_paused = true)]
 async fn a_look_that_fails_leaves_a_free_lease_a_lease_duration_from_the_records_last_answer() {
-    let (api, mut elector, _tell, mut told) = standing_by(Duration::ZERO);
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let mut elector = a_member(&api, "bor-b_1");
+    let (_tell, mut told) = tokio::sync::watch::channel(false);
     let looks = Arc::new(AtomicU64::new(0));
     let looked = Arc::clone(&looks);
     // A look a second: the sixth, at 5 s, answers.
@@ -928,8 +937,10 @@ async fn a_look_that_fails_leaves_a_free_lease_a_lease_duration_from_the_records
         tokio::spawn(
             async move { stand_by(&mut elector, SECOND, "bor", &mut told, Some(newer)).await },
         );
-    let early = tokio::time::timeout(5 * SECOND + LEASE - SECOND / 2, async {
-        while api.held.lock().unwrap().is_none() {
+    tokio::time::sleep(5 * SECOND + SECOND / 2).await;
+    named(&api, "");
+    let early = tokio::time::timeout(LEASE - SECOND, async {
+        while api.holder() != "bor-b_1" {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -943,7 +954,7 @@ async fn a_look_that_fails_leaves_a_free_lease_a_lease_duration_from_the_records
     assert!(waiting.await.unwrap(), "it takes the lease at the bound");
     let waited = began.elapsed();
     assert!(
-        waited <= 5 * SECOND + LEASE + SECOND,
+        waited <= 5 * SECOND + LEASE + SECOND / 2,
         "it took the lease after {waited:?}: 5 s, one lease duration and a look were wanted"
     );
 }

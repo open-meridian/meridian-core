@@ -1067,8 +1067,11 @@ impl Holding {
     /// to raise to, and is not called where the take was refused or is not
     /// settled. The seat is taken only once `reach` proves a live
     /// connection to the store's database (4.1 step 1, 4.1.1(a)). A writer
-    /// that took a lease and whose take failed takes nothing and gives the
-    /// lease up. One with no lease takes its seat at its start (DL
+    /// that took a lease renews it from its take, reads it before every
+    /// seat take, tries a take or a raise that reached nothing again in
+    /// place, and gives it back after one lease duration, or while
+    /// `reach` waits past it, to stand by again ([`taking`]); only a
+    /// refusal ends it. One with no lease takes its seat at its start (DL
     /// 2026-12-21, condition 4; M2 I5): where the take is refused or not
     /// settled -- the record names no raise for its control database's
     /// identity yet, its seat not seeded, the control database silent --

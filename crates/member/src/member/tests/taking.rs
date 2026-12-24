@@ -1,7 +1,8 @@
 //! Between its Lease and its first serve (`taking.rs`; M2 4.1 step 1,
 //! 4.1.1; the CTO's ruling of 2026-12-24 on PR 254, R1 to R4, and its
-//! tests 1 to 7): a leased member's seat take and raise, and its Lease
-//! meanwhile. Over the stand-in Leases, on the chart's 6 s Lease renewed
+//! tests 1 to 7; its "R3 while an attempt is only reaching its database";
+//! the read-only review's point 1): a leased member's reach, seat take and
+//! raise, and its Lease meanwhile. Over the stand-in Leases, on the chart's 6 s Lease renewed
 //! every 2 s, in real time: the take is blocking.
 
 use super::super::taking::{seated_and_raised, Renewals};
@@ -330,7 +331,7 @@ async fn a_take_that_reaches_nothing_for_a_lease_duration_gives_the_lease_back_b
 
 /// R4, test 5, the member's half (the record's half is
 /// `a_new_lease_grant_forgets_the_seat_a_lost_take_read` in
-/// tests/postgres/floor.rs): each new Lease grant is told before its first
+/// tests/postgres/serving.rs): each new Lease grant is told before its first
 /// attempt, and no other attempt is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_new_lease_grant_is_told_before_its_first_attempt() {
@@ -775,8 +776,9 @@ async fn a_taker_whose_seat_take_is_refused_gives_its_lease_back() {
 }
 
 /// ... and only then: a take that did not reach its store's database, or
-/// whose record was not reached, keeps its lease -- a database down for
-/// everyone moves no lease (M2 4.1.1(a)).
+/// whose record was not reached, is not ended with its lease given back:
+/// it is tried again, and gives it back after one lease duration
+/// (`seated_and_raised`).
 #[tokio::test(start_paused = true)]
 async fn a_taker_that_did_not_reach_the_record_keeps_its_lease() {
     let api = Unreliable::default();
