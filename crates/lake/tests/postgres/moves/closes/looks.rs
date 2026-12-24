@@ -53,6 +53,9 @@ enum Stands {
     OpenInBoth,
     /// Group 1's, let go in its one database, and its move undone.
     Undone,
+    /// Moved to group 1 in database 1 and open there, its source open again
+    /// at the close under group 0, its let-go lost. In no stream.
+    Beside,
 }
 
 /// One act: how the range stands, the looks the mover makes up to its own,
@@ -97,7 +100,7 @@ const fn owed(upto: usize) -> Line {
     }
 }
 
-const LINES: [Line; 12] = [
+const LINES: [Line; 13] = [
     owed(1),
     // The same act where what it decides is a hold.
     Line {
@@ -150,6 +153,18 @@ const LINES: [Line; 12] = [
         stands: Stands::Undone,
         looks: &["lake.look.owed", "lake.look.reopen"],
         ends: [&[(0, 0)], &[(0, 1)]],
+        ..owed(1)
+    },
+    // The record moves it back by now: that move is undone by the next
+    // sweep, and the source let go by the one after.
+    Line {
+        stands: Stands::Beside,
+        looks: &["lake.look.stray"],
+        row: Elsewhere {
+            moving: true,
+            ..BACK
+        },
+        ends: [&[(1, 1)], &[(1, 1)]],
         ..owed(1)
     },
 ];
@@ -220,6 +235,24 @@ impl Made {
                         &[&partition],
                     )
                     .unwrap();
+                (a, record, partition)
+            }
+            Stands::Beside => {
+                let (a, record, partition, _) = moved_across_then(tag, |_, _, _| ());
+                no_stream(&a);
+                let token = super::now(&record, &partition).token;
+                let open = |url: &str, group: i32, epoch: i64| {
+                    session(url)
+                        .execute(
+                            "UPDATE lake_partition
+                                SET state = 'open', writer_group = $2, epoch = $3, generation = $4
+                              WHERE dataset = $1",
+                            &[&partition, &group, &epoch, &(token.generation as i32)],
+                        )
+                        .unwrap();
+                };
+                open(&a.urls[0], 0, token.epoch as i64 - 1);
+                open(&a.urls[1], 1, token.epoch as i64);
                 (a, record, partition)
             }
             Stands::OpenInBoth => {
@@ -416,6 +449,9 @@ fn faults(line: &Line, to: Changed, tag: &str) -> Vec<String> {
         }
     }
     made.sweep("lake-0-after");
+    if matches!((line.stands, to), (Stands::Beside, Changed::Row(_))) {
+        made.sweep("lake-0-after");
+    }
     let ends = line.ends[usize::from(to == Changed::Seat)];
     let row = super::now(&made.record, &made.partition);
     if made.opened() != ends || row.moving_to.is_some() {

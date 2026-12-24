@@ -82,8 +82,9 @@ impl PostgresStore {
         upto: u64,
     ) -> Result<(i64, Vec<u8>)> {
         let mut conn = self.conn()?;
-        let mut tx = conn.transaction().map_err(unavailable)?;
-        meridian_changes::serving::unbounded(&mut tx).map_err(unavailable)?;
-        range_digest(&mut tx, partition, after, upto)
+        transaction::read(&mut conn, unavailable, |tx| {
+            meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
+            range_digest(&mut **tx, partition, after, upto)
+        })
     }
 }
