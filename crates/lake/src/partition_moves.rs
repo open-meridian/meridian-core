@@ -46,6 +46,7 @@ use crate::postgres::{Head, PostgresStore, RangeTip, Switched, Switching};
 use crate::store::{Result, StoreError};
 
 mod owed;
+mod points;
 mod serving;
 pub use serving::serve;
 
@@ -429,6 +430,7 @@ impl Mover {
                 }
             })
             .collect();
+        let points = self.points_kept();
         let mut finished = Vec::new();
         for held in listed.items {
             let partition = held.item;
@@ -440,6 +442,7 @@ impl Mover {
                         continue;
                     };
                     if !owes(&held.assigned, heads.get(&partition)) {
+                        self.end_points(&partition, &held.assigned, &points);
                         continue;
                     }
                     self.open_owed(&partition, &held.assigned).map(|()| None)

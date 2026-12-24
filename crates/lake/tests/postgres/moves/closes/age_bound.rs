@@ -134,6 +134,100 @@ async fn an_open_made_as_the_places_are_read_is_counted() {
     });
 }
 
+/// `partition`'s point left beside its source though its open is made, the
+/// groups' places at 9 since, and a sweep: the point ends there, and the
+/// lowest place is the groups' own again.
+fn ended_by_the_sweep(a: &Across, by: &Mover, partition: &str) {
+    assert_eq!(point(&a.urls[0], 1, partition), Some(1), "left");
+    at_place(&a.urls[0], 0, 9);
+    at_place(&a.urls[1], 1, 9);
+    assert_eq!(lowest(a), 2, "counted until it is known to be used");
+    by.finish_or_undo();
+    assert_eq!(point(&a.urls[0], 1, partition), None);
+    assert_eq!(lowest(a), 10);
+}
+
+/// The open made, and its mover stopped before it deleted the point it
+/// used. Nothing deleted it but the range's next move from there: the
+/// stream would never be brought to a lower age bound, and its member
+/// would say the lake is behind for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_left_by_an_open_that_used_it_is_ended_by_the_sweep() {
+    tokio::task::block_in_place(|| {
+        let (a, record, partition) = streamed("lake-age-left");
+        points::arm(
+            "lake.look.take-back-point",
+            &partition,
+            Arc::new(|_: &str| Err("the mover stopped here".into())),
+        );
+        moved(&a, &record, &partition);
+        points::disarm("lake.look.take-back-point", &partition);
+        assert_eq!(state_of(&a.urls[1], &partition), "open");
+        let next = a
+            .mover()
+            .through_record(opener(&record), taken_by(&record, "lake-0-next"));
+        ended_by_the_sweep(&a, &next, &partition);
+    });
+}
+
+/// A move undone after its source let go: the source open again from its
+/// own rows, and the point for no one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_of_a_move_since_undone_is_ended_by_the_sweep() {
+    tokio::task::block_in_place(|| {
+        let (a, record, partition) = streamed("lake-age-undone");
+        deposed_across(&a, &record, "lake-0-b");
+        let one = Mover::new(
+            a.zeros.clone(),
+            Groups::new(0, 1).unwrap(),
+            Settings::default(),
+            Arc::new(SystemClock),
+        )
+        .through_record(opener(&record), taken_by(&record, "lake-0-one"));
+        one.finish_or_undo();
+        assert_eq!(state_of(&a.urls[0], &partition), "open", "undone");
+        ended_by_the_sweep(&a, &one, &partition);
+    });
+}
+
+/// A point is ended only on what every read says. The range's row open in
+/// the database the record names is lost again as the sweep looks, or that
+/// database does not answer: the point stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_stays_where_its_open_is_not_seen_under_the_lock() {
+    tokio::task::block_in_place(|| {
+        for gone in [false, true] {
+            let (a, record, partition) = streamed(&format!("lake-age-stays-{gone}"));
+            let look = "lake.look.take-back-point";
+            points::arm(look, &partition, Arc::new(|_: &str| Err("stopped".into())));
+            moved(&a, &record, &partition);
+            let (url, range) = (a.urls[1].to_string(), partition.clone());
+            let closed = head_of(&url, &partition);
+            let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let looked = Arc::clone(&seen);
+            points::arm(
+                look,
+                &partition,
+                Arc::new(move |_: &str| {
+                    looked.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if gone {
+                        session(&url)
+                            .batch_execute("ALTER TABLE lake_partition RENAME TO away")
+                            .unwrap();
+                    } else {
+                        back_at(&url, &range, closed, "let-go");
+                    }
+                    Ok(())
+                }),
+            );
+            sweep(&a, &record);
+            points::disarm(look, &partition);
+            assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "looked at");
+            assert_eq!(point(&a.urls[0], 1, &partition), Some(1), "gone: {gone}");
+        }
+    });
+}
+
 /// The carry of a lake's places from the stream's name to its identity
 /// (item 191), over every row a writer group's key holds: its place at home
 /// and the point an older build kept beside its source, under the group's

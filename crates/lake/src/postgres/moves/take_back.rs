@@ -173,19 +173,51 @@ impl<'a> TakeBack<'a> {
         if self.stream.is_none() {
             return;
         }
-        let deleted = source.conn().and_then(|mut conn| {
-            transaction::write(&mut conn, unavailable, |tx| {
-                source.lock_as_read("lake.look.take-back-point", tx, partition, read, None)?;
-                tx.execute(
-                    "DELETE FROM lake_write_ahead WHERE stream = $1",
-                    &[&self.kept],
-                )
-                .map_err(unavailable)
-            })
-        });
-        if let Err(failed) = deleted {
+        if let Err(failed) = source.end_point(partition, &self.kept, read, &|| Ok(true)) {
             tracing::warn!(partition, %failed, "a moved range's take-back point stays beside its pointer");
         }
+    }
+}
+
+impl PostgresStore {
+    /// Every point kept here in the stream the lake takes from: its key, and
+    /// the range it is for.
+    pub(crate) fn points_kept(&self) -> Result<Vec<(String, String)>> {
+        let Some((stream, _)) = self.stream_key()? else {
+            return Ok(Vec::new());
+        };
+        let of_a_group = format!("{stream}.group-");
+        let kept = self
+            .conn()?
+            .query(
+                "SELECT stream, split_part(stream, $1, 2) FROM lake_write_ahead
+                  WHERE strpos(stream, $1) > 0
+                    AND (starts_with(stream, $2) OR starts_with(stream, $3))",
+                &[&TAKES_BACK, &point_key(&stream, ""), &of_a_group],
+            )
+            .map_err(unavailable)?;
+        Ok(kept.iter().map(|row| (row.get(0), row.get(1))).collect())
+    }
+
+    /// `partition`'s point kept here under `kept` deleted, under its row's
+    /// lock here and on the record's word, where `opened`, asked after both,
+    /// says the open that used it stands.
+    pub(crate) fn end_point(
+        &self,
+        partition: &str,
+        kept: &str,
+        read: Option<&AsRead>,
+        opened: &dyn Fn() -> Result<bool>,
+    ) -> Result<()> {
+        let mut conn = self.conn()?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            self.lock_as_read("lake.look.take-back-point", tx, partition, read, None)?;
+            if opened()? {
+                tx.execute("DELETE FROM lake_write_ahead WHERE stream = $1", &[&kept])
+                    .map_err(unavailable)?;
+            }
+            Ok(())
+        })
     }
 }
 

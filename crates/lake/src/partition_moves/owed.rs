@@ -209,7 +209,10 @@ impl Mover {
     /// `partition`'s row in each of the lake's databases, and the token it
     /// is held at there: asked under the row's lock in one of them, and
     /// waited for as a read of the record there is.
-    fn rows_held(&self, partition: &str) -> Result<Vec<(Option<RangeTip>, Option<Token>)>> {
+    pub(super) fn rows_held(
+        &self,
+        partition: &str,
+    ) -> Result<Vec<(Option<RangeTip>, Option<Token>)>> {
         let (stores, of) = (self.stores.clone(), partition.to_string());
         meridian_changes::as_read::elsewhere_in_time(move || {
             stores
