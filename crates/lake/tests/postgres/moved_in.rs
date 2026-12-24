@@ -699,7 +699,7 @@ fn an_unnamed_range_is_named_by_the_records_row_never_by_its_members_count() {
 /// A range the record gives group 1, its rendezvous owner group 0, named by
 /// group 0 only after group 1 took its seat: no take raised it under a name
 /// it did not have, so its move waits, refused to be asked again, until
-/// group 1's next take (M2 4.2 step 2).
+/// group 1's next take (M2 4.2 step 2), which the refusal names.
 #[test]
 fn a_range_named_after_its_groups_take_is_moved_after_the_next_take() {
     let (url, zero, one) = two_groups("lake-pin-after");
@@ -717,6 +717,13 @@ fn a_range_named_after_its_groups_take_is_moved_after_the_next_take() {
         assert_eq!((row.writer_group, row.moving_to), (1, None), "undone");
         assert_eq!(range_row(&url, &dataset).3, "open");
     }
+    assert!(mover.begin(&dataset));
+    let refused = format!("{:?}", mover.run(&dataset, 0, &Asked::default()));
+    assert!(
+        refused.contains("writer group 1's seat")
+            && refused.contains("takes its seat again, at a restart or a failover"),
+        "{refused}"
+    );
     seated(&one, &record, 1, "lake-1-next");
     let swept = mover.sweep();
     assert!(matches!(&swept[..], [Ended::Moved(_)]), "{swept:?}");

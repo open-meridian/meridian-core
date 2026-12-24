@@ -379,8 +379,8 @@ fn a_one_group_lake_begins_a_new_dataset_as_before_placing_nothing() {
 /// begun with no row there. With the record silent its raise is refused,
 /// at a take and at a look on a new timeline, saying so, and its writes are
 /// refused, never fenced; the next look after the record answers raises it,
-/// with no restart. A head above its writer's token, the record silent, is
-/// not compared; answered, it fences as before.
+/// with no restart. Replaced by another member, it writes nothing: refused
+/// to be asked again while the record is silent, fenced once it answers.
 #[test]
 fn a_one_group_lake_raises_a_dataset_the_record_holds_no_row_of_once_it_answers() {
     use meridian_changes::timeline::Timeline;
@@ -407,7 +407,7 @@ fn a_one_group_lake_raises_a_dataset_the_record_holds_no_row_of_once_it_answers(
     let answering = opener(&record);
     let last = Arc::new(std::sync::Mutex::new(None));
     let take = {
-        let (open, last) = (Arc::clone(&answering), Arc::clone(&last));
+        let (open, seat, last) = (Arc::clone(&answering), seat.clone(), Arc::clone(&last));
         move || {
             let taken =
                 meridian_changes::seat::take_items(&*open, &seat, "lake-0", "a test's writer")
@@ -496,19 +496,28 @@ fn a_one_group_lake_raises_a_dataset_the_record_holds_no_row_of_once_it_answers(
     write(&store, &dataset, "o2").expect("written on the new timeline");
     assert_eq!(held(&record, &dataset), None, "nothing placed");
 
-    postgres::Client::connect(&url, postgres::NoTls)
-        .unwrap()
-        .execute(
-            "UPDATE lake_partition SET epoch = epoch + 100 WHERE dataset = $1",
-            &[&dataset],
-        )
-        .unwrap();
+    // Replaced: another member takes the seat and raises its take here.
+    let next = PostgresStore::connect(&url, 4).unwrap();
+    let taken =
+        meridian_changes::seat::take_items(&*opener(&record), &seat, "lake-1", "a test's writer")
+            .unwrap();
+    let by = meridian_changes::TookOver {
+        member: "lake-1".into(),
+        token: Some(taken.token),
+        items: taken.items,
+        ..meridian_changes::TookOver::unnamed("a test's takeover")
+    };
+    Store::take_over(&next, &by).expect("raised by the next");
+    raised(taken.token);
+    let holds = store.range_tip(&dataset).unwrap();
     silent.store(true, Ordering::SeqCst);
     let words = refused("above");
     assert!(words.contains(CONTROL_SILENT), "{words}");
     silent.store(false, Ordering::SeqCst);
     let fenced = write(&store, &dataset, "above");
     assert!(matches!(fenced, Err(StoreError::Fenced(_))), "{fenced:?}");
+    assert_eq!(store.range_tip(&dataset).unwrap(), holds, "nothing written");
+    write(&next, &dataset, "o3").expect("written by the next");
 }
 
 /// R3 F3 (M2 3.3 N1, the token the record answered for that act; liveness):

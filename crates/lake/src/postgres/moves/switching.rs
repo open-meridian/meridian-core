@@ -154,9 +154,12 @@ impl PostgresStore {
         }
         Err(StoreError::Unavailable(format!(
             "range {partition}'s row in {} is held at {held}, and the ownership record moves it \
-             at {}: a take of its writer group is not raised here yet; ask again",
+             at {}: the take of writer group {}'s seat is not raised here yet. Ask again in a \
+             moment; where the range was named to that group after its writer started, once the \
+             writer takes its seat again, at a restart or a failover",
             self.named_here(),
-            row.token
+            row.token,
+            row.writer_group
         )))
     }
 

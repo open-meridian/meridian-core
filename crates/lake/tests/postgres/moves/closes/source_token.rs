@@ -99,7 +99,7 @@ fn a_range_of_a_group_that_has_not_taken_its_seat_is_not_moved() {
     let mover = mover(&zero, Settings::default()).through_record(opener(&record), Arc::new(seated));
     let refused = format!("{:?}", mover.run(&range, 1, &Asked::default()));
     assert!(
-        refused.contains("Unavailable") && refused.contains("not raised here yet; ask again"),
+        refused.contains("Unavailable") && refused.contains("not raised here yet. Ask again"),
         "{refused}"
     );
     assert_eq!(recorded(&record, &range), (0, None), "undone");
