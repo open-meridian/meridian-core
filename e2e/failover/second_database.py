@@ -19,6 +19,8 @@ for each. The reads are SQL built here, and `lost_each` makes them, with
 
 from __future__ import annotations
 
+import os
+import re
 import time
 
 # The cause a store records a take with that its database's new timeline
@@ -44,6 +46,15 @@ FLOOD_ITEM = "drive-flood:drive"
 # killed, at least, and how long they may take.
 WRITTEN_AT_LEAST = 5
 WRITTEN_WITHIN_S = 60
+# The lake's pause, the one assertion of the class not held yet: a write to
+# the surviving database waits for the silent one until A2. Expected only
+# while the register keeps the gap's row, which names it in these words
+# (tools/interims.tsv, generated from the marker in the file named).
+INTERIMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "interims.tsv")
+PAUSE_GAP = ("crates/lake/src/write_ahead.rs", "the cluster check's pause of the lake green")
+# In the words of every refusal of a writer whose token was passed
+# (crates/changes/src/lib.rs, FENCED).
+FENCED = "fenced"
 # What the seat's take leaves stands once the driver is acknowledged there;
 # asked again for this long, as each part of it is read on its own.
 STANDS_WITHIN_S = 30
@@ -464,6 +475,106 @@ def pause_faults(item, times, began_ms, ended_ms, bound):
     return []
 
 
+def pause_gap(path=INTERIMS):
+    """The register's row for the lake's pause; none where it is gone, or
+    the register is not there to read."""
+    try:
+        with open(path, encoding="utf-8") as held:
+            rows = [line.rstrip("\n") for line in held if not line.startswith("#")]
+    except OSError:
+        return ""
+    place, words = PAUSE_GAP
+    return next((row for row in rows if row.split("\t")[1:2] == [place] and words in row), "")
+
+
+def pause_as_registered(store, faults, row, bound):
+    """7, the lake: its pause while the other database is silent is a known
+    gap for as long as its row stands, and strictly: a run that holds the
+    bound beside the row fails, so the row goes with the gap. With no row,
+    and for the book always, the pause is a fault as any other. Nothing
+    but `pause_faults`' answer is excused here."""
+    if store != "lake" or not row:
+        return faults
+    return [] if faults else [
+        f"wanted the lake's pause past {bound} s, as its row in tools/interims.tsv still says, read none: the gap is "
+        f"closed, or hidden; if closed, delete the row (its marker is in {PAUSE_GAP[0]}) and the pause is asserted"]
+
+
+def refusals_read(said):
+    """The driver's writes to the surviving item not acknowledged:
+    `[(began, refused, both unix ms, id, its words)]` (driver.py's
+    `refused`)."""
+    rows = []
+    for line in said.splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) >= 5 and parts[:2] == ["REFUSED", "pulse"] and parts[3].isdigit() and parts[4].isdigit():
+            rows.append((int(parts[3]) - int(parts[4]), int(parts[3]), parts[2], parts[5] if len(parts) > 5 else ""))
+    return rows
+
+
+def resumed_faults(item, times, promoted_ms, read_ms, bound):
+    """7, the lake, beside its gap: acknowledged again within `bound` of the
+    promotion, and on from there to when it was read."""
+    since = sorted(at for at in times if promoted_ms <= at <= read_ms)
+    if not since:
+        return [f"wanted the driver's writes to {item} acknowledged again within {bound} s of the promotion, read none "
+                f"in the {(read_ms - promoted_ms) / 1000:.0f} s since"]
+    first = (since[0] - promoted_ms) / 1000
+    if first > bound:
+        return [f"wanted the driver's writes to {item} acknowledged again within {bound} s of the promotion, read the "
+                f"first {first:.1f} s after it"]
+    return [f"{fault}, since the promotion" for fault in pause_faults(item, since, promoted_ms, read_ms, bound)]
+
+
+def fenced_faults(item, refusals, since_ms):
+    """7, the lake, beside its gap: no write to the surviving item refused
+    as fenced, at any time in the class: its database lost nothing."""
+    fenced = [key for _, at, key, words in refusals if at >= since_ms and FENCED in words]
+    return [f"wanted no write to {item} refused as fenced, read {len(fenced)}: {named(fenced)}"] if fenced else []
+
+
+def retryable(words):
+    """Whether a write's refusal says to send it again: no answer in its
+    time, UNAVAILABLE, or for load with a retry-after of its own. Read from
+    the head of its words alone, never from the detail it quotes."""
+    said = re.match(r"retry_after=(\d+) (?:status=(\w+)|(TimeoutError))\b", words)
+    if not said:
+        return False
+    after, status, unanswered = said.groups()
+    return bool(unanswered) or status in ("DEADLINE_EXCEEDED", "UNAVAILABLE") or (
+        status == "RESOURCE_EXHAUSTED" and int(after) > 0)
+
+
+def final_faults(item, refusals, began_ms, ended_ms):
+    """7, the lake, beside its gap: a write to the surviving item not
+    acknowledged in the silence timed out, or was refused to be sent again:
+    never a final refusal, of a write that may be recorded."""
+    final = [f"{key} ({words})" for began, at, key, words in refusals
+             if at >= began_ms and began <= ended_ms and not retryable(words)]
+    return [f"wanted every write to {item} not acknowledged in the silence timed out or refused to be sent again, read "
+            f"{len(final)} refused for good: {named(final, 3)}"] if final else []
+
+
+def timed_out(said, began_ms, ended_ms):
+    """How many of a reader's reads timed out, and how many failed
+    otherwise, between the two: `<what> <unix ms> failed <TIMEOUT or its
+    status>` (driver.py)."""
+    rows = [line.split() for line in said.splitlines()]
+    failed = [p[3] for p in rows if len(p) >= 4 and p[1].isdigit() and p[2] == "failed"
+              and began_ms <= int(p[1]) <= ended_ms]
+    late = sum(why in ("TIMEOUT", "DEADLINE_EXCEEDED") for why in failed)
+    return late, len(failed) - late
+
+
+def unwritten_away(store, placed, heads):
+    """The items of the store placed away from their owner's home and never
+    written there: not asserted (`away_faults`), so said by name."""
+    return [f"{item} (writer group {group}'s, home {home_of(group, len(heads))}) in database {at}"
+            for of, item, group, at, _ in placed
+            if of == STORES[store]["component"] and item != "control" and at != home_of(group, len(heads))
+            and heads.get(at, {}).get(item, (0, 0, ""))[0] == 0]
+
+
 def kept_faults(acked, each, counted_once):
     """8: every write acknowledged is in one of the store's databases, and
     in one alone. `acked` is `{kind: ids}`, `each` `{kind: [the ids each
@@ -565,7 +676,7 @@ def holds_work(h, store, since_ms):
     faults = moving_faults(placed) + away_faults(store, placed, heads)
     faults += work_faults(store, placed, written, rows, seats)
     return {"victim": victim, "placed": placed, "feed": feed, "seats": seats, "identity": identity, "rows": rows,
-            "written": written}, faults
+            "written": written, "unwritten_away": unwritten_away(store, placed, heads)}, faults
 
 
 def killed(h, store, victim, others, served):
@@ -596,6 +707,39 @@ def killed(h, store, victim, others, served):
     return began_ms, found.get("pod", ""), found.get("at", 0), cuts
 
 
+def pause_said(s, h, what, store, item, began_ms, ended_ms):
+    """7: the surviving item's longest pause while the other database was
+    lost: its faults, the lake's as its register row has them. A gap seen
+    is said, never silent."""
+    name, times = item
+    bound, row = h.HA[STORES[store]["component"]], pause_gap()
+    faults = pause_faults(name, times(), began_ms, ended_ms, bound)
+    judged = pause_as_registered(store, faults, row, bound)
+    if faults and not judged:
+        s.note(f"{what} first database: a known gap until A2, not asserted: {said_by(faults)}")
+    return judged
+
+
+def beside_the_gap(s, h, what, item, since_ms, began_ms, promoted_ms, ended_ms):
+    """7, the lake: what holds while its pause is a known gap, read at the
+    class's end, each a check of its own."""
+    name, times = item
+    acked, refusals = times(), refusals_read(h.driver_file(name.split(":")[0], "/tmp/refused"))
+    read_ms = int(time.time() * 1000)
+    faults = resumed_faults(name, acked, promoted_ms, read_ms, h.HA["lake"])
+    s.check(not faults, f"{what} first database, not killed, acknowledges again once the other is back "
+            f"({said_by(faults)})")
+    faults = fenced_faults(name, refusals, since_ms)
+    s.check(not faults, f"{what} first database, not killed, is never written as by a fenced writer ({said_by(faults)})")
+    faults = final_faults(name, refusals, began_ms, ended_ms)
+    s.check(not faults, f"{what} first database, not killed, refuses no write for good ({said_by(faults)})")
+
+
+# Whose reads each store's loss is read from: the desk's of its own orders,
+# and the page's of the driver's price (driver.py).
+READERS = {"book": ("drive-desk", "/tmp/reads"), "lake": ("drive-data", "/tmp/page.log")}
+
+
 def lose(s, h, store, item):
     """A store's second database's primary lost under the driver's writes,
     and held to each of the ten. `item` is the driver's own item in the
@@ -615,6 +759,8 @@ def lose(s, h, store, item):
         return
     was = held["was"]
     s.check(True, f"{what} database holds the driver's work before it is killed")
+    print(f"    {what} items never written, away from their owner's home, not asserted: "
+          f"{named(was['unwritten_away'], len(was['unwritten_away']))}", flush=True)
     victim, groups = was["victim"], set(of_component(was["placed"], store, KILLED).values())
     members = [p["metadata"]["name"] for p in h.pods(component)]
     first = h.database_pod(store, OTHER)
@@ -627,6 +773,8 @@ def lose(s, h, store, item):
         return not served_faults(acked, written_read(h.psql(written_sql(store), pod=pod, quiet=True)), at_ms)
     began_ms, promoted, promoted_ms, cuts = killed(h, store, victim, [m for m in members if m != victim], served)
     ended_ms = int(time.time() * 1000)
+    late, other = timed_out(h.driver_file(*READERS[store]), began_ms, ended_ms)
+    print(f"    {what} reads while it was away: {late} timed out, {other} failed otherwise", flush=True)
     if not promoted:
         s.check(False, f"{what} database: a standby promoted (wanted one of {named(cuts)} out of recovery, read none)")
         return
@@ -662,11 +810,11 @@ def lose(s, h, store, item):
     faults = commit_faults(cut, past, there, read["takes"], logs)
     faults += close_faults(cut, moved_in, there) if cut is not None else []
     s.check(not faults, f"{what} database: nothing committed on the new timeline under the old token ({said_by(faults)})")
-    name, times = item
+    name = item[0]
     past, logs = changes_past(h, store, first_heads, first)
     _, now = heads_read(h.psql(heads_sql(store), pod=first))
     faults = other_faults(name, first_heads, past, now, of_component(was["placed"], store, OTHER), read["takes"], logs)
-    faults += pause_faults(name, times(), began_ms, ended_ms, h.HA[STORES[store]["component"]])
+    faults += pause_said(s, h, what, store, item, began_ms, ended_ms)
     s.check(not faults, f"{what} first database, not killed, goes on ({said_by(faults)})")
 
     # 10, the member back; 8, read once every database has its primary's
@@ -701,6 +849,8 @@ def lose(s, h, store, item):
     h.happens(kept, 60)
     faults = back.get("kept", ["wanted the stores' rows, read nothing"])
     s.check(not faults, f"{what} acknowledged writes each held once, in one database ({said_by(faults)})")
+    if store == "lake":
+        beside_the_gap(s, h, what, item, since_ms, began_ms, promoted_ms, ended_ms)
     h.none_restarted(s, f"the {store}'s lost", restarts_before, of="second database", under="its loss")
     h.figure(f"{what} primary lost", promoted_s=round((promoted_ms - began_ms) / 1000, 1),
              served_s=round((ended_ms - began_ms) / 1000, 1))
