@@ -29,7 +29,7 @@ use meridian_pb::v1::{refusal_facts, RefusalFacts, RefusalReason, TradingInstruc
 
 use crate::book::Book;
 use crate::decide::Context;
-use crate::store::{Result, Store, StoreError, CONTROL_ACCOUNT, CONTROL_PARTITION};
+use crate::store::{Result, Store, StoreError, CONTROL_ACCOUNT};
 
 /// The acts the gate covers (7.1): no other is refused by an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,9 +83,9 @@ pub enum ControlRead {
 /// A failed read, or a missing head, is [`ControlRead::Unreadable`], never
 /// an empty read.
 pub fn read_control(store: &dyn Store) -> ControlRead {
-    match store.heads() {
-        Ok(heads) if heads.contains_key(CONTROL_PARTITION) => {}
-        Ok(_) => {
+    match store.control_head() {
+        Ok(Some(_)) => {}
+        Ok(None) => {
             return ControlRead::Unreadable("the control partition's head is missing".to_string())
         }
         Err(failed) => return ControlRead::Unreadable(failed.to_string()),

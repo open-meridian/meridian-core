@@ -687,11 +687,7 @@ pub(crate) fn command_store(
     // refused it. Every other act records the head in force.
     ctx.control_sequence = match &ctx.control {
         crate::kill_gate::ControlRead::Read { sequence, .. } => *sequence,
-        _ => store
-            .heads()?
-            .get(crate::store::CONTROL_PARTITION)
-            .copied()
-            .unwrap_or(0),
+        _ => store.control_head()?.unwrap_or(0),
     };
     // Its plugin shard and epoch, as its sidecar stamped it (step 3d,
     // checkpoint 5, item 32): checked in its batch's transaction.

@@ -1605,11 +1605,7 @@ pub fn expire_due(bus: &Bus, store: &Arc<dyn Store>) -> Result<usize, String> {
             event_time_ns: now,
             received_at_ns: now,
             committed_at_ns: now,
-            control_sequence: store
-                .heads()
-                .ok()
-                .and_then(|heads| heads.get(CONTROL_PARTITION).copied())
-                .unwrap_or(0),
+            control_sequence: store.control_head().ok().flatten().unwrap_or(0),
             ..Default::default()
         };
         let outcome = store.act(

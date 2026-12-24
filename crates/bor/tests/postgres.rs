@@ -8975,6 +8975,17 @@ fn databases_placing(
     interval: Option<u64>,
     placed: &[(String, u32)],
 ) -> TwoDatabases {
+    databases_reached(count, interval, placed, &|_, url| url.to_string())
+}
+
+/// [`databases_placing`], each member reaching database `d` at what `at`
+/// answers for it and its URL: through a test's own listener, say.
+fn databases_reached(
+    count: usize,
+    interval: Option<u64>,
+    placed: &[(String, u32)],
+    at: &dyn Fn(usize, &str) -> String,
+) -> TwoDatabases {
     use meridian_bor::writer::{is_command, INTERNAL_COMMAND};
     use meridian_changes::groups::Groups;
     let urls: Vec<Scratch> = (0..count)
@@ -9002,8 +9013,9 @@ fn databases_placing(
         let groups = Groups::new(group, 2).unwrap();
         let stores: Vec<Arc<PostgresStore>> = urls
             .iter()
-            .map(|url| {
-                let store = PostgresStore::connect(url, 6)
+            .enumerate()
+            .map(|(d, url)| {
+                let store = PostgresStore::connect(&at(d, url), 6)
                     .unwrap()
                     .with_groups(groups)
                     .with_partitions(8);
@@ -14151,3 +14163,6 @@ mod placing;
 
 #[path = "postgres/moved_in.rs"]
 mod moved_in;
+
+#[path = "postgres/silent.rs"]
+mod silent;

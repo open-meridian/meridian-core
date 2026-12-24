@@ -1263,6 +1263,9 @@ impl Store for Spread {
         }
         Ok(out)
     }
+    fn control_head(&self) -> Result<Option<u64>> {
+        self.database(0).control_head()
+    }
 
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {
         let mut out: Vec<String> = self
