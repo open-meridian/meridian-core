@@ -842,6 +842,9 @@ def self_test():
            **{**still, "said": {"street-new-kt5xf": said_so, "street-old-fb79t": "panicked"}})
     # The same where the rollback also crosses the bus's grammar change: a
     # moved store's kept copy is held as above, never by what the broker says.
+    # The conductor's rolled-back pod is ready here, so nothing waits on it.
+    conducts = copy("conductor-old-x", theirs, True, waiting=False, component="conductor")
+    still["pods"] = still["pods"] + [conducts]
     street(True, "surging, its upgraded pod still waiting for the raise, across the grammar change", across=True, **still)
     street(False, "surging, its upgraded pod not shown to wait before, across the grammar change", across=True,
            **{**still, "unraised": []})
@@ -851,7 +854,7 @@ def self_test():
     def kept_waiting(args, **_):
         kind = args[4] if args[3] == "get" else None
         listed = {"deployments": [labelled(deployment("street", 1, 1, 0, strategy=surge), "street")], "statefulsets": [],
-                  "pods": [refused_pod, waiting_pod]}
+                  "pods": [refused_pod, waiting_pod, conducts]}
         return Answered(json.dumps({"items": listed[kind]}) if kind else
                         f"started\n{said_so}\nanother line" if args[4] == "street-new-kt5xf" else ahead)
     _, why, told = rollback_read("ns", "trial", ["street"], ours, unraised=["street"], run=kept_waiting)
