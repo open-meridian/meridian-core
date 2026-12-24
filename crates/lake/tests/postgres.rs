@@ -16803,3 +16803,6 @@ mod seats;
 
 #[path = "postgres/seed.rs"]
 mod seed;
+
+#[path = "postgres/silent.rs"]
+mod silent;

@@ -1,0 +1,378 @@
+//! One of the lake's databases silent when a member first looks for where a
+//! range is written (M2 6.2; section 5 rule 8; the review of PR 257, finding
+//! 7): a head not read settles nothing. The write is refused, to be sent
+//! again, and served once the database answers; a read is never answered
+//! empty for it.
+
+use super::*;
+use meridian_changes::assignment;
+use meridian_changes::groups::{owner, Groups};
+use meridian_changes::seat::Seat;
+use meridian_lake::spread::Spread;
+use meridian_lake::store::StoreError;
+
+/// Two lake databases, the second's sessions of the fresh member's giving up
+/// after a second: writer group 0's home is the first.
+struct Lake {
+    urls: Vec<Scratch>,
+}
+
+impl Lake {
+    fn new() -> Lake {
+        clocked();
+        Lake { urls: databases(2) }
+    }
+
+    /// Writer group 0's stores of both databases, in a member that has
+    /// looked for nothing yet.
+    fn fresh(&self) -> (Vec<Arc<PostgresStore>>, Spread) {
+        let groups = Groups::new(0, 2).unwrap();
+        let stores: Vec<Arc<PostgresStore>> = (0..2)
+            .map(|d| {
+                let url = &self.urls[d as usize];
+                let joined = if url.contains('?') { '&' } else { '?' };
+                let bounded = format!("{url}{joined}options=-c%20statement_timeout%3D1000");
+                Arc::new(
+                    PostgresStore::connect(&bounded, 2)
+                        .unwrap()
+                        .with_groups(groups)
+                        .with_databases(2)
+                        .in_database(d),
+                )
+            })
+            .collect();
+        let member = Spread::new(stores.clone(), groups);
+        (stores, member)
+    }
+
+    /// A dataset of group 0's standing in database `d`, one row in it: the
+    /// database count was raised, say, and it is not moved home yet.
+    fn standing_in(&self, d: usize, tag: &str) -> (String, String) {
+        let dataset = (0..)
+            .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
+            .find(|dataset| owner(dataset, 2) == 0)
+            .unwrap();
+        let subject = unique("LCL-BTC");
+        let writer = PostgresStore::connect(&self.urls[d], 1)
+            .unwrap()
+            .with_groups(Groups::new(0, 2).unwrap());
+        writer.adopt().unwrap();
+        writer
+            .record(&dataset, vec![day(&dataset, &subject, 1)], 1_000)
+            .unwrap();
+        (dataset, subject)
+    }
+
+    /// Database `d` silent until the session is ended: each read of its
+    /// ranges waits past its session's bound.
+    fn silent(&self, d: usize) -> postgres::Client {
+        let mut admin = postgres::Client::connect(&self.urls[d], postgres::NoTls).unwrap();
+        admin
+            .batch_execute("BEGIN; LOCK TABLE lake_partition IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        admin
+    }
+
+    /// The rows database `d` holds of `dataset`.
+    fn rows(&self, d: usize, dataset: &str) -> i64 {
+        postgres::Client::connect(&self.urls[d], postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT count(*) FROM lake_row WHERE dataset = $1",
+                &[&dataset],
+            )
+            .unwrap()
+            .get(0)
+    }
+}
+
+fn day(dataset: &str, subject: &str, n: i64) -> Observation {
+    close(
+        dataset,
+        &format!("k{n}"),
+        subject,
+        &format!("2026-10-{n:02}"),
+        n,
+    )
+}
+
+fn write(member: &Spread, dataset: &str, subject: &str, n: i64) -> Result<(), StoreError> {
+    member
+        .record(dataset, vec![day(dataset, subject, n)], 1_000 + n)
+        .map(drop)
+}
+
+/// The keys every read of `dataset` that looks for where it is written
+/// answers, by the read's name; or its refusal.
+fn reads(member: &Spread, dataset: &str, subject: &str) -> Vec<(&'static str, String)> {
+    let said = |answer: Result<bool, String>| match answer {
+        Ok(true) => "rows".to_string(),
+        Ok(false) => "empty".to_string(),
+        Err(refused) => format!("refused: {refused}"),
+    };
+    let query = Query {
+        datasets: vec![dataset.to_string()],
+        subjects: vec![subject.to_string()],
+        data_type: DataType::Price,
+        kinds: vec![],
+        interval_ns: 0,
+        when: When::BusinessDate(Date::parse("2026-10-01").unwrap()),
+        as_of_ns: 0,
+        published_as_of_ns: 0,
+        latest_only: false,
+    };
+    let place = (dataset.to_string(), 1, meridian_lake::range::key_hash("k1"));
+    let words = |failed: StoreError| failed.to_string();
+    vec![
+        (
+            "read",
+            said(
+                member
+                    .read(&query)
+                    .map(|rows| !rows.is_empty())
+                    .map_err(words),
+            ),
+        ),
+        (
+            "rows_at",
+            said(
+                member
+                    .rows_at(DataType::Price, &[place], 0)
+                    .map(|rows| !rows.is_empty())
+                    .map_err(words),
+            ),
+        ),
+        (
+            "lowest_kept",
+            said(
+                member
+                    .lowest_kept(dataset)
+                    .map(|at| at.is_some())
+                    .map_err(words),
+            ),
+        ),
+        (
+            "dated_range",
+            said(
+                member
+                    .dated_range(dataset)
+                    .map(|at| at.is_some())
+                    .map_err(words),
+            ),
+        ),
+        (
+            "read_changes",
+            said(
+                member
+                    .read_changes(dataset, 0, 1 << 20)
+                    .map(|page| !page.changes.is_empty())
+                    .map_err(|failed| failed.to_string()),
+            ),
+        ),
+    ]
+}
+
+/// Each read answered `rows`, or the reads that did not.
+fn all_answer(reads: Vec<(&'static str, String)>) -> Result<(), String> {
+    let not: Vec<_> = reads
+        .into_iter()
+        .filter(|(_, said)| said != "rows")
+        .collect();
+    if not.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{not:?}"))
+    }
+}
+
+/// The harm's write half, with no record wired: the range's first write
+/// through a fresh member was committed at home, a second history beside the
+/// one in the silent database.
+#[test]
+fn a_first_write_is_never_begun_at_home_while_the_database_holding_its_range_is_silent() {
+    let lake = Lake::new();
+    let (dataset, subject) = lake.standing_in(1, "fork");
+    let (_, member) = lake.fresh();
+    let silence = lake.silent(1);
+    let refused = write(&member, &dataset, &subject, 2);
+    drop(silence);
+    assert_eq!(
+        lake.rows(0, &dataset),
+        0,
+        "begun again at home: {refused:?}"
+    );
+    let refused = refused.expect_err("written while its database is silent");
+    let words = refused.to_string();
+    assert!(
+        matches!(refused, StoreError::Unavailable(_)),
+        "not to be sent again: {refused:?}"
+    );
+    assert!(
+        words.contains(&dataset) && words.contains("lake database 1"),
+        "{words}"
+    );
+    write(&member, &dataset, &subject, 2).expect("served once its database answers");
+    assert_eq!((lake.rows(0, &dataset), lake.rows(1, &dataset)), (0, 2));
+}
+
+/// [`Lake::fresh`] seated in an ownership record as its group's writer,
+/// placing through it, with datasets assigned to its group in the database
+/// named: `taken` before its take, which answers them, `since` after it.
+fn seated(
+    lake: &Lake,
+    taken: &[(&str, u32)],
+    since: &[(&str, u32)],
+) -> (Scratch, Vec<Arc<PostgresStore>>, Spread) {
+    let record = Scratch::ownership_record(
+        &test_database(),
+        &unique("silent_record").replace(['-', ':'], "_"),
+    );
+    let open: Arc<meridian_lake::partition_moves::OpenRecord> = Arc::new({
+        let record = record.clone();
+        move || {
+            postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
+        }
+    });
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    for group in 0..2 {
+        client
+            .execute("SELECT ownership_seed_seat('lake', 2, $1, 1)", &[&group])
+            .unwrap();
+    }
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
+    let seat = Seat {
+        store: "lake".into(),
+        writer_group: 0,
+        writer_groups: 2,
+    };
+    let take = || meridian_changes::seat::take_items(&*open, &seat, "lake-0", "a test").unwrap();
+    let assign = |placed: &[(&str, u32)], seat| {
+        for (dataset, database) in placed {
+            assignment::set(
+                &*open,
+                &assignment::Item {
+                    store: "lake".into(),
+                    item: dataset.to_string(),
+                },
+                &assignment::Change::Assign {
+                    writer_group: 0,
+                    database: *database,
+                },
+                &assignment::Mover {
+                    holder: "lake-0".into(),
+                    seat,
+                },
+            )
+            .unwrap();
+        }
+    };
+    assign(taken, take().token);
+    let held = take();
+    let (stores, member) = lake.fresh();
+    member
+        .take_over(&meridian_changes::TookOver {
+            member: "lake-0".into(),
+            token: Some(held.token),
+            items: held.items,
+            ..meridian_changes::TookOver::unnamed("a test")
+        })
+        .unwrap();
+    assign(since, held.token);
+    for store in &stores {
+        store.places_through_record(
+            Arc::clone(&open),
+            Arc::new(move || {
+                Some(assignment::Mover {
+                    holder: "lake-0".into(),
+                    seat: held.token,
+                })
+            }),
+        );
+    }
+    (record, stores, member)
+}
+
+/// Both halves, with the record wired, as the cluster has it: the range's
+/// first look, a write, found the other database silent and settled on
+/// home. The record refused the write there, and every one after, the
+/// database back or not; and every read answered empty, as a dataset begun
+/// nowhere.
+#[test]
+fn a_range_looked_for_while_its_database_is_silent_is_never_read_empty_and_is_written_once_it_answers(
+) {
+    let lake = Lake::new();
+    let (dataset, subject) = lake.standing_in(1, "look");
+    let (_record, _, member) = seated(&lake, &[], &[(&dataset, 1)]);
+    let silence = lake.silent(1);
+    let refused = write(&member, &dataset, &subject, 2);
+    let away = reads(&member, &dataset, &subject);
+    drop(silence);
+    let served = write(&member, &dataset, &subject, 3);
+    let back = reads(&member, &dataset, &subject);
+    let mut faults = Vec::new();
+    if !matches!(refused, Err(StoreError::Unavailable(_))) {
+        faults.push(format!("while silent, the write answered {refused:?}"));
+    }
+    for (read, said) in away {
+        if !said.contains("could not be read") {
+            faults.push(format!("while silent, {read} answered {said}"));
+        }
+    }
+    if let Err(refused) = served {
+        faults.push(format!(
+            "the database back, the write was refused: {refused}"
+        ));
+    }
+    if let Err(not) = all_answer(back) {
+        faults.push(format!("the database back, reads answered {not}"));
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+    assert_eq!((lake.rows(0, &dataset), lake.rows(1, &dataset)), (0, 2));
+}
+
+/// A read is the first look: each of them alone, on a member that has
+/// looked for nothing.
+#[test]
+fn a_read_that_looks_first_while_its_ranges_database_is_silent_is_refused_never_empty() {
+    let lake = Lake::new();
+    let (dataset, subject) = lake.standing_in(1, "read");
+    let (_, member) = lake.fresh();
+    let silence = lake.silent(1);
+    let away = reads(&member, &dataset, &subject);
+    drop(silence);
+    let empty: Vec<_> = away
+        .iter()
+        .filter(|(_, said)| !said.contains("could not be read"))
+        .collect();
+    assert!(empty.is_empty(), "answered while silent: {empty:?}");
+    all_answer(reads(&member, &dataset, &subject)).expect("the database back");
+}
+
+/// What the ownership record places at home is served beside the silent
+/// database (M2 6.2), by the same fresh member: a dataset its take names,
+/// and one it places as its first write begins it.
+#[test]
+fn a_dataset_the_record_places_at_home_is_written_beside_a_silent_database() {
+    let lake = Lake::new();
+    let (named, subject) = lake.standing_in(0, "home");
+    let begun = (0..)
+        .map(|n| unique(&format!("coinbase-1:new{n}")))
+        .find(|dataset| owner(dataset, 2) == 0)
+        .unwrap();
+    let (_record, _, member) = seated(&lake, &[(&named, 0)], &[]);
+    let _silence = lake.silent(1);
+    for n in 2..4 {
+        write(&member, &named, &subject, n).expect("the take names it here");
+        write(&member, &begun, &subject, n).expect("the record placed it here");
+    }
+    // Known to be there now: the silent database is asked no more.
+    let began = std::time::Instant::now();
+    write(&member, &named, &subject, 4).expect("the take names it here");
+    write(&member, &begun, &subject, 4).expect("the record placed it here");
+    let took = began.elapsed();
+    assert!(
+        took < std::time::Duration::from_millis(900),
+        "asked the silent database again: {took:?}"
+    );
+    assert_eq!((lake.rows(0, &named), lake.rows(0, &begun)), (4, 3));
+}
