@@ -22,6 +22,10 @@ enum Owed<'a> {
     /// The same between databases, its row there open or this one short of
     /// its close, asked of that row again under its own lock.
     From(back_open::Owed, &'a Arc<PostgresStore>, u32),
+    /// Its open owed to a writer group past the count, its copy here whole
+    /// at the close: moved on from it. None where its source is in another
+    /// database, else the group its row here names.
+    On(Option<u32>),
     /// To be held unserved in each of these databases' stores, so named.
     Hold(String, Vec<&'a Arc<PostgresStore>>),
 }
@@ -65,6 +69,18 @@ pub(super) fn row_held(store: &Arc<PostgresStore>, partition: &str, by: Instant)
     })
 }
 
+/// The words a range is held in whose open is owed to a writer group past
+/// the count, and why it is not moved on.
+fn past_the_count(partition: &str, row: &Assigned, why: &str) -> String {
+    let group = row.writer_group;
+    let why = format!(
+        "its open is owed to writer group {group}, past the count of them, and {why}: raise the \
+         count of writer groups to {} again",
+        group + 1
+    );
+    meridian_changes::not_served(partition, &why)
+}
+
 impl Mover {
     /// `partition`, its row `row` the record holds `open`, where its row in
     /// the database the record names is a move's target let go after the
@@ -92,11 +108,14 @@ impl Mover {
     /// opened where its row there is not open: the sweep's, and a move's
     /// asked for by the count or by hand ([`Self::owing`]). Answers the
     /// switch it ran, none where it reopened the range or owed it nothing.
+    /// Owed to a group past the count: moved on ([`Self::moved_on`]), to
+    /// `to` where a move to it was asked for.
     pub(super) fn open_owed(
         &self,
         partition: &str,
         row: &Assigned,
         asked: &Asked,
+        to: Option<u32>,
     ) -> Result<Option<Ended>> {
         let here = self.database_named(partition, row.database)?;
         if here.range_tip(partition)?.is_some_and(|tip| tip.closed) {
@@ -108,7 +127,7 @@ impl Mover {
         let owed = here.under_its_lock(
             partition,
             &read,
-            |tip, by| self.owed(partition, row, here, tip.as_ref(), by),
+            |tip, by| self.owed_now(partition, row, here, tip.as_ref(), by),
             |owed| {
                 if let Owed::Hold(words, stores) = owed {
                     for store in stores {
@@ -124,6 +143,14 @@ impl Mover {
                 Ok(None)
             }
             Owed::Hold(words, _) => Err(StoreError::Unavailable(words)),
+            Owed::On(left) => {
+                let count = self.groups.count();
+                let placed =
+                    || meridian_changes::groups::owner(crate::range::dataset_of(partition), count);
+                let to = to.filter(|to| *to < count).unwrap_or_else(placed);
+                self.moved_on(partition, row, here, (left, to), asked)
+                    .map(Some)
+            }
             Owed::Switch(source, from) => self
                 .switch_owed(partition, &read, (source, from), here, None, asked)
                 .map(Some),
@@ -134,7 +161,7 @@ impl Mover {
             Owed::Reopen => {
                 meridian_changes::moves::points::reached("lake.owed.listed", partition)
                     .map_err(StoreError::Unavailable)?;
-                self.reopen(partition, &read, &|tip, by| match self.owed(
+                self.reopen(partition, &read, &|tip, by| match self.owed_now(
                     partition,
                     row,
                     here,
@@ -160,17 +187,7 @@ impl Mover {
     /// record has named with no close of one there, which left its pointer
     /// at home at most.
     pub(super) fn owing(&self, partition: &str, to: (u32, u32)) -> Result<Option<Assigned>> {
-        let Some((open, _)) = &self.record else {
-            return Ok(None);
-        };
-        let item = Item {
-            store: "lake".into(),
-            item: partition.to_string(),
-        };
-        let row = open()
-            .map_err(|failed| meridian_changes::seat::silent(&failed))
-            .and_then(|mut client| assignment::now(&mut client, &item))
-            .map_err(StoreError::Unavailable)?;
+        let row = self.assigned_now(partition)?;
         let Some(row) = row.filter(|row| row.moving_to.is_none()) else {
             return Ok(None);
         };
@@ -180,6 +197,74 @@ impl Mover {
             && (row.writer_group, row.database) == (to.0, Some(to.1))
             && (head.as_ref()).is_none_or(|head| head.writer_group == Some(row.writer_group));
         Ok(Some(row).filter(|row| !home && owes(row, head.as_ref())))
+    }
+
+    /// [`Self::owed`], and what follows where the group its open is owed to
+    /// is past the count, lowered since: nobody writes for that group, so
+    /// nothing is opened for it. Its copy `here`, whole at the close, is
+    /// what the range is moved on from; one that is not, or a source back
+    /// open, is held until the group is back. An undone move's reopen is no
+    /// such open: its rows are its group's own, moved by the count after.
+    fn owed_now(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        here: &Arc<PostgresStore>,
+        tip: Option<&RangeTip>,
+        by: Instant,
+    ) -> Result<Owed<'_>> {
+        let owed = self.owed(partition, row, here, tip, by)?;
+        if row.writer_group < self.groups.count() {
+            return Ok(owed);
+        }
+        let whole =
+            tip.is_some_and(|tip| tip.held == tip.head && row.closed_sequence == Some(tip.head));
+        Ok(match owed {
+            Owed::Switch(source, left) if whole => {
+                Owed::On(Some(left).filter(|_| Arc::ptr_eq(source, here)))
+            }
+            Owed::Switch(..) | Owed::From(..) => {
+                let open = match owed {
+                    Owed::From(back_open::Owed::Finish, source, _) => vec![source],
+                    _ => Vec::new(),
+                };
+                let why = "its copy there is not all that is owed";
+                Owed::Hold(past_the_count(partition, row, why), self.beside(here, open))
+            }
+            owed => owed,
+        })
+    }
+
+    /// `partition` moved on from its copy `here`, whole at its last move's
+    /// close, to writer group `to`: an ordinary move, the record written
+    /// first, under a new token. In a stream, only within one
+    /// database: `left`, the group its row there still names, stopped at the
+    /// range's writes and its place is where they are taken from. Let go to
+    /// a group in another database, the place kept is that group's alone.
+    fn moved_on(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        here: &Arc<PostgresStore>,
+        (left, to): (Option<u32>, u32),
+        asked: &Asked,
+    ) -> Result<Ended> {
+        let within = left.is_some() && Arc::ptr_eq(self.database_of(to), here);
+        if here.stream_key()?.is_some() && !within {
+            // INTERIM(v32): in ha, a range whose open is owed to a writer group in another database is held unserved once the count of writer groups is lowered past it, until the count is raised again; ended by lowering a count finishing every move first
+            let why = "the place in the write-ahead stream its writes are taken from is kept for \
+                       that group alone";
+            let words = past_the_count(partition, row, why);
+            here.hold_one(partition, words.clone());
+            return Err(StoreError::Unavailable(words));
+        }
+        if !self.target_ready(partition, to) {
+            return Err(StoreError::Unavailable(format!(
+                "{partition} is not moved on to writer group {to} yet: its writer has not taken \
+                 over"
+            )));
+        }
+        self.move_from(partition, (row.writer_group, here), to, asked)
     }
 
     /// What `partition` is owed in `here`, the database its open `row`
@@ -460,11 +545,6 @@ impl Mover {
     ) -> Result<Ended> {
         let row = read.row();
         let group = row.writer_group;
-        if group >= self.groups.count() {
-            return Err(StoreError::Unavailable(format!(
-                "{partition}'s open is owed to writer group {group}, past the count: not opened"
-            )));
-        }
         meridian_changes::moves::points::reached("lake.owed.listed", partition)
             .map_err(StoreError::Unavailable)?;
         // Its source's row in another database fenced before the open, where

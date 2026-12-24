@@ -215,6 +215,16 @@ fn not_finished_where_the_record_keeps_no_close() {
     made.stays_held("the record holds no close");
 }
 
+/// 1, where the source names the group the record does: the sweep that
+/// holds it does not have it opened by the count's move after.
+#[test]
+fn not_opened_by_the_count_where_the_record_keeps_no_close() {
+    let made = beside("lake-beside-1-count");
+    in_record(&made, "closed_sequence = NULL");
+    made.set(2, "writer_group = 0");
+    made.stays_held("the record holds no close");
+}
+
 /// 2: the copy lost its end and its head did not.
 #[test]
 fn not_finished_where_the_copy_is_not_whole() {
