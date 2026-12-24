@@ -11,9 +11,7 @@ metadata:
 spec:
   replicas: {{ include "meridian-runtime.memberCount" (dict "top" $ "component" "instrument" "values" .Values.instrument) }}
   revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
-  {{- if include "meridian-runtime.leased" (dict "top" $ "component" "instrument" "values" .Values.instrument) }}
   {{- include "meridian-runtime.memberStrategy" (dict "top" $ "component" "instrument" "values" .Values.instrument) | nindent 2 }}
-  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ include "meridian-runtime.name" . }}

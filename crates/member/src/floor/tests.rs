@@ -590,3 +590,34 @@ async fn a_floor_listing_an_identity_the_record_does_not_name_is_raised_once() {
         "named now: answered"
     );
 }
+
+/// PR CI 51298530781's ha upgrade: a migrate's session on the record met
+/// its database's primary stopping, and said "the connect to the record: db
+/// error" -- the client's word for every refusal, a wrong password's too.
+/// A session not made says the server's own words and its SQLSTATE: what
+/// tells a database restarting, which is waited for, from one that refused
+/// the login, which is not.
+#[test]
+fn a_session_refused_by_a_database_shutting_down_says_the_servers_words_and_sqlstate() {
+    let port = crate::reach::fakes::shutting_down();
+    let config: postgres::Config = format!("postgres://m:m@127.0.0.1:{port}/m?sslmode=disable")
+        .parse()
+        .unwrap();
+    let tls = meridian_changes::tls::database_tls().expect("no TLS configured in a unit test");
+    let refused = match opened(&config, tls) {
+        Ok(_) => panic!("a session was made on a server that refuses every one"),
+        Err(refused) => refused,
+    };
+    assert!(
+        refused.starts_with("the connect to the record: "),
+        "it does not say which connect: {refused}"
+    );
+    assert!(
+        refused.contains("the database system is shutting down"),
+        "it does not say the server's words: {refused}"
+    );
+    assert!(
+        refused.contains("[sqlstate 57P03]"),
+        "it does not say the SQLSTATE: {refused}"
+    );
+}
