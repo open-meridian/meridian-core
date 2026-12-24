@@ -24,6 +24,8 @@ mod elsewhere;
 mod looks;
 #[path = "closes/lower.rs"]
 mod lower;
+#[path = "closes/strays.rs"]
+mod strays;
 #[path = "closes/taken_back.rs"]
 mod taken_back;
 #[path = "closes/unheld.rs"]

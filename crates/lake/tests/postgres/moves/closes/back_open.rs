@@ -9,20 +9,20 @@ use super::*;
 
 /// The three databases, group 0's stores over them, a range moved from
 /// database 2 to database 0 and closed at `closed`, and the record.
-struct Beside {
-    urls: Vec<Scratch>,
-    zeros: Vec<Arc<PostgresStore>>,
-    range: String,
-    record: Scratch,
-    closed: i64,
+pub(super) struct Beside {
+    pub(super) urls: Vec<Scratch>,
+    pub(super) zeros: Vec<Arc<PostgresStore>>,
+    pub(super) range: String,
+    pub(super) record: Scratch,
+    pub(super) closed: i64,
 }
 
 /// What a sweep changes: each database's row.
-type Rows = Vec<Option<(i32, i64, i32, String, i64)>>;
+pub(super) type Rows = Vec<Option<(i32, i64, i32, String, i64)>>;
 
 /// The range switched to database 0 and not opened there, its source open
 /// again in database 2 as a writer's take left it.
-fn beside(tag: &str) -> Beside {
+pub(super) fn beside(tag: &str) -> Beside {
     let (urls, zeros, range, record) = three_databases(tag);
     let made = Beside {
         closed: head_of(&urls[2], &range),
@@ -47,7 +47,7 @@ fn beside(tag: &str) -> Beside {
 }
 
 impl Beside {
-    fn mover(&self, holder: &str) -> Mover {
+    pub(super) fn mover(&self, holder: &str) -> Mover {
         Mover::new(
             self.zeros.clone(),
             self.zeros[0].groups(),
@@ -60,7 +60,7 @@ impl Beside {
         .through_record(opener(&self.record), taken_of(&self.record, holder, 3))
     }
 
-    fn set(&self, d: usize, what: &str) {
+    pub(super) fn set(&self, d: usize, what: &str) {
         set(&self.urls[d], &self.range, what);
     }
 
@@ -75,7 +75,7 @@ impl Beside {
             .unwrap();
     }
 
-    fn rows(&self) -> Rows {
+    pub(super) fn rows(&self) -> Rows {
         let row = |url: &Scratch| {
             session(url)
                 .query_opt(
@@ -97,14 +97,14 @@ impl Beside {
         self.said()
     }
 
-    fn said(&self) -> String {
+    pub(super) fn said(&self) -> String {
         let here = self.zeros[0].item_served(&self.range);
         here.err().unwrap_or_else(|| "not held".into())
     }
 
     /// Held in database 0 and database 2, for `why`, by one sweep, and by
     /// the whole of the next: the count's moves come after the owed ones.
-    fn stays_held(&self, why: &str) {
+    pub(super) fn stays_held(&self, why: &str) {
         self.held_for(self.not_finished(), why);
         let before = self.rows();
         let mover = self.mover("lake-0-whole");
@@ -115,7 +115,7 @@ impl Beside {
         self.held_for(self.said(), why);
     }
 
-    fn held_for(&self, words: String, why: &str) {
+    pub(super) fn held_for(&self, words: String, why: &str) {
         for said in ["lake database 0", "until it is reconciled", why] {
             assert!(words.contains(said), "{said} not said: {words}");
         }
@@ -129,7 +129,7 @@ impl Beside {
     /// The source let go at the close and the range open in database 0
     /// under the record's token, with the source's rows; the record as it
     /// was.
-    fn finished(&self, row: &meridian_changes::assignment::Assigned) {
+    pub(super) fn finished(&self, row: &meridian_changes::assignment::Assigned) {
         assert_eq!(now(&self.record, &self.range), *row, "the record written");
         let rows = self.rows();
         let (source, target) = (rows[2].clone().unwrap(), rows[0].clone().unwrap());
@@ -155,7 +155,7 @@ fn set(url: &str, range: &str, what: &str) {
 }
 
 /// The item's own row and its seat, as `what` sets them in the record.
-fn in_record(made: &Beside, what: &str) {
+pub(super) fn in_record(made: &Beside, what: &str) {
     let set = format!("UPDATE ownership_assignment SET {what} WHERE store = 'lake' AND item = $1");
     let mut client = session(&made.record);
     assert_eq!(client.execute(&set, &[&made.range]).unwrap(), 1);
@@ -551,6 +551,24 @@ fn a_range_held_beside_its_open_source_is_not_moved_by_hand() {
         assert_eq!(made.rows(), before, "to group {target}: a row changed");
         assert_eq!(now(&made.record, &made.range), row, "the record written");
     }
+}
+
+/// A row with no close, held by the sweep as a mismatch: to the group and
+/// database the record names already, a move by hand opens it no more than
+/// the sweep does.
+#[test]
+fn a_range_held_with_no_close_is_not_opened_by_hand() {
+    let made = beside("lake-beside-hand-1");
+    in_record(&made, "closed_sequence = NULL");
+    made.set(2, "writer_group = 0");
+    made.stays_held("the record holds no close");
+    let before = made.rows();
+    let asked = made.mover("lake-0-hand");
+    assert!(asked.begin(&made.range));
+    let refused = asked.run(&made.range, 0, &Asked::default());
+    let words = format!("{:?}", refused.expect_err("moved"));
+    assert!(words.contains("the record holds no close"), "{words}");
+    assert_eq!(made.rows(), before, "a row changed");
 }
 
 /// The same with every condition met: the move by hand to the group the

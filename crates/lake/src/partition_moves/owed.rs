@@ -26,8 +26,18 @@ enum Owed<'a> {
     /// at the close: moved on from it. None where its source is in another
     /// database, else the group its row here names.
     On(Option<u32>),
-    /// To be held unserved in each of these databases' stores, so named.
-    Hold(String, Vec<&'a Arc<PostgresStore>>),
+    /// To be held unserved in each of these databases' stores, so named:
+    /// what the databases hold is a mismatch, or one did not answer.
+    Hold(String, Vec<&'a Arc<PostgresStore>>, Found),
+}
+
+/// What a range is held for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Found {
+    Mismatch,
+    /// Not known to be one: a database that did not answer, or a count to be
+    /// raised again.
+    Waits,
 }
 
 /// One database's row of a range and the token it is held at, none where it
@@ -129,9 +139,9 @@ impl Mover {
             &read,
             |tip, by| self.owed_now(partition, row, here, tip.as_ref(), by),
             |owed| {
-                if let Owed::Hold(words, stores) = owed {
+                if let Owed::Hold(words, stores, found) = owed {
                     for store in stores {
-                        store.hold_one(partition, words.clone());
+                        store.hold_owed(partition, words.clone(), *found == Found::Mismatch);
                     }
                 }
             },
@@ -142,7 +152,7 @@ impl Mover {
                 here.held_as_found(partition);
                 Ok(None)
             }
-            Owed::Hold(words, _) => Err(StoreError::Unavailable(words)),
+            Owed::Hold(words, ..) => Err(StoreError::Unavailable(words)),
             Owed::On(left) => {
                 let count = self.groups.count();
                 let placed =
@@ -169,7 +179,7 @@ impl Mover {
                     by,
                 )? {
                     Owed::Reopen => Ok(()),
-                    Owed::Hold(words, _) => Err(StoreError::Unavailable(words)),
+                    Owed::Hold(words, ..) => Err(StoreError::Unavailable(words)),
                     _ => Err(StoreError::Unavailable(format!(
                         "{partition}'s rows in the lake's databases changed since they were \
                              read: not reopened"
@@ -229,7 +239,8 @@ impl Mover {
                     _ => Vec::new(),
                 };
                 let why = "its copy there is not all that is owed";
-                Owed::Hold(past_the_count(partition, row, why), self.beside(here, open))
+                let words = past_the_count(partition, row, why);
+                Owed::Hold(words, self.beside(here, open), Found::Waits)
             }
             owed => owed,
         })
@@ -326,7 +337,7 @@ impl Mover {
         if let Some(words) = self.silent(partition, here, &rows, |store| {
             !open.is_empty() || rests_on(store)
         }) {
-            return Ok(Owed::Hold(words, self.beside(here, open)));
+            return Ok(Owed::Hold(words, self.beside(here, open), Found::Waits));
         }
         if let Some(owed) = self.back_open(partition, row, here, &rows) {
             return Ok(owed);
@@ -346,7 +357,11 @@ impl Mover {
                 past.head.max(past.rows)
             );
             let words = meridian_changes::not_served(partition, &why);
-            return Ok(Owed::Hold(words, self.beside(here, Vec::new())));
+            return Ok(Owed::Hold(
+                words,
+                self.beside(here, Vec::new()),
+                Found::Mismatch,
+            ));
         }
         let mut at_home = None;
         for (other, its) in self.stores.iter().zip(rows) {
@@ -420,7 +435,7 @@ impl Mover {
                         places.join(" and ")
                     ),
                 );
-                Owed::Hold(words, self.beside(here, open))
+                Owed::Hold(words, self.beside(here, open), Found::Mismatch)
             }
         })
     }
@@ -492,7 +507,11 @@ impl Mover {
         let mut read = Vec::new();
         let rows = self.rows_held(partition, by);
         if let Some(words) = self.silent(partition, here, &rows, |_| true) {
-            return Ok(Owed::Hold(words, self.beside(here, Vec::new())));
+            return Ok(Owed::Hold(
+                words,
+                self.beside(here, Vec::new()),
+                Found::Waits,
+            ));
         }
         let mut why = back_open::none_past(closed, &self.as_held(&rows)).err();
         for (store, row_there) in self.stores.iter().zip(rows) {
@@ -513,7 +532,11 @@ impl Mover {
             return Ok(Owed::From(back_open::Owed::CopyAgain, source, *from));
         }
         let words = assignment::close_held_by(partition, closed, whole.len(), &read, why);
-        Ok(Owed::Hold(words, self.beside(here, Vec::new())))
+        Ok(Owed::Hold(
+            words,
+            self.beside(here, Vec::new()),
+            Found::Mismatch,
+        ))
     }
 
     /// `partition`'s row in each of the lake's databases, asked of all at
@@ -601,8 +624,8 @@ impl Mover {
                 if owed == Some(back_open::Owed::Finish)
                     && aborted.cause == MoveAbortCause::Digest as i32
                 {
-                    source.hold_one(partition, words.clone());
-                    here.hold_one(partition, words.clone());
+                    source.hold_owed(partition, words.clone(), true);
+                    here.hold_owed(partition, words.clone(), true);
                 }
                 Err(StoreError::Unavailable(words))
             }

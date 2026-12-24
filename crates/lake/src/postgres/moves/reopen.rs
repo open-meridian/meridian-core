@@ -205,6 +205,24 @@ impl PostgresStore {
         self.fence.hold_one(item, self.with_its_stream(why));
     }
 
+    /// [`Self::hold_one`], for what the mover found of a range whose last
+    /// move is owed, or that another database holds open
+    /// ([`meridian_changes::Fence::hold_owed`]).
+    pub(crate) fn hold_owed(&self, item: &str, why: String, mismatch: bool) {
+        self.fence
+            .hold_owed(item, self.with_its_stream(why), mismatch);
+    }
+
+    /// The words `item` is held with as a mismatch, where it is.
+    pub(crate) fn mismatch(&self, item: &str) -> Option<String> {
+        self.fence.mismatch(item)
+    }
+
+    /// The mover's own hold of `item` ends, and no other.
+    pub(crate) fn settled(&self, item: &str) {
+        self.fence.settled(item);
+    }
+
     /// `why`, a hold's words, and in `ha` what waits with it.
     pub(super) fn with_its_stream(&self, why: String) -> String {
         match self.stream_identity() {

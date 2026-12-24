@@ -11,6 +11,7 @@ mod held;
 mod named;
 mod opened;
 mod reopen;
+mod strays;
 mod switching;
 mod take_back;
 

@@ -48,6 +48,7 @@ use crate::store::{Result, StoreError};
 mod owed;
 mod points;
 mod serving;
+mod strays;
 pub use serving::serve;
 
 /// Whether the sweep owes the range the record's open `row` names anything
@@ -473,10 +474,10 @@ impl Mover {
                 Some(to) => self.finish_or_undo_one(&partition, &held.assigned, to),
                 None => {
                     let here = held.assigned.database.unwrap_or(0) as usize;
-                    let Some(heads) = heads.get(here).and_then(Option::as_ref) else {
+                    let Some(listed) = heads.get(here).and_then(Option::as_ref) else {
                         continue;
                     };
-                    if !owes(&held.assigned, heads.get(&partition)) {
+                    if !owes(&held.assigned, listed.get(&partition)) {
                         // Open as the record says: a hold an act refused
                         // before left here ends too, where its open was
                         // committed after all and this database silent then.
@@ -484,6 +485,7 @@ impl Mover {
                             self.stores[here].held_as_found(&partition);
                         }
                         self.end_points(&partition, &held.assigned, &points);
+                        self.only_there(&partition, &held.assigned, &heads, &mut left);
                         continue;
                     }
                     // Its last move's open was answered with that move; one
@@ -494,11 +496,14 @@ impl Mover {
                 }
             };
             match done {
-                Ok(Some(ended)) => {
-                    self.log(&ended);
-                    finished.push(ended);
+                // Its finish first: it brings what its source holds.
+                Ok(ended) => {
+                    if let Some(ended) = ended {
+                        self.log(&ended);
+                        finished.push(ended);
+                    }
+                    self.only_there(&partition, &held.assigned, &heads, &mut left);
                 }
-                Ok(None) => {}
                 Err(failed) => {
                     self.held_as_found(&partition, &held.assigned);
                     tracing::warn!(
@@ -512,6 +517,38 @@ impl Mover {
             }
         }
         (finished, left)
+    }
+
+    /// `partition`, its last move owed nothing more, looked for in the other
+    /// databases ([`Self::strays`]), as `heads` lists each; and only with
+    /// nothing left against it does this mover's own hold of it end. Left
+    /// as it is, in `left`, where one is a mismatch or was not read. Nothing
+    /// of a range the record held `moving`.
+    fn only_there(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        heads: &[Option<BTreeMap<String, Head>>],
+        left: &mut BTreeSet<String>,
+    ) {
+        if row.moving_to.is_some() {
+            return;
+        }
+        match self.strays(partition, row, heads) {
+            Ok(true) => self
+                .stores
+                .iter()
+                .for_each(|store| store.settled(partition)),
+            Ok(false) => {}
+            Err(failed) => {
+                tracing::warn!(
+                    partition,
+                    %failed,
+                    "a range open in another database than the record names was not let go there"
+                );
+                left.insert(partition.to_string());
+            }
+        }
     }
 
     /// The store of the database `database` the record names for
@@ -1122,6 +1159,11 @@ impl Mover {
                      record names the range. Not moved further by this: ask again"
                 ))
             });
+        }
+        // Held as a mismatch by the sweep: no move has a shorter way past it.
+        let mut stores = self.stores.iter();
+        if let Some(words) = stores.find_map(|store| store.mismatch(partition)) {
+            return Err(StoreError::Unavailable(words));
         }
         let (from, source) = match away {
             Some((group, d)) => (group, &self.stores[d]),
