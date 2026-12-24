@@ -208,3 +208,75 @@ fn a_hold_by_a_close_since_replaced_ends_at_the_next_open_here() {
     assert!(served.is_ok(), "opened again, and held: {served:?}");
     super::super::super::seats::act_once(store.as_ref(), &moved.account).expect("written");
 }
+
+/// Group 0's member with its seat taken and raised in both databases of
+/// `moved`: its stores, and the book's mover, over them.
+fn group_0s_member(moved: &MovedAcross) -> (Vec<Arc<PostgresStore>>, Mover) {
+    let urls: Vec<&str> = moved.urls.iter().map(|url| &**url).collect();
+    let by = super::super::super::moved_in::take_of(&moved.record, 0, "bor-0-next");
+    let stores = super::super::super::moved_in::members_stores(&urls, &moved.record, 0);
+    for store in &stores {
+        store.take_over(&by).expect("raised");
+    }
+    let seat = assignment::Mover {
+        holder: by.member.clone(),
+        seat: by.token.expect("a token"),
+    };
+    let mover = mover_over(stores.clone(), stores[0].groups(), &moved.record, seat);
+    (stores, mover)
+}
+
+/// A partition of the mover's own group copied again, its open refused: it
+/// is held on both sides, until the next sweep opens it, or this one finds
+/// it open, committed after all or by another. Before, a head found open
+/// was owed nothing, and the hold stayed: the member refused the partition
+/// until it took its seat again.
+#[test]
+fn a_copy_made_again_whose_open_was_refused_is_served_by_the_next_sweep() {
+    for committed in [false, true] {
+        let moved = super::lower::open_across(&format!("bor_holds_again_{committed}"));
+        // Its source's accounts stay: the failover came before their let-go.
+        let accounts = "book.look.forget";
+        points::arm(
+            accounts,
+            &moved.partition,
+            Arc::new(|_: &str| Err("not yet".into())),
+        );
+        let ran = moved.moved_back();
+        points::disarm(accounts, &moved.partition);
+        assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+        super::lower::end_lost(&moved.urls[0], &moved.partition);
+        let (stores, mover) = group_0s_member(&moved);
+        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (url, record, of) = (
+            moved.urls[0].to_string(),
+            moved.record.clone(),
+            moved.partition.clone(),
+        );
+        let met = Arc::clone(&refused);
+        points::arm(
+            "book.open.asked",
+            &moved.partition,
+            Arc::new(move |_: &str| -> Result<(), String> {
+                met.store(true, std::sync::atomic::Ordering::SeqCst);
+                if committed {
+                    opened_by_another(&url, &record, &of, 0);
+                }
+                Err("the database's answer was lost".into())
+            }),
+        );
+        let said = super::looks::said_by(|| format!("{:?}", mover.finish_or_undo()));
+        points::disarm("book.open.asked", &moved.partition);
+        assert!(refused.load(std::sync::atomic::Ordering::SeqCst), "{said}");
+        assert_eq!(
+            stores[0].serves(&moved.partition).is_ok(),
+            committed,
+            "held while its open is owed, and no longer"
+        );
+        mover.finish_or_undo();
+        let served = stores[0].serves(&moved.partition);
+        assert!(served.is_ok(), "committed: {committed}: {served:?}");
+        assert_eq!(head(&moved.urls[0], &moved.partition).3, "open");
+        super::super::super::seats::act_once(stores[0].as_ref(), &moved.account).expect("written");
+    }
+}

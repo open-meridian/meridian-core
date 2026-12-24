@@ -4,6 +4,7 @@
 //! holds in memory follows the act's outcome.
 
 use super::deposed::once_at;
+use super::taken_back::{moved, streamed};
 use super::*;
 use std::time::Duration;
 
@@ -327,4 +328,21 @@ fn a_hold_ends_where_the_record_and_the_row_name_another_group() {
         !words.contains(meridian_changes::seat::CONTROL_SILENT),
         "waits for a record it does not need: {words}"
     );
+}
+
+/// A range held for a move's open whose refusal was the last this member
+/// heard of it: the open was committed after all, and the database did not
+/// answer the look that would have ended the hold. The next sweep ends it.
+/// Before, a row found open was owed nothing, and the hold stayed until the
+/// member took its seat again.
+#[test]
+fn a_hold_left_on_a_range_since_open_is_ended_by_the_next_sweep() {
+    let (a, record, partition) = streamed("lake-read-left");
+    moved(&a, &record, &partition);
+    assert_eq!(range_row(&a.urls[1], &partition).3, "open");
+    a.zeros[1].hold_moving(&partition);
+    a.zeros[1].item_served(&partition).expect_err("held");
+    sweep(&a, &record);
+    let served = a.zeros[1].item_served(&partition);
+    assert!(served.is_ok(), "open, and held: {served:?}");
 }

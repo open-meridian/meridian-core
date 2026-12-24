@@ -448,13 +448,17 @@ impl Mover {
                 let Some(heads) = heads.get(here).and_then(Option::as_ref) else {
                     continue;
                 };
-                if let Err(failed) = self.owed(&partition, &held.assigned, heads.get(&partition)) {
-                    tracing::warn!(
+                match self.owed(&partition, &held.assigned, heads.get(&partition)) {
+                    // Owed nothing now. What an act refused before left held
+                    // ends here where its open was committed after all, its
+                    // answer lost, or another made it.
+                    Ok(()) => self.stores[here].held_as_found(&partition),
+                    Err(failed) => tracing::warn!(
                         partition,
                         %failed,
                         "a head let go under a row the record holds open, or behind its last \
                          move's close, is not opened yet"
-                    );
+                    ),
                 }
                 continue;
             };

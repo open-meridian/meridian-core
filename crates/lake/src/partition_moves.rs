@@ -442,6 +442,12 @@ impl Mover {
                         continue;
                     };
                     if !owes(&held.assigned, heads.get(&partition)) {
+                        // Open as the record says: a hold an act refused
+                        // before left here ends too, where its open was
+                        // committed after all and this database silent then.
+                        if self.stores[here].item_served(&partition).is_err() {
+                            self.stores[here].held_as_found(&partition);
+                        }
                         self.end_points(&partition, &held.assigned, &points);
                         continue;
                     }

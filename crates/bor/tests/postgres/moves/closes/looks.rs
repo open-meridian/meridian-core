@@ -305,7 +305,7 @@ impl Change {
 
 /// What this thread logs while `act` runs: a sweep says there why it left a
 /// partition as it was.
-fn said_by(act: impl FnOnce() -> String) -> String {
+pub(super) fn said_by(act: impl FnOnce() -> String) -> String {
     #[derive(Clone, Default)]
     struct Said(Arc<Mutex<String>>);
     impl tracing::field::Visit for Said {
