@@ -473,6 +473,33 @@ fn an_open_partition_past_a_lowered_count_out_of_reach_is_refused_by_name() {
     assert!(words.contains(&book.partition), "{words}");
 }
 
+/// The same with its head of an older generation than its row, at a higher
+/// epoch, as a restore leaves one: compared by the whole token under the lock
+/// too, and held by name.
+#[test]
+fn a_head_of_an_older_generation_at_a_higher_epoch_is_held_past_a_lowered_count() {
+    let book = three_lowered("bor_three_restored", 2, 2, 1);
+    losing(&book.record)
+        .execute(
+            "UPDATE ownership_generation SET generation = generation + 1",
+            &[],
+        )
+        .unwrap();
+    let token = now(&book.record, &book.partition).token;
+    losing(&book.urls[0])
+        .execute(
+            "UPDATE book_partition_head SET epoch = $2 WHERE partition = $1",
+            &[&book.partition, &(token.epoch as i64 + 100)],
+        )
+        .unwrap();
+    let (_, epoch, generation, _) = book.head();
+    assert!(generation < token.generation as i32 && epoch > token.epoch as i64);
+    book.mover().finish_or_undo();
+    let store = book.members[0].database(0);
+    let words = store.serves(&book.partition).expect_err("held").to_string();
+    assert!(words.contains("not raised by writer group 1"), "{words}");
+}
+
 /// Three writer groups, one, and three again, each started: what the one
 /// wrote meanwhile is kept, and the group the record names writes on.
 #[test]

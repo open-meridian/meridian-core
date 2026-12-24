@@ -471,7 +471,7 @@ impl Mover {
                 );
                 let words = past_the_count(partition, row, &why);
                 self.held_open(partition, row, words, false, |tip| {
-                    tip.epoch <= row.token.epoch
+                    (tip.generation, tip.epoch) <= (row.token.generation, row.token.epoch)
                 })?;
                 Left::Nothing
             }

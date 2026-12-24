@@ -5342,6 +5342,8 @@ pub struct Tip {
     pub held_at_ns: i64,
     pub writer_group: Option<u32>,
     pub epoch: u64,
+    /// The generation of its token, whose epoch is `epoch`.
+    pub generation: u32,
     /// Let go by a move (M2 3.3): nothing commits under it.
     pub let_go: bool,
     /// It says this database holds the partition whole ([`whole`]).
@@ -5364,7 +5366,7 @@ pub struct Head {
 fn tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<Tip>> {
     let Some(head) = client
         .query_opt(
-            "SELECT sequence, last_digest, writer_group, epoch, state, copy_whole
+            "SELECT sequence, last_digest, writer_group, epoch, state, copy_whole, generation
                FROM book_partition_head
               WHERE partition = $1",
             &[&partition],
@@ -5385,6 +5387,7 @@ fn tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<Tip
         head_digest: head.get::<_, Option<Vec<u8>>>(1).unwrap_or_default(),
         writer_group: head.get::<_, Option<i32>>(2).map(|g| g as u32),
         epoch: head.get::<_, i64>(3) as u64,
+        generation: head.get::<_, i32>(6) as u32,
         let_go: head.get::<_, &str>(4) == meridian_changes::moves::LET_GO,
         whole: head.get(5),
         held: held
