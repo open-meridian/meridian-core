@@ -1020,3 +1020,54 @@ async fn a_standing_by_whose_verdict_panics_ends_not_ready() {
     }
     assert_eq!(holder(&api), Some("bor-old_1".into()));
 }
+
+/// A standing-by told to stop says not ready as it returns (the
+/// coordinator's ruling, 2026-12-24, found by the join's session). A
+/// standby ready beside its writer is told to stop: it stands by no
+/// longer, holding nothing, its verdict stopped with it, and the process
+/// is not ready then or after. Before, nothing said so on that path: the
+/// verdict's last word stood, and the process read ready until it exited.
+#[tokio::test(start_paused = true)]
+async fn a_standing_by_told_to_stop_is_not_ready_as_it_returns() {
+    let (_broker, bus) = a_broker("ready-told-to-stop");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing_by = StandingBy {
+        bus: Arc::clone(&bus),
+        component: "bor",
+        domain: Some("book"),
+        ready_lag: READY_LAG,
+        look_every: SECOND,
+        newer: None,
+    };
+    let (stop, mut told) = tokio::sync::watch::channel(false);
+    let (mut elector, gate) = (a_member(&api, "bor-b_1"), Arc::clone(&seen));
+    let standing = tokio::spawn(async move {
+        standing_by
+            .until_held_seeing(&mut elector, &mut told, Some(gate))
+            .await
+    });
+    until("ready", ready).await;
+    stop.send_replace(true);
+    assert_eq!(
+        tokio::time::timeout(3 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(false)),
+        "told to stop: it stands by no longer, and holds nothing"
+    );
+    let ready_at_the_stop = ready();
+    tokio::time::sleep(5 * SECOND).await;
+    assert!(
+        !ready_at_the_stop && !ready(),
+        "standing by no longer, and the process reads ready (as it stopped: \
+         {ready_at_the_stop}; 5 s on: {})",
+        ready()
+    );
+    assert_eq!(holder(&api), Some("bor-old_1".into()));
+}

@@ -153,10 +153,14 @@ impl StandingBy {
         // next.
         tasks.push(("report", reporting));
         stopped_and_waited_for(tasks).await;
+        // Not ready either way, said once its tasks have stopped: holding
+        // nothing -- told to stop, or a task of its own ended -- nothing
+        // else says so before the process ends, and the verdict's last
+        // word stood; holding the Lease, it is a writer not yet serving.
+        crate::mark_ready(false);
         if !holds {
             return false;
         }
-        crate::mark_ready(false);
         said().set_lag_ms(0);
         said().set_mode(Mode::Writer);
         tracing::info!(
