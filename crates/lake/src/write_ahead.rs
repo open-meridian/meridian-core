@@ -1659,7 +1659,7 @@ async fn written_until_gone(
             // Kept to be tried again one write at a time (step 3d, group
             // commit; section 6.5): a batch is at most 512 KiB.
             let each = (batch.len() > 1).then(|| batch.clone());
-            // INTERIM(v32): a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent and the cluster check's pause of the lake green
+            // INTERIM(v32): a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent green; the cluster check's pause of the lake is not asserted while this stands, and a run that keeps its bound says the registered gap was not met here, never that it is closed
             // Where a move's switch holds it past its bound, each write
             // this group answers is refused for it (review c5r M2).
             let held = writer.held_refusals(&batch);

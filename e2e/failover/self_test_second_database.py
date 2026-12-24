@@ -226,8 +226,20 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         paused, row = second.pause_faults(second.FLOOD_ITEM, [1000], 0, 40000, 15), "v32\ta row"
         self.assertTrue(paused)
         self.assertEqual(second.pause_as_registered("lake", paused, row, 15), [])
-        # Held beside its row: the check fails and says to delete the row.
-        self.names(second.pause_as_registered("lake", [], row, 15), "delete the row", "write_ahead.rs")
+        self.assertIn("a known gap until A2, not asserted", second.gap_said("lake", paused, row))
+        # The bound kept beside its row is no fault (PR 257, run 51527790962:
+        # the surviving item and the killed database were different groups',
+        # so the gap was not met). Said so, and never read as closed.
+        self.assertEqual(second.pause_as_registered("lake", [], row, 15), [])
+        kept = second.gap_said("lake", [], row)
+        self.assertIn("the registered gap was not met here", kept)
+        self.assertIn("not closed", kept)
+        self.assertNotIn("delete the row", kept)
+        # Nothing is said where no gap is registered, nor for the book.
+        self.assertEqual(second.gap_said("lake", [], ""), "")
+        self.assertEqual(second.gap_said("lake", paused, ""), "")
+        self.assertEqual(second.gap_said("book", [], row), "")
+        self.assertEqual(second.gap_said("book", paused, row), "")
         # Its row gone, the pause is asserted; the book's always is.
         self.assertEqual(second.pause_as_registered("lake", paused, "", 15), paused)
         self.assertEqual(second.pause_as_registered("lake", [], "", 15), [])
@@ -399,6 +411,17 @@ class TheClassAsksForItsArrangement(unittest.TestCase):
         self.assertIn("faults += pause_said(s, h, what, store, item, began_ms, ended_ms)", lose)
         self.assertRegex(lose, r'\n    if store == "lake":\n        beside_the_gap\(')
         self.assertEqual(source.count("pause_as_registered("), 2, "asked by pause_said alone")
+        said = source[source.index("def pause_said("):source.index("def beside_the_gap(")]
+        self.assertIn("s.note(f\"{what} first database: {known}\")", said, "what the gap's row left unasserted is said")
+
+    def test_the_gaps_marker_ends_with_its_unit_test_and_never_with_a_bound_kept_here(self):
+        place, words = second.PAUSE_GAP
+        root = os.path.join(os.path.dirname(second.__file__), "..", "..")
+        with open(os.path.join(root, place), encoding="utf-8") as held:
+            marker = next(line for line in held if "// INTERIM" in line and words in line)
+        self.assertIn("the registered gap was not met here", marker)
+        self.assertNotIn("pause of the lake green", marker)
+        self.assertTrue(second.pause_gap(), "its row in the register, generated from the marker")
 
     def test_the_pulse_keeps_every_write_not_acknowledged(self):
         driver = open(os.path.join(os.path.dirname(run.__file__), "driver.py"), encoding="utf-8").read()
