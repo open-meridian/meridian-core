@@ -128,6 +128,32 @@ pub fn pool<M: r2d2::ManageConnection>(size: u32) -> r2d2::Builder<M> {
         .min_idle(Some(IDLE_CONNECTIONS.min(size)))
 }
 
+/// Why a pool's last attempt to connect failed, by the database's own
+/// words and SQLSTATE ([`serving::described`]): the pool itself keeps an
+/// error's first line, which for every refusal is "db error", and gives it
+/// to one waiter only. The pool's error handler, its log line kept.
+#[derive(Clone, Debug, Default)]
+pub struct NotConnected(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+impl r2d2::HandleError<postgres::Error> for NotConnected {
+    fn handle_error(&self, failed: postgres::Error) {
+        let why = serving::described(&failed);
+        tracing::error!(target: "r2d2", "{why}");
+        *self.0.lock().expect("not poisoned") = Some(why);
+    }
+}
+
+impl NotConnected {
+    /// Why `pool` gave no connection, where it holds none; none where it
+    /// holds some, all in use, or none was refused.
+    pub fn why<M: r2d2::ManageConnection>(&self, pool: &r2d2::Pool<M>) -> Option<String> {
+        if pool.state().connections > 0 {
+            return None;
+        }
+        self.0.lock().expect("not poisoned").clone()
+    }
+}
+
 /// Where a store's members ask a partition's changes after a sequence.
 pub fn read_changes_topic(domain: &str) -> String {
     format!("platform.{domain}.internal.read-changes")

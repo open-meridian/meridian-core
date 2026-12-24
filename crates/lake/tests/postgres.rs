@@ -16940,6 +16940,79 @@ fn a_raise_whose_databases_refuse_fails_within_one_try_s_figure() {
     );
 }
 
+/// One try's time is one for every database, never each its own, and what
+/// it raised by then is kept: three databases to raise, the first two
+/// slow, and the third is not begun; the next try goes on from there.
+#[test]
+fn a_raise_past_its_time_begins_no_other_database_and_the_next_goes_on() {
+    use meridian_lake::store::StoreError;
+    let urls = databases(4);
+    let zero = spread(&urls, 0);
+    let taken = zero
+        .take_shard(took(&unique("feed"), 1), &lease(0))
+        .unwrap();
+    zero.record_shard_take(&taken).unwrap();
+    let (locked, wait) = std::sync::mpsc::channel();
+    let holding: Vec<_> = [(1, 3_000), (2, 5_500)]
+        .into_iter()
+        .map(|(database, until)| {
+            let (url, locked) = (urls[database].to_string(), locked.clone());
+            std::thread::spawn(move || {
+                let mut other = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+                let mut tx = other.transaction().unwrap();
+                tx.batch_execute("LOCK TABLE lake_shard_fence IN ACCESS EXCLUSIVE MODE")
+                    .unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(until));
+                tx.commit().unwrap();
+            })
+        })
+        .collect();
+    (0..2).for_each(|_| wait.recv().unwrap());
+    let began = std::time::Instant::now();
+    let failed = zero.reseat_shards();
+    assert!(
+        matches!(&failed, Err(StoreError::Unavailable(why)) if why.contains("what was raised is kept")),
+        "{failed:?}"
+    );
+    assert!(began.elapsed() <= meridian_lake::postgres::RESEAT_TRY_AT_MOST);
+    for held in holding {
+        held.join().unwrap();
+    }
+    assert_eq!(zero.reseat_shards().unwrap(), 1, "the last one alone");
+}
+
+/// A database that refuses the connection itself is named by its own words
+/// and SQLSTATE too, each time it is asked (the second review's finding 2).
+#[test]
+fn a_raise_whose_connection_is_refused_says_the_sqlstate_at_every_try() {
+    use meridian_lake::store::StoreError;
+    let urls = databases(2);
+    let zero = spread(&urls, 0);
+    let mut other = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    let database: String = other
+        .query_one("SELECT current_database()", &[])
+        .unwrap()
+        .get(0);
+    let mut admin = postgres::Client::connect(&test_database(), postgres::NoTls).unwrap();
+    let allowing = |yes: bool| format!("ALTER DATABASE {database} ALLOW_CONNECTIONS {yes}");
+    admin.batch_execute(&allowing(false)).unwrap();
+    admin
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+            &[&database],
+        )
+        .unwrap();
+    let tries: Vec<_> = (0..3).map(|_| zero.reseat_shards()).collect();
+    admin.batch_execute(&allowing(true)).unwrap();
+    for failed in tries {
+        let Err(StoreError::Unavailable(why)) = failed else {
+            panic!("{failed:?}");
+        };
+        assert!(why.contains("[sqlstate 55000]"), "{why}");
+    }
+}
+
 /// A failure that lasts is waited out as any other, by its own words (the
 /// review's finding 3; the CTO, 2026-12-24, batch h point 1): the login
 /// refused the insert in a database that is not database 0's, SQLSTATE

@@ -138,6 +138,7 @@ pub const SCHEMA_LOCK: i64 = 0x6c61_6b65_0000_0001_u64 as i64;
 
 pub struct PostgresStore {
     pool: Pool,
+    not_connected: meridian_changes::NotConnected,
     /// The epoch this writer's batches commit under (step 3a).
     fence: meridian_changes::Fence,
     /// Its database's identity as its connections found it (contract v30,
@@ -453,7 +454,9 @@ impl PostgresStore {
             meridian_changes::tls::database_tls().map_err(unavailable)?,
         );
         let watch = std::sync::Arc::new(meridian_changes::timeline::Watch::default());
+        let not_connected = meridian_changes::NotConnected::default();
         let pool = meridian_changes::pool(pool_size)
+            .error_handler(Box::new(not_connected.clone()))
             .connection_customizer(Box::new(meridian_changes::timeline::Watching(
                 std::sync::Arc::clone(&watch),
             )))
@@ -461,6 +464,7 @@ impl PostgresStore {
             .map_err(unavailable)?;
         Ok(Self {
             pool,
+            not_connected,
             fence: meridian_changes::Fence::new(),
             watch,
             groups: meridian_changes::groups::Groups::one(),
@@ -659,13 +663,19 @@ impl PostgresStore {
     }
 
     /// [`Self::conn`], waited for `within` at most where there is one, not
-    /// the pool's own 30 s.
+    /// the pool's own 30 s. None given in time where the pool holds none
+    /// is refused by the database's own words and SQLSTATE.
     fn conn_within(&self, within: Option<std::time::Duration>) -> Result<Connection> {
         let mut conn = match within {
             Some(within) => self.pool.get_timeout(within),
             None => self.pool.get(),
         }
-        .map_err(unavailable)?;
+        .map_err(|failed| match self.not_connected.why(&self.pool) {
+            Some(why) => {
+                StoreError::Unavailable(format!("timed out waiting for connection: {why}"))
+            }
+            None => unavailable(failed),
+        })?;
         // A connection opened on a new database timeline: the epoch raised
         // before this one commits anything there (contract v30, stage C).
         // Following it can take the seat again through the ownership
@@ -2589,7 +2599,8 @@ pub(crate) fn take_refused(
 impl PostgresStore {
     /// [`Store::reseat_shards`], one try's time ending at `by`
     /// ([`RESEAT_TRY`]; one moment for every database of a
-    /// [`crate::spread::Spread`]): nothing begun once it is used. Where
+    /// [`crate::spread::Spread`]): no statement begun once it is used, and
+    /// what is raised by then kept for the next try. Where
     /// database 0 is this one, or the only one, every shard's row is its
     /// own: nothing to raise, so no connection taken and nothing asked.
     pub(crate) fn reseat_shards_by(&self, by: std::time::Instant) -> Result<usize> {
@@ -2601,8 +2612,8 @@ impl PostgresStore {
         };
         let used = || {
             StoreError::Unavailable(format!(
-                "the plugin shards' epochs were not raised within one try's {} s: nothing of \
-                 it kept",
+                "the plugin shards' epochs were not raised in every database within one \
+                 try's {} s: what was raised is kept",
                 RESEAT_TRY.as_secs()
             ))
         };
@@ -2627,14 +2638,8 @@ impl PostgresStore {
             return Err(used());
         }
         transaction::write(&mut conn, unavailable, |tx| {
-            meridian_changes::shard_fence::seat_while(
-                tx,
-                meridian_changes::shard_fence::LAKE,
-                &numbered,
-                go_on,
-            )
-            .map_err(unavailable)?
-            .ok_or_else(used)
+            meridian_changes::shard_fence::seat(tx, meridian_changes::shard_fence::LAKE, &numbered)
+                .map_err(unavailable)
         })
     }
 
@@ -6821,21 +6826,21 @@ fn unreadable(failed: prost::DecodeError) -> StoreError {
 pub const RESEAT_CHECKOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// One try's own time, over every database it raises: looked at before each
-/// connection and each statement, and none begun once it is used -- the
-/// try fails there, its transaction rolled back, to be made again.
+/// connection and each statement, and none begun once it is used. A
+/// database raised by then stays raised, so each try goes on from there.
 pub const RESEAT_TRY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// One try's bound, as a figure, however many shards and databases: 10 s.
+/// One try's bound, as a figure, however many shards and databases: 15 s.
 /// [`RESEAT_TRY`], 5 s, and the one step in flight as it runs out: a
-/// statement, 5 s by the serving session's `statement_timeout`, or a
-/// connection, [`RESEAT_CHECKOUT`]'s 1 s. So a writer with a Lease whose
-/// raise gets nothing through holds it 29 s at most: the first failed try
-/// (10 s), one lease duration counted from it (6 s), the pause before the
-/// last try (2 s), that try (10 s) and the Lease's release (1 s); and one
-/// told to stop under a try ends within 11 s, a try and the release, well
-/// under Kubernetes' 30 s.
-// INTERIM(v33): the 10 s of one try of the plugin shards' raise as the lake starts counts a database that answers or refuses; not in it, and bounded by nothing here: on a new database timeline, the connection's own `follow_on` (its lock, the seat's re-take and its statements); COMMIT's wait for the synchronous standby where a row was made, which `statement_timeout` may not end (not tested); and a link that drops packets silently, where each step in flight, an idle connection's check at its checkout included, waits the connection's own give-up (5 s unacknowledged, about 9 s idle); so a holder whose raise hangs so keeps its Lease past the 29 s stated; owned by the proposal owed for M2 4.1.1(d), as the take's and the raise's own sum is (the review of PR 254's two waits, findings 1 and 2; the CTO, 2026-12-24, batch h point 1)
-pub const RESEAT_TRY_AT_MOST: std::time::Duration = std::time::Duration::from_secs(10);
+/// statement, 10 s, being prepared and then run, each 5 s by the serving
+/// session's `statement_timeout`; or a connection, [`RESEAT_CHECKOUT`]'s
+/// 1 s. So a writer with a Lease whose raise gets nothing through holds it
+/// 39 s at most: the first failed try (15 s), one lease duration counted
+/// from it (6 s by default), the pause before the last try (2 s), that try
+/// (15 s) and the Lease's release (1 s); and one told to stop under a try
+/// ends within 16 s, a try and the release, under Kubernetes' 30 s.
+// INTERIM(v33): the 15 s of one try of the plugin shards' raise as the lake starts counts a database that answers or refuses; not in it, and bounded by nothing here: on a new database timeline, the connection's own `follow_on` (its lock, the seat's re-take, its statements, and its wait of the pool's own 30 s for database 0 where that is out too); COMMIT's wait for the synchronous standby where a row was made, which `statement_timeout` may not end (not tested); and a server or a link that goes silent (packets dropped, or a stopped process whose host still acknowledges them), where each step in flight, an idle connection's check at its checkout included, waits the connection's own give-up (5 s unacknowledged, about 9 s idle) or for ever; and a database that is back can be found later than the 6 s, the pool trying again only every 15 s by then; so a holder whose raise hangs so keeps its Lease past the 39 s stated; owned by the proposal owed for M2 4.1.1(d), as the take's and the raise's own sum is (the reviews of PR 254's two waits; the CTO, 2026-12-24, batch h point 1)
+pub const RESEAT_TRY_AT_MOST: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
     // With each cause, because this driver's own message for most failures

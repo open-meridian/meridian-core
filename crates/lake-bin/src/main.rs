@@ -836,11 +836,11 @@ fn run() -> Result<(), String> {
         // as one that passes is, the database's own words and SQLSTATE in
         // its log, its `waiting` and its step-down (the CTO, 2026-12-24,
         // batch h point 1). Its Lease is renewed meanwhile. A stop is
-        // heard between tries, so within one try's own bound: 10 s, a
+        // heard between tries, so within one try's own bound: 15 s, a
         // figure (`meridian_lake::postgres::RESEAT_TRY_AT_MOST`, and what
         // is not in it). With a Lease, one lease duration from its first
         // failed try with no try through and it steps down, its Lease
-        // given back: 29 s at most by that figure. With none, it waits as
+        // given back: 39 s at most by that figure. With none, it waits as
         // any start does.
         let within = holding
             .took_over()

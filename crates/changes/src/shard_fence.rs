@@ -533,43 +533,27 @@ pub fn seat(
     table: &'static str,
     numbered: &BTreeMap<(String, u32), Held>,
 ) -> Result<usize, postgres::Error> {
-    Ok(seat_while(tx, table, numbered, || true)?.unwrap_or(0))
-}
-
-/// [`seat`], for as long as `go_on` says so, asked before each statement:
-/// none where it said no, nothing more sent, and the transaction is its
-/// caller's to roll back.
-pub fn seat_while(
-    tx: &mut postgres::Transaction<'_>,
-    table: &'static str,
-    numbered: &BTreeMap<(String, u32), Held>,
-    mut go_on: impl FnMut() -> bool,
-) -> Result<Option<usize>, postgres::Error> {
-    if !go_on() {
-        return Ok(None);
-    }
     durably(tx)?;
-    let mut made = 0;
+    let (mut instances, mut shards) = (Vec::new(), Vec::new());
+    let (mut epochs, mut throughs, mut streams) = (Vec::new(), Vec::new(), Vec::new());
     for ((instance, shard), held) in numbered {
-        if !go_on() {
-            return Ok(None);
-        }
-        let changed = tx.execute(
-            &format!(
-                "INSERT INTO {table} (instance, shard, epoch, admit_through, admit_stream)
-                 VALUES ($1, $2, $3, $4, $5) ON CONFLICT (instance, shard) DO NOTHING"
-            ),
-            &[
-                instance,
-                &i64::from(*shard),
-                &(held.epoch as i64),
-                &(held.admit.through as i64),
-                &held.admit.stream,
-            ],
-        )?;
-        made += changed as usize;
+        instances.push(instance.as_str());
+        shards.push(i64::from(*shard));
+        epochs.push(held.epoch as i64);
+        throughs.push(held.admit.through as i64);
+        streams.push(held.admit.stream);
     }
-    Ok(go_on().then_some(made))
+    // One statement however many shards: its caller's time for it is one
+    // statement's, and never grows past it with their count.
+    let made = tx.execute(
+        &format!(
+            "INSERT INTO {table} (instance, shard, epoch, admit_through, admit_stream)
+             SELECT * FROM unnest($1::text[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[])
+             ON CONFLICT (instance, shard) DO NOTHING"
+        ),
+        &[&instances, &shards, &epochs, &throughs, &streams],
+    )?;
+    Ok(made as usize)
 }
 
 /// Each shard's highest epoch among takes' records (`ShardTookOver`
