@@ -10,6 +10,8 @@ import re
 import sqlite3
 import sys
 
+import rolls_self_test
+
 from rollout import *  # noqa: F401,F403  (the helpers under test, by the names rollout.py gives them)
 
 
@@ -63,12 +65,31 @@ def across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds):
     judged(False, "a pod not ready whose log was not read", said={})
     # The review of PR 254's merge, F4: the published release is subscribed
     # again on its next connection (nats/refused.rs), so a refusal is a
-    # reason only where it was said after the pod's last "connected".
-    again = "INFO async_nats: event: connected"
-    judged(False, "a pod refused once, connected again, then not ready for another cause",
-           said={"instrument-old-x": f"{refusal}\n{again}\nERROR the key could not be read"})
+    # reason only where the pod has lost no connection since it was said.
+    again, lost = "INFO async_nats: event: connected", "INFO async_nats: event: disconnected"
+    judged(False, "a pod refused once, disconnected, connected again, then not ready for another cause",
+           said={"instrument-old-x": f"{refusal}\n{lost}\n{again}\nERROR the key could not be read"})
     judged(True, "a pod refused again on the connection it has now",
-           said={"instrument-old-x": f"{refusal}\n{again}\n{refusal}"})
+           said={"instrument-old-x": f"{refusal}\n{lost}\n{again}\n{refusal}"})
+    # The review of 2026-12-23, F7: the lake's writer in ha opens a second
+    # client once it has subscribed, which says "connected" too.
+    judged(True, "a pod refused, a second client of its connected after, none lost",
+           said={"instrument-old-x": f"{again}\n{refusal}\n{again}\nINFO the write-ahead stream"})
+    # The third round of 2026-12-23: the kept writer, stepped down, is an
+    # upgraded pod not ready, restarted exactly once, until it is removed.
+    cause = 'ERROR stepping down: this member no longer writes why="the broker refuses this writer\'s subscriptions"'
+
+    def stepped(restarts=1, exit_code=75):
+        pod = copy("instrument-new-a", "instrument", ours, False, restarts=restarts)
+        pod["status"]["containerStatuses"][0]["lastState"] = {"terminated": {"exitCode": exit_code}}
+        return pod
+    both = {"instrument-old-x": refusal, "instrument-new-a": cause}
+    judged(True, "the kept writer of the upgraded release, stepped down once and not ready",
+           pods=served + [stepped(), back("instrument")], said=both)
+    judged(False, "an upgraded pod restarted twice", pods=served + [stepped(restarts=2), back("instrument")], said=both)
+    judged(False, "an upgraded pod ended with 1", pods=served + [stepped(exit_code=1), back("instrument")], said=both)
+    judged(False, "an upgraded pod that ended with 75 not saying why",
+           pods=served + [stepped(), back("instrument")], said={"instrument-old-x": refusal})
     judged(False, "a pod of the upgraded release not ready",
            pods=served + [copy("instrument-new-a", "instrument", ours, False), back("instrument")])
     judged(False, "a refused pod that is not Running", pods=served + kept("instrument")
@@ -1319,6 +1340,7 @@ def self_test():
           "a broker server not ready is said, and no time given for the last")
     across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds)
     a_restarted_containers_last_words_are_read_at_the_check(holds)
+    rolls_self_test.self_test(holds)
     for line in failed:
         print(f"rollout self-test: {line}", file=sys.stderr)
     if not failed:

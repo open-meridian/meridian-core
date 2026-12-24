@@ -38,6 +38,8 @@ import subprocess
 import sys
 import time
 
+from rolls import REFUSED_BY_THE_BROKER, STEPPED_DOWN
+
 
 def unfinished(deployments, statefulsets):
     """Each of the Deployments and StatefulSets given (as the API answers
@@ -163,19 +165,26 @@ SCHEMAS_SQL = (
 # of its (crates/bus/src/nats/refused.rs): it serves once a connection it
 # makes after is at a server that holds them.
 BROKER_REFUSED = "the broker refused a subscription"
-# What its client says as each connection to the broker is made: a refusal
-# said before the pod's last is of an earlier connection, and no reason
-# (the review of PR 254's merge, F4).
-CONNECTED = "event: connected"
+# What a broker client says as its connection is lost: a refusal said before
+# the pod's last is of an earlier connection, and no reason (the review of
+# PR 254's merge, F4). Not "event: connected": in ha the lake's writer, of
+# either release, opens a second client for its write-ahead stream once it
+# has subscribed (crates/lake-bin/src/main.rs, write_ahead_on), which says
+# its own, and a refusal just before it was read as an earlier connection's
+# (the review of 2026-12-23, F7). Either client's loss ends the refusal:
+# that can turn a run red, never green.
+DISCONNECTED = "event: disconnected"
 
 
 def refused_on_its_connection(lines):
-    """Whether `lines`, a pod's log in order, say BROKER_REFUSED after the
-    last CONNECTED they hold: refused on the connection the pod has now.
-    A pod refused once, connected again and then not ready for another
-    cause is not held to the refusal."""
-    last = max((at for at, line in enumerate(lines) if CONNECTED in line), default=-1)
+    """Whether `lines`, a pod's log in order, say BROKER_REFUSED with no
+    DISCONNECTED after: refused on the connection the pod has now. A pod
+    refused once, disconnected, connected again and then not ready for
+    another cause is not held to the refusal."""
+    last = max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1)
     return any(BROKER_REFUSED in line for line in lines[last + 1:])
+
+
 # The second reason, as the arms say it.
 REFUSED_BY_THE_UPGRADED_BROKER = "refused by the upgraded broker before its server was rolled back"
 
@@ -477,7 +486,15 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
     waiting one is: Running, never restarted, not saying SCHEMA_AHEAD. A
     pod not ready for any other reason, or on the upgraded release, is
     named; so is a Deployment still rolling with no pod to say why. The
-    moved stores' workloads and the StatefulSets are held as before."""
+    moved stores' workloads and the StatefulSets are held as before.
+
+    One pod of the upgraded release may be not ready beside them, one a
+    Deployment: the writer its rollout kept, refused by the rolled-back
+    broker on two connections and stepped down (M2 4.1.2; the decisions
+    log, 2026-12-23, "third round") -- Running, restarted exactly once,
+    ended with STEPPED_DOWN and saying REFUSED_BY_THE_BROKER before it
+    did. It is a standby its server refuses until its Deployment removes
+    it."""
     ruled = RULED_AHEAD if ruled is None else ruled
     if not_ruled(moved, ruled):
         raise ValueError(f"a rollback across a migration of {', '.join(not_ruled(moved, ruled))} is not ruled")
@@ -503,13 +520,17 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
         unready = [p for p in live(component(own)) if not pod_ready(p)]
         if not still or not unready:
             return still
-        faults = []
+        faults, stepped = [], []
         for pod in unready:
             who, (exits, restarts) = pod["metadata"]["name"], ended(pod)
-            if on_ours(pod) or pod.get("status", {}).get("phase") != "Running":
+            if (on_ours(pod) and not waits and not stepped and pod.get("status", {}).get("phase") == "Running"
+                    and restarts == 1 and set(exits) == {STEPPED_DOWN} and REFUSED_BY_THE_BROKER in said.get(who, "")):
+                stepped.append(who)
+            elif on_ours(pod) or pod.get("status", {}).get("phase") != "Running":
                 faults.append(f"{who}: not ready, {pod.get('status', {}).get('phase')}, on the "
-                              f"{'upgraded' if on_ours(pod) else 'rolled-back'} release; only a Running pod of the "
-                              f"rolled-back release is held to a reason")
+                              f"{'upgraded' if on_ours(pod) else 'rolled-back'} release, restarted {restarts} "
+                              f"times, ended with {exits or 'no exit'}; only a Running pod of the rolled-back "
+                              f"release is held to a reason, and one kept writer that stepped down")
             elif waits and (restarts or exits or SCHEMA_AHEAD in said.get(who, "")):
                 faults.append(f"{who}: restarted {restarts} times, ended with {exits or 'no exit'}; up, not ready "
                               f"and never restarted wanted while no rolled-back copy of the {', '.join(waits)} "
@@ -667,7 +688,7 @@ def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=
     `across` the bus's grammar change, every other pod of the rolled-back
     release that is not ready is read too: what this run of its container
     said, whole, kept as its lines saying SCHEMA_AHEAD, or BROKER_REFUSED
-    after its last CONNECTED (the first three), and its last forty."""
+    after its last DISCONNECTED (the first three), and its last forty."""
     def asked(*args):
         done = run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True,
                               errors="replace")
@@ -692,10 +713,15 @@ def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=
                 and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]:
             lines = run(["kubectl", "--namespace", namespace, "logs", pod["metadata"]["name"], "--all-containers"],
                         capture_output=True, text=True, errors="replace").stdout.splitlines()
-            since = max((at for at, line in enumerate(lines) if CONNECTED in line), default=-1)
+            since = max((at for at, line in enumerate(lines) if DISCONNECTED in line), default=-1)
             named = [line for at, line in enumerate(lines[:-40])
                      if SCHEMA_AHEAD in line or BROKER_REFUSED in line and at > since][:3]
             said[pod["metadata"]["name"]] = "\n".join(named + lines[-40:])
+        elif across and workload and not pod_ready(pod) and not pod["metadata"].get("deletionTimestamp"):
+            # An upgraded pod not ready: what it said before it last ended.
+            said[pod["metadata"]["name"]] = run(
+                ["kubectl", "--namespace", namespace, "logs", pod["metadata"]["name"], "--all-containers",
+                 "--previous", "--tail=40"], capture_output=True, text=True, errors="replace").stdout
     for pod in (p for workload in unraised for p in upgraded_pods(workload, items["pods"], ours)):
         said[pod["metadata"]["name"]] = waits_said(namespace, pod["metadata"]["name"], run)
     statefulsets = excusing(items["statefulsets"], excused)
