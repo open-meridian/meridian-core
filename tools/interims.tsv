@@ -123,6 +123,10 @@ v33	crates/bor/src/memory.rs	the old key forms of a fact key are matched for one
 v33	crates/bor/src/postgres.rs	the old key forms of a fact key are matched for one release, expand-phase code N+1 drops (M8 24.1 item 3)
 v33	crates/conductor-bin/src/preflight.rs	
 v33	crates/conductor-bin/src/preflight.rs	gone once
+v33	crates/member/src/member.rs	the ask is addressed to any owner, so with several writer groups a reader of one group may be answered by another group's writer and count that as its own writer's answer (the review of ebbdb1e5..13e80b34, F6); a standby's readiness no longer rests on it
+v33	crates/member/src/member/asked.rs	a server's first refusal of an ask counted after the ask stopped waiting reads as taken for that one ask's second; a seat taken in it ends by the refused writer's step-down (M2 4.1.2)
+v33	crates/member/src/member/asked.rs	a standby beside a live writer of its own release that has stopped answering reads ready, its lag reported and not judged; a roll then replaces the frozen writer (DL 2026-12-23, third round)
+v33	crates/member/src/member/refused.rs	a refusal of the connection just left, counted on the one made again with the client's connection events dropped both times, still steps a healthy writer down once
 v33	deploy/chart/templates/_plugin.tpl	its sidecar asks on inboxes named for its credential,
 v33	deploy/chart/templates/backup.yaml	with backup.path, a directory on the node that takes no group, the backup and its archive run as root, their images' user, the pod naming none, the backup reading the key by DAC_READ_SEARCH; gone with backup.path's survivor (items 9, 10) */}}
 v33	deploy/chart/templates/database.yaml	the WAL archive kept on backup.path, a directory on the node that takes no group, so the archive writing there runs as root, its image's user, switching to the database's; gone with backup.path's survivor (items 9, 10) */}}

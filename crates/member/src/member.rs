@@ -3109,6 +3109,7 @@ fn held_on_purpose() -> bool {
 
 /// Ask the writer's change log, for its control partition from its head:
 /// cheap, and it is the interest that keeps the tail published.
+// INTERIM(v33): the ask is addressed to any owner, so with several writer groups a reader of one group may be answered by another group's writer and count that as its own writer's answer (the review of ebbdb1e5..13e80b34, F6); a standby's readiness no longer rests on it
 async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, meridian_bus::BusError> {
     let asked = meridian_changes::ReadChangesRequest {
         partition: meridian_changes::CONTROL.to_string(),

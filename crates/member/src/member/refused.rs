@@ -94,6 +94,7 @@ impl RefusedSince {
 /// subscription on one connection for its lease's duration, it makes its
 /// connection again ([`Asked::connect_again`]); refused there too, it
 /// gives its Lease up and steps down.
+// INTERIM(v33): a refusal of the connection just left, counted on the one made again with the client's connection events dropped both times, still steps a healthy writer down once
 pub(crate) async fn while_writing<L, D>(
     asks: Asked,
     elector: Arc<tokio::sync::Mutex<Elector<L>>>,

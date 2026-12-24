@@ -292,7 +292,10 @@ revisionHistoryLimit: 3
 # lease when it lapses and fences the old writer by its partitions' epoch.
 # The lease is a coordination.k8s.io/v1 Lease in this namespace (the
 # members' one right); the epoch, kept by the store that is the record, is
-# the fence. A standby is ready while its lag is under `readyLagMs`.
+# the fence. A standby is ready while it could take the lease: the broker
+# holds its subscription to the writer's change log and took its last ask
+# of the writer on its present connection. Its lag is reported, not
+# judged; `readyLagMs` bounds a reader's.
 #
 # `resilience.profile` turns every count on at once (section 11, question
 # 23): `tolerant`, the default, one member of everything, healed by

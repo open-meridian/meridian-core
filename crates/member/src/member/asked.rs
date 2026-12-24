@@ -139,6 +139,7 @@ impl Asked {
     /// through asks that hear nothing, so a frozen writer or a broker that
     /// is down blocks no takeover. What is left: one ask's second in which
     /// a first refusal said late reads as taken.
+    // INTERIM(v33): a server's first refusal of an ask counted after the ask stopped waiting reads as taken for that one ask's second; a seat taken in it ends by the refused writer's step-down (M2 4.1.2)
     pub(crate) fn asked(&self, before: Refusals, after: Refusals, taken: bool) {
         let on = after.connection;
         let mut said = self.said();
@@ -228,6 +229,7 @@ impl Asked {
     /// `within` whether its lag is under its bound, `tail_held` whether the
     /// broker has held the tail's subscription. A standby is ready where it
     /// could take the Lease; a `reader` by its lag alone.
+    // INTERIM(v33): a standby beside a live writer of its own release that has stopped answering reads ready, its lag reported and not judged; a roll then replaces the frozen writer (DL 2026-12-23, third round)
     pub(crate) fn ready(&self, [within, tail_held]: [bool; 2], reader: bool) -> bool {
         if reader {
             self.said().ready = within;
