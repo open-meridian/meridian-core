@@ -248,3 +248,23 @@ fn a_removal_does_not_ask_about_a_held_range_another_group_owns() {
     let removed = meridian_lake::Store::remove_before(&**store, &partition, 1, "a test", 5_000);
     assert!(removed.is_ok(), "{removed:?}");
 }
+
+/// A source brought back open with its row fenced, its epoch 0, still holds
+/// the range whole at its last move's close: the copy is made again from it.
+#[test]
+fn a_copy_is_made_again_from_a_source_open_at_epoch_0() {
+    let (a, record, partition, closed) = moved_across_then("lake-rule-fenced", |url, of, whole| {
+        back_at(url, of, whole - 1, "let-go")
+    });
+    no_stream(&a);
+    session(&a.urls[0])
+        .execute(
+            "UPDATE lake_partition SET writer_group = 0, state = 'open', epoch = 0
+              WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap();
+    sweep(&a, &record);
+    assert_eq!(range_row(&a.urls[1], &partition).3, "open");
+    assert_eq!(head_of(&a.urls[1], &partition), closed);
+}
