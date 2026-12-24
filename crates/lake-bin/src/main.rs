@@ -504,6 +504,13 @@ fn run() -> Result<(), String> {
                     store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
                 }
             }
+            // The pin's read of the record, a right not granted yet told
+            // by its type and never worded as the record's silence.
+            if let Some(open) = holding.sessions_by_type() {
+                for store in &every_database {
+                    store.names_through_record(Arc::clone(&open));
+                }
+            }
         }
         // Each range's writer group (step 3d; `writer_group` ruled
         // 2026-11-14): the control partition's group names every one not

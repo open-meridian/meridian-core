@@ -1002,3 +1002,105 @@ async fn a_leased_writers_new_grant_forgets_the_seat_its_lost_take_read() {
         "a new grant kept the seat its lost take read: {kept:?}"
     );
 }
+
+/// Rule B as re-ruled (the CTO, 2026-12-24, second ruling): a right the
+/// member's login is not granted yet (SQLSTATE 42501) is a passing cause
+/// between a migration's schema and its grant, so wherever an attempt
+/// meets it but the take's own call -- the store's reach, the pin, the
+/// pin's read of the record and the owners' read, which all run in the
+/// reach here; the list of its items inside the take; the raise -- the
+/// attempt got nothing through: said in `waiting` within that attempt,
+/// its code kept and never worded as silence, and the member seated by
+/// the same process once the grant lands. Red at the reach and the seat
+/// with rule C's one set taken back to the raise alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_right_not_granted_yet_is_said_with_its_code_and_waited_out_wherever_it_is_met() {
+    for place in ["reach", "list", "raise"] {
+        let why = format!(
+            "the lake's {place}: db error: ERROR: permission denied for table lake_change_head \
+             [sqlstate 42501]"
+        );
+        let taker = a_taker().await;
+        let (_tell, told) = tokio::sync::watch::channel(false);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let attempts = std::cell::Cell::new(0);
+        let lacks = |at: &str| (at == place && attempts.get() == 1).then(|| why.clone());
+        let seated = taker.take_reaching(
+            Taker::lake(&format!("member-test-no-right-{place}")),
+            &told,
+            || {},
+            || {
+                attempts.set(attempts.get() + 1);
+                seen.borrow_mut().push(said().waiting());
+                lacks("reach").map_or(Ok(()), Err)
+            },
+            |by| lacks("list").map_or(Ok(by), |why| Err(NotSeated::unsettled(why))),
+            |_| lacks("raise").map_or(Ok(7), Err),
+        );
+        assert!(
+            matches!(seated, Ok(Some((_, 7)))),
+            "{place}: seated once granted, its process not ended: {seated:?}"
+        );
+        let seen = seen.into_inner();
+        assert_eq!(seen.len(), 2, "{place}: seated at its next attempt");
+        assert!(
+            seen[1].contains("[sqlstate 42501]") && !seen[1].contains("silen"),
+            "{place}: {}",
+            seen[1]
+        );
+        assert!(
+            !seen[1].contains(meridian_changes::seat::CONTROL_SILENT),
+            "{place}"
+        );
+        assert_eq!(said().waiting(), "", "{place}: said still, once it serves");
+        taker.renewals.stop().await;
+    }
+}
+
+/// Rule B as re-ruled, its last test: a right not granted that stays at
+/// the reach sends the record no seat take, attempt after attempt -- so
+/// no ownership `change` row is written -- and ends no process: the
+/// member is seated once the grant lands. Its Lease passes meanwhile (the
+/// test taker's is 6 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_right_not_granted_that_stays_at_the_reach_takes_no_seat_and_ends_no_process() {
+    const WHY: &str = "the lake's database: db error: ERROR: permission denied for table \
+                       lake_change_head [sqlstate 42501]";
+    let taker = a_taker().await;
+    let (_tell, told) = tokio::sync::watch::channel(false);
+    let attempts = std::cell::Cell::new(0);
+    let takes_while_refused = std::cell::Cell::new(0);
+    let seated = taker.take_reaching(
+        Taker::lake("member-test-no-right-stays"),
+        &told,
+        || {},
+        || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() <= 4 {
+                Err(WHY.to_string())
+            } else {
+                Ok(())
+            }
+        },
+        |by| {
+            if attempts.get() <= 4 {
+                takes_while_refused.set(takes_while_refused.get() + 1);
+            }
+            Ok(by)
+        },
+        |_| Ok(7),
+    );
+    assert!(matches!(seated, Ok(Some((_, 7)))), "{seated:?}");
+    assert_eq!(
+        attempts.get(),
+        5,
+        "tried again in place, four times refused"
+    );
+    assert_eq!(
+        takes_while_refused.get(),
+        0,
+        "a seat take under a reach refused"
+    );
+    assert_eq!(said().waiting(), "", "said still, once it serves");
+    taker.renewals.stop().await;
+}

@@ -506,7 +506,8 @@ async fn let_go_reaching<L: Leases>(
 /// it. With the database down for everyone the Lease passes from member to
 /// member; no seat moves and no `change` row is written (4.1.1(a)).
 // INTERIM(v33): with a store's database down for every member, the store's Lease passes from member to member about every 7 s (one lease duration, then the next member's look), each pod turning not ready as it takes it and ready again as it stands by; no seat moves and no `change` row is written (M2 4.1.1(a)); 4.1.1(d)'s limit, whose proposal is owed (DL 2026-12-24, "PR 254, a take-over while the database changes its primary")
-// INTERIM(v33): a raise that fails for a lasting reason no type tells, its seat take succeeding, is tried again for as long as it lasts, the member saying why in its report (`waiting`): each attempt takes the seat again, so the record gains an ownership `change` row about every 2 s, about 43,000 a day for each store failing so, and the store's Lease a transition about every 7 s; no cap and no backoff (a backoff inside one grant saves about three takes in 6 s, and a bound across grants needs something members share); ended by the proposal owed for M2 4.1.1(d), which also asks whether a member that reads the seat as its own at its epoch under the same grant need take it again (the CTO, 2026-12-24, batch d point 3)
+// INTERIM(v33): an attempt that fails for a reason that lasts and no type tells -- a right its login is not granted yet (SQLSTATE 42501) among them -- at its store's reach, the pin, the pin's read of the record, the owners' read, the list of its items inside the take or the raise, is tried again for as long as it lasts, the member saying why in its report (`waiting`), and is seated with no restart once the cause goes; only a failing raise, its seat take succeeding, writes rows: each such attempt takes the seat again, so the record gains an ownership `change` row about every 2 s, about 43,000 a day for each store failing so; a failing reach, pin, owners' read or list writes none; either way the store's Lease gains a transition about every 7 s; no cap and no backoff (a backoff inside one grant saves about three takes in 6 s, and a bound across grants needs something members share); ended by the proposal owed for M2 4.1.1(d), which also asks whether a member that reads the seat as its own at its epoch under the same grant need take it again (the CTO, 2026-12-24, batch d point 3, and rule B's second ruling)
+// INTERIM(v33): one cause, a right its login is not granted yet (SQLSTATE 42501: a migration's grant lands in a second step, after the schema a member waited for), has two outcomes: at the seat take's own call and at its session's look it ends the member (`NotSeated::no_right`; DL 2026-12-24 05:17 point 1), and everywhere else in an attempt it is waited out, so the same window can restart a member there today; ended by a ruling that makes the two one, taken with the proposal owed for M2 4.1.1(d), or sooner if the roll count (rolls.py) ever shows a restart from it (the CTO, 2026-12-24, rule B's second ruling, condition 1)
 // INTERIM(v33): nothing bounds a seat take or a raise as a whole, and a Lease is never released under one in flight, a raise waiting for a connection of the store's pool included: by reading, the seat take is 5 s to connect and up to eight statements of 5 s (45 s), with a read-back of up to 30 s more where its answer was lost, and the raise up to 30 s for a pooled connection (r2d2's default; `meridian_changes::pool` sets none) and 5 s a statement; so a holder whose take or raise hangs beside a standby that reaches the database keeps its Lease one lease duration and up to that sum, 6 s + 75 s at the take's worst (the coordinator and the CTO, 2026-12-24)
 async fn given_back_unreached<L: Leases>(
     elector: &tokio::sync::Mutex<Elector<L>>,
@@ -523,4 +524,15 @@ async fn given_back_unreached<L: Leases>(
     renewals.stop().await;
     release_on_stop(elector, component).await;
     said().set_mode(Mode::Standby);
+}
+
+impl super::Holding {
+    /// Sessions on the record as [`Self::mover`] opens them, one refused
+    /// for a right its login lacks told by its type
+    /// ([`crate::record::Seats::session_by_type`]): what the lake's pin
+    /// reads the record's rows on. None where it takes no seat.
+    pub fn sessions_by_type(&self) -> Option<Arc<crate::record::Opening>> {
+        let seats = self.seats.clone()?;
+        Some(Arc::new(move || seats.session_by_type()))
+    }
 }

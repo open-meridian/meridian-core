@@ -26,6 +26,7 @@ use meridian_domain::v1::{
 mod moves;
 mod pinned;
 mod placing;
+pub use placing::OpenByType;
 mod seed;
 pub use moves::{RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
@@ -206,6 +207,9 @@ pub struct PostgresStore {
     /// (M2 10.7; L9), and each dataset it has placed (its token) or found
     /// begun here (none).
     placing: std::sync::OnceLock<placing::Placing>,
+    /// The sessions its pin reads the record's rows on, where set
+    /// ([`Self::names_through_record`]).
+    naming: std::sync::OnceLock<std::sync::Arc<placing::OpenByType>>,
     placed:
         std::sync::Mutex<std::collections::HashMap<String, Option<meridian_changes::token::Token>>>,
 }
@@ -477,6 +481,7 @@ impl PostgresStore {
             datasets_made: std::sync::Mutex::new(std::collections::HashSet::new()),
             latest_all: std::sync::atomic::AtomicBool::new(false),
             placing: std::sync::OnceLock::new(),
+            naming: std::sync::OnceLock::new(),
             placed: std::sync::Mutex::default(),
             retakes_as: "lake",
         })

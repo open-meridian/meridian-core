@@ -27,8 +27,9 @@ pub const FLOOR_VAR: &str = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP";
 pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 
 /// [`Open`], a session refused for a right its login lacks told by its
-/// type: how a [`Seats`] opens its own.
-type Opening = dyn Fn() -> Result<postgres::Client, Unread> + Send + Sync;
+/// type: how a [`Seats`] opens its own, and what the lake's pin reads the
+/// record's rows on ([`Seats::session_by_type`]).
+pub type Opening = dyn Fn() -> Result<postgres::Client, Unread> + Send + Sync;
 
 /// A member's seat, and the record it takes it through. Every session its
 /// take path opens is looked at first ([`crate::floor::Look`], M2 6.4):
@@ -159,6 +160,15 @@ impl Seats {
     /// (4.2).
     pub fn session(&self) -> Result<postgres::Client, String> {
         self.looked().map_err(String::from)
+    }
+
+    /// [`Self::session`], one not opened or not passed by its look for a
+    /// right its login lacks told by its type ([`Unread::NoRight`]): what
+    /// the lake's pin reads the record's rows on, so a right not granted
+    /// yet is never worded as the control database's silence (the
+    /// take-over's rule B as re-ruled, condition 2; CTO 2026-12-24).
+    pub fn session_by_type(&self) -> Result<postgres::Client, Unread> {
+        self.looked()
     }
 
     /// The token this member last took the seat at, through this `Seats`
