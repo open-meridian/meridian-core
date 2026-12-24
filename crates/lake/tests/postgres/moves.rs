@@ -7,6 +7,7 @@ use meridian_changes::assignment::{self, Assigned, Item};
 use meridian_changes::groups::Groups;
 use meridian_changes::seat::Seat;
 use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+use raised::taken_of;
 
 /// One lake database, two writer groups, each taken over there (its epoch
 /// its own), a dataset of group 0's written once, and a record holding
@@ -65,24 +66,6 @@ pub(super) fn mover_of(record: &Scratch) -> Arc<assignment::Seated> {
 /// each ask.
 fn taken_by(record: &Scratch, holder: &str) -> Arc<assignment::Seated> {
     taken_of(record, holder, 2)
-}
-
-/// [`taken_by`], the lake's writer groups `writer_groups` in all.
-fn taken_of(record: &Scratch, holder: &str, writer_groups: u32) -> Arc<assignment::Seated> {
-    let open = opener(record);
-    let seat = Seat {
-        store: "lake".into(),
-        writer_group: 0,
-        writer_groups,
-    };
-    let token = meridian_changes::seat::take(&*open, &seat, holder, "a test's mover").unwrap();
-    let holder = holder.to_string();
-    Arc::new(move || {
-        Some(assignment::Mover {
-            holder: holder.clone(),
-            seat: token,
-        })
-    })
 }
 
 fn item(dataset: &str) -> Item {
@@ -844,6 +827,8 @@ fn a_ranges_move_finished_at_a_later_generation_fences_its_source_before_the_tar
     let third = a
         .mover()
         .through_record(opener(&record), taken_by(&record, "lake-0-third"));
+    // The take's raise brought it there: no move lets go of it before that.
+    let held = now(&record, &partition).token.epoch as i64;
     let ended = third.finish_or_undo();
     assert!(
         matches!(ended.as_slice(), [Ended::Moved(moved)] if moved.partition == partition),
@@ -864,8 +849,8 @@ fn a_ranges_move_finished_at_a_later_generation_fences_its_source_before_the_tar
     let (_, epoch, generation, state) = range_row(&a.urls[0], &partition);
     assert_eq!(
         (generation as u32, epoch, state.as_str()),
-        (g, 0, "let-go"),
-        "the source fenced at the later generation, still let go"
+        (g, held, "let-go"),
+        "the source at the later generation, still let go"
     );
 }
 
@@ -1063,6 +1048,8 @@ fn a_ranges_move_whose_rerun_fenced_its_source_then_aborted_reopens_the_source_a
                 .map_err(|refused| format!("{refused:?}"))
         }),
     );
+    // The take's raise brought it there: no move lets go of it before that.
+    let held = now(&record, &partition).token.epoch as i64;
     let ended = third.finish_or_undo();
     points::disarm("lake.switch.fenced", &partition);
     assert!(ended.is_empty(), "not switched: {ended:?}");
@@ -1070,8 +1057,8 @@ fn a_ranges_move_whose_rerun_fenced_its_source_then_aborted_reopens_the_source_a
     let (_, epoch, generation, state) = range_row(&a.urls[0], &partition);
     assert_eq!(
         (generation as u32, epoch, state.as_str()),
-        (g, 0, "let-go"),
-        "the source fenced at the later generation, still let go"
+        (g, held, "let-go"),
+        "the source at the later generation, still let go"
     );
     // The next re-run ends Aborted: its target's lag stays above readyLagMs.
     let lag = std::env::temp_dir().join(unique("lake-move-lag"));
@@ -1494,6 +1481,9 @@ fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written
 
 #[path = "moves/closes.rs"]
 mod closes;
+
+#[path = "moves/raised.rs"]
+pub(super) mod raised;
 
 #[path = "moves/raises.rs"]
 mod raises;

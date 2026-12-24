@@ -57,7 +57,10 @@ impl Beside {
             },
             Arc::new(SystemClock),
         )
-        .through_record(opener(&self.record), taken_of(&self.record, holder, 3))
+        .through_record(
+            opener(&self.record),
+            super::raised::seat_of(&self.record, holder, 3),
+        )
     }
 
     pub(super) fn set(&self, d: usize, what: &str) {
@@ -283,11 +286,11 @@ fn not_finished_where_a_write_lands_on_the_source_after_the_look() {
 fn not_finished_from_a_head_a_lost_switch_opened() {
     let made = beside("lake-beside-4");
     let own = now(&made.record, &made.range).item_epoch.expect("its own");
-    let lost = taken_of(&made.record, "lake-0-since", 3)()
+    let lost = super::raised::seat_of(&made.record, "lake-0-since", 3)()
         .unwrap()
         .seat
         .epoch;
-    taken_of(&made.record, "lake-0-later", 3);
+    super::raised::seat_of(&made.record, "lake-0-later", 3);
     let row = now(&made.record, &made.range);
     assert_eq!(row.item_epoch, Some(own), "a take raised the item's own");
     assert!(own < lost && lost < row.token.epoch, "{lost}: {row:?}");

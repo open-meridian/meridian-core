@@ -221,6 +221,8 @@ async fn two_ranges_opened_in_either_order_have_each_write_once() {
             assignment::seed(&mut session(&record), &item(&odd), 0, 0, 1).unwrap();
             stopped_between(&even, || moved(&a, &record, &even));
             // Group 0 passes the first range's, no longer its own.
+            let by = take_items_of(&record, 0, "lake-0-writer");
+            a.zeros[0].take_over(&by).expect("its take raised");
             taken(&a.zeros[0], &odd, (1, 3)).unwrap();
             taken(&a.zeros[0], &odd, (3, 5)).unwrap();
             stopped_between(&odd, || moved(&a, &record, &odd));
