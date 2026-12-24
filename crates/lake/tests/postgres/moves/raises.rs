@@ -112,12 +112,13 @@ fn a_sweep_between_a_take_and_its_raise_leaves_the_raise_sound() {
 fn a_sweep_between_a_looks_take_and_its_raise_leaves_the_raise_sound() {
     let component = "lake-raise-test-look";
     let (a, record, partition, store, own) = serving("lake_raise_look", component);
-    let a = Arc::new(a);
+    let made = Arc::new((a, record));
     meridian_changes::seat::retake_through(component, {
-        let (a, record) = (Arc::downgrade(&a), Arc::new(record));
+        let made = Arc::downgrade(&made);
         Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
-            let by = take_items_of(&record, 1, "lake-1");
-            sweep(&a.upgrade().expect("the databases"), &record);
+            let (a, record) = &*made.upgrade().expect("the databases");
+            let by = take_items_of(record, 1, "lake-1");
+            sweep(a, record);
             Ok(meridian_changes::seat::Taken {
                 token: by.token.expect("a token"),
                 items: by.items,
@@ -127,7 +128,7 @@ fn a_sweep_between_a_looks_take_and_its_raise_leaves_the_raise_sound() {
     store.known_by("another/00000001");
     let looked = store.follow_timeline();
     assert!(matches!(looked, Ok(Timeline::Moved(_))), "{looked:?}");
-    assert_eq!(range_row(&a.urls[1], &partition).3, "open");
+    assert_eq!(range_row(&made.0.urls[1], &partition).3, "open");
     for range in [&partition, &own] {
         written(&*store, range, "after").expect("written");
     }
@@ -196,6 +197,7 @@ fn a_range_is_not_written_between_the_seat_asked_for_again_and_its_raise() {
     let said = Arc::new(std::sync::Mutex::new(None));
     meridian_changes::seat::retake_through(component, {
         let (store, said, own) = (Arc::downgrade(&store), Arc::clone(&said), own.clone());
+        let record = record.to_string();
         Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
             let by = take_items_of(&record, 1, "lake-1");
             let store = store.upgrade().expect("the store");
@@ -227,7 +229,6 @@ fn a_range_is_not_written_between_the_seat_asked_for_again_and_its_raise() {
 fn a_seat_taken_again_for_one_database_is_raised_in_the_other_before_a_commit_there() {
     let component = "lake-raise-test-beside";
     let (a, record, partition, store, own) = serving("lake_raise_beside", component);
-    let record = Arc::new(record);
     let other = Arc::new(
         PostgresStore::connect(&a.urls[0], 4)
             .unwrap()
@@ -249,7 +250,7 @@ fn a_seat_taken_again_for_one_database_is_raised_in_the_other_before_a_commit_th
         })
         .expect("raised at its start");
     meridian_changes::seat::retake_through(component, {
-        let record = Arc::clone(&record);
+        let record = record.to_string();
         Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
             let by = take_items_of(&record, 1, "lake-1");
             Ok(meridian_changes::seat::Taken {

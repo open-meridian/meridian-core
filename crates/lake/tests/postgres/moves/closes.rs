@@ -191,19 +191,19 @@ fn a_range_back_open_at_an_older_sequence_than_the_records_close_is_not_raised()
     );
 }
 
-pub(super) fn take_items_of(
-    record: &Scratch,
-    group: u32,
-    holder: &str,
-) -> meridian_changes::TookOver {
+/// `group`'s seat taken in the record at `record` by `holder`. By its URL
+/// alone: the process keeps a re-take for good
+/// ([`meridian_changes::seat::retake_through`]), and one that holds the
+/// [`Scratch`] keeps its schema with it.
+pub(super) fn take_items_of(record: &str, group: u32, holder: &str) -> meridian_changes::TookOver {
     let seat = Seat {
         store: "lake".into(),
         writer_group: group,
         writer_groups: 2,
     };
-    let taken =
-        meridian_changes::seat::take_items(&*opener(record), &seat, holder, "a next member")
-            .unwrap();
+    let open =
+        || postgres::Client::connect(record, postgres::NoTls).map_err(|failed| failed.to_string());
+    let taken = meridian_changes::seat::take_items(&open, &seat, holder, "a next member").unwrap();
     meridian_changes::TookOver {
         member: holder.into(),
         token: Some(taken.token),
@@ -295,7 +295,7 @@ fn a_raise_with_the_record_silent_raises_nothing_and_is_looked_at_again() {
     assert!(took.is_err(), "raised, the record not read: {took:?}");
     assert_eq!(range_row(&url, &dataset), was, "nothing raised by the take");
     meridian_changes::seat::retake_through(component, {
-        let record = record.clone();
+        let record = record.to_string();
         Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
             let by = take_items_of(&record, 0, "lake-0-fourth");
             Ok(meridian_changes::seat::Taken {

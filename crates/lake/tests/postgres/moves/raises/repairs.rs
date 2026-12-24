@@ -61,7 +61,7 @@ fn spread_of(stores: &[Arc<PostgresStore>]) -> meridian_lake::spread::Spread {
 /// again and opened by the mover.
 struct Repaired {
     a: Across,
-    record: Arc<Scratch>,
+    record: Scratch,
     partition: String,
     closed: i64,
     stores: Vec<Arc<PostgresStore>>,
@@ -86,7 +86,7 @@ fn repaired(tag: &str, component: &'static str) -> Repaired {
     assert_eq!(range_row(&a.urls[1], &partition).3, "open");
     Repaired {
         a,
-        record: Arc::new(record),
+        record,
         partition,
         closed,
         stores,
@@ -134,7 +134,7 @@ fn a_range_raised_by_a_look_is_not_held_for_the_take_before_it() {
     let component = "lake-repair-test-look";
     let r = repaired("lake_repair_look", component);
     meridian_changes::seat::retake_through(component, {
-        let (record, seated) = (Arc::clone(&r.record), Arc::clone(&r.seated));
+        let (record, seated) = (r.record.to_string(), Arc::clone(&r.seated));
         Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
             let by = take_items_of(&record, 1, "lake-1");
             *seated.lock().unwrap() = seat_of(&by);

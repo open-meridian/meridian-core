@@ -11,7 +11,7 @@ use meridian_changes::timeline::Timeline;
 
 struct Split {
     a: Across,
-    record: Arc<Scratch>,
+    record: Scratch,
     /// A dataset of the same group's, not split.
     whole: String,
     high: String,
@@ -49,7 +49,7 @@ fn split(tag: &str, seeded: impl Fn(&Across) -> Vec<String>) -> Split {
     }
     Split {
         a,
-        record: Arc::new(record),
+        record,
         whole,
         high: halves_of(tag).1,
         silent: Arc::default(),
@@ -94,7 +94,7 @@ impl Split {
         store.read_owners().unwrap();
         store.take_over(&by).expect("the record answers");
         meridian_changes::seat::retake_through(component, {
-            let (record, silent) = (Arc::clone(&self.record), Arc::clone(&self.silent));
+            let (record, silent) = (self.record.to_string(), Arc::clone(&self.silent));
             Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
                 let by = take_items_of(&record, 0, "lake-0-again");
                 seated.lock().unwrap().seat = by.token.expect("a token");
@@ -260,7 +260,7 @@ fn waits_alone(
         }
     });
     let taken = within({
-        let (url, record) = (s.a.urls[0].to_string(), Arc::clone(&s.record));
+        let (url, record) = (s.a.urls[0].to_string(), s.record.to_string());
         move || {
             let other = PostgresStore::connect(&url, 4)
                 .unwrap()

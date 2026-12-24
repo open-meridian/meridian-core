@@ -10,7 +10,7 @@ use super::*;
 /// there under a later take of its own that no store of it holds.
 pub(super) struct Behind {
     pub(super) a: Across,
-    pub(super) record: Arc<Scratch>,
+    pub(super) record: Scratch,
     pub(super) partition: String,
     /// A dataset of the group's own, written where the first take is raised.
     pub(super) own: String,
@@ -28,7 +28,6 @@ fn seat_of(by: &meridian_changes::TookOver) -> assignment::Mover {
 
 pub(super) fn behind(tag: &str, component: &'static str, raised: bool) -> Behind {
     let (a, record, partition, _) = moved_across_then(tag, |_, _, _| {});
-    let record = Arc::new(record);
     let first = take_items_of(&record, 1, "lake-1");
     let seated = Arc::new(std::sync::Mutex::new(seat_of(&first)));
     let store = PostgresStore::connect(&a.urls[1], 4)
@@ -72,7 +71,7 @@ fn owned() -> String {
 impl Behind {
     /// The seat taken again through the record from here on.
     pub(super) fn retaken_through(&self, component: &'static str) {
-        let (record, seated) = (Arc::clone(&self.record), Arc::clone(&self.seated));
+        let (record, seated) = (self.record.to_string(), Arc::clone(&self.seated));
         meridian_changes::seat::retake_through(
             component,
             Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
@@ -170,11 +169,14 @@ fn a_dataset_is_begun_once_the_seat_is_taken_again() {
 fn a_take_raised_again_waits_for_the_look_at_its_database() {
     let component = "lake-raise-test-again-alone";
     let (a, record, _, store, _) = serving("lake_raise_again_alone", component);
-    let record = Arc::new(record);
     let before = raised_by(&a.urls[1], "lake-1").0 .1;
     let said = Arc::new(std::sync::Mutex::new(None));
     meridian_changes::seat::retake_through(component, {
-        let (weak, said, record) = (Arc::downgrade(&store), Arc::clone(&said), record.clone());
+        let (weak, said, record) = (
+            Arc::downgrade(&store),
+            Arc::clone(&said),
+            record.to_string(),
+        );
         Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
             let (again, store) = (
                 take_items_of(&record, 1, "lake-1"),
@@ -242,7 +244,7 @@ fn answered(admin: &mut postgres::Client) {
 fn a_raise_whose_answer_was_lost_is_not_raised_on_another_identity() {
     let component = "lake-raise-test-lost";
     let (a, record, _, store, own) = serving("lake_raise_lost", component);
-    let (url, record) = (a.urls[1].to_string(), Arc::new(record));
+    let (url, record) = (a.urls[1].to_string(), record.to_string());
     let was = store.epoch() as i64;
     let lost = take_items_of(&record, 1, "lake-1");
     let takes = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -296,7 +298,7 @@ fn a_raise_whose_answer_was_lost_is_not_raised_on_another_identity() {
 fn a_raise_whose_answer_was_lost_is_made_again_on_the_same_identity() {
     let component = "lake-raise-test-lost-same";
     let (a, record, _, store, own) = serving("lake_raise_lost_same", component);
-    let (url, record) = (a.urls[1].to_string(), Arc::new(record));
+    let (url, record) = (a.urls[1].to_string(), record.to_string());
     let lost = take_items_of(&record, 1, "lake-1");
     let takes = Arc::new(std::sync::atomic::AtomicU64::new(0));
     meridian_changes::seat::retake_through(component, {
