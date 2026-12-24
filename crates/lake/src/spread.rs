@@ -1067,11 +1067,17 @@ impl Store for Spread {
         self.furthest_position(key, group)
     }
 
-    fn least_point(&self, stream: &str) -> Result<Option<u64>> {
-        let mut least = None;
+    fn least_point(&self, stream: &str) -> Result<crate::store::LeastPoint> {
+        let mut least = crate::store::LeastPoint::default();
         for store in &self.stores {
             let point = store.least_point(stream)?;
-            least = least.into_iter().chain(point).min();
+            least.at = least.at.into_iter().chain(point.at).min();
+            least.ranges.extend(point.ranges);
+            // A test makes an open here, between the databases' reads.
+            if cfg!(debug_assertions) {
+                meridian_changes::moves::points::reached("lake.lowest.database", stream)
+                    .map_err(crate::store::StoreError::Unavailable)?;
+            }
         }
         Ok(least)
     }

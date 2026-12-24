@@ -512,8 +512,8 @@ impl Store for MemoryStore {
     }
 
     /// None: nothing moves between databases here.
-    fn least_point(&self, _: &str) -> Result<Option<u64>> {
-        Ok(None)
+    fn least_point(&self, _: &str) -> Result<crate::store::LeastPoint> {
+        Ok(crate::store::LeastPoint::default())
     }
 
     fn write_ahead_carried(&self, from: &str, to: &str, made_ns: i64) -> Result<bool> {

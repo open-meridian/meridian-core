@@ -204,7 +204,7 @@ impl Store for ReaderStore {
     }
 
     /// A reader brings no stream to its bounds, and knows of no point.
-    fn least_point(&self, _: &str) -> Result<Option<u64>> {
+    fn least_point(&self, _: &str) -> Result<crate::store::LeastPoint> {
         Err(written())
     }
 

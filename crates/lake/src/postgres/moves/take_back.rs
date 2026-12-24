@@ -4,7 +4,10 @@
 //! commits in two databases, and the second can be lost: an open made with
 //! no point known would leave writes already answered in neither database.
 
+use std::time::Instant;
+
 use super::*;
+use crate::store::LeastPoint;
 
 /// A range's source as a switch between databases finds it, under its lock.
 pub(super) struct Source {
@@ -42,22 +45,31 @@ const TAKES_BACK: &str = " takes back ";
 
 /// The least place a point kept here holds in the stream kept as `stream`,
 /// whichever range and writer group it is for; one that says nothing is
-/// taken back ([`NOTHING`]) holds none.
+/// taken back ([`NOTHING`]) holds none. And the ranges' rows it is read
+/// beside, in one statement.
 pub(in crate::postgres) fn least_point(
     client: &mut impl GenericClient,
     stream: &str,
-) -> Result<Option<u64>> {
+) -> Result<LeastPoint> {
     let of_a_group = format!("{stream}.group-");
-    Ok(client
+    let read = client
         .query_one(
-            "SELECT min(sequence) FROM lake_write_ahead
-              WHERE sequence > $1 AND strpos(stream, $2) > 0
-                AND (starts_with(stream, $3) OR starts_with(stream, $4))",
+            "SELECT (SELECT min(sequence) FROM lake_write_ahead
+                      WHERE sequence > $1 AND strpos(stream, $2) > 0
+                        AND (starts_with(stream, $3) OR starts_with(stream, $4))),
+                    (SELECT md5(coalesce(string_agg(
+                               format('%s %s %s %s %s', dataset, state, writer_group, generation,
+                                      epoch), ',' ORDER BY dataset), ''))
+                       FROM lake_partition)",
             &[&NOTHING, &TAKES_BACK, &point_key(stream, ""), &of_a_group],
         )
-        .map_err(unavailable)?
-        .get::<_, Option<i64>>(0)
-        .map(|sequence| sequence as u64))
+        .map_err(unavailable)?;
+    Ok(LeastPoint {
+        at: read
+            .get::<_, Option<i64>>(0)
+            .map(|sequence| sequence as u64),
+        ranges: vec![read.get(1)],
+    })
 }
 
 /// The place a point holds where its range moves home within its group:
@@ -78,7 +90,7 @@ impl<'a> TakeBack<'a> {
     /// What the switch of `partition` to writer group `target` takes back,
     /// or, inside, why it is not opened: its source let go before, and no
     /// point known. A missing point never reads as nothing to take back.
-    // INTERIM(v32): in ha, a range whose open was lost after its take-back point was used is refused by name and held unserved, its writer group's stream stopped behind it, and it does not recover by itself; ended by v32 taking the stream off the write path
+    // INTERIM(v32): in ha, a range whose open was lost after its take-back point was used, or whose let-go was lost with its point where its move changed its writer group, is refused by name and held unserved, its writer group's stream stopped behind it, and it does not recover by itself; ended by v32 taking the stream off the write path
     pub(super) fn read(
         client: &mut impl GenericClient,
         stream: Option<(&'a str, i64)>,
@@ -143,7 +155,10 @@ impl<'a> TakeBack<'a> {
     /// The point kept, in the source's let-go transaction, for an open this
     /// switch may not make: the range's own, in place of one an earlier
     /// move of it left, and never deleted here.
-    pub(super) fn keep(&self, tx: &mut postgres::Transaction<'_>) -> Result<()> {
+    pub(super) fn keep(
+        &self,
+        tx: &mut postgres::Transaction<'_>,
+    ) -> std::result::Result<(), postgres::Error> {
         if self.stream.is_none() {
             return Ok(());
         }
@@ -160,8 +175,7 @@ impl<'a> TakeBack<'a> {
              ON CONFLICT (stream) DO UPDATE SET sequence = EXCLUDED.sequence,
                 at_ns = EXCLUDED.at_ns, committed_at_ns = EXCLUDED.committed_at_ns",
             &[&self.kept, &sequence, &at_ns, &now],
-        )
-        .map_err(unavailable)?;
+        )?;
         Ok(())
     }
 
@@ -173,7 +187,7 @@ impl<'a> TakeBack<'a> {
         if self.stream.is_none() {
             return;
         }
-        if let Err(failed) = source.end_point(partition, &self.kept, read, &|| Ok(true)) {
+        if let Err(failed) = source.end_point(partition, &self.kept, read, &|_| Ok(true)) {
             tracing::warn!(partition, %failed, "a moved range's take-back point stays beside its pointer");
         }
     }
@@ -200,21 +214,25 @@ impl PostgresStore {
     }
 
     /// `partition`'s point kept here under `kept` deleted, under its row's
-    /// lock here and on the record's word, where `opened`, asked after both,
-    /// says the open that used it stands.
+    /// lock here and on the record's word, where `opened`, asked after both
+    /// and answered by the time given it, says the open that used it stands.
     pub(crate) fn end_point(
         &self,
         partition: &str,
         kept: &str,
         read: Option<&AsRead>,
-        opened: &dyn Fn() -> Result<bool>,
+        opened: &dyn Fn(Instant) -> Result<bool>,
     ) -> Result<()> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            self.lock_as_read("lake.look.take-back-point", tx, partition, read, None)?;
-            if opened()? {
+            let by = self
+                .lock_as_read("lake.look.take-back-point", tx, partition, read, None)?
+                .by;
+            if opened(by)? {
                 tx.execute("DELETE FROM lake_write_ahead WHERE stream = $1", &[&kept])
                     .map_err(unavailable)?;
+            } else {
+                tx.undo();
             }
             Ok(())
         })

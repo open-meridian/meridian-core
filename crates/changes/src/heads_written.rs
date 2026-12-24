@@ -14,93 +14,106 @@ const ONE_WAY: &str = "lock_as_read(";
 /// `src`, its function, how many statements or table names it has, and why.
 type Named = (&'static str, &'static str, usize, &'static str);
 
-struct Store {
-    source: &'static str,
+/// A table an act on the record's word writes, and the places that write it
+/// otherwise.
+struct Table {
     table: &'static str,
     named: &'static [Named],
+}
+
+struct Store {
+    source: &'static str,
+    tables: &'static [Table],
+    /// The functions whose own text puts a move's transaction on the
+    /// synchronous standby, in a store whose sessions leave it out: the one
+    /// way, and whatever else begins one.
+    waits: &'static [(&'static str, &'static str)],
     /// Shipped calls that hand an act no record, by the calling function.
     recordless: &'static [Named],
 }
 
 const BOOK: Store = Store {
     source: "bor/src",
-    table: "book_partition_head",
-    named: &[
-        ("postgres.rs", "stamp_generation", 1, "a restore's stamp"),
-        (
-            "postgres.rs",
-            "make_partitions",
-            1,
-            "each partition's first head, empty",
-        ),
-        (
-            "postgres.rs",
-            "chain",
-            1,
-            "a migration's digests, before any writer",
-        ),
-        (
-            "postgres.rs",
-            "try_batch",
-            2,
-            "the commit, and its own raise of a head of its group's",
-        ),
-        (
-            "postgres.rs",
-            "adopt_epoch",
-            1,
-            "the origin of heads made before it was kept",
-        ),
-        ("postgres.rs", "raise", 4, "a take's raise"),
-        (
-            "postgres.rs",
-            "switch_within",
-            3,
-            "a move with no record, which tests alone run",
-        ),
-        (
-            "postgres.rs",
-            "pin_owners",
-            1,
-            "a head naming no group, given its owner's name",
-        ),
-        (
-            "postgres.rs",
-            "BOOK_HEADS",
-            1,
-            "the tables a generation is compared with: read",
-        ),
-        (
-            "postgres/look.rs",
-            "keep_identity",
-            1,
-            "the identity of the database, no act of a move",
-        ),
-        (
-            "postgres/look.rs",
-            "take_over_on",
-            1,
-            "ends deposed writers' sessions: read",
-        ),
-        (
-            "postgres/heads.rs",
-            "make_absent_head",
-            1,
-            "asks the record first, and makes only where none is",
-        ),
-        (
-            "postgres/whole.rs",
-            "make_let_go",
-            1,
-            "called by a copy's first act, under its lock",
-        ),
-        (
-            "postgres/whole.rs",
-            "mark",
-            1,
-            "called by a copy's first act and `mark_source`, under their lock",
-        ),
-    ],
+    waits: &[],
+    tables: &[Table {
+        table: "book_partition_head",
+        named: &[
+            ("postgres.rs", "stamp_generation", 1, "a restore's stamp"),
+            (
+                "postgres.rs",
+                "make_partitions",
+                1,
+                "each partition's first head, empty",
+            ),
+            (
+                "postgres.rs",
+                "chain",
+                1,
+                "a migration's digests, before any writer",
+            ),
+            (
+                "postgres.rs",
+                "try_batch",
+                2,
+                "the commit, and its own raise of a head of its group's",
+            ),
+            (
+                "postgres.rs",
+                "adopt_epoch",
+                1,
+                "the origin of heads made before it was kept",
+            ),
+            ("postgres.rs", "raise", 4, "a take's raise"),
+            (
+                "postgres.rs",
+                "switch_within",
+                3,
+                "a move with no record, which tests alone run",
+            ),
+            (
+                "postgres.rs",
+                "pin_owners",
+                1,
+                "a head naming no group, given its owner's name",
+            ),
+            (
+                "postgres.rs",
+                "BOOK_HEADS",
+                1,
+                "the tables a generation is compared with: read",
+            ),
+            (
+                "postgres/look.rs",
+                "keep_identity",
+                1,
+                "the identity of the database, no act of a move",
+            ),
+            (
+                "postgres/look.rs",
+                "take_over_on",
+                1,
+                "ends deposed writers' sessions: read",
+            ),
+            (
+                "postgres/heads.rs",
+                "make_absent_head",
+                1,
+                "asks the record first, and makes only where none is",
+            ),
+            (
+                "postgres/whole.rs",
+                "make_let_go",
+                1,
+                "called by a copy's first act, under its lock",
+            ),
+            (
+                "postgres/whole.rs",
+                "mark",
+                1,
+                "called by a copy's first act and `mark_source`, under their lock",
+            ),
+        ],
+    }],
     recordless: &[(
         "postgres.rs",
         "open_at",
@@ -111,65 +124,116 @@ const BOOK: Store = Store {
 
 const LAKE: Store = Store {
     source: "lake/src",
-    table: "lake_partition",
-    named: &[
-        ("postgres.rs", "stamp_generation", 1, "a restore's stamp"),
-        (
-            "postgres.rs",
-            "head",
-            2,
-            "the commit's: a range's first row, and its own raise of a row of its group's",
-        ),
-        ("postgres.rs", "move_head", 1, "the commit"),
-        (
-            "postgres.rs",
-            "write_ahead_carried",
-            1,
-            "what the stream gave a range, no head",
-        ),
-        (
-            "postgres.rs",
-            "split_partition",
-            3,
-            "a split, which is not a move between databases",
-        ),
-        (
-            "postgres.rs",
-            "remove_before",
-            2,
-            "retention's own raise, and its count of rows",
-        ),
-        (
-            "postgres.rs",
-            "LAKE_HEADS",
-            1,
-            "the tables a generation is compared with: read",
-        ),
-        ("postgres.rs", "raise", 4, "a take's raise"),
-        (
-            "postgres.rs",
-            "take_over_once",
-            1,
-            "ends deposed writers' sessions: read",
-        ),
-        (
-            "postgres/moves.rs",
-            "switch_range_within",
-            4,
-            "a let-go after `let_go`'s look, and a move with no record",
-        ),
-        (
-            "postgres/moves.rs",
-            "copy_range_from",
-            2,
-            "the copy's rows, only where none is",
-        ),
-        (
-            "postgres/pinned.rs",
-            "pin_owners",
-            1,
-            "a row naming no group, given its owner's name",
-        ),
+    waits: &[
+        ("postgres/heads.rs", "lock_as_read"),
+        ("postgres/moves.rs", "switch_range_within"),
+    ],
+    tables: &[
+        Table {
+            table: "lake_partition",
+            named: &[
+                ("postgres.rs", "stamp_generation", 1, "a restore's stamp"),
+                (
+                    "postgres.rs",
+                    "head",
+                    2,
+                    "the commit's: a range's first row, and its own raise of a row of its group's",
+                ),
+                ("postgres.rs", "move_head", 1, "the commit"),
+                (
+                    "postgres.rs",
+                    "write_ahead_carried",
+                    1,
+                    "what the stream gave a range, no head",
+                ),
+                (
+                    "postgres.rs",
+                    "split_partition",
+                    3,
+                    "a split, which is not a move between databases",
+                ),
+                (
+                    "postgres.rs",
+                    "remove_before",
+                    2,
+                    "retention's own raise, and its count of rows",
+                ),
+                (
+                    "postgres.rs",
+                    "LAKE_HEADS",
+                    1,
+                    "the tables a generation is compared with: read",
+                ),
+                ("postgres.rs", "raise", 4, "a take's raise"),
+                (
+                    "postgres.rs",
+                    "take_over_once",
+                    1,
+                    "ends deposed writers' sessions: read",
+                ),
+                (
+                    "postgres/moves.rs",
+                    "switch_range_within",
+                    2,
+                    "a move within a database with no record, which tests alone run",
+                ),
+                (
+                    "postgres/moves.rs",
+                    "copy_range_from",
+                    2,
+                    "the copy's rows, only where none is",
+                ),
+                (
+                    "postgres/pinned.rs",
+                    "pin_owners",
+                    1,
+                    "a row naming no group, given its owner's name",
+                ),
+            ],
+        },
+        Table {
+            table: "lake_write_ahead",
+            named: &[
+                (
+                    "postgres.rs",
+                    "record_write_ahead_batch",
+                    1,
+                    "the commit's own place",
+                ),
+                (
+                    "postgres.rs",
+                    "write_ahead_carried",
+                    1,
+                    "a place kept under another name",
+                ),
+                (
+                    "postgres/moves/take_back.rs",
+                    "keep",
+                    1,
+                    "called by `let_go_row`, after its look",
+                ),
+                (
+                    "postgres/moves/take_back.rs",
+                    "take_back",
+                    1,
+                    "called by an open, after its look",
+                ),
+            ],
+        },
+        Table {
+            table: "lake_latest",
+            named: &[
+                ("postgres.rs", "convert_page", 1, "a migration's page"),
+                ("postgres.rs", "offer_latest", 1, "the commit"),
+                ("postgres.rs", "remove_before", 2, "retention's"),
+                (
+                    "postgres/moves.rs",
+                    "copy_range_from",
+                    2,
+                    "the copy's latest versions, before its row is let go here",
+                ),
+            ],
+        },
     ],
     recordless: &[
         (
@@ -181,8 +245,8 @@ const LAKE: Store = Store {
         (
             "postgres/moves.rs",
             "switch_range_within",
-            1,
-            "a move home with no record, which tests alone run",
+            3,
+            "a move with no record, which tests alone run",
         ),
     ],
 };
@@ -343,7 +407,9 @@ fn arguments(code: &str, open: usize) -> Vec<String> {
 fn faults(store: &Store, files: &BTreeMap<String, String>) -> Vec<String> {
     let files: Vec<(&String, String)> = files.iter().map(|(at, text)| (at, code(text))).collect();
     let mut faults = Vec::new();
-    let mut seen: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut seen: Vec<BTreeMap<(&str, &str), usize>> = Vec::new();
+    seen.resize_with(store.tables.len(), BTreeMap::new);
+    let mut found = 0;
     let mut bare: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     // Each act that goes by the record: the place of what it goes by among
     // its arguments, `self` left out.
@@ -369,15 +435,29 @@ fn faults(store: &Store, files: &BTreeMap<String, String>) -> Vec<String> {
                     .is_some()
             };
             let one_way = text.find(ONE_WAY).unwrap_or(usize::MAX);
-            for at in writes(text, store.table) {
-                let line = code[..start + at].lines().count();
-                if at > one_way || listed(store.named, &mut seen) {
-                    continue;
+            for (Table { table, named }, seen) in store.tables.iter().zip(&mut seen) {
+                for at in writes(text, table) {
+                    let line = code[..start + at].lines().count();
+                    if at > one_way || listed(named, seen) {
+                        continue;
+                    }
+                    faults.push(format!(
+                        "{file}:{line}: `{name}` writes {table} past the one way"
+                    ));
                 }
-                faults.push(format!(
-                    "{file}:{line}: `{name}` writes {} past the one way",
-                    store.table
-                ));
+            }
+            if !store.waits.is_empty() {
+                let waits = store.waits.contains(&(file.as_str(), name.as_str()));
+                match (waits, text.contains("synchronous_commit")) {
+                    (true, true) => found += 1,
+                    (true, false) => faults.push(format!(
+                        "{file}: `{name}` commits without the synchronous standby"
+                    )),
+                    (false, true) if text.contains(ONE_WAY) => faults.push(format!(
+                        "{file}: `{name}` sets what the one way's commit waits for"
+                    )),
+                    _ => {}
+                }
             }
             for (act, nth) in &acts {
                 for (at, _) in text.match_indices(&format!(".{act}(")) {
@@ -393,7 +473,14 @@ fn faults(store: &Store, files: &BTreeMap<String, String>) -> Vec<String> {
             }
         }
     }
-    for (list, seen) in [(store.named, seen), (store.recordless, bare)] {
+    if found != store.waits.len() {
+        faults.push(format!(
+            "{found} of the {} places that wait for the synchronous standby were found",
+            store.waits.len()
+        ));
+    }
+    let named = store.tables.iter().map(|it| it.named).zip(seen);
+    for (list, seen) in named.chain([(store.recordless, bare)]) {
         for (file, name, count, why) in list {
             let found = seen.get(&(*file, *name)).copied().unwrap_or(0);
             if found != *count {
@@ -418,11 +505,11 @@ fn a_head_is_written_by_the_one_way_and_the_places_named_alone() {
 /// found and named.
 #[test]
 fn a_write_added_past_the_one_way_is_found() {
-    for (store, item) in [(&BOOK, "partition"), (&LAKE, "dataset")] {
-        let table = store.table;
+    let planted = [&BOOK, &LAKE].map(|store| store.tables.iter().map(move |it| (store, it.table)));
+    for (store, table) in planted.into_iter().flatten() {
         let planted = [
             (
-                format!("fn astray(tx: &mut T) {{\n    tx.execute(\"UPDATE {table} SET state = 'open' WHERE {item} = $1\", &[]);\n}}\n"),
+                format!("fn astray(tx: &mut T) {{\n    tx.execute(\"UPDATE {table} SET state = 'open' WHERE item = $1\", &[]);\n}}\n"),
                 "past the one way",
             ),
             (
@@ -455,4 +542,36 @@ fn a_write_added_past_the_one_way_is_found() {
             );
         }
     }
+}
+
+/// An act of a move committed without the synchronous standby, in a store
+/// whose sessions leave it out, is found: the one way without it, a switch
+/// begun without it, and an act that takes it off again.
+#[test]
+fn an_act_that_does_not_wait_for_the_standby_is_found() {
+    for (at, _) in LAKE.waits {
+        let mut files = shipped(LAKE.source);
+        let text = files.get_mut(*at).unwrap();
+        *text = text.replace("synchronous_commit", "commit_delay");
+        let faults = faults(&LAKE, &files);
+        let words = "commits without the synchronous standby";
+        assert!(
+            faults
+                .iter()
+                .any(|it| it.contains(at) && it.contains(words)),
+            "{faults:?}"
+        );
+    }
+    let mut files = shipped(LAKE.source);
+    files.insert(
+        "astray.rs".to_string(),
+        "fn astray(&self) {\n    self.lock_as_read(act, tx, p, read, None)?;\n    \
+         tx.batch_execute(\"SET LOCAL synchronous_commit = local\");\n}\n"
+            .to_string(),
+    );
+    let faults = faults(&LAKE, &files);
+    assert!(
+        matches!(faults.as_slice(), [one] if one.contains("sets what the one way's commit waits for")),
+        "{faults:?}"
+    );
 }

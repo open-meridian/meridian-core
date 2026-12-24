@@ -102,9 +102,20 @@ impl Beside {
         here.err().unwrap_or_else(|| "not held".into())
     }
 
-    /// Held by one sweep in database 0 and database 2, for `why`.
+    /// Held in database 0 and database 2, for `why`, by one sweep, and by
+    /// the whole of the next: the count's moves come after the owed ones.
     fn stays_held(&self, why: &str) {
-        let words = self.not_finished();
+        self.held_for(self.not_finished(), why);
+        let before = self.rows();
+        let mover = self.mover("lake-0-whole");
+        let row = now(&self.record, &self.range);
+        mover.sweep();
+        assert_eq!(self.rows(), before, "a row changed by the count's move");
+        assert_eq!(now(&self.record, &self.range), row, "the record written");
+        self.held_for(self.said(), why);
+    }
+
+    fn held_for(&self, words: String, why: &str) {
         for said in ["lake database 0", "until it is reconciled", why] {
             assert!(words.contains(said), "{said} not said: {words}");
         }
@@ -150,13 +161,29 @@ fn in_record(made: &Beside, what: &str) {
     assert_eq!(client.execute(&set, &[&made.range]).unwrap(), 1);
 }
 
+/// With no write-ahead stream, as `tolerant` has none.
 #[test]
-fn a_move_whose_source_is_back_open_at_its_close_is_finished() {
+fn a_move_whose_source_is_back_open_at_its_close_is_finished_in_no_stream() {
     let made = beside("lake-beside");
     let mover = made.mover("lake-0-next");
     let row = now(&made.record, &made.range);
     mover.finish_or_undo();
     made.finished(&row);
+}
+
+/// The same in a stream, as `ha` has one, its move from one writer group to
+/// another: the let-go was lost with its take-back point, so where the
+/// target takes the source's writes from is not known. Held, and named.
+#[test]
+fn a_move_whose_source_is_back_open_in_a_stream_is_held() {
+    let made = beside("lake-beside-stream");
+    for store in &made.zeros {
+        meridian_lake::Store::in_stream(&**store, 1);
+    }
+    let words = made.not_finished();
+    for said in ["the write-ahead stream writer group 0", "is not known"] {
+        assert!(words.contains(said), "{said} not said: {words}");
+    }
 }
 
 /// The mover stopped once the source is let go again: the next sweep opens
@@ -185,6 +212,16 @@ fn a_finish_stopped_before_its_open_is_opened_by_the_next_sweep() {
 fn not_finished_where_the_record_keeps_no_close() {
     let made = beside("lake-beside-1");
     in_record(&made, "closed_sequence = NULL");
+    made.stays_held("the record holds no close");
+}
+
+/// 1, where the source names the group the record does: the sweep that
+/// holds it does not have it opened by the count's move after.
+#[test]
+fn not_opened_by_the_count_where_the_record_keeps_no_close() {
+    let made = beside("lake-beside-1-count");
+    in_record(&made, "closed_sequence = NULL");
+    made.set(2, "writer_group = 0");
     made.stays_held("the record holds no close");
 }
 
@@ -285,6 +322,117 @@ fn not_finished_where_a_database_does_not_answer() {
         .batch_execute("ALTER TABLE lake_partition_away RENAME TO lake_partition")
         .unwrap();
     assert_eq!(made.rows(), before, "a row changed");
+    let words = made.said();
+    assert!(words.contains("lake database 1 did not answer"), "{words}");
+    assert_eq!(made.zeros[2].item_served(&made.range), Err(words));
+}
+
+/// `made`'s database 1 silent from the sweep's listing of the ranges on,
+/// for one sweep.
+fn swept_with_the_third_silent(made: &Beside) {
+    let url = made.urls[1].to_string();
+    once_at("lake.owed.asked", &made.range, move || {
+        session(&url)
+            .batch_execute("ALTER TABLE lake_partition RENAME TO lake_partition_away")
+            .unwrap();
+    });
+    made.mover("lake-0-next").finish_or_undo();
+    session(&made.urls[1])
+        .batch_execute("ALTER TABLE lake_partition_away RENAME TO lake_partition")
+        .unwrap();
+}
+
+/// The copy again rests on every database too, and names the silent one.
+#[test]
+fn not_copied_again_where_a_database_does_not_answer() {
+    let made = beside("lake-again-5");
+    row_gone(&made.urls[0], &made.range);
+    let before = made.rows();
+    swept_with_the_third_silent(&made);
+    assert_eq!(made.rows(), before, "a row changed");
+    let words = made.said();
+    assert!(words.contains("lake database 1 did not answer"), "{words}");
+}
+
+/// Let go in database 2 toward `named`, by a move the record undid or
+/// switched within that database, its row there as the move left it.
+fn let_go_at_home(made: &Beside, named: i32) {
+    row_gone(&made.urls[0], &made.range);
+    in_record(made, "writer_group = 2, database = 2");
+    made.set(2, &format!("state = 'let-go', writer_group = {named}"));
+}
+
+/// The reopen of a move between databases the record undid asks the one its
+/// row there points to: another's silence does not keep it closed.
+#[test]
+fn an_undone_move_is_reopened_beside_a_database_it_does_not_name() {
+    let made = beside("lake-undone-silent");
+    let_go_at_home(&made, 0);
+    swept_with_the_third_silent(&made);
+    let row = made.rows()[2].clone().unwrap();
+    assert_eq!((row.0, row.3.as_str()), (2, "open"), "{}", made.said());
+}
+
+/// A move within one database, stopped once the record switched it: its open
+/// rests on no other database, and one that is silent does not keep it
+/// closed. Group 3 of four, whose home is group 0's.
+#[test]
+fn an_open_owed_within_one_database_is_made_beside_a_silent_one() {
+    let made = beside("lake-within-silent");
+    made.set(2, "state = 'let-go', writer_group = 0");
+    in_record(&made, "writer_group = 3");
+    let of = |group: u32| -> Vec<Arc<PostgresStore>> {
+        let one = |(d, url): (usize, &Scratch)| {
+            let store = PostgresStore::connect(url, 4).unwrap();
+            let store = store.with_groups(Groups::new(group, 4).unwrap());
+            Arc::new(store.with_databases(3).in_database(d as u32))
+        };
+        made.urls.iter().enumerate().map(one).collect()
+    };
+    let threes = of(3);
+    let groups = threes[0].groups();
+    meridian_lake::spread::Spread::new(threes, groups)
+        .adopt()
+        .unwrap();
+    let of_four = Beside {
+        zeros: of(0),
+        ..made
+    };
+    for store in &of_four.zeros {
+        meridian_lake::Store::in_stream(&**store, meridian_lake::postgres::NO_STREAM);
+    }
+    swept_with_the_third_silent(&of_four);
+    let row = of_four.rows()[0].clone().unwrap();
+    assert_eq!((row.0, row.3.as_str()), (3, "open"), "{}", of_four.said());
+}
+
+/// Undone within its database, the row points nowhere: every database is
+/// asked, and the silent one named.
+#[test]
+fn an_undone_move_that_points_nowhere_is_not_reopened_beside_a_silent_database() {
+    let made = beside("lake-undone-nowhere");
+    let_go_at_home(&made, 2);
+    swept_with_the_third_silent(&made);
+    assert_eq!(made.rows()[2].clone().unwrap().3, "let-go");
+    let words = made.zeros[2].item_served(&made.range).unwrap_err();
+    assert!(words.contains("lake database 1 did not answer"), "{words}");
+}
+
+/// Held further on, let go, in the database an undone move's row points to:
+/// moved on by moves the record lost. Not reopened behind it.
+#[test]
+fn an_undone_move_is_not_reopened_behind_another_databases_rows() {
+    let made = beside("lake-undone-past");
+    made.also_in_the_third();
+    made.set(1, "head = head + 1");
+    let_go_at_home(&made, 1);
+    made.mover("lake-0-next").sweep();
+    assert_eq!(made.rows()[2].clone().unwrap().3, "let-go");
+    let words = made.zeros[2].item_served(&made.range).unwrap_err();
+    assert!(
+        words.contains("lake database 1 holds it through"),
+        "{words}"
+    );
 }
 
 /// 6: the two hold other rows at the same close.
@@ -368,4 +516,80 @@ fn not_copied_again_from_a_head_of_no_known_opening() {
         let why = "not settled across a restore or a raise";
         assert!(words.contains(why), "{stamped}: {words}");
     }
+}
+
+/// 7, where every row names the group the record does, as a changed count
+/// of databases leaves them: the count's move goes by the copy let go beside
+/// it, and opens no more than the sweep did.
+#[test]
+fn not_opened_by_the_count_where_a_third_database_holds_it_past_the_close() {
+    let made = beside("lake-beside-7-count");
+    made.also_in_the_third();
+    made.set(1, "head = head + 1");
+    made.set(2, "writer_group = 0");
+    made.stays_held("lake database 1 holds it through");
+}
+
+/// A move by hand of a range that owes its open, to the group the record
+/// names for it and to another: refused, in the words it is held for.
+#[test]
+fn a_range_held_beside_its_open_source_is_not_moved_by_hand() {
+    let made = beside("lake-beside-hand");
+    made.also_in_the_third();
+    made.set(1, "head = head + 1");
+    let before = made.rows();
+    for target in [0, 1] {
+        let asked = made.mover("lake-0-hand");
+        let row = now(&made.record, &made.range);
+        assert!(asked.begin(&made.range));
+        let refused = asked.run(&made.range, target, &Asked::default());
+        let words = format!("{:?}", refused.expect_err("moved"));
+        assert!(
+            words.contains("lake database 1 holds it through"),
+            "{words}"
+        );
+        assert_eq!(made.rows(), before, "to group {target}: a row changed");
+        assert_eq!(now(&made.record, &made.range), row, "the record written");
+    }
+}
+
+/// The same with every condition met: the move by hand to the group the
+/// record names makes the open it owes, as the sweep does.
+#[test]
+fn a_move_by_hand_makes_the_open_its_range_owes() {
+    let made = beside("lake-beside-hand-owed");
+    let mover = made.mover("lake-0-hand");
+    let row = now(&made.record, &made.range);
+    assert!(mover.begin(&made.range));
+    let ran = mover.run(&made.range, 0, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    made.finished(&row);
+}
+
+/// Open in the database the record names, and written since, with a stray
+/// open beside it at the close: a move by hand is never made from the stray.
+#[test]
+fn a_range_is_not_moved_from_a_database_the_record_does_not_name() {
+    let made = beside("lake-beside-hand-stray");
+    let mover = made.mover("lake-0-hand");
+    let row = now(&made.record, &made.range);
+    made.set(
+        0,
+        &format!(
+            "state = 'open', head = head + 1, epoch = {}, generation = {}",
+            row.token.epoch, row.token.generation
+        ),
+    );
+    // As a mover started since reads it: by the stray's own row.
+    made.zeros[0].groups().assign(&made.range, Some(2));
+    let before = made.rows();
+    assert!(mover.begin(&made.range));
+    let ran = mover.run(&made.range, 1, &Asked::default());
+    let words = format!("{:?}", ran.expect_err("moved from the stray"));
+    assert!(
+        words.contains("the ownership record names lake database 0"),
+        "{words}"
+    );
+    assert_eq!(made.rows(), before, "a row changed");
+    assert_eq!(now(&made.record, &made.range), row, "the record written");
 }

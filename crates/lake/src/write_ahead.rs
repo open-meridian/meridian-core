@@ -183,6 +183,11 @@ pub fn group_key(stream: &str, group: u32) -> String {
     }
 }
 
+/// How often [`lowest_place`] reads the places, at most: a move is several
+/// commits, so one made meanwhile can spoil two readings running, seldom
+/// three.
+const READ_AT_MOST: usize = 4;
+
 /// The lowest place any writer group takes the stream kept as `base` from
 /// next, this group's being `mine` (the review of 4c, fix B item 2): what
 /// the stream's age bound is held to, since a write is dropped unrecorded
@@ -195,16 +200,22 @@ pub fn group_key(stream: &str, group: u32) -> String {
 /// answer spanning groups reads them. A database that does not answer gives
 /// no lowest place, never one without it.
 ///
-/// The places are read on both sides of the points. An open deletes its
-/// point as it takes its target's place back, and a let-go keeps one as its
-/// source may go on past it: read once, either could fall between the two
-/// reads and be in neither. A place read before a point was kept is at most
-/// that point, and one read after it was used is where the open took it.
-/// The points are then read once more: an open and the range's next let-go
-/// can both be made between those reads, its target past the writes before
-/// the open and again after that let-go, whose point only this read holds.
+/// The points and the ranges' rows are read before the places and after
+/// them, and the answer stands only where no range's row changed between:
+/// an open deletes its point as it takes its target's place back, and a
+/// let-go keeps one as its source may go on past it, so with either made
+/// meanwhile both could be missed. Read again then, [`READ_AT_MOST`] times
+/// in all; past them no place is answered, as where a database is silent.
 pub fn lowest_place(lake: &Lake, base: &str, mine: u64) -> Result<u64, StoreError> {
     let groups = lake.groups();
+    let between = |read: &str| {
+        // A test moves a range here, between the reads.
+        if cfg!(debug_assertions) {
+            meridian_changes::moves::points::reached(read, base)
+                .map_err(StoreError::Unavailable)?;
+        }
+        Ok::<_, StoreError>(())
+    };
     let places = || -> Result<u64, StoreError> {
         let mut lowest = mine;
         for group in 0..groups.count() {
@@ -217,26 +228,30 @@ pub fn lowest_place(lake: &Lake, base: &str, mine: u64) -> Result<u64, StoreErro
                 };
                 lowest = lowest.min(place);
             }
+            between("lake.lowest.group")?;
         }
         Ok(lowest)
     };
-    let point = || {
-        lake.least_point(base)
-            .map(|at| at.map_or(mine, |at| at + 1))
-    };
-    let between = |read: &str| {
-        // A test moves a range here, between the reads.
-        if cfg!(debug_assertions) {
-            meridian_changes::moves::points::reached(read, base)
-                .map_err(StoreError::Unavailable)?;
+    let mut read = lake.least_point(base)?;
+    // Every point read counts, one since deleted too: the databases are read
+    // one after another, so an open made between two of them can delete its
+    // point before it is read again and change no row read after.
+    let mut least = read.at;
+    for _ in 0..READ_AT_MOST {
+        let lowest = places()?;
+        between("lake.lowest.places")?;
+        let after = lake.least_point(base)?;
+        between("lake.lowest.points")?;
+        least = least.into_iter().chain(after.at).min();
+        if after.ranges == read.ranges {
+            return Ok(least.map_or(lowest, |at| lowest.min(at + 1)));
         }
-        Ok::<_, StoreError>(())
-    };
-    let before = places()?;
-    between("lake.lowest.places")?;
-    let owed = point()?;
-    between("lake.lowest.points")?;
-    Ok(before.min(owed).min(places()?).min(point()?))
+        read = after;
+    }
+    Err(StoreError::Unavailable(format!(
+        "the lake's ranges changed at each of {READ_AT_MOST} readings of its writer groups' places: \
+         no lowest one is answered"
+    )))
 }
 
 /// An answer this group gives once other groups have committed their own

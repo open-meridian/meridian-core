@@ -14,6 +14,8 @@ mod as_read;
 mod back_open;
 #[path = "closes/begun.rs"]
 mod begun;
+#[path = "closes/changed_counts.rs"]
+mod changed_counts;
 #[path = "closes/deposed.rs"]
 mod deposed;
 #[path = "closes/elsewhere.rs"]
@@ -28,6 +30,8 @@ mod taken_back;
 mod unheld;
 #[path = "closes/unrecorded.rs"]
 mod unrecorded;
+#[path = "closes/waits.rs"]
+mod waits;
 
 pub(super) fn session(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()
@@ -208,10 +212,20 @@ fn a_range_back_open_at_an_older_sequence_than_the_records_close_is_not_raised()
 /// ([`meridian_changes::seat::retake_through`]), and one that holds the
 /// [`Scratch`] keeps its schema with it.
 pub(super) fn take_items_of(record: &str, group: u32, holder: &str) -> meridian_changes::TookOver {
+    take_items_among(record, group, holder, 2)
+}
+
+/// [`take_items_of`], the lake's writer groups `writer_groups` in all.
+fn take_items_among(
+    record: &str,
+    group: u32,
+    holder: &str,
+    writer_groups: u32,
+) -> meridian_changes::TookOver {
     let seat = Seat {
         store: "lake".into(),
         writer_group: group,
-        writer_groups: 2,
+        writer_groups,
     };
     let open =
         || postgres::Client::connect(record, postgres::NoTls).map_err(|failed| failed.to_string());

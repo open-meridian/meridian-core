@@ -35,7 +35,9 @@ impl Mover {
         for (store, kept) in self.stores.iter().zip(points) {
             for (key, _) in kept.iter().filter(|(_, of)| of == partition) {
                 let ended = self.reading(partition, row).and_then(|read| {
-                    store.end_point(partition, key, Some(&read), &|| self.opened(partition, row))
+                    store.end_point(partition, key, Some(&read), &|by| {
+                        self.opened(partition, row, by)
+                    })
                 });
                 if let Err(failed) = ended {
                     tracing::info!(partition, %failed, "a take-back point left beside its range stays");
@@ -46,16 +48,16 @@ impl Mover {
 
     /// Whether `partition`'s row in the database its open `row` names is
     /// open there as the record says: its group, its token, and no shorter
-    /// than its last move's close.
-    fn opened(&self, partition: &str, row: &Assigned) -> Result<bool> {
-        let here = row.database.unwrap_or(0) as usize;
-        let held = self.rows_held(partition)?.into_iter().nth(here);
-        Ok(held.is_some_and(|(tip, token)| {
-            tip.is_some_and(|tip| {
+    /// than its last move's close. No other database is asked, and one not
+    /// answered by `by` says nothing.
+    fn opened(&self, partition: &str, row: &Assigned, by: Instant) -> Result<bool> {
+        let here = self.database_named(partition, row.database)?;
+        let held = owed::row_held(here, partition, by);
+        Ok(held.token() == Some(row.token)
+            && held.tip().is_some_and(|tip| {
                 !tip.let_go
                     && tip.writer_group == Some(row.writer_group)
                     && row.closed_sequence.is_none_or(|closed| tip.head >= closed)
-            }) && token == Some(row.token)
-        }))
+            }))
     }
 }
