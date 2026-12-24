@@ -196,7 +196,8 @@ const READ_AT_MOST: usize = 4;
 /// from its first -- and any place kept under a group's key in another's
 /// database. And each range's take-back point: where a switch between
 /// databases takes its target back to, at an open it still owes
-/// ([`Lake::least_point`]). Read through [`Lake::group_position`], as an
+/// ([`Lake::least_point`]), and the place of a group past the count that a
+/// range's row still names. Read through [`Lake::group_position`], as an
 /// answer spanning groups reads them. A database that does not answer gives
 /// no lowest place, never one without it.
 ///

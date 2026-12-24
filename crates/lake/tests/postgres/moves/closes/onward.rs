@@ -143,3 +143,44 @@ fn a_move_undone_past_a_lowered_count_forgets_no_place_of_its_source() {
     });
     undone_then_moved_on(&made, 3, &made.mover("lake-0-again", 2));
 }
+
+/// The lowest place as group 0 of two reads it, its own next write 21.
+fn lowest(made: &Lake) -> u64 {
+    let groups = Groups::new(0, 2).unwrap();
+    let spread = meridian_lake::spread::Spread::new(made.stores(0, 2), groups);
+    let lake = ha_lake_over(Arc::new(spread), groups, "lake-0", &made.range);
+    let base = meridian_lake::write_ahead::stream_key(meridian_bus::write_ahead::STREAM, IDENTITY);
+    meridian_lake::write_ahead::lowest_place(&lake, &base, 21).unwrap()
+}
+
+/// The stream's age bound counts the place of a group past the count while a
+/// range's row names it, open or let go; none at all, let go, is the
+/// stream's first write.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_lowest_place_counts_a_group_past_the_count_a_range_still_names() {
+    tokio::task::block_in_place(|| {
+        let made = of_four("lake-onward-age");
+        for group in 0..4 {
+            at_place(&made.urls[0], group, if group == 3 { 4 } else { 20 });
+        }
+        assert_eq!(lowest(&made), 5, "open");
+        stopped_at(&made, "lake.look.open", || {
+            made.mover("lake-0", 4)
+                .run(&made.range, 2, &Asked::default())
+                .ok();
+        });
+        assert_eq!(row(&made), (3, "let-go".into()));
+        assert_eq!(lowest(&made), 5, "let go");
+        session(&made.urls[0])
+            .execute(
+                "DELETE FROM lake_write_ahead WHERE stream LIKE '%group-3'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(lowest(&made), 1, "no place");
+        made.mover("lake-0-next", 2).sweep();
+        made.served(0, LAST, head_of(&made.urls[0], &made.range));
+        at_place(&made.urls[0], LAST, 20);
+        assert_eq!(lowest(&made), 21, "moved on and taken again");
+    });
+}

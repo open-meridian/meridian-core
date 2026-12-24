@@ -863,11 +863,36 @@ impl PostgresStore {
 }
 
 /// Range `partition`'s rows in this database numbered past `after` up to
-/// `upto`, taken again from their bodies: how many, and one digest over
-/// each row's sequence, key and body's digest in their order (step 3d;
+/// `upto`, taken again from their bodies: how many, and their digests,
+/// [`DIGESTED_AT_ONCE`] sequences each, over each row's sequence, key and
+/// body's digest in their order (step 3d;
 /// section 6.8's digest at N; the review's C9) -- a row missing, added or
 /// changed on either side makes two databases' differ.
 fn range_digest(
+    client: &mut impl GenericClient,
+    partition: &str,
+    after: u64,
+    upto: u64,
+) -> Result<(i64, Vec<u8>)> {
+    let (mut rows, mut digests) = (0, Vec::new());
+    let mut from = after;
+    while from < upto {
+        let to = upto.min(from + DIGESTED_AT_ONCE);
+        let (some, digest) = digest_at_once(client, partition, from, to)?;
+        if some > 0 {
+            rows += some;
+            digests.extend(digest);
+        }
+        from = to;
+    }
+    Ok((rows, digests))
+}
+
+/// The sequences one statement digests: Postgres gathers their rows in one
+/// value, of 1 GB at most.
+const DIGESTED_AT_ONCE: u64 = 1_000_000;
+
+fn digest_at_once(
     client: &mut impl GenericClient,
     partition: &str,
     after: u64,

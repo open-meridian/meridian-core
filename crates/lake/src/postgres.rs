@@ -3851,7 +3851,10 @@ impl Store for PostgresStore {
     }
 
     fn least_point(&self, stream: &str) -> Result<crate::store::LeastPoint> {
-        moves::least_point(&mut *self.conn()?, stream)
+        let homed = |group: u32| {
+            meridian_changes::databases::of_group(group, self.databases) == self.database
+        };
+        moves::least_point(&mut *self.conn()?, stream, (self.groups.count(), &homed))
     }
 
     fn write_ahead_carried(&self, from: &str, to: &str, made_ns: i64) -> Result<bool> {

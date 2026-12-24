@@ -428,3 +428,35 @@ fn a_range_moved_before_a_second_raise_goes_home_from_where_the_record_names_it(
     let home = made.rows()[3].clone().expect("moved home");
     assert_eq!((home.0, home.2.as_str(), home.3), (3, "open", head));
 }
+
+/// Within one database, its let-go lost with the open it owed: open there at
+/// the close for the group it left. Held, saying what ends it, never moved
+/// on: only the writer of the group the record names raises that head.
+#[test]
+fn an_open_owed_past_a_lowered_count_is_held_where_its_let_go_was_lost() {
+    let (url, zero, range, record) = seated_lake("lake-lowered-lost");
+    points::arm(
+        "lake.look.open",
+        &range,
+        Arc::new(|_: &str| Err("the mover stopped here".into())),
+    );
+    mover(&zero, Settings::default())
+        .through_record(opener(&record), taken_by(&record, "lake-0"))
+        .run(&range, 1, &Asked::default())
+        .ok();
+    points::disarm("lake.look.open", &range);
+    set(&url, &range, "state = 'open'");
+    let made = Lake {
+        urls: vec![url],
+        range,
+        record,
+        stream: NO_STREAM,
+    };
+    let stores = made.stores(0, 1);
+    let mover = made.mover_over(stores.clone(), "lake-0-lowered", 1);
+    let words = made.unchanged(&mover, &stores, 0);
+    assert!(
+        words.contains("raise the count of writer groups to 2 again"),
+        "{words}"
+    );
+}

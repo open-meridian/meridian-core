@@ -63,22 +63,33 @@ impl Row {
 /// `partition`'s row in `store`'s database, waited for until `by`, and never
 /// longer than a read of the record under a lock is.
 pub(super) fn row_held(store: &Arc<PostgresStore>, partition: &str, by: Deadline) -> Row {
+    Row(read_by(store, partition, by, |asked, of| {
+        let tip = asked.range_tip(of)?;
+        Ok(tip.zip(asked.token_held(of)?))
+    }))
+}
+
+/// What `read` answers of `partition` in `store`'s database, waited for
+/// until `by`, or why it did not.
+pub(super) fn read_by<T: Send + 'static>(
+    store: &Arc<PostgresStore>,
+    partition: &str,
+    by: Deadline,
+    read: impl FnOnce(&PostgresStore, &str) -> Result<T> + Send + 'static,
+) -> std::result::Result<T, String> {
     let (answer, answered) = std::sync::mpsc::channel();
     let (asked, of) = (Arc::clone(store), partition.to_string());
     let ask = move || {
-        let read = meridian_changes::as_read::elsewhere_in_time(move || {
-            let tip = asked.range_tip(&of)?;
-            Ok::<_, StoreError>(tip.zip(asked.token_held(&of)?))
-        });
+        let read = meridian_changes::as_read::elsewhere_in_time(move || read(&asked, &of));
         let _ = answer.send(read.and_then(|read| read.map_err(|failed| failed.to_string())));
     };
     let left = by.left();
-    Row(match std::thread::Builder::new().spawn(ask) {
+    match std::thread::Builder::new().spawn(ask) {
         Ok(_) => answered
             .recv_timeout(left)
             .unwrap_or_else(|_| Err("not answered in time".into())),
         Err(failed) => Err(failed.to_string()),
-    })
+    }
 }
 
 /// The words a range is held in whose open is owed to a writer group past
@@ -212,8 +223,9 @@ impl Mover {
     /// [`Self::owed`], and what follows where the group its open is owed to
     /// is past the count, lowered since: nobody writes for that group, so
     /// nothing is opened for it. Its copy `here`, whole at the close, is
-    /// what the range is moved on from; one that is not, or a source back
-    /// open, is held until the group is back. An undone move's reopen is
+    /// what the range is moved on from; one that is not, one open there with
+    /// its let-go lost, or a source back open, is held until the group is
+    /// back. An undone move's reopen is
     /// moved on too where the count places the range in this database: open
     /// under its old group, it would be the placed one's at once, whose
     /// place is past writes the old group never took. Placed in another,
@@ -236,6 +248,12 @@ impl Mover {
         Ok(match owed {
             Owed::Reopen if reaches && Arc::ptr_eq(placed(), here) => {
                 Owed::On(Some(row.writer_group))
+            }
+            // Its let-go lost: only its group's writer raises what is open.
+            Owed::Switch(..) if tip.is_some_and(|tip| !tip.let_go) => {
+                let why = "its row there is open at the close, its let-go lost";
+                let words = past_the_count(partition, row, why);
+                Owed::Hold(words, self.beside(here, Vec::new()), Found::Waits)
             }
             Owed::Switch(source, left) if whole => {
                 Owed::On(Some(left).filter(|_| Arc::ptr_eq(source, here)))

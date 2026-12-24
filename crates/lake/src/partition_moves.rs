@@ -144,6 +144,9 @@ pub struct Mover {
     /// by a raised database count waits until every member seen within
     /// that long runs it. None set, nothing is waited on.
     rollout: Option<(String, std::time::Duration)>,
+    /// Each range open in a database the record does not name, by that
+    /// database's number too, as it was compared.
+    compared: Mutex<BTreeMap<(String, usize), strays::Compared>>,
     /// How long the last switch took, part by part.
     switched: Mutex<Option<crate::postgres::SwitchTimes>>,
     /// The ownership record each move runs through, and the mover's seat
@@ -194,6 +197,7 @@ impl Mover {
             clock,
             logs: false,
             rollout: None,
+            compared: Mutex::default(),
             switched: Mutex::default(),
             record: None,
             refuses: false,
@@ -440,7 +444,7 @@ impl Mover {
         let Some((open, _)) = &self.record else {
             return (Vec::new(), left);
         };
-        let _alone = self.one.lock().expect("moves poisoned");
+        let alone = self.one.lock().expect("moves poisoned");
         let listed = open()
             .map_err(|failed| meridian_changes::seat::silent(&failed))
             .and_then(|mut client| assignment::list(&mut client, "lake", None));
@@ -469,8 +473,8 @@ impl Mover {
             .collect();
         let points = self.points_kept();
         let mut finished = Vec::new();
-        for held in listed.items {
-            let partition = held.item;
+        for held in &listed.items {
+            let partition = held.item.clone();
             let done = match held.assigned.moving_to {
                 Some(to) => self.finish_or_undo_one(&partition, &held.assigned, to),
                 None => {
@@ -515,6 +519,17 @@ impl Mover {
                     );
                     left.insert(partition);
                 }
+            }
+        }
+        // What two databases hold is compared with no move waiting for it,
+        // and decided with none under way, all else read again.
+        drop(alone);
+        let compared = self.compare_strays();
+        if !compared.is_empty() {
+            let _alone = self.one.lock().expect("moves poisoned");
+            for held in (listed.items.iter()).filter(|held| compared.contains(&held.item)) {
+                left.remove(&held.item);
+                self.only_there(&held.item, &held.assigned, &heads, &mut left);
             }
         }
         (finished, left)
