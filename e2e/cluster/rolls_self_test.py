@@ -372,7 +372,8 @@ def the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds):
           and any("bor-new-w did not step down" in note for note in s.noted), True,
           f"a kept writer deleted with no step-down restarts nothing, and the log says so: {s.checked} {s.noted}")
     s, _, _, _ = rolled(rolled_back(extra=launcher), before=said, upgrade=True)
-    holds([ok for ok, _ in s.checked] == [True, False, True, True, True, True], True, f"an upgrade restarts nothing: {s.checked}")
+    holds([ok for ok, _ in s.checked] == [True, False, True, True, True, True, True], True,
+          f"an upgrade restarts nothing: {s.checked}")
 
 
 def a_watched_roll_fails_each_planted_fault(holds):
@@ -643,8 +644,15 @@ def a_watched_roll_holds_each_new_word_to_its_rule(holds):
     not_read_yet = "not ready, the ownership record's writer-group count has not been read yet"
     another = "not ready, the ownership record's writer-group count is not this member's"
     ended = "a task of its standing-by ended by itself: not ready, and standing by no longer"
+    no_count = "ready, the ownership record holds no writer-group count for its store yet: it takes no lease until it does"
+    left_free = ("the ownership record answers this member's count, and nobody took the lease left free one lease "
+                 "duration; taking it")
+    unread = "the ownership record has not been read for one lease duration; taking the free lease at this member's count"
     for text, kind in ((tail_refused, rolls.REFUSED), (not_read, rolls.READY), (not_read_yet, rolls.SETTLING),
                        (another, rolls.COUNT), (ended, rolls.STANDING),
+                       (no_count, rolls.READY), (left_free, rolls.STANDING), (unread, rolls.STANDING),
+                       ("the ownership record was not read within the free lease's duration; taking it at this "
+                        "member's count", None),
                        ("ready, leaving a free lease to a member at the record's writer-group count", None)):
         holds(rolls.meant(text) == kind, True,
               f"\"{text}\" is {kind or 'a word the product no longer says, and not known'} ({rolls.meant(text)})")
@@ -746,6 +754,55 @@ def a_watched_roll_holds_each_new_word_to_its_rule(holds):
     s, _, _, _ = driven(turned(None), said={"instrument-new-1": turn, "instrument-new-2": started}, **instrument)
     holds(only(s, "turned not ready +50s", "the roll saw no migrate Job of its own done"), True,
           f"planted: the same turn in a roll with no migrate Job seen done fails ({s.failed()})")
+
+    # The record holds no count yet (the decisions log, 2026-12-24, "what the
+    # third review found, ruled", 1): ready beside the old writer until the
+    # migrate Job has written it, however long that is.
+    uncounted = stood + [(2.5, word(2.5, no_count))]
+    s = one(uncounted, until=8, more=100, counted=100)
+    holds(s.failed() == [], True,
+          f"ready with no count in the record yet, the migrate Job done at +100s, passes ({s.failed()})")
+    s = one(uncounted, until=60)
+    holds(only(s, "its log said ready 57.5s before, and its pod was not", f"past {rolls.TURNS_WITHIN}s"), True,
+          f"planted: ready with no count in the record yet a minute before its pod is fails ({s.failed()})")
+
+    def made_at(look_made, counted):
+        """`instrument-new-1` made at `look_made`, ready 6 s after, and the
+        roll's migrate Job done at `counted`."""
+        return [([*old, *upgraded()], holder)] + [
+            ([old[0], *upgraded(), migrate(7, look >= counted),
+              *([pod("instrument-new-1", ready=look >= look_made + 6)] if look >= look_made else [])], holder)
+            for look in range(1, look_made + 60)]
+    late = [(21, stamped(21, standing + "following the writer until its lease lapses component=\"instrument\"")),
+            (22, word(22, no_count))]
+    s, _, _, _ = driven(made_at(20, counted=30), said={"instrument-new-1": late}, **instrument)
+    holds(s.failed() == [], True, f"no count yet said by a pod made before the migrate Job was done passes ({s.failed()})")
+    s, _, _, _ = driven(made_at(20, counted=10), said={"instrument-new-1": late}, **instrument)
+    holds(only(s, "instrument-new-1, made +20s, said", "holds no writer-group count for its store yet", "+22.0s",
+               "the migrate Job was done +10s"), True,
+          f"planted: no count yet, said and never left by a pod made after the migrate Job was done, fails ({s.failed()})")
+
+    # The two words of a look that takes the Lease left free: known, and no
+    # word of its readiness. The correct roll ends with its take; with
+    # nothing else said, a standby gave no word of its readiness.
+    def takes(taken):
+        """The old writer's Lease free from +20s, held by
+        `instrument-new-1`, ready from +4s, at `taken`; a writer not ready
+        for the 6 s after."""
+        def held(look):
+            return holder if look < 20 else {"instrument": "" if look < taken else "instrument-new-1"}
+        return [([*old, *upgraded()], holder)] + [
+            ([*([old[0]] if look < 20 else []), *upgraded(), migrate(7, True),
+              pod("instrument-new-1", ready=4 <= look <= taken or look > taken + 6)], held(look))
+            for look in range(1, taken + 10)]
+    for text, level, before_it in ((left_free, " INFO", ready), (unread, " WARN", not_read)):
+        taking = stamped(26.5, f"{level} meridian_member::member::standing: a standby: {text} component=\"instrument\"")
+        s, _, _, _ = driven(takes(27), said={"instrument-new-1": stood + [(2.5, word(2.5, before_it)), (26.5, taking)]},
+                            **instrument)
+        holds(s.failed() == [], True, f"a free Lease taken saying \"{text}\" passes ({s.failed()})")
+        s = one(stood + [(26.5, taking)], until=60)
+        holds(only(s, "its log gives no word of its readiness for 58.5s", f"past {rolls.FIRST_WORD_WITHIN}s"), True,
+              f"planted: \"{text}\" said, and no word of its readiness for a minute, fails ({s.failed()})")
 
     # A task of its standing-by that ended by itself: the word is known, its
     # process ends with exit 0, and the restart is the fault.

@@ -101,6 +101,11 @@ WORDS = {
     # The record not read: it stays ready and leaves a free Lease a lease
     # duration (asked.rs, the registered interim).
     "ready, the ownership record was not read: a free lease is left one lease duration": READY,
+    # The record holds no count for its store until the roll's migrate Job has
+    # written it: ready meanwhile, or the roll that brings the count stops at
+    # it. The Job has no deadline, so no time bounds the word; a pod made
+    # once it is done never says it (`uncounted_once_written`).
+    "ready, the ownership record holds no writer-group count for its store yet: it takes no lease until it does": READY,
     "not ready, the broker refused its ask on this connection": REFUSED,
     # A refused tail moves the connection as a refused ask does.
     "not ready, the broker refused its change log's tail on this connection": REFUSED,
@@ -118,7 +123,10 @@ WORDS = {
     "its lease names it, and the broker refuses this member on its connection: giving the lease up": STANDING,
     "its writer-group count is not the ownership record's, or the record was not read; the free lease is left to a "
     "member at the record's count": STANDING,
-    "the ownership record was not read within the free lease's duration; taking it at this member's count": STANDING,
+    "the ownership record answers this member's count, and nobody took the lease left free one lease duration; "
+    "taking it": STANDING,
+    "the ownership record has not been read for one lease duration; taking the free lease at this member's count":
+        STANDING,
     # Its process then ends, with exit 0, and its pod's restart is the fault
     # (`restarts_as_ruled`).
     "a task of its standing-by ended by itself: not ready, and standing by no longer": STANDING,
@@ -306,6 +314,36 @@ def counted_at(roll, full):
     roll never saw one: it failed, is still running, or was not there."""
     return next((e["at"] for e in roll["events"] if e["what"] == "done"
                  and roll["pods"].get(e["who"], {}).get("job", "").startswith(f"{full}{MIGRATE}")), None)
+
+
+NO_COUNT_YET = "ready, the ownership record holds no writer-group count for its store yet"
+
+
+def uncounted_once_written(roll, leased, ours, full):
+    """Each pod of a leased store on this checkout's image (`ours`) made
+    after the roll saw its migrate Job done (`counted_at`) that said the
+    record holds no count for its store yet. The Job has written the
+    count of each store with such a look, the book's and the lake's, before
+    it ends -- the seed of a seat writes it, and group 0 always has one, the
+    `control` head the store's own first migration made (seed.rs,
+    `epochs_in`; ownership_seed_seat) -- and nothing takes one away
+    (ownership_shape). So no read such a pod makes answers none: its record
+    is not the one the Job wrote, and it is ready and never takes its Lease.
+
+    Not judged: a pod made before the Job was seen done that goes on saying
+    it after. It should stop within a look and a turn of its verdict, and
+    the look's own calls of the API server have no measured time here."""
+    counted = counted_at(roll, full)
+    if counted is None:
+        return []
+    made = {e["who"]: e["at"] for e in roll["events"] if e["what"] == "made" and e["at"] > counted}
+    began = roll["first"]["at"]
+    return [f"{who}, made +{round(made[who] - began)}s, said \"{NO_COUNT_YET}\" +{at - began:.1f}s, and the "
+            f"migrate Job was done +{round(counted - began)}s"
+            for who, pod in sorted(roll["pods"].items())
+            if who in made and pod["component"] in leased and ours in pod["images"]
+            for at, _, text, _ in [w for w in of_readiness(words(roll["standby"].get(who, [])))
+                                   if w[2].startswith(NO_COUNT_YET)][:1]]
 
 
 def taken_once_the_broker_rolled(roll, leased, ours, full):
@@ -915,6 +953,10 @@ class Rolls:
                     f"writer-group count {COUNT_WITHIN}s past the migrate Job, ready said "
                     f"{TURNS_WITHIN}s, and {RECOVERS_WITHIN}s in all past the broker's roll), as measured: "
                     f"{'; '.join(slow + waited) or 'none waited'}")
+            uncounted = uncounted_once_written(roll, self.leased, self.ours, self.full)
+            s.check(not uncounted, f"{what}: no standby made once the roll's migrate Job was done said the ownership "
+                    f"record holds no writer-group count for its store"
+                    + (f" ({'; '.join(uncounted)})" if uncounted else ""))
         if across:
             stepped = {line.split("/")[0] for line in allowed}
             for component, pod in sorted(self.kept.items()):
