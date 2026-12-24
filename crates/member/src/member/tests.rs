@@ -465,6 +465,10 @@ struct Shape {
     /// The lowest sequence the record keeps, where it is past 1: a read
     /// after a sequence below it is behind the writer's retention.
     lowest_kept: u64,
+    /// Read-backs answered too late, as `hang`'s catch-ups are; and how
+    /// many times `control` was asked.
+    hang_read_backs: bool,
+    controls: u64,
     /// Nothing answered, `control` included: the database failing over.
     down: bool,
     /// The lake's record: each change's digest its body's alone.
@@ -585,6 +589,7 @@ impl ChangeLog for Record {
                 ));
             }
             if partition == meridian_changes::CONTROL {
+                shape.controls += 1;
                 return Ok(ReadChangesReply {
                     head: 0,
                     epoch: shape.control_epoch,
@@ -594,6 +599,11 @@ impl ChangeLog for Record {
             let catching_up = most == meridian_changes::PAGE_MOST;
             if catching_up {
                 shape.asked.push((partition.to_string(), after));
+            } else if shape.hang_read_backs {
+                shape.hung.push(Instant::now());
+                drop(shape);
+                std::thread::sleep(Duration::from_secs(6));
+                return Err(ReadError::Unavailable("the read timed out".into()));
             } else if shape.refuse_read_backs {
                 return Err(ReadError::Unavailable("the read timed out".into()));
             }
