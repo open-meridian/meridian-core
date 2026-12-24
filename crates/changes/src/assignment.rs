@@ -117,6 +117,18 @@ impl Assigned {
             .map(|closed| not_the_close(item, place, closed, holds))
     }
 
+    /// Whether `now`, the item's row read again, differs from this one in
+    /// its token alone: a take of its group's seat since, and no other move
+    /// (M2 4.2, Crashes).
+    pub fn only_taken_since(&self, now: &Self) -> bool {
+        let token = now.token;
+        self.token != token
+            && Self {
+                token,
+                ..self.clone()
+            } == *now
+    }
+
     /// Whether the record places the item in another writer group than
     /// `group`, of the store's `count`, or in another database than
     /// `here`: an open head of it there naming `group` is one a failover
