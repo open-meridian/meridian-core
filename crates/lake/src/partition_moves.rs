@@ -414,7 +414,8 @@ impl Mover {
     /// - its source let go, and its target's group past the count or its
     ///   target not holding the range at the source's close: undone, the
     ///   record's abort, and the source opened again from its own rows
-    ///   under the row's token (4.2, Abort); so too where the source is
+    ///   under the row's token (4.2, Abort), or left let go for the next
+    ///   sweep where the row's group is past the count; so too where the source is
     ///   short of its last move's close, but not opened: held unserved by
     ///   name (step 5);
     /// - any other way: left `moving`, said.
@@ -624,10 +625,10 @@ impl Mover {
                 self.fence_other(partition, to, target, source, generation, &reading)?;
             }
             let reopened = self.undo_let_go(partition, &reading, &item, why);
-            if across || reopened.is_ok() {
+            if across || matches!(reopened, Ok(true)) {
                 to.serve([partition]);
             }
-            return reopened.map(|()| None);
+            return reopened.map(|_| None);
         }
         // The switch run again from the record: the source's row read under
         // its lock, the target's database copied on to its close and the
@@ -684,13 +685,10 @@ impl Mover {
                 if across {
                     self.fence_other(partition, to, target, source, generation, &reading)?;
                 }
-                self.undo_let_go(
-                    partition,
-                    &reading,
-                    &item,
-                    "its target does not hold the range at the source's close",
-                )?;
-                to.serve([partition]);
+                let why = "its target does not hold the range at the source's close";
+                if self.undo_let_go(partition, &reading, &item, why)? || across {
+                    to.serve([partition]);
+                }
                 Ok(None)
             }
         }
@@ -700,8 +698,19 @@ impl Mover {
     /// is not finished (`why`), undone after the let-go (M2 4.2, Abort):
     /// the record's abort -- open under its group, its token unchanged --
     /// then the source opened again from its own rows under that token,
-    /// never from a copy.
-    fn undo_let_go(&self, partition: &str, reading: &AsRead, item: &Item, why: &str) -> Result<()> {
+    /// never from a copy. Not where its group is past the count, lowered
+    /// since: the record alone, its row left let go. The group that row
+    /// names is the one whose place in the write-ahead stream the range's
+    /// writes wait at, and an open under a group nobody writes for would
+    /// give the range to the group the count places it in, past them. Its
+    /// open is owed then, and made by the next sweep. Whether it is open.
+    fn undo_let_go(
+        &self,
+        partition: &str,
+        reading: &AsRead,
+        item: &Item,
+        why: &str,
+    ) -> Result<bool> {
         let (open, seated) = self.record.as_ref().expect("moves through the record");
         let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
         let read = reading.row();
@@ -713,7 +722,11 @@ impl Mover {
             why,
             "a range's move its mover stopped in after its source let go is undone from the record"
         );
+        if read.writer_group >= self.groups.count() {
+            return Ok(false);
+        }
         self.reopen(partition, &reading.aborted(), &|_, _| Ok(()))
+            .map(|()| true)
     }
 
     /// `partition`'s row in `other`, the move's other database, fenced

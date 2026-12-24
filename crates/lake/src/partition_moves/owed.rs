@@ -24,8 +24,9 @@ enum Owed<'a> {
     /// its close, asked of that row again under its own lock.
     From(back_open::Owed, &'a Arc<PostgresStore>, u32),
     /// Its open owed to a writer group past the count, its copy here whole
-    /// at the close: moved on from it. None where its source is in another
-    /// database, else the group its row here names.
+    /// at the close, or its own rows after an undone move: moved on from
+    /// them. None where its source is in another database, else a group
+    /// whose row this is.
     On(Option<u32>),
     /// To be held unserved in each of these databases' stores, so named:
     /// what the databases hold is a mismatch, or one did not answer.
@@ -155,10 +156,8 @@ impl Mover {
             }
             Owed::Hold(words, ..) => Err(StoreError::Unavailable(words)),
             Owed::On(left) => {
-                let count = self.groups.count();
-                let placed =
-                    || meridian_changes::groups::owner(crate::range::dataset_of(partition), count);
-                let to = to.filter(|to| *to < count).unwrap_or_else(placed);
+                let to = to.filter(|to| *to < self.groups.count());
+                let to = to.unwrap_or_else(|| self.placed(partition));
                 self.moved_on(partition, row, here, (left, to), asked)
                     .map(Some)
             }
@@ -214,8 +213,11 @@ impl Mover {
     /// is past the count, lowered since: nobody writes for that group, so
     /// nothing is opened for it. Its copy `here`, whole at the close, is
     /// what the range is moved on from; one that is not, or a source back
-    /// open, is held until the group is back. An undone move's reopen is no
-    /// such open: its rows are its group's own, moved by the count after.
+    /// open, is held until the group is back. An undone move's reopen is
+    /// moved on too where the count places the range in this database: open
+    /// under its old group, it would be the placed one's at once, whose
+    /// place is past writes the old group never took. Placed in another,
+    /// it is opened, and the count's move takes its group's place there.
     fn owed_now(
         &self,
         partition: &str,
@@ -228,9 +230,13 @@ impl Mover {
         if row.writer_group < self.groups.count() {
             return Ok(owed);
         }
-        let whole =
-            tip.is_some_and(|tip| tip.held == tip.head && row.closed_sequence == Some(tip.head));
+        let reaches = tip.is_some_and(|tip| tip.held == tip.head);
+        let whole = reaches && row.closed_sequence == tip.map(|tip| tip.head);
+        let placed = || self.database_of(self.placed(partition));
         Ok(match owed {
+            Owed::Reopen if reaches && Arc::ptr_eq(placed(), here) => {
+                Owed::On(Some(row.writer_group))
+            }
             Owed::Switch(source, left) if whole => {
                 Owed::On(Some(left).filter(|_| Arc::ptr_eq(source, here)))
             }
@@ -245,6 +251,12 @@ impl Mover {
             }
             owed => owed,
         })
+    }
+
+    /// The writer group the count places `partition` in.
+    fn placed(&self, partition: &str) -> u32 {
+        let dataset = crate::range::dataset_of(partition);
+        meridian_changes::groups::owner(dataset, self.groups.count())
     }
 
     /// `partition` moved on from its copy `here`, whole at its last move's

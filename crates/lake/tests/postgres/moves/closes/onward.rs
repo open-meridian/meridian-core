@@ -1,0 +1,145 @@
+//! A range let go within one database whose move is undone once the count
+//! was lowered past the group the record names: never opened for that group,
+//! whose place in the write-ahead stream no writer goes on from, and never
+//! made to forget the group it was let go under, whose place is where the
+//! range's writes wait (M2 4.2, Abort; spec 6.1).
+
+use super::changed_counts::{placed, taken, Lake};
+use super::taken_back::{at_place, place, IDENTITY};
+use super::*;
+
+/// The group that takes the range over once the count is two.
+const LAST: u32 = 1;
+
+/// Four writer groups in one database and its stream, and a range the count
+/// places in group 3, in 2 of three and in [`LAST`] of two; open in 3.
+fn of_four(tag: &str) -> Lake {
+    let range = (0..)
+        .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
+        .find(|range| [4, 3, 2].map(|groups| placed(range, groups)) == [3, 2, LAST])
+        .unwrap();
+    let record = record_of(&tag.replace('-', "_"), &range, 4, (3, 0));
+    let made = Lake {
+        urls: databases(1),
+        range,
+        record,
+        stream: IDENTITY,
+    };
+    for group in 0..4 {
+        made.stores(group, 4)[0].adopt().unwrap();
+    }
+    made.stores(3, 4)[0]
+        .record(
+            &made.range,
+            vec![trade(&made.range, "t0", "BTC-USD", 10)],
+            1_000,
+        )
+        .unwrap();
+    made.stores(3, 4)[0].pin_owners().unwrap();
+    made
+}
+
+/// `act`, its mover stopped at `point`.
+fn stopped_at(made: &Lake, point: &'static str, act: impl FnOnce()) {
+    points::arm(
+        point,
+        &made.range,
+        Arc::new(|_: &str| Err("stopped here".into())),
+    );
+    act();
+    points::disarm(point, &made.range);
+}
+
+fn row(made: &Lake) -> (i32, String) {
+    let row = made.rows()[0].clone().expect("its row");
+    (row.0, row.2)
+}
+
+/// Let go naming `named`, whose place is at 4 with the range's writes 5 to 9
+/// after it, the others' past them at 20; the move the record holds undone by
+/// `undoing`. The range stays let go as it was, and the next sweep moves it on
+/// to the group left, which takes each of those writes once.
+fn undone_then_moved_on(made: &Lake, named: u32, undoing: &Mover) {
+    for group in 0..4 {
+        at_place(&made.urls[0], group, if group == named { 4 } else { 20 });
+    }
+    let before = now(&made.record, &made.range);
+    assert_eq!((before.writer_group, before.moving_to), (3, Some((2, 0))));
+    assert_eq!(row(made), (named as i32, "let-go".into()));
+    let closed = head_of(&made.urls[0], &made.range);
+    undoing.finish_or_undo();
+    let undone = now(&made.record, &made.range);
+    assert_eq!((undone.writer_group, undone.moving_to), (3, None));
+    assert_eq!(
+        row(made),
+        (named as i32, "let-go".into()),
+        "as it was let go"
+    );
+    made.mover("lake-0-next", 2).sweep();
+    made.served(0, LAST, closed);
+    assert_eq!(
+        place(&made.urls[0], LAST),
+        Some(4),
+        "from the range's writes"
+    );
+    let last = &made.stores(LAST, 2)[0];
+    let by = take_items_among(&made.record, LAST, "lake-1", 2);
+    let seated = assignment::Mover {
+        holder: by.member.clone(),
+        seat: by.token.expect("a token"),
+    };
+    last.places_through_record(opener(&made.record), Arc::new(move || Some(seated.clone())));
+    last.take_over(&by).expect("its take raised");
+    for sequence in 5..=9 {
+        taken(last, &made.range, (sequence - 1, sequence)).expect("taken");
+    }
+    made.each_once(closed, 5..=9);
+}
+
+/// Let go naming group 0, its open owed to group 3; the count lowered to
+/// three, and the move on from there stopped at its intent.
+fn stopped_moving_on(tag: &str) -> Lake {
+    let made = of_four(tag);
+    let first = made.mover("lake-0", 4);
+    let ran = first.run(&made.range, 0, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    stopped_at(&made, "lake.look.open", || {
+        first.run(&made.range, 3, &Asked::default()).ok();
+    });
+    let owed = now(&made.record, &made.range);
+    assert_eq!((owed.writer_group, owed.moving_to), (3, None));
+    stopped_at(&made, "lake.move.intended", || {
+        made.mover("lake-0-lowered", 3).sweep();
+    });
+    made
+}
+
+/// The count lowered again, past the group it was being moved on to.
+#[test]
+fn a_move_on_undone_by_a_count_lowered_again_forgets_no_place() {
+    let made = stopped_moving_on("lake-onward-count");
+    undone_then_moved_on(&made, 0, &made.mover("lake-0-again", 2));
+}
+
+/// The move on run again, and not switched: its target's writer gone.
+#[test]
+fn a_move_on_that_did_not_switch_forgets_no_place() {
+    let made = stopped_moving_on("lake-onward-lag");
+    session(&made.urls[0])
+        .execute("DELETE FROM lake_writer_group WHERE writer_group = 2", &[])
+        .unwrap();
+    undone_then_moved_on(&made, 0, &made.mover("lake-0-again", 3));
+}
+
+/// An ordinary move of group 3's, let go and then undone, the count lowered
+/// past its target and past group 3 itself.
+#[test]
+fn a_move_undone_past_a_lowered_count_forgets_no_place_of_its_source() {
+    let made = of_four("lake-onward-own");
+    stopped_at(&made, "lake.switch.let-go", || {
+        made.mover("lake-0", 4)
+            .run(&made.range, 2, &Asked::default())
+            .ok();
+    });
+    undone_then_moved_on(&made, 3, &made.mover("lake-0-again", 2));
+}

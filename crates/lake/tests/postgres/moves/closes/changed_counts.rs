@@ -10,16 +10,16 @@ use meridian_lake::write_ahead::{group_key, stream_key};
 
 /// A lake's databases and its record, a range in them, and the write-ahead
 /// stream its members are in.
-struct Lake {
-    urls: Vec<Scratch>,
-    range: String,
-    record: Scratch,
-    stream: i64,
+pub(super) struct Lake {
+    pub(super) urls: Vec<Scratch>,
+    pub(super) range: String,
+    pub(super) record: Scratch,
+    pub(super) stream: i64,
 }
 
 impl Lake {
     /// Writer group `group` of `groups`, its store of each database.
-    fn stores(&self, group: u32, groups: u32) -> Vec<Arc<PostgresStore>> {
+    pub(super) fn stores(&self, group: u32, groups: u32) -> Vec<Arc<PostgresStore>> {
         let store = |(d, url): (usize, &Scratch)| {
             let store = PostgresStore::connect(url, 4)
                 .unwrap()
@@ -35,11 +35,16 @@ impl Lake {
 
     /// The mover of a lake of `groups` writer groups, started now, the
     /// record's count of them brought to that as an upgrade's seed does.
-    fn mover(&self, holder: &str, groups: u32) -> Mover {
+    pub(super) fn mover(&self, holder: &str, groups: u32) -> Mover {
         self.mover_over(self.stores(0, groups), holder, groups)
     }
 
-    fn mover_over(&self, stores: Vec<Arc<PostgresStore>>, holder: &str, groups: u32) -> Mover {
+    pub(super) fn mover_over(
+        &self,
+        stores: Vec<Arc<PostgresStore>>,
+        holder: &str,
+        groups: u32,
+    ) -> Mover {
         let mut client = session(&self.record);
         for group in 0..groups as i32 {
             client
@@ -60,7 +65,7 @@ impl Lake {
     }
 
     /// The range's row in each database: group, epoch, state and head.
-    fn rows(&self) -> Vec<Option<(i32, i64, String, i64)>> {
+    pub(super) fn rows(&self) -> Vec<Option<(i32, i64, String, i64)>> {
         let row = |url: &Scratch| {
             session(url)
                 .query_opt(
@@ -76,7 +81,7 @@ impl Lake {
 
     /// Open in database `d` alone, group `group`'s, under the token of the
     /// record's row, which names it; at `head`, with every row up to it.
-    fn served(&self, d: usize, group: u32, head: i64) {
+    pub(super) fn served(&self, d: usize, group: u32, head: i64) {
         let row = now(&self.record, &self.range);
         assert_eq!(
             (row.writer_group, row.database, row.moving_to),
@@ -92,6 +97,25 @@ impl Lake {
         assert_eq!(rows.iter().filter(open).count(), 1, "{rows:?}");
         let tip = self.stores(0, 3)[d].range_tip(&self.range).unwrap();
         assert_eq!(tip.unwrap().held, head as u64, "its rows");
+    }
+
+    /// The rows database 0 holds of the range past `closed` are the trades
+    /// of the stream's `writes`, each once and in their order.
+    pub(super) fn each_once(&self, closed: i64, writes: std::ops::RangeInclusive<u64>) {
+        let keys: Vec<String> = session(&self.urls[0])
+            .query(
+                "SELECT row_key FROM lake_row WHERE partition = $1 AND sequence > $2
+                  ORDER BY sequence",
+                &[&self.range, &closed],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(keys.len(), writes.clone().count(), "{keys:?}");
+        for (key, sequence) in keys.iter().zip(writes) {
+            assert!(key.contains(&format!("w{sequence}")), "{keys:?}");
+        }
     }
 
     /// One sweep of `mover` changes neither a row nor the record; what
@@ -139,7 +163,7 @@ fn set(url: &str, range: &str, what: &str) {
 }
 
 /// Where a lake of `groups` writer groups and three databases places it.
-fn placed(range: &str, groups: u32) -> u32 {
+pub(super) fn placed(range: &str, groups: u32) -> u32 {
     meridian_changes::groups::owner(range, groups)
 }
 
@@ -268,8 +292,8 @@ fn an_open_owed_past_a_lowered_count_is_moved_on_within_a_database() {
 }
 
 /// The write at `sequence` of the stream, a trade of `range`, taken by
-/// group 0's writer from its place after `after`.
-fn taken(
+/// `store`'s writer group from its place after `after`.
+pub(super) fn taken(
     store: &PostgresStore,
     range: &str,
     (after, sequence): (u64, u64),
@@ -281,7 +305,7 @@ fn taken(
     };
     let row = trade(range, &format!("w{sequence}"), "BTC-USD", sequence as i64);
     let batch = WriteAheadBatch {
-        stream: group_key(&stream_key(STREAM, IDENTITY), 0),
+        stream: group_key(&stream_key(STREAM, IDENTITY), store.groups().mine()),
         after: Some(at(after)),
         through: at(sequence),
         parts: vec![(range.to_string(), vec![row])],
@@ -344,19 +368,7 @@ fn a_writer_in_a_stream_passes_no_write_of_a_range_moved_on_within_a_database() 
     let written = writes.clone().count() as i64;
     made.served(0, 0, closed + written);
     assert_eq!(place(&made.urls[0], 0), Some(24));
-    let keys: Vec<String> = session(&made.urls[0])
-        .query(
-            "SELECT row_key FROM lake_row WHERE partition = $1 AND sequence > $2 ORDER BY sequence",
-            &[&made.range, &closed],
-        )
-        .unwrap()
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    assert_eq!(keys.len() as i64, written);
-    for (key, sequence) in keys.iter().zip(writes) {
-        assert!(key.contains(&format!("w{sequence}")), "{keys:?}");
-    }
+    made.each_once(closed, writes);
 }
 
 /// Four writer groups over two databases, a range moved from group 0's to
