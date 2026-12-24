@@ -368,7 +368,10 @@ impl PostgresStore {
 
     /// The anchors a transaction recording `rows` of `dataset` places them
     /// by, for [`Self::asked_first`]: each key's as it is held, by the look
-    /// that transaction makes, whichever subject the row names.
+    /// that transaction makes, whichever subject the row names. Its own look,
+    /// not [`crate::service::anchors_of_rows`], as it guards the transaction:
+    /// a key not held goes by each subject it is sent under, where the
+    /// transaction goes by the first, so it asks of more ranges, never fewer.
     pub(super) fn recorded_by<'a>(
         &self,
         dataset: &str,

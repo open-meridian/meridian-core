@@ -201,6 +201,22 @@ fn a_range_held_for_this_writers_other_database_is_never_passed_over() {
     );
 }
 
+/// The versions of `key` each range of `dataset` holds in the database at
+/// `url`.
+fn placed(url: &str, dataset: &str, key: &str) -> Vec<(String, i64)> {
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query(
+            "SELECT partition, count(*) FROM lake_row
+              WHERE dataset = $1 AND row_key = $2 GROUP BY 1 ORDER BY 1",
+            &[&dataset, &key],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect()
+}
+
 /// Two writer groups' members of a dataset split between them, group 1's the
 /// lower half: key k1 first recorded there under a subject since replaced by
 /// one of the upper half's, group 0's, and k2 the other way about.
@@ -213,6 +229,8 @@ struct Crossed {
     lower: String,
     /// k1's subject now, and k2's: each hashes to the other's half.
     now: [String; 2],
+    /// k1's first subject, which the first of those replaced.
+    was: String,
     /// Every range's head, where a reader's own watermark stands.
     read: BTreeMap<String, u64>,
 }
@@ -249,31 +267,79 @@ fn crossed(tag: &str) -> Crossed {
         dataset,
         lower,
         now: [high, low_now],
+        was: low,
     }
 }
 
 impl Crossed {
-    /// `write` taken from the stream by each group's writer, with its
-    /// licence: what each answered, and the place it goes on from.
+    /// `writes` taken from the stream in one batch by each group's writer,
+    /// with its licence ([`Self::taken_by`]).
     fn taken(
         &self,
-        write: &meridian_lake::write_ahead::Taken,
+        writes: &[meridian_lake::write_ahead::Taken],
         licences: [meridian_domain::v1::EntitlementsChangedEvent; 2],
     ) -> [(Result<(), String>, u64); 2] {
-        std::array::from_fn(|group| {
-            let member = &self.members[group];
-            let (_bus, served) =
-                ha_lake_and_bus(member.clone(), member.groups(), "coinbase-1", &self.dataset);
-            served.configured(&licences[group]);
-            let mut writer =
-                meridian_lake::write_ahead::Writer::start(served, "LAKE_WRITE_AHEAD", 0).unwrap();
-            let said = match writer.take(vec![write.clone()]) {
-                Ok(mut answers) => answers.remove(0).1.map(drop),
-                Err(refused) => Err(refused.to_string()),
-            };
-            writer.reread().unwrap();
-            (said, writer.next())
-        })
+        std::array::from_fn(|group| self.taken_by(group, writes, &licences[group]))
+    }
+
+    /// `writes` taken in one batch by `group`'s writer, on from its place:
+    /// the first refusal it answered, and the place it goes on from.
+    fn taken_by(
+        &self,
+        group: usize,
+        writes: &[meridian_lake::write_ahead::Taken],
+        licence: &meridian_domain::v1::EntitlementsChangedEvent,
+    ) -> (Result<(), String>, u64) {
+        let member = &self.members[group];
+        let (_bus, served) =
+            ha_lake_and_bus(member.clone(), member.groups(), "coinbase-1", &self.dataset);
+        served.configured(licence);
+        let mut writer =
+            meridian_lake::write_ahead::Writer::start(served, "LAKE_WRITE_AHEAD", 0).unwrap();
+        let said = match writer.take(writes.to_vec()) {
+            Ok(answers) => answers.into_iter().try_for_each(|(_, said)| said.map(drop)),
+            Err(refused) => Err(refused.to_string()),
+        };
+        writer.reread().unwrap();
+        (said, writer.next())
+    }
+
+    /// Each group's member served on one broker, with its licence, a write
+    /// handed on between them.
+    fn serving(
+        &self,
+        licences: [meridian_domain::v1::EntitlementsChangedEvent; 2],
+    ) -> Vec<(Arc<meridian_bus::Bus>, Arc<meridian_lake::service::Lake>)> {
+        let broker = Arc::new(crate::placing::Handing::default());
+        (self.members.iter().zip(&licences))
+            .map(|(member, licence)| {
+                let groups = member.groups();
+                let (bus, served) = ha_lake_on(
+                    broker.clone(),
+                    member.clone(),
+                    groups,
+                    "coinbase-1",
+                    &self.dataset,
+                );
+                served.configured(licence);
+                bus.hand_writes_on(
+                    meridian_lake::service::INTERNAL_RECORD,
+                    groups.mine(),
+                    meridian_lake::service::is_record_write,
+                );
+                (bus, served)
+            })
+            .collect()
+    }
+
+    /// The upper half, group 0's.
+    fn upper(&self) -> String {
+        format!("{}/8000-ffff", self.dataset)
+    }
+
+    /// The versions of `key` each range holds.
+    fn placed(&self, key: &str) -> Vec<(String, i64)> {
+        placed(&self.url, &self.dataset, key)
     }
 
     /// The range each serve of a row of `subject` is found in by a reader
@@ -315,11 +381,10 @@ fn a_restated_row_of_a_dataset_kept_no_more_is_served_by_one_take() {
     let a = crossed("kept-once");
     let [high, _] = &a.now;
     let write = two_rows(&a.dataset, [("k1", high), ("new", high)], 1);
-    let said = a.taken(&write, [not_kept(&a.dataset), not_kept(&a.dataset)]);
-    let upper = format!("{}/8000-ffff", a.dataset);
+    let said = a.taken(&[write], [not_kept(&a.dataset), not_kept(&a.dataset)]);
     assert_eq!(
         a.caught_up(high),
-        [a.lower.clone(), upper],
+        [a.lower.clone(), a.upper()],
         "k1 in its anchor's range and a new key in its subject's: {said:?}"
     );
     assert!(said.iter().all(|(said, _)| said.is_ok()), "{said:?}");
@@ -334,12 +399,8 @@ fn a_held_key_under_a_subject_that_replaced_nothing_is_served_by_one_take() {
     let a = crossed("no-alias");
     let (_, plain) = halves_of("no-alias-3");
     let write = a_callers_write(&a.dataset, "k1", &plain, 1, 5_000);
-    let said = a.taken(&write, [not_kept(&a.dataset), not_kept(&a.dataset)]);
-    assert_eq!(
-        a.caught_up(&plain),
-        [format!("{}/8000-ffff", a.dataset)],
-        "{said:?}"
-    );
+    let said = a.taken(&[write], [not_kept(&a.dataset), not_kept(&a.dataset)]);
+    assert_eq!(a.caught_up(&plain), [a.upper()], "{said:?}");
     assert!(said.iter().all(|(said, _)| said.is_ok()), "{said:?}");
 }
 
@@ -354,27 +415,7 @@ fn two_crossed_rows_of_opposite_licences_are_each_taken_or_the_write_refused() {
     let _on = runtime.enter();
     let a = crossed("crossed");
     let [high, low] = &a.now;
-    let broker = Arc::new(crate::placing::Handing::default());
-    let licences = [not_kept(&a.dataset), kept(&[&a.dataset])];
-    let serving: Vec<_> = (a.members.iter().zip(&licences))
-        .map(|(member, licence)| {
-            let groups = member.groups();
-            let (bus, served) = ha_lake_on(
-                broker.clone(),
-                member.clone(),
-                groups,
-                "coinbase-1",
-                &a.dataset,
-            );
-            served.configured(licence);
-            bus.hand_writes_on(
-                meridian_lake::service::INTERNAL_RECORD,
-                groups.mine(),
-                meridian_lake::service::is_record_write,
-            );
-            (bus, served)
-        })
-        .collect();
+    let serving = a.serving([not_kept(&a.dataset), kept(&[&a.dataset])]);
     let write = two_rows(&a.dataset, [("k1", high), ("k2", low)], 1);
     let said = runtime
         .block_on(sent_rows(&serving[0].0, write.envelope.payload))
@@ -406,7 +447,7 @@ fn a_row_two_groups_hold_opposite_licences_for_is_recorded_or_refused() {
         });
         let mut write = a_callers_write(&a.dataset, "k1", high, 100, 5_000);
         write.sequence = 1;
-        let said = a.taken(&write, licences);
+        let said = a.taken(&[write], licences);
         let recorded = versions(&a.url, &a.dataset, "k1") == 2;
         let served = a.caught_up(high) == [a.lower.clone()];
         let asked_again = said.iter().any(|(said, next)| said.is_err() && *next == 1);
@@ -415,4 +456,322 @@ fn a_row_two_groups_hold_opposite_licences_for_is_recorded_or_refused() {
             "left by each to the other, group {keeps} keeping it: {said:?}"
         );
     }
+}
+
+/// Two groups' halves, and k3 first recorded in the upper under the record
+/// that stays: the one that replaced `was`, or, in a `chain`, one that has
+/// since replaced that one.
+fn first_under_what_stays(tag: &str, chain: bool) -> Crossed {
+    let a = crossed(tag);
+    let mut stays = a.now[0].clone();
+    if chain {
+        let (_, top) = halves_of(&format!("{tag}-top"));
+        a.members[0].keep_alias(&stays, &top, 2_600).unwrap();
+        stays = top;
+    }
+    let first = trade(&a.dataset, "k3", &stays, 7_100);
+    a.members[0].record(&a.dataset, vec![first], 2_700).unwrap();
+    a
+}
+
+/// A key first recorded under the record that stays, sent again under the
+/// one it replaced: a subject an alias names on either side goes by the
+/// anchor its key is held under, so its own group takes it, once, and the
+/// stream goes on behind it. Before, it was routed by the replaced one's
+/// hash to the other group, whose store placed it by its anchor and refused
+/// the batch, each time it was taken.
+#[test]
+fn a_key_sent_again_under_the_subject_replaced_holds_no_write_behind_it() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    for chain in [false, true] {
+        let a = first_under_what_stays("resent", chain);
+        let writes = [
+            two_rows(&a.dataset, [("k3", &a.was), ("beside", &a.was)], 1),
+            a_callers_write(&a.dataset, "behind", &a.was, 2, 5_000),
+        ];
+        let said = a.taken(&writes, [kept(&[&a.dataset]), kept(&[&a.dataset])]);
+        assert_eq!(a.placed("k3"), [(a.upper(), 2)], "{chain}: {said:?}");
+        for key in ["beside", "behind"] {
+            assert_eq!(a.placed(key), [(a.lower.clone(), 1)], "{key}: {said:?}");
+        }
+        assert_eq!(said, [(Ok(()), 3), (Ok(()), 3)], "chain {chain}");
+    }
+}
+
+/// The same sent to a member itself, whichever group's: recorded in its
+/// range, and answered. Before, it was refused each time it was sent.
+#[test]
+fn a_key_sent_again_under_the_subject_replaced_is_recorded_by_either_member() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    for (to, chain) in [(0, false), (1, false), (1, true)] {
+        let a = first_under_what_stays("resent-to", chain);
+        let serving = a.serving([kept(&[&a.dataset]), kept(&[&a.dataset])]);
+        let write = two_rows(&a.dataset, [("k3", &a.was), ("beside", &a.was)], 1);
+        let said = runtime
+            .block_on(sent_rows(&serving[to].0, write.envelope.payload))
+            .map(|reply| (reply.recorded, reply.restated, reply.unchanged));
+        assert_eq!(a.placed("k3"), [(a.upper(), 2)], "to {to}: {said:?}");
+        assert_eq!(a.placed("beside"), [(a.lower.clone(), 1)], "to {to}");
+        assert_eq!(said, Ok((1, 1, 0)), "to {to}, chain {chain}");
+    }
+}
+
+/// The same of a dataset kept no more: served in the range its key is held
+/// in, by one take. Before, in the replaced subject's.
+#[test]
+fn a_key_kept_no_more_sent_under_the_subject_replaced_is_served_in_its_range() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    for chain in [false, true] {
+        let a = first_under_what_stays("resent-served", chain);
+        let write = a_callers_write(&a.dataset, "k3", &a.was, 1, 5_000);
+        let said = a.taken(&[write], [not_kept(&a.dataset), not_kept(&a.dataset)]);
+        assert_eq!(a.caught_up(&a.was), [a.upper()], "{chain}: {said:?}");
+        assert_eq!(said, [(Ok(()), 2), (Ok(()), 2)], "chain {chain}");
+    }
+}
+
+/// The anchors are read for a write naming a subject an alias names, on
+/// either side of it, once a write; for any other write, never.
+#[test]
+fn no_anchor_is_read_for_a_subject_no_alias_names() {
+    let a = crossed("reads");
+    let mut db = postgres::Client::connect(&a.url, postgres::NoTls).unwrap();
+    db.batch_execute(
+        "CREATE SEQUENCE anchor_reads;
+         ALTER TABLE lake_latest RENAME TO lake_latest_kept;
+         CREATE VIEW lake_latest AS
+             SELECT * FROM lake_latest_kept WHERE (SELECT nextval('anchor_reads') > 0);",
+    )
+    .unwrap();
+    let (low, high) = halves_of("reads-plain");
+    let mut reads = |subjects: &[&str]| -> i64 {
+        let rows: Vec<Observation> = (subjects.iter().enumerate())
+            .map(|(n, subject)| trade(&a.dataset, &format!("r{n}"), subject, 7_100))
+            .collect();
+        let count = "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM anchor_reads";
+        let before: i64 = db.query_one(count, &[]).unwrap().get(0);
+        let member = &a.members[0];
+        meridian_lake::service::owners_of_rows(member.groups(), &**member, &a.dataset, &rows)
+            .unwrap();
+        db.query_one(count, &[]).unwrap().get::<_, i64>(0) - before
+    };
+    assert_eq!(reads(&[&low, &high]), 0, "no alias names them");
+    assert_eq!(reads(&[&low, &a.now[0], &high]), 1, "one that stays");
+    assert_eq!(reads(&[&low, &a.was, &high]), 1, "one replaced");
+}
+
+/// A key the lake holds no version of, twice in one write under a record
+/// and the one that replaced it, in either order: both rows go by the first,
+/// as the store places them, so one take is asked for the write. It serves
+/// both. Kept, it records both or refuses the write by name, never a part:
+/// the store reads the aliases only against a version it holds, so it hears
+/// the second subject as another record's. Before, each row went by its own
+/// subject, and two groups began the key.
+#[test]
+fn a_new_key_twice_in_one_write_under_two_subjects_is_begun_in_one_range() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    for keeps in [true, false] {
+        let a = crossed("twice");
+        let [high, _] = &a.now;
+        let (replaced, stays) = (
+            [("n1", &*a.was), ("n1", high)],
+            [("n2", &**high), ("n2", &a.was)],
+        );
+        let writes = [
+            two_rows(&a.dataset, replaced, 1),
+            two_rows(&a.dataset, stays, 2),
+        ];
+        let licence = || match keeps {
+            true => kept(&[&a.dataset]),
+            false => not_kept(&a.dataset),
+        };
+        let said = a.taken(&writes, [licence(), licence()]);
+        assert_eq!(said.each_ref().map(|(_, next)| *next), [3, 3], "{said:?}");
+        if keeps {
+            // n1's group is 1, and n2's 0.
+            for (key, group, range) in [("n1", 1, a.lower.clone()), ("n2", 0, a.upper())] {
+                match &said[group].0 {
+                    Ok(()) => assert_eq!(a.placed(key), [(range, 2)], "{key}: {said:?}"),
+                    Err(refused) => {
+                        assert!(refused.contains(&format!("{key:?}")), "{refused}");
+                        assert_eq!(a.placed(key), [], "{key}: {said:?}");
+                    }
+                }
+            }
+        } else {
+            let both = [a.lower.clone(), a.upper()];
+            assert_eq!(a.caught_up(&a.was), both, "{said:?}");
+            assert_eq!(a.caught_up(high), both, "{said:?}");
+            assert!(said.iter().all(|(said, _)| said.is_ok()), "{said:?}");
+        }
+    }
+}
+
+/// The same of one writer group's two databases. Before, each began the key.
+#[test]
+fn a_new_key_twice_in_one_write_under_two_subjects_is_begun_in_one_database() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let (a, high, member) = one_group_in_two_databases("twice-apart");
+    for (key, subjects, begun) in [("n1", [&a.low, &high], 1), ("n2", [&high, &a.low], 0)] {
+        let rows = subjects.map(|subject| trade(&a.dataset, key, subject, 7_100));
+        let said = member.record(&a.dataset, rows.into(), 3_000).map(drop);
+        let held = [0, 1].map(|d| versions(&a.urls[d], &a.dataset, key));
+        let whole = match &said {
+            Ok(()) => 2,
+            Err(StoreError::KeyFixed { row_key, .. }) if row_key == key => 0,
+            Err(refused) => panic!("{refused}"),
+        };
+        assert_eq!(held[begun], whole, "{key} in {held:?}: {said:?}");
+        assert_eq!(held[1 - begun], 0, "{key} in {held:?}: {said:?}");
+    }
+}
+
+/// One write of two datasets, the first kept and refused as its key was
+/// recorded under another subject, the second served and not kept: the
+/// second is never tried, the stream's place past it, and that is said with
+/// its dataset, its rows and why. Before, nothing named it.
+#[test]
+fn a_part_never_tried_behind_a_refused_one_is_warned_of() {
+    use prost::Message;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::new();
+    let (first, subject) = lake.standing_in(0, "a-refused");
+    let (second, _) = lake.standing_in(0, "b-served");
+    let (_record, _stores, member) = seated(&lake, &[(&first, 0), (&second, 0)], &[]);
+    let (served, mut writer) = streaming(member, &[&first, &second]);
+    let mut licences = kept(&[&first, &second]);
+    licences.licences = not_kept(&second).licences;
+    served.configured(&licences);
+    let begun = two_rows(&first, [("p1", &subject), ("p2", &subject)], 1);
+    let answers = writer.take(vec![begun]).expect("taken");
+    assert!(answers.iter().all(|(_, said)| said.is_ok()), "{answers:?}");
+    let mut write = a_callers_write(&first, "p1", &subject, 2, 5_000);
+    let trades = [
+        trade(&first, "p1", &unique("LCL-ANOTHER"), 7_100),
+        trade(&second, "s1", &subject, 7_100),
+        trade(&second, "s2", &subject, 7_100),
+    ];
+    write.envelope.payload = meridian_domain::v1::RecordTradesRequest {
+        trades: trades
+            .map(|trade| match trade {
+                Observation::Trade(trade) => *trade,
+                _ => unreachable!(),
+            })
+            .into(),
+        want_id: String::new(),
+    }
+    .encode_to_vec();
+    let heard = Heard::default();
+    let answers =
+        tracing::subscriber::with_default(heard.clone(), || writer.take(vec![write])).unwrap();
+    let refused = answers[0].1.as_ref().expect_err("its first part's");
+    assert!(refused.contains("fixes its first subject"), "{refused}");
+    assert_eq!(writer.next(), 3, "passed");
+    let warned = heard.0.lock().unwrap().clone();
+    for (dataset, rows) in [(&first, 1), (&second, 2)] {
+        assert!(
+            warned.iter().any(|line| line.contains("passed over")
+                && line.contains(&format!("dataset=\"{dataset}\""))
+                && line.contains(&format!("rows={rows}"))
+                && line.contains("fixes its first subject")),
+            "{rows} of {dataset} never tried, and not said: {warned:?}"
+        );
+    }
+}
+
+/// The versions of key "n" each range holds, in each of `lake`'s databases.
+fn begun_in(urls: &[Scratch], dataset: &str) -> Vec<(String, i64)> {
+    (urls.iter())
+        .flat_map(|url| placed(url, dataset, "n"))
+        .collect()
+}
+
+/// A key the lake holds no version of, in two writes of the stream under a
+/// record and the one that replaced it, in either order: each is recorded,
+/// and the key begun in one range. It is not where the second is routed
+/// before the first is committed: two writer groups leave one of them to
+/// each other, its place past it in both, and one group's two databases
+/// begin the key each.
+#[test]
+#[ignore = "a known gap: a new key in two writes of the stream under two subjects is routed by what is committed"]
+fn a_new_key_in_two_writes_under_two_subjects_is_begun_in_one_range() {
+    use meridian_lake::partition_moves::{Asked, Ended};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let mut wrong = Vec::new();
+    let mut found = |what: String, held: Vec<(String, i64)>, said: String| {
+        if !matches!(&held[..], [(_, 2)]) {
+            wrong.push(format!("{what}: {held:?}, {said}"));
+        }
+    };
+    let writes = |dataset: &str, replaced: &str, stays: &str, flipped: bool| {
+        let subjects = if flipped {
+            [stays, replaced]
+        } else {
+            [replaced, stays]
+        };
+        [(subjects[0], 1), (subjects[1], 2)].map(|(subject, sequence)| {
+            let mut write = a_callers_write(dataset, "n", subject, 100, 5_000);
+            write.sequence = sequence;
+            write
+        })
+    };
+    for flipped in [false, true] {
+        // Two groups in one database, `ahead` taking both before the other
+        // takes either: in one batch, or one after the other.
+        for (ahead, size) in [(0, 2), (1, 2), (0, 1), (1, 1)] {
+            let a = crossed("two-writes");
+            let writes = writes(&a.dataset, &a.was, &a.now[0], flipped);
+            let licence = kept(&[&a.dataset]);
+            let said: Vec<_> = [ahead, 1 - ahead]
+                .into_iter()
+                .flat_map(|group| writes.chunks(size).map(move |batch| (group, batch)))
+                .map(|(group, batch)| (group, a.taken_by(group, batch, &licence)))
+                .collect();
+            let held = a.placed("n");
+            let what = format!("two groups, {ahead} ahead, {size} a batch, flipped {flipped}");
+            found(what, held, format!("{said:?}"));
+        }
+        // One group's two databases.
+        for size in [2, 1] {
+            let (a, high, member) = one_group_in_two_databases("two-writes-one");
+            let (_served, mut writer) = streaming(member, &[&a.dataset]);
+            let writes = writes(&a.dataset, &a.low, &high, flipped);
+            let said: Vec<_> = (writes.chunks(size))
+                .map(|batch| writer.take(batch.to_vec()))
+                .collect();
+            let what = format!("two databases, {size} a batch, flipped {flipped}");
+            found(what, begun_in(&a.urls, &a.dataset), format!("{said:?}"));
+        }
+        // Two groups, each in its own database.
+        for ahead in [0, 1] {
+            let a = across("two-writes-each", true);
+            let (_, high) = halves_of("two-writes-each");
+            let mover = a.mover();
+            assert!(mover.begin(&a.lower()));
+            let ended = mover.run(&a.lower(), 1, &Asked::default()).unwrap();
+            assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+            a.zero.keep_alias(&a.low, &high, 2_500).unwrap();
+            let writes = writes(&a.dataset, &a.low, &high, flipped);
+            let said = [ahead, 1 - ahead].map(|group| {
+                let (member, stores) = [(&a.zero, &a.zeros), (&a.one, &a.ones)][group];
+                member.read_owners_again().unwrap();
+                let groups = stores[0].groups();
+                let served = ha_lake_over(member.clone(), groups, "coinbase-1", &a.dataset);
+                served.configured(&kept(&[&a.dataset]));
+                meridian_lake::write_ahead::Writer::start(served, "LAKE_WRITE_AHEAD", 0)
+                    .unwrap()
+                    .take(writes.to_vec())
+            });
+            let what = format!("two groups and databases, {ahead} ahead, flipped {flipped}");
+            found(what, begun_in(&a.urls, &a.dataset), format!("{said:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

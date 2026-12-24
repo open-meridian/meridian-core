@@ -1508,6 +1508,7 @@ impl Store for Spread {
         // Kept and logged in database 0, then in every other database,
         // where rule 5 reads it in the record's own transaction; one that
         // does not take it now is repaired by the next reconcile.
+        // INTERIM(v32): an alias not copied into one of the databases makes routing and placement differ there until the next reconcile copies it: a row under either record of the replacement is routed by the aliases database 0 keeps and judged or placed by those of the database it is written in, so a kept row restated under the other record is refused as another record's, and a row served and not kept is placed by its own subject's hash and not its key's anchor: refused as another writer group's, or served in another range of that database; no end is ruled
         self.home_writes()?.keep_alias(replaced, stays, at_ns)?;
         let alias = [(replaced.to_string(), stays.to_string(), at_ns)];
         for (d, store) in self.stores.iter().enumerate().skip(1) {

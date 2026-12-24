@@ -213,9 +213,9 @@ pub fn owner_of_write(
 /// The group owning each of `rows` of `dataset` (step 3d; ruling 2 of
 /// 2026-11-14): the group of the open range holding the row's anchor, as
 /// `groups` last read the ranges. The anchor is the hash of the row's first
-/// subject, except for a key restated under the record that replaced its
-/// first version's subject: its anchor is read from `store`, in one look
-/// for the batch, and only where the dataset's open ranges span groups.
+/// subject, except for a key sent under one record of a replacement and held
+/// under the other: its anchor is read from `store`, in one look for the
+/// batch, and only where the dataset's open ranges span groups.
 /// Refused where [`anchors_of_rows`] is.
 pub fn owners_of_rows(
     groups: meridian_changes::groups::Groups,
@@ -249,14 +249,17 @@ pub fn ranges_of_rows(
         .collect())
 }
 
-/// The anchor each of `rows` of `dataset` goes by: its subject's hash, or,
-/// for a subject an alias stays as, the anchor its key was first recorded
-/// under. The one rule for the group a row is routed to, the database it is
-/// written in and the range it is served in, whether or not the lake keeps
-/// it (the ruling of 2026-12-24): a key can hold an anchor from when its
-/// dataset was kept, and by two rules one group takes a row the store then
-/// finds another's. A row recorded is placed by the anchor its key is held
-/// under, whichever subject it names.
+/// The anchor each of `rows` of `dataset`, one write's, goes by: the hash of
+/// its key's first subject in the write, or, for a subject an alias names,
+/// the anchor its key was first recorded under. The one rule for the group a
+/// row is routed to, the database it is written in and the range it is
+/// served in, whether or not the lake keeps it (the ruling of 2026-12-24): a
+/// key can hold an anchor from when its dataset was kept, and by two rules
+/// one group takes a row the store then finds another's. A row recorded is placed by the anchor its key is held
+/// under, whichever subject it names, and a key held under another subject
+/// than its row's is one an alias names both of, or the row is refused (the
+/// lake's rule 5): so the replaced one counts as the one that stays does,
+/// and no anchor is read for a subject no alias names.
 ///
 /// Nothing is read of a dataset this member knows no ranges of. The aliases
 /// or the anchors unread, the rows' ranges are not known, and the write is
@@ -270,28 +273,31 @@ pub(crate) fn anchors_of_rows(
     dataset: &str,
     rows: &[Observation],
 ) -> crate::store::Result<Vec<u16>> {
-    let held = if groups.ranges_of(dataset).is_empty() {
+    let key = |row: &Observation| (row.data_type().code(), row.meta().row_key.clone());
+    let mut anchors = if groups.ranges_of(dataset).is_empty() {
         BTreeMap::new()
     } else {
         let unread = |failed| crate::store::StoreError::range_unread(dataset, &failed);
-        let stays: BTreeSet<String> = store.aliases().map_err(unread)?.into_values().collect();
-        let restated: Vec<(i16, String)> = rows
-            .iter()
-            .filter(|row| stays.contains(row.subject()))
-            .map(|row| (row.data_type().code(), row.meta().row_key.clone()))
+        let named: BTreeSet<String> = (store.aliases().map_err(unread)?.into_iter())
+            .flat_map(|(replaced, stays)| [replaced, stays])
             .collect();
-        if restated.is_empty() {
+        let renamed: Vec<(i16, String)> = rows
+            .iter()
+            .filter(|row| named.contains(row.subject()))
+            .map(key)
+            .collect();
+        if renamed.is_empty() {
             BTreeMap::new()
         } else {
-            store.anchors(dataset, &restated).map_err(unread)?
+            store.anchors(dataset, &renamed).map_err(unread)?
         }
     };
     Ok(rows
         .iter()
         .map(|row| {
-            held.get(&(row.data_type().code(), row.meta().row_key.clone()))
-                .copied()
-                .unwrap_or_else(|| crate::range::hash(row.subject()))
+            *anchors
+                .entry(key(row))
+                .or_insert_with(|| crate::range::hash(row.subject()))
         })
         .collect())
 }
@@ -764,7 +770,7 @@ fn row_keys(rows: &[Observation]) -> Vec<(i16, String)> {
 
 /// `rows` of `dataset` refused as the stream's place moves past them, said:
 /// their caller may hear nothing of it.
-fn passed_over(dataset: &str, rows: usize, failed: &crate::store::StoreError) {
+fn passed_over(dataset: &str, rows: usize, failed: &dyn std::fmt::Display) {
     tracing::warn!(
         dataset,
         rows,
@@ -3111,6 +3117,7 @@ impl Lake {
                 // not: a member hears a licence change on its own, and two
                 // going by different ones would each leave a row to the
                 // other.
+                // INTERIM(v32): a key the lake holds no version of, in two writes of the stream under a record and the one that replaced it, is routed by what is committed as each write is taken, so where the second is routed before the first is committed two writer groups can each leave one of the two writes to the other: its row is recorded nowhere with the stream's place past it in both, a caller still waiting is refused, to send it again, and one that gave up hears nothing; and one group writing the two ranges in two databases can begin the key in both; no end is ruled
                 let rows = if self.groups.several() {
                     let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows)?;
                     let mine: Vec<Observation> = rows
@@ -3194,6 +3201,9 @@ impl Lake {
                     }
                 }
                 if let Some(refused) = refused {
+                    for (dataset, rows) in &write.unkept {
+                        passed_over(dataset, rows.len(), &refused);
+                    }
                     return Err(refused);
                 }
                 // Every row of a kept dataset accounted for (ruled

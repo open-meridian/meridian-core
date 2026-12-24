@@ -2643,6 +2643,7 @@ impl PostgresStore {
         let from_latest = self.latest_all(tx)?;
         let latest = latest_of_each(tx, dataset, parts.iter().flatten(), from_latest)?;
         // The aliases, read only where a key held names another subject.
+        // INTERIM(v32): a key the lake holds no version of, sent twice in one batch under a record and the one that replaced it, is judged with no alias read, so its second row is refused as another record's (INVALID_ARGUMENT naming the subject) with every other row of its write in that database and dataset, and a write in the stream refused so is passed over with a warning in the log; the two sent in two writes, one after the other, are taken; no end is ruled
         let differs = parts.iter().flatten().any(|row| {
             !latest.is_empty()
                 && latest
