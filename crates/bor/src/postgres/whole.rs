@@ -9,7 +9,6 @@
 use super::*;
 use meridian_changes::as_read::AsRead;
 use meridian_changes::assignment::Assigned;
-use meridian_changes::token::Token;
 
 /// Whether an entry or the mark, `marked`, says that a head at `sequence`
 /// holds whole what its partition's last move closed at `closed`. An entry
@@ -117,12 +116,11 @@ impl PostgresStore {
             let whole = match before {
                 Before::Undo => true,
                 Before::Switch { across } => {
-                    self.at_the_records_token(partition, &held, read)?;
+                    self.at_the_records_token(partition, &held, row)?;
                     held.whole && !across
                 }
             };
-            let owed =
-                before == Before::Undo && left_owed(row, closing, held.token, self.groups.count());
+            let owed = before == Before::Undo && left_owed(row, closing, self.groups.count());
             let names = Some(row.writer_group)
                 .filter(|_| owed)
                 .or(held.writer_group);
@@ -155,11 +153,9 @@ pub(crate) enum Before {
 /// Whether a move of a partition let go at `closing`, undone back to its
 /// `row`, leaves that head let go: its last move closed there, and its open
 /// is owed to a writer group past the `count`. Nobody writes for that group,
-/// so the next sweep moves it on instead. A head whose `token` is above the
-/// row's was open, raised by the group the count places it in, and is opened
-/// again.
-pub(crate) fn left_owed(row: &Assigned, closing: u64, token: Token, count: u32) -> bool {
-    row.writer_group >= count && row.closed_sequence == Some(closing) && token <= row.token
+/// so the next sweep moves it on instead.
+pub(crate) fn left_owed(row: &Assigned, closing: u64, count: u32) -> bool {
+    row.writer_group >= count && row.closed_sequence == Some(closing)
 }
 
 /// `partition`'s head made here let go at 0, at epoch 0 and not marked,

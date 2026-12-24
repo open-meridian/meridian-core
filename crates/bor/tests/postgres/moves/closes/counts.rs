@@ -4,6 +4,7 @@
 
 use super::strays::source_back_open;
 use super::*;
+use meridian_bor::spread::Spread;
 use meridian_changes::moves::points;
 
 /// A mover of a book lowered to one writer group, over the databases of
@@ -163,23 +164,6 @@ fn an_open_owed_past_a_lowered_count_is_held_where_its_copy_is_not_the_last_of_i
     }
 }
 
-/// Its let-go there alone lost, its head open at the close under the token
-/// before: held until the group is back, and not opened for nobody.
-#[test]
-fn an_open_owed_past_a_lowered_count_is_held_where_its_let_go_was_lost() {
-    let moved = moved_across("bor_lowered_open", 2);
-    moved.set(1, "state = 'open', writer_group = 0, copy_whole = true");
-    let (stores, mover) = lowered(&moved);
-    let heads = moved.heads();
-    assert!(mover.finish_or_undo().is_empty());
-    assert_eq!(moved.heads(), heads, "a head changed");
-    let words = stores[1].serves(&moved.partition).expect_err("held");
-    assert!(
-        words.to_string().contains("its let-go there was lost"),
-        "{words}"
-    );
-}
-
 /// A partition the record names in database 1, written on there, its group's
 /// home a third database since the count was raised; and what its first
 /// move left in database 0 names that group too. Moved home from where the
@@ -319,32 +303,31 @@ fn a_move_onward_stamps_only_the_whole_copy_let_go_at_the_close() {
     }
 }
 
-/// A partition the third of three writer groups wrote, open, the count then
-/// lowered to two, both of them started: the group the count places it in
-/// has raised it.
-struct ThreeToTwo {
-    url: Scratch,
-    record: Scratch,
-    partition: String,
-    account: String,
-    wanted: u32,
-    stores: Vec<Arc<PostgresStore>>,
+/// Writer group `group`'s member of `groups` over `urls`, its seat taken and
+/// the take raised.
+fn started(urls: &[&str], record: &Scratch, group: u32, groups: u32) -> Arc<Spread> {
+    use super::super::super::placing;
+    let mine = Groups::new(group, groups).unwrap();
+    let store = |url: &&str| {
+        let store = PostgresStore::connect(url, 4)
+            .unwrap()
+            .with_groups(mine)
+            .with_partitions(8);
+        store.pin_owners().unwrap();
+        Arc::new(store)
+    };
+    let stores: Vec<_> = urls.iter().map(store).collect();
+    let (seated, by) = placing::seat_taken(record, group, groups);
+    placing::through_record(&stores, record, &seated);
+    let member = Arc::new(Spread::new(stores, mine));
+    member.take_over(&by).expect("raised");
+    member
 }
 
-/// Writer group `group`'s member of `groups` over `url`, its seat taken and
-/// the take raised.
-fn started(url: &str, record: &Scratch, group: u32, groups: u32) -> Arc<PostgresStore> {
-    use super::super::super::placing;
-    let store = PostgresStore::connect(url, 4)
-        .unwrap()
-        .with_groups(Groups::new(group, groups).unwrap())
-        .with_partitions(8);
-    let store = Arc::new(store);
-    store.pin_owners().unwrap();
-    let (seated, by) = placing::seat_taken(record, group, groups);
-    placing::through_record(&[Arc::clone(&store)], record, &seated);
-    store.take_over(&by).expect("raised");
-    store
+/// A member's stores, one for each of `databases`.
+fn stores_of(member: &Spread, databases: usize) -> Vec<Arc<PostgresStore>> {
+    let store = |d| Arc::clone(member.database(d as u32));
+    (0..databases).map(store).collect()
 }
 
 /// The record's count of writer groups brought to `groups`.
@@ -361,124 +344,290 @@ fn counted(record: &str, groups: i32) {
     meridian_changes::seat::pass_seed(&mut client, "bor").unwrap();
 }
 
-fn three_to_two(tag: &str) -> ThreeToTwo {
-    let (url, migrated) = isolated();
-    migrated.make_partitions(8).unwrap();
-    let record = super::super::super::placing::book_record(tag, 3, 1);
+/// A partition the third of three writer groups wrote, open, in a book of
+/// `urls.len()` databases, the count then lowered to `groups`, each started.
+struct Lowered {
+    urls: Vec<Scratch>,
+    record: Scratch,
+    partition: String,
+    account: String,
+    members: Vec<Arc<Spread>>,
+}
+
+fn three_lowered(tag: &str, databases: u32, groups: u32, placed: u32) -> Lowered {
+    use meridian_changes::groups::owner;
+    let database = |_| {
+        let (url, migrated) = isolated();
+        migrated.make_partitions(8).unwrap();
+        url
+    };
+    let urls: Vec<Scratch> = (0..databases).map(database).collect();
+    let at: Vec<&str> = urls.iter().map(|url| &**url).collect();
+    let record = super::super::super::placing::book_record(tag, 3, databases);
     let partition = (0..8)
         .map(meridian_bor::store::partition_named)
-        .find(|partition| meridian_changes::groups::owner(partition, 3) == 2)
+        .find(|partition| owner(partition, 3) == 2 && owner(partition, groups) == placed)
         .expect("one of group 2's");
-    let _first = started(&url, &record, 0, 3);
-    let third = started(&url, &record, 2, 3);
+    let _first = started(&at, &record, 0, 3);
+    let third = started(&at, &record, 2, 3);
     let account = placed_in(third.as_ref(), &partition, 8);
     super::super::super::seats::act_once(third.as_ref(), &account).expect("written");
-    counted(&record, 2);
-    let stores = (0..2).map(|group| started(&url, &record, group, 2));
-    let stores: Vec<_> = stores.collect();
-    let wanted = meridian_changes::groups::owner(&partition, 2);
-    let (row, held) = (now(&record, &partition), head(&url, &partition));
-    assert_eq!(row.writer_group, 2);
-    assert!(held.1 > row.token.epoch as i64, "{held:?}: {row:?}");
-    ThreeToTwo {
-        url,
+    counted(&record, groups as i32);
+    let members = (0..groups).map(|group| started(&at, &record, group, groups));
+    let members: Vec<_> = members.collect();
+    assert_eq!(now(&record, &partition).writer_group, 2);
+    Lowered {
+        urls,
         record,
         partition,
         account,
-        wanted,
-        stores,
+        members,
     }
 }
 
-impl ThreeToTwo {
-    fn moved(&self) -> meridian_bor::store::Result<Ended> {
-        let seat = super::super::super::placing::held_now(&self.record, 0, 2)().unwrap();
-        let zero = &self.stores[0];
-        mover_unraised(vec![Arc::clone(zero)], zero.groups(), &self.record, seat).run(
-            &self.partition,
-            self.wanted,
-            &Asked::default(),
-        )
+impl Lowered {
+    fn mover(&self) -> Mover {
+        let count = self.members.len() as u32;
+        let seat = super::super::super::placing::held_now(&self.record, 0, count)().unwrap();
+        let zero = stores_of(&self.members[0], self.urls.len());
+        let groups = zero[0].groups();
+        mover_unraised(zero, groups, &self.record, seat)
     }
 
-    /// Moved, `taken` once the source is let go and before the switch: the
-    /// move is undone in its own run, the partition open again. Its row.
-    fn undone_by(&self, taken: impl Fn() + Send + Sync + 'static) -> Assigned {
-        let before = head(&self.url, &self.partition);
-        super::as_read::once_at("book.switch.let-go", &self.partition, move |_| taken());
-        let ran = self.moved();
-        points::disarm("book.switch.let-go", &self.partition);
-        let row = now(&self.record, &self.partition);
-        assert_eq!((row.writer_group, row.moving_to), (2, None), "{ran:?}");
-        let words = ran.expect_err("not switched").to_string();
-        assert!(words.contains("was taken since it was let go"), "{words}");
-        let after = head(&self.url, &self.partition);
-        assert_eq!(after.3, "open", "{after:?}");
-        assert!(after.1 >= before.1, "brought down: {before:?}, {after:?}");
-        row
+    /// Where its head is in database 0, which its group wrote it in.
+    fn head(&self) -> (i32, i64, i32, String) {
+        head(&self.urls[0], &self.partition)
+    }
+
+    fn written_by(&self, member: &Spread) {
+        super::super::super::seats::act_once(member, &self.account).expect("written");
+    }
+
+    /// No move of it begins, by the sweep, by the count or by hand: each
+    /// says or leaves what it stands on. The record and the head unchanged.
+    fn not_moved(&self) {
+        let (row, was) = (now(&self.record, &self.partition), self.head());
+        assert_eq!(was.3, "open", "{was:?}");
+        let mover = self.mover();
+        let bus = Bus::single(
+            "bor-lowered",
+            Arc::new(MemoryBackend::new()),
+            Arc::new(meridian_clock::SystemClock),
+        );
+        let ours = |ended: &Ended| format!("{ended:?}").contains(&format!("{:?}", self.partition));
+        let ended =
+            meridian_bor::partition_moves::rebalance(&bus, mover_store(self).as_ref(), &mover);
+        assert!(!ended.iter().any(ours), "{ended:?}");
+        for target in 0..self.members.len() as u32 {
+            let ran = mover.run(&self.partition, target, &Asked::default());
+            let words = ran.expect_err("not moved").to_string();
+            assert!(words.contains("writer groups to 3 again"), "{words}");
+        }
+        assert_eq!(now(&self.record, &self.partition), row, "an intent");
+        assert_eq!(self.head(), was);
     }
 }
 
-/// Three writer groups lowered to two: a partition the third wrote, open,
-/// is raised by the group the count places it in, and moved to that group
-/// in the record.
+fn mover_store(book: &Lowered) -> Arc<PostgresStore> {
+    Arc::clone(book.members[0].database(0))
+}
+
+/// Three writer groups lowered to two: a partition the third wrote, open, is
+/// raised and written by the group the count places it in, and not moved. A
+/// move by hand is refused as it is asked for, naming the count that ends it.
 #[test]
-fn a_partition_written_by_a_group_past_a_lowered_count_is_moved_by_the_count() {
-    let book = three_to_two("bor_three_to_two");
-    let ran = book.moved();
-    let after = now(&book.record, &book.partition);
+fn an_open_partition_past_a_lowered_count_is_not_moved() {
+    let book = three_lowered("bor_three_to_two", 1, 2, 1);
+    book.written_by(&book.members[1]);
+    book.not_moved();
+    let asked = book
+        .mover()
+        .check(&meridian_domain::v1::MoveBookPartitionRequest {
+            partition: book.partition.clone(),
+            target_group: 0,
+            ..Default::default()
+        });
+    let words = asked.expect_err("refused when asked").to_string();
+    assert!(words.contains("writer groups to 3 again"), "{words}");
+    book.written_by(&book.members[1]);
+}
+
+/// The same with the partition in a database the group the count places it
+/// in does not raise: no move of it begins, and it is refused by name.
+#[test]
+fn an_open_partition_past_a_lowered_count_out_of_reach_is_refused_by_name() {
+    let book = three_lowered("bor_three_apart", 2, 2, 1);
+    assert!(book.head().1 <= now(&book.record, &book.partition).token.epoch as i64);
+    book.not_moved();
+    let words = book.members[0]
+        .database(0)
+        .serves(&book.partition)
+        .expect_err("held")
+        .to_string();
+    assert!(words.contains("not raised by writer group 1"), "{words}");
+    assert!(words.contains("writer groups to 3 again"), "{words}");
+    let refused = super::super::super::seats::act_once(book.members[1].as_ref(), &book.account);
+    let words = refused.expect_err("not served").to_string();
+    assert!(words.contains(&book.partition), "{words}");
+}
+
+/// Three writer groups, one, and three again, each started: what the one
+/// wrote meanwhile is kept, and the group the record names writes on.
+#[test]
+fn a_partition_past_a_lowered_count_is_its_groups_again_once_the_count_is_raised() {
+    let book = three_lowered("bor_three_one_three", 1, 1, 0);
+    let only = &book.members[0];
+    book.written_by(only);
+    book.written_by(only);
+    book.not_moved();
+    let through = |member: &Spread| {
+        let tip = member.database(0).tip(&book.partition).unwrap();
+        tip.unwrap().head
+    };
+    let written = through(only);
+    counted(&book.record, 3);
+    let at: Vec<&str> = book.urls.iter().map(|url| &**url).collect();
+    let _first = started(&at, &book.record, 0, 3);
+    let third = started(&at, &book.record, 2, 3);
+    book.written_by(third.as_ref());
+    assert!(through(&third) > written, "not written after {written}");
+    super::super::super::seats::act_once(only.as_ref(), &book.account).expect_err("deposed");
+    assert_eq!(now(&book.record, &book.partition).writer_group, 2);
+}
+
+/// The one writer group left of `moved`, its seat taken by its member and
+/// raised in database 1: that database's store, and the member's mover.
+fn only_member_raised(moved: &MovedAcross) -> (Arc<PostgresStore>, Mover) {
+    counted(&moved.record, 1);
+    let at: Vec<&str> = moved.urls.iter().map(|url| &**url).collect();
+    let member = started(&at, &moved.record, 0, 1);
+    let (_, by) = super::super::super::placing::seat_taken(&moved.record, 0, 1);
+    let stores = stores_of(&member, 2);
+    stores[1].take_over(&by).expect("raised");
+    let seat = super::super::super::placing::held_now(&moved.record, 0, 1)().unwrap();
+    let mover = mover_unraised(stores.clone(), stores[0].groups(), &moved.record, seat);
+    (Arc::clone(&stores[1]), mover)
+}
+
+/// A real take at a count of one of a head whose row names the group past
+/// it: one behind its last move's close, or not known whole, is not raised
+/// and is held by the take itself; one at the close, its let-go alone lost,
+/// is raised and written, and the sweep leaves it.
+#[test]
+fn a_take_at_a_count_of_one_serves_no_head_short_of_its_close() {
+    for change in ["sequence = sequence - 1", "copy_whole = false"] {
+        let moved = moved_across("bor_one_short", 2);
+        let open = "state = 'open', writer_group = 0, copy_whole = true";
+        moved.set(1, open);
+        moved.set(1, change);
+        let was = head(&moved.urls[1], &moved.partition);
+        let (store, mover) = only_member_raised(&moved);
+        store.serves(&moved.partition).expect_err(change);
+        assert_eq!(head(&moved.urls[1], &moved.partition), was, "{change}");
+        mover.finish_or_undo();
+        let words = store.serves(&moved.partition).expect_err(change);
+        assert!(words.contains("writer groups to 2 again"), "{words}");
+        assert_eq!(head(&moved.urls[1], &moved.partition), was, "{change}");
+    }
+    let moved = moved_across("bor_one_lost", 2);
+    moved.set(1, "state = 'open', writer_group = 0, copy_whole = true");
+    let (store, mover) = only_member_raised(&moved);
+    super::super::super::seats::act_once(store.as_ref(), &moved.account).expect("written");
+    let (row, was) = (now(&moved.record, &moved.partition), moved.heads());
+    assert!(mover.finish_or_undo().is_empty());
     assert_eq!(
-        (after.writer_group, after.moving_to),
-        (book.wanted, None),
-        "{ran:?}"
+        (now(&moved.record, &moved.partition), moved.heads()),
+        (row, was)
     );
+    store.serves(&moved.partition).expect("served");
 }
 
-/// The seat of the group that writes it taken again before the switch: the
-/// move is undone, that group goes on writing the partition, and the next
-/// move carries what it wrote.
+/// The same head written on by the one group left, the count then raised
+/// back: neither group's take raises it, and the sweep holds it by name for
+/// a person. A move by hand is refused with the same words.
 #[test]
-fn a_take_by_the_placed_group_before_the_switch_undoes_the_move() {
-    let book = three_to_two("bor_three_take");
-    let (record, group) = (book.record.to_string(), book.wanted);
-    let took = Arc::new(std::sync::Mutex::new(None));
-    let by = Arc::clone(&took);
-    book.undone_by(move || {
-        let taken = super::super::super::moved_in::take_of(&record, group, "bor-again");
-        *by.lock().unwrap() = Some(taken);
-    });
-    let by = took.lock().unwrap().take().unwrap();
-    let store = &book.stores[book.wanted as usize];
-    store.take_over(&by).expect("raised");
-    super::super::super::seats::act_once(store.as_ref(), &book.account).expect("written");
-    let written = store.tip(&book.partition).unwrap().unwrap().head;
-    let ran = book.moved();
-    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
-    let row = now(&book.record, &book.partition);
+fn a_head_written_past_its_close_under_another_groups_name_is_held_by_name() {
+    let moved = moved_across("bor_one_two", 2);
+    moved.set(1, "state = 'open', writer_group = 0, copy_whole = true");
+    let (store, _) = only_member_raised(&moved);
+    super::super::super::seats::act_once(store.as_ref(), &moved.account).expect("written");
+    counted(&moved.record, 2);
+    let at: Vec<&str> = moved.urls.iter().map(|url| &**url).collect();
+    let zero = started(&at, &moved.record, 0, 2);
+    let _one = started(&at, &moved.record, 1, 2);
+    let was = moved.heads();
+    let seat = super::super::super::placing::held_now(&moved.record, 0, 2)().unwrap();
+    let stores = stores_of(&zero, 2);
+    let mover = mover_unraised(stores.clone(), stores[0].groups(), &moved.record, seat);
+    assert!(mover.finish_or_undo().is_empty());
+    let words = stores[1].serves(&moved.partition).expect_err("held");
+    assert!(words.contains("for a person to settle"), "{words}");
+    let ran = mover.run(&moved.partition, 0, &Asked::default());
+    ran.expect_err("not moved");
+    assert_eq!(moved.heads(), was);
+}
+
+/// A move let go and not switched, the count lowered since past the group
+/// it was let go of: held as it is, neither switched, undone nor opened,
+/// until the count is raised again; then ended as any other.
+#[test]
+fn a_move_let_go_before_the_count_was_lowered_is_held_until_it_is_raised() {
+    let (moved, _) = super::takes::opened_and_written("bor_lowered_moving");
+    let mover = super::takes::mover_back(&moved);
+    super::as_read::stopped(&mover, &moved.record, &moved.partition, 0);
+    let (row, was) = (now(&moved.record, &moved.partition), moved.heads());
+    let (stores, mover) = lowered(&moved);
+    assert!(mover.finish_or_undo().is_empty());
     assert_eq!(
-        (row.writer_group, row.closed_sequence),
-        (book.wanted, Some(written))
+        now(&moved.record, &moved.partition).moving_to,
+        row.moving_to
     );
+    assert_eq!(moved.heads(), was, "a head changed");
+    let words = stores[1].serves(&moved.partition).expect_err("held");
+    assert!(words.contains("writer groups to 2 again"), "{words}");
+    counted(&moved.record, 2);
+    let at: Vec<&str> = moved.urls.iter().map(|url| &**url).collect();
+    let _one = started(&at, &moved.record, 1, 2);
+    moved.sweep("bor-0-raised");
+    let row = now(&moved.record, &moved.partition);
+    assert_eq!(row.moving_to, None, "{row:?}");
 }
 
-/// The count raised back, and the partition's own group started, before the
-/// switch: the move is undone, and its group opens and writes it.
+/// A copy opened, written and let go again past its last move's close since
+/// the sweep looked, whole and its chain true: not what that move left, and
+/// refused on that alone.
 #[test]
-fn a_count_raised_back_before_the_switch_undoes_the_move() {
-    let book = three_to_two("bor_three_back");
-    let record = book.record.to_string();
-    book.undone_by(move || {
-        counted(&record, 3);
-        let seat = Seat {
-            store: "bor".into(),
-            writer_group: 2,
-            writer_groups: 3,
+fn a_move_onward_is_made_only_from_exactly_the_close() {
+    let moved = moved_across("bor_onward_past", 2);
+    let (_, mover) = lowered(&moved);
+    let was = head(&moved.urls[1], &moved.partition);
+    let writer = Arc::new(
+        PostgresStore::connect(&moved.urls[1], 4)
+            .unwrap()
+            .with_partitions(8),
+    );
+    let (url, of, account) = (
+        moved.urls[1].to_string(),
+        moved.partition.clone(),
+        moved.account.clone(),
+    );
+    super::as_read::once_at("book.move.intended", &moved.partition, move |_| {
+        let set = |change: &str| {
+            let set = format!("UPDATE book_partition_head SET {change} WHERE partition = $1");
+            losing(&url).execute(&set, &[&of]).unwrap();
         };
-        let open = || {
-            postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
-        };
-        meridian_changes::seat::take(&open, &seat, "bor-2-back", "raised back").unwrap();
+        set("state = 'open'");
+        Store::adopt(writer.as_ref()).unwrap();
+        super::super::super::seats::act_once(writer.as_ref(), &account).expect("written");
+        set(&format!(
+            "state = 'let-go', copy_whole = true, epoch = {}",
+            was.1
+        ));
     });
-    let third = started(&book.url, &book.record, 2, 3);
-    super::super::super::seats::act_once(third.as_ref(), &book.account).expect("written");
+    let ended = mover.finish_or_undo();
+    points::disarm("book.move.intended", &moved.partition);
+    let tip = moved.stores[1].tip(&moved.partition).unwrap().unwrap();
+    assert!(tip.let_go && tip.head > moved.closed, "{tip:?}");
+    let row = now(&moved.record, &moved.partition);
+    assert_eq!((row.writer_group, row.database), (1, Some(1)), "{ended:?}");
 }

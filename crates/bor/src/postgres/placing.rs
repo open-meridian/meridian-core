@@ -427,14 +427,16 @@ impl PostgresStore {
     /// record, before a raise's transaction, so the raise leaves it alone
     /// (M2 2.2; 4.6). One the record holds no row of is raised with the
     /// rest. Where the record does not answer, refused: nothing is raised.
+    /// And the rows of those whose writer group is past the count, which no
+    /// take answers and this group raises.
     pub(super) fn placed_away(
         &self,
         client: &mut impl GenericClient,
         by: &meridian_changes::TookOver,
-    ) -> Result<std::collections::BTreeSet<String>> {
-        let mut away = std::collections::BTreeSet::new();
+    ) -> Result<Unanswered> {
+        let mut found = Unanswered::default();
         if !self.looks_up_in_record() || by.token.is_none() {
-            return Ok(away);
+            return Ok(found);
         }
         for head in client
             .query(
@@ -451,10 +453,10 @@ impl PostgresStore {
                 continue;
             }
             let (mine, count) = (self.groups.mine(), self.groups.count());
-            if let Some(row) = self
-                .row_in_record(&partition)?
-                .filter(|row| row.placed_away(mine, count, self.database_number()))
-            {
+            let Some(row) = self.row_in_record(&partition)? else {
+                continue;
+            };
+            if row.placed_away(mine, count, self.database_number()) {
                 tracing::warn!(
                     partition,
                     group = row.writer_group,
@@ -462,10 +464,15 @@ impl PostgresStore {
                     "a head open here under this writer group is placed elsewhere by the record: \
                      not raised"
                 );
-                away.insert(partition);
+                found.away.insert(partition);
+            } else if row.writer_group >= count {
+                found.past.push(meridian_changes::assignment::ItemToken {
+                    item: partition,
+                    assigned: row,
+                });
             }
         }
-        Ok(away)
+        Ok(found)
     }
 
     /// Whether `row`, read just before, is this writer's to learn: open,
@@ -836,4 +843,25 @@ pub(super) fn unopened(account_id: &str, held: &meridian_changes::account::Recor
          yet: ask again in a moment",
         held.partition
     ))
+}
+
+/// What the record says of the open heads this writer's group owns in a
+/// database and its take did not answer
+/// ([`PostgresStore::placed_away`]).
+#[derive(Default)]
+pub(super) struct Unanswered {
+    /// Placed in another group or database: not raised.
+    pub(super) away: std::collections::BTreeSet<String>,
+    /// Each whose row names a writer group past the count, with that row.
+    past: Vec<meridian_changes::assignment::ItemToken>,
+}
+
+impl Unanswered {
+    /// `by` with these rows among its items: what each last closed at, as
+    /// the take's own items say it. Never what a head is raised to.
+    pub(super) fn with(&self, by: &meridian_changes::TookOver) -> meridian_changes::TookOver {
+        let mut read = by.clone();
+        read.items.extend(self.past.iter().cloned());
+        read
+    }
 }

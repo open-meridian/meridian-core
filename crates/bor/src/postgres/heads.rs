@@ -76,6 +76,10 @@ impl PostgresStore {
                     self.named_here()
                 ))
             })?;
+            // Each wait under this lock is counted from here on by itself:
+            // the record's and another database's end in time one by one,
+            // and together would pass what this transaction may stand idle.
+            tx.batch_execute("").map_err(unavailable)?;
         }
         Ok(held)
     }
@@ -278,10 +282,10 @@ impl PostgresStore {
         let row = read.row();
         let mut stamped = None;
         if let Some(held) = held.as_ref().filter(|_| row.moving_to.is_some()) {
-            if self.stamps_past_the_count(held, row) {
-                stamped = Some(row.token);
+            if row.writer_group < self.groups.count() {
+                self.at_the_records_token(partition, held, row)?;
             } else {
-                self.at_the_records_token(partition, held, read)?;
+                stamped = Some(self.stamped_past_the_count(partition, held, row)?);
             }
         }
         if row.moving_to.is_some()
@@ -328,40 +332,19 @@ impl PostgresStore {
     /// newest take's raise is then committed here: one that lands later, on
     /// a timeline that lost the let-go, would write past the close (M2 4.2
     /// step 2). Asked before a source is let go, and before the record
-    /// switches a move from one found let go; never of an undo. Where the
-    /// row's group is past the count, the group the count places it in
-    /// raises and writes it: held to that group's seat instead
-    /// ([`Self::raised_as_placed`]), unless it was let go for the group past
-    /// the count and stamped.
-    // INTERIM(v32): a partition whose row names a writer group past a lowered count is written by the group the count places it in, above the record's token for the row, and a take of that group's seat between the mover's last read of it and the switch, the let-go then lost by a failover, writes past the close; ended by rows part 6, a lowering refused while a going group holds an item
+    /// switches a move from one found let go; never of an undo.
     pub(super) fn at_the_records_token(
         &self,
         partition: &str,
         held: &Held,
-        read: &AsRead,
+        row: &Assigned,
     ) -> Result<()> {
-        let row = read.row();
-        let past = row.writer_group >= self.groups.count();
-        if held.token == row.token && (held.let_go || !past)
-            || self.raised_as_placed(partition, held.token, read)?
-        {
+        if held.token == row.token {
             return Ok(());
         }
-        let ends = if !past {
-            "a take of its writer group's seat is not raised there yet; ask again".into()
-        } else if held.let_go {
-            format!(
-                "nobody takes the seat of its writer group {}, past the count of them: raise the \
-                 count of writer groups to {} again",
-                row.writer_group,
-                row.writer_group + 1
-            )
-        } else {
-            format!(
-                "a take of the seat of writer group {}, which the count of them places it in, is \
-                 not raised there yet; ask again",
-                self.groups.owner(partition)
-            )
+        let ends = match row.writer_group < self.groups.count() {
+            true => "a take of its writer group's seat is not raised there yet; ask again".into(),
+            false => raised_again(row),
         };
         Err(StoreError::Unavailable(format!(
             "{partition} is not moved yet: its head in {} is held under {}, and the record's row \
@@ -372,69 +355,47 @@ impl PostgresStore {
         )))
     }
 
-    /// Whether a head of `partition` at `token`, its row's group past the
-    /// count, was raised there by the newest take of the group the count
-    /// places it in, and by no take of the row's own group since.
-    fn raised_as_placed(&self, partition: &str, token: Token, read: &AsRead) -> Result<bool> {
-        let row = read.row();
-        if row.writer_group < self.groups.count() || token <= row.token {
-            return Ok(false);
-        }
-        let seat = read.seat_of(self.groups.owner(partition));
-        Ok(seat.map_err(StoreError::Unavailable)? == token)
-    }
-
-    /// Whether the record may switch a move of `partition`, let go here, as
-    /// far as the takes of a lowered count go: read again just before the
-    /// switch, for a row whose group is past the count alone.
-    pub(crate) fn placed_seat_unchanged(&self, partition: &str, read: &AsRead) -> Result<bool> {
-        let row = read.row();
-        if row.writer_group < self.groups.count() {
-            return Ok(true);
-        }
-        let Some(head) = self.heads_held()?.remove(partition) else {
-            return Ok(false);
-        };
-        let raised =
-            head.token == row.token || self.raised_as_placed(partition, head.token, read)?;
-        // Its own group's seat, taken since the count was raised back, is in
-        // the row's token.
-        Ok(raised && read.not_changed().is_ok())
-    }
-
-    /// The token `partition`'s head, `held`, is opened again under by an
-    /// undo: `token`, the record's for the item. Where the row's group is
-    /// past the count and the group the count places it in raised it above
-    /// that, that group's as its seat is held now, so that it goes on
-    /// writing it; or as it was, where the record does not answer.
-    pub(super) fn reopened_at(
+    /// `refused`, an act on `partition` here where this writer's take is not
+    /// raised, its head naming writer group `named`: by the partition's name
+    /// where the record names a group past the count for it. No take of this
+    /// group's answers it, so none is raised in a database that holds only
+    /// such ones.
+    pub(super) fn past_the_count_here(
         &self,
         partition: &str,
-        token: Token,
-        held: Option<&Held>,
-        read: Option<&AsRead>,
-    ) -> Token {
-        let (Some(held), Some(read)) = (held, read) else {
-            return token;
-        };
-        if read.row().writer_group < self.groups.count() || held.token <= token {
-            return token;
+        named: Option<u32>,
+        refused: StoreError,
+    ) -> StoreError {
+        if named.is_none_or(|group| group < self.groups.count()) {
+            return refused;
         }
-        let seat = read.seat_of(self.groups.owner(partition));
-        seat.map_or(held.token, |seat| seat.max(held.token))
+        match self.row_in_record(partition) {
+            Ok(Some(row)) if row.writer_group >= self.groups.count() => {
+                let why = format!("its head in {} is not raised", self.named_here());
+                StoreError::Unavailable(past_the_count(partition, &row, &why))
+            }
+            _ => refused,
+        }
     }
 
-    /// Whether the mover lifts a head, `held` under its lock, to its
-    /// `moving` row's token itself (M2 4.2): the row's group is past the
-    /// count, so nobody takes its seat and raises it; and the head is the
-    /// copy its last move left, let go, whole and exactly at the close, so
-    /// nothing is written there but by an open on the record's word.
-    fn stamps_past_the_count(&self, held: &Held, row: &Assigned) -> bool {
-        row.writer_group >= self.groups.count()
-            && held.let_go
-            && held.whole
-            && row.closed_sequence == Some(held.sequence)
-            && held.token < row.token
+    /// The token the mover lifts a head to, `held` under its lock, in its
+    /// let-go of a partition whose `moving` row names a writer group past
+    /// the count (M2 4.2): the row's, since nobody takes that group's seat
+    /// and raises it. Only the copy its last move left: let go, whole and
+    /// exactly at the close, so nothing is written there but by an open on
+    /// the record's word. Any other is not let go.
+    fn stamped_past_the_count(
+        &self,
+        partition: &str,
+        held: &Held,
+        row: &Assigned,
+    ) -> Result<Token> {
+        let left = held.let_go && held.whole && row.closed_sequence == Some(held.sequence);
+        if left && held.token <= row.token {
+            return Ok(row.token);
+        }
+        let why = "its head there is not the copy its last move left";
+        Err(StoreError::Unavailable(past_the_count(partition, row, why)))
     }
 
     /// What `decide` makes of `partition`'s head here, open where the record
@@ -779,6 +740,25 @@ fn head_locked(tx: &mut Transaction<'_>, partition: &str) -> Result<Option<Held>
             writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),
             whole: row.get(6),
         }))
+}
+
+/// What ends a wait on the writer group `row` names, past the count.
+pub(crate) fn raised_again(row: &Assigned) -> String {
+    format!(
+        "raise the count of writer groups to {} again",
+        row.writer_group + 1
+    )
+}
+
+/// The words `partition` is held in whose `row` names a writer group past
+/// the count, and why nothing is made of it.
+pub(crate) fn past_the_count(partition: &str, row: &Assigned, why: &str) -> String {
+    let why = format!(
+        "the record names writer group {} for it, past the count of them, and {why}: {}",
+        row.writer_group,
+        raised_again(row)
+    );
+    meridian_changes::not_served(partition, &why)
 }
 
 /// Refused where the record says otherwise by now than a move of

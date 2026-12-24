@@ -10,7 +10,7 @@ use meridian_changes::back_open::Held;
 
 use super::strays::Listed;
 use super::*;
-use crate::postgres::ACCOUNTS_LET_GO;
+use crate::postgres::{past_the_count, raised_again, ACCOUNTS_LET_GO};
 
 /// What a partition whose head is let go is owed.
 enum Owed {
@@ -47,11 +47,14 @@ enum Due {
     LetGo,
     /// Its open over a head whose let-go alone was lost.
     Switched,
+    /// Its head is open past its last move's close under the name of this
+    /// writer group, another than its row's: a person's to settle.
+    Misnamed(u32),
 }
 
 /// What `row`'s partition is owed where its `head` in the database the row
-/// names is so.
-fn due(row: &Assigned, head: Option<&Head>) -> Due {
+/// names is so, of `count` writer groups.
+fn due(row: &Assigned, head: Option<&Head>, count: u32) -> Due {
     let Some(head) = head else {
         return row.closed_sequence.map_or(Due::Nothing, Due::CopyAgain);
     };
@@ -74,6 +77,14 @@ fn due(row: &Assigned, head: Option<&Head>) -> Due {
         {
             Due::Switched
         }
+        Some(closed) if head.sequence > closed => match head.writer_group {
+            Some(named)
+                if named != row.writer_group && row.writer_group < count && named < count =>
+            {
+                Due::Misnamed(named)
+            }
+            _ => Due::Nothing,
+        },
         _ => Due::Nothing,
     }
 }
@@ -98,18 +109,6 @@ pub(super) enum Left {
     Nothing,
     /// To be moved on from here: nobody writes for its writer group.
     On,
-}
-
-/// The words a partition is held in whose open is owed to a writer group
-/// past the count, and why it is not moved on.
-fn past_the_count(partition: &str, row: &Assigned, why: &str) -> String {
-    let group = row.writer_group;
-    let why = format!(
-        "its open is owed to writer group {group}, past the count of them, and {why}: raise the \
-         count of writer groups to {} again",
-        group + 1
-    );
-    meridian_changes::not_served(partition, &why)
 }
 
 impl Mover {
@@ -180,29 +179,53 @@ impl Mover {
     /// `owed` where the group `row` names is past the count, lowered since:
     /// nobody writes for it, so nothing is opened for it. Its copy `whole` at
     /// the close is what it is moved on from; one that is not, or a source
-    /// back open, is held until the group is back. An undone move's reopen
-    /// is no such open: moved by the count after.
+    /// back open, is held until the group is back; and so is one let go past
+    /// it, by a move undone since: nothing opens for a group past the count.
     fn or_moved_on(&self, partition: &str, row: &Assigned, owed: Owed, whole: bool) -> Owed {
         let there = match &owed {
             _ if row.writer_group < self.groups.count() => return owed,
             Owed::Switched if whole => return Owed::On,
             Owed::Switched => Vec::new(),
             Owed::Finished(there, _) => vec![*there],
-            Owed::Copied(_) => Vec::new(),
+            Owed::Copied(_) | Owed::Reopened => Vec::new(),
             _ => return owed,
         };
         let why = "its copy there is not all that is owed";
         Owed::Waits(past_the_count(partition, row, why), there)
     }
 
-    /// A head open here at the close, its let-go alone lost, its open owed
-    /// to a writer group past the count: held until the group is back.
-    fn switched_past(&self, partition: &str, row: &Assigned, here: usize) -> Result<()> {
-        let named = self.named(partition, here)?;
-        let words = past_the_count(partition, row, "its let-go there was lost");
-        let read = self.reading(partition, row)?;
-        let tip = named.tip(partition)?;
-        Err(named.hold_as_found(partition, read.as_ref(), tip.as_ref(), words))
+    /// `partition`'s head open in the database its `row` names, held there
+    /// unserved with `words` while `still` says so of it under its lock, and
+    /// refused with them.
+    fn held_open(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        words: String,
+        mismatch: bool,
+        still: impl Fn(&Tip) -> bool,
+    ) -> Result<()> {
+        let named = self.named(partition, row.database.unwrap_or(0) as usize)?;
+        let read = self.reading(partition, row)?.expect("through the record");
+        let held = named.under_its_lock(
+            "book.look.hold",
+            partition,
+            &read,
+            |tip| Ok(tip.is_some_and(|tip| !tip.let_go && still(&tip))),
+            |held| {
+                self.settled(partition);
+                if *held {
+                    named.hold_owed(partition, words.clone(), mismatch);
+                }
+            },
+        )?;
+        match held {
+            true => Err(StoreError::Unavailable(words)),
+            false => Err(StoreError::Unavailable(format!(
+                "{partition}'s head in {} changed since it was read: ask again",
+                named.named_here()
+            ))),
+        }
     }
 
     /// `partition` moved on from its copy in the database `row` names, whole
@@ -434,15 +457,34 @@ impl Mover {
             StoreError::Unavailable(format!("{named} did not answer: ask again in a moment"))
         })?;
         let past = row.writer_group >= self.groups.count();
-        let left = match due(row, heads.get(partition)) {
+        let head = heads.get(partition);
+        let left = match due(row, head, self.groups.count()) {
+            // Open there under no token above its row's: the group the count
+            // places it in has not raised it, or does not reach it there.
+            Due::Nothing | Due::Switched
+                if past && head.is_some_and(|head| head.token <= row.token) =>
+            {
+                let why = format!(
+                    "its head in {named} is not raised by writer group {}, which the count                      places it in",
+                    meridian_changes::groups::owner(partition, self.groups.count())
+                );
+                let words = past_the_count(partition, row, &why);
+                self.held_open(partition, row, words, false, |tip| {
+                    tip.epoch <= row.token.epoch
+                })?;
+                Left::Nothing
+            }
             Due::Nothing => Left::Nothing,
             Due::CopyAgain(closed) => {
                 self.copy_again(partition, row, here, closed)?;
                 Left::Nothing
             }
             Due::LetGo => self.open_let_go(partition, row)?,
-            Due::Switched if past => {
-                self.switched_past(partition, row, here)?;
+            Due::Misnamed(by) => {
+                let words = self.misnamed_words(partition, row, by);
+                self.held_open(partition, row, words, true, |tip| {
+                    tip.writer_group == Some(by)
+                })?;
                 Left::Nothing
             }
             Due::Switched => {
@@ -457,6 +499,46 @@ impl Mover {
             self.settled(partition);
         }
         Ok(left)
+    }
+
+    /// The words a partition is held in whose head, open past its last
+    /// move's close, names writer group `by` and not its row's. No take
+    /// raises it: its row's group is not the one it names, and `by`'s take
+    /// leaves what the record places in another group.
+    // INTERIM(v32): a partition whose let-go within one database a failover lost, then written past its close by the group the count placed it in while its own was past the count, is held unserved and named once the count is raised again, for a person to settle; ended by rows part 6, a lowering refused while a going group holds an item
+    fn misnamed_words(&self, partition: &str, row: &Assigned, by: u32) -> String {
+        let why = format!(
+            "it is open past its last move's close at {} under writer group {by}, and the record              names writer group {}: written since by the group it names, for a person to settle",
+            row.closed_sequence.unwrap_or(0),
+            row.writer_group
+        );
+        meridian_changes::not_served(partition, &why)
+    }
+
+    /// Why `partition` is not moved where its open `row` names a writer
+    /// group past the count and its head there is open: the group the count
+    /// places it in raises and writes it, under the going group's name.
+    // INTERIM(v32): a partition whose row names a writer group past a lowered count keeps that name and is not moved until the count is raised again, written by the group the count places it in above the record's token for the row; and one let go for such a group and moved on, its let-go lost by a failover between the mover's last look and the switch, is open to a raise past its close; ended by rows part 6, a lowering refused while a going group holds an item
+    pub(super) fn open_past_the_count(
+        &self,
+        partition: &str,
+        row: &Assigned,
+    ) -> Result<Option<StoreError>> {
+        if !self.past_the_count(row) || row.moving_to.is_some() {
+            return Ok(None);
+        }
+        let named = self.named(partition, row.database.unwrap_or(0) as usize)?;
+        let open = named.tip(partition)?.is_some_and(|tip| !tip.let_go);
+        let words = format!(
+            "{partition} is not moved: the record names writer group {} for it, past the count of              {}, and it is written by the group the count places it in: {}",
+            row.writer_group,
+            self.groups.count(),
+            raised_again(row)
+        );
+        Ok(open.then_some(StoreError::Precondition {
+            field: "partition",
+            words,
+        }))
     }
 
     /// Refused where `partition`, about to be moved from its `row`, is still
@@ -474,17 +556,26 @@ impl Mover {
         if row.moving_to.is_some() {
             return Ok(());
         }
+        if let Some(refused) = self.open_past_the_count(partition, row)? {
+            return Err(refused);
+        }
         let here = row.database.unwrap_or(0) as usize;
         let named = self.named(partition, here)?;
         let heads = named.heads_held()?;
-        if !matches!(due(row, heads.get(partition)), Due::Nothing) {
+        if !matches!(
+            due(row, heads.get(partition), self.groups.count()),
+            Due::Nothing
+        ) {
             let mut listed: Vec<_> = self.stores.iter().map(|_| None).collect();
             listed[here] = Some(heads);
             let left = self.owed(partition, row, &listed)?;
             if left == Left::On && std::ptr::eq(&**named, source) {
                 return Ok(());
             }
-            if !matches!(due(row, named.heads_held()?.get(partition)), Due::Nothing) {
+            if !matches!(
+                due(row, named.heads_held()?.get(partition), self.groups.count()),
+                Due::Nothing
+            ) {
                 return Err(StoreError::Unavailable(format!(
                     "{partition} is not moved yet: its writer has still to open it in {}, where \
                      its last move placed it; ask again",

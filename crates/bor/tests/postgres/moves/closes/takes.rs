@@ -12,7 +12,7 @@ use std::time::Duration;
 
 /// Moved from database 0 and open in database 1, written there by its
 /// group's writer, whose store is answered.
-fn opened_and_written(tag: &str) -> (MovedAcross, Arc<PostgresStore>) {
+pub(super) fn opened_and_written(tag: &str) -> (MovedAcross, Arc<PostgresStore>) {
     let moved = moved_across(tag, 2);
     let by = take_of(&moved.record, 1, "bor-1-first");
     let urls: Vec<&str> = moved.urls.iter().map(|url| &**url).collect();
@@ -27,7 +27,7 @@ fn opened_and_written(tag: &str) -> (MovedAcross, Arc<PostgresStore>) {
     (moved, store)
 }
 
-fn mover_back(moved: &MovedAcross) -> Mover {
+pub(super) fn mover_back(moved: &MovedAcross) -> Mover {
     mover_over(
         moved.stores.clone(),
         moved.stores[0].groups(),
@@ -288,4 +288,79 @@ fn a_live_groups_let_go_head_is_not_stamped_by_a_move() {
     let ran = mover_back(&moved).run(&moved.partition, 0, &Asked::default());
     ran.expect_err("its open is owed to its writer");
     assert_eq!(head(&moved.urls[1], &moved.partition), was);
+}
+
+/// A take of the source's seat between its let-go and the switch: the move
+/// is undone in the same run, its source open again for the group that took
+/// it, and not left let go to the next sweep.
+#[test]
+fn a_take_between_the_let_go_and_the_switch_undoes_the_move_in_the_same_run() {
+    let (moved, _) = opened_and_written("bor_take_between");
+    let mover = mover_back(&moved);
+    let record = moved.record.to_string();
+    let took = Arc::new(Mutex::new(None));
+    let taken = Arc::clone(&took);
+    once_at("book.switch.committed", &moved.partition, move |_| {
+        *taken.lock().unwrap() = Some(take_of(&record, 1, "bor-1-again"));
+    });
+    let ran = mover.run(&moved.partition, 0, &Asked::default());
+    meridian_changes::moves::points::disarm("book.switch.committed", &moved.partition);
+    let row = now(&moved.record, &moved.partition);
+    let place = (row.writer_group, row.database, row.moving_to);
+    assert_eq!(place, (1, Some(1), None), "{ran:?}");
+    ran.expect_err("not switched");
+    assert_eq!(head(&moved.urls[1], &moved.partition).3, "open");
+    let by = took.lock().unwrap().take().expect("taken");
+    let store = moved.targets_store();
+    store.take_over(&by).expect("raised");
+    written_again(&moved, &store);
+}
+
+/// A record and another database both slow to answer, waited for under one
+/// lock, each within its own time: together they pass what the session may
+/// stand idle, and its server does not end it.
+#[test]
+fn an_undos_waits_under_one_lock_are_each_in_time() {
+    let (moved, _) = opened_and_written("bor_take_waits");
+    // Let go past its last move's close, the record open: an undo's.
+    moved.set(1, "state = 'let-go'");
+    let seat = mover_of(&moved.record);
+    let (open, slow) = (
+        opener(&moved.record),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    let late = Arc::clone(&slow);
+    let mover = Mover::new(
+        moved.stores.clone(),
+        moved.stores[0].groups(),
+        Settings::default(),
+        Arc::new(meridian_clock::SystemClock),
+    )
+    .through_record(
+        Arc::new(move || {
+            if late.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            open()
+        }),
+        fixed(seat),
+    );
+    let url = Scratch::clone(&moved.urls[0]);
+    once_at("book.look.reopen", &moved.partition, move |_| {
+        slow.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (release, _) = silenced(&url);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1100));
+            drop(release);
+        });
+    });
+    let ran = mover.run(&moved.partition, 0, &Asked::default());
+    meridian_changes::moves::points::disarm("book.look.reopen", &moved.partition);
+    // Under load the second may be given up on in time too, and named.
+    let named = |refused: String| refused.contains("did not answer");
+    assert!(
+        ran.as_ref()
+            .map_or_else(|refused| named(refused.to_string()), |_| true),
+        "{ran:?}"
+    );
 }

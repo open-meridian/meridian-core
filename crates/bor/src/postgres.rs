@@ -54,7 +54,7 @@ pub(crate) use placing::ACCOUNTS_LET_GO;
 mod seed;
 pub(crate) mod whole;
 pub use conservation::{conservation_is_on, conservation_once};
-pub(crate) use heads::not_changed;
+pub(crate) use heads::{not_changed, past_the_count, raised_again};
 pub use seed::SeedHeld;
 
 thread_local! {
@@ -2653,7 +2653,10 @@ impl PostgresStore {
                 // is refused the same: a head let go is not opened either.
                 let (_, good_on) = self.fence.presented(partition);
                 self.good_here(tx, good_on.as_deref(), &identity)
-                    .map_err(Unbatched::Whole)?;
+                    .map_err(|refused| {
+                        let named = held.get::<_, Option<i32>>(3).map(|group| group as u32);
+                        Unbatched::Whole(self.past_the_count_here(partition, named, refused))
+                    })?;
                 // A head let go here, or held above this writer's token for
                 // it: the record's row decides, where the record is wired
                 // (M2 4.2 step 5; 7.1: the refreshed map is the learn; DL
@@ -4883,7 +4886,7 @@ fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
 fn raise(
     tx: &mut postgres::Transaction<'_>,
     by: &meridian_changes::TookOver,
-    away: &std::collections::BTreeSet<String>,
+    unanswered: &placing::Unanswered,
     groups: Groups,
     retakes_as: &str,
     here: u32,
@@ -4917,6 +4920,7 @@ fn raise(
     }
     // Third, the other heads, by partition. The control head is among
     // them wherever the database sorts it, and is held already.
+    let read = unanswered.with(by);
     let owned: Vec<String> = tx
         .query(
             "SELECT partition, writer_group, sequence, state, copy_whole FROM book_partition_head
@@ -4932,11 +4936,11 @@ fn raise(
         // names it.
         .filter(|row| {
             row.get::<_, &str>(3) == meridian_changes::moves::LET_GO
-                || (by
+                || (read
                     .short_of_close(row.get(0), "", row.get::<_, i64>(2).max(0) as u64)
                     .is_none()
                     && whole::known_whole(
-                        by.closed_at(row.get(0)),
+                        read.closed_at(row.get(0)),
                         row.get::<_, i64>(2).max(0) as u64,
                         row.get(4),
                     ))
@@ -4951,7 +4955,7 @@ fn raise(
         .filter(|partition| partition == CONTROL_PARTITION || !by.lives_elsewhere(partition, here))
         // Nor one the take did not answer and the record places in another
         // group or database, as read before this transaction (`placed_away`).
-        .filter(|partition| !away.contains(partition))
+        .filter(|partition| !unanswered.away.contains(partition))
         .collect();
     let (generation, epoch): (i32, i64) = match by.token {
         // The record's token (M2 2.3, 4.1 step 2): this group's heads and
@@ -6904,23 +6908,15 @@ impl PostgresStore {
         }
         let mut conn = self.conn()?;
         let epoch = transaction::write(&mut conn, unavailable, |tx| {
-            // Past the count, the group that writes it raised it above the
-            // record's token for the row, and is not fenced by that.
-            let past = read.is_some_and(|read| read.row().writer_group >= self.groups.count());
-            let under = Some(token).filter(|_| !past);
-            let held = self.lock_as_read("book.look.reopen", tx, partition, read, under)?;
+            let held = self.lock_as_read("book.look.reopen", tx, partition, read, Some(token))?;
             let closed = read.and_then(|read| read.row().closed_sequence);
-            if held
-                .as_ref()
-                .is_some_and(|held| !whole::known_whole(closed, held.sequence, held.whole))
-            {
+            if held.is_some_and(|held| !whole::known_whole(closed, held.sequence, held.whole)) {
                 return Err(StoreError::Unavailable(whole::not_whole_words(
                     partition,
                     &self.named_here(),
                 )));
             }
             settled()?;
-            let token = self.reopened_at(partition, token, held.as_ref(), read);
             let reopened = tx
                 .execute(
                     "UPDATE book_partition_head

@@ -84,6 +84,8 @@ pub struct Mover {
     stores: Vec<Arc<PostgresStore>>,
     groups: Groups,
     settings: Settings,
+    /// How many partitions were last said to stand open past the count.
+    standing: Mutex<usize>,
     /// The partitions a move is under way of.
     under_way: Mutex<BTreeSet<String>>,
     /// One move at a time (section 6.8).
@@ -139,6 +141,7 @@ impl Mover {
             groups,
             settings,
             under_way: Mutex::default(),
+            standing: Mutex::default(),
             one: Mutex::new(()),
             clock,
             journalling: None,
@@ -444,6 +447,7 @@ impl Mover {
         // this time of a partition whose database is not read.
         let heads = self.listed();
         let mut finished = Vec::new();
+        let mut standing = Vec::new();
         for held in listed.items {
             let partition = held.item;
             if !(0..count).any(|n| crate::store::partition_named(n) == partition) {
@@ -455,7 +459,12 @@ impl Mover {
                     // Owed nothing now. What an act refused before left held
                     // ends here where its open was committed after all, its
                     // answer lost, or another made it.
-                    Ok(owed::Left::Nothing) => self.stores[here].held_as_found(&partition),
+                    Ok(owed::Left::Nothing) => {
+                        self.stores[here].held_as_found(&partition);
+                        if self.past_the_count(&held.assigned) {
+                            standing.push(held.assigned.writer_group);
+                        }
+                    }
                     // Owed to a writer group past the count.
                     Ok(owed::Left::On) => match self.moved_on(&partition, &held.assigned) {
                         Ok(ended) => {
@@ -477,7 +486,7 @@ impl Mover {
                 }
                 continue;
             };
-            match self.finish_or_undo_one(&partition, &held.assigned, to) {
+            match self.finish_or_undo_one(&partition, &held.assigned, to, false) {
                 Ok(Some(ended)) => {
                     if let Ended::Moved(moved) = &ended {
                         self.hand_open(&partition, moved.to_group);
@@ -504,7 +513,33 @@ impl Mover {
                 }
             }
         }
+        self.stand_past_the_count(standing);
         finished
+    }
+
+    /// Whether `row` names a writer group past the count of them.
+    fn past_the_count(&self, row: &Assigned) -> bool {
+        row.writer_group >= self.groups.count()
+    }
+
+    /// Says how many partitions stand open whose rows name the writer groups
+    /// `named`, past the count: once, and again where that changes.
+    fn stand_past_the_count(&self, named: Vec<u32>) {
+        let mut said = self.standing.lock().expect("moves poisoned");
+        if *said == named.len() {
+            return;
+        }
+        *said = named.len();
+        if let Some(most) = named.iter().max() {
+            tracing::warn!(
+                partitions = named.len(),
+                count = self.groups.count(),
+                "partitions the record names for writer groups past the count of them are \
+                 written by the groups the count places them in, and are not moved: raise the \
+                 count of writer groups to {} again",
+                most + 1
+            );
+        }
     }
 
     /// The heads each of the book's databases holds, none for one that does
@@ -522,12 +557,15 @@ impl Mover {
 
     /// [`Self::finish_or_undo`] of `partition`, its row `read` as the
     /// record holds it, `moving` to `(target, to_database)`: its move's
-    /// ending where it is finished.
+    /// ending where it is finished. Never finished where `undo`. One let go
+    /// past its row's close for a writer group past the count since is held,
+    /// neither finished nor undone, until the count is raised again.
     fn finish_or_undo_one(
         &self,
         partition: &str,
         read: &Assigned,
         (target, to_database): (u32, u32),
+        undo: bool,
     ) -> Result<Option<Ended>> {
         let (open, seated) = self.record.as_ref().expect("moves through the record");
         let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
@@ -574,6 +612,12 @@ impl Mover {
             );
             return Ok(None);
         }
+        let past = self.past_the_count(read);
+        if past && read.closed_sequence != Some(tip.head) {
+            let why = "a move of it was let go and not switched";
+            let words = crate::postgres::past_the_count(partition, read, why);
+            return Err(source.hold_as_found(partition, Some(&reading), Some(&tip), words));
+        }
         // Let go: unserved on either side until it opens again or there
         // (M2 4.2 step 5 and Abort).
         source.hold_moving(partition);
@@ -605,12 +649,13 @@ impl Mover {
             (tip.held == closing).then(|| tip.held_digest.clone())
         };
         // Past the count, one a mover left below its row's token is undone,
-        // and moved on by a move that stamps it; and one whose placed
-        // group's seat was taken since.
-        if target >= self.groups.count()
-            || at.as_ref() != Some(&tip.head_digest)
-            || !source.placed_seat_unchanged(partition, &reading)?
-        {
+        // and moved on by a move that stamps it.
+        let below = past
+            && source
+                .heads_held()?
+                .get(partition)
+                .is_some_and(|head| head.token < read.token);
+        if undo || below || target >= self.groups.count() || at.as_ref() != Some(&tip.head_digest) {
             // Not to be finished: undone after its source let go (4.2,
             // Abort): the record's abort, then the source opened again
             // from its own chain under the row's token, never from the copy.
@@ -645,13 +690,10 @@ impl Mover {
                  target does not hold the partition at the source's close, its source is short of \
                  its last move's, or its group is past the count"
             );
-            let held = source.heads_held()?.remove(partition);
-            let left =
-                |head: Head| whole::left_owed(read, closing, head.token, self.groups.count());
             // Let go before this move, for a group past the count: undone in
             // the record alone, its open owed as it was, never made for a
             // group nobody writes for. The next sweep moves it on.
-            if !short && held.is_some_and(left) {
+            if whole::left_owed(read, closing, self.groups.count()) {
                 to.serve([partition]);
                 return Ok(None);
             }
@@ -1022,6 +1064,11 @@ impl Mover {
                 words: format!("a move of {partition} is under way: ask again once it ends"),
             });
         }
+        if let Some(row) = self.assigned_now(partition)? {
+            if let Some(refused) = self.open_past_the_count(partition, &row)? {
+                return Err(refused);
+            }
+        }
         Ok(from)
     }
 
@@ -1096,17 +1143,17 @@ impl Mover {
             Some(intended) => self.reading(partition, &intended.moving)?,
             None => None,
         };
-        let taken_since = std::cell::Cell::new(false);
+        let across = !Arc::ptr_eq(source, to);
         let switch = |intended: &Intended, closing: u64| {
-            if let Some(read) = &reading {
-                let unchanged = source.placed_seat_unchanged(partition, read);
-                if !unchanged.map_err(|failed| failed.to_string())? {
-                    taken_since.set(true);
-                    return Err(format!(
-                        "{partition} is not switched: the seat of the writer group that writes \
-                         it, or of its own past the count of them, was taken since it was let go"
-                    ));
-                }
+            // Let go by an earlier move, for a writer group past the count:
+            // looked at under its lock as the sweep's finish does.
+            if let Some(read) = reading
+                .as_ref()
+                .filter(|read| self.past_the_count(read.row()))
+            {
+                source
+                    .mark_source(partition, read, closing, whole::Before::Switch { across })
+                    .map_err(|failed| failed.to_string())?;
             }
             switch_asked.set(true);
             self.switch_record(intended, closing)
@@ -1139,17 +1186,26 @@ impl Mover {
             match &ended {
                 Ok(Ended::Aborted(..)) => self.abort_record(intended),
                 Err(_) if !switch_asked.get() && open_here() => self.abort_record(intended),
-                Err(_) if taken_since.get() => self.undo_past_the_count(partition, intended),
+                // The seat of its source's group taken since it was let go:
+                // undone here, not at the next sweep (4.2, a take between
+                // the two).
+                Err(_)
+                    if reading
+                        .as_ref()
+                        .is_some_and(|read| read.not_changed().is_err()) =>
+                {
+                    self.undo_let_go(partition, intended)
+                }
                 _ => {}
             }
         }
         ended
     }
 
-    /// A move of `partition` let go and not switched, its row's group past
-    /// the count: undone by the mover that found its placed group's seat
-    /// taken since, not at the next sweep. Any other is the sweep's.
-    fn undo_past_the_count(&self, partition: &str, intended: &Intended) {
+    /// A move of `partition` let go and not switched, its row changed since
+    /// by a take of its source's group: undone from the record, as the sweep
+    /// undoes one. Left to the next sweep where that is refused.
+    fn undo_let_go(&self, partition: &str, intended: &Intended) {
         let (Some((open, _)), Some(target)) = (&self.record, intended.moving.moving_to) else {
             return;
         };
@@ -1157,8 +1213,8 @@ impl Mover {
             .and_then(|mut record| assignment::now(&mut record, &intended.item))
             .map_err(StoreError::Unavailable)
             .and_then(|row| match row {
-                Some(row) if row.moving_to == Some(target) => {
-                    self.finish_or_undo_one(partition, &row, target)
+                Some(row) if intended.moving.only_taken_since(&row) => {
+                    self.finish_or_undo_one(partition, &row, target, true)
                 }
                 _ => Ok(None),
             });

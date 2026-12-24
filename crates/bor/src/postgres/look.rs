@@ -202,8 +202,8 @@ impl PostgresStore {
         // Read from the record before the raise. The record silent: nothing
         // raised here and nothing committed, and the next connection looks
         // again.
-        let away = match self.placed_away(&mut **conn, &by) {
-            Ok(away) => away,
+        let unanswered = match self.placed_away(&mut **conn, &by) {
+            Ok(unanswered) => unanswered,
             Err(StoreError::Unavailable(why)) => {
                 self.watch.unsettled();
                 return Ok(Timeline::NotRetaken(why));
@@ -237,7 +237,7 @@ impl PostgresStore {
                 let (token, identity) = raise(
                     tx,
                     &by,
-                    &away,
+                    &unanswered,
                     self.groups,
                     self.retakes_as,
                     self.database_number(),
@@ -273,7 +273,7 @@ impl PostgresStore {
             },
         )?;
         if matches!(looked, Timeline::First | Timeline::Moved(_)) {
-            self.hold_short(conn, &by)?;
+            self.hold_short(conn, &unanswered.with(&by))?;
         }
         Ok(looked)
     }
@@ -312,7 +312,7 @@ impl PostgresStore {
             self.learn_above(conn)?;
         }
         let by = &self.fence.with_learnt(by.clone(), self.groups.mine());
-        let away = self.placed_away(&mut **conn, by)?;
+        let unanswered = self.placed_away(&mut **conn, by)?;
         let (token, identity) = transaction::write(conn, unavailable, |tx| {
             // A deposed writer stopped mid-entry holds the head row it took.
             if self.groups.several() {
@@ -324,15 +324,15 @@ impl PostgresStore {
                     .map_err(unavailable)?;
             }
             let here = self.database_number();
-            let raised =
-                raise(tx, by, &away, self.groups, self.retakes_as, here).map_err(unavailable)?;
+            let raised = raise(tx, by, &unanswered, self.groups, self.retakes_as, here)
+                .map_err(unavailable)?;
             self.fence.raise_sent(raised.0, &raised.1);
             Ok(raised)
         })?;
         // With the identity it was made good on, and a token per item, as
         // the record answered them (M2 2.3, 4.6).
         self.fence.adopt_raised(by, token, identity);
-        self.hold_short(conn, by)?;
+        self.hold_short(conn, &unanswered.with(by))?;
         Ok(token.epoch)
     }
 
