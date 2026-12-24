@@ -103,7 +103,9 @@ pub trait Cluster: Send + Sync {
     /// Its own is the one that carries its release's revision. Another
     /// revision's, or one that names none (an older chart's hook made it
     /// after this Job's release did, or this one's would have replaced it),
-    /// is left for that release's Job, and that is no failure.
+    /// is left for that release's Job, and that is no failure. A 403 is one:
+    /// with no grant the API refuses every call, and refuses alike a Role
+    /// that no longer names the grant, which would then still stand.
     async fn drop_own_rights(&self, grant: &Grant) -> Result<(), ClusterError>;
 
     /// Whether a named Secret already holds a key.

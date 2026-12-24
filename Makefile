@@ -1694,6 +1694,8 @@ e2e-harness-check:
 	@said="$$($(PY) e2e/failover/self_test.py 2>&1)" \
 		|| { echo "$$said" >&2; echo "e2e-harness-check FAILED" >&2; exit 1; }
 	@echo "failover harness: self-test OK"
+	@$(PY) e2e/first-run/self_test.py || { echo "e2e-harness-check FAILED" >&2; exit 1; }
+	@echo "first run's stand-in for Kubernetes: self-test OK"
 	@said="$$($(PY) tools/test_ci_scripts.py 2>&1)" \
 		|| { echo "$$said" >&2; echo "e2e-harness-check FAILED: the cluster jobs' scripts" >&2; exit 1; }
 	@echo "cluster jobs' scripts (tools/test_ci_scripts.py): self-test OK"

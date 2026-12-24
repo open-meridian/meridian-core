@@ -1,5 +1,7 @@
 //! `drop_own_rights` against a stand-in for the API server's RoleBinding:
-//! read, and deleted under the preconditions Kubernetes takes.
+//! read, and deleted under the preconditions Kubernetes takes. It answers
+//! as a cluster does: 403 to a Job that no grant binds, whatever it asks,
+//! 404 for a name that isn't there, 409 for a uid that isn't the object's.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -54,6 +56,12 @@ fn answer(held: &Mutex<Held>, stream: TcpStream) {
     let wanted: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
 
     let mut held = held.lock().unwrap();
+    // Either name binds the Job's account to its one Role.
+    if held.there.is_none() && !held.former {
+        let name = if former { " former" } else { "" };
+        held.asked.push(format!("{method}{name} 403"));
+        return reply(reader.get_mut(), 403, &json!({ "reason": "Forbidden" }));
+    }
     if former {
         let status = if std::mem::take(&mut held.former) {
             200
@@ -199,10 +207,15 @@ async fn its_own_revisions_grant_made_again_in_between_is_deleted() {
     assert_eq!((done, left), (Ok(()), None), "{asked:?}");
 }
 
+/// With no grant a cluster answers 403, not 404: the Job can't tell a grant
+/// that is gone from a Role that no longer names it, so it doesn't say its
+/// rights are given up.
 #[tokio::test]
-async fn a_grant_already_gone_is_given_up() {
-    let (done, left, _) = given_up(Held::default()).await;
-    assert_eq!((done, left), (Ok(()), None));
+async fn a_job_no_grant_binds_is_refused_and_does_not_say_its_rights_are_given_up() {
+    let (done, left, asked) = given_up(Held::default()).await;
+    let refused = done.unwrap_err().0;
+    assert!(refused.contains(" -> 403: "), "{refused}");
+    assert_eq!((left, asked), (None, vec!["DELETE former 403".to_string()]));
 }
 
 /// The former name first: with its own grant gone the Job may ask nothing
