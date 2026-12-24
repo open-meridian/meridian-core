@@ -5,6 +5,7 @@ rest by self_test.py (`make e2e-harness-check`)."""
 
 import os
 import re
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -44,6 +45,18 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         self.names(second.work_faults("book", PLACED, {"P0": 9}, {}, seats), "own row")
         self.names(second.work_faults("book", PLACED, {"P0": 9}, rows, {}), "seat")
 
+    def test_an_item_written_away_from_its_owners_home_is_named_before_the_kill(self):
+        # The pair: every item at home holds; group 1's P2 written in
+        # database 0, as run 51484592394 had it, is named. Never written
+        # there, it has nothing to move.
+        away = PLACED + [("bor", "P2", 1, 0, "open")]
+        heads = {0: {"P1": (9, 41, "open"), "P2": (76, 28, "open")}, 1: {"P0": (90, 40, "open")}}
+        self.assertEqual(second.away_faults("book", PLACED, heads), [])
+        self.names(second.away_faults("book", away, heads), "P2", "writer group 1", "home 1", "database 0")
+        self.assertEqual(second.away_faults("book", away, {0: {"P2": (0, 28, "open")}, 1: {}}), [])
+        self.assertEqual(second.away_faults("lake", away, heads), [])
+        self.assertEqual(second.away_faults("book", [("bor", "control", 0, 1, "open")], {0: {}, 1: {"control": (5, 1, "open")}}), [])
+
     # 2
     def test_a_restart_or_no_promotion_fails(self):
         self.assertEqual(second.promotion_faults("db-0", "db-1", BEFORE, AFTER), [])
@@ -80,6 +93,95 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         self.names(second.commit_faults(cut, {"P0": (91, 52, 4, [52])}, group_of, TAKES, {"book": (0, down)}),
                    "only rising", "P0 sequence 95")
         self.names(second.commit_faults(cut, {"P0": (91, 52, 4, [52])}, group_of, TAKES, {"book": (2, 0)}), "once")
+
+    def test_a_moves_copy_is_no_commit_and_a_commit_past_it_is(self):
+        # What a change log holds past `cut`, as past_sql reads it.
+        def past(rows, cut):
+            read = {}
+            for item, sequence, epoch in sorted(rows):
+                if sequence > cut.get(item, (0,))[0]:
+                    first, at, many, every = read.get(item, (sequence, epoch, 0, []))
+                    read[item] = (first, at, many + 1, sorted({*every, epoch}))
+            return read
+        cut, group_of = {"P0": (90, 40, "open")}, {"P0": 1, "P2": 1}
+        native = [("P0", 91, 52)]
+        # Run 51484592394: P2 moved in after the promotion, closed at 76 in
+        # its source; 1 to 76 are its copy, at the epoch they were committed
+        # at there, and its own commits begin at 77.
+        copied = [("P2", sequence, 28) for sequence in range(1, 77)] + [("P2", 77, 52)]
+        judged = second.copies_past(cut, {"P2": 76})
+        self.assertEqual(second.commit_faults(cut, past(native + copied, judged), group_of, TAKES), [])
+        self.assertIn("('P2', 76::bigint)", second.past_sql(run.CHANGE_LOGS[0], {i: at for i, (at, _, _) in judged.items()}))
+        # Its twin: the same entries with no move that brought them are
+        # commits on the new timeline under an old token.
+        self.names(second.commit_faults(cut, past(native + copied, second.copies_past(cut, {})), group_of, TAKES),
+                   "P2", "sequence 1", "epoch 28")
+        # And so is its first commit past the copy, under the old token.
+        self.names(second.commit_faults(cut, past(native + copied[:76] + [("P2", 77, 28)], judged), group_of, TAKES),
+                   "P2", "sequence 77", "epoch 28")
+        # A head the standby held past the close is judged from the head.
+        self.assertEqual(second.copies_past(cut, {"P0": 60}), cut)
+        self.assertEqual(second.moved_in_read("76|P2\n9|drive-data:drive|x"), {"P2": 76, "drive-data:drive|x": 9})
+
+    def test_only_a_control_entry_of_a_group_that_does_not_lead_is_set_aside(self):
+        # Finding 6 of the review of PR 257: the lake's second database is
+        # writer group 1's; group 0 logs a gap of its own dataset there
+        # before group 1 has raised, under group 1's old epoch.
+        def entry(sequence, kind, field, item):
+            return f"{sequence}|meridian.v1.{kind}|{(run.varint(1 << 3) + run.varint(7) + run.text_field(field, item)).hex()}"
+        groups = {"mine:a": 1, "theirs:b": 0}
+        named = second.stamped_aside("\n".join([
+            entry(91, "DatasetGap", 2, "theirs:b"), entry(92, "PartitionMoved", 2, "theirs:b"),
+            # The leader's own, one of an item not in the record, and a kind
+            # that names none: each judged.
+            entry(93, "DatasetGap", 2, "mine:a"), entry(94, "DatasetGap", 2, "unknown:c"),
+            entry(95, "SourceSwitched", 2, "theirs:b")]), groups, 1)
+        self.assertEqual(sorted(named), [91, 92])
+        self.assertIn("theirs:b", named[91])
+        self.assertIn("writer group 0", named[91])
+        # Through the check: the same log, the leader's own entry under the
+        # old epoch is the fault still.
+        log = next(log for log in run.CHANGE_LOGS if log[0] == "lake control")
+        self.assertIn("not (sequence in (91, 92))", second.past_sql(log, {"control": 90}, named))
+        self.assertNotIn(" in (", second.past_sql(log, {"control": 90}))
+        cut = {"control": (90, 40, "open")}
+        self.names(second.commit_faults(cut, {"control": (93, 40, 1, [40])}, {}, TAKES), "control", "sequence 93")
+
+        def asked(sql, pod=None):
+            if "encode(body" in sql:
+                return entry(91, "DatasetGap", 2, "theirs:b")
+            said.append(sql)
+            return ""
+        for given, set_aside in ((groups, True), (None, False)):
+            said, h = [], types.SimpleNamespace(CHANGE_LOGS=[log], HEADS={}, psql=asked,
+                                                change_log_read=lambda *_: (0, 0, 0, 0))
+            second.changes_past(h, "lake", cut, "db-1", given)
+            self.assertEqual("not (sequence in (91))" in said[0], set_aside)
+
+    def test_a_close_past_the_cut_of_an_item_already_there_is_the_fault(self):
+        # The review of PR 257, finding 2: P0 was moved into the killed
+        # database before the kill and closed at 76 there; the promoted
+        # standby holds 60, so it lost the end of the copy, and the item is
+        # unserved until it is copied again (M2 4.2 step 5). A product that
+        # opens it at 60 and commits 61 to 76 under the old token is the
+        # fault check 5 is for, never a move's copy.
+        def past(rows, cut):
+            read = {}
+            for item, sequence, epoch in sorted(rows):
+                if sequence > cut.get(item, (0,))[0]:
+                    first, at, many, every = read.get(item, (sequence, epoch, 0, []))
+                    read[item] = (first, at, many + 1, sorted({*every, epoch}))
+            return read
+        cut, group_of, there = {"P0": (60, 40, "open")}, {"P0": 1}, {"P0": 1}
+        rows = [("P0", sequence, 40) for sequence in range(61, 77)]
+        judged = second.copies_past(cut, {"P0": 76}, there)
+        self.assertEqual(judged, cut, "an item already there is judged from the cut")
+        self.names(second.commit_faults(cut, past(rows, judged), group_of, TAKES), "P0", "sequence 61", "epoch 40")
+        self.names(second.close_faults(cut, {"P0": 76}, there), "P0", "76", "60")
+        # An item a move brought in since the kill is still excused, and one
+        # already there whose close the standby holds is no fault.
+        self.assertEqual(second.copies_past(cut, {"P2": 76}, there)["P2"], (76, 0, "open"))
+        self.assertEqual(second.close_faults(cut, {"P2": 76, "P0": 60}, there), [])
 
     def test_the_cut_is_what_a_standby_held_twice_with_all_it_received(self):
         heads, cut = {"P0": (90, 40, "open")}, second.Cut()
@@ -119,6 +221,85 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         self.names(second.pause_faults("P1", [1000, 14000], 500, 14500, 10), "13.0 s")
         self.names(second.pause_faults("P1", [], 0, 20000, 10), "0 acknowledged")
 
+    # 7, the lake's pause: the class's one known gap, and what holds beside it.
+    def test_only_the_lakes_pause_is_expected_only_with_its_row_and_strictly(self):
+        paused, row = second.pause_faults(second.FLOOD_ITEM, [1000], 0, 40000, 15), "v32\ta row"
+        self.assertTrue(paused)
+        self.assertEqual(second.pause_as_registered("lake", paused, row, 15), [])
+        # Held beside its row: the check fails and says to delete the row.
+        self.names(second.pause_as_registered("lake", [], row, 15), "delete the row", "write_ahead.rs")
+        # Its row gone, the pause is asserted; the book's always is.
+        self.assertEqual(second.pause_as_registered("lake", paused, "", 15), paused)
+        self.assertEqual(second.pause_as_registered("lake", [], "", 15), [])
+        self.assertEqual(second.pause_as_registered("book", paused, row, 15), paused)
+        self.assertEqual(second.pause_as_registered("book", [], row, 15), [])
+
+    def test_the_gaps_row_is_the_registers_and_another_row_is_not_it(self):
+        place, words = second.PAUSE_GAP
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "interims.tsv")
+
+            def read(line):
+                with open(path, "w", encoding="utf-8") as held:
+                    held.write(line + "\n")
+                return second.pause_gap(path)
+            self.assertTrue(read(f"v32\t{place}\tuntil {words}"))
+            for other in (f"v32\tcrates/lake/src/service.rs\tuntil {words}", f"v32\t{place}\tanother gap",
+                          f"# v32\t{place}\tuntil {words}", ""):
+                self.assertEqual(read(other), "", other)
+            self.assertEqual(second.pause_gap(os.path.join(folder, "none.tsv")), "")
+
+    def test_acknowledgements_not_on_again_after_the_promotion_are_named(self):
+        def judged(times, read_ms=60000):
+            return second.resumed_faults("i", times, 20000, read_ms, 15)
+        self.assertEqual(judged([1000, 30000, 40000, 50000]), [])
+        self.names(judged([1000, 19999]), "none", "40 s")
+        self.names(judged([36000, 45000, 55000]), "first 16.0 s")
+        # One, and then no more: not gone on.
+        self.names(judged([21000]), "since the promotion", "39.0 s")
+
+    def test_a_write_refused_as_fenced_at_any_time_is_named(self):
+        fenced = "retry_after=1 status=UNAVAILABLE detail=fenced: this writer's epoch is no longer the partition's"
+        rows = second.refusals_read(f"REFUSED pulse p-1 900 10 {fenced}\nREFUSED pulse p-2 5000 10 {fenced}\n"
+                                    "REFUSED pulse p-3 6000 10 retry_after=0 TimeoutError: ")
+        self.names(second.fenced_faults("i", rows, 1000), "read 1", "p-2")
+        self.assertEqual(second.fenced_faults("i", rows[2:], 1000), [])
+        # To be sent again, by its status: the fence is what is named.
+        self.assertEqual(second.final_faults("i", rows, 0, 9000), [])
+        words = open(os.path.join(os.path.dirname(run.__file__), "../../crates/changes/src/lib.rs"), encoding="utf-8").read()
+        self.assertIn(f'pub const FENCED: &str = "{second.FENCED}:', words)
+
+    def test_a_write_refused_for_good_in_the_silence_is_named(self):
+        def judged(words, at=5000, took=100):
+            rows = second.refusals_read(f"REFUSED pulse p-1 {at} {took} {words}")
+            self.assertEqual(len(rows), 1)
+            return second.final_faults("i", rows, 1000, 9000)
+        for again in ("retry_after=0 TimeoutError: ", "retry_after=0 status=DEADLINE_EXCEEDED detail=x",
+                      "retry_after=1 status=UNAVAILABLE detail=x", "retry_after=5 status=RESOURCE_EXHAUSTED detail=x"):
+            self.assertEqual(judged(again), [], again)
+        for good in ("retry_after=0 status=ABORTED detail=the lake's store is unavailable: status=UNAVAILABLE",
+                     "retry_after=0 status=RESOURCE_EXHAUSTED detail=no retry-after",
+                     "retry_after=0 status=FAILED_PRECONDITION detail=x", "retry_after=0 status=INTERNAL detail=x",
+                     "UNCOUNTED: answered counting none of its one row"):
+            self.names(judged(good), "refused for good", "p-1")
+        # Begun before the end of the silence and refused after it: in it.
+        self.assertTrue(judged("retry_after=0 status=ABORTED detail=x", at=9500, took=1000))
+        self.assertEqual(judged("retry_after=0 status=ABORTED detail=x", at=9500, took=100), [])
+        self.assertEqual(judged("retry_after=0 status=ABORTED detail=x", at=900), [])
+
+    def test_the_reads_that_timed_out_are_counted(self):
+        said = ("READ 500 failed TIMEOUT\nREAD 1500 failed TIMEOUT\nREAD 1600 failed DEADLINE_EXCEEDED\n"
+                "READ 1700 failed UNAVAILABLE\nPAGE 1800 ok k 1\nPAGE 1900 empty\nREAD 9000 failed TIMEOUT")
+        self.assertEqual(second.timed_out(said, 1000, 2000), (2, 1))
+
+    def test_an_item_never_written_away_from_home_is_said_and_not_a_fault(self):
+        away, heads = PLACED + [("bor", "P2", 1, 0, "open")], {0: {"P2": (0, 28, "open")}, 1: {}}
+        self.assertEqual(second.away_faults("book", away, heads), [])
+        self.assertIn("P2", second.unwritten_away("book", away, heads)[0])
+        self.assertEqual(second.unwritten_away("book", PLACED, heads), [])
+        heads[0]["P2"] = (76, 28, "open")
+        self.assertEqual(second.unwritten_away("book", away, heads), [])
+
     # 8
     def test_a_write_lost_or_held_twice_is_named(self):
         acked = {"order": {"o1", "o2"}}
@@ -151,7 +332,8 @@ class TheClassAsksForItsArrangement(unittest.TestCase):
             isolate=mock.Mock(), crash=mock.Mock(), database_pod=lambda store, d: "db-0", pods=lambda component: [],
             write_ahead_position=lambda pod=None: 0, writers_restarts=lambda: ({}, 0.0), HA=run.HA,
             happens=lambda ready, seconds, every=2.0: bool(ready()), figure=lambda *a, **k: None,
-            driver_acked=lambda: {}, rollout=run.rollout, psql=lambda sql, **_: "")
+            driver_acked=lambda: {}, driver_file=lambda instance, path: "", rollout=run.rollout, psql=lambda sql, **_: "",
+            store_databases=lambda store: [(0, "db-0"), (1, "db-1")])
         for name, stand_in in over.items():
             setattr(at, name, stand_in)
         return at
@@ -171,12 +353,59 @@ class TheClassAsksForItsArrangement(unittest.TestCase):
 
     def test_no_promotion_fails_and_the_member_is_let_back(self):
         s, h = Checks(), self.harness()
-        work = {"victim": "db-0", "placed": PLACED, "feed": 1, "seats": {1: OLD}, "identity": BEFORE, "rows": {}}
+        work = {"victim": "db-0", "placed": PLACED, "feed": 1, "seats": {1: OLD}, "identity": BEFORE, "rows": {},
+                "unwritten_away": []}
         with mock.patch.object(second, "holds_work", lambda *_: (work, [])):
             second.lose(s, h, "book", ("P1", list))
         self.assertEqual([ok for ok, _ in s.said], [True, False])
         self.assertIn("a standby promoted", s.said[-1][1])
         self.assertEqual([call.args for call in h.isolate.call_args_list], [("db-0", "-I"), ("db-0", "-D")])
+
+    def beside(self, acked, refused, now=60.0):
+        """What `beside_the_gap` says of the lake's surviving item: the
+        kill at 10 s, the promotion at 20 s, the silence over at 30 s."""
+        s, asked = Checks(), []
+
+        def file(instance, path):
+            asked.append((instance, path))
+            return refused
+        with mock.patch.object(second.time, "time", lambda: now):
+            second.beside_the_gap(s, self.harness(driver_file=file), "x", (second.FLOOD_ITEM, lambda: acked),
+                                  5000, 10000, 20000, 30000)
+        self.assertEqual(asked, [("drive-flood", "/tmp/refused")])
+        return [ok for ok, _ in s.said]
+
+    def test_each_line_beside_the_gap_fails_a_broken_product_by_itself(self):
+        good = [22000, 32000, 42000, 52000]
+        late = "REFUSED pulse p 15000 100 retry_after=0 TimeoutError: "
+        self.assertEqual(self.beside(good, late), [True, True, True])
+        self.assertEqual(self.beside([], late), [False, True, True])
+        fenced = "REFUSED pulse p 50000 100 retry_after=1 status=UNAVAILABLE detail=fenced: x"
+        self.assertEqual(self.beside(good, fenced), [True, False, True])
+        final = "REFUSED pulse p 15000 100 retry_after=0 status=ABORTED detail=x"
+        self.assertEqual(self.beside(good, final), [True, True, False])
+
+    def test_the_gap_is_said_and_excuses_no_other_store(self):
+        for store, row, ok, notes in (("lake", "a row", True, 1), ("lake", "", False, 0), ("book", "a row", False, 0)):
+            s = Checks()
+            with mock.patch.object(second, "pause_gap", lambda row=row: row):
+                faults = second.pause_said(s, self.harness(), "x", store, ("i", lambda: [1000]), 0, 40000)
+            self.assertEqual((not faults, len(s.notes)), (ok, notes), store)
+
+    def test_the_class_excuses_the_pause_alone_and_asks_the_rest_of_the_lake(self):
+        source = open(second.__file__, encoding="utf-8").read()
+        lose = source[source.index("def lose("):source.index("def desk_in_the_first(")]
+        self.assertIn("faults = other_faults(", lose)
+        self.assertIn("faults += pause_said(s, h, what, store, item, began_ms, ended_ms)", lose)
+        self.assertRegex(lose, r'\n    if store == "lake":\n        beside_the_gap\(')
+        self.assertEqual(source.count("pause_as_registered("), 2, "asked by pause_said alone")
+
+    def test_the_pulse_keeps_every_write_not_acknowledged(self):
+        driver = open(os.path.join(os.path.dirname(run.__file__), "driver.py"), encoding="utf-8").read()
+        pulse = driver[driver.index("    async def pulse():"):driver.index("    streak = [0]")]
+        self.assertEqual(pulse.count('refused("pulse", key, began, '), 2)
+        flood = driver[driver.index("async def drive_flood("):driver.index("async def drive_standing(")]
+        self.assertNotIn("def refused(", flood, "the pulse's `refused` is the module's")
 
     def test_the_ha_run_asks_for_it_after_the_moves(self):
         source = open(run.__file__, encoding="utf-8").read()
@@ -189,16 +418,18 @@ class TheClassAsksForItsArrangement(unittest.TestCase):
         self.assertEqual([name for name in sorted(asked) if not hasattr(run, name)], [])
 
     def test_the_desks_account_is_moved_to_the_first_database_or_the_class_fails(self):
-        placed = "bor|P0|1|1|open\nbor|P1|0|0|open"
+        # P2 is group 1's, in the first database away from its home: never
+        # the desk's (run 51484592394 took it, the first by name then).
+        placed = "bor|P0|1|1|open\nbor|P2|1|0|open\nbor|P3|0|0|open"
 
         def reads(sql, pod=None):
             return placed if "ownership_assignment" in sql else {"db-1": "P0"}.get(pod, "")
-        for made, item in ((True, "P1"), (False, None)):
+        for made, item in ((True, "P3"), (False, None)):
             s, moved = Checks(), mock.Mock(return_value=made)
             h = self.harness(psql=reads, a_move=moved, DESK_ACCOUNT="ACC-DRIVE-DESK",
                              store_databases=lambda store: [(0, "db-0"), (1, "db-1")])
             self.assertEqual(second.desk_in_the_first(s, h, "dash"), item)
-            self.assertEqual(moved.call_args.args[2:], ("book", "account", "ACC-DRIVE-DESK", "P1", (1, 0)))
+            self.assertEqual(moved.call_args.args[2:], ("book", "account", "ACC-DRIVE-DESK", "P3", (1, 0)))
             self.assertEqual([ok for ok, _ in s.said], [] if made else [False])
 
     def test_the_cause_and_the_fields_are_the_stores(self):

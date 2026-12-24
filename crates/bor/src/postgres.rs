@@ -2594,7 +2594,8 @@ impl PostgresStore {
                 // Held while a move switches the partition (step 3d; section 6.8):
                 // its switch holds the lock, and a batch waits for it at most
                 // `moves.holdSeconds`, then is answered OVERLOADED with a
-                // retry-after.
+                // retry-after. The wait does not say who holds it: a rebuild
+                // and another batch take it too, so the words name no holder.
                 // The bound set in the same statement as the lock, so a batch takes
                 // no more round trips than it did.
                 // Never past the caller's deadline (section 6.8).
@@ -2607,7 +2608,7 @@ impl PostgresStore {
         .map_err(|failed| match failed.code() {
             Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE) => {
                 Unbatched::Whole(StoreError::Held(format!(
-                    "partition {partition} is switching to another writer group: ask again in a moment"
+                    "partition {partition}'s lock was held elsewhere for {hold_ms} ms: ask again in a moment"
                 )))
             }
             _ => whole(failed),

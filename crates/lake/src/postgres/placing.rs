@@ -146,6 +146,17 @@ impl PostgresStore {
         }
     }
 
+    /// Whether the ownership record's own answer places `partition` in this
+    /// database under this writer: in the take it holds, or as it placed the
+    /// dataset since.
+    pub fn recorded_here(&self, partition: &str) -> bool {
+        self.fence.placed_in(partition) == Some(self.database)
+            || matches!(
+                self.placed.lock().expect("placed poisoned").get(partition),
+                Some(Some(_))
+            )
+    }
+
     /// `dataset` placed again at its next write: its head was not made
     /// under the token it was placed under (M2 3.3 N1), which the record
     /// answers no more.
@@ -653,6 +664,19 @@ fn lakes(item: &str) -> Item {
         store: LAKE.into(),
         item: item.to_string(),
     }
+}
+
+/// Refused, to be asked again: `partition` is written in no database that
+/// answered, and `database`, which may hold it, did not.
+pub(crate) fn whereabouts_unread(
+    partition: &str,
+    database: u32,
+    failed: &StoreError,
+) -> StoreError {
+    StoreError::Unavailable(format!(
+        "where {partition} is written is not known: lake database {database}, which may hold it, \
+         could not be read ({failed}): ask again"
+    ))
 }
 
 /// Why `range`, a split's child open here that its writer's take did not

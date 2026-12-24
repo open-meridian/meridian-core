@@ -325,6 +325,7 @@ pub(crate) fn context_of(envelope: &Envelope, clock: &dyn Clock) -> Context {
         factor_taken: None,
         factor_row: Default::default(),
         factors_unavailable: false,
+        accepted_factors: Default::default(),
         clearing: None,
     }
 }
@@ -429,9 +430,9 @@ fn debt_says(record: &meridian_domain::v1::InstrumentRecord) -> Option<crate::de
 }
 
 /// Each instrument's record from the instrument store. A record the store
-/// does not hold is absent, and lacks everything; a store that does not
-/// answer in time is `unavailable`, and the command is refused to be tried
-/// again.
+/// does not hold says nothing, and lacks everything; a store that does not
+/// answer in time is `unavailable`, the instruments it was not asked for
+/// absent, and the command is refused to be tried again.
 pub(crate) fn references(bus: &Bus, instruments: &[String], now_ns: i64) -> References {
     let mut found = References::default();
     if instruments.is_empty() {
@@ -466,14 +467,18 @@ pub(crate) fn references(bus: &Bus, instruments: &[String], now_ns: i64) -> Refe
         }
         match ResolveInstrumentReply::decode(&payload[..]) {
             Ok(reply) => {
-                if let Some(record) = reply.instrument.filter(|_| reply.found) {
-                    if record.version > 0 {
-                        found.versions.insert(instrument.clone(), record.version);
+                // Asked and answered: a record the store does not hold says
+                // nothing, which is not "never read" ([`Context::multiplier`]).
+                let says = match reply.instrument.filter(|_| reply.found) {
+                    Some(record) => {
+                        if record.version > 0 {
+                            found.versions.insert(instrument.clone(), record.version);
+                        }
+                        record_says(&record)
                     }
-                    found
-                        .records
-                        .insert(instrument.clone(), record_says(&record));
-                }
+                    None => RecordSays::default(),
+                };
+                found.records.insert(instrument.clone(), says);
             }
             Err(_) => {
                 found.unavailable = true;
@@ -687,11 +692,8 @@ pub(crate) fn command_store(
     // refused it. Every other act records the head in force.
     ctx.control_sequence = match &ctx.control {
         crate::kill_gate::ControlRead::Read { sequence, .. } => *sequence,
-        _ => store
-            .heads()?
-            .get(crate::store::CONTROL_PARTITION)
-            .copied()
-            .unwrap_or(0),
+        // INTERIM(v32): database 0 silent, an act no pause covers, on an account of another database, is refused unavailable for the control sequence its entry records, until v32's B2 decides it on the sequence held in memory within its bound (M2 section 5 rule 5)
+        _ => store.control_head()?.unwrap_or(0),
     };
     // Its plugin shard and epoch, as its sidecar stamped it (step 3d,
     // checkpoint 5, item 32): checked in its batch's transaction.
@@ -827,11 +829,11 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
                 clock.now_ns(),
             );
             let mut ctx = context_of(&envelope, clock.as_ref());
-            let named: Vec<String> = request
-                .events
-                .iter()
-                .map(|event| event.instrument_id.clone())
-                .collect();
+            let mut named: Vec<String> = Vec::new();
+            for event in &request.events {
+                named.push(event.instrument_id.clone());
+                named.extend(event.deliveries.iter().map(|d| d.instrument_id.clone()));
+            }
             let found = references(&bus2, &named, ctx.received_at_ns);
             // Contract v29: cash a debt record's event derives -- a
             // maturity's, a paydown's -- is in its record's currency.

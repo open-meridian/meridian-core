@@ -91,9 +91,11 @@ pub struct Context {
     /// The instrument store's version of each instrument the command names,
     /// where it has one.
     pub reference_versions: BTreeMap<String, i64>,
-    /// What each instrument's record says, where the instrument store holds
-    /// one (W9.1, contract v10). Absent for a record the store does not hold,
-    /// which lacks everything.
+    /// What each instrument's record says, for each instrument this act's
+    /// reads asked the instrument store for and were answered (W9.1,
+    /// contract v10). A record the store does not hold says nothing
+    /// (`RecordSays::default()`), and lacks everything. An instrument
+    /// absent here was not read: never priced ([`Context::multiplier`]).
     pub records: BTreeMap<String, RecordSays>,
     /// The instrument store did not answer in time: the command cannot be
     /// checked, and is refused to be tried again (contract v10).
@@ -141,6 +143,9 @@ pub struct Context {
     /// The lake did not answer that read in time: the fill is refused to
     /// be tried again, never priced at a factor nobody read.
     pub factors_unavailable: bool,
+    /// For an accept, by execution: the same read for each pool's fill its
+    /// report took no factor for, its record or the lake not answering then.
+    pub accepted_factors: BTreeMap<String, (meridian_pb::v1::Decimal, crate::orders::FactorRow)>,
     /// Step 3d (section 6.3): the partition of each account a booking
     /// allocates to, as the service read it before the lock (empty where not
     /// placed yet); its legs then balance through each partition's clearing
@@ -193,32 +198,45 @@ pub struct DebtSays {
 }
 
 impl Context {
+    /// What `instrument`'s record says, for a price: refused, to be sent
+    /// again, where this act's reads never read it. "Not read" is never
+    /// "it states no multiplier": a fill placed on its order between the
+    /// handler's read and its lock, or matched under the lock to an order
+    /// of another ID, is not priced at one for a record nobody asked for
+    /// (M2 section 5 rule 8; DL 2026-12-23 22:59, ruling 2). A record the
+    /// store was asked for and does not hold is here, saying nothing.
+    pub(crate) fn said(&self, instrument: &str) -> Result<&RecordSays> {
+        self.records.get(instrument).ok_or_else(|| {
+            StoreError::refused(
+                RefusalReason::ReferenceUnavailable,
+                format!(
+                    "the record of {instrument}, which prices this, was not read before it was \
+                     decided; nothing was recorded, and the same command may be sent again"
+                ),
+            )
+        })
+    }
+
     /// The multiplier an instrument's fill is priced by (559): its series'
-    /// `ContractMultiplier` where its record carries one, else one.
-    pub fn multiplier(&self, instrument: &str) -> Exact {
-        self.records
-            .get(instrument)
-            .and_then(|r| r.multiplier)
-            .unwrap_or(Exact::ONE)
+    /// `ContractMultiplier` where its record carries one, else one. Refused
+    /// where its record was not read ([`Self::said`]).
+    pub fn multiplier(&self, instrument: &str) -> Result<Exact> {
+        Ok(self.said(instrument)?.multiplier.unwrap_or(Exact::ONE))
     }
 
     /// Whether the instrument is a debt record (contract v29).
-    pub fn is_debt(&self, instrument: &str) -> bool {
-        self.records
-            .get(instrument)
-            .is_some_and(|r| r.debt.is_some())
+    pub fn is_debt(&self, instrument: &str) -> Result<bool> {
+        Ok(self.said(instrument)?.debt.is_some())
     }
 
     /// Whether the instrument is a pool or a tranche, whose face is
     /// original face (contract v29, 680).
-    pub fn is_pooled(&self, instrument: &str) -> bool {
-        self.records.get(instrument).is_some_and(|r| {
-            matches!(
-                meridian_domain::v1::InstrumentType::try_from(r.instrument_type),
-                Ok(meridian_domain::v1::InstrumentType::MbsPool
-                    | meridian_domain::v1::InstrumentType::CmoTranche)
-            )
-        })
+    pub fn is_pooled(&self, instrument: &str) -> Result<bool> {
+        Ok(matches!(
+            meridian_domain::v1::InstrumentType::try_from(self.said(instrument)?.instrument_type),
+            Ok(meridian_domain::v1::InstrumentType::MbsPool
+                | meridian_domain::v1::InstrumentType::CmoTranche)
+        ))
     }
 
     /// The multiplier a fill's cash and cost are priced by: a series' (559);
@@ -229,17 +247,17 @@ impl Context {
         &self,
         instrument: &str,
         factor_used: Option<&meridian_pb::v1::Decimal>,
-    ) -> Exact {
-        if !self.is_debt(instrument) {
+    ) -> Result<Exact> {
+        if !self.is_debt(instrument)? {
             return self.multiplier(instrument);
         }
         let hundredth = Exact::new(1, 2).expect("0.01");
-        match factor_used.and_then(|f| Exact::from_wire(f).ok()) {
+        Ok(match factor_used.and_then(|f| Exact::from_wire(f).ok()) {
             Some(factor) => {
                 crate::orders::multiply("factor", hundredth, factor).unwrap_or(hundredth)
             }
             _ => hundredth,
-        }
+        })
     }
 }
 
@@ -343,6 +361,7 @@ impl Context {
     /// v10; the completion spec's Q7).
     pub(crate) fn references_answered(&self) -> Result<()> {
         if self.reference_unavailable {
+            // INTERIM(v32): this is asked before the command's key is looked up, so one recorded already and sent again while the instrument store is silent is told nothing was recorded, and answered its first reply once the store answers; until the key is looked up first
             return Err(StoreError::refused(
                 RefusalReason::ReferenceUnavailable,
                 "the instrument store did not answer in time, so the instruments this names \

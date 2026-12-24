@@ -29,6 +29,7 @@ mod look;
 mod moves;
 mod pinned;
 mod placing;
+pub(crate) use placing::whereabouts_unread;
 mod seed;
 pub(crate) use heads::at_look;
 pub use moves::{Head, RangeTip, Standing, SwitchTimes, Switched, Switching};
@@ -929,8 +930,9 @@ impl PostgresStore {
         // group that writes it, else its writer group's own (step 3d; a
         // range split by a group past the first, CI 43615034712), so a
         // group that does not write `control` is fenced by its own epoch,
-        // never by another group's.
-        if self.groups.mine() == 0 || self.leads_database {
+        // never by another group's: group 0 too, in a database another
+        // group leads (`look::own_row`).
+        if look::own_row(self.groups, self.database).is_none() || self.leads_database {
             epoch = self
                 .compared(
                     tx,
@@ -946,6 +948,7 @@ impl PostgresStore {
             let (now, own) = self.own_row_shared(tx)?;
             self.exactly(tx, &now, own)?;
         }
+        // INTERIM(v32): a writer group that does not lead this database stamps its entries with the epoch it finds on the control head, the leader's from before its raise once the database has lost the log's end, so one sequence can then name two entries under one epoch; what reads that log past database 0 goes by kind and body, never by sequence or epoch; ended by a sentence in M2 2.2 or 4.6, that a later database's control log promises no token
         let mut sequence: i64 = row.get(0);
         for (kind, body, at_ns) in entries {
             sequence += 1;
@@ -2696,7 +2699,7 @@ impl PostgresStore {
             }
         }
         if self.groups.several() {
-            self.refuse_not_ours(dataset, &states, &mut by_range, &mut answered);
+            self.refuse_not_ours(dataset, &states, &mut by_range, &mut answered)?;
         }
         for (partition, parts) in by_range {
             let (mut head, epoch) = self.head(tx, &partition)?;
@@ -2752,14 +2755,16 @@ impl PostgresStore {
     /// batch (step 3d; sections 6.7 and 6.8): held ones are tried again by
     /// the lake until the switch ends; another group's are handed to it.
     /// The member's view of each range's group is the one read here, under
-    /// the range's row.
+    /// the range's row. Everything asked of here is refused, with nothing
+    /// written, where another database that may hold a range further on does
+    /// not answer.
     fn refuse_not_ours(
         &self,
         dataset: &str,
         states: &BTreeMap<String, (Option<u32>, bool, u64, bool)>,
         by_range: &mut BTreeMap<String, Vec<(usize, Vec<Observation>)>>,
         answered: &mut [Result<Recorded>],
-    ) {
+    ) -> Result<()> {
         let mine = self.groups.mine();
         let mut refused: BTreeMap<usize, StoreError> = BTreeMap::new();
         for (partition, parts) in by_range.iter() {
@@ -2776,7 +2781,7 @@ impl PostgresStore {
                     // is only told.
                     self.groups.assign(partition, *named);
                     let group = self.named_owner(partition, *named);
-                    if group != mine || self.headed_elsewhere(partition, *here) {
+                    if group != mine || self.headed_elsewhere(partition, *here)? {
                         Some(StoreError::NotOwned {
                             partition: partition.clone(),
                             group,
@@ -2793,7 +2798,7 @@ impl PostgresStore {
                 // A range not begun yet: its dataset's first write.
                 None => {
                     let group = self.groups.owner_by(partition, dataset);
-                    (group != mine || self.headed_elsewhere(partition, 0)).then(|| {
+                    (group != mine || self.headed_elsewhere(partition, 0)?).then(|| {
                         StoreError::NotOwned {
                             partition: partition.clone(),
                             group,
@@ -2808,7 +2813,7 @@ impl PostgresStore {
             }
         }
         if refused.is_empty() {
-            return;
+            return Ok(());
         }
         for parts in by_range.values_mut() {
             parts.retain(|(at, _)| !refused.contains_key(at));
@@ -2817,6 +2822,7 @@ impl PostgresStore {
         for (at, failed) in refused {
             answered[at] = Err(failed);
         }
+        Ok(())
     }
 }
 
@@ -4356,7 +4362,7 @@ impl Store for PostgresStore {
                     .map(|partition| (partition.clone(), vec![(0, Vec::new())]))
                     .collect();
                 let mut answered = [Ok(Recorded::default())];
-                self.refuse_not_ours(dataset, &states, &mut parts, &mut answered);
+                self.refuse_not_ours(dataset, &states, &mut parts, &mut answered)?;
                 let [answered] = answered;
                 answered?;
             }
@@ -6095,8 +6101,12 @@ fn raise(
         // group or database, as read before this transaction (`placed_away`).
         .filter(|(dataset, _)| !away.contains_key(dataset))
         .collect();
-    let holds_control = groups.holds_control();
     let own_row = look::own_row(groups, here);
+    // The control head only where it is this group's own row. In a database
+    // another group leads it is that group's (`raise_here`): group 0's raise
+    // there neither compares its token with it nor writes over it (PR 257,
+    // run 51484592394).
+    let raises_control = own_row.is_none();
     let (generation, epoch): (i32, i64) = match by.token {
         // The record's token (M2 2.3, 4.1 step 2): what this raise reaches
         // -- the control head where it holds it, the group's ranges and its
@@ -6152,7 +6162,7 @@ fn raise(
                 .iter()
                 .filter(|(dataset, _)| !above.iter().any(|(item, _)| item == dataset))
                 .map(|(_, token)| *token)
-                .chain(holds_control.then_some(meridian_changes::captured::stored(
+                .chain(raises_control.then_some(meridian_changes::captured::stored(
                     control_generation,
                     control,
                 )))
@@ -6202,7 +6212,7 @@ fn raise(
         .iter()
         .filter(|dataset| by.above_the_seat(dataset).is_none())
         .collect();
-    if holds_control {
+    if raises_control {
         tx.execute(
             "UPDATE lake_change_head SET epoch = $1, generation = $2 WHERE partition = 'control'",
             &[&epoch, &generation],
@@ -6273,7 +6283,7 @@ fn raise(
     }
     let mut partitions = datasets;
     partitions.extend(begun);
-    if holds_control {
+    if raises_control {
         partitions.push(meridian_changes::CONTROL.to_string());
     }
     // Who raised it and why, in the same transaction (step 3b).
@@ -6738,16 +6748,19 @@ impl PostgresStore {
     /// this database, is to be written in another (the same-group fence):
     /// away from home, its home holds it at or past `here`; at home,
     /// another database holds it further on -- the database count was
-    /// raised and it is not moved home yet.
-    fn headed_elsewhere(&self, partition: &str, here: u64) -> bool {
+    /// raised and it is not moved home yet. Refused where another database
+    /// could not be asked and the ownership record has not said it is here:
+    /// one not read never settles where a range is written.
+    fn headed_elsewhere(&self, partition: &str, here: u64) -> Result<bool> {
         let mine = self.groups.mine();
         let Some(home) = self.home_of(mine) else {
-            return false;
+            return Ok(false);
         };
         if !std::ptr::eq(home.as_ref(), self) {
             let count = self.groups.count();
             let dataset = crate::range::dataset_of(partition);
-            return home.range_tip(partition).ok().flatten().is_some_and(|tip| {
+            // INTERIM(v32): a home that does not answer is read as holding no such range, so with several databases and no ownership record wired a write here could begin a second history of a range the home holds further on; a deployment's stores are always given the record, whose answer refuses it; ended by B2, where the record alone says where a range is
+            return Ok(home.range_tip(partition).ok().flatten().is_some_and(|tip| {
                 !tip.closed
                     && tip
                         .writer_group
@@ -6755,7 +6768,7 @@ impl PostgresStore {
                         .unwrap_or_else(|| meridian_changes::groups::owner(dataset, count))
                         == mine
                     && tip.head >= here
-            });
+            }));
         }
         if self
             .home_settled
@@ -6763,7 +6776,7 @@ impl PostgresStore {
             .expect("settled poisoned")
             .contains(partition)
         {
-            return false;
+            return Ok(false);
         }
         let count = self.groups.count();
         let dataset = crate::range::dataset_of(partition);
@@ -6772,29 +6785,32 @@ impl PostgresStore {
             if std::ptr::eq(other.as_ref(), self) {
                 continue;
             }
-            let ahead = other
-                .range_tip(partition)
-                .ok()
-                .flatten()
-                .is_some_and(|tip| {
-                    !tip.closed
-                        && !tip.let_go
-                        && tip
-                            .writer_group
-                            .filter(|named| *named < count)
-                            .unwrap_or_else(|| meridian_changes::groups::owner(dataset, count))
-                            == mine
-                        && tip.head > here
-                });
+            let tip = match other.range_tip(partition) {
+                Ok(tip) => tip,
+                // The ownership record's answer that it is here stands for
+                // that database's.
+                Err(_) if self.recorded_here(partition) => continue,
+                Err(failed) => return Err(whereabouts_unread(partition, other.database, &failed)),
+            };
+            let ahead = tip.is_some_and(|tip| {
+                !tip.closed
+                    && !tip.let_go
+                    && tip
+                        .writer_group
+                        .filter(|named| *named < count)
+                        .unwrap_or_else(|| meridian_changes::groups::owner(dataset, count))
+                        == mine
+                    && tip.head > here
+            });
             if ahead {
-                return true;
+                return Ok(true);
             }
         }
         self.home_settled
             .lock()
             .expect("settled poisoned")
             .insert(partition.to_string());
-        false
+        Ok(false)
     }
 
     /// The open ranges this database holds named writer group `group` (or

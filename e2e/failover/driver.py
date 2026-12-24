@@ -663,7 +663,17 @@ class Desking(ems.Role):
 VENUE = "VEN-01JE2EDR1VEDESK000000000"
 
 
+def read_failure(failed):
+    """A read's failure as a page's is kept: TIMEOUT, or its status."""
+    return failed.code().name if isinstance(failed, grpc.aio.AioRpcError) else "TIMEOUT"
+
+
 class Desk:
+    """Records an order and places it, one after another. A read of its
+    orders that fails is kept in /tmp/reads (`READ <unix ms> failed <TIMEOUT
+    or its status>`): the second database's class prints how many timed
+    out while a database was silent."""
+
     def __init__(self, plugin):
         self.stub = plugin._operations()
         self.person = Person(plugin.identity.instance_id, roles=("oms", "ems"))
@@ -674,8 +684,12 @@ class Desk:
         is placed."""
         numbered, cursor = {}, ""
         while True:
-            listed = await bounded(self.stub.ListOrders(ops.ListOrdersParams(
-                account_id=self.account, page_size=500, cursor=cursor)))
+            try:
+                listed = await bounded(self.stub.ListOrders(ops.ListOrdersParams(
+                    account_id=self.account, page_size=500, cursor=cursor)))
+            except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
+                kept("/tmp/reads", f"READ {int(time.time() * 1000)} failed {read_failure(failed)}")
+                raise
             placed = {p.order_id for p in listed.placements}
             for order in listed.orders:
                 if order.venue_order_id.isdigit():
@@ -863,7 +877,7 @@ async def drive_flood(plugin):
         heard["other"] += 1
         others[why] = others.get(why, 0) + 1
 
-    def refused(failed):
+    def flood_refused(failed):
         reason, retry = refusal_of(failed)
         if failed.code() == grpc.StatusCode.RESOURCE_EXHAUSTED and reason == OVERLOADED:
             heard["overloaded"] += 1
@@ -899,7 +913,7 @@ async def drive_flood(plugin):
             except asyncio.TimeoutError:
                 other("timeout")
             except grpc.aio.AioRpcError as failed:
-                refused(failed)
+                flood_refused(failed)
                 await asyncio.sleep(0.05)
 
     async def one_page(mode):
@@ -910,7 +924,7 @@ async def drive_flood(plugin):
             except asyncio.TimeoutError:
                 other("timeout")
             except grpc.aio.AioRpcError as failed:
-                refused(failed)
+                flood_refused(failed)
 
     async def said(mode):
         while flood_mode() == mode:
@@ -983,8 +997,9 @@ async def drive_flood(plugin):
 
     async def pulse():
         """A price recorded into its own dataset every half second, each
-        acknowledged one kept as `pulse`: what the second database's class
-        reads the lake's other database going on from."""
+        acknowledged one kept as `pulse`, each other as refused with its
+        retry-after: what the second database's class reads the lake's
+        other database going on from."""
         started = time.time_ns() // 1_000_000
         n = 0
         while flood_mode() == "pulse" and not stopped():
@@ -1000,12 +1015,16 @@ async def drive_flood(plugin):
                 kind=ops.PriceKind.PRICE_KIND_LAST,
                 price=ops.Money(amount=decimal(f"{100 + n % 50}.25"), instrument_id=USD),
                 basis=ops.PriceBasis.PRICE_BASIS_PER_UNIT)
+            began = time.time()
             try:
                 done = await bounded(stub.RecordPrices(ops.RecordPricesParams(prices=[price])))
                 if done.recorded + done.restated + done.unchanged == 1:
                     acked("pulse", key)
+                else:
+                    refused("pulse", key, began, "UNCOUNTED: answered counting none of its one row")
             except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
                 say(f"driver: flood: price {key} not acknowledged ({words(failed)})")
+                refused("pulse", key, began, f"retry_after={refusal_of(failed)[1]} {refusal_words(failed)}")
             await asyncio.sleep(0.5)
 
     streak = [0]

@@ -1,5 +1,6 @@
 # Interims (S4), generated from the INTERIM(vNN) markers by `tools/code_structure.py interims --write`. Roadmap version: v31b.
 # version	place	reason
+v32	crates/bor/src/decide.rs	this is asked before the command's key is looked up, so one recorded already and sent again while the instrument store is silent is told nothing was recorded, and answered its first reply once the store answers; until the key is looked up first
 v32	crates/bor/src/group_commit.rs	a command carries no deadline, so one waiting behind a slow or hung batch is decided and recorded after its caller has gone (the record-store spec's section 13, row 4), until v32 item 2 bounds the book's lane by it
 v32	crates/bor/src/order_decide.rs	a send intent is refused, as before it was named, until
 v32	crates/bor/src/order_decide.rs	contract 32's row 17 field is refused when set, never accepted and dropped, until its own build applies the quote currency's checks to a recorded order
@@ -9,9 +10,12 @@ v32	crates/bor/src/postgres.rs	every other database is asked for an account wher
 v32	crates/bor/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/bor/src/postgres.rs	no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
 v32	crates/bor/src/postgres/whole.rs	a book partition at its last move's close whose head is not marked whole, and that no other database holds whole, stays held though its accounts may all be there; ended by the mover comparing them with the record's, which answers one account at a time and not a partition's
+v32	crates/bor/src/service.rs	database 0 silent, an act no pause covers, on an account of another database, is refused unavailable for the control sequence its entry records, until v32's B2 decides it on the sequence held in memory within its bound (M2 section 5 rule 5)
 v32	crates/bor/src/service.rs	the firm's second pair of eyes reads off and no preparer is named, so the book's maker-is-not-checker rules (M8 8.2) refuse nothing, until v32 item 8 has the book verify the act assertion (`acting_for_assertion`) and take both from its claims
 v32	crates/bor/src/spread.rs	a stop-gap for a view of the owners read on a timer,
+v32	crates/bor/src/spread.rs	each database is asked, database 0 first, so an act naming an order, a placement, an execution or a booking and no account is refused unavailable while one asked before its own is silent, until rows PR 1b takes the first owner any database names and refuses only where none is named and one is silent
 v32	crates/bor/src/spread.rs	every database is asked, the first first, for an account where no record is wired -- compose adopts with none -- until rows PR 1b deletes this probe and the record alone answers (DL 2026-12-21, rows PR 1 scope)
+v32	crates/bor/src/spread.rs	the pass reads every database, and the control head in database 0, so while one is silent it fails and an order past its expiry stays working in the book, in a healthy database too, until rows PR 1b
 v32	crates/bor/src/writer.rs	a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
 v32	crates/bus/src/inbox.rs	gives the thread back the asker it held before an answer,
 v32	crates/bus/src/inbox.rs	run `answer` with the credential that asked known to it
@@ -60,6 +64,8 @@ v32	crates/domain/src/declaration.rs	an upload's egress_hosts are not read, so i
 v32	crates/lake/src/hot.rs	a deposed writer that none of M2 section 5 rule 5's signals has reached answers latest reads from its held copy, stamped with its old token, to callers whose `read_after` is not ahead of it, until a write, the feed, the Lease or a routed token tells it. It gets there idle at its database and cut off from the record and the Lease, or woken from a freeze and answering what was delivered to it before its first Lease or feed read (M2 6.3). Read-your-writes and monotonic reads hold; the bound is M2's open line 11, at v32.
 v32	crates/lake/src/hot/counts.rs	the read off the asker's path, with [`Count`] and [`Turn`], is deleted by M4 stage 2, whose catalogue keeps the counts bounded by keys and answers them.
 v32	crates/lake/src/memory.rs	the lost stream's test's, gone with the stream on the
+v32	crates/lake/src/postgres.rs	a home that does not answer is read as holding no such range, so with several databases and no ownership record wired a write here could begin a second history of a range the home holds further on; a deployment's stores are always given the record, whose answer refuses it; ended by B2, where the record alone says where a range is
+v32	crates/lake/src/postgres.rs	a writer group that does not lead this database stamps its entries with the epoch it finds on the control head, the leader's from before its raise once the database has lost the log's end, so one sequence can then name two entries under one epoch; what reads that log past database 0 goes by kind and body, never by sequence or epoch; ended by a sentence in M2 2.2 or 4.6, that a later database's control log promises no token
 v32	crates/lake/src/postgres.rs	gone when v32's ownership record says where a range is
 v32	crates/lake/src/postgres.rs	it can't tell a lowered count from a raised one
 v32	crates/lake/src/postgres.rs	the lake's scrub reads lake_row whole and does not complete past a size; status
@@ -73,9 +79,11 @@ v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 
 v32	crates/lake/src/service.rs	removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/service.rs	removed by contract 31's row 24; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/service.rs	sent by the instance's own credential -- the owner
+v32	crates/lake/src/service.rs	the answer to a write of a dataset split into ranges reads every database's heads, so while any does not answer a write recorded is refused, UNAVAILABLE and saying so, and again each time it is sent, recorded once, but the rows of a dataset served and not kept, in one batch with it, are served again; until it is ruled what such an answer names of a range whose database is silent, before rows PR 1b lands
 v32	crates/lake/src/service.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/spread.rs	a stop-gap for a view of the owners read on a timer;
 v32	crates/lake/src/spread.rs	closed-day re-checks and quality assessments go to the database of their dataset, not of the row's range, and a move copies neither, so a split child range moved to another database reads its rows with the old flag, until v32 item 2's stage 2 copies each to every database holding a range of its dataset, through `reconcile`
+v32	crates/lake/src/spread.rs	every database is asked where a range is written until it is settled, so while one does not answer a first look waits its statement's time, and a range neither the writer's take names here nor this writer placed is refused, UNAVAILABLE naming the database, a stream's batch holding it refused whole; a member that takes no seat waits so at each read by the look; ended by rows PR 1b, which asks the ownership record
 v32	crates/lake/src/spread.rs	gone with [`Self::follow_owners`], when v32's
 v32	crates/lake/src/tests/shards.rs	deleted with the reply-inbox check.
 v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path.
@@ -83,13 +91,14 @@ v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path
 v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/tests/write_ahead.rs	v32 takes the stream off the write path.
 v32	crates/lake/src/write_ahead.rs	
+v32	crates/lake/src/write_ahead.rs	a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent and the cluster check's pause of the lake green
 v32	crates/lake/src/write_ahead.rs	a write to a range this writer holds and does not serve is refused here each time it is taken, with every row written beside it to its dataset's other ranges, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
 v32	crates/lake/src/write_ahead.rs	gone with the stream on the write path.
-v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts come back short); v32 item 3 deletes the hand-off.
-v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts not in within the hold); v32 item 3 deletes the hand-off.
-v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 where a split write's parts come back short; v32 item 3 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts come back short); v32's A2 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 (a split write's parts not in within the hold); v32's A2 deletes the hand-off.
+v32	crates/lake/src/write_ahead.rs	removed by contract 31's row 24 where a split write's parts come back short; v32's A2 deletes the hand-off.
 v32	crates/lake/src/write_ahead.rs	the ha write rate is bounded by maxBytes / maxAge, 447 KB/s at the defaults, until v32.2 takes the stream off the lake's write path.
 v32	crates/lake/src/write_ahead.rs	v32 takes the stream off the write path, and the lake no
 v32	crates/lake/src/write_ahead.rs	v32 takes the stream off the write path.

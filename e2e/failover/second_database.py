@@ -19,6 +19,8 @@ for each. The reads are SQL built here, and `lost_each` makes them, with
 
 from __future__ import annotations
 
+import os
+import re
 import time
 
 # The cause a store records a take with that its database's new timeline
@@ -44,6 +46,15 @@ FLOOD_ITEM = "drive-flood:drive"
 # killed, at least, and how long they may take.
 WRITTEN_AT_LEAST = 5
 WRITTEN_WITHIN_S = 60
+# The lake's pause, the one assertion of the class not held yet: a write to
+# the surviving database waits for the silent one until A2. Expected only
+# while the register keeps the gap's row, which names it in these words
+# (tools/interims.tsv, generated from the marker in the file named).
+INTERIMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "interims.tsv")
+PAUSE_GAP = ("crates/lake/src/write_ahead.rs", "the cluster check's pause of the lake green")
+# In the words of every refusal of a writer whose token was passed
+# (crates/changes/src/lib.rs, FENCED).
+FENCED = "fenced"
 # What the seat's take leaves stands once the driver is acknowledged there;
 # asked again for this long, as each part of it is read on its own.
 STANDS_WITHIN_S = 30
@@ -55,6 +66,14 @@ def placed_sql():
     """Every item the ownership record holds: `store|item|group|database|state`."""
     return ("select store || '|' || item || '|' || writer_group || '|' || coalesce(database::text, '') || '|' || state "
             "from ownership_assignment order by store, item")
+
+
+def moved_in_sql(store, d):
+    """Each item of a store a move brought into its database `d`, with the
+    sequence its source closed at there (`closed_sequence`, migration 0045):
+    `sequence|item`."""
+    return ("select closed_sequence || '|' || item from ownership_assignment "
+            f"where store = '{STORES[store]['component']}' and database = {int(d)} and closed_sequence is not null")
 
 
 def seats_sql(store):
@@ -105,7 +124,19 @@ def heads_sql(store):
             f"coalesce(pg_last_wal_replay_lsn()::text, '') union all {heads}")
 
 
-def past_sql(log, cut):
+# The kinds of the lake's control log that name the item they are about, and
+# the field that does (proto/meridian/v1/lake.proto).
+CONTROL_NAMES = {"meridian.v1.PartitionSplit": 1, "meridian.v1.PartitionMoved": 2, "meridian.v1.DatasetGap": 2}
+
+
+def control_sql(after):
+    """A lake database's own control entries past sequence `after`:
+    `sequence|kind|its bytes in hex`."""
+    return (f"select sequence || '|' || kind || '|' || encode(body, 'hex') from lake_control_change "
+            f"where sequence > {int(after)} order by sequence")
+
+
+def past_sql(log, cut, aside=()):
     """What a change log (a row of run.py's CHANGE_LOGS) holds past `cut`,
     `{item: sequence}`, an item it does not name from its beginning:
     `the first sequence|its epoch|how many|every epoch, in order|item`.
@@ -113,12 +144,15 @@ def past_sql(log, cut):
     A takeover's own record in the lake's control log is left out: it is
     written in the raise's own transaction, before the raise sets that head
     (crates/lake/src/postgres/look.rs, raise_here), so it bears the epoch
-    before it."""
+    before it. `aside` is the sequences left out by name
+    (`stamped_aside`)."""
     _, table, partition, first, _, _ = log
     values = ", ".join("('" + item.replace("'", "''") + f"', {int(at)}::bigint)" for item, at in sorted(cut.items()))
     cuts = f"(values {values})" if values else "(select null::text, null::bigint where false)"
     own = (f" where not (kind = '{TOOK_OVER}' and exists (select 1 from lake_writer_took_over t "
            "where t.at_ns = committed_at_ns))" if table == "lake_control_change" else "")
+    if aside:
+        own += f"{' and' if own else ' where'} not ({first} in ({', '.join(str(int(at)) for at in sorted(aside))}))"
     return (f"with cut(p, at) as {cuts}, d as (select distinct {partition} as p, {first} as f, epoch from {table}{own}) "
             "select min(d.f) || '|' || (array_agg(d.epoch order by d.f, d.epoch))[1] || '|' || count(*) || '|' || "
             "string_agg(distinct lpad(d.epoch::text, 20, '0'), ',') || '|' || d.p "
@@ -220,6 +254,55 @@ def past_read(said):
     return past
 
 
+def moved_in_read(said):
+    """`moved_in_sql`'s lines: `{item: the sequence its source closed at}`."""
+    return {item: int(closed) for closed, item in (line.split("|", 1) for line in filter(None, said.splitlines()))}
+
+
+def text_in(record, number):
+    """A protobuf message's text field, by number: the first, or ''."""
+    at = 0
+
+    def varint():
+        nonlocal at
+        shift = value = 0
+        while True:
+            byte = record[at]
+            at += 1
+            value |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                return value
+            shift += 7
+    while at < len(record):
+        key = varint()
+        if key & 7 == 0:
+            varint()
+            continue
+        size = {1: 8, 5: 4}.get(key & 7) or varint()
+        if key == number << 3 | 2:
+            return record[at:at + size].decode()
+        at += size
+    return ""
+
+
+def stamped_aside(said, groups, leader):
+    """5: the control entries of a lake database another writer group leads
+    that are not its leader's (`control_sql`'s lines): `{sequence: its
+    name}`. Such a log is no item of the record's (M2 2.2): a group that
+    does not lead the database stamps its entries with the epoch it finds
+    on the log's head, the leader's from before its raise (the review of
+    PR 257, finding 6), and is fenced by its own row. Only an entry naming
+    an item the record gives another group than `leader` is one (`groups`,
+    `{item: group}`); of any other kind, or an item not known, it is judged."""
+    aside = {}
+    for line in filter(None, said.splitlines()):
+        sequence, kind, body = line.split("|")
+        item = text_in(bytes.fromhex(body), CONTROL_NAMES[kind]) if kind in CONTROL_NAMES else ""
+        if groups.get(item, leader) != leader:
+            aside[int(sequence)] = f"{kind.rsplit('.', 1)[-1]} of {item}, writer group {groups[item]}'s"
+    return aside
+
+
 def recorded_read(said):
     """`recorded_sql`'s lines: `[((generation, epoch), member, why)]`."""
     return [((int(generation), int(epoch)), member, why) for generation, epoch, member, why in
@@ -262,6 +345,54 @@ def moving_faults(placed):
     """1: every move has settled: no item's row is `moving`."""
     moving = [f"{store}'s {item}" for store, item, _, _, state in placed if state == "moving"]
     return [f"wanted no assignment row moving, read {named(moving)}"] if moving else []
+
+
+def home_of(group, databases):
+    """A writer group's home database of `databases` (crates/changes/src/databases.rs)."""
+    return group % max(databases, 1)
+
+
+def away_faults(store, placed, heads):
+    """1: no item of the store sits written away from its owner's home.
+    `heads` is each database's heads, `{d: heads_read's}`. One that does is
+    due to move home: a kill would find its move, and its copy, in the
+    database it reads (run 51484592394). One never written where the record
+    places it has nothing to move, and the desk's account is never put in it
+    (`desk_in_the_first`)."""
+    away = [f"{item} (writer group {group}'s, home {home_of(group, len(heads))}) in database {at}"
+            for of, item, group, at, _ in placed
+            if of == STORES[store]["component"] and item != "control" and at != home_of(group, len(heads))
+            and heads.get(at, {}).get(item, (0, 0, ""))[0] > 0]
+    return [f"wanted every written item of the {store} in its owner's home database, read {named(away)}"] if away else []
+
+
+def copies_past(cut, moved_in, there=()):
+    """5: where check 5 judges each item from. `cut` is the heads the
+    promoted standby held, `moved_in` each item a move brought into this
+    database, with the sequence its source closed at (`moved_in_read`),
+    `there` the items the record placed in it before the kill. Up to that
+    sequence the database holds the move's copy of what was committed
+    elsewhere, under the epochs it was committed at there: no commit on
+    this timeline. Its own commits begin past it. Only an item brought in
+    since the kill is excused so: one already `there` was moved in before
+    it, the row keeps its close for good, and it is judged from the cut
+    (`close_faults`)."""
+    since = {item: closed for item, closed in moved_in.items() if item not in there}
+    past = {item: (max(at, since.get(item, 0)), epoch, state) for item, (at, epoch, state) in cut.items()}
+    past.update({item: (closed, 0, "open") for item, closed in since.items() if item not in cut})
+    return past
+
+
+def close_faults(cut, moved_in, there):
+    """5: an item the record placed in the killed database before the kill
+    (`there`) whose move closed past the head the promoted standby held for
+    it (`cut`). The standby lost the end of the copy: the item is unserved
+    until it is copied again (M2 4.2 step 5), and anything committed for it
+    past the cut is a commit on the new timeline, judged by `commit_faults`."""
+    return [f"wanted {item}, in this database before the kill, held to its move's close, sequence {closed}, read "
+            f"the promoted standby's head at {cut.get(item, (0,))[0]}: the end of its copy is lost"
+            for item, closed in sorted(moved_in.items())
+            if item in there and closed > cut.get(item, (0,))[0]]
 
 
 def work_faults(store, placed, written, rows, seats, d=KILLED):
@@ -403,6 +534,106 @@ def pause_faults(item, times, began_ms, ended_ms, bound):
     return []
 
 
+def pause_gap(path=INTERIMS):
+    """The register's row for the lake's pause; none where it is gone, or
+    the register is not there to read."""
+    try:
+        with open(path, encoding="utf-8") as held:
+            rows = [line.rstrip("\n") for line in held if not line.startswith("#")]
+    except OSError:
+        return ""
+    place, words = PAUSE_GAP
+    return next((row for row in rows if row.split("\t")[1:2] == [place] and words in row), "")
+
+
+def pause_as_registered(store, faults, row, bound):
+    """7, the lake: its pause while the other database is silent is a known
+    gap for as long as its row stands, and strictly: a run that holds the
+    bound beside the row fails, so the row goes with the gap. With no row,
+    and for the book always, the pause is a fault as any other. Nothing
+    but `pause_faults`' answer is excused here."""
+    if store != "lake" or not row:
+        return faults
+    return [] if faults else [
+        f"wanted the lake's pause past {bound} s, as its row in tools/interims.tsv still says, read none: the gap is "
+        f"closed, or hidden; if closed, delete the row (its marker is in {PAUSE_GAP[0]}) and the pause is asserted"]
+
+
+def refusals_read(said):
+    """The driver's writes to the surviving item not acknowledged:
+    `[(began, refused, both unix ms, id, its words)]` (driver.py's
+    `refused`)."""
+    rows = []
+    for line in said.splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) >= 5 and parts[:2] == ["REFUSED", "pulse"] and parts[3].isdigit() and parts[4].isdigit():
+            rows.append((int(parts[3]) - int(parts[4]), int(parts[3]), parts[2], parts[5] if len(parts) > 5 else ""))
+    return rows
+
+
+def resumed_faults(item, times, promoted_ms, read_ms, bound):
+    """7, the lake, beside its gap: acknowledged again within `bound` of the
+    promotion, and on from there to when it was read."""
+    since = sorted(at for at in times if promoted_ms <= at <= read_ms)
+    if not since:
+        return [f"wanted the driver's writes to {item} acknowledged again within {bound} s of the promotion, read none "
+                f"in the {(read_ms - promoted_ms) / 1000:.0f} s since"]
+    first = (since[0] - promoted_ms) / 1000
+    if first > bound:
+        return [f"wanted the driver's writes to {item} acknowledged again within {bound} s of the promotion, read the "
+                f"first {first:.1f} s after it"]
+    return [f"{fault}, since the promotion" for fault in pause_faults(item, since, promoted_ms, read_ms, bound)]
+
+
+def fenced_faults(item, refusals, since_ms):
+    """7, the lake, beside its gap: no write to the surviving item refused
+    as fenced, at any time in the class: its database lost nothing."""
+    fenced = [key for _, at, key, words in refusals if at >= since_ms and FENCED in words]
+    return [f"wanted no write to {item} refused as fenced, read {len(fenced)}: {named(fenced)}"] if fenced else []
+
+
+def retryable(words):
+    """Whether a write's refusal says to send it again: no answer in its
+    time, UNAVAILABLE, or for load with a retry-after of its own. Read from
+    the head of its words alone, never from the detail it quotes."""
+    said = re.match(r"retry_after=(\d+) (?:status=(\w+)|(TimeoutError))\b", words)
+    if not said:
+        return False
+    after, status, unanswered = said.groups()
+    return bool(unanswered) or status in ("DEADLINE_EXCEEDED", "UNAVAILABLE") or (
+        status == "RESOURCE_EXHAUSTED" and int(after) > 0)
+
+
+def final_faults(item, refusals, began_ms, ended_ms):
+    """7, the lake, beside its gap: a write to the surviving item not
+    acknowledged in the silence timed out, or was refused to be sent again:
+    never a final refusal, of a write that may be recorded."""
+    final = [f"{key} ({words})" for began, at, key, words in refusals
+             if at >= began_ms and began <= ended_ms and not retryable(words)]
+    return [f"wanted every write to {item} not acknowledged in the silence timed out or refused to be sent again, read "
+            f"{len(final)} refused for good: {named(final, 3)}"] if final else []
+
+
+def timed_out(said, began_ms, ended_ms):
+    """How many of a reader's reads timed out, and how many failed
+    otherwise, between the two: `<what> <unix ms> failed <TIMEOUT or its
+    status>` (driver.py)."""
+    rows = [line.split() for line in said.splitlines()]
+    failed = [p[3] for p in rows if len(p) >= 4 and p[1].isdigit() and p[2] == "failed"
+              and began_ms <= int(p[1]) <= ended_ms]
+    late = sum(why in ("TIMEOUT", "DEADLINE_EXCEEDED") for why in failed)
+    return late, len(failed) - late
+
+
+def unwritten_away(store, placed, heads):
+    """The items of the store placed away from their owner's home and never
+    written there: not asserted (`away_faults`), so said by name."""
+    return [f"{item} (writer group {group}'s, home {home_of(group, len(heads))}) in database {at}"
+            for of, item, group, at, _ in placed
+            if of == STORES[store]["component"] and item != "control" and at != home_of(group, len(heads))
+            and heads.get(at, {}).get(item, (0, 0, ""))[0] == 0]
+
+
 def kept_faults(acked, each, counted_once):
     """8: every write acknowledged is in one of the store's databases, and
     in one alone. `acked` is `{kind: ids}`, `each` `{kind: [the ids each
@@ -473,14 +704,23 @@ def acked_of(h, store):
     return {(kind, key): at for kind in STORES[store]["kinds"] for key, at in every.get(kind, {}).items()}
 
 
-def changes_past(h, store, heads, pod):
+def changes_past(h, store, heads, pod, groups=None):
     """What each change log of a store's database holds past `heads`
-    (`heads_read`), and each log's own gaps and steps down there."""
+    (`heads_read`), and each log's own gaps and steps down there. `groups`,
+    for the killed database: each item's writer group, by which its control
+    log's entries of a group that does not lead it are set aside, each said
+    (`stamped_aside`)."""
     past, read = {}, {}
     for log in (log for log in h.CHANGE_LOGS if log[0] in STORES[store]["logs"]):
         control = log[0] == "lake control"
         cut = {item: at for item, (at, _, _) in heads.items() if (item == "control") == control or store == "book"}
-        past.update(past_read(h.psql(past_sql(log, cut), pod=pod)))
+        aside = {}
+        if control and groups is not None:
+            aside = stamped_aside(h.psql(control_sql(cut.get("control", 0)), pod=pod), groups, KILLED)
+            for sequence, name in sorted(aside.items()):
+                print(f"    set aside, its database led by another writer group: control sequence {sequence}, {name}",
+                      flush=True)
+        past.update(past_read(h.psql(past_sql(log, cut, aside), pod=pod)))
         name, table, partition, first, last, took = log
         held = h.HEADS[STORES[store]["component"]] if name == store else None
         gaps, back, _, _ = h.change_log_read(table, partition, first, last, took, held, pod)
@@ -500,9 +740,11 @@ def holds_work(h, store, since_ms):
     for key, item in written_read(h.psql(written_sql(store), pod=victim)).items():
         if key in acked:
             written[item] = written.get(item, 0) + 1
-    faults = moving_faults(placed) + work_faults(store, placed, written, rows, seats)
+    heads = {d: heads_read(h.psql(heads_sql(store), pod=pod))[1] for d, pod in h.store_databases(store)}
+    faults = moving_faults(placed) + away_faults(store, placed, heads)
+    faults += work_faults(store, placed, written, rows, seats)
     return {"victim": victim, "placed": placed, "feed": feed, "seats": seats, "identity": identity, "rows": rows,
-            "written": written}, faults
+            "written": written, "unwritten_away": unwritten_away(store, placed, heads)}, faults
 
 
 def killed(h, store, victim, others, served):
@@ -533,6 +775,39 @@ def killed(h, store, victim, others, served):
     return began_ms, found.get("pod", ""), found.get("at", 0), cuts
 
 
+def pause_said(s, h, what, store, item, began_ms, ended_ms):
+    """7: the surviving item's longest pause while the other database was
+    lost: its faults, the lake's as its register row has them. A gap seen
+    is said, never silent."""
+    name, times = item
+    bound, row = h.HA[STORES[store]["component"]], pause_gap()
+    faults = pause_faults(name, times(), began_ms, ended_ms, bound)
+    judged = pause_as_registered(store, faults, row, bound)
+    if faults and not judged:
+        s.note(f"{what} first database: a known gap until A2, not asserted: {said_by(faults)}")
+    return judged
+
+
+def beside_the_gap(s, h, what, item, since_ms, began_ms, promoted_ms, ended_ms):
+    """7, the lake: what holds while its pause is a known gap, read at the
+    class's end, each a check of its own."""
+    name, times = item
+    acked, refusals = times(), refusals_read(h.driver_file(name.split(":")[0], "/tmp/refused"))
+    read_ms = int(time.time() * 1000)
+    faults = resumed_faults(name, acked, promoted_ms, read_ms, h.HA["lake"])
+    s.check(not faults, f"{what} first database, not killed, acknowledges again once the other is back "
+            f"({said_by(faults)})")
+    faults = fenced_faults(name, refusals, since_ms)
+    s.check(not faults, f"{what} first database, not killed, is never written as by a fenced writer ({said_by(faults)})")
+    faults = final_faults(name, refusals, began_ms, ended_ms)
+    s.check(not faults, f"{what} first database, not killed, refuses no write for good ({said_by(faults)})")
+
+
+# Whose reads each store's loss is read from: the desk's of its own orders,
+# and the page's of the driver's price (driver.py).
+READERS = {"book": ("drive-desk", "/tmp/reads"), "lake": ("drive-data", "/tmp/page.log")}
+
+
 def lose(s, h, store, item):
     """A store's second database's primary lost under the driver's writes,
     and held to each of the ten. `item` is the driver's own item in the
@@ -552,6 +827,8 @@ def lose(s, h, store, item):
         return
     was = held["was"]
     s.check(True, f"{what} database holds the driver's work before it is killed")
+    print(f"    {what} items never written, away from their owner's home, not asserted: "
+          f"{named(was['unwritten_away'], len(was['unwritten_away']))}", flush=True)
     victim, groups = was["victim"], set(of_component(was["placed"], store, KILLED).values())
     members = [p["metadata"]["name"] for p in h.pods(component)]
     first = h.database_pod(store, OTHER)
@@ -564,6 +841,8 @@ def lose(s, h, store, item):
         return not served_faults(acked, written_read(h.psql(written_sql(store), pod=pod, quiet=True)), at_ms)
     began_ms, promoted, promoted_ms, cuts = killed(h, store, victim, [m for m in members if m != victim], served)
     ended_ms = int(time.time() * 1000)
+    late, other = timed_out(h.driver_file(*READERS[store]), began_ms, ended_ms)
+    print(f"    {what} reads while it was away: {late} timed out, {other} failed otherwise", flush=True)
     if not promoted:
         s.check(False, f"{what} database: a standby promoted (wanted one of {named(cuts)} out of recovery, read none)")
         return
@@ -593,14 +872,19 @@ def lose(s, h, store, item):
 
     # 5 and 7: each database's change log past what it held.
     cut = cuts[promoted].heads
-    past, logs = changes_past(h, store, cut or {}, promoted) if cut is not None else ({}, {})
-    faults = commit_faults(cut, past, of_component(was["placed"], store, KILLED), read["takes"], logs)
+    moved_in = moved_in_read(h.psql(moved_in_sql(store, KILLED)))
+    there = of_component(was["placed"], store, KILLED)
+    owners = {name: group for of, name, group, _, _ in was["placed"] if of == STORES[store]["component"]}
+    past, logs = (changes_past(h, store, copies_past(cut, moved_in, there), promoted, owners) if cut is not None
+                  else ({}, {}))
+    faults = commit_faults(cut, past, there, read["takes"], logs)
+    faults += close_faults(cut, moved_in, there) if cut is not None else []
     s.check(not faults, f"{what} database: nothing committed on the new timeline under the old token ({said_by(faults)})")
-    name, times = item
+    name = item[0]
     past, logs = changes_past(h, store, first_heads, first)
     _, now = heads_read(h.psql(heads_sql(store), pod=first))
     faults = other_faults(name, first_heads, past, now, of_component(was["placed"], store, OTHER), read["takes"], logs)
-    faults += pause_faults(name, times(), began_ms, ended_ms, h.HA[STORES[store]["component"]])
+    faults += pause_said(s, h, what, store, item, began_ms, ended_ms)
     s.check(not faults, f"{what} first database, not killed, goes on ({said_by(faults)})")
 
     # 10, the member back; 8, read once every database has its primary's
@@ -635,6 +919,8 @@ def lose(s, h, store, item):
     h.happens(kept, 60)
     faults = back.get("kept", ["wanted the stores' rows, read nothing"])
     s.check(not faults, f"{what} acknowledged writes each held once, in one database ({said_by(faults)})")
+    if store == "lake":
+        beside_the_gap(s, h, what, item, since_ms, began_ms, promoted_ms, ended_ms)
     h.none_restarted(s, f"the {store}'s lost", restarts_before, of="second database", under="its loss")
     h.figure(f"{what} primary lost", promoted_s=round((promoted_ms - began_ms) / 1000, 1),
              served_s=round((ended_ms - began_ms) / 1000, 1))
@@ -643,17 +929,21 @@ def lose(s, h, store, item):
 def desk_in_the_first(s, h, dash):
     """The desk's account, written by a loop of its own, in the book's first
     database, so the driver writes there while the second is lost: the item
-    it is in, None where it could not be placed there."""
+    it is in, None where it could not be placed there. An item whose owner's
+    home is that database: one away from home is due to move back, and its
+    owner's seat is the killed database's."""
+    databases = h.store_databases("book")
     where = {d: h.psql(f"select partition from book_account where account_id = '{h.DESK_ACCOUNT}'", pod=pod)
-             for d, pod in h.store_databases("book")}
-    mine = of_component(placed_read(h.psql(placed_sql())), "book", OTHER)
+             for d, pod in databases}
+    mine = {item: group for item, group in of_component(placed_read(h.psql(placed_sql())), "book", OTHER).items()
+            if home_of(group, len(databases)) == OTHER}
     if where.get(OTHER) in mine:
         return where[OTHER]
     target = next(iter(sorted(item for item in mine if item != "control")), None)
     if target and h.a_move(s, dash, "book", "account", h.DESK_ACCOUNT, target, (KILLED, OTHER)):
         return target
     s.check(False, f"second database: the desk's account in the book's first database (wanted a partition the record "
-            f"places there, read {named(mine)}; the account in {where})")
+            f"places there, its owner's home, read {named(mine)}; the account in {where})")
     return None
 
 

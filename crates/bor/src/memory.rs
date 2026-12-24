@@ -62,6 +62,10 @@ pub struct MemoryStore {
     unreadable: Mutex<Option<String>>,
 }
 
+/// The control partition's head, as [`MemoryStore::unreadable`] names it.
+#[cfg(test)]
+pub(crate) const CONTROL_HEAD: &str = "the control partition's head";
+
 /// Which acts a test's crash fails: by account and idempotency key.
 #[cfg(test)]
 pub(crate) type Crash = Box<dyn Fn(&str, &str) -> bool + Send>;
@@ -73,7 +77,8 @@ impl MemoryStore {
         *self.crash.lock().expect("unpoisoned") = crash;
     }
 
-    /// Fail every read of `key`'s book until it is lifted with `None`.
+    /// Fail every read of `key`'s book, or of the account a record of ID
+    /// `key` is in, until it is lifted with `None`.
     pub(crate) fn unreadable(&self, key: Option<&str>) {
         *self.unreadable.lock().expect("unpoisoned") = key.map(str::to_string);
     }
@@ -744,7 +749,22 @@ impl Store for MemoryStore {
         Ok(())
     }
 
+    /// As the trait has it, unless a test holds the head unreadable.
+    #[cfg(test)]
+    fn control_head(&self) -> Result<Option<u64>> {
+        if self.unreadable.lock().expect("unpoisoned").as_deref() == Some(CONTROL_HEAD) {
+            return Err(StoreError::Unavailable("the head did not answer".into()));
+        }
+        Ok(self.heads()?.get(crate::store::CONTROL_PARTITION).copied())
+    }
+
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
+        #[cfg(test)]
+        if self.unreadable.lock().expect("unpoisoned").as_deref() == Some(id) {
+            return Err(StoreError::Unavailable(format!(
+                "where {id} is did not answer"
+            )));
+        }
         let state = self.state();
         Ok(state
             .books

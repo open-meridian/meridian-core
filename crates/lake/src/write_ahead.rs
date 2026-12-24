@@ -277,7 +277,7 @@ pub struct Sent {
 /// sends it again -- a row is recorded once by its key, and a row some
 /// group did commit is found unchanged. Never a success: a row no group
 /// committed would be lost in silence.
-/// INTERIM(v32): removed by contract 31's row 24 where a split write's parts come back short; v32 item 3 deletes the hand-off.
+/// INTERIM(v32): removed by contract 31's row 24 where a split write's parts come back short; v32's A2 deletes the hand-off.
 /// A short count with no hand-off is the scale-out spec's 6.7, "an answer
 /// accounts for every row", not row 24's.
 pub fn unaccounted(counted: u32, sent: u32) -> String {
@@ -1058,7 +1058,7 @@ async fn settle_one(
                     sent = wait.sent.kept,
                     "a write of the stream is refused: its answer does not account for every row it sent"
                 );
-                // INTERIM(v32): removed by contract 31's row 24 (a split write's parts come back short); v32 item 3 deletes the hand-off.
+                // INTERIM(v32): removed by contract 31's row 24 (a split write's parts come back short); v32's A2 deletes the hand-off.
                 return Err(unaccounted(counted, wait.sent.kept));
             }
             let again = lake.answer_again(payload, own, others, &wait.dataset)?;
@@ -1084,7 +1084,7 @@ async fn settle_one(
         })
         .map(|again| ("meridian.v1.RecordObservationsReply".to_string(), again))
     } else {
-        // INTERIM(v32): removed by contract 31's row 24 (a split write's parts not in within the hold); v32 item 3 deletes the hand-off.
+        // INTERIM(v32): removed by contract 31's row 24 (a split write's parts not in within the hold); v32's A2 deletes the hand-off.
         Err(meridian_bus::refusal_retrying(
             meridian_pb::v1::RefusalReason::Overloaded as i32,
             meridian_changes::moves::HELD_RETRY_SECONDS,
@@ -1686,6 +1686,7 @@ async fn written_until_gone(
             // Kept to be tried again one write at a time (step 3d, group
             // commit; section 6.5): a batch is at most 512 KiB.
             let each = (batch.len() > 1).then(|| batch.clone());
+            // INTERIM(v32): a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent and the cluster check's pause of the lake green
             // Where a move's switch holds it past its bound, each write
             // this group answers is refused for it (review c5r M2).
             let held = writer.held_refusals(&batch);

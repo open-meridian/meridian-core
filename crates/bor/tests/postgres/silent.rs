@@ -1,0 +1,691 @@
+//! One of the book's databases silent, as an isolated primary is: its
+//! sessions accepted and never answered, never refused (M2 6.2, E3; PR 257,
+//! run 51484592394). What the record names in the others is served.
+
+use super::*;
+use meridian_bor::order_service::{
+    CREATE_PLACEMENT, PROPOSE_ORDER, RELEASE_ORDER, REPORT_EXECUTION,
+};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+/// A listener that carries each session on to a database until it
+/// [`Silence::falls`]: from then on every session, open or new, is held
+/// and never answered or closed.
+struct Silence {
+    port: u16,
+    fallen: Arc<AtomicBool>,
+    /// Set by [`Silence::breaks`]: every session closed, and none taken.
+    broken: Arc<AtomicBool>,
+}
+
+impl Silence {
+    /// Before the database `url` reaches.
+    fn before(url: &str) -> Silence {
+        let config: postgres::Config = url.parse().expect("a postgres url");
+        let host = match &config.get_hosts()[0] {
+            postgres::config::Host::Tcp(host) => host.clone(),
+            #[cfg(unix)]
+            other => panic!("the test database is not on TCP: {other:?}"),
+        };
+        let upstream = format!("{host}:{}", config.get_ports()[0]);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().unwrap().port();
+        let fallen = Arc::new(AtomicBool::new(false));
+        let silent = Arc::clone(&fallen);
+        let broken = Arc::new(AtomicBool::new(false));
+        let closed = Arc::clone(&broken);
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                if closed.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let silent = Arc::clone(&silent);
+                let closed = Arc::clone(&closed);
+                let upstream = upstream.clone();
+                std::thread::spawn(move || {
+                    if !silent.load(Ordering::SeqCst) {
+                        if let Ok(server) = TcpStream::connect(&upstream) {
+                            let back = (server.try_clone().unwrap(), client.try_clone().unwrap());
+                            let (silent_back, closed_back) =
+                                (Arc::clone(&silent), Arc::clone(&closed));
+                            std::thread::spawn(move || {
+                                carry(back.0, back.1, &silent_back, &closed_back)
+                            });
+                            carry(client, server, &silent, &closed);
+                            return;
+                        }
+                    }
+                    // Held open, never answered.
+                    loop {
+                        std::thread::park();
+                        let _ = &client;
+                    }
+                });
+            }
+        });
+        Silence {
+            port,
+            fallen,
+            broken,
+        }
+    }
+
+    /// `url`, reached through this listener.
+    fn through(&self, url: &str) -> String {
+        let config: postgres::Config = url.parse().expect("a postgres url");
+        let at = format!(":{}/", config.get_ports()[0]);
+        assert_eq!(url.matches(&at).count(), 1, "{url}");
+        url.replace(&at, &format!(":{}/", self.port))
+    }
+
+    fn falls(&self) {
+        self.fallen.store(true, Ordering::SeqCst);
+    }
+
+    /// The database gone, as one whose sessions the network ended is (the
+    /// cluster's `tcp_user_timeout`): each session closed, none taken, so
+    /// a read of it fails where a silent one waits.
+    fn breaks(&self) {
+        self.broken.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What a fixture made, dropped as its test's body ends: its stores are
+/// never dropped, their sessions never answering, so the last clone of
+/// each database's and the record's `Scratch` never is, and the run left
+/// them behind (PO 65; `check-store-leftovers`).
+struct Swept(Vec<Scratch>);
+
+impl Swept {
+    fn after(h: &TwoDatabases) -> Swept {
+        Swept(h.urls.iter().chain([&h.record]).cloned().collect())
+    }
+}
+
+impl Drop for Swept {
+    fn drop(&mut self) {
+        for made in &self.0 {
+            made.drop_now();
+        }
+    }
+}
+
+/// Bytes carried from one end to the other until `silent`: then neither
+/// read nor closed. Until `broken`: then closed.
+fn carry(mut from: TcpStream, mut to: TcpStream, silent: &AtomicBool, broken: &AtomicBool) {
+    from.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
+    let mut bytes = [0u8; 16 * 1024];
+    loop {
+        if broken.load(Ordering::SeqCst) {
+            let _ = from.shutdown(std::net::Shutdown::Both);
+            let _ = to.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        if silent.load(Ordering::SeqCst) {
+            loop {
+                std::thread::park();
+                let _ = (&from, &to);
+            }
+        }
+        match from.read(&mut bytes) {
+            Ok(0) => break,
+            Ok(read) => {
+                if silent.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if to.write_all(&bytes[..read]).is_err() {
+                    break;
+                }
+            }
+            Err(timed)
+                if matches!(
+                    timed.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Write);
+}
+
+/// The bound PR 1a's cluster proof holds a surviving database's item to.
+const SERVED_WITHIN: Duration = Duration::from_secs(10);
+
+/// PR 257, failure 2: group 1 holds one partition in database 0, where the
+/// record places it, and one at home in database 1. Database 1 falls
+/// silent. An act on the database-0 partition is answered within the bound,
+/// through its owner's member and through the other group's (M2 6.2: only
+/// items the record names there are affected; items in other databases are
+/// served). Before, every act read every database's heads for the control
+/// partition's, database 0's, and waited for the silent one.
+///
+/// A read naming the account is not held to it here: it asks the heads of
+/// its partition's owner's home and of every other database first
+/// (`Spread::follow_owner`, an interim), and waits for the silent one.
+#[test]
+fn an_item_in_the_first_database_is_served_while_its_owners_home_is_silent() {
+    // A runtime of the test's own, left without waiting: its members hold
+    // sessions that never answer, which a runtime's drop would wait for.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let served = runtime.block_on(served_beside_a_silent_database());
+    runtime.shutdown_background();
+    if let Err(late) = served {
+        panic!("{late}");
+    }
+}
+
+async fn served_beside_a_silent_database() -> Result<(), String> {
+    let (away, home) = (partition_of(1, 0), partition_of(1, 1));
+    assert_ne!(away, home);
+    let silence = Arc::new(Silence::before(&url()));
+    // Never dropped: each store's pool would wait for its silent sessions.
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!((h.one.1.of(&away), h.one.1.of(&home)), (0, 1));
+    let served = accounts_in("ACC-SILENT-A", &away, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    let lost = accounts_in("ACC-SILENT-H", &home, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    for account in [&served, &lost] {
+        write_within(&h.one.0, account, "before", SERVED_WITHIN)
+            .await
+            .unwrap();
+    }
+    silence.falls();
+    // What is lost is asked for first, as the run's other acts were.
+    let asked = {
+        let (bus, lost) = (Arc::clone(&h.one.0), lost.clone());
+        tokio::spawn(async move { write_within(&bus, &lost, "lost", SERVED_WITHIN).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut late = Vec::new();
+    for (who, member) in [("its owner's", &h.one), ("the other group's", &h.zero)] {
+        let began = Instant::now();
+        let written = tokio::time::timeout(
+            SERVED_WITHIN * 2,
+            write_within(&member.0, &served, "database 1 silent", SERVED_WITHIN),
+        )
+        .await;
+        let took = began.elapsed();
+        if !matches!(written, Ok(Ok(()))) || took >= SERVED_WITHIN {
+            late.push(format!(
+                "an act through {who} member took {took:?}: {written:?}"
+            ));
+        }
+    }
+    asked.abort();
+    if late.is_empty() {
+        Ok(())
+    } else {
+        Err(late.join("; "))
+    }
+}
+
+/// A listed call of multiplier 100, as the members' instrument store
+/// answers it; every other record stays an equity.
+const CALL: &str = "INS-SILENT-CALL";
+
+fn resolving_the_call(bus: &Bus) {
+    bus.serve(RESOLVE_INSTRUMENT, |envelope| {
+        let asked = ResolveInstrumentRequest::decode(&envelope.payload[..]).unwrap();
+        let call = asked.instrument_id == CALL;
+        Ok((
+            "meridian.v1.ResolveInstrumentReply".into(),
+            ResolveInstrumentReply {
+                found: true,
+                instrument: Some(InstrumentRecord {
+                    instrument_id: asked.instrument_id,
+                    asset_class: if call {
+                        AssetClass::Derivative as i32
+                    } else {
+                        AssetClass::Equity as i32
+                    },
+                    instrument_type: if call {
+                        InstrumentType::ListedOption as i32
+                    } else {
+                        0
+                    },
+                    listed_option: call.then(|| ListedOption {
+                        contract_multiplier: d("100"),
+                        ..Default::default()
+                    }),
+                    currency: "USD".into(),
+                    version: 1,
+                    ..Default::default()
+                }),
+            }
+            .encode_to_vec(),
+        ))
+    });
+}
+
+/// An order-path message through `bus`, its caller waiting `within`.
+async fn order_within<M: Message, R: Message + Default>(
+    bus: &Bus,
+    topic: &str,
+    message: &M,
+    person: Option<&str>,
+    within: Duration,
+) -> Result<R, String> {
+    let payload_type = format!(
+        "meridian.v1.{}",
+        std::any::type_name::<M>().rsplit("::").next().unwrap()
+    );
+    let stamp = Stamp {
+        acting_for_subject: person.unwrap_or_default().to_string(),
+        connectivity_allowed: true,
+        ..Default::default()
+    };
+    bus.call_stamped(
+        topic,
+        &payload_type,
+        message.encode_to_vec(),
+        None,
+        Some(within),
+        &stamp,
+    )
+    .await
+    .map(|(_, reply)| R::decode(&reply[..]).unwrap())
+    .map_err(|failed| failed.to_string())
+}
+
+/// One call proposed and released in `account` through `bus`.
+async fn call_released(bus: &Bus, account: &str, within: Duration) -> Result<Order, String> {
+    let order = call_proposed(bus, account, within).await?;
+    call_let_go(bus, &order, within).await
+}
+
+/// One call proposed in `account` through `bus`.
+async fn call_proposed(bus: &Bus, account: &str, within: Duration) -> Result<Order, String> {
+    let proposed: OrderReply = order_within(
+        bus,
+        PROPOSE_ORDER,
+        &ProposeOrderRequest {
+            account_id: account.to_string(),
+            instrument_id: CALL.into(),
+            sleeve: "core".into(),
+            side: Side::Buy as i32,
+            quantity: d("1"),
+            order_type: OrderType::Limit as i32,
+            limit_price: usd("2.50"),
+            time_in_force: TimeInForce::Day as i32,
+            position_effect: PositionEffect::Open as i32,
+            idempotency_key: unique("propose"),
+            ..Default::default()
+        },
+        Some(PERSON),
+        within,
+    )
+    .await?;
+    Ok(proposed.order.unwrap())
+}
+
+/// `order` released through `bus`.
+async fn call_let_go(bus: &Bus, order: &Order, within: Duration) -> Result<Order, String> {
+    let released: OrderReply = order_within(
+        bus,
+        RELEASE_ORDER,
+        &ReleaseOrderRequest {
+            order_id: order.order_id.clone(),
+            idempotency_key: String::new(),
+        },
+        Some(PERSON),
+        within,
+    )
+    .await?;
+    Ok(released.order.unwrap())
+}
+
+async fn call_placed(bus: &Bus, order: &Order, within: Duration) -> Result<Placement, String> {
+    let placed: PlacementReply = order_within(
+        bus,
+        CREATE_PLACEMENT,
+        &CreatePlacementRequest {
+            order_id: order.order_id.clone(),
+            connectivity_instance_id: bus.instance_id().to_string(),
+            quantity: d("1"),
+            ..Default::default()
+        },
+        Some(PERSON),
+        within,
+    )
+    .await?;
+    Ok(placed.placement.unwrap())
+}
+
+/// The review of PR 257, findings 1 and 3: the same arrangement, with an
+/// order for a call of multiplier 100 in the partition away from its
+/// owner's home, and database 1 gone ([`Silence::breaks`]: a read of it
+/// fails, as in the cluster, where a silent one waits). A venue's fill
+/// naming its placement and no instrument is never booked at a multiplier
+/// of one because the book read before the lock was not answered: it is
+/// refused to be sent again, UNAVAILABLE. (Booked at 100 would hold the
+/// property too; the read before the lock asks the owner's home first --
+/// `Spread::follow_owner`, an interim -- so today it is refused.)
+#[test]
+fn a_fill_in_the_first_database_is_never_priced_unread_while_its_owners_home_is_silent() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let held = runtime.block_on(priced_beside_a_silent_database());
+    runtime.shutdown_background();
+    if let Err(fault) = held {
+        panic!("{fault}");
+    }
+}
+
+async fn priced_beside_a_silent_database() -> Result<(), String> {
+    let (away, home) = (partition_of(1, 0), partition_of(1, 1));
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!((h.one.1.of(&away), h.one.1.of(&home)), (0, 1));
+    resolving_the_call(&h.one.0);
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let served = accounts_in("ACC-SILENT-F", &away, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    write_within(&h.one.0, &served, "before", SERVED_WITHIN).await?;
+    let order = call_released(&h.one.0, &served, SERVED_WITHIN).await?;
+    let placement = call_placed(&h.one.0, &order, SERVED_WITHIN).await?;
+    silence.breaks();
+    let mut faults = Vec::new();
+    // The fill: refused to be sent again, or booked at its multiplier.
+    let filled: Result<FactReply, String> = order_within(
+        &h.one.0,
+        REPORT_EXECUTION,
+        &ReportExecutionRequest {
+            placement_id: placement.placement_id.clone(),
+            account_id: served.clone(),
+            venue_execution_id: unique("fill"),
+            kind: ExecutionKind::VenueReported as i32,
+            quantity: d("1"),
+            price: usd("2.50"),
+            trade_date: "2026-10-13".into(),
+            settlement_date: "2026-10-14".into(),
+            ..Default::default()
+        },
+        None,
+        Duration::from_secs(120),
+    )
+    .await;
+    match filled {
+        Err(refused) if refused.contains("unavailable") => {}
+        Err(other) => faults.push(format!("the fill was not refused UNAVAILABLE: {other}")),
+        Ok(reply) => {
+            let gross = blocking(|| h.zero.1.database(0).journal(&served))
+                .map(|entries| format!("{:?}", entries.last().map(|entry| &entry.body.lines)))
+                .unwrap_or_else(|failed| failed.to_string());
+            // 250.00 on the wire, never 2.50.
+            if !gross.contains("low: 25000,") {
+                faults.push(format!(
+                    "the fill was booked with its record unread: execution {:?}, lines {gross}",
+                    reply.execution.map(|e| e.execution_id)
+                ));
+            }
+        }
+    }
+    if faults.is_empty() {
+        Ok(())
+    } else {
+        Err(faults.join("; "))
+    }
+}
+
+/// PR 257, the gated acts: a proposal reads the escape hatch's setting, a
+/// placement the agent-orders setting and the kill gate, each from the
+/// control partition's book before its lock. The control partition is
+/// database 0's (M2 2.2), so that read asks database 0 and no other: with
+/// database 1 silent, a proposal, its release and its placement are
+/// answered within the bound in the partition away from its owner's home
+/// and in one at home in database 0. Before, the read looked for
+/// `~control`'s row in every database wherever database 0 held none, and
+/// every such act in the book waited for the silent one.
+#[test]
+fn a_gated_act_in_the_first_database_is_answered_while_another_is_silent() {
+    gated(Silence::falls);
+}
+
+/// The same with database 1 gone ([`Silence::breaks`]), where the read
+/// that waited was refused instead, and every such act with it.
+#[test]
+fn a_gated_act_in_the_first_database_is_answered_while_another_is_gone() {
+    gated(Silence::breaks);
+}
+
+fn gated(lost: fn(&Silence)) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let answered = runtime.block_on(gated_beside_a_lost_database(lost));
+    runtime.shutdown_background();
+    if let Err(late) = answered {
+        panic!("{late}");
+    }
+}
+
+async fn gated_beside_a_lost_database(lost: fn(&Silence)) -> Result<(), String> {
+    let (away, at_home) = (partition_of(1, 0), partition_of(0, 0));
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!((h.one.1.of(&away), h.zero.1.of(&at_home)), (0, 0));
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let mut acted = Vec::new();
+    for (which, member, partition) in [
+        ("away from its owner's home", &h.one, &away),
+        ("at home in database 0", &h.zero, &at_home),
+    ] {
+        resolving_the_call(&member.0);
+        let account = accounts_in("ACC-SILENT-G", partition, 1, &member.0, member.1.as_ref())
+            .await
+            .remove(0);
+        write_within(&member.0, &account, "before", SERVED_WITHIN).await?;
+        acted.push((which, member, account));
+    }
+    lost(&silence);
+    let mut late = Vec::new();
+    for (which, member, account) in &acted {
+        let mut order = None;
+        for act in ["proposal", "release", "placement"] {
+            let began = Instant::now();
+            let answered = match (act, &order) {
+                ("proposal", _) => call_proposed(&member.0, account, SERVED_WITHIN)
+                    .await
+                    .map(|proposed| order = Some(proposed)),
+                ("release", Some(proposed)) => call_let_go(&member.0, proposed, SERVED_WITHIN)
+                    .await
+                    .map(|released| order = Some(released)),
+                (_, Some(released)) => call_placed(&member.0, released, SERVED_WITHIN)
+                    .await
+                    .map(|_| ()),
+                (_, None) => Err("its order was never proposed".into()),
+            };
+            let took = began.elapsed();
+            if answered.is_err() || took >= SERVED_WITHIN {
+                late.push(format!(
+                    "a {act} in the partition {which} took {took:?}: {answered:?}"
+                ));
+            }
+        }
+    }
+    if late.is_empty() {
+        Ok(())
+    } else {
+        Err(late.join("; "))
+    }
+}
+
+/// PR 257, the `read_after` wait (DL 2026-12-23 22:20, point 2): a read
+/// carrying the `read_after` of an item written at home in database 0 is
+/// held to that item's head, which is database 0's to answer. With
+/// database 1 silent it should be held within the bound, through the
+/// member of the other group, which did not commit the write and so looks
+/// the head up. Today the look reads every database's heads
+/// (`Spread::heads`), the silent one's too, and the read waits: a member
+/// holds no placement of another group's item in memory to narrow it by.
+/// Red, kept ignored until PR 1b's item 2.
+#[test]
+#[ignore = "not built yet: a read's read_after held by the head of the database the record places its partition in, not every database's (PR 1b item 2)"]
+fn a_read_after_an_item_in_the_first_database_is_held_while_another_is_silent() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let held = runtime.block_on(read_after_beside_a_silent_database());
+    runtime.shutdown_background();
+    if let Err(late) = held {
+        panic!("{late}");
+    }
+}
+
+async fn read_after_beside_a_silent_database() -> Result<(), String> {
+    let (away, at_home) = (partition_of(1, 0), partition_of(0, 0));
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!((h.one.1.of(&away), h.zero.1.of(&at_home)), (0, 0));
+    let account = accounts_in("ACC-SILENT-R", &at_home, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    write_within(&h.zero.0, &account, "before", SERVED_WITHIN).await?;
+    let head =
+        blocking(|| h.zero.1.database(0).heads()).map_err(|failed| failed.to_string())?[&at_home];
+    let asked = meridian_bor::store::watermark_of(&[(at_home.clone(), head)].into());
+    silence.falls();
+    let began = Instant::now();
+    let bus = Arc::clone(&h.one.0);
+    let held = tokio::time::timeout(
+        SERVED_WITHIN * 2,
+        tokio::task::spawn_blocking(move || {
+            meridian_bus::read_after::begin_read();
+            bus.reads_after()
+                .answer(LIST_POSITIONS, &asked, || Ok::<(), String>(()))
+                .map(|_| ())
+        }),
+    )
+    .await;
+    let took = began.elapsed();
+    if !matches!(held, Ok(Ok(Ok(())))) || took >= SERVED_WITHIN {
+        return Err(format!(
+            "a read after {at_home}'s head {head}, database 0's, took {took:?}: {held:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// PR 257, the reads (DL 2026-12-23 22:20, point 1; 22:23, point 2): the
+/// arrangement of the first test, and a read naming the account whose
+/// partition the record places in database 0, by its owner's member and by
+/// the other group's, each answered within the bound while database 1 is
+/// silent. Today a read naming an account asks its partition's head in its
+/// owner's home and in every other database first (`Spread::follow_owner`,
+/// an interim), and waits for the silent one; the acts that read an
+/// account's book before their lock wait with it. Refused late, never
+/// answered empty. Red, kept ignored until PR 1b's item 2.
+#[test]
+#[ignore = "not built yet: reads, and the acts that read the book, naming an account in a healthy database answered while another is silent (PR 1b item 2)"]
+fn a_read_naming_an_account_in_the_first_database_is_answered_while_its_owners_home_is_silent() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let read = runtime.block_on(read_beside_a_silent_database());
+    runtime.shutdown_background();
+    if let Err(late) = read {
+        panic!("{late}");
+    }
+}
+
+async fn read_beside_a_silent_database() -> Result<(), String> {
+    let (away, home) = (partition_of(1, 0), partition_of(1, 1));
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!((h.one.1.of(&away), h.one.1.of(&home)), (0, 1));
+    let served = accounts_in("ACC-SILENT-Q", &away, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    write_within(&h.one.0, &served, "before", SERVED_WITHIN).await?;
+    silence.falls();
+    let mut late = Vec::new();
+    for (who, member) in [("its owner's", &h.one), ("the other group's", &h.zero)] {
+        let began = Instant::now();
+        let (spread, account) = (Arc::clone(&member.1), served.clone());
+        let read = tokio::time::timeout(
+            SERVED_WITHIN * 2,
+            tokio::task::spawn_blocking(move || spread.journal(&account).map(|j| j.len())),
+        )
+        .await;
+        let took = began.elapsed();
+        if !matches!(&read, Ok(Ok(Ok(entries))) if *entries > 0) || took >= SERVED_WITHIN {
+            late.push(format!("a read by {who} member took {took:?}: {read:?}"));
+        }
+    }
+    if late.is_empty() {
+        Ok(())
+    } else {
+        Err(late.join("; "))
+    }
+}

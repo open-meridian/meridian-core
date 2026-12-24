@@ -3396,6 +3396,10 @@ fn trade_lines(
     // a pool's or a tranche's at the factor it was done at -- the one it
     // states, or the published one the book took for it, held from its own
     // act once recorded (amended at core stage C).
+    // Contract v29 (993): a pool's or a tranche's cash, and its lot's cost,
+    // to the cent half-even, the lot's cost the rounded cash. Its record
+    // read, or the fill refused to be sent again: never priced unread.
+    let pooled = ctx.is_pooled(&execution.instrument_id)?;
     let factor = execution
         .factor_used
         .or_else(|| {
@@ -3404,14 +3408,12 @@ fn trade_lines(
                 .get(&execution.execution_id)
                 .and_then(orders::ExecutionHeld::factor)
         })
-        .or_else(|| {
-            ctx.factor_taken
-                .filter(|_| ctx.is_pooled(&execution.instrument_id))
-        });
-    let multiplier = ctx.fill_multiplier(&execution.instrument_id, factor.as_ref());
-    // Contract v29 (993): a pool's or a tranche's cash, and its lot's cost,
-    // to the cent half-even, the lot's cost the rounded cash.
-    let pooled = ctx.is_pooled(&execution.instrument_id);
+        .or_else(|| ctx.factor_taken.filter(|_| pooled))
+        .or_else(|| Some(ctx.accepted_factors.get(&execution.execution_id)?.0));
+    if pooled && factor.is_none() {
+        return Err(crate::factors::none_taken(ctx));
+    }
+    let multiplier = ctx.fill_multiplier(&execution.instrument_id, factor.as_ref())?;
     let pooled_cents = |field: &str, value: Exact| -> Result<Exact> {
         if pooled {
             numbers::cents(field, value)
@@ -3869,6 +3871,25 @@ fn date_field(field: &str, text: &str) -> Result<()> {
     ))
 }
 
+/// The instrument `sender`'s fill is priced as, as the book holds it: its
+/// placement's order's, else its order's, else that of the order a person
+/// accepted it onto ([`accepted_under`]) -- whatever instrument the fill
+/// itself names; empty where the book holds none of them.
+pub fn instrument_filled(book: &Book, sender: &str, request: &ReportExecutionRequest) -> String {
+    let orders = &book.ledger.orders;
+    book.ledger
+        .placements
+        .get(&request.placement_id)
+        .and_then(|placed| orders.get(&placed.placement.order_id))
+        .or_else(|| orders.get(&request.order_id))
+        .or_else(|| {
+            accepted_under(book, sender, request)
+                .and_then(|accepted| orders.get(&accepted.execution.order_id))
+        })
+        .map(|held| held.order.instrument_id.clone())
+        .unwrap_or_default()
+}
+
 pub fn report_execution(
     book: &Book,
     head: u64,
@@ -4002,6 +4023,8 @@ pub fn report_execution(
         ));
     };
     let order = held(book, &order_id)?;
+    // Its record prices it (559, 986, 987): never priced unread.
+    ctx.references_answered()?;
     factor_holds(ctx, &order.order.instrument_id, request, bust)?;
     let (taken, factor_row) = factor_taken(ctx, request, &order.order.instrument_id);
     let cross = cross_holds(order, request, kind, bust)?;
@@ -4183,25 +4206,14 @@ fn factor_holds(
             .records
             .get(instrument)
             .is_some_and(|r| r.instrument_type == meridian_domain::v1::InstrumentType::Tba as i32);
-        if !ctx.is_pooled(instrument) && !tba {
+        if !ctx.is_pooled(instrument)? && !tba {
             return Err(malformed(
                 &["factor_used"],
                 "only a pool's, a tranche's or a TBA's fill states a factor",
             ));
         }
-    } else if !bust && ctx.is_pooled(instrument) && ctx.factor_taken.is_none() {
-        if ctx.factors_unavailable {
-            return Err(StoreError::Unavailable(
-                "the lake did not answer for the pool's latest factor in time; nothing was \
-                 recorded, and the same fill may be sent again"
-                    .into(),
-            ));
-        }
-        return Err(malformed(
-            &["factor_used"],
-            "a pool's or a tranche's fill states the factor it was done at, or takes the latest \
-             one the agency published for its settlement month, and the lake holds none (986)",
-        ));
+    } else if !bust && ctx.factor_taken.is_none() && ctx.is_pooled(instrument)? {
+        return Err(crate::factors::none_taken(ctx));
     }
     Ok(())
 }
@@ -4214,7 +4226,10 @@ fn factor_taken(
     request: &ReportExecutionRequest,
     instrument: &str,
 ) -> (String, orders::FactorRow) {
-    if request.factor_used.is_some() || !ctx.is_pooled(instrument) {
+    // The handler takes one for a pool's record it read. A record not read
+    // has none taken: a placed fill of it is refused already, and one on no
+    // order prices nothing, its accept taking the factor.
+    if request.factor_used.is_some() || !ctx.is_pooled(instrument).unwrap_or(false) {
         return (String::new(), orders::FactorRow::default());
     }
     let taken = ctx
@@ -6053,6 +6068,7 @@ pub fn accept_execution(
         execution.sleeve = sleeve.clone();
         trade_dates.insert(execution.trade_date.clone());
         let own = if orders::moves_position(&execution) {
+            acts.extend(crate::factors::taken_at_accept(ctx, &execution));
             trade_lines(book, ctx, &order_id, &execution, &lines)?
         } else {
             Vec::new()

@@ -485,9 +485,9 @@ fn a_newer_holder_of_group_zero_steps_the_old_one_down_in_another_database() {
 
 /// A guard, no fault shown: the seed counts group 0's own row in a database
 /// past the first (M2 2.5). A sole member minted it there, its range there
-/// was let go since, and the group count went up. Its raise brings the
-/// control head there up with it, which the seed reads for group 0 too, so
-/// that head is set below the row by hand here, as no code leaves it.
+/// was let go since, and the group count went up. The seed reads the
+/// control head there for group 0 too, which that group's raise leaves to
+/// the group leading the database, so it is set below the row by hand here.
 #[test]
 fn the_seed_counts_group_zeros_own_row_in_a_database_past_the_first() {
     let urls = two_databases();
@@ -526,4 +526,123 @@ fn the_seed_counts_group_zeros_own_row_in_a_database_past_the_first() {
         "the record's first take after the seed"
     );
     assert_eq!(zero.follow_timeline().unwrap(), Timeline::Same);
+}
+
+const GROUP_ZERO: &str =
+    "SELECT coalesce(max(epoch), 0) FROM lake_writer_group WHERE writer_group = 0";
+
+/// A member of writer group `group` of two in database 1 of two, which
+/// group 1 leads.
+fn in_database_one(urls: &[Scratch], group: u32) -> PostgresStore {
+    PostgresStore::connect(&urls[1], 2)
+        .unwrap()
+        .with_groups(Groups::new(group, 2).unwrap())
+        .with_databases(2)
+        .in_database(1)
+}
+
+/// PR 257's lake fault, as run 51484592394 met it: group 1 leads database 1
+/// and has raised its control head to its own token; group 0's raise there,
+/// under a token below it, is compared with its own row
+/// (`lake_writer_group` row 0), never with that head, which is another
+/// group's. Before, it was refused as fenced, and so was every act after.
+#[test]
+fn group_zeros_raise_below_the_leaders_control_head_is_not_refused() {
+    let urls = two_databases();
+    let one = in_database_one(&urls, 1);
+    assert_eq!(one.take_over(&token(50)).unwrap(), 50);
+    let mut admin = session(&urls[1]);
+    assert_eq!(number(&mut admin, CONTROL), 50, "the leader's");
+    let zero = in_database_one(&urls, 0);
+    let raised = zero.raise_held(&token(41));
+    assert!(
+        !meridian_changes::fenced_seen(),
+        "refused by another group's head: {raised:?}"
+    );
+    assert!(raised.unwrap(), "raised under its own token");
+    assert_eq!(number(&mut admin, GROUP_ZERO), 41, "its own row");
+    assert_eq!(number(&mut admin, CONTROL), 50, "the leader's still");
+    let dataset = dataset_of(0, 2);
+    write(&zero, &dataset, "group 0's").expect("group 0 writes there");
+    // A control entry of its own there is under its own row too.
+    zero.log_move(&[("test", Vec::new())], 1)
+        .expect("group 0 logs there");
+    assert_eq!(number(&mut admin, CONTROL), 50, "the leader's still");
+    one.log_move(&[("test", Vec::new())], 2)
+        .expect("the leader logs on");
+    assert!(!meridian_changes::fenced_seen());
+}
+
+/// The mirror: group 0's token is above the leader's. Its raise in database
+/// 1 leaves that database's control head at the leader's token, and the
+/// leader writes on under it. Before, group 0's token was written over it
+/// and the leader was fenced there (the mirror of CI 43788516279).
+#[test]
+fn group_zeros_raise_above_the_leaders_control_head_leaves_it() {
+    let urls = two_databases();
+    let one = in_database_one(&urls, 1);
+    assert_eq!(one.take_over(&token(41)).unwrap(), 41);
+    let ones = dataset_of(1, 2);
+    write(&one, &ones, "before").unwrap();
+    let mut admin = session(&urls[1]);
+    let zero = in_database_one(&urls, 0);
+    assert!(zero.raise_held(&token(50)).unwrap());
+    assert_eq!(
+        (number(&mut admin, GROUP_ZERO), number(&mut admin, CONTROL)),
+        (50, 41),
+        "group 0's own row raised, the leader's head left"
+    );
+    zero.log_move(&[("test", Vec::new())], 1)
+        .expect("group 0 logs there");
+    assert_eq!(number(&mut admin, CONTROL), 41, "never raised by its entry");
+    one.log_move(&[("test", Vec::new())], 2)
+        .expect("the leader logs on");
+    write(&one, &ones, "after").expect("the leader writes on");
+    assert_eq!(one.follow_timeline().unwrap(), Timeline::Same);
+    assert!(!meridian_changes::fenced_seen());
+}
+
+/// The run's own order, through the look every connection makes: group 0
+/// holds a take it never raised in database 1; that database fails over and
+/// its leader takes its seat again, raising the control head past group 0's
+/// token. Group 0's first act there raises its own row and goes on. Before,
+/// that look was refused for good, and every act with it. And a raise that
+/// is refused rightly, a head of its own above its token, is not refused
+/// for good either: once the head is right, the next act raises and goes on.
+#[test]
+fn a_writer_refused_at_its_raise_goes_on_once_the_head_is_right() {
+    let urls = two_databases();
+    let one = in_database_one(&urls, 1);
+    assert_eq!(one.take_over(&token(39)).unwrap(), 39);
+    let mut admin = session(&urls[1]);
+    let dataset = dataset_of(0, 2);
+    let zero = in_database_one(&urls, 0);
+    zero.hold_taken(&token(29));
+    zero.timeline_watch().unsettled();
+    write(&zero, &dataset, "first").expect("its look raises its own row");
+    assert_eq!(
+        (number(&mut admin, GROUP_ZERO), number(&mut admin, CONTROL)),
+        (29, 39)
+    );
+    // Its seat taken again at 45, and its own row found above that: refused,
+    // nothing written, at each act.
+    admin
+        .batch_execute("UPDATE lake_writer_group SET epoch = 47 WHERE writer_group = 0")
+        .unwrap();
+    zero.hold_taken(&token(45));
+    zero.timeline_watch().unsettled();
+    let before = number(&mut admin, ROWS);
+    for _ in 0..2 {
+        write(&zero, &dataset, "refused").expect_err("its own row is above");
+    }
+    assert_eq!(number(&mut admin, ROWS), before, "nothing written");
+    // The head right again: the next act looks, raises and goes on.
+    admin
+        .batch_execute("UPDATE lake_writer_group SET epoch = 29 WHERE writer_group = 0")
+        .unwrap();
+    write(&zero, &dataset, "after").expect("goes on once the head is right");
+    assert_eq!(
+        (number(&mut admin, GROUP_ZERO), number(&mut admin, CONTROL)),
+        (45, 39)
+    );
 }
