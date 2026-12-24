@@ -10282,6 +10282,11 @@ def handed_on_counts():
 # gate's and the switch's bound each").
 SWEEP_EVERY_S = 60
 SWITCH_SECONDS = 30
+# The lake's own sweep, as its service runs it (meridian_bus::SWEEP_EVERY;
+# the lake's service.rs, `serve_grouped`): group 0's writer records each
+# range's writer group where it changed (`Lake::assign`) as it starts and at
+# each of these after.
+ASSIGN_EVERY_S = 15
 
 
 def sweep_moves_within(in_turn):
@@ -10333,6 +10338,44 @@ def lake_moved_by_the_count(s, dataset, group=1):
     there = happens(moved, within)
     s.check(there, f"writer groups: the lake's sweep has {dataset} open at writer group {group}, its own by the "
             f"count, before it is read (its row: {said[0] or 'none'}; {round(time.time() - began)} s of {within})")
+    return there
+
+
+def owner_record(partition, group):
+    """What a `PartitionOwner` naming `partition` at writer group `group`
+    holds, as the lake writes it in its `control` partition (prost, fields
+    in number order): `partition` (field 2), then `group` (field 3), side by
+    side. Group 0 is proto3's default and is not written, so only a group
+    past it is asked; the name and the group each fit one length byte."""
+    name = partition.encode()
+    assert 0 < group < 128 and len(name) < 128, (partition, group)
+    return bytes([0x12, len(name)]) + name + bytes([0x18, group])
+
+
+def lake_owner_recorded(s, partition, group=1):
+    """The lake's `control` partition holds `partition`'s `PartitionOwner`
+    at writer group `group` (the resilience spec's section 6.1 and its
+    names: "a partition's assignment to its group", kept in `control`),
+    waited for as the product writes it: by group 0's writer at its start
+    and at each of its sweeps after (`Lake::assign`), never in the move's
+    own transaction. A range the count's sweep moved after that writer
+    started is recorded at its next sweep, ASSIGN_EVERY_S on; one more is
+    allowed for a sweep that met a new timeline's raise and recorded none.
+    PR CI 51584223733 read once, 14.0 s after group 0's writer served, and
+    counted none; the two records were written 1.0 s later."""
+    within = 2 * ASSIGN_EVERY_S
+    held = owner_record(partition, group).hex()
+    count = [""]
+
+    def recorded():
+        count[0] = psql("select count(*) from lake_control_change where kind = 'meridian.v1.PartitionOwner' "
+                        f"and position(decode('{held}', 'hex') in body) > 0").strip()
+        return count[0].isdigit() and int(count[0]) > 0
+    began = time.time()
+    there = happens(recorded, within)
+    s.check(there, f"writer groups: the lake's {partition} recorded at writer group {group} in its control "
+            f"partition, by its writer's next sweep ({count[0] or 'no'} record(s); "
+            f"{round(time.time() - began)} s of {within})")
     return there
 
 
@@ -10446,9 +10489,9 @@ def writer_groups(s):
     s.check(by_one.isdigit() and int(by_one) > 0,
             f"writer groups: the driver's prices committed by the lake's group 1 since, at that epoch "
             f"({by_one} rows)")
-    owners = psql("select count(*) from lake_control_change where kind = 'meridian.v1.PartitionOwner'").strip()
-    s.check(owners.isdigit() and int(owners) > 0,
-            f"writer groups: the lake's datasets' groups recorded in its control partition ({owners} records)")
+    # The driver's dataset's own record, at group 1, waited for: group 0's
+    # writer writes it at a sweep, not as the count's move commits.
+    lake_owner_recorded(s, "drive-data:drive")
     # The book: P0 group 1's, control group 0's, each its own epoch. Read
     # in one statement and once settled, as the lake's.
     def book_groups():

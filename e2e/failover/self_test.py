@@ -1468,6 +1468,7 @@ from self_test_moves import (  # noqa: E402,F401
     AMoveBetweenDatabasesIsReadInBoth,
     AMovesCloseIsWhatItsMembersSaid,
     TakeoversAreOrderedByWhatTheirStampsShow,
+    TheLakesAssignmentIsRecordedAtItsWritersSweep,
     TheLakesGroupOneHoldsARangeUnderItsToken,
     TheRebalanceClassMovesTheDriversDatasetWhole,
 )
