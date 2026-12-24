@@ -1052,7 +1052,7 @@ fn option_lines(book: &Book, ctx: &Context, event: &LifecycleEvent) -> Result<Ve
                 let part = crate::orders::multiply(
                     "premium",
                     crate::orders::multiply("premium", take, unit)?,
-                    ctx.multiplier(&event.instrument_id),
+                    ctx.multiplier(&event.instrument_id)?,
                 )?;
                 let signed = if side == HoldingSide::Long {
                     part

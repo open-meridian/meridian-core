@@ -310,3 +310,140 @@ async fn the_escape_hatch_turned_off_is_never_read_as_on_because_its_read_failed
         "{refused}"
     );
 }
+
+// ── A record not read is never priced (DL 2026-12-23 22:59, ruling 2) ────
+
+/// `decide` under ACC's lock with the context a handler's reads left, as
+/// the handler's act runs it; what the store answered.
+fn under_the_lock(
+    w: &Wired,
+    key: &str,
+    decide: impl Fn(&crate::book::Book, u64) -> crate::store::Result<crate::decide::Made>,
+) -> Result<(), String> {
+    w.store
+        .act(ACC, key, key, &[], &mut |book, head| {
+            Ok(crate::service::decided(decide(book, head)?, Vec::new()))
+        })
+        .map(|_| ())
+        .map_err(|refused| refused.on_the_bus())
+}
+
+/// What a handler's context holds when every read it made was answered and
+/// none of them was of the instrument its lock then prices: a placement
+/// made between its book read and its lock, or a fill matched under the
+/// lock to an order of another ID.
+fn answered_without_the_instrument() -> crate::decide::Context {
+    crate::decide::Context {
+        instance_id: ME.into(),
+        received_at_ns: NOW,
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_is_priced_by_its_orders_record_whatever_instrument_it_names() {
+    // The venue names the fill's instrument by another ID than its order's
+    // (contract v23 asks for one only on a fill naming no placement). The
+    // order's record prices it: 250.00, never 2.50 because the record read
+    // was the named one's.
+    let w = wired();
+    instrument_store(&w);
+    let (_, placement) = placed(&w, call_order(), "1").await;
+    let mut filled = fill(&placement, "1", "VENUE-NAMED-1");
+    filled.price = usd("2.50");
+    filled.instrument_id = AAPL.into();
+    execute(&w, &filled).await.unwrap();
+    assert_eq!(cash_of(&w), "-250.00");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fill_is_never_priced_by_a_record_its_handler_did_not_read() {
+    // No read failed: the handler read what the book named before the
+    // lock, and under the lock the fill is on an order for a call whose
+    // record it never read. Refused to be sent again, nothing recorded:
+    // never 2.50 for 250.00.
+    let w = wired();
+    instrument_store(&w);
+    let (_, placement) = placed(&w, call_order(), "1").await;
+    let mut filled = fill(&placement, "1", "VENUE-UNREAD-1");
+    filled.price = usd("2.50");
+    let ctx = answered_without_the_instrument();
+    let refused = under_the_lock(&w, "fill:VENUE-UNREAD-1", |book, head| {
+        crate::order_decide::report_execution(book, head, &ctx, &filled)
+    })
+    .unwrap_err();
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::ReferenceUnavailable),
+        "{refused}"
+    );
+    assert_eq!(executions(&w), 0, "nothing recorded");
+    assert_eq!(cash_of(&w), "0", "no cash moved");
+    // Sent again, its handler reads the order's record: 250.00.
+    execute(&w, &filled).await.unwrap();
+    assert_eq!(cash_of(&w), "-250.00");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_is_never_priced_by_a_record_its_handler_did_not_read() {
+    let w = wired();
+    instrument_store(&w);
+    waits(&w, ACC, false).await;
+    let mut done = unmatched("1", "VENUE-UNREAD-2", Side::Buy);
+    done.instrument_id = CALL_230.into();
+    done.price = usd("2.50");
+    let execution = execute(&w, &done).await.unwrap().execution.unwrap();
+    let request = AcceptExecutionRequest {
+        execution_ids: vec![execution.execution_id.clone()],
+        matched_order: to_new_order("core"),
+        note: "Confirmed with the client by phone".into(),
+        idempotency_key: String::new(),
+    };
+    let ctx = crate::decide::Context {
+        acting_for: TRADER.into(),
+        ..answered_without_the_instrument()
+    };
+    let refused = under_the_lock(&w, "accept:VENUE-UNREAD-2", |book, head| {
+        crate::order_decide::accept_execution(book, head, &ctx, &request, &|_| None)
+    })
+    .unwrap_err();
+    assert_eq!(
+        code(&refused),
+        Some(RefusalReason::ReferenceUnavailable),
+        "{refused}"
+    );
+    assert_eq!(cash_of(&w), "0", "no cash moved");
+}
+
+#[test]
+fn a_record_not_read_and_one_that_states_no_multiplier_are_two_answers() {
+    // Read and stating one; read and stating none (an equity's, or a
+    // record the store does not hold); never read.
+    let mut ctx = the_calls_context();
+    ctx.records.insert(AAPL.into(), Default::default());
+    assert_eq!(ctx.multiplier(CALL_230).unwrap().to_string(), "100");
+    assert_eq!(ctx.multiplier(AAPL).unwrap(), Exact::ONE);
+    assert_eq!(ctx.fill_multiplier(AAPL, None).unwrap(), Exact::ONE);
+    assert!(!ctx.is_debt(AAPL).unwrap() && !ctx.is_pooled(AAPL).unwrap());
+    let unread = [
+        ctx.multiplier(BOND).map(|_| ()),
+        ctx.fill_multiplier(BOND, None).map(|_| ()),
+        ctx.is_debt(BOND).map(|_| ()),
+        ctx.is_pooled(POOL).map(|_| ()),
+    ];
+    for answer in unread {
+        let refused = answer.unwrap_err().on_the_bus();
+        assert_eq!(
+            code(&refused),
+            Some(RefusalReason::ReferenceUnavailable),
+            "{refused}"
+        );
+    }
+}
+
+fn the_calls_context() -> crate::decide::Context {
+    crate::decide::Context {
+        records: the_calls_record_read(),
+        ..Default::default()
+    }
+}

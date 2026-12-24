@@ -429,9 +429,9 @@ fn debt_says(record: &meridian_domain::v1::InstrumentRecord) -> Option<crate::de
 }
 
 /// Each instrument's record from the instrument store. A record the store
-/// does not hold is absent, and lacks everything; a store that does not
-/// answer in time is `unavailable`, and the command is refused to be tried
-/// again.
+/// does not hold says nothing, and lacks everything; a store that does not
+/// answer in time is `unavailable`, the instruments it was not asked for
+/// absent, and the command is refused to be tried again.
 pub(crate) fn references(bus: &Bus, instruments: &[String], now_ns: i64) -> References {
     let mut found = References::default();
     if instruments.is_empty() {
@@ -466,14 +466,18 @@ pub(crate) fn references(bus: &Bus, instruments: &[String], now_ns: i64) -> Refe
         }
         match ResolveInstrumentReply::decode(&payload[..]) {
             Ok(reply) => {
-                if let Some(record) = reply.instrument.filter(|_| reply.found) {
-                    if record.version > 0 {
-                        found.versions.insert(instrument.clone(), record.version);
+                // Asked and answered: a record the store does not hold says
+                // nothing, which is not "never read" ([`Context::multiplier`]).
+                let says = match reply.instrument.filter(|_| reply.found) {
+                    Some(record) => {
+                        if record.version > 0 {
+                            found.versions.insert(instrument.clone(), record.version);
+                        }
+                        record_says(&record)
                     }
-                    found
-                        .records
-                        .insert(instrument.clone(), record_says(&record));
-                }
+                    None => RecordSays::default(),
+                };
+                found.records.insert(instrument.clone(), says);
             }
             Err(_) => {
                 found.unavailable = true;

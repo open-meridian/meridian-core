@@ -32,7 +32,18 @@ pub(crate) fn order_records(
     };
     let mut named: Vec<String> = vec![held.order.instrument_id.clone()];
     named.extend(held.order.legs.iter().map(|leg| leg.instrument_id.clone()));
+    // Each of its executions is grossed by its own instrument's record: an
+    // accepted fill may name the order's instrument by another ID.
+    named.extend(
+        book.ledger
+            .executions
+            .values()
+            .filter(|held| held.execution.order_id == order_id)
+            .map(|held| held.execution.instrument_id.clone()),
+    );
     named.retain(|id| !id.is_empty());
+    named.sort();
+    named.dedup();
     let found = references(bus, &named, ctx.received_at_ns);
     ctx.records.extend(found.records);
     ctx.reference_unavailable |= found.unavailable;

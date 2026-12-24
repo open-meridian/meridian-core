@@ -926,20 +926,23 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &request.idempotency_key,
                 &request.venue_execution_id,
             );
-            // Contract v28 (559): the filled instrument's record, for its
-            // series' multiplier -- named, or its placement's order's. A
-            // book or a record not read is never "none": the fill is
-            // refused to be sent again (M2 section 5 rule 8; review-pr257 1).
-            let filled = if !request.instrument_id.is_empty() {
-                request.instrument_id.clone()
-            } else if request.account_id.is_empty() {
-                String::new()
-            } else {
+            // Contract v28 (559): the record that prices the fill, read
+            // before the lock -- its order's, as the book holds it, whatever
+            // instrument the fill names; the named one's where the book
+            // holds no order of it. A book or a record not read is never
+            // "none": the fill is refused to be sent again (M2 section 5
+            // rule 8; review-pr257 1), and one priced under the lock as
+            // another instrument than was read here is too.
+            let mut filled = request.instrument_id.clone();
+            if !request.account_id.is_empty() {
                 let book = store
                     .book(&request.account_id)
                     .map_err(|failed| failed.on_the_bus())?;
-                orders::instrument_filled(&book, &request)
-            };
+                let held = orders::instrument_filled(&book, &ctx.instance_id, &request);
+                if !held.is_empty() {
+                    filled = held;
+                }
+            }
             if !filled.is_empty() {
                 let found = references(&bus2, std::slice::from_ref(&filled), ctx.received_at_ns);
                 ctx.records = found.records;
@@ -948,7 +951,9 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             // Contract v29 (W11.11; ruling 986, amended at core stage C): a
             // pool's or a tranche's fill stating no factor takes the latest
             // Factor row for its settlement month, read before the lock.
-            if request.factor_used.is_none() && request.quantity.is_some() && ctx.is_pooled(&filled)
+            if request.factor_used.is_none()
+                && request.quantity.is_some()
+                && ctx.is_pooled(&filled).unwrap_or(false)
             {
                 let month = crate::service::settlement_month(&[
                     &request.settlement_date,
@@ -1354,20 +1359,13 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let elsewhere = |id: &str| owners.get(id).cloned();
             // Contract v24 (row e3): the fills' instrument's record, read for
             // whether it is a local record, and the escape hatch's setting.
-            let instrument = execution_instrument(
-                store.as_ref(),
-                &account,
-                request
-                    .execution_ids
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or_default(),
-            )
-            .map_err(|failed| failed.on_the_bus())?;
-            // The record prices each fill's lines (559, 986, 987) and says
+            let instruments =
+                execution_instruments(store.as_ref(), &account, &request.execution_ids)
+                    .map_err(|failed| failed.on_the_bus())?;
+            // Its record prices each fill's lines (559, 986, 987) and says
             // whether it is local: unread, the accept is sent again.
-            if let Some(instrument) = instrument {
-                let found = references(&bus2, &[instrument], ctx.received_at_ns);
+            if !instruments.is_empty() {
+                let found = references(&bus2, &instruments, ctx.received_at_ns);
                 ctx.records = found.records;
                 ctx.reference_unavailable = found.unavailable;
                 ctx.references_answered()
@@ -1564,20 +1562,24 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
     });
 }
 
-/// The instrument an execution is of, read from its account's journal
-/// before the lock (contract v24, row e3).
+/// The instrument of each execution named, as its account's book holds
+/// it, read before the lock (contract v24, row e3): each one's own, which
+/// its lines are priced by -- two IDs of one instrument are two records.
 /// A book not read is never "no execution" (M2 section 5 rule 8).
-fn execution_instrument(
+fn execution_instruments(
     store: &dyn Store,
     account: &str,
-    execution_id: &str,
-) -> crate::store::Result<Option<String>> {
+    execution_ids: &[String],
+) -> crate::store::Result<Vec<String>> {
     let book = store.book(account)?;
-    Ok(book
-        .ledger
-        .executions
-        .get(execution_id)
-        .map(|held| held.execution.instrument_id.clone()))
+    let mut instruments: Vec<String> = execution_ids
+        .iter()
+        .filter_map(|id| book.ledger.executions.get(id))
+        .map(|held| held.execution.instrument_id.clone())
+        .collect();
+    instruments.sort();
+    instruments.dedup();
+    Ok(instruments)
 }
 
 /// The account each execution named is in, read before the lock; one the
