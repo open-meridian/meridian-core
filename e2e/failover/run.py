@@ -9855,7 +9855,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     if across:
         s.note("== the rollback crosses the bus's grammar change: while rolled back no store is asked to serve; "
                "each pod not ready is held to its reason by what it said, and nothing is restarted but a store's "
-               "kept writer the rolled-back broker refuses, which steps down once (M2 4.1.2)")
+               "writer the rolled-back broker refuses, each step-down judged by itself (M2 4.1.2; rolls.py)")
     settled = happens(lambda: settled_everywhere(broker=not one_way, held=held, members=not across), 900, every=5)
     s.check(settled, "rolled back: " + ("every database member ready, " if across else "every member ready, ") + (
         "but the broker's JetStream servers, not waited for across NATS's one-way step" if one_way
