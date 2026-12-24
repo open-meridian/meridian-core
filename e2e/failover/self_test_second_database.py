@@ -123,6 +123,41 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         self.assertEqual(second.copies_past(cut, {"P0": 60}), cut)
         self.assertEqual(second.moved_in_read("76|P2\n9|drive-data:drive|x"), {"P2": 76, "drive-data:drive|x": 9})
 
+    def test_only_a_control_entry_of_a_group_that_does_not_lead_is_set_aside(self):
+        # Finding 6 of the review of PR 257: the lake's second database is
+        # writer group 1's; group 0 logs a gap of its own dataset there
+        # before group 1 has raised, under group 1's old epoch.
+        def entry(sequence, kind, field, item):
+            return f"{sequence}|meridian.v1.{kind}|{(run.varint(1 << 3) + run.varint(7) + run.text_field(field, item)).hex()}"
+        groups = {"mine:a": 1, "theirs:b": 0}
+        named = second.stamped_aside("\n".join([
+            entry(91, "DatasetGap", 2, "theirs:b"), entry(92, "PartitionMoved", 2, "theirs:b"),
+            # The leader's own, one of an item not in the record, and a kind
+            # that names none: each judged.
+            entry(93, "DatasetGap", 2, "mine:a"), entry(94, "DatasetGap", 2, "unknown:c"),
+            entry(95, "SourceSwitched", 2, "theirs:b")]), groups, 1)
+        self.assertEqual(sorted(named), [91, 92])
+        self.assertIn("theirs:b", named[91])
+        self.assertIn("writer group 0", named[91])
+        # Through the check: the same log, the leader's own entry under the
+        # old epoch is the fault still.
+        log = next(log for log in run.CHANGE_LOGS if log[0] == "lake control")
+        self.assertIn("not (sequence in (91, 92))", second.past_sql(log, {"control": 90}, named))
+        self.assertNotIn(" in (", second.past_sql(log, {"control": 90}))
+        cut = {"control": (90, 40, "open")}
+        self.names(second.commit_faults(cut, {"control": (93, 40, 1, [40])}, {}, TAKES), "control", "sequence 93")
+
+        def asked(sql, pod=None):
+            if "encode(body" in sql:
+                return entry(91, "DatasetGap", 2, "theirs:b")
+            said.append(sql)
+            return ""
+        for given, set_aside in ((groups, True), (None, False)):
+            said, h = [], types.SimpleNamespace(CHANGE_LOGS=[log], HEADS={}, psql=asked,
+                                                change_log_read=lambda *_: (0, 0, 0, 0))
+            second.changes_past(h, "lake", cut, "db-1", given)
+            self.assertEqual("not (sequence in (91))" in said[0], set_aside)
+
     def test_a_close_past_the_cut_of_an_item_already_there_is_the_fault(self):
         # The review of PR 257, finding 2: P0 was moved into the killed
         # database before the kill and closed at 76 there; the promoted

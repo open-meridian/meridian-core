@@ -447,6 +447,7 @@ impl Spread {
         {
             return (home, None);
         }
+        // INTERIM(v32): every database is asked where a range is written until it is settled, so while one does not answer a first look waits its statement's time, and a range neither the writer's take names here nor this writer placed is refused, UNAVAILABLE naming the database, a stream's batch holding it refused whole; a member that takes no seat waits so at each read by the look; ended by rows PR 1b, which asks the ownership record
         let count = self.groups.count();
         let mut best = (0u64, home);
         let mut unread = None;

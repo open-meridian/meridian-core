@@ -124,7 +124,19 @@ def heads_sql(store):
             f"coalesce(pg_last_wal_replay_lsn()::text, '') union all {heads}")
 
 
-def past_sql(log, cut):
+# The kinds of the lake's control log that name the item they are about, and
+# the field that does (proto/meridian/v1/lake.proto).
+CONTROL_NAMES = {"meridian.v1.PartitionSplit": 1, "meridian.v1.PartitionMoved": 2, "meridian.v1.DatasetGap": 2}
+
+
+def control_sql(after):
+    """A lake database's own control entries past sequence `after`:
+    `sequence|kind|its bytes in hex`."""
+    return (f"select sequence || '|' || kind || '|' || encode(body, 'hex') from lake_control_change "
+            f"where sequence > {int(after)} order by sequence")
+
+
+def past_sql(log, cut, aside=()):
     """What a change log (a row of run.py's CHANGE_LOGS) holds past `cut`,
     `{item: sequence}`, an item it does not name from its beginning:
     `the first sequence|its epoch|how many|every epoch, in order|item`.
@@ -132,12 +144,15 @@ def past_sql(log, cut):
     A takeover's own record in the lake's control log is left out: it is
     written in the raise's own transaction, before the raise sets that head
     (crates/lake/src/postgres/look.rs, raise_here), so it bears the epoch
-    before it."""
+    before it. `aside` is the sequences left out by name
+    (`stamped_aside`)."""
     _, table, partition, first, _, _ = log
     values = ", ".join("('" + item.replace("'", "''") + f"', {int(at)}::bigint)" for item, at in sorted(cut.items()))
     cuts = f"(values {values})" if values else "(select null::text, null::bigint where false)"
     own = (f" where not (kind = '{TOOK_OVER}' and exists (select 1 from lake_writer_took_over t "
            "where t.at_ns = committed_at_ns))" if table == "lake_control_change" else "")
+    if aside:
+        own += f"{' and' if own else ' where'} not ({first} in ({', '.join(str(int(at)) for at in sorted(aside))}))"
     return (f"with cut(p, at) as {cuts}, d as (select distinct {partition} as p, {first} as f, epoch from {table}{own}) "
             "select min(d.f) || '|' || (array_agg(d.epoch order by d.f, d.epoch))[1] || '|' || count(*) || '|' || "
             "string_agg(distinct lpad(d.epoch::text, 20, '0'), ',') || '|' || d.p "
@@ -242,6 +257,50 @@ def past_read(said):
 def moved_in_read(said):
     """`moved_in_sql`'s lines: `{item: the sequence its source closed at}`."""
     return {item: int(closed) for closed, item in (line.split("|", 1) for line in filter(None, said.splitlines()))}
+
+
+def text_in(record, number):
+    """A protobuf message's text field, by number: the first, or ''."""
+    at = 0
+
+    def varint():
+        nonlocal at
+        shift = value = 0
+        while True:
+            byte = record[at]
+            at += 1
+            value |= (byte & 0x7F) << shift
+            if not byte & 0x80:
+                return value
+            shift += 7
+    while at < len(record):
+        key = varint()
+        if key & 7 == 0:
+            varint()
+            continue
+        size = {1: 8, 5: 4}.get(key & 7) or varint()
+        if key == number << 3 | 2:
+            return record[at:at + size].decode()
+        at += size
+    return ""
+
+
+def stamped_aside(said, groups, leader):
+    """5: the control entries of a lake database another writer group leads
+    that are not its leader's (`control_sql`'s lines): `{sequence: its
+    name}`. Such a log is no item of the record's (M2 2.2): a group that
+    does not lead the database stamps its entries with the epoch it finds
+    on the log's head, the leader's from before its raise (the review of
+    PR 257, finding 6), and is fenced by its own row. Only an entry naming
+    an item the record gives another group than `leader` is one (`groups`,
+    `{item: group}`); of any other kind, or an item not known, it is judged."""
+    aside = {}
+    for line in filter(None, said.splitlines()):
+        sequence, kind, body = line.split("|")
+        item = text_in(bytes.fromhex(body), CONTROL_NAMES[kind]) if kind in CONTROL_NAMES else ""
+        if groups.get(item, leader) != leader:
+            aside[int(sequence)] = f"{kind.rsplit('.', 1)[-1]} of {item}, writer group {groups[item]}'s"
+    return aside
 
 
 def recorded_read(said):
@@ -645,14 +704,23 @@ def acked_of(h, store):
     return {(kind, key): at for kind in STORES[store]["kinds"] for key, at in every.get(kind, {}).items()}
 
 
-def changes_past(h, store, heads, pod):
+def changes_past(h, store, heads, pod, groups=None):
     """What each change log of a store's database holds past `heads`
-    (`heads_read`), and each log's own gaps and steps down there."""
+    (`heads_read`), and each log's own gaps and steps down there. `groups`,
+    for the killed database: each item's writer group, by which its control
+    log's entries of a group that does not lead it are set aside, each said
+    (`stamped_aside`)."""
     past, read = {}, {}
     for log in (log for log in h.CHANGE_LOGS if log[0] in STORES[store]["logs"]):
         control = log[0] == "lake control"
         cut = {item: at for item, (at, _, _) in heads.items() if (item == "control") == control or store == "book"}
-        past.update(past_read(h.psql(past_sql(log, cut), pod=pod)))
+        aside = {}
+        if control and groups is not None:
+            aside = stamped_aside(h.psql(control_sql(cut.get("control", 0)), pod=pod), groups, KILLED)
+            for sequence, name in sorted(aside.items()):
+                print(f"    set aside, its database led by another writer group: control sequence {sequence}, {name}",
+                      flush=True)
+        past.update(past_read(h.psql(past_sql(log, cut, aside), pod=pod)))
         name, table, partition, first, last, took = log
         held = h.HEADS[STORES[store]["component"]] if name == store else None
         gaps, back, _, _ = h.change_log_read(table, partition, first, last, took, held, pod)
@@ -806,7 +874,9 @@ def lose(s, h, store, item):
     cut = cuts[promoted].heads
     moved_in = moved_in_read(h.psql(moved_in_sql(store, KILLED)))
     there = of_component(was["placed"], store, KILLED)
-    past, logs = changes_past(h, store, copies_past(cut, moved_in, there), promoted) if cut is not None else ({}, {})
+    owners = {name: group for of, name, group, _, _ in was["placed"] if of == STORES[store]["component"]}
+    past, logs = (changes_past(h, store, copies_past(cut, moved_in, there), promoted, owners) if cut is not None
+                  else ({}, {}))
     faults = commit_faults(cut, past, there, read["takes"], logs)
     faults += close_faults(cut, moved_in, there) if cut is not None else []
     s.check(not faults, f"{what} database: nothing committed on the new timeline under the old token ({said_by(faults)})")

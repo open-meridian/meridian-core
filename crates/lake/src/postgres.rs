@@ -947,6 +947,7 @@ impl PostgresStore {
             let (now, own) = self.own_row_shared(tx)?;
             self.exactly(tx, &now, own)?;
         }
+        // INTERIM(v32): a writer group that does not lead this database stamps its entries with the epoch it finds on the control head, the leader's from before its raise once the database has lost the log's end, so one sequence can then name two entries under one epoch; what reads that log past database 0 goes by kind and body, never by sequence or epoch; ended by a sentence in M2 2.2 or 4.6, that a later database's control log promises no token
         let mut sequence: i64 = row.get(0);
         for (kind, body, at_ns) in entries {
             sequence += 1;
