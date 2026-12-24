@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use meridian_bus::Bus;
 
+use super::asked::{NotTaking, NOT_ASKING};
 use super::{
     follow_as, give_up_if_mine, member_name, report_forever, said, Asked, Mode, NewerLook,
 };
@@ -43,15 +44,20 @@ impl StandingBy {
     ) -> bool {
         said().set_mode(Mode::Standby);
         let reporting = tokio::spawn(report_forever(Arc::clone(&self.bus), self.component));
-        // What its look at the Lease tells its following: the holder.
-        let seen = Arc::new(Asked::default());
-        let following = self.domain.map(|domain| {
+        // What its look at the Lease and its following tell each other:
+        // the holder, and what became of its ask (`asked.rs`). The
+        // launcher's standby follows and asks nobody: no gate is on its
+        // Lease, and its writer is never stepped down refused.
+        let seen = self
+            .domain
+            .map(|domain| Arc::new(Asked::asking(&self.bus, domain)));
+        let following = self.domain.zip(seen.clone()).map(|(domain, seen)| {
             tokio::spawn(follow_as(
                 Arc::clone(&self.bus),
                 domain,
                 self.ready_lag,
                 None,
-                Some(Arc::clone(&seen)),
+                Some(seen),
             ))
         });
         if following.is_none() {
@@ -65,7 +71,7 @@ impl StandingBy {
             self.component,
             told,
             self.newer.clone(),
-            Some(&seen),
+            seen.as_deref(),
         )
         .await;
         // Stopped, and waited for: a follower aborted mid-poll on another
@@ -120,6 +126,7 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         }
     };
     let mut said_waiting = false;
+    let mut said_refused = false;
     let mut said_deferring = false;
     // When a newer member of its group was last found there, and since
     // when the lease has been free while this member deferred, each by its
@@ -186,6 +193,47 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 Err(_) => {}
             }
             if newer_seen.is_some() {
+                tokio::select! {
+                    _ = tokio::time::sleep(look_every) => {}
+                    heard = told.changed() => {
+                        if heard.is_err() {
+                            tokio::time::sleep(look_every).await;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        // The gate (M2 4.1.2; `asked.rs`): a standby whose ask the broker
+        // refused on its present connection, or that has asked nothing on
+        // it yet, watches the Lease and takes nothing -- but one that names
+        // this member already, by a take whose answer was lost, is looked
+        // at as its own.
+        if let Some(why) = seen.and_then(Asked::not_taking) {
+            let watched = elector.watch(Instant::now()).await;
+            let mine = matches!(&watched, Ok(Some(holder)) if *holder == elector.settings().holder);
+            if !mine {
+                match watched {
+                    Ok(Some(holder)) => {
+                        see(&holder);
+                        if !said_waiting {
+                            tracing::info!(
+                                component,
+                                writer = %holder,
+                                "a standby: following the writer until its lease lapses"
+                            );
+                            said_waiting = true;
+                        }
+                    }
+                    Ok(None) => {
+                        see("");
+                        if why == NotTaking::Refused && !said_refused {
+                            tracing::warn!(component, "a standby: {NOT_ASKING}");
+                            said_refused = true;
+                        }
+                    }
+                    Err(_) => {}
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(look_every) => {}
                     heard = told.changed() => {

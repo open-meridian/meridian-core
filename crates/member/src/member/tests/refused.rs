@@ -1,0 +1,326 @@
+//! A writer the broker refuses releases its Lease, and its gate: a standby
+//! whose ask the broker refused takes none (M2 4.1.2; DL 2026-12-23, "A
+//! leased component's roll across a grammar change", point 2 and its
+//! conditions A to C). On a broker that says what it refuses when told to;
+//! the count it stands in for is tested at a real broker in
+//! crates/bus/tests/nats/refused_publish.rs.
+
+use std::sync::atomic::AtomicBool;
+
+use meridian_bus::Refusals;
+
+use super::super::asked::NotTaking;
+use super::super::refused::{while_writing, REFUSED_BY_THE_BROKER};
+use super::super::standing::stand_by_seeing;
+use super::*;
+
+/// A broker's server as one member's bus sees it: the connection the
+/// member has now, the refusals of its subscription counted on it, and
+/// whether it refuses the member's asks, each counted as it is read.
+struct Broker {
+    inner: meridian_bus::MemoryBackend,
+    connection: AtomicU64,
+    subscriptions: AtomicU64,
+    refuses_asks: AtomicBool,
+    publishes: AtomicU64,
+}
+
+impl meridian_bus::Backend for Broker {
+    fn publish(
+        &self,
+        topic: &str,
+        envelope: meridian_bus::Envelope,
+    ) -> Result<u64, meridian_bus::BusError> {
+        self.inner.publish(topic, envelope)
+    }
+    fn subscribe(&self, pattern: &str) -> meridian_bus::Subscription {
+        self.inner.subscribe(pattern)
+    }
+    fn subscribe_shared(&self, pattern: &str, group: &str) -> meridian_bus::Subscription {
+        self.inner.subscribe_shared(pattern, group)
+    }
+    fn dropped(&self) -> u64 {
+        self.inner.dropped()
+    }
+    fn refused(&self, _: &str) -> Refusals {
+        let publishes = if self.refuses_asks.load(Ordering::SeqCst) {
+            self.publishes.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            self.publishes.load(Ordering::SeqCst)
+        };
+        Refusals {
+            connection: self.connection.load(Ordering::SeqCst),
+            subscriptions: self.subscriptions.load(Ordering::SeqCst),
+            publishes,
+        }
+    }
+}
+
+impl Broker {
+    /// The member's connection made again, at a server that refuses
+    /// `subscriptions` of its change log's and, where `asks`, its asks.
+    fn made_again(&self, subscriptions: u64, asks: bool) {
+        self.connection.fetch_add(1, Ordering::SeqCst);
+        self.subscriptions.store(subscriptions, Ordering::SeqCst);
+        self.refuses_asks.store(asks, Ordering::SeqCst);
+    }
+}
+
+/// A member's bus on a broker of its own, on its first connection, nothing
+/// refused.
+fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
+    let broker = Arc::new(Broker {
+        inner: meridian_bus::MemoryBackend::new(),
+        connection: AtomicU64::new(1),
+        subscriptions: AtomicU64::new(0),
+        refuses_asks: AtomicBool::new(false),
+        publishes: AtomicU64::new(0),
+    });
+    let bus = Arc::new(Bus::single(
+        named,
+        Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    (broker, bus)
+}
+
+type Downs = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// The book's writer `bor-a_1` holding its lease (2 s a renew, 6 s), its
+/// look at what the broker refuses it running: the broker, the Lease's
+/// API, the elector, its serve-on, and each step-down's cause.
+async fn a_writer_watched(
+    named: &str,
+) -> (
+    Arc<Broker>,
+    Unreliable,
+    Arc<tokio::sync::Mutex<Elector<Unreliable>>>,
+    ServingOn,
+    Downs,
+) {
+    let api = Unreliable::default();
+    let elector = Arc::new(tokio::sync::Mutex::new(holding_on(&api).await));
+    let (broker, bus) = a_broker(named);
+    let downs = Downs::default();
+    let serving_on = ServingOn::default();
+    let said = Arc::clone(&downs);
+    tokio::spawn(while_writing(
+        Asked::asking(&bus, "book"),
+        Arc::clone(&elector),
+        ("bor", serving_on.clone()),
+        move |_, why| said.lock().unwrap().push(why.to_string()),
+    ));
+    (broker, api, elector, serving_on, downs)
+}
+
+fn holder(api: &Unreliable) -> Option<String> {
+    api.held.lock().unwrap().as_ref().map(|r| r.holder.clone())
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// PR 254's rollback (run 51472980591): the conductor's, the lake's and
+/// the street store's upgraded writers, each refused its subscriptions by
+/// the rolled-back broker, kept their Leases to the end, and their
+/// Deployments stood for good. A leased writer refused its change log's
+/// subscription on one connection for its lease's duration gives the Lease
+/// up and steps down, with this cause -- and not before: a writer not
+/// refused, however long, and one refused for less, keep it.
+#[tokio::test(start_paused = true)]
+async fn a_leased_writer_the_broker_refuses_for_a_lease_duration_gives_its_lease_up_and_not_before()
+{
+    let (broker, api, _elector, _serving_on, downs) = a_writer_watched("refused-writer").await;
+    tokio::time::sleep(20 * SECOND).await;
+    assert!(
+        downs.lock().unwrap().is_empty(),
+        "not refused: it writes on"
+    );
+    broker.made_again(3, true);
+    tokio::time::sleep(5 * SECOND).await;
+    assert!(
+        downs.lock().unwrap().is_empty(),
+        "refused for under its lease's 6 s: it keeps its lease"
+    );
+    assert_eq!(holder(&api), Some("bor-a_1".into()));
+    tokio::time::sleep(5 * SECOND / 2).await;
+    assert_eq!(
+        *downs.lock().unwrap(),
+        vec![REFUSED_BY_THE_BROKER.to_string()],
+        "refused on one connection for a lease duration: it steps down, once"
+    );
+    assert_eq!(
+        holder(&api),
+        Some(String::new()),
+        "its lease given up first"
+    );
+}
+
+/// A member that took its seat at a server that grants is never stepped
+/// down by a refusal said on an earlier connection, and a broker that is
+/// down or restarting is no refusal: the lease duration is counted on one
+/// connection, and begins again with each made.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_said_on_an_earlier_connection_never_steps_a_writer_down() {
+    let (broker, api, _elector, _serving_on, downs) = a_writer_watched("refused-earlier").await;
+    broker.made_again(3, true);
+    tokio::time::sleep(4 * SECOND).await;
+    // Its server restarts, and it is at one that grants: nothing refused.
+    broker.made_again(0, false);
+    tokio::time::sleep(30 * SECOND).await;
+    assert!(
+        downs.lock().unwrap().is_empty(),
+        "refused 4 s, on an earlier connection"
+    );
+    // Refused at one server for 4 s and then at another for 4 s: 8 s
+    // refused, and on neither connection for its lease's 6 s.
+    broker.made_again(3, true);
+    tokio::time::sleep(4 * SECOND).await;
+    broker.made_again(3, true);
+    tokio::time::sleep(4 * SECOND).await;
+    assert!(
+        downs.lock().unwrap().is_empty(),
+        "counted again from each connection"
+    );
+    assert_eq!(holder(&api), Some("bor-a_1".into()));
+    tokio::time::sleep(7 * SECOND / 2).await;
+    assert_eq!(downs.lock().unwrap().len(), 1, "6 s on the one connection");
+}
+
+/// A drain at the same moment ends the writer by its stop: told to stop
+/// and serving on, or its lease already given up, a refused writer is not
+/// stepped down under it.
+#[tokio::test(start_paused = true)]
+async fn a_writer_told_to_stop_is_not_stepped_down_by_a_refusal() {
+    let (broker, _api, _elector, serving_on, downs) = a_writer_watched("refused-serving-on").await;
+    serving_on.0.at.send_replace(SERVING_ON);
+    broker.made_again(3, true);
+    tokio::time::sleep(30 * SECOND).await;
+    assert!(downs.lock().unwrap().is_empty(), "serving on, told to stop");
+
+    let (broker, api, elector, _serving_on, downs) = a_writer_watched("refused-released").await;
+    release_on_stop(&elector, "bor").await;
+    assert_eq!(holder(&api), Some(String::new()));
+    broker.made_again(3, true);
+    tokio::time::sleep(30 * SECOND).await;
+    assert!(
+        downs.lock().unwrap().is_empty(),
+        "its lease given up on its stop"
+    );
+}
+
+/// A standby `named` on the free lease of `api`, its look every second
+/// gated by `seen`: its task, ended when it holds the lease.
+fn a_standby_looking(
+    api: &Unreliable,
+    named: &str,
+    seen: &Arc<Asked>,
+) -> tokio::task::JoinHandle<bool> {
+    let mut elector = Elector::new(
+        api.clone(),
+        crate::lease::Settings {
+            name: "release-bor".into(),
+            holder: named.into(),
+            renew: Duration::from_secs(2),
+            duration: Duration::from_secs(6),
+        },
+    );
+    let seen = Arc::clone(seen);
+    tokio::spawn(async move {
+        let (_never, mut told) = tokio::sync::watch::channel(false);
+        stand_by_seeing(&mut elector, SECOND, "bor", &mut told, None, Some(&seen)).await
+    })
+}
+
+/// The gate, and condition C: with every member refused the Lease stays
+/// free -- nobody takes it, so no seat moves and no takeover is recorded --
+/// and the first member whose connection reaches a server that takes its
+/// ask takes it. A connection made again on which nothing has been asked
+/// yet takes nothing either: a writer stepped down refused comes back on
+/// one, its own Lease free before it. Without the gate both standbys took
+/// the Lease at their first look, were refused as writers, and stepped
+/// down again, for ever.
+#[tokio::test(start_paused = true)]
+async fn standbys_the_broker_refuses_take_no_free_lease_and_the_first_whose_ask_is_taken_takes_it()
+{
+    let api = Unreliable::default();
+    let on = |connection: u64, publishes: u64| Refusals {
+        connection,
+        publishes,
+        ..Refusals::default()
+    };
+    let mut members = Vec::new();
+    for named in ["bor-b_1", "bor-c_1"] {
+        let (broker, bus) = a_broker(named);
+        let seen = Arc::new(Asked::asking(&bus, "book"));
+        // Nothing asked yet on its first connection; then its ask refused.
+        assert_eq!(seen.not_taking(), Some(NotTaking::NotAskedYet));
+        let looking = a_standby_looking(&api, named, &seen);
+        members.push((broker, seen, looking));
+    }
+    tokio::time::sleep(5 * SECOND).await;
+    assert_eq!(holder(&api), None, "nothing asked yet: nobody took it");
+    for (_, seen, _) in &members {
+        seen.asked(on(1, 0), on(1, 1), false);
+        assert_eq!(seen.not_taking(), Some(NotTaking::Refused));
+    }
+    tokio::time::sleep(60 * SECOND).await;
+    assert_eq!(
+        holder(&api),
+        None,
+        "every member refused: the Lease stays free"
+    );
+    // The first's connection is made again, at a server that takes its
+    // ask: nothing asked on it yet.
+    let (broker, seen, _) = &members[0];
+    broker.made_again(0, false);
+    assert_eq!(seen.not_taking(), Some(NotTaking::NotAskedYet));
+    tokio::time::sleep(5 * SECOND).await;
+    assert_eq!(
+        holder(&api),
+        None,
+        "a new connection, nothing asked on it yet"
+    );
+    seen.asked(on(2, 0), on(2, 0), false);
+    assert_eq!(seen.not_taking(), None);
+    tokio::time::sleep(2 * SECOND).await;
+    assert_eq!(
+        holder(&api),
+        Some("bor-b_1".into()),
+        "its ask taken: it takes it"
+    );
+    let (_, _, first) = members.remove(0);
+    assert!(first.await.expect("the first's look"), "it holds the lease");
+    assert!(
+        !members[0].2.is_finished(),
+        "the other, still refused, stands by"
+    );
+}
+
+/// A standby's following tells its look what became of each ask, by the
+/// bus's count of refused publishes read around it: refused, it takes
+/// nothing; its connection made again, nothing is asked yet; its ask
+/// taken there, it may take the Lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standbys_following_tells_its_look_what_became_of_each_ask() {
+    let (broker, bus) = a_broker("refused-ask");
+    broker.refuses_asks.store(true, Ordering::SeqCst);
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let following = tokio::spawn(follow_as(
+        Arc::clone(&bus),
+        "book",
+        Duration::from_secs(5),
+        None,
+        Some(Arc::clone(&seen)),
+    ));
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    assert_eq!(seen.not_taking(), Some(NotTaking::Refused));
+    broker.made_again(0, false);
+    assert_eq!(seen.not_taking(), Some(NotTaking::NotAskedYet));
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    assert_eq!(
+        seen.not_taking(),
+        None,
+        "asked on this connection, and taken"
+    );
+    following.abort();
+}

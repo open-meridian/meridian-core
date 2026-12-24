@@ -31,7 +31,9 @@
 //! as it learns it may no longer: another member holds the lease, it could
 //! not renew within its deadline (before the lease ends, so no standby
 //! overlaps it), its store's epoch moved past its own, or a commit of its own
-//! was refused by a newer epoch. Its pod restarts it, and it comes back as
+//! was refused by a newer epoch, or the broker refused its change log's
+//! subscription on one connection for a lease duration (M2 4.1.2;
+//! `member/refused.rs`). Its pod restarts it, and it comes back as
 //! the standby. Whatever it believed in between, the epoch refused its
 //! commits: the lease is liveness, the epoch the fence.
 
@@ -47,6 +49,7 @@ use crate::lease::{Elector, KubeLeases, Leases, Settings, Standing};
 use crate::{now_ns, var};
 
 mod asked;
+mod refused;
 mod standing;
 
 use asked::Asked;
@@ -1398,6 +1401,21 @@ impl Holding {
             return;
         };
         let down = Arc::new(down);
+        // And released where the broker refuses it (M2 4.1.2): a store's
+        // writer alone, whose standby's ask is its gate (`member/refused.rs`).
+        if let Some((by, domain)) = self
+            .standing_by
+            .as_ref()
+            .and_then(|by| Some((by, by.domain?)))
+        {
+            let downing = Arc::clone(&down);
+            tokio::spawn(refused::while_writing(
+                Asked::asking(&by.bus, domain),
+                Arc::clone(&elector),
+                (component, serving_on.clone()),
+                move |component, why| downing(component, why),
+            ));
+        }
         let downing = Arc::clone(&down);
         tokio::spawn(watch_the_epoch(
             Arc::clone(&elector),
@@ -2465,8 +2483,12 @@ async fn follow_as(
             }
             _ = ask.tick() => {
                 let ticked = Instant::now();
+                let before = seen.as_ref().map(|seen| seen.refusals());
                 let asked = ask_writer(&bus, domain).await;
                 let answered_now = asked.is_ok();
+                if let (Some(seen), Some(before)) = (&seen, before) {
+                    seen.asked(before, seen.refusals(), answered_now);
+                }
                 match asked {
                     Ok(epoch) => {
                         // The writer's epoch rose -- a takeover, or a new

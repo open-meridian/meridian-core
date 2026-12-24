@@ -4,6 +4,7 @@ use meridian_changes::{Change, ChangeLog, Page, ReadChangesReply, ReadError};
 
 use super::*;
 
+mod refused;
 mod standing;
 
 /// A writer's log of one partition, `P0`, whose head the test moves.
