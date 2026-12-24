@@ -49,6 +49,8 @@ pub mod feed;
 pub mod generation;
 pub mod group_commit;
 pub mod groups;
+#[cfg(test)]
+mod heads_written;
 pub mod integrity;
 pub mod members;
 pub mod moves;
