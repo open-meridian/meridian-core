@@ -413,19 +413,15 @@ fn taken_in_order(
 }
 
 /// A write to a dataset wholly in the first database is acknowledged within
-/// its caller's wait while the second is silent. It is not yet, for two
-/// causes, each enough alone:
+/// its caller's wait while the second is silent. It is not yet: a writer
+/// group takes its writes from one stream, in the stream's order, so one to
+/// the silent database holds every write behind it. With nothing ahead of
+/// it, or no stream, it is
+/// (`a_write_recorded_beside_a_silent_database_is_never_answered_a_refusal`).
 ///
-/// - a writer group takes its writes from one stream, in the stream's
-///   order, so one to the silent database holds every write behind it;
-/// - a write recorded is answered with its datasets' place in the log, read
-///   from every database's heads (`Lake::answered`), so one with nothing
-///   ahead of it is committed and then refused.
-///
-/// Its caller hears DEADLINE_EXCEEDED, OVERLOADED with a retry-after, or
-/// that refusal, and the write may be recorded. Ended by A2, which lands
-/// with this and the cluster's own check of the lake's pause
-/// (e2e/failover/second_database.py).
+/// Its caller hears DEADLINE_EXCEEDED or OVERLOADED with a retry-after, and
+/// the write may be recorded. Ended by A2, which lands with this and the
+/// cluster's own check of the lake's pause (e2e/failover/second_database.py).
 #[test]
 #[ignore = "a known gap: a lake write waits for a silent database that does not hold it, until v32's A2"]
 fn a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent() {
@@ -460,4 +456,118 @@ fn a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent() {
         Some(&Ok(())),
         "the first database's write waits for the silent one: {answered:?}"
     );
+}
+
+/// One trade sent to the lake over its bus, as its data plugin's sidecar
+/// sends one where no stream is used: the reply, or the refusal.
+async fn sent(
+    bus: &meridian_bus::Bus,
+    dataset: &str,
+    key: &str,
+    subject: &str,
+) -> Result<meridian_domain::v1::RecordObservationsReply, String> {
+    use prost::Message;
+    let write = a_callers_write(dataset, key, subject, 1, 0).envelope;
+    bus.call_stamped(
+        meridian_lake::service::RECORD_TRADES,
+        "meridian.v1.RecordTradesRequest",
+        write.payload,
+        None,
+        Some(Duration::from_secs(20)),
+        &meridian_bus::Stamp {
+            account_scope: Some(vec![]),
+            ..Default::default()
+        },
+    )
+    .await
+    .map(|(_, reply)| meridian_domain::v1::RecordObservationsReply::decode(&reply[..]).unwrap())
+    .map_err(|refused| refused.to_string())
+}
+
+/// Each range a reply's watermark names, with its sequence there.
+fn places(reply: &meridian_domain::v1::RecordObservationsReply) -> Vec<(String, u64)> {
+    let mark = reply.watermark.as_ref().expect("a watermark");
+    mark.partitions
+        .iter()
+        .map(|at| (at.partition.clone(), at.sequence))
+        .collect()
+}
+
+/// A write recorded in the database that answers is answered with what its
+/// commit left there, no other database asked: sent to the lake itself, and
+/// taken from the stream with nothing ahead of it. It was recorded, then
+/// refused, as its answer read every database's heads.
+#[test]
+fn a_write_recorded_beside_a_silent_database_is_never_answered_a_refusal() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::new();
+    let (dataset, subject) = lake.standing_in(0, "answer");
+    let (_record, stores, member) = seated(&lake, &[(&dataset, 0)], &[]);
+    let (bus, served) =
+        ha_lake_and_bus(Arc::new(member), stores[0].groups(), "coinbase-1", &dataset);
+    let first = runtime
+        .block_on(sent(&bus, &dataset, "t1", &subject))
+        .expect("both answer");
+    assert_eq!(places(&first), [(dataset.clone(), 2)]);
+    let silence = lake.silent(1);
+    let direct = runtime.block_on(sent(&bus, &dataset, "t2", &subject));
+    let mut writer =
+        meridian_lake::write_ahead::Writer::start(served, "LAKE_WRITE_AHEAD", 0).unwrap();
+    let taken = writer.take(vec![a_callers_write(&dataset, "t3", &subject, 1, 5_000)]);
+    drop(silence);
+    let rows = lake.rows(0, &dataset);
+    assert_eq!(rows, 4, "each was recorded");
+    let direct = direct.expect("recorded, then refused");
+    assert_eq!((direct.recorded, places(&direct)), (1, vec![(dataset, 3)]));
+    let taken = taken.expect("taken").remove(0).1;
+    assert!(taken.is_ok(), "recorded, then refused: {taken:?}");
+}
+
+/// A dataset split into ranges: its writes' answers name every range of it,
+/// not the one written alone, so a catch-up from one hears no range again
+/// from its split and passes none by. While a database that may hold one is
+/// silent the answer cannot be made: refused to be sent again, saying the
+/// write is committed, and sent again it counts its row once.
+#[test]
+fn a_split_datasets_write_names_every_range_or_says_it_is_recorded_and_to_be_sent_again() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::new();
+    let (dataset, _) = lake.standing_in(0, "split");
+    let (stores, member) = lake.fresh();
+    for store in &stores {
+        store.adopt().unwrap();
+    }
+    member
+        .split_partition(&dataset, "admin-1", "two halves", 1_100)
+        .unwrap();
+    let (low, _) = halves_of("split");
+    let (bus, _served) =
+        ha_lake_and_bus(Arc::new(member), stores[0].groups(), "coinbase-1", &dataset);
+    let first = runtime
+        .block_on(sent(&bus, &dataset, "t1", &low))
+        .expect("both answer");
+    let named: Vec<String> = places(&first).into_iter().map(|(range, _)| range).collect();
+    let every = [
+        dataset.clone(),
+        format!("{dataset}/0000-7fff"),
+        format!("{dataset}/8000-ffff"),
+    ];
+    assert_eq!(named, every);
+    let silence = lake.silent(1);
+    let refused = runtime.block_on(sent(&bus, &dataset, "t2", &low));
+    drop(silence);
+    let rows = lake.rows(0, &dataset);
+    assert_eq!(rows, 3, "recorded: {refused:?}");
+    let refused = refused.expect_err("a range's place was not read");
+    assert!(
+        refused.contains("refusal-status unavailable"),
+        "for good: {refused}"
+    );
+    assert!(refused.contains("this write is committed"), "{refused}");
+    let again = runtime
+        .block_on(sent(&bus, &dataset, "t2", &low))
+        .expect("sent again");
+    assert_eq!((again.recorded, again.unchanged), (0, 1));
 }

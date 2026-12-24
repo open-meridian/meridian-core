@@ -469,6 +469,14 @@ impl Recorded {
             .map(|(_, epoch)| *epoch)
     }
 
+    /// Where this commit left `dataset`, written in its own whole range:
+    /// its one item, so its place in the change log entire. None where a
+    /// range split from it was written, whose siblings stand elsewhere.
+    pub fn left_at(&self, dataset: &str) -> Option<u64> {
+        let whole = self.epochs.iter().all(|(range, _)| range == dataset);
+        (whole && !self.epochs.is_empty() && self.head > 0).then_some(self.head)
+    }
+
     /// `partition`'s rows of this batch were committed under `epoch`.
     pub fn committed_under(&mut self, partition: &str, epoch: u64) {
         if self.epoch_of(partition).is_none() {

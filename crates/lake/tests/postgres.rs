@@ -8764,6 +8764,16 @@ fn ha_lake_over(
     instance: &str,
     dataset: &str,
 ) -> Arc<meridian_lake::service::Lake> {
+    ha_lake_and_bus(store, groups, instance, dataset).1
+}
+
+/// [`ha_lake_over`], with the bus it is served on.
+fn ha_lake_and_bus(
+    store: Arc<dyn Store>,
+    groups: meridian_changes::groups::Groups,
+    instance: &str,
+    dataset: &str,
+) -> (Arc<meridian_bus::Bus>, Arc<meridian_lake::service::Lake>) {
     use meridian_domain::v1::{InstrumentRecord, ResolveIdentifierReply, ResolveInstrumentReply};
     use meridian_lake::service;
     use prost::Message;
@@ -8814,9 +8824,14 @@ fn ha_lake_over(
             .encode_to_vec(),
         ))
     });
-    let lake = meridian_lake::service::serve_grouped(bus, store, Arc::new(SystemClock), groups);
+    let lake = meridian_lake::service::serve_grouped(
+        Arc::clone(&bus),
+        store,
+        Arc::new(SystemClock),
+        groups,
+    );
     lake.configured(&kept(&[dataset]));
-    lake
+    (bus, lake)
 }
 
 /// `datasets` kept, their trades pulled, and read by one instance.
