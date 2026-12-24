@@ -592,11 +592,39 @@ pub struct Member {
     holder: String,
 }
 
-/// A standby's look at the ownership record: whether its writer-group count
-/// is not the record's ([`crate::record::Seats::newer`]), so a member at the
-/// record's count is the one to take the lease. Blocking: the record is
-/// read.
-pub type NewerLook = dyn Fn() -> Result<bool, String> + Send + Sync;
+/// A standby's look at the ownership record: what it answers of its
+/// store's writer-group count ([`crate::record::Seats::newer`]). Blocking:
+/// the record is read.
+pub type NewerLook = dyn Fn() -> Result<Count, String> + Send + Sync;
+
+/// What the ownership record answers of a store's writer-group count, to a
+/// member that runs at one (DL 2026-12-24, "PR 254: what the third review
+/// found, ruled", 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    /// This member's: the lease is its to take.
+    Own,
+    /// Another: a member at the record's count is the one to take the
+    /// lease, and this one never takes it while the record answers so.
+    Another,
+    /// None yet: the store's migrate has not seeded it. Nobody takes its
+    /// seat until it has, and no member at another count is there to defer
+    /// to: a standby is ready as it waits, or the roll that brings the
+    /// seed's members never ends (M2 2.5, 10.13).
+    NoneYet,
+}
+
+impl Count {
+    /// What `record`, the record's count for a store, is to a member that
+    /// runs at `own`.
+    pub fn of(record: Option<u32>, own: u32) -> Self {
+        match record {
+            None => Self::NoneYet,
+            Some(count) if count == own => Self::Own,
+            Some(_) => Self::Another,
+        }
+    }
+}
 
 /// The most a writer stepping down spends giving its lease up before it
 /// ends (ruled 2026-11-16): past it, the lease lapses on its own.
@@ -700,10 +728,11 @@ impl Member {
     /// free lease, leaving it to a member at the record's count. Where it
     /// cannot tell, it takes one nobody took within one lease duration;
     /// where the record answers another count, never: its take would be
-    /// refused (PR CI 49106160552).
+    /// refused (PR CI 49106160552). Where the record holds no count yet it
+    /// takes none either, and is ready ([`Count::NoneYet`]).
     pub fn deferring_to_newer<F>(mut self, look: F) -> Self
     where
-        F: Fn() -> Result<bool, String> + Send + Sync + 'static,
+        F: Fn() -> Result<Count, String> + Send + Sync + 'static,
     {
         self.newer = Some(Arc::new(look));
         self

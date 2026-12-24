@@ -301,10 +301,21 @@ async fn a_standby_whose_tail_is_refused_makes_its_connection_again_and_takes_th
     );
 }
 
+/// The record's answer to a member at a count that is `another`'s, or its
+/// own.
+pub(in super::super) fn count(another: bool) -> Count {
+    if another {
+        Count::Another
+    } else {
+        Count::Own
+    }
+}
+
 /// What a standby's log says of a writer-group count that is not the
 /// ownership record's, and of a record not read (`asked.rs`).
 const ANOTHER_COUNT: &str =
     "a standby: not ready, the ownership record's writer-group count is not this member's";
+const NO_COUNT: &str = "a standby: ready, the ownership record holds no writer-group count for its store yet: it takes no lease until it does";
 const NOT_READ: &str =
     "a standby: ready, the ownership record was not read: a free lease is left one lease duration";
 
@@ -335,7 +346,7 @@ async fn a_standby_at_a_count_the_record_answers_as_another_is_not_ready_and_say
     let seen = Arc::new(Asked::asking(&bus, "book"));
     let another = Arc::new(AtomicBool::new(true));
     let read = Arc::clone(&another);
-    let newer: Arc<NewerLook> = Arc::new(move || Ok(read.load(Ordering::SeqCst)));
+    let newer: Arc<NewerLook> = Arc::new(move || Ok(count(read.load(Ordering::SeqCst))));
     let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
     let began = tokio::time::Instant::now();
     while began.elapsed() < 10 * SECOND {
@@ -373,6 +384,88 @@ async fn a_standby_at_a_count_the_record_answers_as_another_is_not_ready_and_say
         "the record's count its own to the take: {} ms",
         written.elapsed().as_millis()
     );
+}
+
+/// The review of b925dfdd..19d5d6f6, finding 1 (DL 2026-12-24, "what the
+/// third review found, ruled", 1; M2 2.5 and 10.13: "a v32 leased member is
+/// Ready as a standby while it waits for the seed. If its readiness waits
+/// for the seed, the roll deadlocks"). A standby of a store the record
+/// holds no writer-group count for yet -- its migrate has not seeded it --
+/// beside the writer of the release before, which holds the Lease: its ask
+/// taken and its tail held, it is ready, and says so in words of its own.
+/// The writer gone and the Lease free, it still takes nothing, for three
+/// lease durations here. Before, no count read as another count: not ready,
+/// so a roll at maxSurge 1 and maxUnavailable 0 kept the old writer, and a
+/// seed that waits for the old members to go never ran.
+#[tokio::test(start_paused = true)]
+async fn a_standby_of_a_store_the_record_has_not_seeded_is_ready_and_takes_no_lease() {
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (_broker, bus) = a_broker("ready-no-count");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let seeded = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&seeded);
+    let newer: Arc<NewerLook> =
+        Arc::new(move || Ok(Count::of(read.load(Ordering::SeqCst).then_some(2), 2)));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
+    // Its first look and its first ask are within the first second.
+    tokio::time::sleep(2 * SECOND).await;
+    assert!(
+        ready(),
+        "not ready beside the old writer, the record holding no count for its store yet: its \
+         look says {:?}, and the roll that brings the seed stops at it",
+        seen.not_taking()
+    );
+    assert_eq!(logged.count(NO_COUNT), 1, "said once, in its own words");
+    assert_eq!(logged.count(ANOTHER_COUNT), 0, "none is not another");
+    assert_eq!(logged.count(super::super::asked::READY), 0);
+    // The roll stops the old writer: its Lease released.
+    named(&api, "");
+    let freed = tokio::time::Instant::now();
+    while freed.elapsed() < 3 * LEASE {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(ready(), "ready as it waits for the seed");
+        assert_eq!(
+            holder(&api),
+            Some(String::new()),
+            "it took the free Lease {:?} on, with no count to take a seat at",
+            freed.elapsed()
+        );
+    }
+    // The seed passes: its count is the record's, and it takes the Lease.
+    seeded.store(true, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(2 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "at the record's count: it takes the free Lease, within two looks"
+    );
+    assert_eq!(logged.count(ANOTHER_COUNT), 0);
+}
+
+/// What the record's count for a store is to a member at 2: none is not
+/// another.
+#[test]
+fn no_count_in_the_record_is_not_another_count() {
+    assert_eq!(Count::of(None, 2), Count::NoneYet);
+    assert_eq!(Count::of(Some(2), 2), Count::Own);
+    assert_eq!(Count::of(Some(1), 2), Count::Another);
 }
 
 /// And where its look at the record fails it stays ready, as registered

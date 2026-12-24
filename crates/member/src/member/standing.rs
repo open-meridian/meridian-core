@@ -10,7 +10,7 @@ use meridian_bus::Bus;
 
 use super::asked::{verdict, Defers, NotTaking, NOT_ASKING};
 use super::{
-    follow_tail, give_up_if_mine, member_name, report_forever, said, Asked, Mode, NewerLook,
+    follow_tail, give_up_if_mine, member_name, report_forever, said, Asked, Count, Mode, NewerLook,
     RELEASE_TRIED_EVERY, STEP_DOWN_RELEASE,
 };
 use crate::lease::{Elector, Leases, Standing};
@@ -244,8 +244,12 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         }
         // Whether the record answered a count other than this member's at
         // this look: the deferral never falls through to a take then (the
-        // coordinator's ruling, 2026-12-13; PR CI 49106160552).
+        // coordinator's ruling, 2026-12-13; PR CI 49106160552). Or none
+        // yet: no newer member is found by that, and nothing is its to
+        // take at this look (DL 2026-12-24, "what the third review found,
+        // ruled", 1).
         let mut another_count = false;
+        let mut no_count_yet = false;
         if let Some(look) = &newer {
             let look = Arc::clone(look);
             // A look that fails or does not come back defers, as one that
@@ -255,28 +259,36 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
             // taking nothing.
             let found =
                 tokio::time::timeout(look_every, tokio::task::spawn_blocking(move || look())).await;
-            if !matches!(found, Ok(Ok(Ok(false)))) {
+            let found = match found {
+                Ok(Ok(Ok(count))) => Some(count),
+                _ => None,
+            };
+            if !matches!(found, Some(Count::Own | Count::NoneYet)) {
                 newer_seen = Some(tokio::time::Instant::now());
             }
-            another_count = matches!(found, Ok(Ok(Ok(true))));
+            another_count = found == Some(Count::Another);
+            no_count_yet = found == Some(Count::NoneYet);
             why_deferring = match found {
-                Ok(Ok(Ok(true))) => Defers::AnotherCount,
-                // Its own count: what it still defers for is what it was.
-                Ok(Ok(Ok(false))) => why_deferring,
+                Some(Count::Another) => Defers::AnotherCount,
+                Some(Count::NoneYet) => Defers::NoCountYet,
+                // Its own count: what it still defers for is what it was,
+                // and no longer that the record holds none.
+                Some(Count::Own) if why_deferring == Defers::NoCountYet => Defers::NotRead,
+                Some(Count::Own) => why_deferring,
                 // Not read, since a look that answered its own count or
                 // none: a look that answered another stands until one
                 // answers.
-                _ if why_deferring == Defers::AnotherCount && !answered_its_own => {
+                None if why_deferring == Defers::AnotherCount && !answered_its_own => {
                     Defers::AnotherCount
                 }
-                _ => Defers::NotRead,
+                None => Defers::NotRead,
             };
             answered_its_own = match found {
-                Ok(Ok(Ok(another))) => !another,
-                _ => answered_its_own,
+                Some(count) => count == Count::Own,
+                None => answered_its_own,
             };
         }
-        let deferring = newer_seen.is_some_and(|at| at.elapsed() < duration);
+        let deferring = no_count_yet || newer_seen.is_some_and(|at| at.elapsed() < duration);
         if !deferring {
             why_deferring = Defers::No;
         }
@@ -291,14 +303,14 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 Ok(Some(_)) => free_since = None,
                 Ok(None) => {
                     let since = *free_since.get_or_insert_with(tokio::time::Instant::now);
-                    if !said_deferring {
+                    if !said_deferring && !no_count_yet {
                         tracing::info!(
                             component,
                             "a standby: its writer-group count is not the ownership record's, or the record was not read; the free lease is left to a member at the record's count"
                         );
                         said_deferring = true;
                     }
-                    if since.elapsed() >= duration && !another_count {
+                    if since.elapsed() >= duration && !another_count && !no_count_yet {
                         tracing::warn!(
                             component,
                             "a standby: the ownership record was not read within the free lease's duration; taking it at this member's count"
@@ -308,7 +320,7 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 }
                 Err(_) => {}
             }
-            if newer_seen.is_some() {
+            if newer_seen.is_some() || no_count_yet {
                 tokio::select! {
                     _ = tokio::time::sleep(look_every) => {}
                     heard = told.changed() => {

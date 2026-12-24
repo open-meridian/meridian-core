@@ -119,6 +119,9 @@ pub(crate) enum Defers {
     /// The record answered a count that is not this member's: it never
     /// takes the Lease while it does.
     AnotherCount,
+    /// The record holds no count for its store yet: it takes no Lease at
+    /// a look that answers so, and nobody else could.
+    NoCountYet,
 }
 
 /// Why a standby takes no free Lease at this look.
@@ -150,6 +153,11 @@ pub(crate) const READY: &str = "a standby: ready, it could take the lease";
 /// leaves a free Lease a lease duration ([`Defers::NotRead`]).
 pub(crate) const READY_NOT_READ: &str =
     "a standby: ready, the ownership record was not read: a free lease is left one lease duration";
+/// And while the record holds no writer-group count for its store yet
+/// ([`Defers::NoCountYet`]): its migrate has not seeded it. Ready, or the
+/// roll that brings the seed's members stops at it (M2 2.5, 10.13; DL
+/// 2026-12-24, "what the third review found, ruled", 1).
+pub(crate) const READY_NO_COUNT: &str = "a standby: ready, the ownership record holds no writer-group count for its store yet: it takes no lease until it does";
 pub(crate) const NOT_READY_REFUSED: &str =
     "a standby: not ready, the broker refused its ask on this connection";
 pub(crate) const NOT_READY_TAIL_REFUSED: &str =
@@ -293,6 +301,9 @@ impl Asked {
     /// record's count on that word, and left the Lease to members that
     /// never take it (DL 2026-12-23, "a task of its own", 5; M2 4.3 step
     /// 5: "members at new counts that find no target yet stay unready").
+    /// Where the record holds no count yet it takes none either, and is
+    /// ready: both consensuses stand (DL 2026-12-24, "what the third
+    /// review found, ruled", 1).
     // INTERIM(v33): a standby whose look at the ownership record failed leaves a free Lease alone for one lease duration and stays ready, so "ready exactly when it could take the seat" does not hold for it in that time; not ready, every standby of a store would turn not ready at each failed read of the control database (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 5)
     pub(crate) fn defers(&self, defers: Defers) {
         self.said().defers = defers;
@@ -386,9 +397,10 @@ impl Asked {
         let why = match (not_taking, said.defers) {
             (None, Defers::AnotherCount) => NOT_READY_ANOTHER_COUNT,
             (None, Defers::NotRead) => READY_NOT_READ,
+            (None, Defers::NoCountYet) => READY_NO_COUNT,
             _ => why,
         };
-        said.ready = why == READY || why == READY_NOT_READ;
+        said.ready = [READY, READY_NOT_READ, READY_NO_COUNT].contains(&why);
         if said.logged != Some((why, connection)) {
             said.logged = Some((why, connection));
             if why == NOT_READY_REFUSED || why == NOT_READY_TAIL_REFUSED {
