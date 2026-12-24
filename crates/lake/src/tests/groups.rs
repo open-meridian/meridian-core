@@ -647,8 +647,32 @@ async fn a_write_only_a_part_of_which_is_another_groups_is_never_handed_on_whole
     let handed = g.broker.handed.lock().unwrap().clone();
     let refused = answered.expect_err("hourly's row is recorded nowhere");
     assert!(refused.contains("writer group 0's to write"), "{refused}");
+    let overloaded = format!(
+        "refusal-reason {} retry={}",
+        meridian_pb::v1::RefusalReason::Overloaded as i32,
+        meridian_changes::moves::HELD_RETRY_SECONDS
+    );
+    assert!(refused.contains(&overloaded), "sent again: {refused}");
     assert!(handed.is_empty(), "handed on to {handed:?}");
     assert!(g.store.heads().unwrap().is_empty(), "nothing recorded");
+}
+
+/// A write its store says another group's as its hold ends, naming no group
+/// to hand it to -- as a batch taken with others in one transaction is
+/// refused -- is answered OVERLOADED with a retry-after, sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_another_groups_as_its_hold_ends_and_not_handed_on_is_sent_again() {
+    let g = two_groups();
+    g.store.say_moved_unmarked_once("coinbase-1:hourly", 0);
+    let prices = vec![price("coinbase-1:hourly", "k", "7")];
+    let refused = write_within(&g, 1, prices, "", NO_HOLD).await.unwrap_err();
+    let overloaded = format!(
+        "refusal-reason {} retry={}",
+        meridian_pb::v1::RefusalReason::Overloaded as i32,
+        meridian_changes::moves::HELD_RETRY_SECONDS
+    );
+    assert!(refused.contains(&overloaded), "{refused}");
+    assert!(g.broker.handed.lock().unwrap().is_empty());
 }
 
 /// A write of one dataset, whole another group's as its hold ends, is still

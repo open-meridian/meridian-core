@@ -57,7 +57,7 @@ pub struct MemoryStore {
     /// A dataset whose next write is refused as another writer group's,
     /// once, as a store whose view of a range was stale refuses it.
     #[cfg(test)]
-    said_moved: Mutex<Option<(String, u32)>>,
+    said_moved: Mutex<Option<(String, u32, bool)>>,
     /// The read of the aliases that fails, counted down to it.
     #[cfg(test)]
     aliases_fail_in: Mutex<Option<usize>>,
@@ -91,7 +91,14 @@ impl MemoryStore {
     /// lock, the request marked to be handed to that group.
     #[cfg(test)]
     pub(crate) fn say_moved_once(&self, dataset: &str, group: u32) {
-        *self.said_moved.lock().unwrap() = Some((dataset.to_string(), group));
+        *self.said_moved.lock().unwrap() = Some((dataset.to_string(), group, true));
+    }
+
+    /// [`Self::say_moved_once`], the request not marked: what a store says
+    /// of a part it refuses alone, out of a batch.
+    #[cfg(test)]
+    pub(crate) fn say_moved_unmarked_once(&self, dataset: &str, group: u32) {
+        *self.said_moved.lock().unwrap() = Some((dataset.to_string(), group, false));
     }
 
     /// Fail the `nth` read of the aliases from now, that one alone: what a
@@ -417,9 +424,11 @@ impl Store for MemoryStore {
         #[cfg(test)]
         {
             let mut said = self.said_moved.lock().unwrap();
-            if said.as_ref().is_some_and(|(moved, _)| moved == dataset) {
-                let (partition, group) = said.take().unwrap();
-                meridian_bus::owners::hand_to(group);
+            if said.as_ref().is_some_and(|(moved, ..)| moved == dataset) {
+                let (partition, group, marked) = said.take().unwrap();
+                if marked {
+                    meridian_bus::owners::hand_to(group);
+                }
                 return Err(StoreError::NotOwned { partition, group });
             }
             let held = self.held_until.lock().unwrap();

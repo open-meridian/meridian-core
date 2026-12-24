@@ -93,6 +93,7 @@ v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 
 v32	crates/lake/src/service.rs	removed by contract 31's row 24 (F-P7); v32 item 3 deletes the hand-on.
 v32	crates/lake/src/service.rs	removed by contract 31's row 24 where a part handed to another group came back short; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/service.rs	removed by contract 31's row 24; v32 item 3 deletes the hand-off.
+v32	crates/lake/src/service.rs	removed by contract 31's row 24; v32 item 3 deletes the hand-off.
 v32	crates/lake/src/service.rs	sent by the instance's own credential -- the owner
 v32	crates/lake/src/service.rs	the answer to a write of a dataset split into ranges reads every database's heads, so while any does not answer a write recorded is refused, UNAVAILABLE and saying so, and again each time it is sent, recorded once, but the rows of a dataset served and not kept, in one batch with it, are served again; until it is ruled what such an answer names of a range whose database is silent, before rows PR 1b lands
 v32	crates/lake/src/service.rs	v32 takes the stream off the write path.

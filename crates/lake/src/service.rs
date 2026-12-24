@@ -2344,15 +2344,14 @@ impl Lake {
                 // other answer: left standing, a refusal of another part is
                 // replaced by that group's success, which counts its own
                 // rows alone. It stands where this answer is the write's
-                // own and every row of it is that group's; and in a write
-                // handed here, which the bus refuses by it, to be asked
-                // again, and never hands on.
+                // own, every row of it is that group's, and it was not
+                // handed here, whose answer is the member's that handed it.
                 let handed_on = !held_on
+                    && !meridian_bus::owners::handed()
                     && matches!(
                         &wrote,
                         Err(crate::store::StoreError::NotOwned { partition, .. })
-                            if meridian_bus::owners::handed()
-                                || (every_row && *partition == dataset)
+                            if every_row && *partition == dataset
                     );
                 if !handed_on {
                     meridian_bus::owners::answered_here();
@@ -2365,6 +2364,17 @@ impl Lake {
                     ) if held_on => {
                         tracing::debug!(dataset, %failed, "a write's rows held: routed again");
                         held.insert(dataset, kept.unwrap_or_default());
+                    }
+                    // Past the hold, and handed to nobody: OVERLOADED with a
+                    // retry-after, as every write whose rows are not all
+                    // accounted for (ruled 2026-11-15), so it is sent again.
+                    // INTERIM(v32): removed by contract 31's row 24; v32 item 3 deletes the hand-off.
+                    Err(failed @ crate::store::StoreError::NotOwned { .. }) => {
+                        return Err(meridian_bus::refusal_retrying(
+                            meridian_pb::v1::RefusalReason::Overloaded as i32,
+                            meridian_changes::moves::HELD_RETRY_SECONDS,
+                            failed,
+                        ));
                     }
                     Err(failed) => return Err(refusal_of(failed, field, &keys)),
                 }
