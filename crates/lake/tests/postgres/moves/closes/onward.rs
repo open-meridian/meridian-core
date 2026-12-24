@@ -5,7 +5,9 @@
 //! range's writes wait (M2 4.2, Abort; spec 6.1).
 
 use super::changed_counts::{placed, taken, Lake};
-use super::taken_back::{at_place, place, IDENTITY};
+use super::taken_back::{
+    at_place, moved, place, point, state_of, stopped_between, streamed, IDENTITY,
+};
 use super::*;
 
 /// The group that takes the range over once the count is two.
@@ -182,5 +184,79 @@ async fn the_lowest_place_counts_a_group_past_the_count_a_range_still_names() {
         made.served(0, LAST, head_of(&made.urls[0], &made.range));
         at_place(&made.urls[0], LAST, 20);
         assert_eq!(lowest(&made), 21, "moved on and taken again");
+    });
+}
+
+/// Group 1's writer takes from the stream, from its place on, every write of
+/// `of`'s to 9 that is there for it, until one is refused.
+fn delivered(store: &PostgresStore, url: &str, of: impl Fn(u64) -> Option<String>) {
+    loop {
+        let after = place(url, 1).unwrap() as u64;
+        let Some(next) = (after + 1..=9).find(|at| of(*at).is_some()) else {
+            return;
+        };
+        // A place stepped back keeps its time, which `taken` does not read.
+        at_place(url, 1, after as i64);
+        if taken(store, &of(next).unwrap(), (after, next)).is_err() {
+            return;
+        }
+    }
+}
+
+/// Two ranges let go toward one group, the open of each lost, and opened in
+/// either order with the group's writer taking from the stream between: the
+/// place goes back to each one's own point, and each write is taken once,
+/// those that come a second time too.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranges_opened_in_either_order_have_each_write_once() {
+    tokio::task::block_in_place(|| {
+        for first_opened in [0, 1] {
+            let (a, record, even) = streamed(&format!("lake-two-points{first_opened}"));
+            let odd = (0..)
+                .map(|n| format!("{even}-{n}"))
+                .find(|range| placed(range, 2) == 0)
+                .unwrap();
+            let row = trade(&odd, "second", "BTC-USD", 22);
+            a.zeros[0].record(&odd, vec![row], 3_100).unwrap();
+            assignment::seed(&mut session(&record), &item(&odd), 0, 0, 1).unwrap();
+            stopped_between(&even, || moved(&a, &record, &even));
+            // Group 0 passes the first range's, no longer its own.
+            taken(&a.zeros[0], &odd, (1, 3)).unwrap();
+            taken(&a.zeros[0], &odd, (3, 5)).unwrap();
+            stopped_between(&odd, || moved(&a, &record, &odd));
+            assert_eq!(point(&a.urls[0], 1, &even), Some(1));
+            assert_eq!(point(&a.urls[0], 1, &odd), Some(5));
+            at_place(&a.urls[1], 1, 9);
+            let ranges = [even.clone(), odd.clone()];
+            let of = |at: u64| (at > 1).then(|| ranges[(at % 2) as usize].clone());
+            let later = &ranges[1 - first_opened];
+            stopped_between(later, || sweep(&a, &record));
+            assert_eq!(state_of(&a.urls[1], &ranges[first_opened]), "open");
+            assert_eq!(place(&a.urls[1], 1), Some([1, 5][first_opened]));
+            let by = take_items_of(&record, 1, "lake-1");
+            a.ones[1].take_over(&by).expect("its take raised");
+            delivered(&a.ones[1], &a.urls[1], &of);
+            sweep(&a, &record);
+            assert_eq!(state_of(&a.urls[1], later), "open");
+            assert!(place(&a.urls[1], 1) <= Some([5, 1][first_opened]));
+            delivered(&a.ones[1], &a.urls[1], &of);
+            assert_eq!(place(&a.urls[1], 1), Some(9), "taken to the last");
+            for (range, writes) in [(&even, [2, 4, 6, 8]), (&odd, [3, 5, 7, 9])] {
+                let keys: Vec<String> = session(&a.urls[1])
+                    .query(
+                        "SELECT row_key FROM lake_row WHERE partition = $1 ORDER BY sequence",
+                        &[range],
+                    )
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                for write in writes {
+                    let name = format!("w{write}");
+                    let held = keys.iter().filter(|key| key.contains(&name)).count();
+                    assert_eq!(held, 1, "{name} of {range}: {keys:?}");
+                }
+            }
+        }
     });
 }
