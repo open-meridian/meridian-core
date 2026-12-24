@@ -93,6 +93,26 @@ impl Silence {
     }
 }
 
+/// What a fixture made, dropped as its test's body ends: its stores are
+/// never dropped, their sessions never answering, so the last clone of
+/// each database's and the record's `Scratch` never is, and the run left
+/// them behind (PO 65; `check-store-leftovers`).
+struct Swept(Vec<Scratch>);
+
+impl Swept {
+    fn after(h: &TwoDatabases) -> Swept {
+        Swept(h.urls.iter().chain([&h.record]).cloned().collect())
+    }
+}
+
+impl Drop for Swept {
+    fn drop(&mut self) {
+        for made in &self.0 {
+            made.drop_now();
+        }
+    }
+}
+
 /// Bytes carried from one end to the other until `silent`: then neither
 /// read nor closed. Until `broken`: then closed.
 fn carry(mut from: TcpStream, mut to: TcpStream, silent: &AtomicBool, broken: &AtomicBool) {
@@ -177,6 +197,7 @@ async fn served_beside_a_silent_database() -> Result<(), String> {
             })
         }
     }));
+    let _swept = Swept::after(&h);
     assert_eq!((h.one.1.of(&away), h.one.1.of(&home)), (0, 1));
     let served = accounts_in("ACC-SILENT-A", &away, 1, &h.one.0, h.one.1.as_ref())
         .await
@@ -387,6 +408,7 @@ async fn priced_beside_a_silent_database() -> Result<(), String> {
             })
         }
     }));
+    let _swept = Swept::after(&h);
     assert_eq!((h.one.1.of(&away), h.one.1.of(&home)), (0, 1));
     resolving_the_call(&h.one.0);
     meridian_domain::money::learn("USD", "INS-CASH-USD");
@@ -487,6 +509,7 @@ async fn gated_beside_a_lost_database(lost: fn(&Silence)) -> Result<(), String> 
             })
         }
     }));
+    let _swept = Swept::after(&h);
     assert_eq!((h.one.1.of(&away), h.zero.1.of(&at_home)), (0, 0));
     meridian_domain::money::learn("USD", "INS-CASH-USD");
     let mut acted = Vec::new();
