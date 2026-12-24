@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use meridian_bus::Bus;
 
-use super::asked::{verdict, NotTaking, NOT_ASKING};
+use super::asked::{verdict, Defers, NotTaking, NOT_ASKING};
 use super::{
     follow_tail, give_up_if_mine, member_name, report_forever, said, Asked, Mode, NewerLook,
     RELEASE_TRIED_EVERY, STEP_DOWN_RELEASE,
@@ -74,6 +74,10 @@ impl StandingBy {
         let reporting = tokio::spawn(report_forever(Arc::clone(&self.bus), self.component));
         let mut tasks = Vec::new();
         if let Some((domain, seen)) = self.domain.zip(seen.clone()) {
+            // Not ready before its look first reads the record's count.
+            if self.newer.is_some() {
+                seen.defers(Defers::NotLooked);
+            }
             // Subscribed before its verdict first asks the broker for it:
             // the broker answers "held" of a subject nobody subscribed to.
             let tail = self
@@ -215,6 +219,11 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
     // own clock (ruled 2026-11-16).
     let mut newer_seen: Option<tokio::time::Instant> = None;
     let mut free_since: Option<tokio::time::Instant> = None;
+    // Why it defers, for its readiness (`asked.rs`): to a count the record
+    // answered, at its last look that answered one not its own; or for a
+    // record not read.
+    let mut why_deferring = Defers::No;
+    let mut answered_its_own = false;
     let duration = elector.settings().duration;
     // A look that failed may have taken the lease: its write landed and
     // its answer was lost (the review's L2).
@@ -249,10 +258,29 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 newer_seen = Some(tokio::time::Instant::now());
             }
             another_count = matches!(found, Ok(Ok(Ok(true))));
+            why_deferring = match found {
+                Ok(Ok(Ok(true))) => Defers::AnotherCount,
+                // Its own count: what it still defers for is what it was.
+                Ok(Ok(Ok(false))) => why_deferring,
+                // Not read, since a look that answered its own count or
+                // none: a look that answered another stands until one
+                // answers.
+                _ if why_deferring == Defers::AnotherCount && !answered_its_own => {
+                    Defers::AnotherCount
+                }
+                _ => Defers::NotRead,
+            };
+            answered_its_own = match found {
+                Ok(Ok(Ok(another))) => !another,
+                _ => answered_its_own,
+            };
         }
         let deferring = newer_seen.is_some_and(|at| at.elapsed() < duration);
+        if !deferring {
+            why_deferring = Defers::No;
+        }
         if let Some(seen) = seen {
-            seen.defers(deferring);
+            seen.defers(why_deferring);
         }
         if !deferring {
             free_since = None;

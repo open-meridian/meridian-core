@@ -101,6 +101,26 @@ enum Tail {
     Refused(u64),
 }
 
+/// Whether a standby's look defers to a member at the ownership record's
+/// writer-group count, and why (`standing.rs`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Defers {
+    /// It does not.
+    #[default]
+    No,
+    /// Its look has not read the record yet, this time it stands by: not
+    /// ready, and nothing said of it, until it has -- within one look. Its
+    /// ask and its tail may be seen before its first look returns, and
+    /// "ready" said then was said by a member the record's count forbids.
+    NotLooked,
+    /// The record was not read: it leaves a free Lease one lease duration,
+    /// then takes it at its own count.
+    NotRead,
+    /// The record answered a count that is not this member's: it never
+    /// takes the Lease while it does.
+    AnotherCount,
+}
+
 /// Why a standby takes no free Lease at this look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NotTaking {
@@ -126,10 +146,10 @@ pub(crate) const NOT_ASKING: &str =
 /// (`connection`): what reads a pod's log holds a standby not ready to one
 /// of these.
 pub(crate) const READY: &str = "a standby: ready, it could take the lease";
-/// What it says instead while it leaves a free Lease to a member at the
-/// ownership record's writer-group count ([`Asked::defers`]).
-pub(crate) const READY_DEFERRING: &str =
-    "a standby: ready, leaving a free lease to a member at the record's writer-group count";
+/// What it says instead while the ownership record is not read and it
+/// leaves a free Lease a lease duration ([`Defers::NotRead`]).
+pub(crate) const READY_NOT_READ: &str =
+    "a standby: ready, the ownership record was not read: a free lease is left one lease duration";
 pub(crate) const NOT_READY_REFUSED: &str =
     "a standby: not ready, the broker refused its ask on this connection";
 pub(crate) const NOT_READY_TAIL_REFUSED: &str =
@@ -140,6 +160,11 @@ pub(crate) const NOT_READY_NO_CONNECTION: &str =
     "a standby: not ready, it has no connection to the broker now";
 pub(crate) const NOT_READY_TAIL: &str =
     "a standby: not ready, the broker does not hold its change log's tail yet";
+/// And while the record answers a count that is not its own
+/// ([`Defers::AnotherCount`]): it takes no Lease, so it is not ready.
+pub(crate) const NOT_READY_ANOTHER_COUNT: &str =
+    "a standby: not ready, the ownership record's writer-group count is not this member's";
+
 #[derive(Default)]
 struct Said {
     /// What became of its last ask.
@@ -153,7 +178,7 @@ struct Said {
     /// What the broker said of its change log's tail.
     tail: Tail,
     /// Whether its look defers to a member at the record's count.
-    defers: bool,
+    defers: Defers,
 }
 
 impl Asked {
@@ -260,11 +285,16 @@ impl Asked {
         one
     }
 
-    /// Its look defers, or no longer does, to a member at the ownership
-    /// record's writer-group count (`standing.rs`): it leaves a free Lease
-    /// alone, and its log does not say it could take it.
+    /// Whether its look defers to a member at the ownership record's
+    /// writer-group count, and why (`standing.rs`), which only its look
+    /// writes. Where the record answered another count it takes no Lease
+    /// and is not ready: read as ready, a roll beside a migrate Job that
+    /// has not written the new count yet removed the members at the
+    /// record's count on that word, and left the Lease to members that
+    /// never take it (DL 2026-12-23, "a task of its own", 5; M2 4.3 step
+    /// 5: "members at new counts that find no target yet stay unready").
     // INTERIM(v33): a standby whose writer-group count is not the ownership record's leaves a free Lease alone and stays ready, so "ready exactly when it could take the seat" does not hold for it; not ready, a roll that changes the count may never remove the members at the record's count (not traced); its log says which (the review of ebbdb1e5..c2c7e322, F6)
-    pub(crate) fn defers(&self, defers: bool) {
+    pub(crate) fn defers(&self, defers: Defers) {
         self.said().defers = defers;
     }
 
@@ -338,8 +368,9 @@ impl Asked {
     }
 
     /// Whether this standby is ready, said in its log where it changed:
-    /// where it could take the Lease ([`Self::not_taking`]). Only its
-    /// verdict's task says it ([`verdict`]).
+    /// where it could take the Lease ([`Self::not_taking`]) and its look
+    /// does not defer to another writer-group count ([`Self::defers`]).
+    /// Only its verdict's task says it ([`verdict`]).
     // INTERIM(v33): a node lost with a store's writer and its standby's broker server on it has never been run: the standby takes the Lease only once its connection is made again and an ask taken there, by reading about 2 s more beside a lapse of 6 s; no 10 s is claimed for the node class before the case runs (DL 2026-12-23, "PR 254's last points", 1)
     // INTERIM(v33): neither `meridian status` nor `doctor` names a store whose Lease is free because no member has a connection to the broker ("no writer: no member has a connection to the broker"); the member's log and its readiness reason say it, until the CLI's next release
     // INTERIM(v33): a standby beside a live writer of its own release that has stopped answering reads ready, its lag reported and not judged; a roll then replaces the frozen writer (DL 2026-12-23, third round)
@@ -347,11 +378,16 @@ impl Asked {
         let connection = self.refusals().connection;
         let (not_taking, why) = self.judged();
         let mut said = self.said();
-        let why = match not_taking {
-            None if said.defers => READY_DEFERRING,
+        if not_taking.is_none() && said.defers == Defers::NotLooked {
+            said.ready = false;
+            return false;
+        }
+        let why = match (not_taking, said.defers) {
+            (None, Defers::AnotherCount) => NOT_READY_ANOTHER_COUNT,
+            (None, Defers::NotRead) => READY_NOT_READ,
             _ => why,
         };
-        said.ready = why == READY || why == READY_DEFERRING;
+        said.ready = why == READY || why == READY_NOT_READ;
         if said.logged != Some((why, connection)) {
             said.logged = Some((why, connection));
             if why == NOT_READY_REFUSED || why == NOT_READY_TAIL_REFUSED {

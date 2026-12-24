@@ -301,15 +301,26 @@ async fn a_standby_whose_tail_is_refused_makes_its_connection_again_and_takes_th
     );
 }
 
-/// The review's F6, its words: a standby that leaves a free Lease to a
-/// member at the ownership record's writer-group count stays ready (the
-/// register's line in `asked.rs`), and its log does not say it could take
-/// the Lease.
-#[test]
-fn a_deferring_standbys_log_does_not_say_it_could_take_the_lease() {
-    use super::super::asked::{READY, READY_DEFERRING};
+/// What a standby's log says of a writer-group count that is not the
+/// ownership record's, and of a record not read (`asked.rs`).
+const ANOTHER_COUNT: &str =
+    "a standby: not ready, the ownership record's writer-group count is not this member's";
+const NOT_READ: &str =
+    "a standby: ready, the ownership record was not read: a free lease is left one lease duration";
+
+/// F6, settled (DL 2026-12-23, "a task of its own", 5). A standby whose
+/// look at the ownership record answers a writer-group count that is not
+/// its own never takes the Lease while it does, so it is not ready, and
+/// its log says why: its ask taken and its tail held all the while. Read
+/// as ready, a roll beside a migrate Job that had not written the new
+/// count yet removed the members at the record's count on that word, and
+/// left a free Lease to members that never take it. Once the record
+/// answers its count it takes the Lease, here at its next look: it has
+/// seen it free a lease duration.
+#[tokio::test(start_paused = true)]
+async fn a_standby_at_a_count_the_record_answers_as_another_is_not_ready_and_says_why() {
     let logged = Warned::default();
-    let dispatch = tracing::Dispatch::new(
+    let _logging = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::INFO)
             .with_ansi(false)
@@ -319,19 +330,90 @@ fn a_deferring_standbys_log_does_not_say_it_could_take_the_lease() {
             })
             .finish(),
     );
-    tracing::dispatcher::with_default(&dispatch, || {
-        let seen = Asked::default();
-        let now = meridian_bus::Refusals::default();
-        seen.asked(now, now, true);
-        assert!(seen.tail_held(now, now));
-        seen.defers(true);
-        assert!(seen.ready(), "ready, as registered");
-        assert_eq!(logged.count(READY), 0, "it could not: its look defers");
-        assert_eq!(logged.count(READY_DEFERRING), 1);
-        seen.defers(false);
-        assert!(seen.ready());
-        assert_eq!(logged.count(READY), 1, "its look defers no longer");
-    });
+    let (_broker, bus) = a_broker("ready-another-count");
+    let api = Unreliable::default();
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let another = Arc::new(AtomicBool::new(true));
+    let read = Arc::clone(&another);
+    let newer: Arc<NewerLook> = Arc::new(move || Ok(read.load(Ordering::SeqCst)));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < 10 * SECOND {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Its first look and its first ask are within the first second.
+        if began.elapsed() < 2 * SECOND {
+            continue;
+        }
+        assert!(
+            !ready(),
+            "ready {:?} on, at a count the record answers as another: it takes no Lease, and a \
+             roll removes a member at the record's count on this word",
+            began.elapsed()
+        );
+    }
+    assert_eq!(seen.not_taking(), None, "its ask taken and its tail held");
+    assert_eq!(holder(&api), None, "it leaves the free Lease");
+    assert_eq!(
+        logged.count(ANOTHER_COUNT),
+        1,
+        "said once, in its own words"
+    );
+    assert_eq!(logged.count("a standby: ready"), 0, "and never ready");
+    // The migrate Job writes its count.
+    another.store(false, Ordering::SeqCst);
+    let written = tokio::time::Instant::now();
+    assert_eq!(
+        tokio::time::timeout(LEASE + 2 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "at the record's count: it takes the free Lease"
+    );
+    println!(
+        "the record's count its own to the take: {} ms",
+        written.elapsed().as_millis()
+    );
+}
+
+/// And where its look at the record fails it stays ready, as registered
+/// (`asked.rs`): it leaves a free Lease one lease duration and then takes
+/// it at its own count, and its log says the record was not read, not
+/// that it could take the Lease. Not ready here, every standby of a store
+/// would turn not ready at each failed read of the control database.
+#[tokio::test(start_paused = true)]
+async fn a_standby_whose_look_at_the_record_fails_stays_ready_and_says_the_record_was_not_read() {
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (_broker, bus) = a_broker("ready-not-read");
+    let api = Unreliable::default();
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let failing: Arc<NewerLook> =
+        Arc::new(|| Err("the read of the seat (SELECT ownership_seat_now): refused".into()));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(failing));
+    tokio::time::sleep(3 * SECOND).await;
+    assert!(ready(), "the record not read: ready, as registered");
+    assert_eq!(holder(&api), None, "leaving the free Lease meanwhile");
+    assert_eq!(logged.count(NOT_READ), 1);
+    assert_eq!(
+        logged.count(super::super::asked::READY),
+        0,
+        "it could not take the Lease yet, and does not say so"
+    );
+    assert_eq!(logged.count(ANOTHER_COUNT), 0);
+    assert_eq!(
+        tokio::time::timeout(LEASE, standing).await.map(Result::ok),
+        Ok(Some(true)),
+        "it takes the Lease at its own count after a lease duration"
+    );
 }
 
 /// The book's standby `bor-b_1` beside its writer `bor-old_1`, ready, as
