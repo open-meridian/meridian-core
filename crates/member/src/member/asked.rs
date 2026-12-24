@@ -113,11 +113,13 @@ pub(crate) enum Defers {
     /// ask and its tail may be seen before its first look returns, and
     /// "ready" said then was said by a member the record's count forbids.
     NotLooked,
-    /// The record was not read: it leaves a free Lease one lease duration,
-    /// then takes it at its own count.
+    /// The record was not read: it takes no free Lease until one lease
+    /// duration after the record's last answer, then takes one at its own
+    /// count.
     NotRead,
     /// The record answered a count that is not this member's: it never
-    /// takes the Lease while it does.
+    /// takes the Lease while it does, nor while the record is not read
+    /// after it did.
     AnotherCount,
     /// The record holds no count for its store yet: it takes no Lease at
     /// a look that answers so, and nobody else could.

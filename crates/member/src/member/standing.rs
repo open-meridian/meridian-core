@@ -224,7 +224,12 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
     // answered, at its last look that answered one not its own; or for a
     // record not read.
     let mut why_deferring = Defers::No;
-    let mut answered_its_own = false;
+    // What the record last answered, and when: before any answer, when it
+    // began to stand by. A look that fails defers to it for one lease
+    // duration, and for good where it answered another count (DL
+    // 2026-12-24, "what the third review found, ruled", 2).
+    let mut last_answer: (Option<Count>, tokio::time::Instant) =
+        (None, tokio::time::Instant::now());
     let duration = elector.settings().duration;
     // A look that failed may have taken the lease: its write landed and
     // its answer was lost (the review's L2).
@@ -248,8 +253,7 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         // yet: no newer member is found by that, and nothing is its to
         // take at this look (DL 2026-12-24, "what the third review found,
         // ruled", 1).
-        let mut another_count = false;
-        let mut no_count_yet = false;
+        let mut found = None;
         if let Some(look) = &newer {
             let look = Arc::clone(look);
             // A look that fails or does not come back defers, as one that
@@ -257,17 +261,15 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
             // 2026-12-13): fails closed. A take at a count not the
             // record's is refused, and its taker would hold the lease
             // taking nothing.
-            let found =
+            let looked =
                 tokio::time::timeout(look_every, tokio::task::spawn_blocking(move || look())).await;
-            let found = match found {
+            found = match looked {
                 Ok(Ok(Ok(count))) => Some(count),
                 _ => None,
             };
             if !matches!(found, Some(Count::Own | Count::NoneYet)) {
                 newer_seen = Some(tokio::time::Instant::now());
             }
-            another_count = found == Some(Count::Another);
-            no_count_yet = found == Some(Count::NoneYet);
             why_deferring = match found {
                 Some(Count::Another) => Defers::AnotherCount,
                 Some(Count::NoneYet) => Defers::NoCountYet,
@@ -275,19 +277,16 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 // and no longer that the record holds none.
                 Some(Count::Own) if why_deferring == Defers::NoCountYet => Defers::NotRead,
                 Some(Count::Own) => why_deferring,
-                // Not read, since a look that answered its own count or
-                // none: a look that answered another stands until one
-                // answers.
-                None if why_deferring == Defers::AnotherCount && !answered_its_own => {
-                    Defers::AnotherCount
-                }
+                // Not read: a look that answered another count stands
+                // until one answers.
+                None if last_answer.0 == Some(Count::Another) => Defers::AnotherCount,
                 None => Defers::NotRead,
             };
-            answered_its_own = match found {
-                Some(count) => count == Count::Own,
-                None => answered_its_own,
-            };
+            if found.is_some() {
+                last_answer = (found, tokio::time::Instant::now());
+            }
         }
+        let no_count_yet = found == Some(Count::NoneYet);
         let deferring = no_count_yet || newer_seen.is_some_and(|at| at.elapsed() < duration);
         if !deferring {
             why_deferring = Defers::No;
@@ -310,12 +309,32 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                         );
                         said_deferring = true;
                     }
-                    if since.elapsed() >= duration && !another_count && !no_count_yet {
-                        tracing::warn!(
-                            component,
-                            "a standby: the ownership record was not read within the free lease's duration; taking it at this member's count"
-                        );
-                        newer_seen = None;
+                    match found {
+                        // Its own count, and the Lease left a lease
+                        // duration to a member the record no longer
+                        // answers for.
+                        Some(Count::Own) if since.elapsed() >= duration => {
+                            tracing::info!(
+                                component,
+                                "a standby: the ownership record answers this member's count, and nobody took the lease left free one lease duration; taking it"
+                            );
+                            newer_seen = None;
+                        }
+                        // Not read for one lease duration since it last
+                        // answered, however long the Lease has been free;
+                        // and never where it last answered another count:
+                        // not ready, it takes nothing until the record
+                        // answers its own.
+                        None if last_answer.0 != Some(Count::Another)
+                            && last_answer.1.elapsed() >= duration =>
+                        {
+                            tracing::warn!(
+                                component,
+                                "a standby: the ownership record has not been read for one lease duration; taking the free lease at this member's count"
+                            );
+                            newer_seen = None;
+                        }
+                        _ => {}
                     }
                 }
                 Err(_) => {}

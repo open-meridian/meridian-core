@@ -509,6 +509,102 @@ async fn a_standby_whose_look_at_the_record_fails_stays_ready_and_says_the_recor
     );
 }
 
+/// The review of b925dfdd..19d5d6f6, finding 2 (DL 2026-12-24, "what the
+/// third review found, ruled", 2): a member last told "another count"
+/// never falls through to a take on a look that failed. A standby beside a
+/// free Lease, the record answering another count for ten seconds and then
+/// not read for three lease durations: not ready throughout, and the Lease
+/// never taken. Before, the first look that failed took the Lease at once
+/// -- it had been free a lease duration -- at a count the record refuses,
+/// while the member said it was not ready.
+#[tokio::test(start_paused = true)]
+async fn a_standby_last_told_another_count_takes_no_lease_on_a_look_that_fails() {
+    let (_broker, bus) = a_broker("ready-another-then-unread");
+    let api = Unreliable::default();
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    // 0: another count; 1: not read; 2: its own.
+    let answers = Arc::new(AtomicU64::new(0));
+    let read = Arc::clone(&answers);
+    let newer: Arc<NewerLook> = Arc::new(move || match read.load(Ordering::SeqCst) {
+        0 => Ok(Count::Another),
+        1 => Err("the read of the seat (SELECT ownership_seat_now): refused".into()),
+        _ => Ok(Count::Own),
+    });
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < 10 * SECOND + 3 * LEASE {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if began.elapsed() >= 10 * SECOND {
+            answers.store(1, Ordering::SeqCst);
+        }
+        assert_eq!(
+            holder(&api),
+            None,
+            "it took the free Lease {:?} on, last told another count and the record not read \
+             since {:?}: at a count the record refuses",
+            began.elapsed(),
+            began.elapsed().saturating_sub(10 * SECOND)
+        );
+        // Its first look and its first ask are within the first second.
+        assert!(
+            began.elapsed() < 2 * SECOND || !ready(),
+            "ready {:?} on: it takes no Lease",
+            began.elapsed()
+        );
+    }
+    assert_eq!(seen.not_taking(), None, "its ask taken and its tail held");
+    // The record answers its count: the Lease is its to take.
+    answers.store(2, Ordering::SeqCst);
+    assert_eq!(
+        tokio::time::timeout(LEASE + 2 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "at the record's count: it takes the free Lease"
+    );
+}
+
+/// And for a member never told so, the lease duration runs from the
+/// record's last answer, not from when the Lease became free. A standby
+/// beside a free Lease whose looks at the record fail, but for one at 5 s
+/// that answers its own count: it takes the Lease a lease duration after
+/// that answer, and a look. Before, it took it at 6 s, the Lease free that
+/// long: one second after the record had answered.
+#[tokio::test(start_paused = true)]
+async fn a_look_that_fails_leaves_a_free_lease_a_lease_duration_from_the_records_last_answer() {
+    let (api, mut elector, _tell, mut told) = standing_by(Duration::ZERO);
+    let looks = Arc::new(AtomicU64::new(0));
+    let looked = Arc::clone(&looks);
+    // A look a second: the sixth, at 5 s, answers.
+    let newer: Arc<NewerLook> = Arc::new(move || match looked.fetch_add(1, Ordering::SeqCst) {
+        5 => Ok(Count::Own),
+        _ => Err("the read of the seat (SELECT ownership_seat_now): refused".into()),
+    });
+    let began = tokio::time::Instant::now();
+    let waiting =
+        tokio::spawn(
+            async move { stand_by(&mut elector, SECOND, "bor", &mut told, Some(newer)).await },
+        );
+    let early = tokio::time::timeout(5 * SECOND + LEASE - SECOND / 2, async {
+        while api.held.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    assert!(
+        early.is_err(),
+        "it took the free Lease {:?} in, the record last read at 5 s: under a lease duration \
+         after its last answer",
+        began.elapsed()
+    );
+    assert!(waiting.await.unwrap(), "it takes the lease at the bound");
+    let waited = began.elapsed();
+    assert!(
+        waited <= 5 * SECOND + LEASE + SECOND,
+        "it took the lease after {waited:?}: 5 s, one lease duration and a look were wanted"
+    );
+}
+
 /// The book's standby `bor-b_1` beside its writer `bor-old_1`, ready, as
 /// its following's reads begin to hang: four partitions to read back, the
 /// writer's epoch risen, each read answered too late. Its follow loop is
