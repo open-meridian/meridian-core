@@ -334,7 +334,7 @@ impl Asked {
     /// Where the record holds no count yet it takes none either, and is
     /// ready: both consensuses stand (DL 2026-12-24, "what the third
     /// review found, ruled", 1).
-    // INTERIM(v33): a standby whose look at the ownership record failed leaves a free Lease alone for one lease duration and stays ready, so "ready exactly when it could take the seat" does not hold for it in that time; not ready, every standby of a store would turn not ready at each failed read of the control database (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 5)
+    // INTERIM(v33): a standby whose look at the ownership record failed takes no free Lease until one lease duration after the record's last answer and stays ready, so "ready exactly when it could take the seat" does not hold for it in that time; not ready, every standby of a store would turn not ready at each failed read of the control database (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 5)
     pub(crate) fn defers(&self, defers: Defers) {
         self.said().defers = defers;
     }
@@ -506,6 +506,7 @@ pub(crate) async fn verdict(bus: Arc<Bus>, domain: &'static str, seen: Arc<Asked
         let (bus, before) = (Arc::clone(&bus), seen.refusals());
         Box::pin(async move { (before, taken(&super::ask_writer(&bus, domain).await)) })
     };
+    // INTERIM(v33): "tail held" is the bus's answer of every server of the broker it reaches, not of the member's own alone: with one server that takes clients and has lost its routes, each check waits up to 5 s there and ends not settled, and a standby whose connection is made in that time stays "tail not held", not ready and taking nothing, though its own server holds its tail; a roll of the broker one server at a time passes an unreachable server over and clears itself; by reading, not run (the review of b925dfdd..19d5d6f6, finding 6, unsure; DL 2026-12-24, "PR 254: what the third review found, ruled", 4)
     let ask_for_the_tail = || -> Begun<Result<(), meridian_bus::BusError>> {
         let (bus, tail, before) = (Arc::clone(&bus), tail.clone(), seen.refusals());
         Box::pin(async move { (before, bus.subscribed_to(&tail).await) })
