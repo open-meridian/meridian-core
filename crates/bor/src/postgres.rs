@@ -6992,6 +6992,11 @@ impl PostgresStore {
         self.fence.hold_owed(partition, why, mismatch);
     }
 
+    /// The words `partition` is held with as a mismatch, where it is.
+    pub(crate) fn mismatch(&self, partition: &str) -> Option<String> {
+        self.fence.mismatch(partition)
+    }
+
     /// The mover found nothing more against `partition`.
     pub(crate) fn settled(&self, partition: &str) {
         self.fence.settled(partition);

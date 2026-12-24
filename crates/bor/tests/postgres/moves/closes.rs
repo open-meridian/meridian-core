@@ -25,6 +25,8 @@ mod lower;
 mod mark;
 #[path = "closes/reopens.rs"]
 mod reopens;
+#[path = "closes/strays.rs"]
+mod strays;
 #[path = "closes/unheld.rs"]
 mod unheld;
 #[path = "closes/unrecorded.rs"]

@@ -5,7 +5,7 @@
 //! order in this database is the group's row, the head, the record.
 
 use meridian_changes::as_read::AsRead;
-use meridian_changes::back_open::{Held as HeldIn, State};
+use meridian_changes::back_open::{Held as HeldIn, State, Stray};
 use meridian_changes::token::Token;
 
 use super::*;
@@ -300,6 +300,67 @@ impl PostgresStore {
         )
         .map_err(unavailable)?;
         Ok(())
+    }
+
+    /// What `decide` makes of `partition`'s head here, open where the record
+    /// `read` names another database, and of its digest: under its lock,
+    /// once the record is asked again. An earlier source is let go at the
+    /// sequence it is at, naming the group the record does, marked whole no
+    /// more, as a move toward another database leaves it; a mismatch changes
+    /// nothing here, and is given to `hold` while the lock is held.
+    pub(crate) fn settle_stray(
+        &self,
+        partition: &str,
+        read: &AsRead,
+        decide: impl FnOnce(HeldIn, Vec<u8>) -> Result<Option<Stray>>,
+        hold: impl FnOnce(&str),
+    ) -> Result<Option<Stray>> {
+        let mut conn = self.conn()?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            let held = self.lock_as_read("book.look.stray", tx, partition, Some(read), None)?;
+            let tip = tip_of(&mut **tx, partition)?;
+            let Some((held, tip)) = held.zip(tip).filter(|(held, _)| !held.let_go) else {
+                // Let go by another act since it was listed.
+                return Ok(None);
+            };
+            let decided = decide(tip.held_in(&self.named_here(), held.token), held.digest)?;
+            match &decided {
+                Some(Stray::LetGo) => {
+                    let group = read.row().writer_group as i32;
+                    tx.execute(
+                        "UPDATE book_partition_head
+                            SET state = 'let-go', writer_group = $2, copy_whole = false
+                          WHERE partition = $1",
+                        &[&partition, &group],
+                    )
+                    .map_err(unavailable)?;
+                }
+                Some(Stray::Mismatch(words)) => {
+                    // Read for longer than the lock is held, it is not held now.
+                    tx.batch_execute("").map_err(unavailable)?;
+                    hold(words);
+                }
+                None => {}
+            }
+            Ok(decided)
+        })
+    }
+
+    /// The digest a head of `partition` here at `sequence` has: that of the
+    /// entry ending there, and none for a head at 0. None where no entry
+    /// ends there.
+    pub(crate) fn digest_at(&self, partition: &str, sequence: u64) -> Result<Option<Vec<u8>>> {
+        if sequence == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let entry = self
+            .conn()?
+            .query_opt(
+                "SELECT digest FROM book_entry WHERE partition = $1 AND last_sequence = $2",
+                &[&partition, &(sequence as i64)],
+            )
+            .map_err(unavailable)?;
+        Ok(entry.map(|row| row.get::<_, Option<Vec<u8>>>(0).unwrap_or_default()))
     }
 
     /// `held`, `partition`'s head here, is not one a mover after this one

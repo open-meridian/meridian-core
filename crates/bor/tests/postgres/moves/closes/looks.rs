@@ -39,7 +39,7 @@ const fn line(act: &'static str, ready: fn() -> Ready) -> Line {
     }
 }
 
-const LINES: [Line; 13] = [
+const LINES: [Line; 14] = [
     line("book.look.copy", over_a_copy_left),
     line("book.look.point-to", a_first_move),
     line("book.look.let-go", a_first_move),
@@ -65,6 +65,7 @@ const LINES: [Line; 13] = [
         next_serves: false,
         ..line("book.look.copy-again", lost_with_two_sources)
     },
+    line("book.look.stray", back_open_beside_its_target),
 ];
 
 fn set(url: &str, partition: &str, columns: &str) {
@@ -102,6 +103,10 @@ fn by_the_targets_writer(moved: MovedAcross) -> Ready {
         moved,
         act: Box::new(move || format!("{:?}", store.open_from_record(&partition))),
     }
+}
+
+fn back_open_beside_its_target() -> Ready {
+    by_a_sweep(super::strays::source_back_open("bor_look_stray").0)
 }
 
 fn a_first_move() -> Ready {

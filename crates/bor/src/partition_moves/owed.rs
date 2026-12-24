@@ -8,6 +8,7 @@
 use meridian_changes::as_read::AsRead;
 use meridian_changes::back_open::Held;
 
+use super::strays::Listed;
 use super::*;
 use crate::postgres::ACCOUNTS_LET_GO;
 
@@ -314,7 +315,7 @@ impl Mover {
     }
 
     /// Database `here`, which the record names for `partition`.
-    fn named(&self, partition: &str, here: usize) -> Result<&Arc<PostgresStore>> {
+    pub(super) fn named(&self, partition: &str, here: usize) -> Result<&Arc<PostgresStore>> {
         self.stores.get(here).ok_or_else(|| {
             StoreError::Unavailable(format!(
                 "the record names database {here} for {partition}, which this book does not reach"
@@ -329,46 +330,57 @@ impl Mover {
     /// accounts let go there since;
     /// opened where it is let go, or open exactly at the close under an
     /// older token naming another group, its let-go alone lost. Nothing
-    /// where it is open.
-    pub(super) fn owed(&self, partition: &str, row: &Assigned, head: Option<&Head>) -> Result<()> {
+    /// where it is open. Then what its other databases hold open beside it
+    /// ([`Self::strays`]), and only with nothing left against it does this
+    /// mover's own hold of it end: a mismatch found again is never served
+    /// in between. `listed` is every database's heads.
+    pub(super) fn owed(&self, partition: &str, row: &Assigned, listed: &Listed) -> Result<()> {
         meridian_changes::moves::points::reached("book.owed.listed", partition)
             .map_err(StoreError::Unavailable)?;
         let here = row.database.unwrap_or(0) as usize;
-        match due(row, head) {
+        let named = self.named(partition, here)?.named_here();
+        let heads = listed[here].as_ref().ok_or_else(|| {
+            StoreError::Unavailable(format!("{named} did not answer: ask again in a moment"))
+        })?;
+        match due(row, heads.get(partition)) {
             Due::Nothing => Ok(()),
             Due::CopyAgain(closed) => self.copy_again(partition, row, here, closed),
             Due::LetGo => self.open_let_go(partition, row),
             Due::Switched => self.open_switched(partition, row, here),
         }?;
-        self.settled(partition);
+        if self.strays(partition, row, listed)? {
+            self.settled(partition);
+        }
         Ok(())
     }
 
     /// Refused where `partition`, about to be moved from its `row`, is still
     /// owed its last move, or its undoing, once what the sweep does of it is
-    /// done here ([`Self::owed`]): a move by hand or by the count has no
-    /// shorter way to that head than the sweep's.
+    /// done here ([`Self::owed`]), or is held as a mismatch: a move by hand
+    /// or by the count has no shorter way to that head than the sweep's. It
+    /// waits for no database the move does not name.
     pub(super) fn nothing_owed(&self, partition: &str, row: &Assigned) -> Result<()> {
         if row.moving_to.is_some() {
             return Ok(());
         }
-        let named = self.named(partition, row.database.unwrap_or(0) as usize)?;
-        let owes = || -> Result<Option<Option<Head>>> {
-            let head = named.heads_held()?.remove(partition);
-            let owes = !matches!(due(row, head.as_ref()), Due::Nothing);
-            Ok(owes.then_some(head))
-        };
-        let Some(head) = owes()? else {
-            return Ok(());
-        };
-        self.owed(partition, row, head.as_ref())?;
-        match owes()? {
+        let here = row.database.unwrap_or(0) as usize;
+        let named = self.named(partition, here)?;
+        let heads = named.heads_held()?;
+        if !matches!(due(row, heads.get(partition)), Due::Nothing) {
+            let mut listed: Vec<_> = self.stores.iter().map(|_| None).collect();
+            listed[here] = Some(heads);
+            self.owed(partition, row, &listed)?;
+            if !matches!(due(row, named.heads_held()?.get(partition)), Due::Nothing) {
+                return Err(StoreError::Unavailable(format!(
+                    "{partition} is not moved yet: its writer has still to open it in {}, where \
+                     its last move placed it; ask again",
+                    named.named_here()
+                )));
+            }
+        }
+        match named.mismatch(partition) {
+            Some(words) => Err(StoreError::Unavailable(words)),
             None => Ok(()),
-            Some(_) => Err(StoreError::Unavailable(format!(
-                "{partition} is not moved yet: its writer has still to open it in {}, where its \
-                 last move placed it; ask again",
-                named.named_here()
-            ))),
         }
     }
 
@@ -580,7 +592,7 @@ impl Mover {
 /// `store`'s head of `partition`, as the one rule reads it: none where it
 /// has none, or one no one wrote, open at 0 with no account placed at it, as
 /// every database is made with.
-fn held_in(store: &PostgresStore, partition: &str) -> Result<Option<Held>> {
+pub(super) fn held_in(store: &PostgresStore, partition: &str) -> Result<Option<Held>> {
     let Some(tip) = store.tip(partition)? else {
         return Ok(None);
     };

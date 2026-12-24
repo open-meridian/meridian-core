@@ -59,6 +59,7 @@ mod as_read;
 mod opens;
 mod owed;
 mod serving;
+mod strays;
 pub use opens::{opens_handed_on, serve_opens};
 pub use serving::{journal, rebalance, serve, sweep_one_group};
 
@@ -401,7 +402,9 @@ impl Mover {
     /// -- an abort found after its source let go -- has that head opened
     /// again from its own chain under the row's token; and one whose head
     /// there is behind the sequence its last move closed at is copied there
-    /// again ([`Self::copy_again`]).
+    /// again ([`Self::copy_again`]). A head open in another database beside
+    /// the open one the row names is let go there, or held
+    /// ([`Self::strays`]).
     ///
     /// Each finished move's `PartitionMoved` journalled where this mover
     /// journals; answers them. Nothing where the moves are not run through
@@ -426,19 +429,9 @@ impl Mover {
         // head where it names is let go -- an abort found after its source
         // let go, a stale mover's let-go under a row already undone -- is
         // opened again there, from that database's own chain (4.2, Abort);
-        // one behind its last move's close is copied again. A database not
-        // read opens nothing this time.
-        let heads: Vec<Option<BTreeMap<String, Head>>> = self
-            .stores
-            .iter()
-            .map(|store| match store.heads_held() {
-                Ok(heads) => Some(heads),
-                Err(failed) => {
-                    tracing::warn!(%failed, "a book database's heads were not read");
-                    None
-                }
-            })
-            .collect();
+        // one behind its last move's close is copied again. Nothing is done
+        // this time of a partition whose database is not read.
+        let heads = self.listed();
         let mut finished = Vec::new();
         for held in listed.items {
             let partition = held.item;
@@ -447,10 +440,7 @@ impl Mover {
             }
             let Some(to) = held.assigned.moving_to else {
                 let here = held.assigned.database.unwrap_or(0) as usize;
-                let Some(heads) = heads.get(here).and_then(Option::as_ref) else {
-                    continue;
-                };
-                match self.owed(&partition, &held.assigned, heads.get(&partition)) {
+                match self.owed(&partition, &held.assigned, &heads) {
                     // Owed nothing now. What an act refused before left held
                     // ends here where its open was committed after all, its
                     // answer lost, or another made it.
@@ -492,6 +482,19 @@ impl Mover {
             }
         }
         finished
+    }
+
+    /// The heads each of the book's databases holds, none for one that does
+    /// not answer.
+    fn listed(&self) -> Vec<Option<BTreeMap<String, Head>>> {
+        let heads = |store: &Arc<PostgresStore>| match store.heads_held() {
+            Ok(heads) => Some(heads),
+            Err(failed) => {
+                tracing::warn!(%failed, "a book database's heads were not read");
+                None
+            }
+        };
+        self.stores.iter().map(heads).collect()
     }
 
     /// [`Self::finish_or_undo`] of `partition`, its row `read` as the
