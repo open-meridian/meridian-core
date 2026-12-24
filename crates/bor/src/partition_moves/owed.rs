@@ -392,10 +392,12 @@ impl Mover {
             return Ok(Again::Whole);
         }
         let (of, under) = (partition.to_string(), row.token);
+        let as_read = row.clone();
         let (whole, read, why) = self.elsewhere(move |stores| {
             let mut whole = Vec::new();
             let mut read = Vec::new();
-            let why = None;
+            let held: Result<Vec<_>> = stores.iter().map(|store| held_in(store, &of)).collect();
+            let mut why = back_open::none_past(closed, &held?).err();
             for (d, store) in stores.iter().enumerate() {
                 let head = store.heads_held()?.remove(&of).unwrap_or_default();
                 let tip = store.tip(&of)?.unwrap_or_default();
@@ -418,6 +420,11 @@ impl Mover {
                     && (tip.head, tip.held) == (closed, closed)
                     && tip.head_digest == tip.held_digest
                 {
+                    if !head.let_go {
+                        let place = store.named_here();
+                        let of = back_open::of_this_generation(&as_read, &place, head.token);
+                        why = why.or(of.err());
+                    }
                     whole.push((d, tip.writer_group));
                 }
             }

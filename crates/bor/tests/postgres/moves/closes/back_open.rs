@@ -316,3 +316,49 @@ fn not_finished_from_a_head_of_the_generation_before() {
     raised(&moved.record);
     moved.stays_held("not settled across a restore or a raise");
 }
+
+/// The copy again (4.2 step 5), its target's head gone: in the CTO's second
+/// state, a third database's head let go past the close by a move the record
+/// lost. Copied from the source, what was written there would be stranded.
+#[test]
+fn not_copied_again_where_a_third_database_holds_it_past_the_close() {
+    let moved = beside(moved_across("bor_again_7", 3));
+    moved.also_let_go_in(2);
+    moved.set(2, "sequence = sequence + 1");
+    moved.head_gone();
+    let words = moved.not_finished();
+    assert!(
+        words.contains("book database 2 holds it through"),
+        "{words}"
+    );
+}
+
+/// The same act, from an open head a restore stamped, and from one of the
+/// generation before.
+#[test]
+fn not_copied_again_from_a_head_of_no_known_opening() {
+    for stamped in [true, false] {
+        let moved = beside(moved_across("bor_again_8", 3));
+        moved.head_gone();
+        if stamped {
+            moved.set(0, "epoch = 0");
+        } else {
+            raised(&moved.record);
+        }
+        let words = moved.not_finished();
+        let why = "not settled across a restore or a raise";
+        assert!(words.contains(why), "{stamped}: {words}");
+    }
+}
+
+impl MovedAcross {
+    /// Database 1 restored to before the copy: neither its accounts nor its
+    /// head of the partition.
+    fn head_gone(&self) {
+        self.accounts_lost();
+        let gone = "DELETE FROM book_partition_head WHERE partition = $1";
+        losing(&self.urls[1])
+            .execute(gone, &[&self.partition])
+            .unwrap();
+    }
+}

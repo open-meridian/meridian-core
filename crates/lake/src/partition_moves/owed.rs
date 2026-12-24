@@ -252,13 +252,17 @@ impl Mover {
         let mut whole = Vec::new();
         let mut read = Vec::new();
         let rows = self.rows_held(partition)?;
-        let why = None;
+        let mut why = back_open::none_past(closed, &self.as_held(&rows)).err();
         for (store, (tip, held)) in self.stores.iter().zip(rows) {
             let tip = tip.unwrap_or_default();
             read.push((store.named_here(), tip.head));
             // No row, no copy: absent, it reads the same as a close at 0.
             let left = tip.let_go || held.is_some_and(|held| held < row.token);
             if !Arc::ptr_eq(store, here) && left && (tip.head, tip.held) == (closed, closed) {
+                if let Some(held) = held.filter(|_| !tip.let_go) {
+                    let of = back_open::of_this_generation(row, &store.named_here(), held);
+                    why = why.or(of.err());
+                }
                 whole.push((store, tip.writer_group.unwrap_or(row.writer_group)));
             }
         }

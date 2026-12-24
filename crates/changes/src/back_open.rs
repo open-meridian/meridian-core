@@ -136,6 +136,7 @@ impl Owed {
                 source.place,
                 source.head.max(source.rows)
             )),
+            Self::CopyAgain if open => of_this_generation(row, &source.place, source.token),
             Self::CopyAgain => Ok(()),
         }
     }

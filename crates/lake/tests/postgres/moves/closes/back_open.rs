@@ -334,3 +334,38 @@ fn not_finished_from_a_head_of_the_generation_before() {
     raised(&made.record);
     made.stays_held("not settled across a restore or a raise");
 }
+
+/// The copy again (4.2 step 5), its target's row gone: in the state the
+/// CTO's second state leaves, a third database's row let go past the close
+/// by a move the record lost. Copied from the source, what was written there
+/// would be stranded.
+#[test]
+fn not_copied_again_where_a_third_database_holds_it_past_the_close() {
+    let made = beside("lake-again-7");
+    made.also_in_the_third();
+    made.set(1, "head = head + 1");
+    row_gone(&made.urls[0], &made.range);
+    let words = made.not_finished();
+    assert!(
+        words.contains("lake database 1 holds it through"),
+        "{words}"
+    );
+}
+
+/// The same act, from an open head a restore stamped, and from one of the
+/// generation before.
+#[test]
+fn not_copied_again_from_a_head_of_no_known_opening() {
+    for stamped in [true, false] {
+        let made = beside("lake-again-8");
+        row_gone(&made.urls[0], &made.range);
+        if stamped {
+            made.set(2, "epoch = 0");
+        } else {
+            raised(&made.record);
+        }
+        let words = made.not_finished();
+        let why = "not settled across a restore or a raise";
+        assert!(words.contains(why), "{stamped}: {words}");
+    }
+}
