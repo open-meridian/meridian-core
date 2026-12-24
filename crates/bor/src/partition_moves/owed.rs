@@ -208,7 +208,7 @@ impl Mover {
         let named = self.named(partition, row.database.unwrap_or(0) as usize)?;
         let read = self.reading(partition, row)?.expect("through the record");
         let held = named.under_its_lock(
-            "book.look.hold",
+            "book.look.hold-open",
             partition,
             &read,
             |tip| Ok(tip.is_some_and(|tip| !tip.let_go && still(&tip))),
@@ -465,7 +465,8 @@ impl Mover {
                 if past && head.is_some_and(|head| head.token <= row.token) =>
             {
                 let why = format!(
-                    "its head in {named} is not raised by writer group {}, which the count                      places it in",
+                    "its head in {named} is not raised by writer group {}, which the count \
+                     places it in",
                     meridian_changes::groups::owner(partition, self.groups.count())
                 );
                 let words = past_the_count(partition, row, &why);
@@ -508,7 +509,8 @@ impl Mover {
     // INTERIM(v32): a partition whose let-go within one database a failover lost, then written past its close by the group the count placed it in while its own was past the count, is held unserved and named once the count is raised again, for a person to settle; ended by rows part 6, a lowering refused while a going group holds an item
     fn misnamed_words(&self, partition: &str, row: &Assigned, by: u32) -> String {
         let why = format!(
-            "it is open past its last move's close at {} under writer group {by}, and the record              names writer group {}: written since by the group it names, for a person to settle",
+            "it is open past its last move's close at {} under writer group {by}, and the record \
+             names writer group {}: written since by the group it names, for a person to settle",
             row.closed_sequence.unwrap_or(0),
             row.writer_group
         );
@@ -530,7 +532,8 @@ impl Mover {
         let named = self.named(partition, row.database.unwrap_or(0) as usize)?;
         let open = named.tip(partition)?.is_some_and(|tip| !tip.let_go);
         let words = format!(
-            "{partition} is not moved: the record names writer group {} for it, past the count of              {}, and it is written by the group the count places it in: {}",
+            "{partition} is not moved: the record names writer group {} for it, past the count of \
+             {}, and it is written by the group the count places it in: {}",
             row.writer_group,
             self.groups.count(),
             raised_again(row)

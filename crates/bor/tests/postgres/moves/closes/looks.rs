@@ -39,7 +39,7 @@ const fn line(act: &'static str, ready: fn() -> Ready) -> Line {
     }
 }
 
-const LINES: [Line; 14] = [
+const LINES: [Line; 15] = [
     line("book.look.copy", over_a_copy_left),
     line("book.look.point-to", a_first_move),
     line("book.look.let-go", a_first_move),
@@ -64,6 +64,10 @@ const LINES: [Line; 14] = [
     Line {
         next_serves: false,
         ..line("book.look.copy-again", lost_with_two_sources)
+    },
+    Line {
+        next_serves: false,
+        ..line("book.look.hold-open", open_under_another_groups_name)
     },
     line("book.look.stray", back_open_beside_its_target),
 ];
@@ -182,6 +186,15 @@ fn opening_a_copy_not_known_whole() -> Ready {
     let moved = moved_across("bor_look_hold", 2);
     set(&moved.urls[1], &moved.partition, "copy_whole = false");
     by_the_targets_writer(moved)
+}
+
+/// Open past its last move's close, under another group's name.
+fn open_under_another_groups_name() -> Ready {
+    let moved = written_in_the_first("bor_look_misnamed", 2);
+    set(&moved.urls[0], &moved.partition, "writer_group = 1");
+    let closed = format!("closed_sequence = {}", moved.closed - 1);
+    super::back_open::in_record(&moved, &closed);
+    by_a_sweep(moved)
 }
 
 fn opened_across(tag: &str) -> MovedAcross {

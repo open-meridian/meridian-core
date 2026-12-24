@@ -422,6 +422,7 @@ impl Lowered {
             let ran = mover.run(&self.partition, target, &Asked::default());
             let words = ran.expect_err("not moved").to_string();
             assert!(words.contains("writer groups to 3 again"), "{words}");
+            assert!(!words.contains("  "), "{words}");
         }
         assert_eq!(now(&self.record, &self.partition), row, "an intent");
         assert_eq!(self.head(), was);
@@ -465,6 +466,7 @@ fn an_open_partition_past_a_lowered_count_out_of_reach_is_refused_by_name() {
         .expect_err("held")
         .to_string();
     assert!(words.contains("not raised by writer group 1"), "{words}");
+    assert!(!words.contains("  "), "{words}");
     assert!(words.contains("writer groups to 3 again"), "{words}");
     let refused = super::super::super::seats::act_once(book.members[1].as_ref(), &book.account);
     let words = refused.expect_err("not served").to_string();
@@ -562,6 +564,7 @@ fn a_head_written_past_its_close_under_another_groups_name_is_held_by_name() {
     assert!(mover.finish_or_undo().is_empty());
     let words = stores[1].serves(&moved.partition).expect_err("held");
     assert!(words.contains("for a person to settle"), "{words}");
+    assert!(!words.contains("  "), "{words}");
     let ran = mover.run(&moved.partition, 0, &Asked::default());
     ran.expect_err("not moved");
     assert_eq!(moved.heads(), was);
