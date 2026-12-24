@@ -105,3 +105,59 @@ fn a_copy_whose_head_is_not_read_keeps_its_accounts() {
         "let go, its head not read"
     );
 }
+
+/// An account's move settled, and the account moved back before its rows
+/// were let go in the database it had left: its row there names another
+/// partition by then, and it is that one's. Before, its rows were deleted
+/// where it was open.
+#[test]
+fn an_account_moved_back_since_its_move_was_settled_is_kept() {
+    use meridian_bor::Store as _;
+    let moved = moved_across("bor_settle_back", 2);
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let spread = meridian_bor::spread::Spread::new(moved.stores.clone(), moved.stores[0].groups());
+    let back = group_zeros(&moved.record, 1);
+    let named = || -> Vec<String> {
+        losing(&moved.urls[0])
+            .query(
+                "SELECT partition FROM book_account WHERE account_id = $1",
+                &[&moved.account],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    };
+    assert_eq!(named(), [moved.partition.clone()], "left there");
+    let (url, account, to) = (
+        moved.urls[0].to_string(),
+        moved.account.clone(),
+        back.clone(),
+    );
+    meridian_changes::moves::points::arm(
+        "book.account.left",
+        &moved.account,
+        Arc::new(move |_: &str| -> Result<(), String> {
+            losing(&url)
+                .execute(
+                    "UPDATE book_account SET partition = $2 WHERE account_id = $1",
+                    &[&account, &to],
+                )
+                .unwrap();
+            Ok(())
+        }),
+    );
+    spread.settle_move(&moved.account).unwrap();
+    meridian_changes::moves::points::disarm("book.account.left", &moved.account);
+    assert_eq!(named(), [back], "let go where it is open");
+    // Its row there naming the partition it left for: let go.
+    losing(&moved.urls[0])
+        .execute(
+            "UPDATE book_account SET partition = $2 WHERE account_id = $1",
+            &[&moved.account, &moved.partition],
+        )
+        .unwrap();
+    spread.settle_move(&moved.account).unwrap();
+    assert!(named().is_empty(), "{:?}", named());
+}

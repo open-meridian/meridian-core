@@ -7448,20 +7448,6 @@ impl PostgresStore {
         Ok(added)
     }
 
-    /// What this database projected of `account_id` let go, its entries
-    /// kept (step 3d; section 6.4): the account moved to another database,
-    /// which holds it whole. Its row goes too, so no read of every account
-    /// here finds it; an act sent here finds its close and goes on there.
-    /// Says how many rows went.
-    pub fn forget_moved_out(&self, account_id: &str) -> Result<u64> {
-        let mut conn = self.conn()?;
-        let gone = transaction::write(&mut conn, unavailable, |tx| {
-            Self::forget_account(tx, account_id)
-        })?;
-        self.unplace(account_id);
-        Ok(gone)
-    }
-
     fn unplace(&self, account_id: &str) {
         self.placed
             .lock()
@@ -7469,7 +7455,7 @@ impl PostgresStore {
             .remove(account_id);
     }
 
-    /// [`Self::forget_moved_out`]'s deletes, in `tx`.
+    /// The deletes of an account let go here, in `tx`: its entries kept.
     fn forget_account(tx: &mut Transaction<'_>, account_id: &str) -> Result<u64> {
         let mut gone = 0;
         for table in ACCOUNT_TABLES

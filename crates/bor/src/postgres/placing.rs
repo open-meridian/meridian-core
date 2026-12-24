@@ -244,11 +244,8 @@ impl PostgresStore {
         if std::ptr::eq(self, source) || !toward.is_some_and(|toward| here(&toward)) {
             return Ok(());
         }
-        if self
-            .account_row(account_id)?
-            .is_some_and(|kept| !here(&kept))
-        {
-            let gone = self.forget_moved_out(account_id)?;
+        if let Some(kept) = self.account_row(account_id)?.filter(|kept| !here(kept)) {
+            let gone = self.forget_moved_out(account_id, &kept)?;
             tracing::info!(
                 account_id,
                 gone,

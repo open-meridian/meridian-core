@@ -34,12 +34,7 @@ impl PostgresStore {
         read: Option<&AsRead>,
         under: Option<Token>,
     ) -> Result<Option<Held>> {
-        tx.batch_execute(&format!(
-            "SET LOCAL lock_timeout = {bound};
-             SET LOCAL idle_in_transaction_session_timeout = {bound}",
-            bound = OPEN_BOUND.as_millis()
-        ))
-        .map_err(unavailable)?;
+        bounded(tx)?;
         let held = tx
             .query_opt(
                 "SELECT state, sequence, coalesce(last_digest, ''::bytea), generation, epoch,
@@ -209,14 +204,7 @@ impl PostgresStore {
                 {
                     return Ok(None);
                 }
-                let named: Option<String> = tx
-                    .query_opt(
-                        "SELECT partition FROM book_account WHERE account_id = $1 FOR UPDATE",
-                        &[&account],
-                    )
-                    .map_err(unavailable)?
-                    .map(|row| row.get(0));
-                if named.as_deref() != Some(partition) {
+                if !named_by(tx, account, partition)? {
                     return Ok(Some(false));
                 }
                 meridian_changes::moves::points::reached("book.forget.account", partition)
@@ -247,6 +235,31 @@ impl PostgresStore {
             }
         }
         Ok(gone)
+    }
+
+    /// What this database projected of `account_id` let go, its entries
+    /// kept (step 3d; section 6.4): the account moved to another database,
+    /// which holds it whole, as its row here said when it was read, naming
+    /// `partition`. Only while it still does, under that row's lock: an
+    /// account moved back here since is open under the partition its row
+    /// names now, and keeps all of it. Its row goes too, so no read of every
+    /// account here finds it; an act sent here finds its close and goes on
+    /// there. Says how many rows went.
+    pub fn forget_moved_out(&self, account_id: &str, partition: &str) -> Result<u64> {
+        meridian_changes::moves::points::reached("book.account.left", account_id)
+            .map_err(StoreError::Unavailable)?;
+        let mut conn = self.conn()?;
+        let gone = transaction::write(&mut conn, unavailable, |tx| {
+            bounded(tx)?;
+            if !named_by(tx, account_id, partition)? {
+                return Ok(None);
+            }
+            Self::forget_account(tx, account_id).map(Some)
+        })?;
+        if gone.is_some() {
+            self.unplace(account_id);
+        }
+        Ok(gone.unwrap_or(0))
     }
 
     /// `partition`'s head made here, empty, where this database holds none
@@ -330,4 +343,26 @@ impl PostgresStore {
 /// `partition` moving and no head here says so.
 pub(super) fn moving_words(partition: &str) -> String {
     format!("partition {partition} is moving by the record: ask again in a moment")
+}
+
+/// `tx` waits for a lock, and stands idle, no longer than [`OPEN_BOUND`]
+/// from here on.
+fn bounded(tx: &mut Transaction<'_>) -> Result<()> {
+    tx.batch_execute(&format!(
+        "SET LOCAL lock_timeout = {bound};
+         SET LOCAL idle_in_transaction_session_timeout = {bound}",
+        bound = OPEN_BOUND.as_millis()
+    ))
+    .map_err(unavailable)
+}
+
+/// Whether `account`'s row here, locked in `tx`, names `partition`.
+fn named_by(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<bool> {
+    Ok(tx
+        .query_opt(
+            "SELECT partition FROM book_account WHERE account_id = $1 FOR UPDATE",
+            &[&account],
+        )
+        .map_err(unavailable)?
+        .is_some_and(|row| row.get::<_, &str>(0) == partition))
 }
