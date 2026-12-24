@@ -1045,6 +1045,11 @@ impl Store for Spread {
             let point = store.least_point(stream)?;
             least.at = least.at.into_iter().chain(point.at).min();
             least.ranges.extend(point.ranges);
+            // A test makes an open here, between the databases' reads.
+            if cfg!(debug_assertions) {
+                meridian_changes::moves::points::reached("lake.lowest.database", stream)
+                    .map_err(crate::store::StoreError::Unavailable)?;
+            }
         }
         Ok(least)
     }

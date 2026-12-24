@@ -213,6 +213,49 @@ async fn a_range_moved_twice_as_the_places_are_read_is_counted() {
     });
 }
 
+/// An open made in one database once its rows are read, and its point
+/// deleted in the next before that one's are: no row the second reading
+/// compares has changed, and the point the first one read still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_ended_between_two_databases_reads_is_counted() {
+    tokio::task::block_in_place(|| {
+        let (a, record, partition) = streamed("lake-age-between");
+        moved(&a, &record, &partition);
+        at_place(&a.urls[1], 1, 1);
+        let back = a
+            .mover()
+            .through_record(opener(&record), taken_by(&record, "lake-0-back"));
+        assert!(back.begin(&partition));
+        stopped_between(&partition, || {
+            back.run(&partition, 0, &Asked::default()).ok();
+        });
+        assert_eq!(point(&a.urls[1], 0, &partition), Some(1));
+        at_place(&a.urls[0], 0, 9);
+        at_place(&a.urls[1], 1, 9);
+        let base = stream_key(STREAM, IDENTITY);
+        let lake = lake(&a, Groups::new(0, 2).unwrap());
+        let (a, record) = (Arc::new(a), Arc::new(record));
+        let (all, taken) = (Arc::clone(&a), Arc::clone(&record));
+        let read = std::sync::atomic::AtomicUsize::new(0);
+        points::arm(
+            "lake.lowest.database",
+            &base,
+            Arc::new(move |_: &str| {
+                // Database 0 read the second time, database 1 not yet.
+                if read.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 2 {
+                    sweep(&all, &taken);
+                }
+                Ok(())
+            }),
+        );
+        let lowest = lowest_place(&lake, &base, 10).unwrap();
+        points::disarm("lake.lowest.database", &base);
+        assert_eq!(state_of(&a.urls[0], &partition), "open", "the open is made");
+        assert_eq!(point(&a.urls[1], 0, &partition), None, "its point ended");
+        assert_eq!(lowest, 2, "the next write the open takes again");
+    });
+}
+
 /// Ranges that move at every reading: no lowest place, never a guess.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lake_whose_ranges_move_at_every_reading_gives_no_lowest_place() {

@@ -233,13 +233,18 @@ pub fn lowest_place(lake: &Lake, base: &str, mine: u64) -> Result<u64, StoreErro
         Ok(lowest)
     };
     let mut read = lake.least_point(base)?;
+    // Every point read counts, one since deleted too: the databases are read
+    // one after another, so an open made between two of them can delete its
+    // point before it is read again and change no row read after.
+    let mut least = read.at;
     for _ in 0..READ_AT_MOST {
         let lowest = places()?;
         between("lake.lowest.places")?;
         let after = lake.least_point(base)?;
         between("lake.lowest.points")?;
+        least = least.into_iter().chain(after.at).min();
         if after.ranges == read.ranges {
-            return Ok(after.at.map_or(lowest, |at| lowest.min(at + 1)));
+            return Ok(least.map_or(lowest, |at| lowest.min(at + 1)));
         }
         read = after;
     }
