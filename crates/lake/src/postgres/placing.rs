@@ -8,7 +8,8 @@
 //! transaction: a crash between the two is finished by the next write,
 //! which finds the row naming its group. No lake transaction is held
 //! across the record's calls (pooler-safe). With one writer group, nothing
-//! is placed here.
+//! is placed here: the record is asked where a raise, or a write to a range
+//! held or held above its writer's token, goes by what it says.
 
 use std::sync::Arc;
 
@@ -40,10 +41,26 @@ pub(super) type Away = BTreeMap<String, String>;
 const LAKE: &str = "lake";
 
 impl PostgresStore {
+    /// Each of a writer's `stores` given the ownership record its member
+    /// moves items through ([`Self::places_through_record`]), whatever the
+    /// count of its groups; none where no record is named to it.
+    pub fn all_through_record(
+        stores: &[Arc<PostgresStore>],
+        record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+    ) {
+        let Some((open, seated)) = record else {
+            return;
+        };
+        for store in stores {
+            store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+        }
+    }
+
     /// Each new dataset this writer is asked to write placed first in the
     /// ownership record `open` makes sessions on, under this writer's seat
-    /// as `seated` answers it at each ask (M2 10.7; L9). Set once; with one
-    /// writer group, nothing is placed.
+    /// as `seated` answers it at each ask (M2 10.7; L9). Set once. With one
+    /// writer group nothing is placed, and its raises ask the record all the
+    /// same of what the take did not name ([`Self::placed_away`]).
     pub fn places_through_record(&self, open: Arc<OpenRecord>, seated: Arc<Seated>) {
         let _ = self.placing.set(Placing {
             open,
@@ -68,13 +85,10 @@ impl PostgresStore {
             ))
         };
         let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
-        let listed = assignment::list(&mut client, LAKE, None)
-            .map_err(|failed| unread(silent_where_cancelled(failed)))?;
+        let rows = rows_of_all(&mut client).map_err(unread)?;
         Ok(Some(
-            listed
-                .items
-                .into_iter()
-                .map(|held| (held.item, held.assigned.writer_group))
+            rows.into_iter()
+                .map(|(item, row)| (item, row.writer_group))
                 .collect(),
         ))
     }
@@ -215,15 +229,25 @@ impl PostgresStore {
         };
         // Asked no more once it has not answered: each ask waits as long.
         let mut record = (placing.open)().map_err(|failed| silent(&failed));
+        // One group's take names no dataset begun since the seed, which may
+        // be every one: their rows are read together.
+        let all = match &mut record {
+            Ok(client) if !self.groups.several() => Some(rows_of_all(client)),
+            _ => None,
+        };
         let (mine, count) = (self.groups.mine(), self.groups.count());
         for (range, head) in unanswered {
             let item = Item {
                 store: LAKE.into(),
                 item: range,
             };
-            let row = match &mut record {
-                Ok(client) => assignment::now(client, &item).map_err(silent_where_cancelled),
-                Err(words) => Err(words.clone()),
+            let row = match (&all, &mut record) {
+                (Some(Ok(rows)), _) => Ok(rows.get(&item.item).cloned()),
+                (Some(Err(words)), _) => Err(words.clone()),
+                (None, Ok(client)) => {
+                    assignment::now(client, &item).map_err(silent_where_cancelled)
+                }
+                (None, Err(words)) => Err(words.clone()),
             };
             match row {
                 Ok(Some(row)) if row.placed_away(mine, count, self.database) => {
@@ -669,6 +693,19 @@ impl PostgresStore {
 
 /// A row of the record, and a seat read after it.
 type Read = (Option<Assigned>, std::result::Result<Now, String>);
+
+/// The record's row of each of the lake's items, in one statement. An error
+/// in the words of its silence.
+fn rows_of_all(
+    record: &mut impl GenericClient,
+) -> std::result::Result<BTreeMap<String, Assigned>, String> {
+    let listed = assignment::list(record, LAKE, None).map_err(silent_where_cancelled)?;
+    Ok(listed
+        .items
+        .into_iter()
+        .map(|held| (held.item, held.assigned))
+        .collect())
+}
 
 /// `item` of the lake, as the record names it.
 fn lakes(item: &str) -> Item {

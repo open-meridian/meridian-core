@@ -460,18 +460,15 @@ fn run() -> Result<(), String> {
             tracing::info!("stopping");
             return Ok(());
         };
-        // With several groups, each new dataset this writer is asked to
-        // write is placed first in the ownership record, under its own seat
-        // there, where it took one: only its own group's, over the record's
-        // count (M2 10.7; DL 2026-12-20, L9). Wired before the ranges are
-        // named: an unnamed one is named by the record's row.
-        if groups.several() {
-            if let Some((open, seated)) = holding.mover() {
-                for store in &every_database {
-                    store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
-                }
-            }
-        }
+        // What the record says of a range is asked there, at any count of
+        // writer groups: by each raise, of an open range the take did not
+        // name, and by a write to one held, or held above this writer's
+        // token for it. With several groups, each new dataset this writer is
+        // asked to write is also placed there first, under its own seat,
+        // where it took one: only its own group's, over the record's count
+        // (M2 10.7; DL 2026-12-20, L9). Wired before the ranges are named:
+        // an unnamed one is named by the record's row.
+        PostgresStore::all_through_record(&every_database, holding.mover());
         // Each range's writer group (step 3d; `writer_group` ruled
         // 2026-11-14): the control partition's group names every one not
         // named yet, by the ownership record's row for it where one is

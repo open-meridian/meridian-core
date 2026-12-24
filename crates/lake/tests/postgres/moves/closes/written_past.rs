@@ -136,7 +136,8 @@ fn a_count_lowered_to_one_and_raised_back_gives_a_range_back_to_its_group() {
 }
 
 /// Short of its last move's close, no take raises it past the count: not
-/// written, at a count of one too.
+/// written, at a count of one too, its stores given the record as the
+/// lake's binary gives it.
 #[test]
 fn a_range_short_of_its_close_past_a_lowered_count_is_not_served() {
     for groups in [2, 1] {
@@ -151,8 +152,9 @@ fn a_range_short_of_its_close_past_a_lowered_count_is_not_served() {
         let before = made.rows();
         let group = groups - 1;
         let seated: Arc<assignment::Seated> = Arc::new(|| None);
-        for store in made.stores(group, groups) {
-            store.places_through_record(opener(&made.record), Arc::clone(&seated));
+        let stores = made.stores(group, groups);
+        PostgresStore::all_through_record(&stores, Some((opener(&made.record), seated)));
+        for store in stores {
             let by = take_items_among(&made.record, group, "lake-next", groups);
             meridian_lake::Store::take_over(store.as_ref(), &by).unwrap();
             let words = store.item_served(&made.range).expect_err("held");
