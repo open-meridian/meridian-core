@@ -52,6 +52,28 @@ impl PostgresStore {
         Ok(held)
     }
 
+    /// What `decide` makes of `partition`'s head here, none where it has
+    /// none, under that head's lock and once the record is asked again: what
+    /// it reads of another database is read after both (M2 4.2). `then`
+    /// follows while the lock is still held, and nothing is written.
+    pub(crate) fn under_its_lock<T>(
+        &self,
+        partition: &str,
+        read: &AsRead,
+        decide: impl FnOnce(Option<Tip>) -> Result<T>,
+        then: impl FnOnce(&T),
+    ) -> Result<T> {
+        let mut conn = self.conn()?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            self.lock_as_read(tx, partition, Some(read), None)?;
+            let decided = decide(tip_of(&mut **tx, partition)?)?;
+            // Read for longer than the lock is held, it is not held now.
+            tx.batch_execute("").map_err(unavailable)?;
+            then(&decided);
+            Ok(decided)
+        })
+    }
+
     /// `partition` held unserved here with `words`, decided on its head as
     /// `found`, none where it had none: under that head's lock and on the
     /// record's word, and only while the head is still so. An open by

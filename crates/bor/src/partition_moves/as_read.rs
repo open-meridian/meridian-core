@@ -47,19 +47,26 @@ impl Mover {
         self.reading(partition, &row)
     }
 
+    /// `partition`'s head in `there`, asked under its lock in another
+    /// database: in the time a read of the record there has.
+    fn tip_elsewhere(there: &Arc<PostgresStore>, partition: &str) -> Result<Option<Tip>> {
+        let (there, of) = (Arc::clone(there), partition.to_string());
+        meridian_changes::as_read::elsewhere_in_time(move || there.tip(&of))
+            .map_err(StoreError::Unavailable)?
+    }
+
     /// `partition`'s accounts let go in `source`, which it moved out of,
     /// where `to` has it open at least as far (4.2 step 5).
     pub(super) fn let_go_moved(
         &self,
         source: &PostgresStore,
-        to: &PostgresStore,
+        to: &Arc<PostgresStore>,
         partition: &str,
     ) -> Result<usize> {
         let read = self.reading_now(partition)?;
         source.forget_partition(partition, read.as_ref(), &|at| {
-            Ok(to
-                .tip(partition)?
-                .is_some_and(|tip| !tip.let_go && tip.head >= at))
+            let tip = Self::tip_elsewhere(to, partition)?;
+            Ok(tip.is_some_and(|tip| !tip.let_go && tip.head >= at))
         })
     }
 
@@ -76,10 +83,13 @@ impl Mover {
         let owner = self.owner_now(partition)?;
         let home = meridian_changes::databases::of_group(owner, self.stores.len() as u32) as usize;
         let open_at_home = || -> Result<Option<Head>> {
-            Ok(self.stores[home]
-                .heads_held()?
-                .remove(partition)
-                .filter(|head| !head.let_go))
+            let of = partition.to_string();
+            self.elsewhere(move |stores| {
+                Ok(stores[home]
+                    .heads_held()?
+                    .remove(&of)
+                    .filter(|head| !head.let_go))
+            })
         };
         if open_at_home()?.is_none() {
             return Ok(0);
@@ -115,14 +125,14 @@ impl Mover {
     /// otherwise by now than `read`.
     pub(super) fn let_go_aborted(
         &self,
-        source: &PostgresStore,
+        source: &Arc<PostgresStore>,
         to: &PostgresStore,
         partition: &str,
         closed: Option<u64>,
         read: Option<&AsRead>,
     ) {
         let gone = to.forget_partition(partition, read, &|there| {
-            let holds = source.tip(partition)?.map(|tip| tip.head);
+            let holds = Self::tip_elsewhere(source, partition)?.map(|tip| tip.head);
             let whole = holds.is_some_and(|holds| holds >= closed.unwrap_or(0).max(there));
             if !whole {
                 tracing::warn!(

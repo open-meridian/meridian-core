@@ -78,9 +78,9 @@ fn a_partition_made_whole_since_the_sweep_looked_is_not_held() {
     let moved = moved_across("bor_holds_sweep", 2);
     moved.accounts_lost();
     tail_lost(&moved.urls[0], &moved.partition);
-    opened_at("book.hold.found", &moved);
+    opened_at("book.again.asked", &moved);
     moved.sweep("bor-0-next");
-    points::disarm("book.hold.found", &moved.partition);
+    points::disarm("book.again.asked", &moved.partition);
     let served = moved.stores[1].serves(&moved.partition);
     assert!(served.is_ok(), "open at its close, and held: {served:?}");
 }

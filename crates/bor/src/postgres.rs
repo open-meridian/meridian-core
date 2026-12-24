@@ -49,6 +49,7 @@ mod conservation;
 mod heads;
 mod look;
 mod placing;
+pub(crate) use placing::ACCOUNTS_LET_GO;
 mod seed;
 pub(crate) mod whole;
 pub use conservation::{conservation_is_on, conservation_once};
@@ -6796,6 +6797,20 @@ impl PostgresStore {
         token: meridian_changes::token::Token,
         read: Option<&AsRead>,
     ) -> Result<u64> {
+        self.reopen_settled(partition, group, token, read, &|| Ok(()))
+    }
+
+    /// [`Self::reopen_let_go`], only where `settled` has nothing against it,
+    /// asked under the head's lock after the record: what another database
+    /// holds of the partition (M2 4.7 step 5).
+    pub(crate) fn reopen_settled(
+        &self,
+        partition: &str,
+        group: u32,
+        token: meridian_changes::token::Token,
+        read: Option<&AsRead>,
+        settled: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
         let tip = self.tip(partition)?.ok_or_else(|| {
             StoreError::Unavailable(format!(
                 "{partition} has no head in book database {}: nothing to reopen",
@@ -6855,6 +6870,7 @@ impl PostgresStore {
                     &self.named_here(),
                 )));
             }
+            settled()?;
             let reopened = tx
                 .execute(
                     "UPDATE book_partition_head

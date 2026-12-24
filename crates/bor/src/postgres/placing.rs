@@ -767,7 +767,7 @@ impl PostgresStore {
 /// has let the partition's accounts go ([`PostgresStore::forget_partition`];
 /// M2 4.2 step 5): neither copied from nor opened. Never an entry's digest,
 /// nor an empty chain's: a partition closed at 0 can place accounts.
-pub(super) const ACCOUNTS_LET_GO: &[u8] = b"accounts let go";
+pub(crate) const ACCOUNTS_LET_GO: &[u8] = b"accounts let go";
 
 /// The words `partition` is held unserved with where its head in `place`
 /// is at the sequence it is opened at, `sequence`, and the head's digest,

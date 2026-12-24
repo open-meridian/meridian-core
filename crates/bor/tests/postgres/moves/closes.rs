@@ -9,6 +9,8 @@ use super::*;
 mod absent;
 #[path = "closes/as_read.rs"]
 mod as_read;
+#[path = "closes/elsewhere.rs"]
+mod elsewhere;
 #[path = "closes/forgets.rs"]
 mod forgets;
 #[path = "closes/holds.rs"]
