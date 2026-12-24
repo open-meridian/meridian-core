@@ -751,6 +751,9 @@ impl PostgresStore {
                 "its head in book database {d} is open beside its move's, opened from a change \
                  the record lost: fenced there, and opened nowhere until it is reconciled"
             ),
+            // Refused by the record, not by the other side: held as the move
+            // holds it, which ends where another mover opened it first.
+            Err(failed) if read.is_some_and(|read| read.still().is_err()) => return Err(failed),
             Err(failed) => format!(
                 "book database {d} did not answer the fence of its head there, which its open \
                  waits for: {failed}"

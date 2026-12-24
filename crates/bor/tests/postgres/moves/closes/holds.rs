@@ -89,7 +89,19 @@ fn a_partition_made_whole_since_the_sweep_looked_is_not_held() {
 /// finishes it: the first is refused, and its hold of the open side ends.
 #[test]
 fn a_move_another_mover_finished_first_leaves_no_hold() {
-    let moved = moved_across("bor_holds_moving", 2);
+    finished_first_at("book.finish.held", "bor_holds_moving");
+}
+
+/// The same, deposed just before it fences the other side. Before, that
+/// refusal was read as the other database's silence, and the open partition
+/// stayed held for a fence nobody would make.
+#[test]
+fn a_move_another_mover_finished_before_its_fence_leaves_no_hold() {
+    finished_first_at("book.look.fence", "bor_holds_fence");
+}
+
+fn finished_first_at(point: &'static str, tag: &str) {
+    let moved = moved_across(tag, 2);
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
     let mover = mover_over(
@@ -108,10 +120,10 @@ fn a_move_another_mover_finished_first_leaves_no_hold() {
     let urls: Vec<String> = moved.urls.iter().map(|url| url.to_string()).collect();
     let (record, of) = (moved.record.clone(), moved.partition.clone());
     points::arm(
-        "book.finish.held",
+        point,
         &moved.partition,
         Arc::new(move |partition: &str| -> Result<(), String> {
-            points::disarm("book.finish.held", partition);
+            points::disarm(point, partition);
             // As another process's mover: its own stores.
             let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
             let stores = super::super::super::moved_in::members_stores(&urls, &record, 0);
@@ -127,7 +139,7 @@ fn a_move_another_mover_finished_first_leaves_no_hold() {
         }),
     );
     first.finish_or_undo();
-    points::disarm("book.finish.held", &moved.partition);
+    points::disarm(point, &moved.partition);
     let here = now(&moved.record, &moved.partition).database.unwrap() as usize;
     let tip = moved.stores[here].tip(&moved.partition).unwrap().unwrap();
     assert!(!tip.let_go, "{tip:?}");
