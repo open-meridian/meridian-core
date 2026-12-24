@@ -70,3 +70,38 @@ fn a_range_made_whole_since_the_databases_were_read_is_not_held() {
     let served = a.zeros[1].item_served(&partition);
     assert!(served.is_ok(), "open at its close, and held: {served:?}");
 }
+
+/// The other database asked under the row's lock and not answering: the
+/// range is not opened, and the sweep goes on in the time a read of the
+/// record there has. Before, it waited as long as that database did.
+#[test]
+fn a_database_that_does_not_answer_is_not_waited_for_under_the_lock() {
+    let (a, record, partition, closed) = moved_across_then("lake-elsewhere-silent", |_, _, _| ());
+    no_stream(&a);
+    back_at(&a.urls[0], &partition, closed - 1, "let-go");
+    let quiet = Arc::new(std::sync::Mutex::new(None));
+    let (at, kept) = (a.urls[0].to_string(), Arc::clone(&quiet));
+    once_at("lake.owed.asked", &partition, move || {
+        let mut client = session(&at);
+        client
+            .batch_execute("BEGIN; LOCK TABLE lake_partition IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        // Let go in the end, so a sweep that waits for it fails by its time.
+        let held = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            client.batch_execute("ROLLBACK").unwrap();
+        });
+        *kept.lock().unwrap() = Some((held, std::time::Instant::now()));
+    });
+    sweep(&a, &record);
+    let (held, since) = quiet.lock().unwrap().take().expect("asked");
+    let waited = since.elapsed();
+    assert_eq!(range_row(&a.urls[1], &partition).3, "let-go");
+    assert!(
+        waited < std::time::Duration::from_millis(1500),
+        "waited {waited:?}"
+    );
+    held.join().unwrap();
+    sweep(&a, &record);
+    assert_eq!(range_row(&a.urls[1], &partition).3, "open");
+}

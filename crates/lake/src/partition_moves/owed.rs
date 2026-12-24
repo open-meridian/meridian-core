@@ -4,6 +4,8 @@
 //! names, the record asked again first, and what the other databases hold
 //! is read after that: never on rows read before.
 
+use meridian_changes::token::Token;
+
 use super::*;
 use crate::postgres::RangeTip;
 
@@ -132,8 +134,8 @@ impl Mover {
         // database not read opens nothing this time.
         let group = row.writer_group;
         let mut at_home = None;
-        for other in self.stores.iter().filter(|other| !Arc::ptr_eq(other, here)) {
-            let Some(its) = other.range_tip(partition)? else {
+        for (other, (its, _)) in self.stores.iter().zip(self.rows_held(partition)?) {
+            let Some(its) = its.filter(|_| !Arc::ptr_eq(other, here)) else {
                 continue;
             };
             if !its.let_go && !its.closed {
@@ -185,16 +187,13 @@ impl Mover {
     ) -> Result<Owed<'_>> {
         let mut whole = Vec::new();
         let mut read = Vec::new();
-        for store in &self.stores {
-            let tip = store.range_tip(partition)?.unwrap_or_default();
+        for (store, (tip, held)) in self.stores.iter().zip(self.rows_held(partition)?) {
+            let tip = tip.unwrap_or_default();
             read.push((store.named_here(), tip.head));
             // No row, no copy: absent, it reads the same as a close at 0.
             // A row brought back open is one at any token below the record's,
             // fenced at epoch 0 too.
-            let left = tip.let_go
-                || store
-                    .token_held(partition)?
-                    .is_some_and(|held| held < row.token);
+            let left = tip.let_go || held.is_some_and(|held| held < row.token);
             if !Arc::ptr_eq(store, here) && left && (tip.head, tip.held) == (closed, closed) {
                 whole.push((store, tip.writer_group.unwrap_or(row.writer_group)));
             }
@@ -205,6 +204,20 @@ impl Mover {
         let words = assignment::close_held_by(partition, closed, whole.len(), &read);
         let here = self.stores.iter().filter(|store| Arc::ptr_eq(store, here));
         Ok(Owed::Hold(words, here.collect()))
+    }
+
+    /// `partition`'s row in each of the lake's databases, and the token it
+    /// is held at there: asked under the row's lock in one of them, and
+    /// waited for as a read of the record there is.
+    fn rows_held(&self, partition: &str) -> Result<Vec<(Option<RangeTip>, Option<Token>)>> {
+        let (stores, of) = (self.stores.clone(), partition.to_string());
+        meridian_changes::as_read::elsewhere_in_time(move || {
+            stores
+                .iter()
+                .map(|store| Ok((store.range_tip(&of)?, store.token_held(&of)?)))
+                .collect()
+        })
+        .map_err(StoreError::Unavailable)?
     }
 
     /// `partition`'s switch run again from its open `row`, from `source`,

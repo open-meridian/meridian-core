@@ -30,21 +30,42 @@ const UNANSWERED_AT_MOST: usize = 32;
 
 static ASKING: AtomicUsize = AtomicUsize::new(0);
 
+/// As [`ASKING`], of a store's other databases: counted apart, so one that
+/// never answers refuses no read of the record.
+static LOOKING: AtomicUsize = AtomicUsize::new(0);
+
 /// `ask`'s answer, waited for no longer than [`ANSWERS_WITHIN`]: past it the
 /// record is silent. The ask itself ends when its connection does.
 pub fn in_time<T: Send + 'static>(
     ask: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    struct Asking;
+    answered(&ASKING, silent, ask)
+}
+
+/// What `look` reads of a store's other databases under a lock in one of
+/// them, waited for as [`in_time`] waits for the record.
+pub fn elsewhere_in_time<T: Send + 'static>(
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let words = |failed: &str| format!("the store's other databases were not read: {failed}");
+    answered(&LOOKING, words, move || Ok(look()))
+}
+
+fn answered<T: Send + 'static>(
+    asking: &'static AtomicUsize,
+    silent: fn(&str) -> String,
+    ask: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    struct Asking(&'static AtomicUsize);
     impl Drop for Asking {
         fn drop(&mut self) {
-            ASKING.fetch_sub(1, Ordering::SeqCst);
+            self.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
-    let before = ASKING.fetch_add(1, Ordering::SeqCst);
-    let asking = Asking;
+    let before = asking.fetch_add(1, Ordering::SeqCst);
+    let asking = Asking(asking);
     if before >= UNANSWERED_AT_MOST {
-        return Err(silent(&format!("{before} reads of it are not answered")));
+        return Err(silent(&format!("{before} reads are not answered")));
     }
     let (answer, answered) = mpsc::channel();
     std::thread::Builder::new()
@@ -183,5 +204,17 @@ mod tests {
         });
         assert!(asked.unwrap_err().contains(seat::CONTROL_SILENT));
         assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    /// Another database that never answers is given up on in time, and named
+    /// as what it is, not as the record.
+    #[test]
+    fn a_database_that_never_answers_is_given_up_on_in_time() {
+        let began = std::time::Instant::now();
+        let looked = elsewhere_in_time(|| std::thread::sleep(Duration::from_secs(3)));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        let words = looked.unwrap_err();
+        assert!(words.contains("other databases"), "{words}");
+        assert!(!words.contains(seat::CONTROL_SILENT), "{words}");
     }
 }
