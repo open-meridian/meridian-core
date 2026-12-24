@@ -63,5 +63,5 @@ libc.workspace = true
 # 0.7 seeds the network and the hosts' order from one seed (`rng_seed`);
 # tokio's own random number generator only under `--cfg tokio_unstable`.
 turmoil = "0.7.2"
-# The member's loops on a paused clock.
-tokio = { workspace = true, features = ["test-util"] }
+# The member's loops on a paused clock, and a relay between it and a broker.
+tokio = { workspace = true, features = ["test-util", "net", "io-util"] }

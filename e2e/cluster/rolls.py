@@ -32,11 +32,14 @@ leased component's roll across a grammar change"):
   (`seats_passed`) and no pod of this checkout's is left (`left_behind`).
 
 And what must not pass by itself: a turn's reason counts only where it was
-said within three probes before the turn with no "ready" between
-(`not_ready_for`); a standby not ready from its start is held to its own
-word too (`slow_to_be_ready`); and a roll whose first look was not answered,
-or that finds a store's Lease held by nobody, is a fault by name
-(`Rolls.begin`).
+said within three probes and the kubelet's status before the turn with no "ready" between
+(`not_ready_for`); a standby not ready, from its start or after a turn, is
+held for the whole of that time to its own words and to how long each may
+last (`slow_to_be_ready`), and one that gave no word is a fault; a word this
+harness does not know is a fault that names it (`WORDS`); a roll whose first
+look was not answered, or that finds a store's Lease held by nobody, is a
+fault by name (`Rolls.begin`); and so is one that never saw every server of
+the broker rolled, which the rules above begin at (`Rolls.end`).
 
 Which pod a Deployment's roll deletes first is the ReplicaSet controller's
 to pick, and the old writer kept is the case that stalled. So before each
@@ -72,29 +75,65 @@ REFUSED_BY_THE_BROKER = "the broker refuses this writer's subscriptions"
 # The containers a roll is held to restarting none of: the runtime's, of
 # either release (as e2e/cluster/run.py's upgrade holds them).
 RUNTIME = "meridian-runtime"
-# What a standby's log says of its readiness, after its level and target,
-# and the reasons it gives for not being ready, each with its connection's
-# number after (crates/member/src/member/asked.rs). Said once each time the
-# reason or the connection changes; nothing is said before its first ask
+# Every word a standby's log says of itself, after STANDBY, each with what
+# it is to a roll, in this one list (crates/member/src/member/asked.rs and
+# standing.rs; the self-test holds the list to their strings). A word not in
+# it is a fault that names it (`unknown_words`), never a pass. What it is:
+#   READY     it could take the seat: its pod is ready within the probe's time;
+#   REFUSED   its broker server refuses it: until its server rolls, or it
+#             moves to one that has (MOVES_WITHIN);
+#   SETTLING  a connection being made, asked on and held to: SETTLES_WITHIN;
+#   STANDING  a word that is not of its readiness.
+# A word of its readiness is said once each time the reason or the connection
+# changes, its connection's number after; none is said before its first ask
 # returns, when it has never been ready.
 STANDBY = "a standby: "
-NOT_READY = ("the broker refused its ask on this connection",
-             "nothing asked yet on this connection",
-             "it has no connection to the broker now",
-             "the broker does not hold its change log's tail yet")
+READY, REFUSED, SETTLING, STANDING = "ready", "refused", "settling", "standing"
+WORDS = {
+    "ready, it could take the lease": READY,
+    "ready, leaving a free lease to a member at the record's writer-group count": READY,
+    "not ready, the broker refused its ask on this connection": REFUSED,
+    "not ready, nothing asked yet on this connection": SETTLING,
+    "not ready, it has no connection to the broker now": SETTLING,
+    "not ready, the broker does not hold its change log's tail yet": SETTLING,
+    "following the writer until its lease lapses": STANDING,
+    "not asking for the lease: the broker refuses this member on its connection": STANDING,
+    "its lease names it, and the broker refuses this member on its connection: giving the lease up": STANDING,
+    "its writer-group count is not the ownership record's, or the record was not read; the free lease is left to a "
+    "member at the record's count": STANDING,
+    "the ownership record was not read within the free lease's duration; taking it at this member's count": STANDING,
+}
 # The runtime's readiness probe (deploy/chart/templates/_helpers.tpl,
 # readyProbe): every 5 s, with Kubernetes' defaults of three failures and a
 # second's wait for each. A pod turns not ready within three probes of its
-# file's removal, and ready within one of its writing.
-PROBE_EVERY, PROBE_FAILURES, PROBE_WAITS = 5, 3, 1
-TURNS_WITHIN = PROBE_EVERY * PROBE_FAILURES + PROBE_WAITS
-READY_WITHIN = PROBE_EVERY + PROBE_WAITS
+# file's removal, and ready within one of its writing, and the API says so
+# once the kubelet has written its status: 0.04 and 0.14 s at the median, and
+# 5.48 s at the most, of the deployment's 64 pods that two ha upgrade runs
+# timed (the kubelet's "Observed pod startup duration",
+# watchObservedRunningTime less observedRunningTime: runs 51298530781 and
+# 51472980591). Without it a correct turn could be held to 16 s and take
+# 21; and in the second run a standby's Deployment made its next pod 9.3 to
+# 10.3 s after it stood by, past the 6 s of one probe alone.
+PROBE_EVERY, PROBE_FAILURES, PROBE_WAITS, STATUS_WITHIN = 5, 3, 1, 6
+TURNS_WITHIN = PROBE_EVERY * PROBE_FAILURES + PROBE_WAITS + STATUS_WITHIN
 # How long after it first stands by a standby says its first word of its
-# readiness: its first ask returns within a second (member.rs, ASK_EVERY),
-# and the broker settles its tail's subscription within two waits of 5 s
-# (bus nats.rs, SUBSCRIBED_WITHIN) and 2 s for each of its two other
-# servers (OTHER_SERVER_WITHIN); its readiness is said at the next ask.
+# readiness: its first ask returns within a second (member.rs, ASK_EVERY;
+# 0.46 to 0.98 s in 19 standbys of those runs), and the broker settles its
+# tail's subscription within two waits of 5 s (bus nats.rs,
+# SUBSCRIBED_WITHIN) and 2 s for each of its two other servers
+# (OTHER_SERVER_WITHIN); its readiness is said at the next ask.
 FIRST_WORD_WITHIN = 1 + 5 + 5 + 2 * 2 + 1
+# A connection lost and made again: the client library waits at most 4 s
+# between its tries, and one server may be tried first and not be there
+# (2 s); then asked on and settled as a first one is.
+SETTLES_WITHIN = 4 + 2 + FIRST_WORD_WITHIN
+# A standby its server refuses makes its connection again after a lease
+# duration (member.rs, MERIDIAN_LEASE_DURATION_SECONDS: 6 s), at a look, one
+# a second: once every server is rolled, none refuses it after that.
+MOVES_WITHIN = 6 + 1
+# So a standby not ready once every server of the broker is rolled is ready
+# within this: it moves, its connection settles, its pod turns.
+RECOVERS_WITHIN = MOVES_WITHIN + SETTLES_WITHIN + TURNS_WITHIN
 # The broker's pods, and what its bus says of a refusal, a member of one
 # refused for a lease duration, and a refused writer of its second
 # connection (crates/bus/src/nats/refused.rs; member/asked.rs, refused.rs).
@@ -113,7 +152,7 @@ def seen(pod):
     meta, status = pod["metadata"], pod.get("status", {})
     spec = pod.get("spec", {}).get("initContainers", []) + pod.get("spec", {}).get("containers", [])
     statuses = (status.get("initContainerStatuses") or []) + (status.get("containerStatuses") or [])
-    return {"component": meta.get("labels", {}).get("meridian.dev/component", ""),
+    return {"uid": meta.get("uid", ""), "component": meta.get("labels", {}).get("meridian.dev/component", ""),
             "images": sorted({c.get("image", "") for c in spec}),
             "runtime": sorted(c["name"] for c in spec if RUNTIME in c.get("image", "")),
             "ready": any(c.get("type") == "Ready" and c.get("status") == "True"
@@ -136,10 +175,13 @@ def look(pods, leases, at):
 def changed(before, now):
     """What changed between two looks, each a record: a pod made, ready or
     not ready, going (its deletion begun) or gone; a container restarted,
-    by how many and how it last ended; a Lease's holder."""
+    by how many and how it last ended; a Lease's holder. A StatefulSet's pod
+    made again under its name, between two looks, is one made."""
     at, events = now["at"], []
     for name, pod in sorted(now["pods"].items()):
         was = before["pods"].get(name)
+        if was and was["uid"] != pod["uid"]:
+            was = None
         if was is None:
             events.append({"at": at, "what": "made", "who": name, "images": pod["images"]})
         elif was["images"] != pod["images"]:
@@ -191,10 +233,10 @@ def went_first(roll, component):
     return next((e["who"] for e in roll["events"] if e["what"] in ("going", "gone") and e["who"] in old), "")
 
 
-def brokers_rolled_at(roll, ours):
-    """When the roll first saw every server of the broker rolled back: each
-    of its pods there off this checkout's image (`ours`), ready and not
-    going. None where it never did."""
+def brokers_rolled_at(roll, ours, back=True):
+    """When the roll first saw every server of the broker rolled: each of
+    its pods there ready, not going and off this checkout's image (`ours`),
+    or on it for an upgrade (`back` false). None where it never did."""
     pods = {name: dict(pod) for name, pod in roll["first"]["pods"].items() if pod["component"] == BROKER}
     events = [e for e in roll["events"] if roll["pods"].get(e["who"], {}).get("component") == BROKER]
     for at in [roll["first"]["at"]] + sorted({e["at"] for e in events}):
@@ -208,7 +250,7 @@ def brokers_rolled_at(roll, ours):
                 pod["going"] = True
             elif event["what"] == "gone":
                 del pods[event["who"]]
-        if pods and all(pod["ready"] and not pod["going"] and ours not in pod["images"] for pod in pods.values()):
+        if pods and all(pod["ready"] and not pod["going"] and (ours in pod["images"]) != back for pod in pods.values()):
             return at
     return None
 
@@ -230,6 +272,15 @@ def taken_once_the_broker_rolled(roll, leased, ours, full):
             and ours in roll["pods"].get(e["held"], {}).get("images", [])], rolled
 
 
+def last_take(roll, leased, ours, full):
+    """The last time the roll saw a pod on this checkout's image (`ours`)
+    take a leased store's Lease, for the run's log."""
+    takes = [e for e in roll["events"] if e["what"] == "holder" and e["who"].removeprefix(f"{full}-") in leased
+             and ours in roll["pods"].get(e["held"], {}).get("images", [])]
+    return (f"the last it took: {takes[-1]['held']}, +{round(takes[-1]['at'] - roll['first']['at'])}s" if takes
+            else "it took none in this roll")
+
+
 def left_behind(pods, leased, ours):
     """The pods of a leased store still on this checkout's image (`ours`)
     after a rollback across the grammar change: none where the roll ended.
@@ -241,13 +292,21 @@ def left_behind(pods, leased, ours):
 def refused_twice(said):
     """Whether a stepped-down writer's last lines show the broker refusing
     it on both its connections: the bus's line of a refusal before the
-    member made its connection again, and after. None where the lines do
-    not reach back that far (BEFORE of them were read, and no more)."""
-    again = next((at for at, line in enumerate(said) if CONNECTING_AGAIN in line), None)
+    member last made its connection again, and after. The last time: a
+    refused standby makes its connection again too, in the same words, and
+    its refusals are not the writer's (the review of c2c7e322..b925dfdd, 9).
+    None where the lines do not reach back that far (BEFORE of them were
+    read, and no more)."""
+    again = [at for at, line in enumerate(said) if CONNECTING_AGAIN in line]
     refused = [at for at, line in enumerate(said) if any(word in line for word in BUS_REFUSED)]
-    if again is not None and any(at < again for at in refused) and any(at > again for at in refused):
+    whole = len(said) < BEFORE
+    if not again:
+        return False if whole else None
+    if not any(at > again[-1] for at in refused):
+        return False
+    if any(at < again[-1] and (len(again) == 1 or at > again[-2]) for at in refused):
         return True
-    return None if len(said) >= BEFORE else False
+    return False if whole or len(again) > 1 else None
 
 
 def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=()):
@@ -283,12 +342,14 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=()):
             continue
         ended = f"{who}/{event['container']} restarted {event['by']} time(s), ended with exit {event['exit']}"
         lease, since = f"{full}-{component}", last.get(who)
-        # Who held its Lease since its exit before: each holder seen since,
-        # or, with no change seen, the holder then (a release that failed).
+        # Who held its Lease since its exit before: the holder at the look
+        # that saw that exit, and each seen since. The first counts though
+        # another followed: the writer may take its seat again between two
+        # looks, and be seen restarted and holding at one (the review of
+        # c2c7e322..b925dfdd, 3).
         held = {e["held"] for e in roll["events"] if e["what"] == "holder" and e["who"] == lease
                 and (since is None or e["at"] > since) and e["at"] <= event["at"]}
-        held |= {roll["first"]["holders"].get(lease, "")} if since is None else (
-            set() if held else {holder_at(roll, lease, since)})
+        held.add(roll["first"]["holders"].get(lease, "") if since is None else holder_at(roll, lease, since))
         shown = refused_twice(event["said"])
         why = None
         if not across:
@@ -327,84 +388,164 @@ def said_at(line):
 
 
 def words(lines):
-    """A standby's own words in its log, `(when, word)` in order: those of
-    its readiness, and of its standing by. A line with no time is left out:
-    it can be held to no window."""
-    return [(said_at(line), line.split(STANDBY, 1)[1]) for line in lines
-            if STANDBY in line and said_at(line) is not None]
+    """A standby's own words in its log, `(when, word)` in the order said:
+    those of its readiness, and of its standing by. A line with no time is
+    left out: it can be held to no window."""
+    return sorted(((said_at(line), line.split(STANDBY, 1)[1]) for line in lines
+                   if STANDBY in line and said_at(line) is not None), key=lambda said: said[0])
+
+
+def meant(word):
+    """What a standby's word is (WORDS): none for one not known."""
+    return next((kind for text, kind in WORDS.items() if word.startswith(text)), None)
+
+
+def of_readiness(said):
+    """`(when, what it is, its text, its connection's number)` of each word
+    of its readiness in `said` (`words`); one not known is what it calls
+    itself, of no kind."""
+    return [(at, meant(word), next((text for text in WORDS if word.startswith(text)), word.split(" connection=")[0]),
+             word.rpartition(" connection=")[2] if " connection=" in word else "")
+            for at, word in said if word.startswith(("ready", "not ready"))]
+
+
+def unknown_words(roll, ours):
+    """Each word a standby on this checkout's image (`ours`) said of itself
+    that WORDS does not know: its release says something of its seat this
+    harness cannot judge."""
+    return [f"{who} said \"{word[:200]}\"" for who, lines in sorted(roll["standby"].items())
+            if ours in roll["pods"].get(who, {}).get("images", [])
+            for word in dict.fromkeys(word for _, word in words(lines)) if meant(word) is None]
 
 
 def not_ready_for(lines, after):
-    """Why a standby that turned not ready is so, by its own word: the
-    reason its log, in order in `lines`, gave for this turn, or nothing.
-    `after` is the last look that saw it ready.
+    """`(why, when)`, why a standby that turned not ready is so, by its own
+    word: the reason its log, in order in `lines`, gave for this turn, and
+    when; or nothing. `after` is the last look that saw it ready.
 
     A standby says why it is or is not ready once each time that changes
-    (STANDBY, NOT_READY; crates/member/src/member/asked.rs), and its pod
-    turns not ready within three probes of it (TURNS_WITHIN). So the reason
+    (WORDS), and its pod is seen not ready within three probes of it and
+    the kubelet's status (TURNS_WITHIN). So the reason
     is its last word of its readiness at the turn, said no longer than that
     before the pod was last seen ready, with no "ready" between: a "ready"
     said since it was last seen ready is the log read late, and is passed
     over. A reason said earlier and followed by "ready" is another turn's
     (the review of ebbdb1e5..c2c7e322, F2: by the last two words alone, a
     reason given at its start excused every turn after)."""
-    for at, word in reversed([(at, word) for at, word in words(lines) if word.startswith(("ready", "not ready, "))]):
-        if word.startswith("ready") and at > after:
+    for at, kind, text, _ in reversed(of_readiness(words(lines))):
+        if kind == READY and at > after:
             continue
-        if word.startswith("ready") or at < after - TURNS_WITHIN:
-            return None
-        return next((why for why in NOT_READY if word.startswith(f"not ready, {why}")), None)
+        return (text.removeprefix("not ready, "), at) if kind in (REFUSED, SETTLING) and at >= after - TURNS_WITHIN \
+            else None
     return None
 
 
-def slow_to_be_ready(roll, leased, ours, full):
-    """`(faults, waited)`, from a watched upgrade: each pod of a leased
-    store on this checkout's image (`ours`) that stood by not ready beside
-    a holder of the published release for longer than its own times allow,
-    its log not saying why (the review of ebbdb1e5..c2c7e322, F4: only a
-    turn from ready was judged, and a standby never ready for minutes, the
-    stall itself, made no event).
+def held_up(said, start, end, rolled, turned=False):
+    """`(faults, told)`: why a standby not ready from `start` to `end` was
+    so for longer than its reasons allow, by its words `said`
+    (`of_readiness`), and each reason with how long it lasted. `rolled` is
+    when every server of the broker was seen rolled, or nothing.
 
-    From its first word as a standby (STANDBY) it says its readiness within
-    FIRST_WORD_WITHIN, and its pod is ready within READY_WITHIN of saying
-    "ready". So at the look that first saw it ready, or the roll's last: no
-    word of its readiness FIRST_WORD_WITHIN after it stood by is a fault;
-    "ready" said and the pod not ready TURNS_WITHIN later is one (the
-    process and its log disagree); a reason is its excuse, named in
-    `waited`, unless it is still not ready at the roll's end."""
-    faults, waited = [], []
-    last = roll["last"]
+    - Before its first word: FIRST_WORD_WITHIN. A pod that `turned` not
+      ready is held to a word by `not_ready_for`.
+    - A connection being made, asked on and held to, one such word after
+      another on one connection: SETTLES_WITHIN. The broker's servers roll
+      one after another, 5.8 and 15.6 s apart in run 51472980591, and each
+      may end a connection still settling: the next begins again.
+    - Refused by its server: until every server is rolled, and
+      MOVES_WITHIN after.
+    - "ready" said and its pod not: TURNS_WITHIN.
+    - And, whatever it says, RECOVERS_WITHIN once every server is rolled."""
+    before = [word for word in said if word[0] <= start][-1:]
+    spoken = [(max(at, start), *what) for at, *what in before + [w for w in said if start < w[0] < end]]
+    if not turned and (not spoken or spoken[0][0] > start):
+        spoken.insert(0, (start, "", "no word of its readiness", ""))
+    lasted, runs = {}, []
+    for (at, kind, text, on), until in zip(spoken, [word[0] for word in spoken[1:]] + [end]):
+        lasted[text] = lasted.get(text, 0) + until - at
+        if runs and runs[-1][0] == kind and runs[-1][4] == on:
+            runs[-1][2] = until
+        else:
+            runs.append([kind, at, until, text, on])
+    faults = []
+    for kind, at, until, text, _ in runs:
+        for_, bound = until - at, {"": FIRST_WORD_WITHIN, SETTLING: SETTLES_WITHIN, READY: TURNS_WITHIN}.get(kind)
+        if kind == REFUSED and rolled is not None:
+            for_, bound = until - max(at, rolled), MOVES_WITHIN
+        if bound is not None and for_ > bound:
+            faults.append({"": f"its log gives no word of its readiness for {for_:.1f}s, past {bound}s",
+                           READY: f"its log said ready {for_:.1f}s before, and its pod was not, past {bound}s",
+                           REFUSED: f"refused {for_:.1f}s after every server of the broker was rolled, past {bound}s",
+                           }.get(kind, f"\"{text}\" and what followed lasted {for_:.1f}s, past {bound}s"))
+    if rolled is not None and end - max(start, rolled) > RECOVERS_WITHIN:
+        faults.append(f"not ready {end - max(start, rolled):.1f}s after every server of the broker was rolled, past "
+                      f"{RECOVERS_WITHIN}s")
+    return faults, ", ".join(f"\"{text}\" {for_:.1f}s" for text, for_ in lasted.items()) or "nothing said"
+
+
+def slow_to_be_ready(roll, leased, ours, full, asking=None):
+    """`(faults, waited)`, from a watched upgrade: each time a pod of a
+    leased store on this checkout's image (`ours`) was not ready, from when
+    it first stood by or turned so to when it was ready, beside a Lease no
+    member of this release held: judged whole, by each reason and how long
+    it lasted (`held_up`). By its last word alone, a standby that stalled
+    for 900 s and then said "ready" passed (the review of
+    c2c7e322..b925dfdd, 4). The time ends where a member of this release
+    takes the Lease, itself or another: it follows no published writer then.
+
+    One ready or never so by the roll's end with no word at all as a
+    standby is a fault, and so is one still there and not ready at the end.
+    `asking` are the components whose standby asks its writer and says its
+    readiness: another's, the launcher's, is ready where it stands by."""
+    faults, waited, rolled = [], [], brokers_rolled_at(roll, ours, back=False)
+    began, last = roll["first"]["at"], roll["last"]
     for who, pod in sorted(roll["pods"].items()):
-        if pod["component"] not in leased or ours not in pod["images"] \
-                or roll["first"]["pods"].get(who, {}).get("ready"):
+        if pod["component"] not in leased or ours not in pod["images"]:
             continue
-        became = next((e for e in roll["events"] if e["what"] == "ready" and e["who"] == who), None)
-        if became is None and (who not in last["pods"] or last["pods"][who]["ready"] or last["pods"][who]["going"]):
-            continue
-        end = became["at"] if became else last["at"]
-        held = holder_at(roll, f"{full}-{pod['component']}", end)
-        if not held or held == who or ours in roll["pods"].get(held, {}).get("images", [ours]):
-            continue
-        said = words((became or {}).get("said") or roll["waiting"].get(who, []))
-        if not said:
-            continue
-        stood, readiness = said[0][0], [(at, word) for at, word in said if word.startswith(("ready", "not ready, "))]
-        readiness = [(at, word) for at, word in readiness if at <= end] or readiness[:1]
-        when = (f"{who} stood by +{round(stood - roll['first']['at'])}s and was "
-                + (f"first ready +{round(end - roll['first']['at'])}s" if became else "never ready")
-                + f" while {held}, of the published release, held the {pod['component']}'s Lease")
-        if not readiness or readiness[0][0] > end:
-            if end - stood > FIRST_WORD_WITHIN + READY_WITHIN:
-                faults.append(f"{when}, and its log gives no word of its readiness in that time")
-            continue
-        at, word = readiness[-1]
-        why = next((why for why in NOT_READY if word.startswith(f"not ready, {why}")), None)
-        if why and became:
-            waited.append(f"{when}, saying \"{why}\"")
-        elif why:
-            faults.append(f"{when}, saying \"{why}\", and is still not ready at the roll's end")
-        elif end - at > TURNS_WITHIN:
-            faults.append(f"{when}: its log said ready {round(end - at)}s before, and its pod was not")
+        lease, mine = f"{full}-{pod['component']}", [e for e in roll["events"] if e["who"] == who]
+        said = words(roll["standby"].get(who, []))
+        readiness = of_readiness(said)
+        if asking is not None and pod["component"] not in asking and said:
+            readiness = [(said[0][0], READY, "standing by, which is its being ready", "")]
+        there = roll["first"]["pods"].get(who)
+        made = next((e["at"] for e in mine if e["what"] == "made"), began)
+        spells = [] if there and there["ready"] else [(said[0][0] if said else made, made, False)]
+        for event in (e for e in mine if e["what"] == "not ready" and not e["going"]):
+            # From the first word of the turn, said before the look saw it.
+            turn = []
+            for word in reversed([word for word in readiness if word[0] <= event["at"]]):
+                if word[1] == READY:
+                    break
+                turn.append(word)
+            spells.append((turn[-1][0] if turn else event["at"], event["at"], True))
+        for start, seen_at, turned in spells:
+            held = holder_at(roll, lease, max(start, began))
+            if held and ours in roll["pods"].get(held, {}).get("images", [ours]):
+                continue
+            if turned and not (held and said):
+                # A writer that gave its Lease up; and a turn with no word
+                # is the other rule's (`unready_beside_a_published_holder`).
+                continue
+            ends = [(e["at"], e["what"]) for e in mine if e["what"] in ("ready", "going", "gone")
+                    and (e["at"] > seen_at or not turned)]
+            ends += [(e["at"], "held") for e in roll["events"] if e["what"] == "holder" and e["who"] == lease
+                     and e["at"] >= start and e["held"] and ours in roll["pods"].get(e["held"], {}).get("images", [])]
+            # A Lease taken at the look that saw it ready ended the time.
+            end, how = min(ends, key=lambda one: (one[0], one[1] != "held"), default=(last["at"], "end"))
+            when = (f"{who} " + (f"turned not ready +{round(start - began)}s" if turned
+                                 else f"stood by +{round(start - began)}s" if said else f"was made +{round(made - began)}s")
+                    + " and was " + {"ready": "ready again" if turned else "first ready", "end": "never ready",
+                                     "held": "not ready when a member of its release took the Lease"}.get(
+                                         how, "deleted not ready") + f" +{round(end - began)}s, "
+                    f"{held or 'nobody'}, of the published release, holding the {pod['component']}'s Lease before")
+            if not said:
+                if how in ("ready", "end"):
+                    faults.append(f"{when}: its log gives no word of it as a standby")
+                continue
+            why, told = held_up(readiness, start, end, rolled, turned)
+            if how == "end":
+                why.append("still not ready at the roll's end")
+            (faults if why else waited).append(f"{when}: {told}" + (f"; {'; '.join(why)}" if why else ""))
     return faults, waited
 
 
@@ -436,14 +577,19 @@ def unready_beside_a_published_holder(roll, leased, ours, full):
             continue
         when = (f"{who} turned not ready +{round(event['at'] - roll['first']['at'])}s while {held}, of the "
                 f"published release, held the {pod['component']}'s Lease")
-        now = roll["last"]["pods"].get(who)
-        why = not_ready_for(event.get("said", []), event.get("after", event["at"]))
-        if not why:
-            faults.append(f"{when}, and its log does not say why it could not take the Lease")
-        elif now and not now["going"] and not now["ready"]:
-            faults.append(f"{when}, saying \"{why}\", and is still not ready at the roll's end")
+        now, after = roll["last"]["pods"].get(who), event.get("after", event["at"])
+        given, spoken = not_ready_for(event.get("said", []), after), of_readiness(words(event.get("said", [])))
+        if not given:
+            faults.append(f"{when}, and its log does not say why it could not take the Lease ("
+                          + (f"its last word \"{spoken[-1][2]}\", {event['at'] - spoken[-1][0]:.1f}s before"
+                             if spoken else "no word of its readiness") + ")")
+            continue
+        why, at = given
+        when = f"{when}, saying \"{why}\" {after - at:.1f}s before it was last seen ready"
+        if now and not now["going"] and not now["ready"]:
+            faults.append(f"{when}, and is still not ready at the roll's end")
         else:
-            refused.append(f"{when}, saying \"{why}\": ready again once its server rolled")
+            refused.append(f"{when}: ready again once its server rolled")
     return faults, refused
 
 
@@ -504,8 +650,8 @@ class Watch:
     def __init__(self, namespace, release, run=subprocess.run, every=1.0, clock=time.time):
         self.namespace, self.release, self.run, self.every, self.clock = namespace, release, run, every, clock
         self.roll = {"first": None, "last": None, "events": [], "pods": {}, "said": {}, "looks": 0, "missed": 0,
-                     "waiting": {}}
-        self.readied, self.read = set(), {}
+                     "standby": {}}
+        self.read = {}
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.follow, daemon=True)
 
@@ -519,6 +665,13 @@ class Watch:
 
     def lines(self, *args):
         return re.sub(r"\x1b\[[0-9;]*m", "", self.asked("logs", *args, "--timestamps") or "").splitlines()
+
+    def said(self, name, *args):
+        """A pod's last lines, and of them each a standby said of itself
+        kept for the roll: a later read may no longer reach it."""
+        lines, kept = self.lines(name, *args), self.roll["standby"].setdefault(name, [])
+        kept += [line for line in lines if STANDBY in line and line not in kept]
+        return lines
 
     def look(self):
         """One look, its changes kept: False where the cluster did not answer."""
@@ -538,20 +691,16 @@ class Watch:
         for event in changed(roll["last"] or now, now):
             if event["what"] == "restarted":
                 event["said"] = self.lines(event["who"], "-c", event["container"], "--previous", f"--tail={BEFORE}")
-            elif event["what"] == "not ready" and not event["going"]:
-                event["said"] = self.lines(event["who"], "--all-containers", "--tail=400")
-            elif event["what"] == "ready" and event["who"] not in self.readied:
-                event["said"] = self.lines(event["who"], "--all-containers", "--tail=400")
+            elif event["what"] in ("ready", "not ready") and not event["going"]:
+                event["said"] = self.said(event["who"], "--all-containers", "--tail=400")
             roll["events"].append(event)
         for name, pod in now["pods"].items():
             if pod["going"]:
-                roll["said"][name] = self.lines(name, "--all-containers", "--tail=40") or roll["said"].get(name, [])
-            elif pod["ready"]:
-                self.readied.add(name)
-            elif pod["runtime"] and name not in self.readied and at - self.read.get(name, 0) >= PROBE_EVERY:
-                # Not ready yet, never ready: its words so far, a probe apart.
+                roll["said"][name] = self.said(name, "--all-containers", "--tail=40") or roll["said"].get(name, [])
+            elif pod["runtime"] and not pod["ready"] and at - self.read.get(name, 0) >= PROBE_EVERY:
+                # Not ready: its words so far, a probe apart.
                 self.read[name] = at
-                roll["waiting"][name] = self.lines(name, "--all-containers", "--tail=400") or roll["waiting"].get(name, [])
+                self.said(name, "--all-containers", "--tail=400")
         roll["last"] = now
         return True
 
@@ -632,14 +781,18 @@ class Rolls:
         return seats_passed(now["holders"], now["pods"], [c for c in self.leased if c not in but], self.ours,
                             self.full)
 
-    def end(self, s, what, across=False, upgrade=False, but=()):
+    def end(self, s, what, across=False, upgrade=False, but=(), broker=True):
         """After a roll: the watch stopped, what it saw printed, and the
         roll held to its rules. An `upgrade` restarts nothing and keeps each
         standby the broker takes the ask of ready beside a published
         holder; a rollback restarts nothing, or `across` the grammar change
         one kept writer a store, stepped down, and each seat has then
         passed. The workloads `but` are held to another ruling: a schema
-        ahead of the published release (rollout.refused_as_ruled)."""
+        ahead of the published release (rollout.refused_as_ruled). In both,
+        the watch saw every server of the broker rolled and ready, or the
+        rules that begin there judged nothing: a fault, but where the run
+        does not wait for the broker's servers itself (`broker` false:
+        NATS's one-way step)."""
         roll, self.watch = self.watch.stop(), None
         for line in told(roll):
             self.say(f"    | {what}, watched: {line}")
@@ -659,16 +812,30 @@ class Rolls:
                   if e["what"] == "restarted" and not e["runtime"]]
         if others:
             s.note(f"{what}: containers not the runtime's restarted, not judged here: {'; '.join(others)}")
+        if upgrade or across:
+            rolled = brokers_rolled_at(roll, self.ours, back=across)
+            seen_rolled = (f"{what}: the watch saw every server of the broker rolled and ready"
+                           + (f" (+{round(rolled - roll['first']['at'])}s)" if rolled is not None else
+                              " (never: no take, refusal or wait was held to it)"))
+            if broker or rolled is not None:
+                s.check(rolled is not None, seen_rolled)
+            else:
+                s.note(f"{seen_rolled}; the run does not wait for them")
+            unknown = unknown_words(roll, self.ours)
+            s.check(not unknown, f"{what}: each word a standby of the upgraded release said of itself is one this "
+                    f"harness knows (rolls.py, WORDS)" + (f"; not known: {'; '.join(unknown)}" if unknown else ""))
         if upgrade:
             unready, refused = unready_beside_a_published_holder(roll, self.leased, self.ours, self.full)
             s.check(not unready, f"{what}: no standby of the upgraded release turned not ready while a pod of the "
                     f"published one held its Lease but said why it could not take it, within {TURNS_WITHIN}s "
                     f"before, and was ready again once "
                     f"its server rolled ({'; '.join(unready + refused) or 'none turned not ready'})")
-            slow, waited = slow_to_be_ready(roll, self.leased, self.ours, self.full)
-            s.check(not slow, f"{what}: no standby of the upgraded release stood by not ready beside a holder of the "
-                    f"published one past {FIRST_WORD_WITHIN + READY_WITHIN}s without its log saying why "
-                    f"({'; '.join(slow + waited) or 'none waited'})")
+            slow, waited = slow_to_be_ready(roll, self.leased, self.ours, self.full, asking=self.stepping)
+            s.check(not slow, f"{what}: no standby of the upgraded release was not ready beside a published holder for "
+                    f"longer than each reason its log gives allows (a first word {FIRST_WORD_WITHIN}s, a connection "
+                    f"settling {SETTLES_WITHIN}s, refused {MOVES_WITHIN}s past the broker's roll, ready said "
+                    f"{TURNS_WITHIN}s, and {RECOVERS_WITHIN}s in all past the broker's roll), as measured: "
+                    f"{'; '.join(slow + waited) or 'none waited'}")
         if across:
             stepped = {line.split("/")[0] for line in allowed}
             for component, pod in sorted(self.kept.items()):
@@ -678,12 +845,10 @@ class Rolls:
             last, judged = roll["last"], [c for c in self.leased if c not in but]
             taken, rolled = taken_once_the_broker_rolled(roll, [c for c in self.stepping if c not in but],
                                                          self.ours, self.full)
-            if rolled is None:
-                s.note(f"{what}: the watch never saw every server of the broker rolled back and ready, so no take "
-                       f"was judged against it")
             s.check(not taken, f"{what}, across the bus's grammar change: no member of the upgraded release took a "
                     f"store's Lease once every server of the broker was rolled back"
-                    + (f" ({'; '.join(taken)})" if taken else ""))
+                    + (f" ({'; '.join(taken)})" if taken else f" ({last_take(roll, self.stepping, self.ours, self.full)})"
+                       ))
             left = seats_passed(last["holders"], last["pods"], judged, self.ours, self.full)
             behind = left_behind(last["pods"], judged, self.ours)
             s.check(not left and not behind, f"{what}, across the bus's grammar change: each leased store's Lease is "

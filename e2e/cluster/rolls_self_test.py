@@ -4,6 +4,8 @@ stand-in for kubectl answers, watched by the Watch the cluster runs use,
 and each rule is held to planted violations."""
 
 import json
+import pathlib
+import re
 import time
 from types import SimpleNamespace
 
@@ -38,6 +40,12 @@ def brokers(rolled=0, ready=True):
     """The broker's three servers, the first `rolled` of them rolled back."""
     return [pod(name, THEIRS if n < rolled else OURS, ready=ready or n >= rolled, component="broker")
             for n, name in enumerate(BROKERS)]
+
+
+def upgraded(rolled=3):
+    """The broker's three servers in an upgrade, the first `rolled` of them
+    on this checkout's image."""
+    return [pod(name, OURS if n < rolled else THEIRS, component="broker") for n, name in enumerate(BROKERS)]
 
 
 def pod(name, image=OURS, ready=True, going=False, restarts=0, ended=None, component=None):
@@ -175,7 +183,7 @@ def an_upgrade_holds_each_standby_ready_beside_a_published_holder(holds):
     could take the seat, answered or not. One of the upgraded release that
     turned not ready while a published pod held the Lease, its ask not
     refused, is the stall of run 51472980591."""
-    def upgraded(first_ready=True):
+    def stores(first_ready=True):
         return [
             ([pod("instrument-old-w", THEIRS), pod("instrument-old-s", THEIRS)], {"instrument": "instrument-old-w"}),
             ([pod("instrument-old-w", THEIRS), pod("instrument-old-s", THEIRS, going=True),
@@ -200,15 +208,15 @@ def an_upgrade_holds_each_standby_ready_beside_a_published_holder(holds):
         roll = watched(looks, last=[("instrument-new-1", list(said))])
         return (*rolls.unready_beside_a_published_holder(roll, ("instrument",), OURS, FULL),
                 rolls.restarts_as_ruled(roll, ("instrument",), OURS, FULL))
-    unready, refused, (restarted, allowed) = judged(upgraded())
+    unready, refused, (restarted, allowed) = judged(stores())
     holds(not unready and not refused and not restarted and not allowed, True,
           f"an upgrade whose standbys stayed ready beside the published writer, nothing restarted ({unready})")
-    unready, refused, _ = judged(upgraded(first_ready=False))
+    unready, refused, _ = judged(stores(first_ready=False))
     holds(len(unready) == 1 and not refused and "instrument-new-1 turned not ready +2s" in unready[0], True,
           f"a standby that turned not ready while the published writer held the Lease is named ({unready})")
     # F1 of the review of 2026-12-23: one whose ask the broker refuses is
     # not ready, and is ready again once its server has rolled.
-    unready, refused, _ = judged(upgraded(first_ready=False), said=[refusal])
+    unready, refused, _ = judged(stores(first_ready=False), said=[refusal])
     holds(not unready and len(refused) == 1, True,
           f"one whose ask the broker refused on its connection, ready again by the end, is no fault ({unready})")
     # The other reasons a standby could not take the seat, each said by its
@@ -217,17 +225,17 @@ def an_upgrade_holds_each_standby_ready_beside_a_published_holder(holds):
     for why in ("not ready, nothing asked yet on this connection",
                 "not ready, it has no connection to the broker now",
                 "not ready, the broker does not hold its change log's tail yet"):
-        unready, refused, _ = judged(upgraded(first_ready=False), said=[ready, line(" INFO", why, 2)])
+        unready, refused, _ = judged(stores(first_ready=False), said=[ready, line(" INFO", why, 2)])
         holds(not unready and len(refused) == 1 and why.removeprefix("not ready, ") in refused[0], True,
               f"one that said \"{why}\", ready again by the end, is no fault ({unready})")
     # Read up to three probes late: it may have said ready again since.
-    unready, refused, _ = judged(upgraded(first_ready=False), said=[ready, refusal, late])
+    unready, refused, _ = judged(stores(first_ready=False), said=[ready, refusal, late])
     holds(not unready and len(refused) == 1, True,
           f"nor one whose log says a reason and then ready again, read late ({unready})")
     # A reason said before it was last ready and not since is not this
     # turn's: ready, not ready for a reason, ready, ready -- and then not
     # ready with nothing said.
-    unready, refused, _ = judged(upgraded(first_ready=False), said=[
+    unready, refused, _ = judged(stores(first_ready=False), said=[
         line(" WARN", "not ready, the broker refused its ask on this connection", at=-30), ready,
         line(" INFO", "ready, it could take the lease", 2, at=-10)])
     holds(len(unready) == 1 and not refused, True,
@@ -240,19 +248,19 @@ def an_upgrade_holds_each_standby_ready_beside_a_published_holder(holds):
                         [line(" INFO", tail, at=-60), line(" INFO", "ready, it could take the lease", at=-59)]),
                        ("a reason said 40 s before, past three probes", [line(" INFO", tail, at=-40)]),
                        ("a reason on a line with no time", [refusal.split(" ", 1)[1]])):
-        unready, refused, _ = judged(upgraded(first_ready=False), said=said)
+        unready, refused, _ = judged(stores(first_ready=False), said=said)
         holds(len(unready) == 1 and not refused, True, f"{what}, is no reason for this turn ({unready})")
     # The bus's own line of a refused publish is no longer the reason: the
     # member says its own.
     publish = ('ERROR meridian_bus::nats::refused: the broker refused a publish: said once for this subject on '
                'this connection, and counted each time subject="platform.reference.internal.read-changes.x.any"')
-    unready, refused, _ = judged(upgraded(first_ready=False), said=[publish])
+    unready, refused, _ = judged(stores(first_ready=False), said=[publish])
     holds(len(unready) == 1 and not refused, True,
           f"a refused publish in its log, and no word of its readiness, is no reason ({unready})")
-    unready, refused, _ = judged(upgraded(first_ready=False)[:3], said=[refusal])
+    unready, refused, _ = judged(stores(first_ready=False)[:3], said=[refusal])
     holds(len(unready) == 1 and "still not ready" in unready[0] and not refused, True,
           f"one refused and still not ready at the roll's end is a fault ({unready})")
-    restarted = upgraded()
+    restarted = stores()
     restarted[4] = ([pod("instrument-new-1"), pod("instrument-new-2", restarts=1, ended=75)], restarted[4][1])
     _, _, (faults, allowed) = judged(restarted)
     holds(len(faults) == 1 and not allowed, True, f"a container restarted in an upgrade is a fault ({faults})")
@@ -346,7 +354,7 @@ def the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds):
           True, "the Lease's holder is given a deletion cost above its standby's before the roll")
     holds(seats == [True, True, True, False, False], True,
           f"the seat is not passed until a published pod holds the Lease, ready ({seats})")
-    holds([ok for ok, _ in s.checked] == [True] * 4 and "bor-new-w/bor restarted 1 time(s)" in s.checked[1][1]
+    holds([ok for ok, _ in s.checked] == [True] * 6 and "bor-new-w/bor restarted 1 time(s)" in s.checked[1][1]
           and "1 step-down(s)" in s.checked[1][1], True,
           f"a rollback across the grammar change, its kept writer stepped down once: {s.checked}")
     holds(any("bor-new-s went first, as steered" in note for note in s.noted), True, f"which pod went first: {s.noted}")
@@ -355,16 +363,16 @@ def the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds):
     s, _, _, _ = rolled(rolled_back(extra=launcher), before=said)
     holds([ok for ok, _ in s.checked] == [True, False], True, f"the same roll not across the grammar change: {s.checked}")
     s, _, _, _ = rolled(rolled_back(extra=launcher), before=said, across=True, stepping=())
-    holds([ok for ok, _ in s.checked] == [True, False, True, True], True,
+    holds([ok for ok, _ in s.checked] == [True, False, True, True, True, True], True,
           f"and of a store whose writer never steps down: {s.checked}")
     s, _, _, _ = rolled(rolled_back(held="", extra=launcher)[:5], before=said, across=True)
-    holds([ok for ok, _ in s.checked] == [True, True, True, False], True, f"a seat nobody took is a fault: {s.checked}")
+    holds([ok for ok, _ in s.checked] == [True] * 5 + [False], True, f"a seat nobody took is a fault: {s.checked}")
     s, _, _, _ = rolled(rolled_back(stepped=(0, None), extra=launcher), across=True)
-    holds([ok for ok, _ in s.checked] == [True] * 4
+    holds([ok for ok, _ in s.checked] == [True] * 6
           and any("bor-new-w did not step down" in note for note in s.noted), True,
           f"a kept writer deleted with no step-down restarts nothing, and the log says so: {s.checked} {s.noted}")
     s, _, _, _ = rolled(rolled_back(extra=launcher), before=said, upgrade=True)
-    holds([ok for ok, _ in s.checked] == [True, False, True, True], True, f"an upgrade restarts nothing: {s.checked}")
+    holds([ok for ok, _ in s.checked] == [True, False, True, True, True, True], True, f"an upgrade restarts nothing: {s.checked}")
 
 
 def a_watched_roll_fails_each_planted_fault(holds):
@@ -378,7 +386,7 @@ def a_watched_roll_fails_each_planted_fault(holds):
         return len(failed) == 1 and all(word in failed[0] for word in words)
 
     # --- An upgrade. The published writer keeps the instrument's Lease.
-    old = [pod("instrument-old-w", THEIRS), pod("instrument-old-s", THEIRS)]
+    old = [pod("instrument-old-w", THEIRS), pod("instrument-old-s", THEIRS), *upgraded()]
     holder = {"instrument": "instrument-old-w"}
     instrument = {"leased": ("instrument",), "stepping": ("instrument",), "upgrade": True}
     tail = "not ready, the broker does not hold its change log's tail yet"
@@ -388,15 +396,28 @@ def a_watched_roll_fails_each_planted_fault(holds):
     # says nothing: the reason it gave as it started is not this turn's.
     def turned(at=60):
         return [(old, holder)] + [
-            ([old[0], pod("instrument-new-1", ready=look != at), pod("instrument-new-2")], holder)
+            ([old[0], *upgraded(), pod("instrument-new-1", ready=look != at), pod("instrument-new-2")], holder)
             for look in range(1, at + 4)]
-    s, _, _, _ = driven(turned(), said={"instrument-new-1": started}, **instrument)
+    s, _, _, _ = driven(turned(), said={"instrument-new-1": started, "instrument-new-2": started}, **instrument)
     holds(only(s, "instrument-new-1 turned not ready +60s", "does not say why"), True,
           f"F2, planted: a turn with nothing said, a minute after a reason and a ready, fails ({s.failed()})")
     gap = [(50, word(50, "not ready, it has no connection to the broker now", 2)),
            (60.5, word(60.5, "ready, it could take the lease", 2))]
-    s, _, _, _ = driven(turned(), said={"instrument-new-1": started + gap}, **instrument)
-    holds(s.failed() == [], True, f"F2: the same turn, its reason said 10 s before it, passes every check ({s.failed()})")
+    s, _, _, _ = driven(turned(), said={"instrument-new-1": started + gap, "instrument-new-2": started},
+                        **instrument)
+    holds(s.failed() == [] and any("no connection to the broker now\" 9.0s before it was last seen ready" in what
+                                   for _, what in s.checked), True,
+          f"F2: the same turn, its reason said 10 s before it, passes every check, its figure printed ({s.failed()})")
+    # The kubelet's status takes its time after the third probe: a reason
+    # said 20 s before the pod was last seen ready is this turn's; 16 s, the
+    # probes alone, was the bound before.
+    for before, want in ((20, []), (rolls.TURNS_WITHIN + 1, ["does not say why"])):
+        late = [(59 - before, word(59 - before, "not ready, it has no connection to the broker now", 2)),
+                (60.5, word(60.5, "ready, it could take the lease", 2))]
+        s, _, _, _ = driven(turned(), said={"instrument-new-1": started + late, "instrument-new-2": started},
+                            **instrument)
+        holds([w for w in want if w not in " ".join(s.failed())] == [] and bool(s.failed()) == bool(want), True,
+              f"F2: a turn seen {before}s after its reason: {want or 'passes'} ({s.failed()})")
 
     # F3. The first look not answered: tried again, then a fault; and a
     # leased store whose Lease nobody holds is one by name.
@@ -419,27 +440,110 @@ def a_watched_roll_fails_each_planted_fault(holds):
     stood = [(1.5, stamped(1.5, " INFO meridian_member::member::standing: a standby: following the writer until "
                            "its lease lapses component=\"instrument\""))]
 
-    def waited(until=122, more=2):
-        return [(old, holder)] + [([old[0], pod("instrument-new-1", ready=look >= until)], holder)
-                                  for look in range(1, until + more)]
-    s, _, _, _ = driven(waited(), said={"instrument-new-1": stood}, **instrument)
-    holds(only(s, "instrument-new-1 stood by +2s and was first ready +122s", "no word of its readiness"), True,
-          f"F4, planted: a standby not ready for two minutes, nothing said, fails ({s.failed()})")
+    def waited(until=122, more=2, rolled=0, holders=lambda look: holder):
+        """`instrument-new-1` not ready from +1s to `until`, the broker's
+        last server rolled at `rolled`."""
+        return [([*old[:2], *upgraded(3 if rolled <= 0 else 1)], holder)] + [
+            ([old[0], pod("instrument-new-1", ready=look >= until), *upgraded(3 if look >= rolled else 1)],
+             holders(look)) for look in range(1, until + more)]
+
+    def one(said, **how):
+        s, _, _, _ = driven(waited(**how), said={"instrument-new-1": said}, **instrument)
+        return s
+    never = {"until": 10 ** 6, "more": -10 ** 6 + 60}
+    s = one(stood)
+    holds(only(s, "instrument-new-1 stood by +2s and was first ready +122s", "no word of its readiness for 120.5s"),
+          True, f"F4, planted: a standby not ready for two minutes, nothing said, fails ({s.failed()})")
     refused = [(2.5, word(2.5, "not ready, the broker refused its ask on this connection", level=" WARN"))]
-    s, _, _, _ = driven(waited(), said={"instrument-new-1": stood + refused}, **instrument)
-    holds(s.failed() == [] and any("instrument-new-1 stood by" in what and "the broker refused" in what
-                                   for _, what in s.checked), True,
-          f"F4: the same wait, its reason said as it began, passes, and is named ({s.failed()})")
-    s, _, _, _ = driven(waited(until=10 ** 6, more=-10 ** 6 + 60), said={"instrument-new-1": stood + refused},
-                        **instrument)
+    said_ready = [(2.5, word(2.5, "ready, it could take the lease"))]
+    back = [(119, word(119, "ready, it could take the lease", 2))]
+    s = one(stood + refused + back, rolled=116)
+    holds(s.failed() == [] and any("the broker refused its ask on this connection\" 116.5s" in what
+                                   and "ready, it could take the lease\" 3.0s" in what for _, what in s.checked), True,
+          f"F4: refused until its server rolled, ready 3 s after, passes, each word's time printed ({s.checked})")
+    s = one(stood + refused + back, rolled=60)
+    holds(only(s, "refused 59.0s after every server of the broker was rolled"), True,
+          f"F4, planted: refused a minute after the broker's last server rolled fails ({s.failed()})")
+    s = one(stood + refused, **never, rolled=55)
     holds(only(s, "instrument-new-1 stood by", "still not ready at the roll's end"), True,
           f"F4: one that said why and is never ready by the roll's end fails ({s.failed()})")
-    said_ready = [(2.5, word(2.5, "ready, it could take the lease"))]
-    s, _, _, _ = driven(waited(until=60), said={"instrument-new-1": stood + said_ready}, **instrument)
-    holds(only(s, "its log said ready 58s before, and its pod was not"), True,
+    s = one(stood + said_ready, until=60)
+    holds(only(s, "its log said ready 57.5s before, and its pod was not"), True,
           f"F4, planted: a standby whose log says ready a minute before its pod is fails ({s.failed()})")
-    s, _, _, _ = driven(waited(until=8), said={"instrument-new-1": stood + said_ready}, **instrument)
+    s = one(stood + said_ready, until=8)
     holds(s.failed() == [], True, f"F4: a standby ready a probe after it said so passes every check ({s.failed()})")
+
+    # The review of c2c7e322..b925dfdd, finding 4: a wait is judged whole.
+    # A standby that stalls for 900 s and says "ready" just before its pod
+    # is, and one that never says a word as a standby.
+    stall = [(5, word(5, tail)), (898, word(898, "ready, it could take the lease"))]
+    s = one(stood + stall, until=900)
+    holds(only(s, "does not hold its change log's tail yet\" and what followed lasted 893.0s, past 22s"), True,
+          f"finding 4, planted: a tail not held for 893 s, then ready, fails ({s.failed()})")
+    s = one([(1.5, stamped(1.5, "INFO something else"))], until=900)
+    holds(only(s, "instrument-new-1 was made +1s and was first ready +900s", "no word of it as a standby"), True,
+          f"finding 4, planted: one not ready for 900 s and never a word fails ({s.failed()})")
+    s = one([], **never)
+    holds(only(s, "was never ready", "no word of it as a standby"), True,
+          f"finding 4, planted: and one never ready and never a word ({s.failed()})")
+    # It took the Lease before it was ready: its time until then is judged.
+    s = one(stood + stall, until=900, holders=lambda look: holder if look < 300 else {"instrument": "instrument-new-1"})
+    holds(only(s, "not ready when a member of its release took the Lease +300s", "lasted 295.0s, past 22s"), True,
+          f"finding 4, planted: a standby stalled for 295 s that then took the Lease fails ({s.failed()})")
+    # Reasons that change and never end: each short, together past what a
+    # standby has once every server is rolled.
+    flaps = [(at, word(at, tail if at % 20 else "ready, it could take the lease", at)) for at in range(10, 890, 10)]
+    s = one(stood + flaps, until=900)
+    holds(only(s, f"after every server of the broker was rolled, past {rolls.RECOVERS_WITHIN}s"), True,
+          f"finding 4, planted: a standby ready and not by turns for 900 s fails ({s.failed()})")
+    # The broker's servers roll one after another and each ends a connection
+    # still settling: 30 s with no "ready", none of it on one connection.
+    rolling = [(at + by, word(at + by, why, on)) for on, at in ((1, 3), (2, 13), (3, 23)) for by, why in (
+        (0, "not ready, nothing asked yet on this connection"), (1, tail),
+        (9.5, "not ready, it has no connection to the broker now"))]
+    s = one(stood + rolling + [(33, word(33, "ready, it could take the lease", 4))], until=36, rolled=30)
+    holds(s.failed() == [], True, f"a standby whose server rolls under it three times in 30 s passes ({s.failed()})")
+    # A turn from ready judged as whole: ten minutes with no connection.
+    s, _, _, _ = driven([(old, holder)] + [([old[0], *upgraded(), pod("instrument-new-1", ready=not 60 <= look < 660)],
+                                            holder) for look in range(1, 663)],
+                        said={"instrument-new-1": started + [
+                            (50, word(50, "not ready, it has no connection to the broker now")),
+                            (659, word(659, "ready, it could take the lease", 2))]}, **instrument)
+    holds(only(s, "turned not ready +50s and was ready again +660s", "lasted 609.0s, past 22s"), True,
+          f"finding 4, planted: a turn of ten minutes that ends in ready fails ({s.failed()})")
+    # The launcher asks no writer and says no word of its readiness: ready
+    # where it stands by, and held to that.
+    for until, want in ((8, True), (60, False)):
+        s, _, _, _ = driven(waited(until=until), said={"instrument-new-1": stood},
+                            **{**instrument, "stepping": ()})
+        holds(s.failed() == [] if want else only(s, "said ready 58.5s before"), True,
+              f"a member that asks no writer, ready {until - 1.5:.1f}s after it stood by ({s.failed()})")
+
+    # A word the harness does not know names itself, and is no pass.
+    for new in ("not ready, its record names another writer-group count", "waiting for the moon"):
+        s = one(stood + [(2.5, word(2.5, new)), (4, word(4, "ready, it could take the lease"))], until=8)
+        holds(only(s, "not known: instrument-new-1 said", new), True, f"a word not known fails, named ({s.failed()})")
+
+    # The broker's servers never all seen rolled: the rules that begin there
+    # judged nothing (item 3).
+    s = one(stood + said_ready, until=8, rolled=10 ** 6)
+    holds(only(s, "saw every server of the broker rolled and ready", "never"), True,
+          f"item 3, planted: an upgrade whose broker was never seen rolled fails ({s.failed()})")
+    unrolled = [([p for p in pods if p["metadata"]["name"] != "broker-2"] + [pod("broker-2", component="broker")], h)
+                for pods, h in rolled_back()]
+    s, _, _, _ = driven(unrolled, before=[("bor-new-w", STEPPED)], across=True)
+    holds(only(s, "saw every server of the broker rolled and ready", "never"), True,
+          f"item 3, planted: a rollback whose broker was never seen rolled back fails ({s.failed()})")
+    # A server's pod made again under its name between two looks, its
+    # deletion seen before: a pod of its own, not one still going.
+    named = [([{**p, "metadata": {**p["metadata"], "uid": uid, **({"deletionTimestamp": "now"} if uid == "1" else {})}}
+               if p["metadata"]["name"] == "broker-2" else p for p in pods], h)
+             for (pods, h), uid in zip(rolled_back(), "001222")]
+    s, _, _, _ = driven(named, before=[("bor-new-w", STEPPED)], across=True)
+    holds(s.failed() == [], True, f"item 3: a server's pod made again under its name is seen rolled ({s.failed()})")
+    s, _, _, _ = driven(unrolled, before=[("bor-new-w", STEPPED)], across=True, broker=False)
+    holds(s.failed() == [] and any("does not wait for them" in note for note in s.noted), True,
+          f"item 3: but not where the run does not wait for the broker's servers ({s.failed()})")
 
     # --- A rollback across the grammar change (point 2).
     w, sb, olds = pod("bor-new-w"), pod("bor-new-s"), [pod("bor-old-1", THEIRS), pod("bor-old-2", THEIRS)]
@@ -458,6 +562,24 @@ def a_watched_roll_fails_each_planted_fault(holds):
     holds(s.failed() == [] and "2 step-down(s)" in s.checked[1][1], True,
           f"point 2: a writer that takes its seat again on a server not rolled back yet and is refused again, each "
           f"step-down judged, passes; exactly one was wanted before ({s.failed()})")
+    # The review of c2c7e322..b925dfdd, finding 3: it takes its seat again
+    # between two looks, so the look that sees it restarted sees it holding.
+    between = [([w, sb, *brokers(0)], {"bor": "bor-new-w"}),
+               ([pod("bor-new-w", restarts=1, ended=75), *olds, *brokers(1)], {"bor": "bor-new-w"}),
+               ([pod("bor-new-w", restarts=1, ended=75), *olds, *brokers(2)], {"bor": ""}),
+               ([down(2), *olds, *brokers(3)], {"bor": ""}),
+               ([*olds, *brokers(3)], {"bor": "bor-old-1"})]
+    s, _, _, _ = driven(between, **across)
+    holds(s.failed() == [] and "2 step-down(s)" in s.checked[1][1], True,
+          f"finding 3: a second step-down after a seat taken again between two looks passes ({s.failed()})")
+    # Finding 9: a standby twice refused and moved, that then steps down
+    # with no refusal as a writer, has shown none.
+    s, _, _, _ = driven(rolled_back(), before=[("bor-new-w", [REFUSAL, AGAIN, REFUSAL, AGAIN, "took the lease", CAUSE])],
+                        across=True)
+    holds(only(s, "does not show the broker refusing it before and after"), True,
+          f"finding 9, planted: refusals as a standby are not the writer's ({s.failed()})")
+    s, _, _, _ = driven(rolled_back(), before=[("bor-new-w", [REFUSAL, AGAIN, "took the lease", *STEPPED])], across=True)
+    holds(s.failed() == [], True, f"finding 9: refused as a standby, and then twice as a writer, passes ({s.failed()})")
     # The loop the gate prevents, stopping at three turns: every server
     # rolled back, and the upgraded writer takes its Lease again and again.
     loop = [([w, sb, *brokers(0)], {"bor": "bor-new-w"}), ([w, *olds, *brokers(3)], {"bor": "bor-new-w"})]
@@ -503,7 +625,19 @@ def a_watched_roll_fails_each_planted_fault(holds):
           f"point 2: a second step-down at a broker of one server fails ({s.failed()})")
 
 
+def the_words_a_standby_says_are_the_list(holds):
+    """WORDS against the member's own strings: a word added, dropped or put
+    differently in the product is seen here, before a cluster runs."""
+    member = pathlib.Path(__file__).resolve().parents[2] / "crates/member/src/member"
+    code = {name: (member / f"{name}.rs").read_text() for name in ("asked", "standing")}
+    refusing = re.search(r'NOT_ASKING: &str =\s*"([^"]*)"', code["asked"])
+    said = {re.sub(r"\\\n\s*", "", text).replace("{NOT_ASKING}", refusing.group(1) if refusing else "?")
+            for text in re.findall(r'"a standby: ([^"]*)"', "".join(code.values()))}
+    holds(said == set(rolls.WORDS), True, f"in one and not the other: {sorted(said ^ set(rolls.WORDS))}; the words rolls.py knows are those crates/member says")
+
+
 def self_test(holds):
+    the_words_a_standby_says_are_the_list(holds)
     the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds)
     a_watched_roll_fails_each_planted_fault(holds)
     a_rollback_across_the_grammar_allows_the_kept_writers_one_step_down_and_no_other_restart(holds)

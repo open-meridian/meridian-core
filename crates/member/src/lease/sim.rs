@@ -182,10 +182,6 @@ fn elapsed() -> Duration {
     turmoil::sim_elapsed().unwrap_or_default()
 }
 
-/// One run: the members electing for `seconds` of virtual time while the
-/// schedule drawn from `seed` cuts, holds and heals their links to the API
-/// server. Every window each member held, and how many times the lease
-/// changed hands.
 /// The API server, a host of its own, keeping the one Lease in `kept`.
 fn serve(sim: &mut turmoil::Sim<'_>, kept: Rc<RefCell<Option<Record>>>) {
     sim.host("api", move || {
@@ -213,6 +209,10 @@ fn serve(sim: &mut turmoil::Sim<'_>, kept: Rc<RefCell<Option<Record>>>) {
     });
 }
 
+/// One run: the members electing for `seconds` of virtual time while the
+/// schedule drawn from `seed` cuts, holds and heals their links to the API
+/// server. Every window each member held, and how many times the lease
+/// changed hands.
 fn election(seed: u64, seconds: u64) -> (Vec<Window>, usize) {
     let windows: Rc<RefCell<Vec<Window>>> = Rc::default();
     let mut sim = turmoil::Builder::new()
