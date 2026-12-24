@@ -205,7 +205,7 @@ impl Context {
     /// of another ID, is not priced at one for a record nobody asked for
     /// (M2 section 5 rule 8; DL 2026-12-23 22:59, ruling 2). A record the
     /// store was asked for and does not hold is here, saying nothing.
-    fn said(&self, instrument: &str) -> Result<&RecordSays> {
+    pub(crate) fn said(&self, instrument: &str) -> Result<&RecordSays> {
         self.records.get(instrument).ok_or_else(|| {
             StoreError::refused(
                 RefusalReason::ReferenceUnavailable,

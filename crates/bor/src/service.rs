@@ -828,11 +828,11 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
                 clock.now_ns(),
             );
             let mut ctx = context_of(&envelope, clock.as_ref());
-            let named: Vec<String> = request
-                .events
-                .iter()
-                .map(|event| event.instrument_id.clone())
-                .collect();
+            let mut named: Vec<String> = Vec::new();
+            for event in &request.events {
+                named.push(event.instrument_id.clone());
+                named.extend(event.deliveries.iter().map(|d| d.instrument_id.clone()));
+            }
             let found = references(&bus2, &named, ctx.received_at_ns);
             // Contract v29: cash a debt record's event derives -- a
             // maturity's, a paydown's -- is in its record's currency.
