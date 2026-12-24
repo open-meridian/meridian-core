@@ -980,6 +980,7 @@ impl Store for Spread {
             self.own().read_owners()?;
             return Ok(());
         }
+        // INTERIM(v33): with several databases, one that is not its member's home and does not answer stops every member's naming of owners, here and at the pin before it, so nobody takes over and the other databases' items are not served until it answers; the store's Lease passes about every 7 s and `status` says which database; left out, a range furthest on there would be named by an older head; ended by the build that names a silent database's owners from the ownership record, its proposal owed with M2 4.1.1(d)'s (the CTO, 2026-12-24, on the take-over's second review, finding 4)
         // Each range's group as its furthest row names it, a written row
         // before a move's pointer at the same head -- never the last
         // database read (the review's C4).

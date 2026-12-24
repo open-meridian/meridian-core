@@ -459,10 +459,12 @@ async fn its_own_still<L: Leases>(
 
 /// A member's Lease let go of while its `reach` is out (R3 while an
 /// attempt is only reaching its database): `reach` takes nothing in the
-/// record, so the Lease is given back under it. That holds of all it does
-/// (the CTO, 2026-12-24, on the take-over review's finding 1): its read of
-/// its store's head epoch; the book's pin and read of its partitions'
-/// writer groups, which send the record nothing; and the lake's, whose pin
+/// record, so the Lease is given back under it. It takes no seat, item or
+/// shape for this member (the CTO, 2026-12-24, on the take-over's reviews);
+/// a generation raised by a look on a new timeline (M2 6.4) is any
+/// connector's, and asks for no Lease. That holds of all it does: its read
+/// of its store's head epoch; the book's pin and read of its partitions'
+/// writer groups, in its own databases alone; and the lake's, whose pin
 /// *reads* the record's rows of its unnamed ranges on a session looked at
 /// first -- a read, and no seat, item or shape changed by it -- and writes
 /// its own database only `SET writer_group WHERE writer_group IS NULL`, a

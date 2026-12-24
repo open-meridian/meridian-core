@@ -527,12 +527,12 @@ impl PostgresStore {
         // Following it can take the seat again through the ownership
         // record (M2 4.6), but only for a store that writes under an
         // epoch: `follow_on` answers at once while this store's fence is
-        // still zero, and it stays zero until this store's first raise
-        // succeeds. So a member's `reach` and its naming of owners before
-        // its first raise, which come here, send the record no take, and
-        // its Lease may be let go of under them (`meridian_member`'s
-        // taking.rs, `let_go_reaching`). After a raise the same calls can
-        // re-take: no attempt at a seat follows a raise that succeeded.
+        // still zero, and it is zero until its member's raise succeeds in
+        // every database: one that fails drops it (`forget_taken`). So the
+        // `reach` and the naming of owners of an attempt at a seat, which
+        // come here, send the record no take, and its Lease may be let go
+        // of under them (`meridian_member`'s taking.rs, `let_go_reaching`).
+        // After it the same calls can re-take: no attempt follows it.
         if self.watch.moved() {
             match self.follow_on(&mut conn) {
                 Err(failed) => {
@@ -7296,6 +7296,7 @@ impl PostgresStore {
         // sequence: never two groups at once (the review's C3).
         let mut furthest: std::collections::BTreeMap<String, ((i64, bool), u32)> =
             std::collections::BTreeMap::new();
+        // INTERIM(v33): with several databases, one that is not its member's home and does not answer stops every member's naming of owners, here and at the pin before it, so nobody takes over and the other databases' items are not served until it answers; the store's Lease passes about every 7 s and `status` says which database; left out, a partition furthest on there would be named by an older head and its entries numbered twice; ended by the build that names a silent database's owners from the ownership record, its proposal owed with M2 4.1.1(d)'s (the CTO, 2026-12-24, on the take-over's second review, finding 4)
         for store in stores {
             for row in store
                 .conn()?
