@@ -5,6 +5,8 @@
 
 use super::*;
 
+#[path = "closes/absent.rs"]
+mod absent;
 #[path = "closes/as_read.rs"]
 mod as_read;
 #[path = "closes/forgets.rs"]

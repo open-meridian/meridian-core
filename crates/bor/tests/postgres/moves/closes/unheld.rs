@@ -6,7 +6,7 @@ use super::*;
 
 /// Three databases; the partition, its account placed and nothing written,
 /// moved from database 0 and open in database 1.
-fn moved_at_zero(tag: &str) -> MovedAcross {
+pub(super) fn moved_at_zero(tag: &str) -> MovedAcross {
     let (urls, stores, record) = seated_databases(tag, 3);
     for store in &stores {
         store.link_databases(&stores);

@@ -2697,9 +2697,8 @@ impl PostgresStore {
                             // Brought back open while the record moves it: a
                             // mover may have closed it already, and what is
                             // written now would not go with it (M2 4.2).
-                            return Err(Unbatched::Whole(StoreError::Held(format!(
-                                "partition {partition} is moving by the record: ask again in a \
-                                 moment"
+                            return Err(Unbatched::Whole(StoreError::Held(heads::moving_words(
+                                partition,
                             ))));
                         } else if (let_go || below)
                             && self
@@ -6948,68 +6947,6 @@ impl PostgresStore {
             partition,
             meridian_changes::not_served(partition, meridian_changes::moves::OPENED_NOT_YET),
         );
-    }
-
-    /// `partition`'s head made here, empty, where this database holds none
-    /// and an act needs it (DL 2026-12-19, the absent-head consensus: a
-    /// serve finding no head row at its own database makes it there): one
-    /// of the book's partitions this writer's group owns, at sequence 0,
-    /// named its group, under this writer's token for it, made only at or
-    /// above the greatest generation of this database's heads, compared in
-    /// the statement that makes it (M2 3.3; N1). Nothing is read from
-    /// another database. Made below, refused as fenced, nothing made; a
-    /// partition the book does not have or another group's, refused as
-    /// the book having none.
-    fn make_absent_head(&self, tx: &mut postgres::Transaction<'_>, partition: &str) -> Result<()> {
-        let named =
-            (0..self.partition_count()).any(|n| crate::store::partition_named(n) == partition);
-        if !named || !self.groups.owns(partition) {
-            return Err(StoreError::Unavailable(format!(
-                "the book has no partition {partition}"
-            )));
-        }
-        let token = self.fence.token_of(partition);
-        let made = tx
-            .execute(
-                &format!(
-                    "INSERT INTO book_partition_head (partition, sequence, epoch, origin,
-                                                      writer_group, generation)
-                     SELECT $1::text, 0, $2::bigint, $3::text, $4::integer, $5::integer
-                      WHERE $5::integer >= {}
-                     ON CONFLICT (partition) DO NOTHING",
-                    meridian_changes::captured::greatest_generation_of(BOOK_HEADS)
-                ),
-                &[
-                    &partition,
-                    &(token.epoch as i64),
-                    &meridian_changes::origin(),
-                    &(self.groups.mine() as i32),
-                    &i32::try_from(token.generation).unwrap_or(i32::MAX),
-                ],
-            )
-            .map_err(unavailable)?;
-        if made == 0
-            && tx
-                .query_opt(
-                    "SELECT 1 FROM book_partition_head WHERE partition = $1",
-                    &[&partition],
-                )
-                .map_err(unavailable)?
-                .is_none()
-        {
-            return Err(
-                meridian_changes::captured::made_below(tx, BOOK_HEADS, token)
-                    .map_err(unavailable)?
-                    .into(),
-            );
-        }
-        tracing::info!(
-            partition,
-            generation = token.generation,
-            epoch = token.epoch,
-            "an act found no head of its partition at its own database: made there, empty"
-        );
-        Ok(())
     }
 
     /// How this database holds each partition's head, read at once.

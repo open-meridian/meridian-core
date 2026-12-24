@@ -248,4 +248,86 @@ impl PostgresStore {
         }
         Ok(gone)
     }
+
+    /// `partition`'s head made here, empty, where this database holds none
+    /// and an act needs it (DL 2026-12-19, the absent-head consensus: a
+    /// serve finding no head row at its own database makes it there): one
+    /// of the book's partitions this writer's group owns, at sequence 0,
+    /// named its group, under this writer's token for it, made only at or
+    /// above the greatest generation of this database's heads, compared in
+    /// the statement that makes it (M2 3.3; N1). Nothing is read from
+    /// another database. Made below, refused as fenced, nothing made; a
+    /// partition the book does not have or another group's, refused as
+    /// the book having none.
+    ///
+    /// The record is asked first: one whose last move closed has neither
+    /// the mark nor an entry here to say its copy is whole ([`whole`]), so
+    /// it is held and named, and one the record holds moving waits.
+    pub(super) fn make_absent_head(&self, tx: &mut Transaction<'_>, partition: &str) -> Result<()> {
+        let named =
+            (0..self.partition_count()).any(|n| crate::store::partition_named(n) == partition);
+        if !named || !self.groups.owns(partition) {
+            return Err(StoreError::Unavailable(format!(
+                "the book has no partition {partition}"
+            )));
+        }
+        if let Some(row) = self.row_in_record(partition)? {
+            if row.moving_to.is_some() {
+                return Err(StoreError::Held(moving_words(partition)));
+            }
+            if !whole::known_whole(row.closed_sequence, 0, false) {
+                let words = whole::not_whole_words(partition, &self.named_here());
+                self.hold_one(partition, words.clone());
+                return Err(StoreError::Unavailable(words));
+            }
+        }
+        let token = self.fence.token_of(partition);
+        let made = tx
+            .execute(
+                &format!(
+                    "INSERT INTO book_partition_head (partition, sequence, epoch, origin,
+                                                      writer_group, generation)
+                     SELECT $1::text, 0, $2::bigint, $3::text, $4::integer, $5::integer
+                      WHERE $5::integer >= {}
+                     ON CONFLICT (partition) DO NOTHING",
+                    meridian_changes::captured::greatest_generation_of(BOOK_HEADS)
+                ),
+                &[
+                    &partition,
+                    &(token.epoch as i64),
+                    &meridian_changes::origin(),
+                    &(self.groups.mine() as i32),
+                    &i32::try_from(token.generation).unwrap_or(i32::MAX),
+                ],
+            )
+            .map_err(unavailable)?;
+        if made == 0
+            && tx
+                .query_opt(
+                    "SELECT 1 FROM book_partition_head WHERE partition = $1",
+                    &[&partition],
+                )
+                .map_err(unavailable)?
+                .is_none()
+        {
+            return Err(
+                meridian_changes::captured::made_below(tx, BOOK_HEADS, token)
+                    .map_err(unavailable)?
+                    .into(),
+            );
+        }
+        tracing::info!(
+            partition,
+            generation = token.generation,
+            epoch = token.epoch,
+            "an act found no head of its partition at its own database: made there, empty"
+        );
+        Ok(())
+    }
+}
+
+/// The words a write is asked to wait with where the record holds
+/// `partition` moving and no head here says so.
+pub(super) fn moving_words(partition: &str) -> String {
+    format!("partition {partition} is moving by the record: ask again in a moment")
 }

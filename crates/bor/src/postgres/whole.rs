@@ -36,7 +36,9 @@ pub(crate) fn not_whole_words(partition: &str, place: &str) -> String {
 impl PostgresStore {
     /// The first act of a copy of `partition` into this database: under its
     /// head's lock, on the record's word, and before any row of it is
-    /// written, the mark cleared. No head is held while it copies.
+    /// written, the mark cleared. No head is held while it copies. Where
+    /// this database has none, one is made let go at 0, as the copy's last
+    /// commit would make it: an account's row names its partition's head.
     pub(crate) fn begin_copy(&self, partition: &str, read: Option<&AsRead>) -> Result<()> {
         self.first_act(partition, read, true)
     }
@@ -52,7 +54,13 @@ impl PostgresStore {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
             let Some(held) = self.lock_as_read(tx, partition, read, None)? else {
-                return Ok(());
+                return match read.map(AsRead::row).filter(|_| copies) {
+                    Some(row) => {
+                        let to = row.moving_to.map_or(row.writer_group, |(group, _)| group);
+                        make_let_go(tx, partition, to)
+                    }
+                    None => Ok(()),
+                };
             };
             self.not_served_since(partition, &held, read)?;
             if copies && held.whole {
@@ -79,6 +87,19 @@ impl PostgresStore {
             Ok(())
         })
     }
+}
+
+/// `partition`'s head made here let go at 0, at epoch 0 and not marked,
+/// naming writer group `group`, whose it is once open.
+fn make_let_go(tx: &mut Transaction<'_>, partition: &str, group: u32) -> Result<()> {
+    tx.execute(
+        "INSERT INTO book_partition_head (partition, sequence, epoch, origin, writer_group, state)
+         VALUES ($1, 0, 0, $2, $3, 'let-go')
+         ON CONFLICT (partition) DO NOTHING",
+        &[&partition, &meridian_changes::origin(), &(group as i32)],
+    )
+    .map_err(unavailable)?;
+    Ok(())
 }
 
 fn mark(tx: &mut Transaction<'_>, partition: &str, whole: bool) -> Result<()> {
