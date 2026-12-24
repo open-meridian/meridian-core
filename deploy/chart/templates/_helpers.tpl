@@ -702,9 +702,9 @@ its writer and its standby. Takes a dict: component, values.
 A member set's rollout. With a standby, a new member may start beside the
 writer: it waits as a standby, the writer hands its lease over as it stops,
 and the epoch fences anything it began. With none, the one writer stops
-before the new one starts: the book's and the lake's. The instrument, street
-and launcher templates take this only where leased, so without a lease theirs
-is Kubernetes' default: the old writer goes on until the new one is ready.
+before the new one starts, wherever the component takes a seat: beside it one
+would take the seat, and each then step down and start again in turn
+(tools/chart_no_surge.py). The launcher alone takes this only where leased.
 Takes a dict: component, values.
 */}}
 {{- define "meridian-runtime.memberStrategy" -}}
