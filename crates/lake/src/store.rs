@@ -22,6 +22,15 @@ pub enum StoreError {
     #[error("the lake's store is unavailable: {0}")]
     Unavailable(String),
 
+    /// A write to a range this store holds and does not serve, for a reason
+    /// read that may last until a person acts: placed elsewhere by the
+    /// ownership record, short of its last move's close, open in two
+    /// databases, or its place in the stream lost
+    /// ([`meridian_changes::Fence::hold_stated`]). Said as
+    /// [`StoreError::Unavailable`] is; never a store that did not answer.
+    #[error("the lake's store is unavailable: {0}")]
+    Unserved(String),
+
     #[error("{0}")]
     SchemaAhead(String),
 

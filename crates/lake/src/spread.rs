@@ -1131,44 +1131,13 @@ impl Store for Spread {
         // stream's position, in one transaction; the rest first, each in
         // its own database -- a batch refused after them is taken again,
         // and each row is recorded once.
-        let own = meridian_changes::databases::of_group(self.groups.mine(), self.count());
+        let mine = self.groups.mine();
+        let own = meridian_changes::databases::of_group(mine, self.count());
         let mut answers: Vec<Option<Result<Recorded>>> =
             (0..batch.parts.len()).map(|_| None).collect();
-        let mut places = Vec::new();
-        let mut here = Vec::new();
-        let datasets: Vec<String> = batch
-            .parts
-            .iter()
-            .map(|(dataset, _)| dataset.clone())
-            .collect();
-        let sizes: Vec<usize> = batch.parts.iter().map(|(_, rows)| rows.len()).collect();
+        let mut parts = std::mem::take(&mut batch.parts);
         let shards = std::mem::take(&mut batch.shards);
-        let mut here_shards = Vec::new();
-        for (at, (dataset, rows)) in std::mem::take(&mut batch.parts).into_iter().enumerate() {
-            let shard = shard_at(&shards, at).cloned();
-            if self.write_dbs(&dataset, &rows)?.iter().all(|d| *d == own) {
-                places.push(at);
-                here.push((dataset, rows));
-                here_shards.push(shard);
-            } else {
-                answers[at] = self
-                    .routed(&dataset, vec![rows], &[shard], |store, parts, shards| {
-                        store.record_parts(&dataset, parts, shards, now_ns)
-                    })
-                    .pop();
-            }
-        }
-        // A part held by a move's switch elsewhere, or another group's: the
-        // batch refused whole before its position commits, and taken again
-        // (step 3d; as PostgresStore's own).
-        if let Some(refused) = crate::postgres::write_ahead_refusal(
-            answers
-                .iter()
-                .filter_map(|answer| answer.as_ref()?.as_ref().err()),
-            self.groups.mine(),
-        ) {
-            return Err(refused);
-        }
+        let sizes: Vec<usize> = parts.iter().map(|(_, rows)| rows.len()).collect();
         // Each counted write's parts by their places here; what its parts
         // committed elsewhere did, counted with them (spec 6.7), each range
         // by where its source stood when it last moved to this group.
@@ -1179,45 +1148,80 @@ impl Store for Spread {
                 .filter_map(|taken| taken.get(range).copied())
                 .max()
         };
-        for counted in &mut batch.counted {
-            let mut kept = Vec::new();
-            for place in std::mem::take(&mut counted.parts) {
-                match places.iter().position(|at| *at == place) {
-                    Some(here) => kept.push(here),
-                    None => match (answers.get_mut(place), datasets.get(place)) {
-                        (Some(Some(Ok(done))), Some(dataset)) => {
+        let mut round = 0;
+        loop {
+            let mut places = Vec::new();
+            let mut here = Vec::new();
+            for (at, (dataset, rows)) in parts.iter_mut().enumerate() {
+                if answers[at].is_some() {
+                    continue;
+                }
+                if self.write_dbs(dataset, rows)?.iter().all(|d| *d == own) {
+                    places.push(at);
+                    here.push((dataset.clone(), rows.clone()));
+                    continue;
+                }
+                let shard = shard_at(&shards, at).cloned();
+                let done = self
+                    .routed(
+                        dataset,
+                        vec![std::mem::take(rows)],
+                        &[shard],
+                        |store, parts, shards| store.record_parts(dataset, parts, shards, now_ns),
+                    )
+                    .pop()
+                    .unwrap_or_else(|| Ok(Recorded::default()));
+                // Refused there: the batch refused whole before its position
+                // commits, and taken again, as this member's own database
+                // refuses it (step 3d; M2 section 5 rule 8).
+                if let Some(refused) = crate::postgres::write_ahead_refusal(done.as_ref().err()) {
+                    return Err(refused);
+                }
+                answers[at] = Some(done);
+            }
+            for counted in &mut batch.counted {
+                let mut left = Vec::new();
+                for place in std::mem::take(&mut counted.parts) {
+                    match (&mut answers[place], &parts[place]) {
+                        (None, _) => left.push(place),
+                        (Some(Ok(done)), (dataset, _)) => {
                             let did = counted.did_and_answers(dataset, done, &taken_from);
                             counted.already.add(did);
                         }
                         // Refused there by the lake's rule 5: kept with
                         // the part, for the group answering the write.
-                        (Some(Some(Err(failed))), _) => {
-                            let rows = sizes.get(place).copied().unwrap_or(0);
-                            counted.refuse(failed, rows);
-                        }
-                        _ => {}
-                    },
+                        (Some(Err(failed)), _) => counted.refuse(failed, sizes[place]),
+                    }
+                }
+                counted.parts = left;
+            }
+            let mut mine_here = batch.clone();
+            mine_here.parts = here;
+            mine_here.shards = places
+                .iter()
+                .map(|at| shard_at(&shards, *at).cloned())
+                .collect();
+            for counted in &mut mine_here.counted {
+                for place in &mut counted.parts {
+                    *place = places.binary_search(place).unwrap_or(usize::MAX);
                 }
             }
-            counted.parts = kept;
-        }
-        let again: Vec<_> = here.clone().into_iter().zip(here_shards.clone()).collect();
-        batch.parts = here;
-        batch.shards = here_shards;
-        let done = self.own().record_write_ahead(batch, now_ns)?;
-        for ((at, result), ((dataset, rows), shard)) in places.into_iter().zip(done).zip(again) {
-            answers[at] = Some(match result {
-                // Moved home since it was routed: routed again.
-                Err(StoreError::NotOwned { partition, group }) if group == self.groups.mine() => {
+            match self.own().record_write_ahead(mine_here, now_ns) {
+                // A part moved from home, or begun elsewhere, since it was
+                // routed: nothing committed, and routed again.
+                Err(StoreError::NotOwned { partition, group })
+                    if group == mine && round < ROUTED_AGAIN =>
+                {
                     self.route_again(&partition);
-                    self.routed(&dataset, vec![rows], &[shard], |store, parts, shards| {
-                        store.record_parts(&dataset, parts, shards, now_ns)
-                    })
-                    .pop()
-                    .unwrap_or_else(|| Ok(Recorded::default()))
+                    round += 1;
                 }
-                other => other,
-            });
+                done => {
+                    for (at, result) in places.into_iter().zip(done?) {
+                        answers[at] = Some(result);
+                    }
+                    break;
+                }
+            }
         }
         Ok(answers
             .into_iter()

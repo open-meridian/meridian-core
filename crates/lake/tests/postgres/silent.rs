@@ -766,3 +766,285 @@ fn a_row_restated_after_a_merge_is_never_begun_again_in_another_database_while_i
         .expect("recorded once it is read");
     assert_eq!(histories(), before);
 }
+
+/// Writer group 0's writer of the lake's stream over `member`, which keeps
+/// `datasets`.
+fn streaming(
+    member: Spread,
+    datasets: &[&str],
+) -> (
+    Arc<meridian_lake::service::Lake>,
+    meridian_lake::write_ahead::Writer,
+) {
+    let groups = Groups::new(0, 2).unwrap();
+    let served = ha_lake_over(Arc::new(member), groups, "coinbase-1", datasets[0]);
+    served.configured(&kept(datasets));
+    let writer =
+        meridian_lake::write_ahead::Writer::start(Arc::clone(&served), "LAKE_WRITE_AHEAD", 0)
+            .unwrap();
+    (served, writer)
+}
+
+/// The versions the database at `url` holds of `key` in `dataset`.
+fn versions(url: &str, dataset: &str, key: &str) -> i64 {
+    postgres::Client::connect(url, postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM lake_row WHERE dataset = $1 AND row_key = $2",
+            &[&dataset, &key],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// `write` taken while `silence` lasts is refused with the stream's place
+/// not moved, and recorded once, in the database at `url`, when it ends.
+fn waits_out(
+    writer: &mut meridian_lake::write_ahead::Writer,
+    write: meridian_lake::write_ahead::Taken,
+    silence: postgres::Client,
+    (url, dataset, key): (&str, &str, &str),
+) {
+    let place = writer.next();
+    let taken = writer.take(vec![write.clone()]).map(drop);
+    drop(silence);
+    assert!(
+        taken.is_err() && writer.next() == place,
+        "{key} passed over: {taken:?}, next {}",
+        writer.next()
+    );
+    assert_eq!(versions(url, dataset, key), 0, "{key} recorded: {taken:?}");
+    // Its place as the lake holds it, never as the writer remembers it.
+    writer.reread().unwrap();
+    assert_eq!(writer.next(), place, "{key}: its place was committed");
+    let answers = writer.take(vec![write]).expect("taken once it answers");
+    assert!(answers.iter().all(|(_, said)| said.is_ok()), "{answers:?}");
+    assert_eq!(writer.next(), place + 1);
+    assert_eq!(versions(url, dataset, key), 1, "{key} recorded once");
+}
+
+/// A write in the stream to a dataset another of the lake's databases holds
+/// is never passed over while that database doesn't answer: its batch is
+/// refused whole, the stream's place not moved, as where the member's own
+/// database doesn't, and the row is recorded once when it answers (M2
+/// section 5 rule 8). Before, the place moved on and no writer recorded it.
+#[test]
+fn a_write_in_the_stream_is_never_passed_over_while_the_database_holding_it_is_silent() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::new();
+    let (dataset, subject) = lake.standing_in(1, "pass");
+    let (stores, member) = lake.fresh();
+    for store in &stores {
+        store.adopt().unwrap();
+    }
+    let (_served, mut writer) = streaming(member, &[&dataset]);
+    let write = a_callers_write(&dataset, "p1", &subject, 1, 5_000);
+    let silence = unread(&lake.urls[1], "lake_latest");
+    waits_out(&mut writer, write, silence, (&lake.urls[1], &dataset, "p1"));
+}
+
+/// The same, the database silent since the writer's take: its raise there is
+/// asked for again and not answered.
+#[test]
+fn a_write_in_the_stream_is_never_passed_over_while_its_databases_raise_is_unanswered() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::new();
+    let (dataset, subject) = lake.standing_in(1, "raise");
+    let (_stores, member) = lake.fresh();
+    let silence = unread(&lake.urls[1], "lake_change_head");
+    member
+        .take_over(&meridian_changes::TookOver {
+            token: Some(meridian_changes::token::Token {
+                generation: 1,
+                epoch: 2,
+            }),
+            items: vec![held_in(&dataset, 1, None)],
+            ..meridian_changes::TookOver::unnamed("a test")
+        })
+        .expect("its other database answers");
+    let (_served, mut writer) = streaming(member, &[&dataset]);
+    let write = a_callers_write(&dataset, "p1", &subject, 1, 5_000);
+    waits_out(&mut writer, write, silence, (&lake.urls[1], &dataset, "p1"));
+}
+
+/// `dataset` as a take's answer names it: writer group 0's in `database`,
+/// its last move closed at `closed`.
+fn held_in(dataset: &str, database: u32, closed: Option<u64>) -> assignment::ItemToken {
+    assignment::ItemToken {
+        item: dataset.to_string(),
+        assigned: assignment::Assigned {
+            writer_group: 0,
+            database: Some(database),
+            moving_to: None,
+            token: meridian_changes::token::Token {
+                generation: 1,
+                epoch: 2,
+            },
+            closed_sequence: closed,
+        },
+    }
+}
+
+/// A write to a dataset another database holds unserved for what may last
+/// until a person acts -- short of its last move's close here -- is refused
+/// by name, and holds nothing behind it: the next write is recorded (M2 6.2;
+/// the ruling of 2026-12-24).
+#[test]
+fn a_write_to_a_dataset_held_unserved_elsewhere_holds_no_write_behind_it() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::new();
+    let (far, on_far) = lake.standing_in(1, "short");
+    let (near, on_near) = lake.standing_in(0, "behind");
+    let (_stores, member) = lake.fresh();
+    member
+        .take_over(&meridian_changes::TookOver {
+            token: Some(meridian_changes::token::Token {
+                generation: 1,
+                epoch: 2,
+            }),
+            items: vec![held_in(&far, 1, Some(9)), held_in(&near, 0, None)],
+            ..meridian_changes::TookOver::unnamed("a test")
+        })
+        .unwrap();
+    let (_served, mut writer) = streaming(member, &[&near, &far]);
+    let refused = writer
+        .take(vec![a_callers_write(&far, "p1", &on_far, 1, 5_000)])
+        .expect("passed over, its caller refused");
+    let refused = refused[0].1.as_ref().expect_err("held unserved").clone();
+    assert!(
+        refused.contains(&far) && refused.contains("until it is copied again"),
+        "{refused}"
+    );
+    writer
+        .take(vec![a_callers_write(&near, "p2", &on_near, 2, 5_000)])
+        .expect("taken")
+        .remove(0)
+        .1
+        .expect("recorded");
+    assert_eq!(writer.next(), 3);
+    assert_eq!(versions(&lake.urls[1], &far, "p1"), 0);
+    assert_eq!(versions(&lake.urls[0], &near, "p2"), 1);
+}
+
+/// A dataset begun in another database since the writer looked for it: its
+/// own database says so, and its write is routed again before the stream's
+/// place commits, so one the other database doesn't answer is refused with
+/// the place not moved. Before, the place had moved by then.
+#[test]
+fn a_write_routed_again_is_never_passed_over_while_its_database_is_silent() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::new();
+    let (stores, member) = lake.fresh();
+    for store in &stores {
+        store.adopt().unwrap();
+    }
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:since{n}")))
+        .find(|dataset| owner(dataset, 2) == 0)
+        .unwrap();
+    assert_eq!(member.of(&dataset), 0, "begun nowhere: its home");
+    let subject = unique("LCL-BTC");
+    let begins = PostgresStore::connect(&lake.urls[1], 1)
+        .unwrap()
+        .with_groups(Groups::new(0, 2).unwrap());
+    begins.adopt().unwrap();
+    begins
+        .record(&dataset, vec![day(&dataset, &subject, 1)], 1_000)
+        .unwrap();
+    let (_served, mut writer) = streaming(member, &[&dataset]);
+    let write = a_callers_write(&dataset, "p1", &subject, 1, 5_000);
+    let silence = unread(&lake.urls[1], "lake_latest");
+    waits_out(&mut writer, write, silence, (&lake.urls[1], &dataset, "p1"));
+    assert_eq!(versions(&lake.urls[0], &dataset, "p1"), 0, "one history");
+}
+
+/// A dataset one group writes in two databases, a key of it restated after a
+/// merge: the aliases, read when the batch is split between its databases
+/// and again as its rows are routed, failing at the second read alone. The
+/// batch is refused, the stream's place not moved. Before, the place moved
+/// past the row.
+#[test]
+fn a_write_whose_range_is_unread_as_it_is_routed_is_never_passed_over() {
+    use meridian_lake::partition_moves::{Asked, Ended};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let a = across("unread-routed", true);
+    let (_, high) = halves_of("unread-routed");
+    let lower = a.lower();
+    let mover = a.mover();
+    assert!(mover.begin(&lower));
+    let ended = mover.run(&lower, 1, &Asked::default()).unwrap();
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    a.zero.keep_alias(&a.low, &high, 2_500).unwrap();
+    // Written on in the second database, then writer group 0's again and not
+    // moved home yet.
+    for store in &a.ones {
+        store.read_owners().unwrap();
+    }
+    let first = trade(&a.dataset, "p1", &a.low, 7_001);
+    a.one.record(&a.dataset, vec![first], 2_600).unwrap();
+    for url in &a.urls {
+        postgres::Client::connect(url, postgres::NoTls)
+            .unwrap()
+            .batch_execute(&format!(
+                "UPDATE lake_partition SET writer_group = 0 WHERE dataset = '{lower}'"
+            ))
+            .unwrap();
+    }
+    let groups = Groups::new(0, 2).unwrap();
+    let stores: Vec<Arc<PostgresStore>> = (0..2)
+        .map(|d| {
+            Arc::new(
+                PostgresStore::connect(&a.urls[d], 2)
+                    .unwrap()
+                    .with_groups(groups)
+                    .with_databases(2)
+                    .in_database(d as u32),
+            )
+        })
+        .collect();
+    let member = Spread::new(stores.clone(), groups);
+    member.adopt().unwrap();
+    for store in &stores {
+        store.read_owners().unwrap();
+    }
+    let (_served, mut writer) = streaming(member, &[&a.dataset]);
+    // The aliases' second read from here fails, and no other.
+    postgres::Client::connect(&a.urls[0], postgres::NoTls)
+        .unwrap()
+        .batch_execute(
+            "ALTER TABLE lake_alias RENAME TO lake_alias_kept;
+             CREATE SEQUENCE alias_reads;
+             CREATE FUNCTION alias_read() RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$
+             BEGIN
+                 IF nextval('alias_reads') = 2 THEN RAISE EXCEPTION 'a read that fails'; END IF;
+                 RETURN true;
+             END $$;
+             CREATE VIEW lake_alias AS
+                 SELECT * FROM lake_alias_kept WHERE (SELECT alias_read());",
+        )
+        .unwrap();
+    let write = a_callers_write(&a.dataset, "p1", &high, 1, 5_000);
+    let taken = writer.take(vec![write.clone()]).map(drop);
+    assert!(
+        taken.is_err() && writer.next() == 1,
+        "passed over: {taken:?}, next {}",
+        writer.next()
+    );
+    writer.reread().unwrap();
+    assert_eq!(writer.next(), 1, "its place was committed");
+    let answers = writer.take(vec![write]).expect("taken once it is read");
+    assert!(answers.iter().all(|(_, said)| said.is_ok()), "{answers:?}");
+    assert_eq!(
+        (
+            versions(&a.urls[0], &a.dataset, "p1"),
+            versions(&a.urls[1], &a.dataset, "p1")
+        ),
+        (0, 2),
+        "restated once, in its range"
+    );
+}

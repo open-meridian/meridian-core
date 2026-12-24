@@ -15,14 +15,18 @@ pub(crate) struct Unserved {
     /// One held so, whose row the record answered since, and placed here
     /// ([`Fence::record_answered`]).
     answered: bool,
+    /// Held for a reason read, not for want of an answer
+    /// ([`Fence::hold_stated`]).
+    stated: bool,
 }
 
 impl Unserved {
-    fn new(why: String, as_recorded: bool) -> Self {
+    fn new(why: String, as_recorded: bool, stated: bool) -> Self {
         Self {
             why,
             as_recorded,
             answered: false,
+            stated,
         }
     }
 }
@@ -40,7 +44,7 @@ impl Fence {
     /// replacing those held before: what a take whose raise did not commit
     /// in one of its databases leaves (M2 4.1 step 2, E3).
     pub fn hold_unserved(&self, items: std::collections::BTreeMap<String, String>) {
-        let held = |(item, why)| (item, Unserved::new(why, false));
+        let held = |(item, why)| (item, Unserved::new(why, false, false));
         *self.unserved() = items.into_iter().map(held).collect();
     }
 
@@ -52,7 +56,25 @@ impl Fence {
     /// batch 1219b item 1).
     pub fn hold_one(&self, item: &str, why: String) {
         self.unserved()
-            .insert(item.to_string(), Unserved::new(why, false));
+            .insert(item.to_string(), Unserved::new(why, false, false));
+    }
+
+    /// [`Fence::hold_one`], where what holds `item` was read and may last
+    /// until a person acts: its rows short of its last move's close, open in
+    /// two databases, or its place in a stream lost. Never a database that
+    /// did not answer, nor a move's own moment.
+    pub fn hold_stated(&self, item: &str, why: String) {
+        self.unserved()
+            .insert(item.to_string(), Unserved::new(why, false, true));
+    }
+
+    /// Whether `item` is held with `why`, and for a reason read
+    /// ([`Fence::hold_stated`]), one the ownership record gave
+    /// ([`Fence::hold_as_recorded`]) included.
+    pub fn is_stated(&self, item: &str, why: &str) -> bool {
+        self.unserved()
+            .get(item)
+            .is_some_and(|held| held.stated && held.why == why)
     }
 
     /// [`Fence::hold_one`], for what the ownership record said of `item` at
@@ -63,7 +85,7 @@ impl Fence {
     /// ([`Fence::forget_recorded`]).
     pub fn hold_as_recorded(&self, item: &str, why: String) {
         self.unserved()
-            .insert(item.to_string(), Unserved::new(why, true));
+            .insert(item.to_string(), Unserved::new(why, true, true));
     }
 
     /// Whether `item` is held so.
@@ -95,7 +117,21 @@ impl Fence {
             held.answered = placed_here.is_ok();
             if let Err(why) = placed_here {
                 held.why = why;
+                held.stated = true;
             }
+        }
+    }
+
+    /// The record, asked of `item`, did not answer: held with `why` from now
+    /// on, which says nothing of where it is. Said of one held as the record
+    /// had it alone.
+    pub fn record_unread(&self, item: &str, why: String) {
+        if let Some(held) = self
+            .unserved()
+            .get_mut(item)
+            .filter(|held| held.as_recorded)
+        {
+            *held = Unserved::new(why, true, false);
         }
     }
 

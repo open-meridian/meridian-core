@@ -625,6 +625,31 @@ fn an_item_held_as_the_record_had_it_is_told_from_the_others() {
     }
 }
 
+/// An item held for a reason read is told from one held because something
+/// did not answer, or for a move's moment, by its hold and never by its
+/// words.
+#[test]
+fn an_item_held_for_a_reason_read_is_told_from_one_not_answered_for() {
+    let fence = Fence::new();
+    fence.hold_unserved([("P1".to_string(), "why".to_string())].into());
+    fence.hold_one("P2", "why".into());
+    fence.hold_stated("P3", "why".into());
+    fence.hold_as_recorded("P4", "why".into());
+    let stated = |item| fence.is_stated(item, "why");
+    assert_eq!(
+        ["P1", "P2", "P3", "P4"].map(stated),
+        [false, false, true, true]
+    );
+    assert!(!fence.is_stated("P3", "another why"));
+    fence.record_unread("P3", "no answer".into());
+    assert!(stated("P3"), "not the record's to say");
+    fence.record_unread("P4", "no answer".into());
+    assert_eq!(fence.serves("P4"), Err("no answer".into()));
+    assert!(!fence.is_stated("P4", "no answer") && fence.is_held_as_recorded("P4"));
+    fence.record_answered("P4", Err("elsewhere".into()));
+    assert!(fence.is_stated("P4", "elsewhere"));
+}
+
 /// M2 3.3, 4.6: a writer's token and the identity it was made good on are
 /// set together, by the transaction that raises or adopts. A take answered
 /// and not raised here has none; a raise whose commit fails leaves the pair

@@ -2309,6 +2309,7 @@ fn again(failed: &StoreError) -> StoreError {
         StoreError::PositionMoved(words) => StoreError::PositionMoved(words.clone()),
         StoreError::SchemaAhead(words) => StoreError::SchemaAhead(words.clone()),
         StoreError::Unavailable(words) => StoreError::Unavailable(words.clone()),
+        StoreError::Unserved(words) => StoreError::Unserved(words.clone()),
         StoreError::NotOwned { partition, group } => StoreError::NotOwned {
             partition: partition.clone(),
             group: *group,
@@ -3472,16 +3473,20 @@ struct MonthsMade {
     refused: bool,
 }
 
-/// What refuses a write-ahead batch whole (step 3d): a part held by a
-/// move's switch, or a part with a range another writer group owns.
+/// What refuses a write-ahead batch whole: any part's refusal, so no row is
+/// passed over by the stream's place, but one that is the part's own answer
+/// -- the lake's rule 5, or its plugin shard's epoch passed -- and one of a
+/// range held unserved in another of the lake's databases for a reason read
+/// (M2 6.2; the ruling of 2026-12-24). A refusal of no kind named here
+/// refuses the batch.
 pub(crate) fn write_ahead_refusal<'a>(
     refused: impl IntoIterator<Item = &'a StoreError>,
-    mine: u32,
 ) -> Option<StoreError> {
     refused.into_iter().find_map(|failed| match failed {
-        StoreError::Held(_) => Some(again(failed)),
-        StoreError::NotOwned { group, .. } if *group != mine => Some(again(failed)),
-        _ => None,
+        StoreError::KeyFixed { .. } | StoreError::ShardFenced(_) => None,
+        // INTERIM(v32): a write in the stream to a range that another of the lake's databases holds unserved, or its own where the write's rows are split between databases, for a reason read (the ownership record places it elsewhere, it is short of its last move's close, or it is unserved until it is reconciled) is passed over and its rows are not recorded: a caller still waiting on this group hears the refusal by name, one that gave up hears nothing, and where another group answers the write the refusal is dropped and that caller may be told its rows are kept; any other write to such a range in the member's own database stops the stream instead; the two differ until A2 takes the stream off the write path
+        StoreError::Unserved(_) => None,
+        _ => Some(again(failed)),
     })
 }
 
@@ -3584,10 +3589,9 @@ impl PostgresStore {
             // committed past, a held range's rows would be left to nobody if the
             // switch aborted, and a refused part's rows of this group's own
             // ranges to nobody at all.
-            if let Some(refused) = write_ahead_refusal(
-                answered.iter().filter_map(|part| part.as_ref().err()),
-                self.groups.mine(),
-            ) {
+            if let Some(refused) =
+                write_ahead_refusal(answered.iter().filter_map(|part| part.as_ref().err()))
+            {
                 return Err(refused);
             }
             // What this group's rows of each write split across groups did
@@ -3817,7 +3821,7 @@ impl Store for PostgresStore {
             // An unexpected database error: each part tried again alone
             // (section 6.5), so it is refused only for the part it was. A
             // part that did commit is decided unchanged the second time.
-            Err(StoreError::Unavailable(failed)) => {
+            Err(StoreError::Unavailable(failed) | StoreError::Unserved(failed)) => {
                 tracing::warn!(
                     dataset,
                     parts = each.len(),

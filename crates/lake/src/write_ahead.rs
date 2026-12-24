@@ -1669,7 +1669,10 @@ async fn written_until_gone(
                 // stream's order. One that fails alone too stops here, and the
                 // writer goes on from the position the lake holds, as ever.
                 // INTERIM(v32): a write to a range this writer holds and does not serve is refused here each time it is taken, with every row written beside it to its dataset's other ranges, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
-                (Err(StoreError::Unavailable(failed)), Some(each)) => {
+                (
+                    Err(StoreError::Unavailable(failed) | StoreError::Unserved(failed)),
+                    Some(each),
+                ) => {
                     tracing::warn!(
                         failed,
                         writes = each.len(),

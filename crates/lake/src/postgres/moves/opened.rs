@@ -89,7 +89,7 @@ impl PostgresStore {
         );
         self.fence
             .hold_as_recorded(partition, self.with_its_stream(words.clone()));
-        StoreError::Unavailable(words)
+        StoreError::Unserved(words)
     }
 
     /// Each item of the take `by` whose open row here is behind the

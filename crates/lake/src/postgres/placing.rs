@@ -28,8 +28,9 @@ pub(super) struct Placing {
 
 /// The open ranges here naming a writer's group that its raise passes by,
 /// each with the words it is held unserved with: placed by the record in
-/// another group or database, or a split's child it could not be asked of.
-pub(super) type Away = BTreeMap<String, String>;
+/// another group or database (`Ok`), or a split's child it could not be
+/// asked of (`Err`).
+pub(super) type Away = BTreeMap<String, std::result::Result<String, String>>;
 
 /// The record's store name for the lake's items.
 const LAKE: &str = "lake";
@@ -213,12 +214,12 @@ impl PostgresStore {
             match row {
                 Ok(Some(row)) if row.placed_away(mine, count, self.database) => {
                     let words = elsewhere(&item.item, &row);
-                    away.insert(item.item, words);
+                    away.insert(item.item, Ok(words));
                 }
                 Ok(_) => {}
                 Err(words) if crate::range::dataset_of(&item.item) != item.item => {
                     let held = not_asked(&item.item, &words);
-                    away.insert(item.item, held);
+                    away.insert(item.item, Err(held));
                     record = Err(words);
                 }
                 Err(words) => return Err(unread(words)),
@@ -232,9 +233,13 @@ impl PostgresStore {
     /// 3.3, higher). Until it is opened here again, a write finds it placed
     /// here ([`Self::ask_held`]), or this writer's next raise.
     pub(super) fn hold_away(&self, away: &Away) {
-        for (range, words) in away {
+        for (range, held) in away {
+            let (Ok(words) | Err(words)) = held;
             tracing::warn!(range, %words, "a range open here is not raised");
             self.fence.hold_as_recorded(range, words.clone());
+            if held.is_err() {
+                self.fence.record_unread(range, words.clone());
+            }
         }
     }
 
@@ -392,7 +397,7 @@ impl PostgresStore {
             return Ok(());
         }
         let row = self.recorded_row(item).map_err(|unread| {
-            self.fence.record_answered(item, Err(unread.clone()));
+            self.fence.record_unread(item, unread.clone());
             StoreError::Unavailable(unread)
         })?;
         let (mine, count) = (self.groups.mine(), self.groups.count());
@@ -413,12 +418,25 @@ impl PostgresStore {
             return Ok(());
         };
         if !self.fence.is_record_answered(item) {
-            return Err(StoreError::Unavailable(words));
+            return Err(self.held_unserved(item, words));
         }
         self.admitted_below(tx, item)?;
         self.fence
             .serve_held_for(&BTreeMap::from([(item.to_string(), words)]));
-        self.fence.serves(item).map_err(StoreError::Unavailable)
+        self.fence
+            .serves(item)
+            .map_err(|words| self.held_unserved(item, words))
+    }
+
+    /// What refuses a write to `item`, held unserved with `words`: told
+    /// apart by its hold, never by them. One held since with others is not
+    /// known, so to be asked again.
+    fn held_unserved(&self, item: &str, words: String) -> StoreError {
+        if self.fence.is_stated(item, &words) {
+            StoreError::Unserved(words)
+        } else {
+            StoreError::Unavailable(words)
+        }
     }
 
     /// The record's row for `item`; none where it holds none, or no record
@@ -462,7 +480,7 @@ impl PostgresStore {
         };
         let (mine, count) = (self.groups.mine(), self.groups.count());
         if row.placed_away(mine, count, self.database) {
-            return Err(StoreError::Unavailable(elsewhere(item, &row)));
+            return Err(StoreError::Unserved(elsewhere(item, &row)));
         }
         if row.closed_sequence.is_none() {
             return Ok(());
@@ -475,7 +493,7 @@ impl PostgresStore {
             .map_err(unavailable)?
             .get(0);
         match row.short_of_close(item, &self.named_here(), head.max(0) as u64) {
-            Some(words) => Err(StoreError::Unavailable(words)),
+            Some(words) => Err(StoreError::Unserved(words)),
             None => Ok(()),
         }
     }

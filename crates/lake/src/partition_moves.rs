@@ -624,7 +624,9 @@ impl Mover {
         generation: u32,
     ) -> Result<()> {
         let d = other.database_number();
-        let why = match other.fence_head(partition, generation, named) {
+        let fenced = other.fence_head(partition, generation, named);
+        let read = fenced.is_ok();
+        let why = match fenced {
             Ok(None) | Ok(Some(false)) => return Ok(()),
             Ok(Some(true)) => format!(
                 "its row in lake database {d} is open beside its move's, opened from a change \
@@ -636,7 +638,11 @@ impl Mover {
             ),
         };
         let words = meridian_changes::not_served(partition, &why);
-        opener.hold_one(partition, words.clone());
+        if read {
+            opener.hold_stated(partition, words.clone());
+        } else {
+            opener.hold_one(partition, words.clone());
+        }
         tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
         Err(StoreError::Unavailable(words))
     }
@@ -655,7 +661,7 @@ impl Mover {
         // Unserved until it opens again (M2 4.2, Abort).
         here.hold_moving(partition);
         if let Some(words) = row.short_of_close(partition, &here.named_here(), closing) {
-            here.hold_one(partition, words.clone());
+            here.hold_stated(partition, words.clone());
             return Err(StoreError::Unavailable(words));
         }
         let epoch = here.reopen_let_go(partition, row.writer_group, row.token)?;
@@ -759,8 +765,8 @@ impl Mover {
                     other.database_number()
                 ),
             );
-            other.hold_one(partition, words.clone());
-            here.hold_one(partition, words.clone());
+            other.hold_stated(partition, words.clone());
+            here.hold_stated(partition, words.clone());
             return Err(StoreError::Unavailable(words));
         }
         // Unserved until it opens (M2 4.2 step 5).
@@ -827,7 +833,7 @@ impl Mover {
             return Ok(one);
         }
         let words = assignment::close_held_by(partition, closed, whole.len(), &read);
-        here.hold_one(partition, words.clone());
+        here.hold_stated(partition, words.clone());
         Err(StoreError::Unavailable(words))
     }
 
