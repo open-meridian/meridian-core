@@ -218,6 +218,17 @@ fn a_first_write_is_never_begun_at_home_while_the_database_holding_its_range_is_
     assert_eq!((lake.rows(0, &dataset), lake.rows(1, &dataset)), (0, 2));
 }
 
+/// The record [`seated`] made, dropped as its test's body ends: a store that
+/// still waits for a silent database keeps a clone of it, so the last one
+/// never is, and the run left it behind (PO 65; `check-store-leftovers`).
+struct Swept(Scratch);
+
+impl Drop for Swept {
+    fn drop(&mut self) {
+        self.0.drop_now();
+    }
+}
+
 /// [`Lake::fresh`] seated in an ownership record as its group's writer,
 /// placing through it, with datasets assigned to its group in the database
 /// named: `taken` before its take, which answers them, `since` after it.
@@ -225,7 +236,7 @@ fn seated(
     lake: &Lake,
     taken: &[(&str, u32)],
     since: &[(&str, u32)],
-) -> (Scratch, Vec<Arc<PostgresStore>>, Spread) {
+) -> (Swept, Vec<Arc<PostgresStore>>, Spread) {
     let record = Scratch::ownership_record(
         &test_database(),
         &unique("silent_record").replace(['-', ':'], "_"),
@@ -292,7 +303,7 @@ fn seated(
             }),
         );
     }
-    (record, stores, member)
+    (Swept(record), stores, member)
 }
 
 /// Both halves, with the record wired, as the cluster has it: the range's
