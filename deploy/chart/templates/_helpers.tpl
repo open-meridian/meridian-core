@@ -741,8 +741,8 @@ refused, naming both.
 {{/*
 What a member is told of itself (step 3b): its pod's name, its zone where
 the cluster labels it, and with a standby its lease, the lease's timing
-(leases.renewSeconds, leases.durationSeconds) and the lag a standby is ready
-under (`<component>.readyLagMs`). Takes a dict: top, component, values.
+(leases.renewSeconds, leases.durationSeconds) and the lag a reader is ready
+under, which a standby reports (`<component>.readyLagMs`). Takes a dict: top, component, values.
 */}}
 {{- define "meridian-runtime.memberEnv" -}}
 {{- include "meridian-runtime.leaseTiming" .top -}}

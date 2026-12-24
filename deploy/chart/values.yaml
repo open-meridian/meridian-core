@@ -328,7 +328,8 @@ instrument:
     intervalDays: 7
   # A warm standby (step 3b): 0 or 1, by the profile (0 tolerant, 1 ha).
   # standby:
-  # A standby's readiness bound: its lag behind the writer's change log.
+  # A reader's readiness bound: its lag behind the writer's change log. A
+  # standby reports its lag and is not judged by it.
   readyLagMs: 5000
   # Reader members (contract v30, stage B; spec section 5): the same image
   # in a reads-only mode, serving this store's latest and by-ID reads from a
