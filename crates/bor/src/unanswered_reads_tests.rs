@@ -271,13 +271,8 @@ async fn a_fill_is_refused_to_be_sent_again_while_its_accounts_book_is_not_read(
     assert_eq!(cash_of(&w), "-250.00");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_escape_hatch_turned_off_is_never_read_as_on_because_its_read_failed() {
-    // W11.36: the admin turned orders on local records off. The control
-    // partition unreadable, a proposal on one is refused to be asked again,
-    // never admitted by the setting's default.
-    let w = wired();
-    waits(&w, ACC, false).await;
+/// The admin turns orders on local records off (W11.36).
+async fn local_records_off(w: &Wired) {
     send_from(
         &w.bus,
         crate::booking_service::SET_LOCAL_RECORD_ORDERS,
@@ -295,6 +290,16 @@ async fn the_escape_hatch_turned_off_is_never_read_as_on_because_its_read_failed
     )
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_escape_hatch_turned_off_is_never_read_as_on_because_its_read_failed() {
+    // W11.36: the admin turned orders on local records off. The control
+    // partition unreadable, a proposal on one is refused to be asked again,
+    // never admitted by the setting's default.
+    let w = wired();
+    waits(&w, ACC, false).await;
+    local_records_off(&w).await;
     let local = ProposeOrderRequest {
         instrument_id: LOCAL.into(),
         ..buy("10")
@@ -855,4 +860,147 @@ async fn a_provisional_factor_taken_at_the_accept_is_awaited_by_the_lot_it_opens
     // 500,000 x 0.98 x 0.49.
     assert_eq!(cash_of(&w), "-240100.00");
     assert!(pool_lots(&w)[0].factor_month_awaited.is_empty());
+}
+
+// ── The other reads before the lock (PR 257's sweep of the handlers) ──────
+
+/// The refusal of a read a database did not answer.
+fn database_unavailable(refused: &str) -> bool {
+    code(refused) == Some(RefusalReason::DatabaseUnavailable) || refused.contains("unavailable")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_order_is_never_refused_by_a_guard_that_was_not_read() {
+    // W11.38: the agents' guard refuses an agent's placement on a live
+    // connection for good, and records it. The control partition's book not
+    // read, nothing says the guard is on: refused to be sent again, and
+    // nothing is recorded. A placement's pause gate reads the same book
+    // under the lock, so the guard's own read is asked here too.
+    let w = wired();
+    waits(&w, ACC, false).await;
+    let order = propose(&w, &buy("10")).await.unwrap();
+    release(&w, &order.order_id).await.unwrap();
+    let agent = As {
+        delegation: Some("DLG-agent-1"),
+        ..person(TRADER)
+    };
+    let journalled = || w.store.journal(ACC).unwrap().len();
+    let before = journalled();
+    w.store.unreadable(Some(crate::store::CONTROL_ACCOUNT));
+    let guard = crate::prior_reads::agent_orders_demo_only(w.store.as_ref());
+    let refused = place(&w, &order.order_id, "10", &agent).await.unwrap_err();
+    w.store.unreadable(None);
+    assert!(guard.is_err(), "not read is not \"not stated\": {guard:?}");
+    assert!(database_unavailable(&refused), "{refused}");
+    assert_eq!(journalled(), before, "nothing recorded");
+    let refused = place(&w, &order.order_id, "10", &agent).await.unwrap_err();
+    assert!(
+        refused.contains("agent_orders_demo_only is on"),
+        "{refused}"
+    );
+    assert_eq!(journalled(), before + 1, "refused, and recorded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_order_waits_for_the_read_of_its_parents_account() {
+    // A child order is in its parent's account (Q6). Where that is not
+    // read, the child is refused to be sent again, never admitted or
+    // refused as though its parent were nowhere.
+    let w = wired();
+    waits(&w, ACC, false).await;
+    let parent = propose(&w, &buy("10")).await.unwrap();
+    release(&w, &parent.order_id).await.unwrap();
+    let child = |account: &str| ProposeOrderRequest {
+        account_id: account.into(),
+        link: Some(OrderLink {
+            kind: OrderLinkKind::Split as i32,
+            parent_order_id: parent.order_id.clone(),
+        }),
+        ..buy("5")
+    };
+    let sent = |request: ProposeOrderRequest| {
+        let bus = w.bus.clone();
+        async move {
+            send_from(
+                &bus,
+                PROPOSE_ORDER,
+                "meridian.v1.ProposeOrderRequest",
+                &request,
+                &everywhere(TRADER),
+            )
+            .await
+        }
+    };
+    w.store.unreadable(Some(&parent.order_id));
+    let refused = sent(child(OTHER)).await.unwrap_err();
+    w.store.unreadable(None);
+    assert!(database_unavailable(&refused), "{refused}");
+    let refused = sent(child(OTHER)).await.unwrap_err();
+    assert_eq!(named(&refused), vec!["account_id"], "{refused}");
+    sent(child(ACC)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accept_waits_for_the_read_of_where_each_execution_is() {
+    // The first execution named finds the account; where each other is, is
+    // its own read. Not read, it is never "the book holds no such
+    // execution": the accept, and the don't-know, are sent again.
+    let w = wired();
+    waits(&w, ACC, false).await;
+    let mut ids = Vec::new();
+    for venue_id in ["VENUE-OWNER-1", "VENUE-OWNER-2"] {
+        let done = unmatched("10", venue_id, Side::Buy);
+        let execution = execute(&w, &done).await.unwrap().execution.unwrap();
+        ids.push(execution.execution_id);
+    }
+    // The second as an ID the book holds nowhere until its read answers.
+    let away = [ids[0].as_str(), "EXE-AWAY"];
+    w.store.unreadable(Some("EXE-AWAY"));
+    let accepted = accept(&w, &away, to_new_order("core"), &person(TRADER)).await;
+    let known = dont_know(
+        &w,
+        &away,
+        DkReason::NoMatchingOrder,
+        "not ours",
+        &person(TRADER),
+    )
+    .await;
+    w.store.unreadable(None);
+    let refused = accepted.unwrap_err();
+    assert!(database_unavailable(&refused), "{refused}");
+    let refused = known.unwrap_err();
+    assert!(database_unavailable(&refused), "{refused}");
+    // Read, and nowhere: that is another answer.
+    let refused = accept(&w, &away, to_new_order("core"), &person(TRADER))
+        .await
+        .unwrap_err();
+    assert!(!database_unavailable(&refused), "{refused}");
+    let both = [ids[0].as_str(), ids[1].as_str()];
+    accept(&w, &both, to_new_order("core"), &person(TRADER))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_is_never_recorded_as_decided_before_any_instruction() {
+    // The book's own expiry records the control sequence it decided at. The
+    // head not read, the pass fails and the order stays; the next pass
+    // expires it, naming the head: never 0, "no instruction yet".
+    let w = wired();
+    waits(&w, ACC, false).await;
+    let order = propose(&w, &buy("10")).await.unwrap();
+    local_records_off(&w).await;
+    let head = w.store.control_head().unwrap().unwrap();
+    assert!(head > 0);
+    w.clock.advance(12 * 3_600 * 1_000_000_000);
+    let store: Arc<dyn Store> = w.store.clone();
+    let pass = || tokio::task::block_in_place(|| expire_due(&w.bus, &store));
+    w.store.unreadable(Some(crate::memory::CONTROL_HEAD));
+    let failed = pass();
+    w.store.unreadable(None);
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(state(&order_now(&w, &order.order_id)), OrderState::Proposed);
+    assert_eq!(pass().unwrap(), 1);
+    let journal = w.store.journal(ACC).unwrap();
+    assert_eq!(journal.last().unwrap().meta.control_sequence, head);
 }
