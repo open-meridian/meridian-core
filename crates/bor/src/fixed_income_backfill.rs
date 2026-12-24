@@ -87,15 +87,21 @@ pub fn owed(book: &Book, ctx: &Context, cutoff_ns: i64) -> crate::store::Result<
     Ok(acts)
 }
 
-/// The instruments an account's acts held before `cutoff_ns` name: those a
-/// backfill asks the instrument store about.
+/// The instruments [`owed`] asks about, which a backfill reads the records
+/// of: those of the executions minted before `cutoff_ns`, and of each
+/// execution a booking minted before it books, whenever that was minted.
 fn named_before(book: &Book, cutoff_ns: i64) -> Vec<String> {
-    let mut named = BTreeSet::new();
-    for (id, held) in &book.ledger.executions {
-        if crate::ids::minted_before(id, cutoff_ns) {
-            named.insert(held.execution.instrument_id.clone());
-        }
-    }
+    let before = |id: &String| crate::ids::minted_before(id, cutoff_ns);
+    let ledger = &book.ledger;
+    let booked = ledger.bookings.iter().filter(|(id, _)| before(id));
+    let named: BTreeSet<String> = ledger
+        .executions
+        .keys()
+        .filter(|id| before(id))
+        .chain(booked.flat_map(|(_, held)| &held.booking.execution_ids))
+        .filter_map(|id| ledger.executions.get(id))
+        .map(|held| held.execution.instrument_id.clone())
+        .collect();
     named.into_iter().collect()
 }
 

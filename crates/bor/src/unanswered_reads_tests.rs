@@ -667,3 +667,45 @@ async fn a_booking_whose_execution_was_corrected_onto_another_order_is_decided()
     assert_eq!(booking.state, BookingState::Held as i32);
     assert!(booking.held_reason.contains("gross"), "{booking:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backfill_reads_the_record_of_every_execution_it_asks_about() {
+    // The writer's clock stepped back between a fill and its booking: the
+    // booking's ID is of a time before the backfill's cutoff, its
+    // execution's of one after it. The backfill asks what the booking's
+    // execution is of, so it reads that record too: unread, it was refused
+    // at every start, and no account after this one was ever backfilled.
+    let w = wired();
+    instrument_store(&w);
+    let (_, call) = placed(&w, call_order(), "1").await;
+    execute(&w, &fill(&call, "1", "VENUE-CALL-1"))
+        .await
+        .unwrap();
+    let (order, placement) = placed(&w, bond_order("50000"), "50000").await;
+    let second = 1_000_000_000;
+    w.clock.set(NOW + 2 * second);
+    let mut filled = fill(&placement, "50000", "TRACE-BACK-1");
+    filled.price = usd("98.375");
+    let execution = execute(&w, &filled).await.unwrap().execution.unwrap();
+    w.clock.set(NOW);
+    booked(
+        &w,
+        &order.order_id,
+        vec![execution.execution_id],
+        vec![Allocation {
+            account_id: ACC.into(),
+            quantity: d("50000"),
+            average_price: usd("98.375"),
+            gross_amount: usd("49187.50"),
+            net_amount: usd("49187.50"),
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    w.clock.set(NOW + second);
+    let backfilled = tokio::task::block_in_place(|| {
+        crate::fixed_income_backfill::backfill(&w.bus, w.store.as_ref())
+    });
+    assert_eq!(backfilled, Ok(1), "the bond's booking");
+}
