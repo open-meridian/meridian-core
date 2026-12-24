@@ -2693,6 +2693,14 @@ impl PostgresStore {
                             {
                                 return Err(Unbatched::Opens(row));
                             }
+                        } else if below && row.moving_to.is_some() {
+                            // Brought back open while the record moves it: a
+                            // mover may have closed it already, and what is
+                            // written now would not go with it (M2 4.2).
+                            return Err(Unbatched::Whole(StoreError::Held(format!(
+                                "partition {partition} is moving by the record: ask again in a \
+                                 moment"
+                            ))));
                         } else if (let_go || below)
                             && self
                                 .learnt_elsewhere(partition, &row)

@@ -43,6 +43,36 @@ fn what_an_earlier_stay_left_at_the_same_close_is_not_opened_for_a_lost_copy() {
     assert!(held.contains(&placed), "opened without {placed}: {held:?}");
 }
 
+/// A head brought back open below its token, its let-go lost, while the
+/// record is moving the partition out: nothing is admitted there.
+#[test]
+fn a_head_brought_back_open_admits_nothing_while_its_partition_moves() {
+    let moved = moved_across("bor_mark_moving", 2);
+    let (store, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let act = || super::super::super::seats::act_once(store.as_ref(), &moved.account);
+    act().expect("written once raised");
+    let mut record = postgres::Client::connect(&moved.record, postgres::NoTls).unwrap();
+    record
+        .execute(
+            "UPDATE ownership_assignment SET state = 'moving', target_group = 0,
+                    target_database = 0
+              WHERE store = 'bor' AND item = $1",
+            &[&moved.partition],
+        )
+        .unwrap();
+    losing(&moved.urls[1])
+        .execute(
+            "UPDATE book_partition_head SET epoch = epoch - 1 WHERE partition = $1",
+            &[&moved.partition],
+        )
+        .unwrap();
+    let wrote = act();
+    let tip = store.tip(&moved.partition).unwrap().expect("a head");
+    assert_eq!(tip.head, moved.closed + 1, "admitted: {wrote:?}");
+    assert!(wrote.is_err());
+}
+
 /// A move back stopped after its source let go, whose copy is not known
 /// whole, is undone: its source, at its last move's close exactly, is open
 /// again and served, its mark back.
