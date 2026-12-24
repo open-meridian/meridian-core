@@ -134,3 +134,65 @@ fn a_move_another_mover_finished_first_leaves_no_hold() {
     let served = moved.stores[here].serves(&moved.partition);
     assert!(served.is_ok(), "open, and held: {served:?}");
 }
+
+/// A partition the take gives a close and whose head here is gone: held and
+/// named by the raise itself, not left to its first act.
+#[test]
+fn a_raise_holds_a_partition_whose_head_is_gone() {
+    let moved = moved_across("bor_holds_gone", 2);
+    let by = super::super::super::moved_in::take_of(&moved.record, 1, "bor-1-next");
+    losing(&moved.urls[1])
+        .execute(
+            "DELETE FROM book_partition_head WHERE partition = $1",
+            &[&moved.partition],
+        )
+        .unwrap();
+    let store = moved.targets_store();
+    store.take_over(&by).expect("raised");
+    let words = store
+        .serves(&moved.partition)
+        .expect_err("held unserved and named");
+    assert!(
+        words.contains(&format!("closed at sequence {}", moved.closed)),
+        "{words}"
+    );
+}
+
+/// A raise holds by the close its take was told, which the record has
+/// replaced since: the partition was moved back out, and this database then
+/// lost its end. The hold stands while the partition is another's, and its
+/// next open here ends it.
+#[test]
+fn a_hold_by_a_close_since_replaced_ends_at_the_next_open_here() {
+    let moved = super::lower::open_across("bor_holds_replaced");
+    let by = super::super::super::moved_in::take_of(&moved.record, 1, "bor-1-next");
+    let ran = moved.moved_back();
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    losing(&moved.urls[1])
+        .execute(
+            "UPDATE book_partition_head SET state = 'open' WHERE partition = $1",
+            &[&moved.partition],
+        )
+        .unwrap();
+    super::lower::end_lost(&moved.urls[1], &moved.partition);
+    let store = moved.targets_store();
+    store.take_over(&by).expect("raised");
+    store
+        .serves(&moved.partition)
+        .expect_err("held by the close it was told");
+    let row = now(&moved.record, &moved.partition);
+    assert_eq!((row.writer_group, row.database), (0, Some(0)), "replaced");
+    let again = mover_over(
+        moved.stores.clone(),
+        moved.stores[0].groups(),
+        &moved.record,
+        mover_of(&moved.record),
+    )
+    .run(&moved.partition, 1, &Asked::default());
+    assert!(matches!(again, Ok(Ended::Moved(_))), "{again:?}");
+    let opened = store.open_from_record(&moved.partition);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    let served = store.serves(&moved.partition);
+    assert!(served.is_ok(), "opened again, and held: {served:?}");
+    super::super::super::seats::act_once(store.as_ref(), &moved.account).expect("written");
+}
