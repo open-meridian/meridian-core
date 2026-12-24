@@ -177,7 +177,7 @@ fn logins_kept_by(made_again: i32) {
     let versions = meridian_changes::scratch::OWNERSHIP_RECORD;
     let at = versions
         .iter()
-        .position(|(version, _)| i64::from(*version) == i64::from(made_again))
+        .position(|(version, _)| *version == i64::from(made_again))
         .expect("the migration");
     let (before, last) = (&versions[..at], versions[at]);
     for (version, sql) in before {
