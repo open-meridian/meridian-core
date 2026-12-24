@@ -134,6 +134,52 @@ async fn an_open_made_as_the_places_are_read_is_counted() {
     });
 }
 
+/// An open made before the points are read, and the range let go again from
+/// its target before the places are read once more: the point the first
+/// owed is gone, the second's is not kept yet, and the target is past the
+/// writes at both reads of its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_let_go_again_as_the_places_are_read_is_counted() {
+    tokio::task::block_in_place(|| {
+        let (a, record, partition) = owed_an_open("lake-age-again");
+        let base = stream_key(STREAM, IDENTITY);
+        let lake = lake(&a, Groups::new(0, 2).unwrap());
+        let (a, record) = (Arc::new(a), Arc::new(record));
+        let (all, taken) = (Arc::clone(&a), Arc::clone(&record));
+        points::arm(
+            "lake.lowest.places",
+            &base,
+            Arc::new(move |_: &str| {
+                sweep(&all, &taken);
+                Ok(())
+            }),
+        );
+        let (all, taken, range) = (Arc::clone(&a), Arc::clone(&record), partition.clone());
+        points::arm(
+            "lake.lowest.points",
+            &base,
+            Arc::new(move |_: &str| {
+                assert_eq!(state_of(&all.urls[1], &range), "open", "the first is made");
+                let back = all
+                    .mover()
+                    .through_record(opener(&taken), taken_by(&taken, "lake-0-next"));
+                assert!(back.begin(&range));
+                stopped_between(&range, || {
+                    back.run(&range, 0, &Asked::default()).ok();
+                });
+                at_place(&all.urls[1], 1, 9);
+                Ok(())
+            }),
+        );
+        let lowest = lowest_place(&lake, &base, 10).unwrap();
+        points::disarm("lake.lowest.places", &base);
+        points::disarm("lake.lowest.points", &base);
+        assert_eq!(state_of(&a.urls[1], &partition), "let-go");
+        assert_eq!(point(&a.urls[1], 0, &partition), Some(1), "owed again");
+        assert_eq!(lowest, 2, "the next write the second open takes again");
+    });
+}
+
 /// `partition`'s point left beside its source though its open is made, the
 /// groups' places at 9 since, and a sweep: the point ends there, and the
 /// lowest place is the groups' own again.

@@ -200,6 +200,9 @@ pub fn group_key(stream: &str, group: u32) -> String {
 /// source may go on past it: read once, either could fall between the two
 /// reads and be in neither. A place read before a point was kept is at most
 /// that point, and one read after it was used is where the open took it.
+/// The points are then read once more: an open and the range's next let-go
+/// can both be made between those reads, its target past the writes before
+/// the open and again after that let-go, whose point only this read holds.
 pub fn lowest_place(lake: &Lake, base: &str, mine: u64) -> Result<u64, StoreError> {
     let groups = lake.groups();
     let places = || -> Result<u64, StoreError> {
@@ -217,14 +220,23 @@ pub fn lowest_place(lake: &Lake, base: &str, mine: u64) -> Result<u64, StoreErro
         }
         Ok(lowest)
     };
-    let before = places()?;
-    if cfg!(debug_assertions) {
+    let point = || {
+        lake.least_point(base)
+            .map(|at| at.map_or(mine, |at| at + 1))
+    };
+    let between = |read: &str| {
         // A test moves a range here, between the reads.
-        meridian_changes::moves::points::reached("lake.lowest.places", base)
-            .map_err(StoreError::Unavailable)?;
-    }
-    let point = lake.least_point(base)?.map_or(mine, |at| at + 1);
-    Ok(before.min(point).min(places()?))
+        if cfg!(debug_assertions) {
+            meridian_changes::moves::points::reached(read, base)
+                .map_err(StoreError::Unavailable)?;
+        }
+        Ok::<_, StoreError>(())
+    };
+    let before = places()?;
+    between("lake.lowest.places")?;
+    let owed = point()?;
+    between("lake.lowest.points")?;
+    Ok(before.min(owed).min(places()?).min(point()?))
 }
 
 /// An answer this group gives once other groups have committed their own
