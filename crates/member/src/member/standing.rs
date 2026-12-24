@@ -149,6 +149,12 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
             }
             return false;
         }
+        // Refused for a lease duration, it makes its connection again
+        // (`asked.rs`).
+        if let Some(seen) = seen {
+            seen.move_if_refused(component, tokio::time::Instant::now(), duration)
+                .await;
+        }
         // Whether the record answered a count other than this member's at
         // this look: the deferral never falls through to a take then (the
         // coordinator's ruling, 2026-12-13; PR CI 49106160552).

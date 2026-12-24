@@ -4,8 +4,13 @@
 //!
 //! A leased writer whose change log's subscription a server of the broker
 //! refuses, on the connection it has now, for one lease duration
-//! (`leases.durationSeconds`) gives its Lease up and ends its process
-//! ([`super::step_down`]); its pod restarts it as a standby. A writer of
+//! (`leases.durationSeconds`) makes its connection again; refused on that
+//! one too, as the subscription settles, it gives its Lease up and ends
+//! its process ([`super::step_down`]), and its pod restarts it as a
+//! standby. Held there, it writes on and no seat has moved: the count it
+//! left was stale, or of one server of several. Not settled -- the
+//! connection gone again -- is no verdict. About 7 to 8 s from the
+//! refusal to the release. A writer of
 //! one release kept by a roll to another across the bus's grammar change
 //! is refused every request subscription once its broker's server has
 //! rolled, serves nobody, and kept its Lease: its Deployment waited on
@@ -27,7 +32,10 @@
 //! - **On one connection.** The count is the bus's, of the connection it
 //!   has now ([`meridian_bus::Bus::refused`]): a refusal said on an
 //!   earlier connection is not in it, and the lease duration begins again
-//!   with each connection made.
+//!   with each connection made. A refusal of the connection before read
+//!   late, the client's events dropped, is counted on this one: the
+//!   connection made again begins the count afresh, so it steps no writer
+//!   down unless both events are dropped twice running.
 //! - **A broker that is down or restarting is no refusal** (M5 7.2: no
 //!   seat changes because the broker restarted): nothing is refused on no
 //!   connection, and the count begins again on the next.
@@ -50,29 +58,29 @@ use crate::lease::{Elector, Leases};
 /// its log says it.
 pub const REFUSED_BY_THE_BROKER: &str = "the broker refuses this writer's subscriptions";
 
-/// Since when a writer has been refused, on which connection.
+/// Since when a member has been refused, on which connection.
 #[derive(Default)]
 pub(crate) struct RefusedSince(Option<(u64, Instant)>);
 
 impl RefusedSince {
-    /// One look at what the broker refuses this writer `now`, made `at`:
-    /// whether it has been refused on that one connection for `duration`.
+    /// One look made `at`, the member `refused` or not on `connection`,
+    /// the one it has now: whether it has been refused on that one
+    /// connection for `duration`.
     pub(crate) fn look(
         &mut self,
-        now: meridian_bus::Refusals,
+        refused: bool,
+        connection: u64,
         at: Instant,
         duration: Duration,
     ) -> bool {
-        if now.subscriptions == 0 {
+        if !refused {
             self.0 = None;
             return false;
         }
         match self.0 {
-            Some((connection, since)) if connection == now.connection => {
-                at.duration_since(since) >= duration
-            }
+            Some((on, since)) if on == connection => at.duration_since(since) >= duration,
             _ => {
-                self.0 = Some((now.connection, at));
+                self.0 = Some((connection, at));
                 false
             }
         }
@@ -81,9 +89,10 @@ impl RefusedSince {
 
 /// A leased writer's look at what the broker refuses it, twice a renew,
 /// from when it writes until it steps down with `down`
-/// ([`super::Holding::keep`]'s third loop): refused its change log's
-/// subscription on one connection for its lease's duration, it gives its
-/// Lease up and steps down.
+/// ([`super::kept::leased`]'s third loop). Refused its change log's
+/// subscription on one connection for its lease's duration, it makes its
+/// connection again ([`Asked::connect_again`]); refused there too, it
+/// gives its Lease up and steps down.
 pub(crate) async fn while_writing<L, D>(
     asks: Asked,
     elector: Arc<tokio::sync::Mutex<Elector<L>>>,
@@ -101,20 +110,32 @@ pub(crate) async fn while_writing<L, D>(
     loop {
         tokio::time::sleep(every).await;
         let now = asks.refusals();
-        if !refused.look(now, Instant::now(), duration) {
+        if !refused.look(
+            now.subscriptions > 0,
+            now.connection,
+            Instant::now(),
+            duration,
+        ) {
             continue;
         }
         // A drain at the same moment: it ends by its stop.
-        let stopping = *serving_on.0.at.borrow() != super::NOT_SERVING_ON;
-        if stopping || elector.lock().await.gave_up() {
+        let stopping = || *serving_on.0.at.borrow() != super::NOT_SERVING_ON;
+        if stopping() || elector.lock().await.gave_up() {
+            continue;
+        }
+        // Held on the connection made, or no verdict: it writes on, and
+        // the duration is counted again from that connection.
+        let Some(left) = asks.connect_again(component).await else {
+            continue;
+        };
+        if asks.refused_past(left, duration).await != Some(true) {
             continue;
         }
         tracing::warn!(
             component,
-            connection = now.connection,
             refused_s = duration.as_secs(),
-            "the broker has refused this writer's change log on this connection for a lease \
-             duration: giving its lease up, for a member the broker does not refuse"
+            "the broker refuses this writer's change log on the connection it made again too: \
+             giving its lease up, for a member the broker does not refuse"
         );
         let_go_stepping_down(&elector, component).await;
         return down(component, REFUSED_BY_THE_BROKER);

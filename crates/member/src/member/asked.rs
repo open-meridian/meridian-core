@@ -30,9 +30,16 @@
 //! step down again, for ever. With every member refused the Lease stays
 //! free: no seat moves and no `change` row is written, and the first
 //! member whose connection reaches a server that takes its ask takes it.
+//!
+//! **A refused standby makes its connection again** once a lease duration
+//! ([`Asked::move_if_refused`]), until a server takes its ask: nothing
+//! else moves a member from a server that answers its heartbeats and
+//! refuses it.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::time::Instant;
 
 use meridian_bus::{Bus, Refusals};
 
@@ -94,6 +101,8 @@ struct Said {
     ready: bool,
     /// What its log last said of its readiness, on which connection.
     logged: Option<(&'static str, u64)>,
+    /// Since when it has been refused on the connection it has.
+    refused: super::refused::RefusedSince,
 }
 
 impl Asked {
@@ -150,6 +159,62 @@ impl Asked {
             Ask::Taken(on) if on == now => None,
             Ask::Refused(on) if on == now => Some(NotTaking::Refused),
             _ => Some(NotTaking::NotAskedYet),
+        }
+    }
+
+    /// A standby's look, made `at`: refused on the connection it has for
+    /// `duration`, a lease's, it makes its connection again, for a server
+    /// that takes its ask (M2 4.1.2) -- once a lease duration, the count
+    /// beginning again with each.
+    pub(crate) async fn move_if_refused(&self, component: &str, at: Instant, duration: Duration) {
+        let refused = self.not_taking() == Some(NotTaking::Refused);
+        let on = self.refusals().connection;
+        let due = {
+            let mut said = self.said();
+            let due = said.refused.look(refused, on, at, duration);
+            if due {
+                said.refused = Default::default();
+            }
+            due
+        };
+        if due {
+            self.connect_again(component).await;
+        }
+    }
+
+    /// A member refused for a lease duration makes its connection again,
+    /// as the bus's heartbeat does on a server that stopped answering: at
+    /// a broker of several servers, maybe at one that takes what this one
+    /// refuses. The connection it gave up; none where it could not.
+    pub(crate) async fn connect_again(&self, component: &str) -> Option<u64> {
+        let (bus, topic) = self.asks.as_ref()?;
+        let left = bus.refused(topic).connection;
+        tracing::warn!(
+            component,
+            connection = left,
+            "the broker has refused this member on this connection for a lease duration: making \
+             its connection again"
+        );
+        bus.reconnect(topic).await.ok()?;
+        Some(left)
+    }
+
+    /// Whether the change log's subscription is refused on the connection
+    /// made after `left`, waited for up to `within`, as the broker settles
+    /// it there. None is no verdict: no connection made in time, or the
+    /// subscription not settled on it (the connection gone again).
+    pub(crate) async fn refused_past(&self, left: u64, within: Duration) -> Option<bool> {
+        let (bus, topic) = self.asks.as_ref()?;
+        let made = async {
+            while bus.refused(topic).connection == left {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(within, made).await.ok()?;
+        match bus.subscribed_to(topic).await {
+            Ok(()) => Some(false),
+            Err(meridian_bus::BusError::Unsettled { .. }) => None,
+            Err(_) => (bus.refused(topic).subscriptions > 0).then_some(true),
         }
     }
 
