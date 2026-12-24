@@ -294,3 +294,74 @@ fn an_older_binary_on_a_session_a_newer_one_used_is_admitted() {
     assert_eq!(left.as_deref(), Some(""), "named once on this session");
     assert_eq!(as_a_writer(&mut session, None, "AG-OLDER"), Ok(()));
 }
+
+/// M2 4.6: a take raised here by a look before its own takeover, and the
+/// database then on another identity: the seat is taken again, and the same
+/// take is never raised on both. Before, the takeover raised it again.
+#[test]
+fn a_take_a_look_raised_is_not_raised_again_by_its_takeover() {
+    let (url, store, mut admin) = seated("id_looked");
+    let retaken = retakes(60);
+    let by = handed("writer", (1, 50));
+    store.hold_taken(&by);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    failed_over(&store, &mut admin);
+    assert_eq!(store.take_over(&by).unwrap(), 60);
+    assert_eq!(retaken.load(Ordering::SeqCst), 1, "taken again once");
+    assert_eq!(head_epochs(&url), vec![60, 60]);
+    write(&store, "ACC-AFTER").expect("under the seat taken again");
+    // Its takeover asked for once more finds it raised.
+    assert_eq!(store.take_over(&by).unwrap(), 60);
+    assert_eq!(retaken.load(Ordering::SeqCst), 1);
+}
+
+/// The same with another writer's take raised over it since: refused as
+/// fenced, not answered with the take a look raised.
+#[test]
+fn a_take_a_look_raised_is_refused_once_another_writers_is_raised() {
+    let (url, store, _admin) = seated("id_looked_other");
+    let by = handed("writer", (1, 50));
+    store.hold_taken(&by);
+    store.follow_timeline().unwrap();
+    let other = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(other.take_over(&handed("other", (1, 70))).unwrap(), 70);
+    let refused = store.take_over(&by).expect_err("passed").to_string();
+    assert!(refused.contains(meridian_changes::FENCED), "{refused}");
+    assert_eq!(head_epochs(&url), vec![70, 70]);
+}
+
+/// M2 4.6: a takeover that meets a look taking the seat again waits for it,
+/// and what the look raised stands. Before, the takeover raised its own take
+/// beside the look, between the record's answer and the look's raise.
+#[test]
+fn a_takeover_waits_for_the_look_at_its_database() {
+    let (url, store, mut admin) = seated("id_beside");
+    let store = Arc::new(store);
+    let said = Arc::new(std::sync::Mutex::new(None));
+    let retake: Arc<Retake> = Arc::new({
+        let (weak, said) = (Arc::downgrade(&store), Arc::clone(&said));
+        move |_: &meridian_changes::TookOver, _: u64| {
+            let store = weak.upgrade().expect("the store");
+            let (tell, told) = std::sync::mpsc::channel();
+            let taking = std::thread::spawn(move || {
+                let took = store.take_over(&handed("writer", (1, 50)));
+                let _ = tell.send(());
+                took.map_err(|failed| failed.to_string())
+            });
+            let beside = told.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+            *said.lock().unwrap() = Some((beside, taking));
+            Ok(Token {
+                generation: 1,
+                epoch: 60,
+            }
+            .into())
+        }
+    });
+    meridian_changes::seat::retake_through("conductor", retake);
+    failed_over(&store, &mut admin);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(60));
+    let (beside, taking) = said.lock().unwrap().take().expect("asked again");
+    assert_eq!(taking.join().unwrap(), Ok(60), "the look's");
+    assert!(!beside, "raised beside the look");
+    assert_eq!(head_epochs(&url), vec![60, 60]);
+}

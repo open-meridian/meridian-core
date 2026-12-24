@@ -325,3 +325,35 @@ fn a_move_home_stopped_after_its_let_go_is_opened() {
     assert_eq!(place(&a.urls[1], 1), Some(3), "nothing taken back");
     assert_eq!(point(&a.urls[0], 1, &partition), None, "deleted once used");
 }
+
+/// A point an earlier release kept, under the group's own key with no range
+/// named, in the source's database: it says no range it was kept for, so
+/// none is opened with it. Held, and named; the point and the group's place
+/// at home are left as they are.
+#[test]
+fn a_point_kept_with_no_range_named_opens_nothing() {
+    let (a, record, partition) = streamed("lake-point-plain");
+    stopped_between(&partition, || moved(&a, &record, &partition));
+    let plain = group_key(&stream_key(STREAM, IDENTITY), 1);
+    let named = session(&a.urls[0])
+        .execute(
+            "UPDATE lake_write_ahead SET stream = $1 WHERE stream = $2",
+            &[&plain, &format!("{plain} takes back {partition}")],
+        )
+        .unwrap();
+    assert_eq!(named, 1, "the range's point, now under the group's own key");
+    for _ in 0..2 {
+        sweep(&a, &record);
+        assert_ne!(state_of(&a.urls[1], &partition), "open");
+        assert_eq!(
+            (place(&a.urls[0], 1), place(&a.urls[1], 1)),
+            (Some(1), Some(3)),
+            "used by nothing, and kept"
+        );
+    }
+    let words = a.zeros[1].item_served(&partition).expect_err("held");
+    assert!(
+        words.contains(&partition) && words.contains("is not known: not opened"),
+        "{words}"
+    );
+}

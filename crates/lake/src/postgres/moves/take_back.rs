@@ -152,7 +152,7 @@ impl<'a> TakeBack<'a> {
         }
         let deleted = source.conn().and_then(|mut conn| {
             transaction::write(&mut conn, unavailable, |tx| {
-                source.lock_as_read(tx, partition, read, None)?;
+                source.lock_as_read("lake.look.take-back-point", tx, partition, read, None)?;
                 tx.execute(
                     "DELETE FROM lake_write_ahead WHERE stream = $1",
                     &[&self.kept],

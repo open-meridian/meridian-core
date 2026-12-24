@@ -258,6 +258,7 @@ impl Mover {
                 self.fence_other(partition, source, from, here, generation, read)
                     .map_err(|failed| failed.to_string())?;
             }
+            crate::postgres::at_look("lake.look.switch-owed", partition)?;
             read.still()?;
             Ok(token)
         };

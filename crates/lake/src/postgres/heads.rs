@@ -38,20 +38,33 @@ impl From<NotMade> for StoreError {
     }
 }
 
+/// A test's stop at `act`'s look at the record, by its name in the table of
+/// them (`moves/closes/looks.rs` in the lake's tests), before it takes a
+/// lock for it. Compiled out of a release build.
+pub(crate) fn at_look(act: &str, partition: &str) -> std::result::Result<(), String> {
+    if cfg!(debug_assertions) {
+        return meridian_changes::moves::points::reached(act, partition);
+    }
+    Ok(())
+}
+
 impl PostgresStore {
     /// `partition`'s row here locked in `tx`, none where it has none, and
     /// what the act goes by asked of the record again under that lock.
     /// `read` is none only where no record is wired. `tx` stands idle no
     /// longer than [`ACT_BOUND`] from here on. An open at `under` meeting a
     /// row held above it is fenced, whatever the record says or whether it
-    /// answers (M2 3.3, lower; 4.1 step 4).
+    /// answers (M2 3.3, lower; 4.1 step 4). `act` names the act to a test
+    /// ([`at_look`]).
     pub(super) fn lock_as_read(
         &self,
+        act: &str,
         tx: &mut postgres::Transaction<'_>,
         partition: &str,
         read: Option<&AsRead>,
         under: Option<Token>,
     ) -> std::result::Result<Option<Head>, NotMade> {
+        at_look(act, partition).map_err(StoreError::Unavailable)?;
         tx.batch_execute(&format!(
             "SET LOCAL lock_timeout = {bound};
              SET LOCAL idle_in_transaction_session_timeout = {bound}",
@@ -91,7 +104,8 @@ impl PostgresStore {
     pub(crate) fn begin_copy(&self, partition: &str, read: &AsRead) -> Result<()> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            let held = self.lock_as_read(tx, partition, Some(read), None)?;
+            let held =
+                self.lock_as_read("lake.look.begin-copy", tx, partition, Some(read), None)?;
             let row = read.row();
             let whole = held
                 .as_ref()

@@ -41,7 +41,7 @@ impl PostgresStore {
         let mut conn = self.pool.get().map_err(unavailable)?;
         let mut short = None;
         let epoch = transaction::write(&mut conn, unavailable, |tx| {
-            self.lock_as_read(tx, partition, read, Some(token))?;
+            self.lock_as_read("lake.look.reopen", tx, partition, read, Some(token))?;
             let tip = range_tip_of(&mut **tx, partition)?.ok_or_else(|| {
                 StoreError::Unavailable(format!(
                     "{partition} has no row in lake database {database}: nothing to reopen"
@@ -105,7 +105,7 @@ impl PostgresStore {
     ) -> Result<T> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            self.lock_as_read(tx, partition, Some(read), None)?;
+            self.lock_as_read("lake.look.owed", tx, partition, Some(read), None)?;
             let decided = decide(range_tip_of(&mut **tx, partition)?)?;
             // Read for longer than the lock is held, it is not held now.
             tx.batch_execute("").map_err(unavailable)?;
@@ -168,7 +168,7 @@ impl PostgresStore {
     ) -> Result<std::result::Result<Option<bool>, String>> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         transaction::write(&mut conn, unavailable, |tx| {
-            let held = match self.lock_as_read(tx, partition, read, None) {
+            let held = match self.lock_as_read("lake.look.fence", tx, partition, read, None) {
                 Ok(Some(held)) => held,
                 Ok(None) => return Ok(Ok(None)),
                 Err(NotMade::Record(words)) => return Ok(Err(words)),

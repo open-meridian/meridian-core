@@ -1376,7 +1376,9 @@ fn a_captured_takeover_raises_to_the_records_token_and_mints_none() {
             .get(0)
     };
     assert_eq!(recorded(&url), 1);
-    let refused = standby
+    // Another process's store holds nothing of it: the database compares.
+    let another = PostgresStore::connect(&url, 1).unwrap();
+    let refused = another
         .take_over(&by(30))
         .expect_err("a head above the token");
     assert!(
@@ -1384,6 +1386,7 @@ fn a_captured_takeover_raises_to_the_records_token_and_mints_none() {
         "{refused}"
     );
     assert_eq!(head_epochs(&url), vec![40, 40], "nothing written");
+    assert_eq!(another.take_over(&by(40)).unwrap(), 40);
     assert_eq!(standby.take_over(&by(40)).unwrap(), 40);
     assert_eq!(recorded(&url), 1, "equal: raised already, recorded once");
 }

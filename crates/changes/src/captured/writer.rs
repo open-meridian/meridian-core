@@ -271,6 +271,19 @@ impl Writer {
     /// look first would raise under the token before.
     pub fn take_over(&self, client: &mut postgres::Client, by: &TookOver) -> Result<u64, String> {
         self.fence.hold_taken(by);
+        // No look beside it, which would raise the same take, or a later
+        // one, before this does; one a look raised here already is looked
+        // at, never raised twice (M2 4.6).
+        let alone = self.watch.alone();
+        if !self.fence.unraised(by) {
+            drop(alone);
+            return match self.follow(client)? {
+                Timeline::NotMine(above) => Err(crate::passed_by(above)),
+                Timeline::NotRetaken(why) => Err(format!("{NOT_RETAKEN}: {why}")),
+                _ if self.fence.presented_seat().1.is_none() => Err(NOT_RETAKEN.into()),
+                _ => Ok(self.fence.epoch()),
+            };
+        }
         let (token, identity) = crate::transaction::write(
             client,
             |failed| failed,

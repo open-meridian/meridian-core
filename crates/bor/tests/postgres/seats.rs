@@ -234,7 +234,10 @@ fn a_seated_book_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() 
         41,
         "its own again"
     );
-    let refused = store
+    // Another writer's process, with a store of its own.
+    let refused = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("bor-seat-test-mint")
         .take_over(&by("writer-b"))
         .expect_err("another writer's token at the epoch held");
     assert!(

@@ -1345,7 +1345,12 @@ impl PostgresStore {
         // whole token, the copied row's or the one held here. Under the
         // record's token only a row let go is opened; one opened already
         // under it is answered as it is, nothing written.
-        let row = self.lock_as_read(&mut tx, partition, read, token)?;
+        let act = if let_go {
+            "lake.look.point"
+        } else {
+            "lake.look.open"
+        };
+        let row = self.lock_as_read(act, &mut tx, partition, read, token)?;
         let held = row.as_ref().map(|row| row.token);
         if let_go {
             self.not_past(row.as_ref(), partition, closing)?;

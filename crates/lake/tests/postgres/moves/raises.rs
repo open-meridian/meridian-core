@@ -143,6 +143,18 @@ fn a_sweep_between_a_looks_take_and_its_raise_leaves_the_raise_sound() {
     }
 }
 
+/// Another member's store of group 1 in database 1: its own process's, which
+/// holds what it took and nothing of the first one's.
+fn another_members(a: &Across, record: &Scratch) -> PostgresStore {
+    let store = PostgresStore::connect(&a.urls[1], 2)
+        .unwrap()
+        .with_groups(Groups::new(1, 2).unwrap())
+        .with_databases(2)
+        .in_database(1);
+    store.places_through_record(opener(record), Arc::new(|| None));
+    store
+}
+
 /// One token minted twice (review-b1-pr2 A-F1, B-3): the group's own row at
 /// it under another member's takeover is that member's, whatever a range's
 /// row holds.
@@ -155,7 +167,7 @@ fn a_token_another_member_raised_is_refused_with_a_range_open_at_it() {
     one.take_over(&by).expect("raised");
     sweep(&a, &record);
     assert_eq!(range_row(&a.urls[1], &partition).3, "open");
-    let refused = one
+    let refused = another_members(&a, &record)
         .take_over(&meridian_changes::TookOver {
             member: "lake-1-other".into(),
             ..by.clone()
@@ -176,11 +188,12 @@ fn the_first_raise_at_a_token_wins_over_an_open_at_it() {
     assert_eq!(range_row(&a.urls[1], &partition).3, "open");
     let one = &a.ones[1];
     one.places_through_record(opener(&record), Arc::new(|| None));
-    one.take_over(&meridian_changes::TookOver {
-        member: "lake-1-other".into(),
-        ..by.clone()
-    })
-    .expect("the first raise at it");
+    another_members(&a, &record)
+        .take_over(&meridian_changes::TookOver {
+            member: "lake-1-other".into(),
+            ..by.clone()
+        })
+        .expect("the first raise at it");
     let refused = one
         .take_over(&by)
         .expect_err("raised by another")

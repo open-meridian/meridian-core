@@ -39,7 +39,7 @@ impl Switching<'_> {
         partition: &str,
         same: bool,
     ) -> Result<()> {
-        let held = store.lock_as_read(tx, partition, Some(self.read), None)?;
+        let held = store.lock_as_read("lake.look.let-go", tx, partition, Some(self.read), None)?;
         if self.read.row().moving_to.is_some() || !(same || self.named.is_none()) {
             return Ok(());
         }
