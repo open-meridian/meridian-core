@@ -416,6 +416,71 @@ async fn a_standby_whose_look_at_the_record_fails_stays_ready_and_says_the_recor
     );
 }
 
+/// What a standby's log says before its look has first read the record's
+/// count (`asked.rs`).
+const NOT_READ_YET: &str =
+    "a standby: not ready, the ownership record's writer-group count has not been read yet";
+
+/// Before its look has first read the ownership record's count a standby
+/// is not ready, and its log says why, once (DL 2026-12-24, "three rulings
+/// on the verdict task as built", 1). Its ask is taken and its tail held
+/// before that read returns, and "ready" said then was said by a member
+/// the record's count may forbid; said in no words, what reads its log
+/// held it to no reason. Here the read is held until the word is seen:
+/// while a read is out the paused clock does not move, so nothing else is
+/// said meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_standby_whose_look_has_not_read_the_record_yet_is_not_ready_and_says_why() {
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (_broker, bus) = a_broker("ready-not-read-yet");
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held),
+        "its writer holds the Lease"
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let (answer, answers) = std::sync::mpsc::channel::<bool>();
+    let answers = Mutex::new(answers);
+    // Its first read waits to be answered; the record's count is its own.
+    let newer: Arc<NewerLook> =
+        Arc::new(move || Ok(answers.lock().unwrap().recv().unwrap_or(false)));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, Some(newer));
+    let began = std::time::Instant::now();
+    while logged.count(NOT_READ_YET) == 0 && began.elapsed() < 2 * SECOND {
+        tokio::task::yield_now().await;
+        assert!(!ready(), "ready before its look read the record's count");
+    }
+    assert_eq!(seen.not_taking(), None, "its ask taken and its tail held");
+    assert!(!ready(), "the record's count not read yet: not ready");
+    assert_eq!(
+        logged.count(NOT_READ_YET),
+        1,
+        "not ready with its ask taken and its tail held, and its log does not say why"
+    );
+    assert_eq!(logged.count("a standby: ready"), 0, "and never ready yet");
+    // The read answers: its own count.
+    answer.send(false).expect("its look is reading");
+    drop(answer);
+    tokio::time::sleep(2 * SECOND).await;
+    assert!(ready(), "the record's count read, and its own: ready");
+    assert_eq!(logged.count(super::super::asked::READY), 1);
+    assert_eq!(logged.count(NOT_READ_YET), 1, "said once");
+    assert_eq!(holder(&api).as_deref(), Some("bor-old_1"));
+    standing.abort();
+}
+
 /// The book's standby `bor-b_1` beside its writer `bor-old_1`, ready, as
 /// its following's reads begin to hang: four partitions to read back, the
 /// writer's epoch risen, each read answered too late. Its follow loop is

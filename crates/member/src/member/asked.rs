@@ -109,9 +109,10 @@ pub(crate) enum Defers {
     #[default]
     No,
     /// Its look has not read the record yet, this time it stands by: not
-    /// ready, and nothing said of it, until it has -- within one look. Its
+    /// ready, in a word of its own, until it has -- within one look. Its
     /// ask and its tail may be seen before its first look returns, and
-    /// "ready" said then was said by a member the record's count forbids.
+    /// "ready" said then was said by a member the record's count forbids
+    /// (DL 2026-12-24, "three rulings on the verdict task as built", 1).
     NotLooked,
     /// The record was not read: it leaves a free Lease one lease duration,
     /// then takes it at its own count.
@@ -164,6 +165,11 @@ pub(crate) const NOT_READY_TAIL: &str =
 /// ([`Defers::AnotherCount`]): it takes no Lease, so it is not ready.
 pub(crate) const NOT_READY_ANOTHER_COUNT: &str =
     "a standby: not ready, the ownership record's writer-group count is not this member's";
+/// And before its look has first read the record's count
+/// ([`Defers::NotLooked`]), said only where nothing else keeps it from the
+/// Lease: one of the words above is said otherwise.
+pub(crate) const NOT_READY_COUNT_NOT_READ_YET: &str =
+    "a standby: not ready, the ownership record's writer-group count has not been read yet";
 
 #[derive(Default)]
 struct Said {
@@ -379,11 +385,8 @@ impl Asked {
         let connection = self.refusals().connection;
         let (not_taking, why) = self.judged();
         let mut said = self.said();
-        if not_taking.is_none() && said.defers == Defers::NotLooked {
-            said.ready = false;
-            return false;
-        }
         let why = match (not_taking, said.defers) {
+            (None, Defers::NotLooked) => NOT_READY_COUNT_NOT_READ_YET,
             (None, Defers::AnotherCount) => NOT_READY_ANOTHER_COUNT,
             (None, Defers::NotRead) => READY_NOT_READ,
             _ => why,
