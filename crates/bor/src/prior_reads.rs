@@ -11,8 +11,9 @@ use crate::decide::Context;
 use crate::service::references;
 use crate::store::{Store, StoreError, CONTROL_ACCOUNT};
 
-/// What the instrument store says of the order's instrument, read before
-/// the lock: a series' multiplier (559) and from contract v29 a debt
+/// What the instrument store says of the order's instrument, and of each of
+/// `execution_ids`', the ones the lock's booking grosses, read before the
+/// lock: a series' multiplier (559) and from contract v29 a debt
 /// record's, whose fills are priced per 100 of face (986, 987), so a
 /// booking's executions gross as their fills did.
 ///
@@ -24,6 +25,7 @@ pub(crate) fn order_records(
     store: &dyn Store,
     account: &str,
     order_id: &str,
+    execution_ids: &[String],
     ctx: &mut Context,
 ) -> Result<(), String> {
     let book = store.book(account).map_err(|failed| failed.on_the_bus())?;
@@ -32,14 +34,14 @@ pub(crate) fn order_records(
     };
     let mut named: Vec<String> = vec![held.order.instrument_id.clone()];
     named.extend(held.order.legs.iter().map(|leg| leg.instrument_id.clone()));
-    // Each of its executions is grossed by its own instrument's record: an
-    // accepted fill may name the order's instrument by another ID.
+    // Each execution booked is grossed by its own instrument's record, as
+    // it stands: a child's fill, or one accepted by another ID, or what
+    // corrected one onto another order, is of a record no order here names.
     named.extend(
-        book.ledger
-            .executions
-            .values()
-            .filter(|held| held.execution.order_id == order_id)
-            .map(|held| held.execution.instrument_id.clone()),
+        execution_ids
+            .iter()
+            .filter_map(|id| crate::booking::as_it_stands(&book, id))
+            .map(|execution| execution.instrument_id.clone()),
     );
     named.retain(|id| !id.is_empty());
     named.sort();

@@ -8,6 +8,10 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// The call's record by another ID, which became [`CALL_230`] (W3.8): one
+/// instrument, two records asked for by two IDs.
+const CALL_230_LOCAL: &str = "LCL-01J8XQ4M7K000000AAPLC230";
+
 /// The instrument store, answering what [`wired`]'s does for a listed
 /// call, a bond, a pool and the francs, until it goes `away`: then every
 /// request fails, as one not answered in time does.
@@ -28,7 +32,7 @@ fn instrument_store(w: &Wired) -> Arc<AtomicBool> {
         };
         let instrument = match asked.instrument_id.as_str() {
             CHF => Some(record(AssetClass::Cash, "CHF")),
-            CALL_230 => Some(InstrumentRecord {
+            CALL_230 | CALL_230_LOCAL => Some(InstrumentRecord {
                 instrument_type: InstrumentType::ListedOption as i32,
                 listed_option: Some(ListedOption {
                     contract_multiplier: d("100"),
@@ -494,6 +498,22 @@ fn everywhere(subject: &'static str) -> As {
     }
 }
 
+async fn handed_off(w: &Wired, booking_id: &str) -> Result<Booking, String> {
+    send_from(
+        &w.bus,
+        crate::booking_service::HAND_OFF_BOOKING,
+        "meridian.v1.HandOffBookingRequest",
+        &HandOffBookingRequest {
+            booking_id: booking_id.into(),
+            close: false,
+            idempotency_key: String::new(),
+        },
+        &person(TRADER),
+    )
+    .await
+    .map(|reply| BookingReply::decode(&reply[..]).unwrap().booking.unwrap())
+}
+
 /// The sweep of what bookings owe, as the process runs it.
 fn swept_children(w: &Wired) -> usize {
     tokio::task::block_in_place(|| {
@@ -564,4 +584,86 @@ async fn a_booking_of_a_multiplier_owed_its_post_is_held_and_then_posted_by_the_
         "250.00 out by the fill, and to the client"
     );
     assert_eq!(swept_children(&w), 0, "nothing owed");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_childs_execution_by_another_id_is_booked_as_its_parents() {
+    // A booking books its order's executions and its children's (W11.1).
+    // The venue's fill named the call by a local ID that became the
+    // order's, and a person accepted it onto a child: its record is
+    // another's than the parent's, and no execution on the parent names it.
+    crate::became::record(CALL_230_LOCAL, CALL_230);
+    let w = wired();
+    instrument_store(&w);
+    waits(&w, ACC, false).await;
+    let parent = propose(&w, &call_order()).await.unwrap();
+    release(&w, &parent.order_id).await.unwrap();
+    let child = send_from(
+        &w.bus,
+        PROPOSE_ORDER,
+        "meridian.v1.ProposeOrderRequest",
+        &ProposeOrderRequest {
+            link: Some(OrderLink {
+                kind: OrderLinkKind::Split as i32,
+                parent_order_id: parent.order_id.clone(),
+            }),
+            ..call_order()
+        },
+        &person(TRADER),
+    )
+    .await
+    .map(|reply| OrderReply::decode(&reply[..]).unwrap().order.unwrap())
+    .unwrap();
+    let mut done = unmatched("1", "VENUE-CHILD-1", Side::Buy);
+    done.instrument_id = CALL_230_LOCAL.into();
+    done.price = usd("2.50");
+    let execution = execute(&w, &done).await.unwrap().execution.unwrap();
+    accept(
+        &w,
+        &[execution.execution_id.as_str()],
+        to_order(&child.order_id),
+        &person(TRADER),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cash_of(&w), "-250.00");
+    let booking = booked(
+        &w,
+        &parent.order_id,
+        vec![execution.execution_id],
+        vec![one_calls_worth(ACC)],
+    )
+    .await
+    .unwrap();
+    let booking = handed_off(&w, &booking.booking_id).await.unwrap();
+    assert_eq!(booking.state, BookingState::HandedOff as i32);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_booking_whose_execution_was_corrected_onto_another_order_is_decided() {
+    // The booking's execution as it stands is the correction, which the
+    // venue reported on another order's placement: a bond's. The hand-off
+    // reads its record, and says what differs.
+    let w = wired();
+    instrument_store(&w);
+    let (order, placement) = placed(&w, call_order(), "1").await;
+    let mut filled = fill(&placement, "1", "VENUE-MOVED-1");
+    filled.price = usd("2.50");
+    let execution = execute(&w, &filled).await.unwrap().execution.unwrap();
+    let booking = booked(
+        &w,
+        &order.order_id,
+        vec![execution.execution_id.clone()],
+        vec![one_calls_worth(ACC)],
+    )
+    .await
+    .unwrap();
+    let (_, other) = placed(&w, bond_order("50000"), "50000").await;
+    let mut corrected = fill(&other, "1", "VENUE-MOVED-2");
+    corrected.price = usd("98.00");
+    corrected.supersedes = execution.execution_id;
+    execute(&w, &corrected).await.unwrap();
+    let booking = handed_off(&w, &booking.booking_id).await.unwrap();
+    assert_eq!(booking.state, BookingState::Held as i32);
+    assert!(booking.held_reason.contains("gross"), "{booking:?}");
 }

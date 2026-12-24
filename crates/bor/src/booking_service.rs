@@ -909,7 +909,14 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let members = block_members(store.as_ref(), &account, &request.order_id)?;
             ctx.members =
                 member_views(store.as_ref(), &members).map_err(|failed| failed.on_the_bus())?;
-            order_records(&bus2, store.as_ref(), &account, &request.order_id, &mut ctx)?;
+            order_records(
+                &bus2,
+                store.as_ref(),
+                &account,
+                &request.order_id,
+                &request.execution_ids,
+                &mut ctx,
+            )?;
             let decided_ctx = ctx.clone();
             let booked = std::sync::Mutex::new(None::<(String, Book)>);
             let answer = act(
@@ -968,8 +975,16 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &request.booking_id,
                 "booking_id",
             )?;
-            let order_id = booking_order(store.as_ref(), &account, &request.booking_id)?;
-            order_records(&bus2, store.as_ref(), &account, &order_id, &mut ctx)?;
+            let (order_id, executions) =
+                booking_order(store.as_ref(), &account, &request.booking_id)?;
+            order_records(
+                &bus2,
+                store.as_ref(),
+                &account,
+                &order_id,
+                &executions,
+                &mut ctx,
+            )?;
             act(
                 &bus2,
                 store.as_ref(),
@@ -1012,11 +1027,19 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                     .map_err(|failed| failed.on_the_bus())?;
             // A block's members, read from their own accounts, as its booking
             // read them: a replace allocates to the same instructed accounts.
-            let order_id = booking_order(store.as_ref(), &account, &request.booking_id)?;
+            let (order_id, executions) =
+                booking_order(store.as_ref(), &account, &request.booking_id)?;
             let members = block_members(store.as_ref(), &account, &order_id)?;
             ctx.members =
                 member_views(store.as_ref(), &members).map_err(|failed| failed.on_the_bus())?;
-            order_records(&bus2, store.as_ref(), &account, &order_id, &mut ctx)?;
+            order_records(
+                &bus2,
+                store.as_ref(),
+                &account,
+                &order_id,
+                &executions,
+                &mut ctx,
+            )?;
             let decided_ctx = ctx.clone();
             let corrected = std::sync::Mutex::new(None::<(Book, Book)>);
             let answer = act(
@@ -1443,15 +1466,23 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
     });
 }
 
-/// The order a booking books, from its account's journal. Refused where
-/// the book is not read, never taken for "no order" (M2 section 5 rule 8).
-fn booking_order(store: &dyn Store, account: &str, booking_id: &str) -> Result<String, String> {
+/// The order a booking books and the executions it books, from its
+/// account's journal. Refused where the book is not read, never taken for
+/// "no order" (M2 section 5 rule 8).
+fn booking_order(
+    store: &dyn Store,
+    account: &str,
+    booking_id: &str,
+) -> Result<(String, Vec<String>), String> {
     let book = store.book(account).map_err(|failed| failed.on_the_bus())?;
     Ok(book
         .ledger
         .bookings
         .get(booking_id)
-        .map(|held| held.booking.order_id.clone())
+        .map(|held| {
+            let booking = &held.booking;
+            (booking.order_id.clone(), booking.execution_ids.clone())
+        })
         .unwrap_or_default())
 }
 

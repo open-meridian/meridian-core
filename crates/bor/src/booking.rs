@@ -365,7 +365,7 @@ fn value_date_of(execution: &Execution) -> String {
 
 /// An execution as it stands now: itself, or what superseded it, a bust
 /// counting nothing (W11.11). What a hand-off's check and a replace compare.
-fn as_it_stands<'a>(book: &'a Book, execution_id: &str) -> Option<&'a Execution> {
+pub(crate) fn as_it_stands<'a>(book: &'a Book, execution_id: &str) -> Option<&'a Execution> {
     let mut current = book.ledger.executions.get(execution_id)?;
     let mut seen = BTreeSet::new();
     while let Some(next) = current.superseded_by.as_ref() {
