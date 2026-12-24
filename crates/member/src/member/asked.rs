@@ -1,49 +1,45 @@
 //! What a standby's look at its Lease and its following of its writer's
-//! change log tell each other (DL 2026-12-23, "A leased component's roll
-//! across a grammar change"; M2 2.5).
+//! change log tell each other (M2 2.5, 4.1.2; DL 2026-12-23, "The roll
+//! across the grammar, third round").
 //!
-//! **Ready by the Lease's holder.** A standby is ready while the member
-//! now holding the Lease has never answered it; once that holder has
-//! answered, only while its lag is under `<store>.readyLagMs`. Across the
-//! bus's grammar change (M5 3.1) a writer of the release before cannot be
-//! asked, and a standby ready only while answered was never ready beside
-//! one: the Deployment kept the old writer for good (PR 254, run
-//! 51472980591). Keyed on the holder, not on the standby's start: a standby
-//! answered by one holder is ready again when the Lease passes to one that
-//! cannot answer it.
+//! **One predicate, used twice.** A standby may take the Lease, and is
+//! ready, where the broker took its last ask of its writer on the
+//! connection it has now ([`Asked::not_taking`]). Ready needs the broker
+//! to have held the tail's subscription too ([`held`]), and rests on its
+//! database having answered before it stood by (its schema verified at its
+//! start).
 //!
-//! What it is ready on while unanswered: its database answered before it
-//! stood by (its schema verified at its start), and the broker held the
-//! tail's subscription once ([`held`]). What readiness no longer says of a
-//! standby: that it has heard its writer. Its lag still says it, in its
-//! report and `member.json`, and its log says it once a holder.
+//! **Whether the writer answers is no part of it.** A standby applies
+//! nothing it hears, and its following is dropped when it takes the Lease:
+//! its lag says nothing of its take. Across the bus's grammar change (M5
+//! 3.1) a writer of the release before cannot be asked, and a standby
+//! ready only while answered was never ready beside one: the Deployment
+//! kept the old writer for good (PR 254, run 51472980591). Its lag is
+//! reported as before, in its report and `member.json`, and not judged. A
+//! reader keeps the lag's rule alone: it serves from what it applied.
 //!
-//! An answer is counted the holder's: the reply names no member. Where
-//! another member answers the ask -- a writer that lost its Lease and has
-//! not ended yet, or with several writer groups another group's writer --
-//! the holder seen then is held to have answered.
+//! **The verdict** ([`Asked::asked`]). Its following tells its look what
+//! became of each ask: the publish taken by its server, or refused, by the
+//! bus's count of refused publishes on that connection read before and
+//! after it ([`Bus::refused`]); only an answer, or nobody serving the
+//! topic, clears a refusal there. On a connection on which nothing has been
+//! asked yet it waits for the ask, a second away: a writer that stepped
+//! down refused (`refused.rs`: never one without the other) comes back as
+//! this standby, on a new connection, and would otherwise take its own
+//! released Lease at its first look, before its first ask was refused, and
+//! step down again, for ever. With every member refused the Lease stays
+//! free: no seat moves and no `change` row is written, and the first
+//! member whose connection reaches a server that takes its ask takes it.
 //!
-//! A reader keeps the lag's rule alone: it serves from what it applied, so
-//! unanswered is not fresh.
-//!
-//! **The gate on the Lease** (M2 4.1.2, with `refused.rs`: never one
-//! without the other). A standby whose ask the broker refused on its
-//! present connection doesn't take the Lease. Its following tells its look
-//! what became of each ask ([`Asked::asked`]): the publish taken by its
-//! server, or refused, by the bus's count of refused publishes on that
-//! connection read before and after it ([`Bus::refused`]). The look takes
-//! the Lease only where the last ask was taken on the connection the
-//! member has now ([`Asked::not_taking`]): on a connection on which nothing
-//! has been asked yet it waits for the ask, a second away. A writer that
-//! stepped down refused comes back as this standby, on a new connection,
-//! and would otherwise take its own released Lease at its first look,
-//! before its first ask was refused, and step down again, for ever. With
-//! every member refused the Lease stays free: no seat moves and no
-//! `change` row is written, and the first member whose connection reaches
-//! a server that takes its ask takes it.
+//! **A refused standby makes its connection again** once a lease duration
+//! ([`Asked::move_if_refused`]), until a server takes its ask: nothing
+//! else moves a member from a server that answers its heartbeats and
+//! refuses it.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tokio::time::Instant;
 
 use meridian_bus::{Bus, Refusals};
 
@@ -64,7 +60,8 @@ enum Ask {
     /// Nothing asked yet, or the connection was made again while it was.
     #[default]
     NotYet,
-    /// Its server took the publish: answered, or heard by nobody.
+    /// Its server took the publish, or has never refused one on this
+    /// connection.
     Taken(u64),
     /// Its server refused the publish.
     Refused(u64),
@@ -84,21 +81,28 @@ pub(crate) enum NotTaking {
 pub(crate) const NOT_ASKING: &str =
     "not asking for the lease: the broker refuses this member on its connection";
 
+/// What a standby's log says, once each time it changes, of why it is or
+/// is not ready, with the number of the connection it has
+/// (`connection`): what reads a pod's log holds a standby not ready to one
+/// of these.
+pub(crate) const READY: &str = "a standby: ready, it could take the lease";
+pub(crate) const NOT_READY_REFUSED: &str =
+    "a standby: not ready, the broker refused its ask on this connection";
+pub(crate) const NOT_READY_NOT_ASKED: &str =
+    "a standby: not ready, nothing asked yet on this connection";
+pub(crate) const NOT_READY_TAIL: &str =
+    "a standby: not ready, the broker does not hold its change log's tail yet";
+
 #[derive(Default)]
 struct Said {
-    /// The Lease's holder as the standby last saw it: empty where nobody
-    /// holds it, or it has not been seen.
-    holder: String,
-    /// The holder seen when the writer's change log last answered: none
-    /// before any answer.
-    answered: Option<String>,
-    /// The holder it last said it was ready beside, unanswered: said once
-    /// for each.
-    said_unanswered: Option<String>,
     /// What became of its last ask.
     ask: Ask,
     /// Whether its following last said ready.
     ready: bool,
+    /// What its log last said of its readiness, on which connection.
+    logged: Option<(&'static str, u64)>,
+    /// Since when it has been refused on the connection it has.
+    refused: super::refused::RefusedSince,
 }
 
 impl Asked {
@@ -123,14 +127,28 @@ impl Asked {
     }
 
     /// An ask of the writer was made, `before` and `after` what
-    /// [`Self::refusals`] read on each side of it, and `answered` or not.
-    pub(crate) fn asked(&self, before: Refusals, after: Refusals, answered: bool) {
-        self.said().ask = if before.connection != after.connection {
+    /// [`Self::refusals`] read on each side of it, and `taken` whether it
+    /// showed its server took it ([`taken`]).
+    ///
+    /// On one connection only an ask shown taken clears a refusal. One
+    /// that heard nothing leaves the last verdict standing, and with a
+    /// refusal counted on this connection it is refused: a connection
+    /// dropped under a refused member clears the count and keeps its
+    /// number until the next is made, and a server may say its refusal
+    /// after the ask stopped waiting. A member never refused keeps "taken"
+    /// through asks that hear nothing, so a frozen writer or a broker that
+    /// is down blocks no takeover. What is left: one ask's second in which
+    /// a first refusal said late reads as taken.
+    // INTERIM(v33): a server's first refusal of an ask counted after the ask stopped waiting reads as taken for that one ask's second; a seat taken in it ends by the refused writer's step-down (M2 4.1.2)
+    pub(crate) fn asked(&self, before: Refusals, after: Refusals, taken: bool) {
+        let on = after.connection;
+        let mut said = self.said();
+        said.ask = if before.connection != on {
             Ask::NotYet
-        } else if !answered && after.publishes > before.publishes {
-            Ask::Refused(after.connection)
+        } else if !taken && (after.publishes > 0 || said.ask == Ask::Refused(on)) {
+            Ask::Refused(on)
         } else {
-            Ask::Taken(after.connection)
+            Ask::Taken(on)
         };
     }
 
@@ -145,48 +163,96 @@ impl Asked {
         }
     }
 
+    /// A standby's look, made `at`: refused on the connection it has for
+    /// `duration`, a lease's, it makes its connection again, for a server
+    /// that takes its ask (M2 4.1.2) -- once a lease duration, the count
+    /// beginning again with each.
+    pub(crate) async fn move_if_refused(&self, component: &str, at: Instant, duration: Duration) {
+        let refused = self.not_taking() == Some(NotTaking::Refused);
+        let on = self.refusals().connection;
+        let due = {
+            let mut said = self.said();
+            let due = said.refused.look(refused, on, at, duration);
+            if due {
+                said.refused = Default::default();
+            }
+            due
+        };
+        if due {
+            self.connect_again(component).await;
+        }
+    }
+
+    /// A member refused for a lease duration makes its connection again,
+    /// as the bus's heartbeat does on a server that stopped answering: at
+    /// a broker of several servers, maybe at one that takes what this one
+    /// refuses. The connection it gave up; none where it could not.
+    pub(crate) async fn connect_again(&self, component: &str) -> Option<u64> {
+        let (bus, topic) = self.asks.as_ref()?;
+        let left = bus.refused(topic).connection;
+        tracing::warn!(
+            component,
+            connection = left,
+            "the broker has refused this member on this connection for a lease duration: making \
+             its connection again"
+        );
+        bus.reconnect(topic).await.ok()?;
+        Some(left)
+    }
+
+    /// Whether the change log's subscription is refused on the connection
+    /// made after `left`, waited for up to `within`, as the broker settles
+    /// it there. None is no verdict: no connection made in time, or the
+    /// subscription not settled on it (the connection gone again).
+    pub(crate) async fn refused_past(&self, left: u64, within: Duration) -> Option<bool> {
+        let (bus, topic) = self.asks.as_ref()?;
+        let made = async {
+            while bus.refused(topic).connection == left {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(within, made).await.ok()?;
+        match bus.subscribed_to(topic).await {
+            Ok(()) => Some(false),
+            Err(meridian_bus::BusError::Unsettled { .. }) => None,
+            Err(_) => (bus.refused(topic).subscriptions > 0).then_some(true),
+        }
+    }
+
     fn said(&self) -> std::sync::MutexGuard<'_, Said> {
         self.said
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The Lease names `holder` at this look: empty where it names nobody.
-    pub(crate) fn see(&self, holder: &str) {
-        let mut said = self.said();
-        if said.holder != holder {
-            said.holder = holder.to_string();
-        }
-    }
-
     /// Whether the member following is ready, at one ask of its writer:
-    /// `answered` whether that ask was, `within` whether its lag is under
-    /// its bound, `tail_held` whether the broker has held the tail's
-    /// subscription. A `reader` is ready by its lag alone.
-    pub(crate) fn ready(&self, [answered, within, tail_held]: [bool; 3], reader: bool) -> bool {
-        let mut said = self.said();
-        if answered {
-            said.answered = Some(said.holder.clone());
+    /// `within` whether its lag is under its bound, `tail_held` whether the
+    /// broker has held the tail's subscription. A standby is ready where it
+    /// could take the Lease; a `reader` by its lag alone.
+    // INTERIM(v33): a standby beside a live writer of its own release that has stopped answering reads ready, its lag reported and not judged; a roll then replaces the frozen writer (DL 2026-12-23, third round)
+    pub(crate) fn ready(&self, [within, tail_held]: [bool; 2], reader: bool) -> bool {
+        if reader {
+            self.said().ready = within;
+            return within;
         }
-        let by_this_holder = said.answered.as_deref() == Some(said.holder.as_str());
-        let ready = if reader || by_this_holder {
-            within
-        } else {
-            tail_held
+        let connection = self.refusals().connection;
+        let why = match self.not_taking() {
+            Some(NotTaking::Refused) => NOT_READY_REFUSED,
+            Some(NotTaking::NotAskedYet) => NOT_READY_NOT_ASKED,
+            None if !tail_held => NOT_READY_TAIL,
+            None => READY,
         };
-        if ready
-            && !reader
-            && !by_this_holder
-            && said.said_unanswered.as_deref() != Some(&said.holder)
-        {
-            tracing::info!(
-                writer = %said.holder,
-                "a standby: ready, its writer has not answered it"
-            );
-            said.said_unanswered = Some(said.holder.clone());
+        let mut said = self.said();
+        said.ready = why == READY;
+        if said.logged != Some((why, connection)) {
+            said.logged = Some((why, connection));
+            if why == NOT_READY_REFUSED {
+                tracing::warn!(connection, "{why}");
+            } else {
+                tracing::info!(connection, "{why}");
+            }
         }
-        said.ready = ready;
-        ready
+        said.ready
     }
 
     /// Whether its following last said ready: what a test reads, the
@@ -195,6 +261,13 @@ impl Asked {
     pub(crate) fn is_ready(&self) -> bool {
         self.said().ready
     }
+}
+
+/// Whether an ask shows its server took it: answered, or the broker said
+/// nobody serves the topic. A server that refuses the publish drops it,
+/// and its asker hears nothing.
+pub(crate) fn taken<T>(asked: &Result<T, meridian_bus::BusError>) -> bool {
+    matches!(asked, Ok(_) | Err(meridian_bus::BusError::NoHandler(_)))
 }
 
 /// Returns once the broker holds `topic`'s subscription on `bus`

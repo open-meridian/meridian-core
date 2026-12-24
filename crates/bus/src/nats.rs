@@ -720,6 +720,10 @@ impl Backend for NatsBackend {
     fn refused(&self, topic: &str) -> crate::backend::Refusals {
         self.refused.now(&Self::subject(topic))
     }
+
+    fn reconnect(&self) -> crate::backend::Settled<'_> {
+        Box::pin(NatsBackend::reconnect(self))
+    }
 }
 
 impl NatsBackend {

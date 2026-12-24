@@ -10,6 +10,7 @@ use meridian_bus::Bus;
 use super::asked::{NotTaking, NOT_ASKING};
 use super::{
     follow_as, give_up_if_mine, member_name, report_forever, said, Asked, Mode, NewerLook,
+    RELEASE_TRIED_EVERY, STEP_DOWN_RELEASE,
 };
 use crate::lease::{Elector, Leases, Standing};
 use crate::now_ns;
@@ -33,24 +34,34 @@ pub(crate) struct StandingBy {
 impl StandingBy {
     /// Stand by until this member holds its lease, or is told to stop:
     /// whether it holds it. Meanwhile it reports as a standby and follows
-    /// its writer's change log, ready while the member now holding the
-    /// Lease has never answered it and, once that holder has, while its lag
-    /// is under its bound (M2 2.5); holding the lease, it is a writer not
-    /// yet ready, and follows nobody.
+    /// its writer's change log, ready while it could take the Lease (M2
+    /// 2.5; `asked.rs`); holding the lease, it is a writer not yet ready,
+    /// and follows nobody.
     pub(crate) async fn until_held<L: Leases>(
         &self,
         elector: &mut Elector<L>,
         told: &mut tokio::sync::watch::Receiver<bool>,
     ) -> bool {
-        said().set_mode(Mode::Standby);
-        let reporting = tokio::spawn(report_forever(Arc::clone(&self.bus), self.component));
-        // What its look at the Lease and its following tell each other:
-        // the holder, and what became of its ask (`asked.rs`). The
+        // What its following tells its look at the Lease: what became of
+        // its ask (`asked.rs`). The
         // launcher's standby follows and asks nobody: no gate is on its
         // Lease, and its writer is never stepped down refused.
         let seen = self
             .domain
             .map(|domain| Arc::new(Asked::asking(&self.bus, domain)));
+        self.until_held_seeing(elector, told, seen).await
+    }
+
+    /// [`Self::until_held`], its look and its following telling each other
+    /// by `seen`: its own, or one a test reads.
+    pub(crate) async fn until_held_seeing<L: Leases>(
+        &self,
+        elector: &mut Elector<L>,
+        told: &mut tokio::sync::watch::Receiver<bool>,
+        seen: Option<Arc<Asked>>,
+    ) -> bool {
+        said().set_mode(Mode::Standby);
+        let reporting = tokio::spawn(report_forever(Arc::clone(&self.bus), self.component));
         let following = self.domain.zip(seen.clone()).map(|(domain, seen)| {
             tokio::spawn(follow_as(
                 Arc::clone(&self.bus),
@@ -110,8 +121,8 @@ impl StandingBy {
 /// Told to stop, it is heard between looks; where the look just finished
 /// took the lease, the lease is given up before this returns.
 ///
-/// `seen` is told the Lease's holder at each look: what this standby's
-/// following is ready by (`asked.rs`).
+/// `seen` is what this standby's following says became of its asks: the
+/// gate on its take (`asked.rs`).
 pub(crate) async fn stand_by_seeing<L: Leases>(
     elector: &mut Elector<L>,
     look_every: Duration,
@@ -120,11 +131,6 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
     newer: Option<Arc<NewerLook>>,
     seen: Option<&Asked>,
 ) -> bool {
-    let see = |holder: &str| {
-        if let Some(seen) = seen {
-            seen.see(holder);
-        }
-    };
     let mut said_waiting = false;
     let mut said_refused = false;
     let mut said_deferring = false;
@@ -143,6 +149,12 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 give_up_if_mine(elector, component).await;
             }
             return false;
+        }
+        // Refused for a lease duration, it makes its connection again
+        // (`asked.rs`).
+        if let Some(seen) = seen {
+            seen.move_if_refused(component, tokio::time::Instant::now(), duration)
+                .await;
         }
         // Whether the record answered a count other than this member's at
         // this look: the deferral never falls through to a take then (the
@@ -168,12 +180,8 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         } else {
             // Watched, never taken, while the newer member may take it.
             match elector.watch(Instant::now()).await {
-                Ok(Some(holder)) => {
-                    see(&holder);
-                    free_since = None;
-                }
+                Ok(Some(_)) => free_since = None,
                 Ok(None) => {
-                    see("");
                     let since = *free_since.get_or_insert_with(tokio::time::Instant::now);
                     if !said_deferring {
                         tracing::info!(
@@ -206,16 +214,30 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         }
         // The gate (M2 4.1.2; `asked.rs`): a standby whose ask the broker
         // refused on its present connection, or that has asked nothing on
-        // it yet, watches the Lease and takes nothing -- but one that names
-        // this member already, by a take whose answer was lost, is looked
-        // at as its own.
+        // it yet, watches the Lease and takes nothing. One that names this
+        // member already, by a take whose answer was lost, is released
+        // where the member is refused -- no seat is held on a connection
+        // that refuses its change log -- and looked at as its own where
+        // nothing is asked yet.
         if let Some(why) = seen.and_then(Asked::not_taking) {
             let watched = elector.watch(Instant::now()).await;
             let mine = matches!(&watched, Ok(Some(holder)) if *holder == elector.settings().holder);
-            if !mine {
+            if mine && why == NotTaking::Refused {
+                tracing::warn!(
+                    component,
+                    "a standby: its lease names it, and the broker refuses this member on its \
+                     connection: giving the lease up"
+                );
+                // Given up as a member stepping down gives its own up, and
+                // stood by on again: it may take it once its ask is taken.
+                let until = tokio::time::Instant::now() + STEP_DOWN_RELEASE;
+                let release = elector.release_if_mine_by(now_ns(), until, RELEASE_TRIED_EVERY);
+                let _ = tokio::time::timeout_at(until, release).await;
+                elector.stand_by_again();
+            }
+            if !mine || why == NotTaking::Refused {
                 match watched {
                     Ok(Some(holder)) => {
-                        see(&holder);
                         if !said_waiting {
                             tracing::info!(
                                 component,
@@ -226,7 +248,6 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                         }
                     }
                     Ok(None) => {
-                        see("");
                         if why == NotTaking::Refused && !said_refused {
                             tracing::warn!(component, "a standby: {NOT_ASKING}");
                             said_refused = true;
@@ -255,7 +276,6 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 return true;
             }
             Ok(Standing::HeldBy(holder)) => {
-                see(&holder);
                 if !said_waiting {
                     tracing::info!(
                         component,

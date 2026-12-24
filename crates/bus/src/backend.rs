@@ -1112,6 +1112,18 @@ pub trait Backend: Send + Sync {
         Refusals::default()
     }
 
+    /// Give up the connection to the broker and make it again: at a
+    /// broker of several servers, maybe at another, which may take what
+    /// this one refuses (M2 4.1.2). Every subscription is sent again on
+    /// the connection made, and what [`Backend::refused`] counts begins
+    /// again with it. Returns once the connection is given up, not once
+    /// the next is made: [`Refusals::connection`] says when it is.
+    ///
+    /// Defaulted to nothing: a backend with no wire has no connection.
+    fn reconnect(&self) -> Settled<'_> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Leave what `what` names, from now on (step 3d, stage T's review,
     /// finding 3): each topic offered that it names is no longer offered
     /// here -- another member of its queue group is asked instead, and

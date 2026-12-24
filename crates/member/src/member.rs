@@ -9,8 +9,7 @@
 //! always has, and recovers by restart. With one (`<store>.standby` above 0)
 //! each member starts as a **standby**: it connects, verifies its schema,
 //! holds no lease, serves nothing, and follows its writer's change log --
-//! ready while the member now holding the Lease has never answered it, and
-//! once that holder has, only while its lag is under `<store>.readyLagMs`
+//! ready while it could take the Lease, its lag reported and not judged
 //! (`member/asked.rs`) -- until it takes the lease. Then it raises the epoch on its partitions (the store's
 //! `take_over`, which fences the old writer's next commit), records that it
 //! took over, and serves as the writer. A writer restarted comes back as the
@@ -49,6 +48,7 @@ use crate::lease::{Elector, KubeLeases, Leases, Settings, Standing};
 use crate::{now_ns, var};
 
 mod asked;
+mod kept;
 mod refused;
 mod standing;
 
@@ -1400,37 +1400,18 @@ impl Holding {
             });
             return;
         };
-        let down = Arc::new(down);
-        // And released where the broker refuses it (M2 4.1.2): a store's
-        // writer alone, whose standby's ask is its gate (`member/refused.rs`).
-        if let Some((by, domain)) = self
+        let refused_by = self
             .standing_by
             .as_ref()
-            .and_then(|by| Some((by, by.domain?)))
-        {
-            let downing = Arc::clone(&down);
-            tokio::spawn(refused::while_writing(
-                Asked::asking(&by.bus, domain),
-                Arc::clone(&elector),
-                (component, serving_on.clone()),
-                move |component, why| downing(component, why),
-            ));
-        }
-        let downing = Arc::clone(&down);
-        tokio::spawn(watch_the_epoch(
-            Arc::clone(&elector),
-            component,
-            serving_on.clone(),
+            .and_then(|by| Some((Arc::clone(&by.bus), by.domain?)));
+        kept::leased(
+            elector,
+            refused_by,
+            (component, serving_on),
             mine,
             epoch_now,
-            move |component, why| downing(component, why),
-        ));
-        tokio::spawn(renew_while_writing(
-            elector,
-            component,
-            serving_on,
-            move |component, why| down(component, why),
-        ));
+            down,
+        );
     }
 
     /// What a task of this writer's own steps down with, giving the lease
@@ -2306,10 +2287,10 @@ async fn follow(
     follow_as(bus, domain, bound, following, None).await
 }
 
-/// [`follow`], a standby's told the Lease's holder as it sees it, `seen`:
-/// ready while that holder has never answered it (M2 2.5;
-/// `member/asked.rs`). A reader, and a following told no holder, keep the
-/// lag's rule alone.
+/// [`follow`], a standby's telling its look at the Lease what became of
+/// each ask, by `seen`: ready while it could take the Lease (M2 2.5;
+/// `member/asked.rs`). A reader, and a following with none, keep the lag's
+/// rule alone.
 async fn follow_as(
     bus: Arc<Bus>,
     domain: &'static str,
@@ -2485,11 +2466,10 @@ async fn follow_as(
                 let ticked = Instant::now();
                 let before = seen.as_ref().map(|seen| seen.refusals());
                 let asked = ask_writer(&bus, domain).await;
-                let answered_now = asked.is_ok();
                 if let (Some(seen), Some(before)) = (&seen, before) {
-                    seen.asked(before, seen.refusals(), answered_now);
+                    seen.asked(before, seen.refusals(), asked::taken(&asked));
                 }
-                match asked {
+                match asked.map_err(|failed| failed.to_string()) {
                     Ok(epoch) => {
                         // The writer's epoch rose -- a takeover, or a new
                         // database timeline (contract v30, stage C): every
@@ -2654,10 +2634,7 @@ async fn follow_as(
                 said().set_lag_ms(lag);
                 let within = Duration::from_millis(lag) < bound;
                 crate::mark_ready(match &seen {
-                    Some(seen) => seen.ready(
-                        [answered_now, within, tail_is_held],
-                        following.is_some(),
-                    ),
+                    Some(seen) => seen.ready([within, tail_is_held], following.is_some()),
                     None => within,
                 });
                 // Held past the next tick by a read: the next a second from
@@ -3132,7 +3109,8 @@ fn held_on_purpose() -> bool {
 
 /// Ask the writer's change log, for its control partition from its head:
 /// cheap, and it is the interest that keeps the tail published.
-async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, String> {
+// INTERIM(v33): the ask is addressed to any owner, so with several writer groups a reader of one group may be answered by another group's writer and count that as its own writer's answer (the review of ebbdb1e5..13e80b34, F6); a standby's readiness no longer rests on it
+async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, meridian_bus::BusError> {
     let asked = meridian_changes::ReadChangesRequest {
         partition: meridian_changes::CONTROL.to_string(),
         after_sequence: i64::MAX as u64,
@@ -3146,11 +3124,13 @@ async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, String> {
             None,
             Some(ASK_EVERY),
         )
-        .await
-        .map_err(|failed| failed.to_string())?;
+        .await?;
     meridian_changes::ReadChangesReply::decode(body.as_slice())
         .map(|reply| reply.epoch)
-        .map_err(|failed| failed.to_string())
+        .map_err(|failed| meridian_bus::BusError::HandlerFailed {
+            topic: meridian_changes::read_changes_topic(domain),
+            detail: failed.to_string(),
+        })
 }
 
 /// What a follower last applied of a partition: the change's sequence, its
