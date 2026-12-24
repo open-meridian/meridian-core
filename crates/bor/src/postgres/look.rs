@@ -273,7 +273,7 @@ impl PostgresStore {
             },
         )?;
         if matches!(looked, Timeline::First | Timeline::Moved(_)) {
-            self.hold_short(&mut **conn, &by)?;
+            self.hold_short(conn, &by)?;
         }
         Ok(looked)
     }
@@ -333,7 +333,7 @@ impl PostgresStore {
         // With the identity it was made good on, and a token per item, as
         // the record answered them (M2 2.3, 4.6).
         self.fence.adopt_raised(by, token, identity);
-        self.hold_short(&mut **conn, by)?;
+        self.hold_short(conn, by)?;
         Ok(token.epoch)
     }
 

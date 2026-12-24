@@ -129,7 +129,11 @@ fn an_account_moved_back_since_its_move_was_settled_is_kept() {
             .map(|row| row.get(0))
             .collect()
     };
-    assert_eq!(named(), [moved.partition.clone()], "left there");
+    assert_eq!(
+        named(),
+        std::slice::from_ref(&moved.partition),
+        "left there"
+    );
     let (url, account, to) = (
         moved.urls[0].to_string(),
         moved.account.clone(),
