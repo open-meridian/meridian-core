@@ -129,6 +129,7 @@ impl PostgresStore {
             if row.moving_to.is_none() && whole {
                 self.not_open_under(held.as_ref(), partition, Some(row.token))?;
             }
+            tx.undo();
             Ok(())
         })
     }

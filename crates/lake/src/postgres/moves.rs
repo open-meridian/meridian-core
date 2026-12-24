@@ -765,6 +765,13 @@ impl PostgresStore {
         let epoch = group_epoch(&mut *to.conn()?, target)?;
         let read = switching.map(|switching| switching.read);
         to.point_moved_in(self, partition, closing, target, read)?;
+        // Its commit waits for the standby too: past the bound nothing is
+        // let go, the pointer named the source again as below.
+        if left(began).is_zero() {
+            drop(tx);
+            to.point_moved_in(self, partition, closing, from, read)?;
+            return Ok(Switched::TimedOut);
+        }
         let across = Some((target, &back));
         let let_go = match switching {
             Some(switching) => switching.let_go(self, &mut tx, partition, across),

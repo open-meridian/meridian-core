@@ -117,6 +117,8 @@ impl PostgresStore {
             // Read for longer than the lock is held, it is not held now.
             tx.batch_execute("").map_err(unavailable)?;
             then(&decided);
+            // Nothing written: its end waits for no standby.
+            tx.undo();
             Ok(decided)
         })
     }
@@ -171,12 +173,19 @@ impl PostgresStore {
                 Ok(Locked {
                     held: Some(held), ..
                 }) => held,
-                Ok(_) => return Ok(Ok(None)),
-                Err(NotMade::Record(words)) => return Ok(Err(words)),
+                Ok(_) => {
+                    tx.undo();
+                    return Ok(Ok(None));
+                }
+                Err(NotMade::Record(words)) => {
+                    tx.undo();
+                    return Ok(Err(words));
+                }
                 Err(NotMade::Store(failed)) => return Err(failed),
             };
             let the_moves = held.writer_group == Some(named);
             if held.token.generation >= generation || (!held.let_go && !the_moves) {
+                tx.undo();
                 return Ok(Ok(None));
             }
             tx.execute(

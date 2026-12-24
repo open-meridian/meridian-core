@@ -231,6 +231,8 @@ impl PostgresStore {
             if opened(by)? {
                 tx.execute("DELETE FROM lake_write_ahead WHERE stream = $1", &[&kept])
                     .map_err(unavailable)?;
+            } else {
+                tx.undo();
             }
             Ok(())
         })

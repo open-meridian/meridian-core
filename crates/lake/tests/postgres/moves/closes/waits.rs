@@ -4,6 +4,7 @@
 
 use super::taken_back::streamed;
 use super::*;
+use meridian_domain::v1::MoveAbortCause;
 
 /// Each change of a range's row or of the stream's places in `url` keeps,
 /// as it commits, what its commit waits for.
@@ -93,4 +94,98 @@ fn a_moves_commits_within_a_database_wait_for_the_standby() {
     seen(&url);
     of("lake-0-next").finish_or_undo();
     all_on(&url, &["open"]);
+}
+
+/// How the last transaction to lock `partition`'s row in `url` ended.
+fn last_look(url: &str, partition: &str) -> String {
+    session(url)
+        .query_one(
+            "SELECT pg_xact_status(xmax::text::xid8) FROM lake_partition WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap()
+        .get(0)
+}
+
+/// A look that writes nothing waits for no standby: it is rolled back, its
+/// lock on the row being enough to make a commit wait. The owed look at a
+/// range held, and a fence that finds nothing to fence.
+#[test]
+fn a_look_that_writes_nothing_is_rolled_back() {
+    let (a, record, partition) = streamed("lake-waits-look");
+    let (url, store) = (&a.urls[0], &a.zeros[0]);
+    let seat = mover_of(&record)().unwrap();
+    let read = meridian_changes::as_read::AsRead::new(
+        opener(&record),
+        item(&partition),
+        now(&record, &partition),
+        Seat {
+            store: "lake".into(),
+            writer_group: 0,
+            writer_groups: 2,
+        },
+        seat,
+    );
+    store
+        .fence_head(&partition, 0, 0, Some(&read))
+        .unwrap()
+        .unwrap();
+    assert_eq!(last_look(url, &partition), "aborted", "a fence");
+    super::taken_back::stopped_between(&partition, || {
+        super::taken_back::moved(&a, &record, &partition)
+    });
+    // Its rows gone at the target and the source written on since: held.
+    set_row(&a.urls[1], &partition, "head = 0");
+    set_row(url, &partition, "head = head + 1");
+    a.mover()
+        .through_record(opener(&record), taken_by(&record, "lake-0-next"))
+        .finish_or_undo();
+    assert_eq!(state(&a.urls[1], &partition), "let-go", "held");
+    assert_eq!(last_look(&a.urls[1], &partition), "aborted", "an owed look");
+}
+
+/// The switch's bound asked again once the target's pointer is committed,
+/// which waits for the standby too: past it, nothing is let go, and the
+/// pointer names the source again.
+#[test]
+fn a_switch_past_its_bound_at_the_pointer_lets_nothing_go() {
+    let (a, record, partition) = streamed("lake-waits-bound");
+    let slow = std::time::Duration::from_millis(1_200);
+    points::arm(
+        "lake.copy.read",
+        &partition,
+        Arc::new(move |_: &str| {
+            std::thread::sleep(slow);
+            Ok(())
+        }),
+    );
+    super::deposed::once_at("lake.look.point", &partition, move || {
+        std::thread::sleep(slow)
+    });
+    let settings = Settings {
+        switch: std::time::Duration::from_secs(2),
+        ..Default::default()
+    };
+    let groups = a.zeros[0].groups();
+    let mover = Mover::new(a.zeros.clone(), groups, settings, Arc::new(SystemClock))
+        .through_record(opener(&record), mover_of(&record));
+    assert!(mover.begin(&partition));
+    let ran = mover.run(&partition, 1, &Asked::default());
+    points::disarm("lake.copy.read", &partition);
+    let Ok(Ended::Aborted(aborted, _)) = &ran else {
+        panic!("let go past its bound: {ran:?}");
+    };
+    assert_eq!(aborted.cause, MoveAbortCause::Timeout as i32);
+    assert_eq!(state(&a.urls[0], &partition), "open");
+    let pointer = range_row(&a.urls[1], &partition);
+    assert_eq!((pointer.0, pointer.3.as_str()), (0, "let-go"));
+}
+
+fn state(url: &str, partition: &str) -> String {
+    range_row(url, partition).3
+}
+
+fn set_row(url: &str, partition: &str, what: &str) {
+    let set = format!("UPDATE lake_partition SET {what} WHERE dataset = $1");
+    assert_eq!(session(url).execute(&set, &[&partition]).unwrap(), 1);
 }
