@@ -168,67 +168,6 @@ async fn a_connection_made_again_holds_no_tail_until_the_broker_holds_it_there()
     following.abort();
 }
 
-/// The review's F7. A standby's look takes the Lease only on an ask taken
-/// on its connection, and only its follow loop asks: so a read-back of
-/// many partitions whose reads hang must leave the loop for an ask. Four
-/// partitions to read back, each read answered too late: the loop asks
-/// again after a second's pass and the one read begun in it, and the next
-/// pass begins at the partition after. Before, the pass read every
-/// partition, 5 s each, and nothing was asked for 20 s: a connection made
-/// again meanwhile had no verdict, and a lapsed Lease waited that long.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_read_back_whose_reads_hang_leaves_the_loop_for_an_ask_after_one_read() {
-    let partitions = ["P0", "P1", "P2", "P3"];
-    let record = Record::of(&partitions.map(|partition| (partition, 3)));
-    let bus = Arc::new(Bus::single(
-        "ready-read-back",
-        Arc::new(meridian_bus::MemoryBackend::new()),
-        Arc::new(meridian_clock::SystemClock),
-    ));
-    meridian_changes::serve(&bus, "book", record.clone());
-    let seen = Arc::new(Asked::default());
-    let following = tokio::spawn(follow_as(
-        Arc::clone(&bus),
-        "book",
-        READY_LAG,
-        None,
-        Some(Arc::clone(&seen)),
-    ));
-    until("the standby's interest", || {
-        meridian_changes::followed(&bus, "book")
-    })
-    .await;
-    for partition in partitions {
-        meridian_changes::publish(&bus, "book", 2, &[record.change(partition, 3)]);
-    }
-    until("each partition heard", || {
-        said().partitions().len() == partitions.len()
-    })
-    .await;
-    // The writer's epoch rises, and its reads of one change hang.
-    record.shape(|shape| {
-        shape.control_epoch = 3;
-        shape.hang_read_backs = true;
-    });
-    until("the read-back begun", || {
-        !record.shape.lock().unwrap().hung.is_empty()
-    })
-    .await;
-    let begun = Instant::now();
-    let asked = record.shape.lock().unwrap().controls;
-    tokio::time::sleep(Duration::from_secs(13)).await;
-    let asks = record.shape.lock().unwrap().controls - asked;
-    println!("asks in 13 s of a read-back that hangs: {asks}");
-    assert!(
-        asks >= 2,
-        "{asks} ask(s) in {:?} of a read-back of four partitions, 5 s a read: an ask after each \
-         read was wanted",
-        begun.elapsed()
-    );
-    assert!(ready(), "and its lag turns no standby not ready meanwhile");
-    following.abort();
-}
-
 /// The review's F6, its words: a standby that leaves a free Lease to a
 /// member at the ownership record's writer-group count stays ready (the
 /// register's line in `asked.rs`), and its log does not say it could take

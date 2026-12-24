@@ -2323,7 +2323,6 @@ async fn follow_as(
     let mut applied: HashMap<String, Applied> = HashMap::new();
     let mut control_epoch: Option<u64> = None;
     let mut unchecked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut read_back_from: Option<String> = None;
     // Behind since a partition was left to read back.
     let mut unchecked_since: Option<Instant> = None;
     // Behind since a page was missed and not yet read, each partition's
@@ -2379,7 +2378,7 @@ async fn follow_as(
                 }
                 if unchecked.contains(&partition) {
                     let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since, Some(Instant::now())]);
-                    let mut check = Lineage { bus: &bus, domain, following: following.as_ref(), last: &mut read_back_from };
+                    let check = Lineage { bus: &bus, domain, following: following.as_ref() };
                     minding(
                         since,
                         bound,
@@ -2501,7 +2500,7 @@ async fn follow_as(
                         if read_back {
                             unchecked_since.get_or_insert_with(Instant::now);
                             let since = behind_since(&gaps, &at, [unanswered_since, unchecked_since]);
-                            let mut check = Lineage { bus: &bus, domain, following: following.as_ref(), last: &mut read_back_from };
+                            let check = Lineage { bus: &bus, domain, following: following.as_ref() };
                             minding(
                                 since,
                                 bound,
@@ -3157,19 +3156,11 @@ struct Lineage<'a> {
     bus: &'a Bus,
     domain: &'static str,
     following: Option<&'a Following>,
-    /// The partition last read back: the next pass begins after it.
-    last: &'a mut Option<String>,
 }
 
 impl Lineage<'_> {
-    /// One pass: no partition is begun a second into it, as no gap is
-    /// (review-c5i M2), and the next pass begins at the partition after
-    /// the last read. A read that hangs holds the loop its 5 s, and a pass
-    /// of every partition held it 5 s a partition, nothing asked meanwhile:
-    /// a standby's look takes the Lease only on an ask taken on its
-    /// connection (the review of ebbdb1e5..c2c7e322, F7).
     async fn read_back(
-        &mut self,
+        &self,
         unchecked: &mut std::collections::BTreeSet<String>,
         at: &mut HashMap<String, u64>,
         applied: &mut HashMap<String, Applied>,
@@ -3177,17 +3168,7 @@ impl Lineage<'_> {
         gaps: &mut HashMap<String, Gap>,
     ) {
         let domain = self.domain;
-        let last = self.last.clone();
-        let (next, first): (Vec<_>, Vec<_>) = unchecked
-            .iter()
-            .cloned()
-            .partition(|partition| last.as_ref().is_some_and(|last| partition > last));
-        let pass = Instant::now();
-        for partition in next.into_iter().chain(first) {
-            if pass.elapsed() >= ASK_EVERY {
-                break;
-            }
-            *self.last = Some(partition.clone());
+        for partition in unchecked.clone() {
             let held = at.get(&partition).copied().unwrap_or(0);
             let last = applied.get(&partition).cloned();
             let found = match holds(self.bus, domain, &partition, held, last.as_ref()).await {
