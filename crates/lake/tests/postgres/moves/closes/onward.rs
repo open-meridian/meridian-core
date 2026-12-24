@@ -235,11 +235,11 @@ async fn two_ranges_opened_in_either_order_have_each_write_once() {
             assert_eq!(place(&a.urls[1], 1), Some([1, 5][first_opened]));
             let by = take_items_of(&record, 1, "lake-1");
             a.ones[1].take_over(&by).expect("its take raised");
-            delivered(&a.ones[1], &a.urls[1], &of);
+            delivered(&a.ones[1], &a.urls[1], of);
             sweep(&a, &record);
             assert_eq!(state_of(&a.urls[1], later), "open");
             assert!(place(&a.urls[1], 1) <= Some([5, 1][first_opened]));
-            delivered(&a.ones[1], &a.urls[1], &of);
+            delivered(&a.ones[1], &a.urls[1], of);
             assert_eq!(place(&a.urls[1], 1), Some(9), "taken to the last");
             for (range, writes) in [(&even, [2, 4, 6, 8]), (&odd, [3, 5, 7, 9])] {
                 let keys: Vec<String> = session(&a.urls[1])
