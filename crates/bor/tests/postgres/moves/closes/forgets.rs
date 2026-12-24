@@ -14,15 +14,6 @@ pub(super) fn both_by(moved: &MovedAcross, holder: &str) -> [Mover; 2] {
     })
 }
 
-fn mover_by(moved: &MovedAcross, holder: &str) -> Mover {
-    mover_over(
-        moved.stores.clone(),
-        moved.stores[0].groups(),
-        &moved.record,
-        taken_by(&moved.record, holder),
-    )
-}
-
 /// A partition moved and opened in database 1, and moved back to database
 /// 0, open there, while the first sweep is still letting its accounts go
 /// from database 0. Before, the sweep went on and took them from the open

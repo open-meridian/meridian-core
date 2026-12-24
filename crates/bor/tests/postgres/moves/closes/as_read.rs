@@ -5,16 +5,8 @@
 
 use super::*;
 use meridian_changes::moves::points;
+use std::sync::Mutex;
 use std::time::Duration;
-
-fn mover_by(moved: &MovedAcross, holder: &str) -> Mover {
-    mover_over(
-        moved.stores.clone(),
-        moved.stores[0].groups(),
-        &moved.record,
-        taken_by(&moved.record, holder),
-    )
-}
 
 /// `then` run once, where an act on `partition` first reaches `point`.
 fn once_at(point: &'static str, partition: &str, then: impl Fn(&str) + Send + Sync + 'static) {
@@ -194,27 +186,50 @@ fn an_account_moved_to_another_partition_is_not_let_go_with_its_old_one() {
     assert_eq!(held, [other], "let go with a partition it has left");
 }
 
-/// A sweep read that a partition is open elsewhere, and a move back copied
-/// it here before the sweep marked its accounts let go. Before, the fresh
-/// copy was marked and its accounts deleted.
+/// A sweep read that a partition is open elsewhere, and a move back then
+/// copied it here and has not let its source go yet: open there still, at
+/// the close and the token the sweep read, so the record's row alone says
+/// that the copy here is a fresh one. Not marked, and its accounts kept.
 #[test]
 fn a_fresh_copy_is_not_marked_let_go_on_what_was_read_before_it() {
     let moved = moved_across("bor_rule_mark", 2);
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
     let [sweeping, back] = super::forgets::both_by(&moved, "bor-0-sweeps");
-    let record = moved.record.to_string();
+    let (copied, is_copied) = std::sync::mpsc::channel();
+    let (go_on, goes_on) = std::sync::mpsc::channel::<()>();
+    let goes_on = Mutex::new(goes_on);
+    once_at("book.switch.copied", &moved.partition, move |_| {
+        copied.send(()).unwrap();
+        let _ = goes_on
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+    });
+    let (is_copied, back) = (Mutex::new(is_copied), Mutex::new(Some(back)));
+    let moving = Arc::new(Mutex::new(None));
+    let kept = Arc::clone(&moving);
     once_at("book.forget.listed", &moved.partition, move |partition| {
-        stopped(&back, &record, partition, 0);
+        let (back, partition) = (back.lock().unwrap().take().unwrap(), partition.to_string());
+        *kept.lock().unwrap() = Some(std::thread::spawn(move || {
+            format!("{:?}", back.run(&partition, 0, &Asked::default()))
+        }));
+        let copied = is_copied.lock().unwrap();
+        copied
+            .recv_timeout(Duration::from_secs(10))
+            .expect("copied");
     });
     let gone = sweeping.let_go_copies(&moved.partition);
+    let source = head(&moved.urls[1], &moved.partition).3;
+    let copy = moved.stores[0].tip(&moved.partition).unwrap().unwrap();
+    let accounts = moved.accounts(0);
+    go_on.send(()).unwrap();
+    let ran = moving.lock().unwrap().take().expect("moved back").join();
     points::disarm("book.forget.listed", &moved.partition);
-    let copy = moved.stores[0].heads_held().unwrap();
-    assert!(
-        !copy[&moved.partition].accounts_let_go,
-        "a fresh copy marked: {gone:?}"
-    );
-    assert!(moved.accounts(0).contains(&moved.account), "{gone:?}");
+    points::disarm("book.switch.copied", &moved.partition);
+    assert_eq!(source, "open", "the move back: {ran:?}");
+    assert!(copy.let_go && copy.whole, "a fresh copy marked: {gone:?}");
+    assert!(accounts.contains(&moved.account), "{gone:?}");
 }
 
 /// Accounts let go one by one while a move back copies them in. Before,

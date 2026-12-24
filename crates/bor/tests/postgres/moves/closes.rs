@@ -15,6 +15,8 @@ mod elsewhere;
 mod forgets;
 #[path = "closes/holds.rs"]
 mod holds;
+#[path = "closes/looks.rs"]
+mod looks;
 #[path = "closes/lower.rs"]
 mod lower;
 #[path = "closes/mark.rs"]
@@ -332,7 +334,8 @@ pub(super) struct MovedAcross {
     closed: u64,
 }
 
-pub(super) fn moved_across(tag: &str, databases: usize) -> MovedAcross {
+/// The same partition before that move.
+fn written_in_the_first(tag: &str, databases: usize) -> MovedAcross {
     let (urls, stores, record) = seated_databases(tag, databases);
     for store in &stores {
         store.link_databases(&stores);
@@ -342,14 +345,6 @@ pub(super) fn moved_across(tag: &str, databases: usize) -> MovedAcross {
     for _ in 0..2 {
         super::super::seats::act_once(stores[0].as_ref(), &account).expect("written");
     }
-    let mover = mover_over(
-        stores.clone(),
-        stores[0].groups(),
-        &record,
-        mover_of(&record),
-    );
-    let ran = mover.run(&partition, 1, &Asked::default());
-    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
     let closed = stores[0].tip(&partition).unwrap().expect("a head").head;
     MovedAcross {
         urls,
@@ -359,6 +354,29 @@ pub(super) fn moved_across(tag: &str, databases: usize) -> MovedAcross {
         account,
         closed,
     }
+}
+
+pub(super) fn moved_across(tag: &str, databases: usize) -> MovedAcross {
+    let moved = written_in_the_first(tag, databases);
+    let mover = mover_over(
+        moved.stores.clone(),
+        moved.stores[0].groups(),
+        &moved.record,
+        mover_of(&moved.record),
+    );
+    let ran = mover.run(&moved.partition, 1, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    moved
+}
+
+/// A mover over the databases of `moved`, group 0's seat taken by `holder`.
+fn mover_by(moved: &MovedAcross, holder: &str) -> Mover {
+    mover_over(
+        moved.stores.clone(),
+        moved.stores[0].groups(),
+        &moved.record,
+        taken_by(&moved.record, holder),
+    )
 }
 
 impl MovedAcross {
@@ -413,6 +431,25 @@ impl MovedAcross {
                 "UPDATE book_partition_head SET sequence = 0, last_digest = NULL, state = 'open'
                   WHERE partition = $1",
                 &[&self.partition],
+            )
+            .unwrap();
+    }
+
+    /// Database `d` holds its entries and a head let go at its close too.
+    fn also_let_go_in(&self, d: usize) {
+        self.stores[d]
+            .copy_partition_from(&self.stores[0], &self.partition, 0)
+            .unwrap();
+        let source = self.stores[0].tip(&self.partition).unwrap().expect("one");
+        losing(&self.urls[d])
+            .execute(
+                "INSERT INTO book_partition_head (partition, sequence, epoch, origin, writer_group,
+                                                  state, last_digest)
+                 VALUES ($1, $2, 0, 'a test', 1, 'let-go', $3)
+                 ON CONFLICT (partition) DO UPDATE SET sequence = EXCLUDED.sequence,
+                    state = EXCLUDED.state, last_digest = EXCLUDED.last_digest,
+                    writer_group = EXCLUDED.writer_group",
+                &[&self.partition, &(self.closed as i64), &source.head_digest],
             )
             .unwrap();
     }
@@ -512,25 +549,7 @@ fn a_copy_is_made_again_from_a_source_whose_let_go_was_lost_too() {
 #[test]
 fn a_copy_with_two_databases_at_its_close_is_not_made_again_and_both_are_named() {
     let moved = moved_across("bor_close_two_sources", 3);
-    moved.stores[2]
-        .copy_partition_from(&moved.stores[0], &moved.partition, 0)
-        .unwrap();
-    let source = moved.stores[0].tip(&moved.partition).unwrap().expect("one");
-    losing(&moved.urls[2])
-        .execute(
-            "INSERT INTO book_partition_head (partition, sequence, epoch, origin, writer_group,
-                                              state, last_digest)
-             VALUES ($1, $2, 0, 'a test', 1, 'let-go', $3)
-             ON CONFLICT (partition) DO UPDATE SET sequence = EXCLUDED.sequence,
-                state = EXCLUDED.state, last_digest = EXCLUDED.last_digest,
-                writer_group = EXCLUDED.writer_group",
-            &[
-                &moved.partition,
-                &(moved.closed as i64),
-                &source.head_digest,
-            ],
-        )
-        .unwrap();
+    moved.also_let_go_in(2);
     moved.accounts_lost();
     moved.sweep("bor-0-next");
     assert!(moved.accounts(1).is_empty(), "copied from one of two");
