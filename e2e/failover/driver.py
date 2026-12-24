@@ -755,7 +755,9 @@ async def drive_desk(plugin):
 #   three runs); no bound is changed;
 # - `noisy`: FLOOD_NOISY readers at once, each asking for one page as fast
 #   as it is answered -- past this plugin's share at its sidecar, refused
-#   REFUSAL_REASON_RATE_LIMITED.
+#   REFUSAL_REASON_RATE_LIMITED;
+# - `pulse`: one price recorded into its dataset every half second, each
+#   acknowledged kept in /tmp/acked as `pulse` (second_database.py).
 #
 # Every five seconds it says what it heard, as `FLOOD <mode> answered=N
 # overloaded=N rate_limited=N other=N retry_after_min=S other_<why>=N...`,
@@ -979,11 +981,40 @@ async def drive_flood(plugin):
                  f"ms={ms} why={why or '-'}")
             await asyncio.sleep(0.5)
 
+    async def pulse():
+        """A price recorded into its own dataset every half second, each
+        acknowledged one kept as `pulse`: what the second database's class
+        reads the lake's other database going on from."""
+        started = time.time_ns() // 1_000_000
+        n = 0
+        while flood_mode() == "pulse" and not stopped():
+            n += 1
+            key, at = f"pulse-{started}-{n}", time.time_ns()
+            price = ops.Price(
+                meta=ops.ObservationMeta(
+                    row_key=key, subjects=[ops.SubjectRef(entity_id=INSTRUMENT)],
+                    source=ops.Source(dataset=dataset), valid_from_ns=at,
+                    source_times=[ops.SourceTime(kind=ops.SourceTimeKind.Value("SOURCE_TIME_KIND_PUBLISHED"),
+                                                 at_ns=at)],
+                    raw=plugin.raw_record(f"flood/{key}")),
+                kind=ops.PriceKind.PRICE_KIND_LAST,
+                price=ops.Money(amount=decimal(f"{100 + n % 50}.25"), instrument_id=USD),
+                basis=ops.PriceBasis.PRICE_BASIS_PER_UNIT)
+            try:
+                done = await bounded(stub.RecordPrices(ops.RecordPricesParams(prices=[price])))
+                if done.recorded + done.restated + done.unchanged == 1:
+                    acked("pulse", key)
+            except (asyncio.TimeoutError, grpc.aio.AioRpcError) as failed:
+                say(f"driver: flood: price {key} not acknowledged ({words(failed)})")
+            await asyncio.sleep(0.5)
+
     streak = [0]
     while not stopped():
         mode = flood_mode()
         if mode == "unkept":
             await unkept()
+        elif mode == "pulse":
+            await pulse()
         elif mode == "calm":
             streak[0] = 0
             await calm()

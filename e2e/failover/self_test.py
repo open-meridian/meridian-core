@@ -1421,6 +1421,12 @@ from self_test_moves import (  # noqa: E402,F401
     TheRebalanceClassMovesTheDriversDatasetWhole,
 )
 
+# Each store's second database lost, one planted fault for each assertion.
+from self_test_second_database import (  # noqa: E402,F401
+    TheClassAsksForItsArrangement,
+    TheSecondDatabaseIsHeldToEachOfTheTen,
+)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, buffer=True)
