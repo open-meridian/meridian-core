@@ -17,6 +17,9 @@
 //! of another, and a standby as `asks` is its standby. The Leases are the
 //! fake ones: no Kubernetes is in it.
 //!
+//! The last test loses its connection altogether, at the one-server broker
+//! through a relay it stops.
+//!
 //! Run by `make test-broker`, which starts the cluster. Which server the
 //! client library picks when a connection is made again is its own choice
 //! among the three, so each test that needs one outcome makes members
@@ -24,7 +27,7 @@
 
 use meridian_bus::NatsBackend;
 
-use super::super::asked::NotTaking;
+use super::super::asked::{NotTaking, NOT_READY_NO_CONNECTION, READY};
 use super::super::refused::{while_writing, REFUSED_BY_THE_BROKER};
 use super::super::standing::stand_by_seeing;
 use super::*;
@@ -328,16 +331,24 @@ struct Standby {
 }
 
 async fn a_standby_as_asks(api: &Unreliable, named: &str, duration: Duration) -> Standby {
-    let (backend, bus) = at_the_cluster("asks").await;
-    let seen = Arc::new(Asked::asking(&bus, "asks"));
+    let on = at_the_cluster("asks").await;
+    a_standby_of("asks", on, a_member(api, named, duration))
+}
+
+/// A standby of `domain`'s writer on the bus `on`, looking as `elector`.
+fn a_standby_of(
+    domain: &'static str,
+    (backend, bus): (Arc<NatsBackend>, Arc<Bus>),
+    mut elector: Elector<Unreliable>,
+) -> Standby {
+    let seen = Arc::new(Asked::asking(&bus, domain));
     let following = tokio::spawn(follow_as(
         Arc::clone(&bus),
-        "asks",
+        domain,
         Duration::from_secs(5),
         None,
         Some(Arc::clone(&seen)),
     ));
-    let mut elector = a_member(api, named, duration);
     let gate = Arc::clone(&seen);
     let looking = tokio::spawn(async move {
         let (_never, mut told) = tokio::sync::watch::channel(false);
@@ -548,4 +559,277 @@ async fn a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is
     );
     standby.following.abort();
     standby.looking.abort();
+}
+
+/// What a [`Relay`] does with a connection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Carries {
+    /// It closes every one it carries and each one made to it, as a server
+    /// that is gone does.
+    Nothing,
+    /// It lets a connection be made -- the client's first words, up to and
+    /// with the `PING` the server answers -- and holds back everything the
+    /// client says after: a server that cannot be asked yet.
+    TheConnectionAlone,
+    /// It carries both ways.
+    All,
+}
+
+/// A TCP relay to one server of the broker.
+struct Relay {
+    at: std::net::SocketAddr,
+    carries: tokio::sync::watch::Sender<Carries>,
+}
+
+impl Relay {
+    async fn to(server: String) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let (carries, carrying) = tokio::sync::watch::channel(Carries::All);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let mut carrying = carrying.clone();
+                if *carrying.borrow() == Carries::Nothing {
+                    continue;
+                }
+                let Ok(broker) = tokio::net::TcpStream::connect(&server).await else {
+                    continue;
+                };
+                let said = Self::said(client, broker, carrying.clone());
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = said => {}
+                        _ = carrying.wait_for(|carries| *carries == Carries::Nothing) => {}
+                    }
+                });
+            }
+        });
+        Self { at, carries }
+    }
+
+    /// One connection, until either end closes it.
+    async fn said(
+        client: tokio::net::TcpStream,
+        broker: tokio::net::TcpStream,
+        mut carrying: tokio::sync::watch::Receiver<Carries>,
+    ) -> std::io::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (from_client, mut to_client) = client.into_split();
+        let (mut from_broker, mut to_broker) = broker.into_split();
+        let asks = async {
+            let mut from_client = tokio::io::BufReader::new(from_client);
+            let mut line = Vec::new();
+            while line != b"PING\r\n" {
+                line.clear();
+                if from_client.read_until(b'\n', &mut line).await? == 0 {
+                    return Ok(());
+                }
+                to_broker.write_all(&line).await?;
+            }
+            if carrying.wait_for(|c| *c == Carries::All).await.is_err() {
+                return Ok(());
+            }
+            tokio::io::copy(&mut from_client, &mut to_broker)
+                .await
+                .map(drop)
+        };
+        tokio::select! {
+            ended = asks => ended,
+            ended = tokio::io::copy(&mut from_broker, &mut to_client) => ended.map(drop),
+        }
+    }
+}
+
+/// The connection itself lost, with nothing refused (the decisions log,
+/// 2026-12-23, "PR 254's last points", 1), judged by what the member shows:
+/// ready or not, its Lease taken or not, and its log.
+///
+/// A standby ready beside its writer, its one way to the broker stopped:
+/// the bus says the connection is lost ([`meridian_bus::Refusals::lost`])
+/// and nothing refused, the process is not ready, its log says why, and the
+/// Lease, given up by its writer meanwhile, is not taken at any of its next
+/// looks. Then a connection is made and nothing it says there arrives: a
+/// connection is not an ask taken nor the tail held, so it is not ready and
+/// takes nothing still. Then the broker hears it: it takes the Lease, once,
+/// and is ready, saying so on that later connection.
+///
+/// At the one-server broker, which advertises no other server: at the
+/// cluster the client library would make its connection at one of the
+/// servers its first told it of, past the relay. Readiness is the
+/// process's own, so this runs in a process of its own, as nextest runs it;
+/// its runtime's threads log to this test alone.
+#[test]
+#[ignore = "needs the test broker: make test-broker runs it"]
+fn a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked() {
+    let log = Warned::default();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish(),
+    );
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .on_thread_start(move || std::mem::forget(tracing::dispatcher::set_default(&dispatch)))
+        .build()
+        .unwrap();
+    runtime.block_on(loses_its_connection(log));
+}
+
+async fn loses_its_connection(log: Warned) {
+    let url = std::env::var("MERIDIAN_TEST_BROKER_URL")
+        .expect("MERIDIAN_TEST_BROKER_URL is not set: run this with `make test-broker`");
+    let (login, server) = url.rsplit_once('@').expect("the test URL names its user");
+    let relay = Relay::to(server.trim_end_matches('/').to_string()).await;
+    let backend = Arc::new(
+        NatsBackend::connect(&format!("{login}@{}", relay.at))
+            .await
+            .expect("the relay carries the broker"),
+    );
+    let bus = Arc::new(Bus::single(
+        "cut",
+        Arc::clone(&backend) as Arc<dyn meridian_bus::Backend>,
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    let topic = meridian_changes::read_changes_topic("cut");
+    let at_the_bus = || bus.refused(&topic);
+    // Its readiness by its log: the last line that says it, and how many
+    // said ready.
+    let last_word = || {
+        let said = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        let word = |line: &&str| line.contains(READY) || line.contains("a standby: not ready");
+        said.lines().rfind(word).unwrap_or_default().to_string()
+    };
+    let free = Some(String::new());
+
+    // Its Lease is its writer's, renewed by nobody here and a minute from
+    // its lapse: freed below, by the writer's own release.
+    let (api, minute) = (Unreliable::default(), Duration::from_secs(60));
+    let mut writer = a_member(&api, "cut-a_1", minute);
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let taken = transitions(&api);
+    let standby = a_standby_of(
+        "cut",
+        (backend, Arc::clone(&bus)),
+        a_member(&api, "cut-b_1", minute),
+    );
+    assert!(
+        happens(10 * SECOND, || ready() && last_word().contains(READY)).await,
+        "beside its writer, its connection there, it is not ready: {:?}, {:?}",
+        last_word(),
+        at_the_bus()
+    );
+    let (first, said_ready) = (at_the_bus().connection, log.count(READY));
+
+    // The way to the broker stopped.
+    relay.carries.send_replace(Carries::Nothing);
+    let stopped = tokio::time::Instant::now();
+    assert!(
+        happens(5 * SECOND, || at_the_bus().lost).await,
+        "its connection dropped, and the bus does not say it is lost: {:?}",
+        at_the_bus()
+    );
+    let lost = stopped.elapsed();
+    assert!(
+        happens(5 * SECOND, || !ready()).await,
+        "with no connection to the broker the process is still ready: {:?}, {:?}",
+        last_word(),
+        at_the_bus()
+    );
+    let unready = stopped.elapsed();
+    assert!(
+        last_word().contains(NOT_READY_NO_CONNECTION),
+        "not ready, and its log does not say that it has no connection: {:?}",
+        last_word()
+    );
+    writer.release(now_ns()).await;
+    assert_eq!(holder(&api), free, "the Lease is free");
+    // Six of its looks at the free Lease, a second apart.
+    let until = tokio::time::Instant::now() + 6 * SECOND;
+    while tokio::time::Instant::now() < until {
+        assert_eq!(
+            holder(&api),
+            free,
+            "with no connection to the broker it took the free Lease"
+        );
+        let now = at_the_bus();
+        assert_eq!(
+            (now.lost, now.publishes, now.subscriptions, now.connection),
+            (true, 0, 0, first),
+            "lost, with nothing refused, and no connection made since: {now:?}"
+        );
+        assert!(!ready(), "with no connection to the broker, ready again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A connection made, and nothing said on it heard. The client library
+    // waits up to 4 s between its tries.
+    relay.carries.send_replace(Carries::TheConnectionAlone);
+    assert!(
+        happens(10 * SECOND, || at_the_bus().connection > first).await,
+        "no connection was made again within 10 s: {:?}",
+        at_the_bus()
+    );
+    let until = tokio::time::Instant::now() + 5 * SECOND;
+    while tokio::time::Instant::now() < until {
+        assert_eq!(
+            holder(&api),
+            free,
+            "it took the free Lease on a connection nothing it asked was heard on"
+        );
+        assert!(
+            !ready() && log.count(READY) == said_ready,
+            "ready on a connection nothing it asked was heard on: {:?}, {:?}",
+            last_word(),
+            at_the_bus()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // And heard. The heartbeat may be making a connection again: up to 4 s,
+    // then the ask, the tail's settling and the look, a second or so each.
+    relay.carries.send_replace(Carries::All);
+    let heard = tokio::time::Instant::now();
+    assert!(
+        happens(20 * SECOND, || holder(&api) != free).await,
+        "the broker hears it again, and it never took the free Lease: {:?}, {:?}",
+        last_word(),
+        at_the_bus()
+    );
+    let took = heard.elapsed();
+    assert_eq!(
+        (holder(&api), transitions(&api)),
+        (Some("cut-b_1".into()), taken + 1),
+        "one take, its own"
+    );
+    assert!(
+        happens(5 * SECOND, || ready() && last_word().contains(READY)).await,
+        "back, heard and holding the Lease, it is not ready: {:?}, {:?}",
+        last_word(),
+        at_the_bus()
+    );
+    let now = at_the_bus();
+    assert!(
+        now.connection > first && last_word().contains(&format!("connection={}", now.connection)),
+        "ready, and not said on the connection it has, made after connection {first}: {:?}, {now:?}",
+        last_word()
+    );
+    assert!(
+        standby.looking.await.expect("its look"),
+        "it holds the lease"
+    );
+    println!(
+        "its connection said lost {lost:?} after it dropped, the process not ready {unready:?} \
+         after; the free Lease taken {took:?} after the broker heard it again, on connection {}",
+        now.connection
+    );
+    standby.following.abort();
 }
