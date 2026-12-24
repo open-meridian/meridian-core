@@ -25,7 +25,8 @@ create:
   a shell history or a backup on its way in.
 - **The database is the wizard's.** A fresh install serves a set-up wizard, and
   what you tell it there is written into the cluster by a Job that gives its
-  rights up afterwards. It tests both database roles before it writes anything
+  rights up afterwards; a later rollback, or an upgrade that fails part-way, can
+  leave them bound until the next upgrade or rollback. It tests both database roles before it writes anything
   and names the statement that fixes what it finds.
 
 The wizard asks about the database once, for the whole deployment, and takes

@@ -9,7 +9,8 @@
   configuration is applied it deletes its own RoleBinding and exits. A
   deployment that is already configured starts it, finds its work done, gives
   the rights up and exits, so installing the same release twice leaves nothing
-  holding them.
+  holding them. A rollback or a failed upgrade can leave them bound: the
+  binding's comment below says when.
 */}}
 {{- $full := include "meridian-runtime.fullname" . }}
 {{- $name := printf "%s-first-run" $full }}
@@ -95,8 +96,14 @@ rules:
 # delete that name whatever its revision, and a rollback to such a chart
 # leaves them refused, its hook running at no rollback, until the next
 # upgrade binds their account again: they finish then, and would take this
-# release's grant with them (CI run 51541545223). After a rollback to such a
-# chart, a grant whose Job had not finished stands until the next upgrade.
+# release's grant with them (CI run 51541545223).
+#
+# Three cases leave a grant no Job gives up, of any of the three Jobs with
+# one. Each stands until the next upgrade or rollback replaces it for a Job
+# that runs:
+# INTERIM(v33): a rollback to a chart of before this one leaves the grant of a Job that had not finished, until the next upgrade
+# INTERIM(v33): a rollback to a revision whose Job is there and done binds a grant that Job does not run again to give up, until the next upgrade or rollback
+# INTERIM(v33): an upgrade that fails after its hooks and before its Jobs are made leaves the grant it bound, until the next upgrade or rollback
 #
 # Argo CD renders the chart as revision 1 each time, so there every grant and
 # every Job carries 1, and a Job deletes whichever grant is there, as before.
