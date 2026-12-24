@@ -12,8 +12,10 @@ use std::sync::{Arc, Mutex};
 /// Postgres's port where a URL names none.
 const PORT: u16 = 5432;
 
-/// The tag Postgres answers a commit with, as its message holds it.
-const COMMITTED: &[u8] = b"COMMIT\0";
+/// The kind of the message a statement's answer ends with, without which its
+/// driver holds no answer; what it says is whether a transaction is open.
+const READY: u8 = b'Z';
+const NONE_OPEN: u8 = b'I';
 
 /// The way to a test's database.
 pub struct Way {
@@ -95,9 +97,13 @@ fn carry(client: TcpStream, server: TcpStream, lose: Arc<Mutex<Option<Lose>>>) {
     });
     let (mut answers, mut back) = (server, client);
     std::thread::spawn(move || {
+        let mut open = false;
         while let Ok(message) = next(&mut answers) {
-            if message[0] == b'C' && message[5..] == *COMMITTED && loses(&lose) {
-                break;
+            if message[0] == READY {
+                let was = std::mem::replace(&mut open, message[5] != NONE_OPEN);
+                if was && !open && loses(&lose) {
+                    break;
+                }
             }
             if back.write_all(&message).is_err() {
                 break;
@@ -119,7 +125,7 @@ fn next(from: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(message)
 }
 
-/// Whether the commit just made is the one whose answer is lost, once.
+/// Whether the transaction just ended is the one whose answer is lost, once.
 fn loses(lose: &Mutex<Option<Lose>>) -> bool {
     let mut held = lose.lock().unwrap_or_else(|held| held.into_inner());
     let found = held.as_ref().is_some_and(|lose| {
