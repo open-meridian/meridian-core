@@ -605,6 +605,50 @@ async fn standbys_the_broker_refuses_take_no_free_lease_and_the_first_whose_ask_
     );
 }
 
+/// The review of b925dfdd..19d5d6f6, finding 4 (DL 2026-12-24, "what the
+/// third review found, ruled", 3; third round, F3: "a timeout leaves the
+/// verdict"): a refusal counts against what was counted at the last ask
+/// taken on that connection, never the connection's whole count. An ask
+/// refused on a connection, the broker's grants then widened on it and an
+/// ask answered, and then the writer frozen and an ask that hears nothing:
+/// still taken, nothing newly refused. Before, the one refusal counted on
+/// the connection came back at that timeout: a refused standby, a free
+/// Lease left a lease duration and a reconnect, and a Lease naming the
+/// member given up. A refusal counted after the ask taken is one all the
+/// same, said late or not.
+#[test]
+fn a_refusal_cleared_by_an_answer_does_not_come_back_at_the_next_ask_that_hears_nothing() {
+    // On connection 0, where a test tells each ask itself.
+    let on = |publishes: u64| Refusals {
+        publishes,
+        ..Refusals::default()
+    };
+    let seen = Asked::default();
+    assert!(seen.tail_held(on(0), on(0)));
+    seen.asked(on(0), on(1), false);
+    assert_eq!(seen.not_taking(), Some(NotTaking::Refused), "refused");
+    seen.asked(on(1), on(1), true);
+    assert_eq!(seen.not_taking(), None, "answered: taken");
+    for _ in 0..3 {
+        seen.asked(on(1), on(1), false);
+        assert_eq!(
+            seen.not_taking(),
+            None,
+            "an ask that heard nothing, and nothing refused since the ask taken: a timeout \
+             leaves the verdict"
+        );
+    }
+    // One refused since, counted after its ask stopped waiting: the next
+    // ask that hears nothing reads it.
+    seen.asked(on(1), on(1), false);
+    seen.asked(on(2), on(2), false);
+    assert_eq!(
+        seen.not_taking(),
+        Some(NotTaking::Refused),
+        "a refusal counted since the last ask taken"
+    );
+}
+
 /// The review of ebbdb1e5..13e80b34, F2: two standbys at one server that
 /// refuses them, their Lease free, while another server would take either.
 /// Each, refused for a lease duration, makes its connection again, once a

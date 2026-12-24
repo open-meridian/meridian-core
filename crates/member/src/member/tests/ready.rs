@@ -301,6 +301,57 @@ async fn a_standby_whose_tail_is_refused_makes_its_connection_again_and_takes_th
     );
 }
 
+/// The review of b925dfdd..19d5d6f6, finding 7 (DL 2026-12-24, "what the
+/// third review found, ruled", 3): a tail's refusal counted late is read
+/// from the bus's own count at each verdict. A standby ready beside its
+/// writer, the broker having answered that it holds its tail; its server's
+/// refusal of that subscription is counted only then (the client's event
+/// read after the 50 ms the tail's check gives it). Within a turn it is
+/// not ready, saying the tail is refused; it takes no Lease its writer
+/// gives up, and makes its connection again after a lease duration.
+/// Before, a tail once read "held" was never asked of again on that
+/// connection: ready, it took the Lease on a tail it does not hear.
+#[tokio::test(start_paused = true)]
+async fn a_tails_refusal_counted_after_the_broker_said_held_is_read_at_the_next_verdict() {
+    let (broker, bus) = a_broker("ready-tail-refused-late");
+    broker.next.lock().unwrap().push_back((0, false));
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-old_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    tokio::time::sleep(3 * SECOND).await;
+    assert!(ready(), "ready beside its writer, its tail held");
+    // Counted now, on the connection it has.
+    broker.subscriptions.store(1, Ordering::SeqCst);
+    tokio::time::sleep(SECOND + Duration::from_millis(100)).await;
+    assert!(
+        !ready(),
+        "ready a turn after its tail's refusal was counted: its look says {:?}",
+        seen.not_taking()
+    );
+    assert_eq!(seen.not_taking(), Some(NotTaking::Refused));
+    // Its writer gives the Lease up.
+    named(&api, "");
+    tokio::time::sleep(3 * SECOND).await;
+    assert_eq!(
+        holder(&api),
+        Some(String::new()),
+        "it took the Lease on a connection that refuses its tail"
+    );
+    assert_eq!(
+        tokio::time::timeout(LEASE + 2 * SECOND, standing)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "refused a lease duration, its connection made again at a server that holds its tail"
+    );
+    assert_eq!(broker.reconnects.load(Ordering::SeqCst), 1, "moved once");
+}
+
 /// The record's answer to a member at a count that is `another`'s, or its
 /// own.
 pub(in super::super) fn count(another: bool) -> Count {

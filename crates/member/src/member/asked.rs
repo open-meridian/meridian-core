@@ -68,9 +68,10 @@ use meridian_bus::{Bus, Refusals};
 #[derive(Default)]
 pub(crate) struct Asked {
     said: Mutex<Said>,
-    /// The bus it asks on and the topic it asks, its writer's change log:
-    /// none where a test tells it each ask itself, on connection 0.
-    asks: Option<(Arc<Bus>, String)>,
+    /// The bus it asks on, the topic it asks, its writer's change log,
+    /// and the topic of that log's tail: none where a test tells it each
+    /// ask itself, on connection 0.
+    asks: Option<(Arc<Bus>, String, String)>,
 }
 
 /// What became of a standby's last ask of its writer, by the connection it
@@ -179,6 +180,9 @@ pub(crate) const NOT_READY_ANOTHER_COUNT: &str =
 struct Said {
     /// What became of its last ask.
     ask: Ask,
+    /// The refused publishes counted at its last ask shown taken, and the
+    /// connection it was taken on: a refusal is one counted since.
+    taken_at: (u64, u64),
     /// Whether its verdict last said ready.
     ready: bool,
     /// What its log last said of its readiness, on which connection.
@@ -199,6 +203,7 @@ impl Asked {
             asks: Some((
                 Arc::clone(bus),
                 meridian_changes::read_changes_topic(domain),
+                meridian_changes::every_changes_topic(domain),
             )),
         }
     }
@@ -207,9 +212,20 @@ impl Asked {
     /// the connection it has now.
     pub(crate) fn refusals(&self) -> Refusals {
         match &self.asks {
-            Some((bus, topic)) => bus.refused(topic),
+            Some((bus, topic, _)) => bus.refused(topic),
             None => Refusals::default(),
         }
+    }
+
+    /// Whether a server has refused its change log's tail on `on`, by the
+    /// bus's own count now, with no round trip: a refusal counted after
+    /// the broker answered that it held the tail is read here, at each
+    /// verdict (DL 2026-12-24, "what the third review found, ruled", 3).
+    fn tail_refused_on(&self, on: u64) -> bool {
+        self.asks.as_ref().is_some_and(|(bus, _, tail)| {
+            let tail = bus.refused(tail);
+            tail.connection == on && !tail.lost && tail.subscriptions > 0
+        })
     }
 
     /// An ask of the writer was made, `before` and `after` what
@@ -218,7 +234,11 @@ impl Asked {
     ///
     /// On one connection only an ask shown taken clears a refusal. One
     /// that heard nothing leaves the last verdict standing, and with a
-    /// refusal counted on this connection it is refused: a connection
+    /// refusal counted on this connection since its last ask shown taken
+    /// there it is refused -- never by the connection's whole count, or
+    /// a refusal an answer cleared came back at the next ask that heard
+    /// nothing (DL 2026-12-24, "what the third review found, ruled", 3): a
+    /// connection
     /// dropped under a refused member clears the count and keeps its
     /// number until the next is made, and a server may say its refusal
     /// after the ask stopped waiting. A member never refused keeps "taken"
@@ -231,11 +251,18 @@ impl Asked {
     pub(crate) fn asked(&self, before: Refusals, after: Refusals, taken: bool) {
         let on = after.connection;
         let mut said = self.said();
+        let counted = match said.taken_at {
+            (at, counted) if at == on => counted,
+            _ => 0,
+        };
         said.ask = if before.connection != on || before.lost || after.lost {
             Ask::NotYet
-        } else if !taken && (after.publishes > 0 || said.ask == Ask::Refused(on)) {
+        } else if !taken && (after.publishes > counted || said.ask == Ask::Refused(on)) {
             Ask::Refused(on)
         } else {
+            if taken {
+                said.taken_at = (on, after.publishes);
+            }
             Ask::Taken(on)
         };
     }
@@ -257,11 +284,12 @@ impl Asked {
         if now.lost {
             return (Some(NotTaking::NoConnection), NOT_READY_NO_CONNECTION);
         }
-        let said = self.said();
         let on = now.connection;
+        let tail_refused = self.tail_refused_on(on);
+        let said = self.said();
         if said.ask == Ask::Refused(on) {
             (Some(NotTaking::Refused), NOT_READY_REFUSED)
-        } else if said.tail == Tail::Refused(on) {
+        } else if said.tail == Tail::Refused(on) || tail_refused {
             (Some(NotTaking::Refused), NOT_READY_TAIL_REFUSED)
         } else if said.ask != Ask::Taken(on) {
             (Some(NotTaking::NotAskedYet), NOT_READY_NOT_ASKED)
@@ -343,7 +371,7 @@ impl Asked {
     /// a broker of several servers, maybe at one that takes what this one
     /// refuses. The connection it gave up; none where it could not.
     pub(crate) async fn connect_again(&self, component: &str) -> Option<u64> {
-        let (bus, topic) = self.asks.as_ref()?;
+        let (bus, topic, _) = self.asks.as_ref()?;
         let left = bus.refused(topic).connection;
         tracing::warn!(
             component,
@@ -360,7 +388,7 @@ impl Asked {
     /// it there. None is no verdict: no connection made in time, or the
     /// subscription not settled on it (the connection gone again).
     pub(crate) async fn refused_past(&self, left: u64, within: Duration) -> Option<bool> {
-        let (bus, topic) = self.asks.as_ref()?;
+        let (bus, topic, _) = self.asks.as_ref()?;
         let made = async {
             while bus.refused(topic).connection == left {
                 tokio::time::sleep(Duration::from_millis(100)).await;
