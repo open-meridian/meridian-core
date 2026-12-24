@@ -45,7 +45,7 @@ impl<'a> TakeBack<'a> {
     /// What the switch of `partition` to writer group `target` takes back,
     /// or, inside, why it is not opened: its source let go before, and no
     /// point known. A missing point never reads as nothing to take back.
-    // INTERIM(v32): in ha, a range whose open was lost after its take-back point was used is refused by name and held unserved, its writer group's stream stopped behind it, and it does not recover by itself; ended by v32 taking the stream off the write path
+    // INTERIM(v32): in ha, a range whose open was lost after its take-back point was used is refused by name and held unserved, its writer group's stream stopped behind it, and it does not recover by itself; so is one moving to another database of its own group's, stopped after its let-go, where the group keeps no place in the stream there; ended by v32 taking the stream off the write path
     pub(super) fn read(
         client: &mut impl GenericClient,
         stream: Option<(&'a str, i64)>,
