@@ -25,15 +25,25 @@ pub(super) struct TakeBack<'a> {
     /// The target group's key in the stream, and the stream's identity; none
     /// in `tolerant`, where nothing is kept or taken back.
     stream: Option<(&'a str, i64)>,
+    /// The key the point is kept under, naming the range ([`point_key`]).
+    kept: String,
     point: Point,
 }
 
+/// The key `partition`'s take-back point is kept under in its source's
+/// database, for the group whose place is kept under `key`: a row of the
+/// range's own, never the group's place, nor another range's point.
+fn point_key(key: &str, partition: &str) -> String {
+    format!("{key} takes back {partition}")
+}
+
+/// The place a point holds where its range moves home within its group:
+/// nothing is taken back, and the row says that much is known.
+const NOTHING: i64 = -1;
+
 enum Point {
-    /// Moved home within its group by this switch. The row under the group's
-    /// key in the source's database, where there is one, is then the
-    /// group's own place from before the database count was raised, not a
-    /// point a move kept. Its place at home passes no write of the range it
-    /// did not commit: nothing is taken back, and the row is left as it is.
+    /// Moved home within its group. Its place at home passes no write of the
+    /// range it did not commit: nothing is taken back.
     Home,
     /// Another group's, let go by this switch: that group's place.
     Fresh(Option<WriteAheadPosition>),
@@ -45,7 +55,7 @@ impl<'a> TakeBack<'a> {
     /// What the switch of `partition` to writer group `target` takes back,
     /// or, inside, why it is not opened: its source let go before, and no
     /// point known. A missing point never reads as nothing to take back.
-    // INTERIM(v32): in ha, a range whose open was lost after its take-back point was used is refused by name and held unserved, its writer group's stream stopped behind it, and it does not recover by itself; so is one moving to another database of its own group's, stopped after its let-go, where the group keeps no place in the stream there; ended by v32 taking the stream off the write path
+    // INTERIM(v32): in ha, a range whose open was lost after its take-back point was used is refused by name and held unserved, its writer group's stream stopped behind it, and it does not recover by itself; ended by v32 taking the stream off the write path
     pub(super) fn read(
         client: &mut impl GenericClient,
         stream: Option<(&'a str, i64)>,
@@ -53,16 +63,19 @@ impl<'a> TakeBack<'a> {
         source: Source,
     ) -> Result<std::result::Result<Self, String>> {
         let Some((key, _)) = stream else {
-            let point = Point::Home;
-            return Ok(Ok(Self { stream, point }));
+            return Ok(Ok(Self {
+                stream,
+                kept: String::new(),
+                point: Point::Home,
+            }));
         };
+        let kept = point_key(key, partition);
         let point = match source {
             Source {
                 let_go: true,
                 home: true,
                 ..
-            // INTERIM(v32): the point is kept for the writer group, not for the range: in ha, where a range's open was lost after its own point was used, and another range moving from the same database to the same group is then stopped after its let-go, the first is opened at the other's place in the stream, and writes to it already answered between the two are taken by neither database; ended by a point each range keeps for itself
-            } => stream_position(client, key)?.map(Point::Kept),
+            } => point_kept(client, &kept)?,
             Source {
                 let_go: false,
                 home: true,
@@ -76,7 +89,12 @@ impl<'a> TakeBack<'a> {
             } => Some(Point::Fresh(at)),
             _ => None,
         };
-        Ok(point.map(|point| Self { stream, point }).ok_or_else(|| {
+        let back = point.map(|point| Self {
+            stream,
+            kept,
+            point,
+        });
+        Ok(back.ok_or_else(|| {
             meridian_changes::not_served(
                 partition,
                 &format!(
@@ -100,48 +118,69 @@ impl<'a> TakeBack<'a> {
     }
 
     /// The point kept, in the source's let-go transaction, for an open this
-    /// switch may not make: never raised over one kept already, which
-    /// another range's open may still owe, and never deleted here.
+    /// switch may not make: the range's own, in place of one an earlier
+    /// move of it left, and never deleted here.
     pub(super) fn keep(&self, tx: &mut postgres::Transaction<'_>) -> Result<()> {
-        let (Some((key, _)), Point::Fresh(at)) = (self.stream, &self.point) else {
+        if self.stream.is_none() {
             return Ok(());
-        };
+        }
         let now = meridian_changes::now_ns();
-        // No place in the stream: from before its first write.
-        let (sequence, at_ns) = at.map_or((0, now), |at| (at.sequence as i64, at.at_ns));
+        let (sequence, at_ns) = match &self.point {
+            Point::Kept(_) => return Ok(()),
+            Point::Home => (NOTHING, now),
+            // No place in the stream: from before its first write.
+            Point::Fresh(at) => at.map_or((0, now), |at| (at.sequence as i64, at.at_ns)),
+        };
         tx.execute(
-            "INSERT INTO lake_write_ahead AS kept (stream, sequence, at_ns, committed_at_ns)
+            "INSERT INTO lake_write_ahead (stream, sequence, at_ns, committed_at_ns)
              VALUES ($1, $2, $3, $4)
              ON CONFLICT (stream) DO UPDATE SET sequence = EXCLUDED.sequence,
-                at_ns = EXCLUDED.at_ns, committed_at_ns = EXCLUDED.committed_at_ns
-              WHERE EXCLUDED.sequence < kept.sequence",
-            &[&key, &sequence, &at_ns, &now],
+                at_ns = EXCLUDED.at_ns, committed_at_ns = EXCLUDED.committed_at_ns",
+            &[&self.kept, &sequence, &at_ns, &now],
         )
         .map_err(unavailable)?;
         Ok(())
     }
 
-    /// `partition`'s target open, its take-back committed with it: the point
-    /// kept in `source`, its source's database, deleted. Another range's
-    /// open still owed then has none, and is refused by name.
-    /// Under the source's row's lock and on the record's word, as every act
-    /// on what is kept beside it; refused, the point stays, which takes a
-    /// later open back further than it needs, never less.
+    /// `partition`'s target open, its take-back committed with it: its point
+    /// kept in `source`, its source's database, deleted, under the source's
+    /// row's lock and on the record's word, as every act on what is kept
+    /// beside it. Refused, the point stays: its next let-go here replaces it.
     pub(super) fn used(&self, source: &PostgresStore, partition: &str, read: Option<&AsRead>) {
-        let (Some((key, _)), Point::Fresh(_) | Point::Kept(_)) = (self.stream, &self.point) else {
+        if self.stream.is_none() {
             return;
-        };
+        }
         let deleted = source.conn().and_then(|mut conn| {
             transaction::write(&mut conn, unavailable, |tx| {
                 source.lock_as_read(tx, partition, read, None)?;
-                tx.execute("DELETE FROM lake_write_ahead WHERE stream = $1", &[&key])
-                    .map_err(unavailable)
+                tx.execute(
+                    "DELETE FROM lake_write_ahead WHERE stream = $1",
+                    &[&self.kept],
+                )
+                .map_err(unavailable)
             })
         });
         if let Err(failed) = deleted {
             tracing::warn!(partition, %failed, "a moved range's take-back point stays beside its pointer");
         }
     }
+}
+
+/// The point kept under `kept`, none where none is.
+fn point_kept(client: &mut impl GenericClient, kept: &str) -> Result<Option<Point>> {
+    Ok(client
+        .query_opt(
+            "SELECT sequence, at_ns FROM lake_write_ahead WHERE stream = $1",
+            &[&kept],
+        )
+        .map_err(unavailable)?
+        .map(|row| match row.get::<_, i64>(0) {
+            NOTHING => Point::Home,
+            sequence => Point::Kept(WriteAheadPosition {
+                sequence: sequence as u64,
+                at_ns: row.get(1),
+            }),
+        }))
 }
 
 /// A writer group's committed place in the write-ahead stream, under `key`.

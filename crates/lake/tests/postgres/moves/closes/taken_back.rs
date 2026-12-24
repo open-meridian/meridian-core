@@ -21,6 +21,18 @@ fn place(url: &str, group: u32) -> Option<i64> {
         .map(|row| row.get(0))
 }
 
+/// The point `range` keeps in `url` for `group`'s open of it.
+fn point(url: &str, group: u32, range: &str) -> Option<i64> {
+    let key = group_key(&stream_key(STREAM, IDENTITY), group);
+    session(url)
+        .query_opt(
+            "SELECT sequence FROM lake_write_ahead WHERE stream = $1",
+            &[&format!("{key} takes back {range}")],
+        )
+        .unwrap()
+        .map(|row| row.get(0))
+}
+
 fn at_place(url: &str, group: u32, sequence: i64) {
     session(url)
         .execute(
@@ -73,7 +85,11 @@ fn not_opened_bare(tag: &str, lost: impl Fn(&Across, &str, i64)) {
     let (a, record, partition) = streamed(tag);
     moved(&a, &record, &partition);
     assert_eq!(place(&a.urls[1], 1), Some(1), "taken back with the open");
-    assert_eq!(place(&a.urls[0], 1), None, "its point deleted once used");
+    assert_eq!(
+        point(&a.urls[0], 1, &partition),
+        None,
+        "its point deleted once used"
+    );
     at_place(&a.urls[1], 1, 3);
     let closed = head_of(&a.urls[0], &partition);
     lost(&a, &partition, closed);
@@ -140,15 +156,23 @@ fn a_switch_stopped_twice_between_its_commits_is_taken_back() {
     let (a, record, partition) = streamed("lake-point-twice");
     stopped_between(&partition, || {
         moved(&a, &record, &partition);
-        assert_eq!(place(&a.urls[0], 1), Some(1), "kept with the let-go");
+        assert_eq!(
+            point(&a.urls[0], 1, &partition),
+            Some(1),
+            "kept with the let-go"
+        );
         sweep(&a, &record);
     });
     assert_eq!(state_of(&a.urls[1], &partition), "let-go");
-    assert_eq!(place(&a.urls[0], 1), Some(1), "kept until an open used it");
+    assert_eq!(
+        point(&a.urls[0], 1, &partition),
+        Some(1),
+        "kept until an open used it"
+    );
     sweep(&a, &record);
     assert_eq!(state_of(&a.urls[1], &partition), "open");
     assert_eq!(place(&a.urls[1], 1), Some(1), "taken back");
-    assert_eq!(place(&a.urls[0], 1), None, "deleted once used");
+    assert_eq!(point(&a.urls[0], 1, &partition), None, "deleted once used");
 }
 
 /// The source's group with no place in the stream, stopped the same way: the
@@ -166,10 +190,10 @@ fn a_stopped_switch_from_a_group_with_no_place_is_taken_back_to_the_first_write(
 }
 
 /// Two ranges let go to one group, their opens both owed, the second let go
-/// at a later place. Before, the second raised the first one's point. The
-/// one open that uses it deletes it, and the other is named, not opened.
+/// at a later place: each keeps its own point, and both are opened, their
+/// group taken back to the earlier.
 #[test]
-fn a_second_range_let_go_to_the_same_group_leaves_the_lower_point() {
+fn two_ranges_let_go_to_the_same_group_are_each_opened_from_their_own_point() {
     let (a, record, first) = streamed("lake-point-two");
     let second = (0..)
         .map(|n| format!("{first}-{n}"))
@@ -188,12 +212,17 @@ fn a_second_range_let_go_to_the_same_group_leaves_the_lower_point() {
     at_place(&a.urls[1], 1, 6);
     stopped_between(&second, || {
         moved(&a, &record, &second);
-        assert_eq!(place(&a.urls[0], 1), Some(1), "the lower point kept");
+        assert_eq!(point(&a.urls[0], 1, &first), Some(1));
+        assert_eq!(point(&a.urls[0], 1, &second), Some(5));
     });
     sweep(&a, &record);
     assert_eq!(state_of(&a.urls[1], &first), "open");
-    assert_eq!(state_of(&a.urls[1], &second), "let-go");
-    assert_eq!(place(&a.urls[1], 1), Some(1), "back to the first one's");
+    assert_eq!(state_of(&a.urls[1], &second), "open");
+    assert!(
+        place(&a.urls[1], 1) <= Some(1),
+        "back to the first one's: {:?}",
+        place(&a.urls[1], 1)
+    );
 }
 
 /// A range of group 1's in database 0 from before the count was raised,
@@ -225,4 +254,74 @@ fn a_range_moved_home_within_its_group_takes_nothing_back() {
         (place(&a.urls[0], 1), place(&a.urls[1], 1)),
         (Some(2), Some(3))
     );
+}
+
+/// The first range's point used and deleted, its open lost, and the second
+/// stopped after its let-go. Before, the second's later point was the one
+/// known for their group, and the first was opened with it, past its own
+/// writes.
+#[test]
+fn a_later_ranges_point_is_not_taken_for_an_earlier_ones() {
+    let (a, record, first) = streamed("lake-gap-two");
+    let second = (0..)
+        .map(|n| format!("{first}-{n}"))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == 0)
+        .unwrap();
+    a.zeros[0]
+        .record(
+            &second,
+            vec![trade(&second, "second", "BTC-USD", 22)],
+            3_100,
+        )
+        .unwrap();
+    assignment::seed(&mut session(&record), &item(&second), 0, 0, 1).unwrap();
+    moved(&a, &record, &first);
+    at_place(&a.urls[0], 0, 5);
+    at_place(&a.urls[1], 1, 6);
+    back_at(&a.urls[1], &first, head_of(&a.urls[0], &first), "let-go");
+    stopped_between(&second, || moved(&a, &record, &second));
+    sweep(&a, &record);
+    let at = (state_of(&a.urls[1], &first), place(&a.urls[1], 1));
+    assert!(
+        at.0 == "let-go" || at.1 <= Some(1),
+        "opened past its own writes 2 to 5: {at:?}"
+    );
+}
+
+/// A range moved home within its group, stopped after its let-go, its group
+/// with no former place there: nothing needs taking back. Before, it was
+/// refused all the same, and held for good.
+#[test]
+fn a_move_home_stopped_after_its_let_go_is_opened() {
+    let (a, record, partition) = streamed("lake-gap-home");
+    for (url, statement) in [
+        (
+            &a.urls[0],
+            "UPDATE lake_partition SET writer_group = 1 WHERE dataset = $1",
+        ),
+        (
+            &record,
+            "UPDATE ownership_assignment SET writer_group = 1 WHERE item = $1",
+        ),
+    ] {
+        session(url).execute(statement, &[&partition]).unwrap();
+    }
+    for store in a.zeros.iter().chain(&a.ones) {
+        store.read_owners().unwrap();
+    }
+    stopped_between(&partition, || {
+        a.mover()
+            .through_record(opener(&record), mover_of(&record))
+            .rebalance();
+    });
+    assert_eq!(state_of(&a.urls[0], &partition), "let-go", "let go");
+    sweep(&a, &record);
+    assert_eq!(
+        state_of(&a.urls[1], &partition),
+        "open",
+        "{:?}",
+        a.zeros[1].item_served(&partition)
+    );
+    assert_eq!(place(&a.urls[1], 1), Some(3), "nothing taken back");
+    assert_eq!(point(&a.urls[0], 1, &partition), None, "deleted once used");
 }
