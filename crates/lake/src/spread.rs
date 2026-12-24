@@ -927,9 +927,12 @@ impl Store for Spread {
     fn reseat_shards(&self) -> Result<usize> {
         // Every database, each from database 0's rows (review c5a L1,
         // c5a3 H1): a database added later holds them before it serves.
+        // One try's time for them all (`RESEAT_TRY`): its bound is the
+        // same for any count of databases.
+        let by = meridian_clock::steady_moment() + crate::postgres::RESEAT_TRY;
         let mut raised = 0;
         for store in &self.stores {
-            raised += store.reseat_shards()?;
+            raised += store.reseat_shards_by(by)?;
         }
         Ok(raised)
     }

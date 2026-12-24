@@ -655,7 +655,17 @@ impl PostgresStore {
     }
 
     fn conn(&self) -> Result<Connection> {
-        let mut conn = self.pool.get().map_err(unavailable)?;
+        self.conn_within(None)
+    }
+
+    /// [`Self::conn`], waited for `within` at most where there is one, not
+    /// the pool's own 30 s.
+    fn conn_within(&self, within: Option<std::time::Duration>) -> Result<Connection> {
+        let mut conn = match within {
+            Some(within) => self.pool.get_timeout(within),
+            None => self.pool.get(),
+        }
+        .map_err(unavailable)?;
         // A connection opened on a new database timeline: the epoch raised
         // before this one commits anything there (contract v30, stage C).
         // Following it can take the seat again through the ownership
@@ -2577,6 +2587,57 @@ pub(crate) fn take_refused(
 }
 
 impl PostgresStore {
+    /// [`Store::reseat_shards`], one try's time ending at `by`
+    /// ([`RESEAT_TRY`]; one moment for every database of a
+    /// [`crate::spread::Spread`]): nothing begun once it is used. Where
+    /// database 0 is this one, or the only one, every shard's row is its
+    /// own: nothing to raise, so no connection taken and nothing asked.
+    pub(crate) fn reseat_shards_by(&self, by: std::time::Instant) -> Result<usize> {
+        let Some(home) = self
+            .home_of(0)
+            .filter(|home| !std::ptr::eq(home.as_ref(), self))
+        else {
+            return Ok(0);
+        };
+        let used = || {
+            StoreError::Unavailable(format!(
+                "the plugin shards' epochs were not raised within one try's {} s: nothing of \
+                 it kept",
+                RESEAT_TRY.as_secs()
+            ))
+        };
+        let go_on = || meridian_clock::steady_moment() < by;
+        let numbered = {
+            let mut asked = home.conn_within(Some(RESEAT_CHECKOUT))?;
+            if !go_on() {
+                return Err(used());
+            }
+            meridian_changes::shard_fence::held(
+                &mut *asked,
+                meridian_changes::shard_fence::LAKE,
+                "",
+            )
+            .map_err(unavailable)?
+        };
+        if !go_on() {
+            return Err(used());
+        }
+        let mut conn = self.conn_within(Some(RESEAT_CHECKOUT))?;
+        if !go_on() {
+            return Err(used());
+        }
+        transaction::write(&mut conn, unavailable, |tx| {
+            meridian_changes::shard_fence::seat_while(
+                tx,
+                meridian_changes::shard_fence::LAKE,
+                &numbered,
+                go_on,
+            )
+            .map_err(unavailable)?
+            .ok_or_else(used)
+        })
+    }
+
     /// Each plugin shard's epoch and place as the database numbering the
     /// takes holds them -- database 0's `lake_shard_fence`, committed on the
     /// synchronous standby (review c5a2 N1, N6) -- where this store is
@@ -4192,17 +4253,7 @@ impl Store for PostgresStore {
     }
 
     fn reseat_shards(&self) -> Result<usize> {
-        let numbered = self.numbered_shards()?;
-        let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
-            let made = meridian_changes::shard_fence::seat(
-                tx,
-                meridian_changes::shard_fence::LAKE,
-                &numbered,
-            )
-            .map_err(unavailable)?;
-            Ok(made)
-        })
+        self.reseat_shards_by(meridian_clock::steady_moment() + RESEAT_TRY)
     }
 
     fn record_switches(&self, switches: &[meridian_domain::v1::SourceSwitched]) -> Result<()> {
@@ -6762,6 +6813,29 @@ fn apply_migrations(conn: &mut Connection, clock: &dyn meridian_clock::Clock) ->
 fn unreadable(failed: prost::DecodeError) -> StoreError {
     StoreError::Unavailable(format!("a row of the lake did not read: {failed}"))
 }
+
+/// How long the raise of the plugin shards' epochs as the lake starts
+/// ([`PostgresStore::reseat_shards`]) waits for a connection, of database
+/// 0's pool and of its own: short beside the pool's own 30 s, as
+/// `STANDING_CHECKOUT` is (the review of PR 254's two waits, finding 1).
+pub const RESEAT_CHECKOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// One try's own time, over every database it raises: looked at before each
+/// connection and each statement, and none begun once it is used -- the
+/// try fails there, its transaction rolled back, to be made again.
+pub const RESEAT_TRY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// One try's bound, as a figure, however many shards and databases: 10 s.
+/// [`RESEAT_TRY`], 5 s, and the one step in flight as it runs out: a
+/// statement, 5 s by the serving session's `statement_timeout`, or a
+/// connection, [`RESEAT_CHECKOUT`]'s 1 s. So a writer with a Lease whose
+/// raise gets nothing through holds it 29 s at most: the first failed try
+/// (10 s), one lease duration counted from it (6 s), the pause before the
+/// last try (2 s), that try (10 s) and the Lease's release (1 s); and one
+/// told to stop under a try ends within 11 s, a try and the release, well
+/// under Kubernetes' 30 s.
+// INTERIM(v33): the 10 s of one try of the plugin shards' raise as the lake starts counts a database that answers or refuses; not in it, and bounded by nothing here: on a new database timeline, the connection's own `follow_on` (its lock, the seat's re-take and its statements); COMMIT's wait for the synchronous standby where a row was made, which `statement_timeout` may not end (not tested); and a link that drops packets silently, where each step in flight, an idle connection's check at its checkout included, waits the connection's own give-up (5 s unacknowledged, about 9 s idle); so a holder whose raise hangs so keeps its Lease past the 29 s stated; owned by the proposal owed for M2 4.1.1(d), as the take's and the raise's own sum is (the review of PR 254's two waits, findings 1 and 2; the CTO, 2026-12-24, batch h point 1)
+pub const RESEAT_TRY_AT_MOST: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn unavailable(failed: impl std::error::Error + 'static) -> StoreError {
     // With each cause, because this driver's own message for most failures

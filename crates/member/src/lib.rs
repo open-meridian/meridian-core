@@ -1499,8 +1499,19 @@ pub fn serve_component_health(
 /// process wires up, so everything in it reads one clock. A component never
 /// constructs one: `make check-one-clock` refuses that outside this crate.
 pub fn clock() -> Arc<dyn Clock> {
+    #[cfg(test)]
+    if let Some(stepped) = STEPPED.with(|stepped| stepped.borrow().clone()) {
+        return stepped;
+    }
     static CLOCK: OnceLock<Arc<dyn Clock>> = OnceLock::new();
     Arc::clone(CLOCK.get_or_init(|| Arc::new(SystemClock)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own deployment clock for its thread, to step it.
+    pub(crate) static STEPPED: std::cell::RefCell<Option<Arc<dyn Clock>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The time now, by [`clock`].

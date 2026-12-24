@@ -830,15 +830,18 @@ fn run() -> Result<(), String> {
         // raised to the highest its takes' records name before it serves: a
         // database that lost a raise, or joined later, holds it (review c5a
         // H1, L1).
-        // Tried again in place where its database did not answer -- the
-        // store's `Unavailable`, by its type; any other failure ends the
-        // start as before -- its Lease renewed meanwhile, a stop heard.
-        // With a Lease, one lease duration with no attempt through and it
-        // steps down, its Lease given back: a seated writer that cannot
-        // serve holds it no longer than that and one try's own bound: a
-        // connection made within 5 s and each statement answered within
-        // the serving session's 5 s (meridian_changes::serving). With
-        // none, it waits as any start does.
+        // Tried again in place while it fails as the store's `Unavailable`,
+        // by its type, which every database error is: one that lasts, a
+        // right its login lacks (SQLSTATE 42501) among them, is waited out
+        // as one that passes is, the database's own words and SQLSTATE in
+        // its log, its `waiting` and its step-down (the CTO, 2026-12-24,
+        // batch h point 1). Its Lease is renewed meanwhile. A stop is
+        // heard between tries, so within one try's own bound: 10 s, a
+        // figure (`meridian_lake::postgres::RESEAT_TRY_AT_MOST`, and what
+        // is not in it). With a Lease, one lease duration from its first
+        // failed try with no try through and it steps down, its Lease
+        // given back: 29 s at most by that figure. With none, it waits as
+        // any start does.
         let within = holding
             .took_over()
             .then(|| meridian_member::member::seen_every_and_within().1);

@@ -130,8 +130,10 @@ pub enum Settled<T> {
 /// counted from the step's first try that failed and looked at between
 /// tries, never under one in flight: with no try through by then,
 /// [`Settled::OutPast`], never a wait for ever holding a Lease another
-/// member could serve under. So the whole is bounded by one lease duration
-/// and one try's own bound, which is its caller's. None for a writer with
+/// member could serve under. So the whole is bounded by the first failed
+/// try, one lease duration, the pause before the last try and that try:
+/// each try's own bound is its caller's, and a stop is heard only between
+/// tries, so within one. None for a writer with
 /// no Lease, which waits as any start does. None returned where told to
 /// stop. Blocking.
 ///
@@ -144,14 +146,15 @@ pub fn settled_unless<T>(
     within: Option<Duration>,
     mut attempt: impl FnMut() -> Result<T, Wait>,
 ) -> Result<Option<Settled<T>>, String> {
-    // By the deployment's clock, as every time here is (S12).
-    let clock = crate::clock();
-    let mut failing_since: Option<i64> = None;
+    // By the steady clock, as the take's own bound is (taking.rs): the
+    // deployment's clock set back would lengthen the hold.
+    let mut failing_since: Option<tokio::time::Instant> = None;
     let settled = wait_until_unless(what, told, || match attempt() {
         Ok(done) => Ok(Settled::Done(done)),
         Err(Wait::NotYet(why)) => {
-            let since = *failing_since.get_or_insert_with(|| clock.now_ns());
-            let out_for = Duration::from_nanos(clock.now_ns().saturating_sub(since).max(0) as u64);
+            let out_for = failing_since
+                .get_or_insert_with(meridian_clock::moment)
+                .elapsed();
             crate::member::said().set_waiting(format!("waiting for {what}: {why}"));
             match within {
                 Some(within) if out_for >= within => Ok(Settled::OutPast(why)),
@@ -288,5 +291,61 @@ mod tests {
             Err::<(), _>(Wait::NotYet("57P01".into()))
         });
         assert_eq!(stopped, Ok(None));
+    }
+
+    /// The bound is counted on the steady clock, as the take's is
+    /// (taking.rs), never on the deployment's: one set back between tries
+    /// lengthens no hold (the review of PR 254's two waits, finding 5).
+    #[test]
+    fn a_clock_set_back_between_tries_lengthens_no_hold() {
+        struct SetBack(std::sync::atomic::AtomicI64);
+        impl meridian_clock::Clock for SetBack {
+            fn now_ns(&self) -> i64 {
+                // An hour earlier at every look.
+                self.0.fetch_sub(3_600_000_000_000, Ordering::SeqCst)
+            }
+        }
+        let back: std::sync::Arc<dyn meridian_clock::Clock> = std::sync::Arc::new(SetBack(
+            std::sync::atomic::AtomicI64::new(1_800_000_000_000_000_000),
+        ));
+        crate::STEPPED.with(|stepped| *stepped.borrow_mut() = Some(back));
+        let (_tell, told) = tokio::sync::watch::channel(false);
+        let mut tries = 0;
+        let within = Some(Duration::from_millis(300));
+        let out = settled_unless("the plugin shards' epochs", &told, within, || {
+            tries += 1;
+            assert!(tries < 3, "a clock set back lengthened the hold");
+            Err::<(), _>(Wait::NotYet("57P01".into()))
+        });
+        crate::STEPPED.with(|stepped| *stepped.borrow_mut() = None);
+        crate::member::said().done_waiting();
+        assert_eq!(out, Ok(Some(Settled::OutPast("57P01".into()))));
+        assert_eq!(tries, 2);
+    }
+
+    /// A stop sent under a try in flight is heard as that try ends, within
+    /// its own bound, and the wait is over: none, for its caller to
+    /// release its Lease (finding 2).
+    #[test]
+    fn a_stop_under_a_try_in_flight_ends_the_wait_as_the_try_ends() {
+        let (tell, told) = tokio::sync::watch::channel(false);
+        let one_try = Duration::from_millis(400);
+        let telling = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            tell.send(true).expect("told");
+            tell
+        });
+        let began = std::time::Instant::now();
+        let stopped = settled_unless("the plugin shards' epochs", &told, None, || {
+            std::thread::sleep(one_try);
+            Err::<(), _>(Wait::NotYet("57P01".into()))
+        });
+        assert_eq!(stopped, Ok(None));
+        assert!(
+            began.elapsed() < one_try + Duration::from_millis(300),
+            "{:?}",
+            began.elapsed()
+        );
+        drop(telling.join());
     }
 }
