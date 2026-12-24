@@ -550,7 +550,6 @@ async fn a_booking_of_a_multiplier_owed_its_post_is_held_and_then_posted_by_the_
                     quantity: d("1"),
                     ..Default::default()
                 }],
-                ..Default::default()
             }),
             reason: "the client's account".into(),
             idempotency_key: String::new(),
@@ -794,6 +793,27 @@ async fn an_accept_of_a_pools_fill_waits_for_the_factor_its_report_did_not_take(
     assert_eq!(cash_of(&w), "0", "no cash moved");
     publishing.store(true, Ordering::SeqCst);
     accepted_new(&w, &execution).await.unwrap();
+    assert_eq!(cash_of(&w), "-247450.00");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pools_fill_no_factor_is_published_for_is_accepted_once_corrected_to_state_one() {
+    // An accept names no factor. Where the lake holds none for the pool,
+    // the venue's correction states it, on no order as the fill is, and is
+    // what is accepted.
+    let w = wired();
+    instrument_store(&w);
+    waits(&w, ACC, false).await;
+    lake_answering(&w, Arc::new(AtomicBool::new(false)));
+    let reported = execute(&w, &pool_on_no_order("POOL-NONE-4")).await.unwrap();
+    let execution = reported.execution.unwrap();
+    let refused = accepted_new(&w, &execution).await.unwrap_err();
+    assert_eq!(named(&refused), vec!["factor_used"], "{refused}");
+    let mut corrected = pool_on_no_order("POOL-NONE-5");
+    corrected.supersedes = execution.execution_id;
+    corrected.factor_used = d("0.505");
+    let corrected = execute(&w, &corrected).await.unwrap().execution.unwrap();
+    accepted_new(&w, &corrected).await.unwrap();
     assert_eq!(cash_of(&w), "-247450.00");
 }
 
