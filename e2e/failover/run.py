@@ -2347,17 +2347,26 @@ def driver_acked():
 
 
 # What the stores hold of the driver, by kind: the store, and its read --
-# each key, and whether this database is its partition's or range's home:
-# 'left' where its head here is one a move let go (LET_GO), so the
-# key is a copy the move left behind, never read (the review's M1: a lake
-# move keeps the source's rows).
+# each key, and whether this database is its home: 'left' where the key is
+# a copy a move left behind, never read (the review's M1: a lake move keeps
+# the source's rows).
+#
+# The book's (kept_book.sql, which says why): by where the key's account is
+# placed in that database, never by the partition its row was written
+# under, which a move between databases copies as it was (PR 257, run
+# 51527790962). The lake's: by its row's range, whose head here a move let
+# go (LET_GO).
+def kept_book_sql(table, key):
+    """kept_book.sql's read of `table`, each row named by `key`: one
+    statement on one line."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kept_book.sql"), encoding="utf-8") as held:
+        said = " ".join(line.strip() for line in held if not line.startswith("--"))
+    return " ".join(said.split()).replace("{table}", table).replace("{key}", key)
+
+
 KEPT_SQL = {
-    "order": ("book", "select o.order_id || '|' || case when exists (select 1 from book_partition_head h "
-                      "where h.partition = o.partition and h.state = 'let-go') then 'left' else 'home' end "
-                      "from book_order o where o.account_id like 'ACC-DRIVE-%'"),
-    "placement": ("book", "select p.placement_id || '|' || case when exists (select 1 from book_partition_head h "
-                          "where h.partition = p.partition and h.state = 'let-go') then 'left' else 'home' end "
-                          "from book_placement p where p.account_id like 'ACC-DRIVE-%'"),
+    "order": ("book", kept_book_sql("book_order", "order_id")),
+    "placement": ("book", kept_book_sql("book_placement", "placement_id")),
     # A row's range: its `partition`, or its dataset's whole range where
     # it names none (kept before 3d).
     "price": ("lake", "select r.row_key || '|' || case when exists (select 1 from lake_partition p "

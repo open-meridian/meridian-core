@@ -423,6 +423,43 @@ class TheClassAsksForItsArrangement(unittest.TestCase):
         self.assertNotIn("pause of the lake green", marker)
         self.assertTrue(second.pause_gap(), "its row in the register, generated from the marker")
 
+    def test_a_key_is_held_only_where_its_account_is_placed(self):
+        # PR 257, run 51527790962: the desk's account moved from database 1
+        # into database 0, which had let its old partition (P0) go; its
+        # rows there keep P0's label. And what a source keeps of an account
+        # it closed toward P3, another database's, is a copy from then on.
+        import sqlite3
+        heads = "create table book_partition_head (partition text, sequence integer, state text);"
+        tables = (heads + "create table book_account (account_id text, partition text);"
+                  "create table book_order (order_id text, account_id text, partition text);"
+                  "create table book_placement (placement_id text, account_id text, partition text);")
+        target, source = sqlite3.connect(":memory:"), sqlite3.connect(":memory:")
+        target.executescript(
+            tables + "insert into book_partition_head values ('P0', 7738, 'let-go'), ('P3', 12, 'open');"
+            "insert into book_account values ('ACC-DRIVE-DESK', 'P3');"
+            "insert into book_order values ('ORD-1', 'ACC-DRIVE-DESK', 'P0'), ('ORD-3', 'ACC-DRIVE-DESK', 'P3'),"
+            " ('ORD-9', 'ACC-OTHER', 'P3');"
+            "insert into book_placement values ('PLC-1', 'ACC-DRIVE-DESK', 'P0');")
+        source.executescript(
+            tables + "insert into book_partition_head values ('P0', 7800, 'open'), ('P3', 0, 'open');"
+            "insert into book_account values ('ACC-DRIVE-DESK', 'P3'), ('ACC-DRIVE-GONE', 'P0');"
+            "insert into book_order values ('ORD-1', 'ACC-DRIVE-DESK', 'P0'), ('ORD-2', 'ACC-DRIVE-DESK', 'P0'),"
+            " ('ORD-5', 'ACC-DRIVE-GONE', 'P0'), ('ORD-6', 'ACC-DRIVE-NOROW', 'P0');")
+
+        def home(db, kind):
+            store, sql = run.KEPT_SQL[kind]
+            self.assertEqual(store, "book")
+            return run.home_keys("\n".join(row[0] for row in db.execute(sql).fetchall()))
+        self.assertEqual(home(target, "order"), {"ORD-1", "ORD-3"})
+        self.assertEqual(home(target, "placement"), {"PLC-1"})
+        # ORD-2, lost in the target, is not held by the source that closed
+        # its account; an account still placed there is; one with no row is not.
+        self.assertEqual(home(source, "order"), {"ORD-5"})
+        for kind in ("order", "placement"):
+            self.assertNotIn("r.partition", run.KEPT_SQL[kind][1], "never by the row's own label")
+            self.assertNotIn("\n", run.KEPT_SQL[kind][1])
+            self.assertNotIn("--", run.KEPT_SQL[kind][1])
+
     def test_the_pulse_keeps_every_write_not_acknowledged(self):
         driver = open(os.path.join(os.path.dirname(run.__file__), "driver.py"), encoding="utf-8").read()
         pulse = driver[driver.index("    async def pulse():"):driver.index("    streak = [0]")]
