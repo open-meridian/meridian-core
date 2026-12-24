@@ -553,7 +553,7 @@ impl Spread {
         read: impl Fn(&PostgresStore) -> Result<T>,
     ) -> Result<T> {
         // The book's own `~control` is the control partition's, database
-        // 0's alone (M2 2.2), and never moves: read there, and no other
+        // 0's alone (step 3d), and never moves: read there, and no other
         // database asked for a row of it. Asked, a silent one held every
         // act that reads a setting or the kill gate before its lock, in
         // every partition, wherever database 0 held no row of `~control`
@@ -1311,7 +1311,7 @@ impl Store for Spread {
     }
 
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
-        // INTERIM(v32): each database is asked, database 0 first, so an act naming an order, a placement, an execution or a booking and no account is refused unavailable while one asked before its own is silent, until v32's B2
+        // INTERIM(v32): each database is asked, database 0 first, so an act naming an order, a placement, an execution or a booking and no account is refused unavailable while one asked before its own is silent, until rows PR 1b takes the first owner any database names and refuses only where none is named and one is silent
         for store in &self.stores {
             if let Some(owner) = store.owner(record, id)? {
                 return Ok(Some(owner));

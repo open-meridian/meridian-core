@@ -2736,7 +2736,7 @@ impl Lake {
     fn places(&self, written: &BTreeMap<String, Option<u64>>) -> Result<Watermark, String> {
         let mut heads: BTreeMap<String, u64> = BTreeMap::new();
         if written.values().any(Option::is_none) {
-            // INTERIM(v32): the answer to a write of a dataset split into ranges reads every database's heads, so while any does not answer a write recorded is refused, UNAVAILABLE and saying so, and again each time it is sent, recorded once; until it is ruled what such an answer names of a range whose database is silent
+            // INTERIM(v32): the answer to a write of a dataset split into ranges reads every database's heads, so while any does not answer a write recorded is refused, UNAVAILABLE and saying so, and again each time it is sent, recorded once, but the rows of a dataset served and not kept, in one batch with it, are served again; until it is ruled what such an answer names of a range whose database is silent, before rows PR 1b lands
             heads = self.store.heads().map_err(|failed| {
                 // Said here, not in the answer: the bus reads a cancelled
                 // query's words as a write refused for load.

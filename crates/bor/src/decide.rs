@@ -361,6 +361,7 @@ impl Context {
     /// v10; the completion spec's Q7).
     pub(crate) fn references_answered(&self) -> Result<()> {
         if self.reference_unavailable {
+            // INTERIM(v32): this is asked before the command's key is looked up, so one recorded already and sent again while the instrument store is silent is told nothing was recorded, and answered its first reply once the store answers; until the key is looked up first
             return Err(StoreError::refused(
                 RefusalReason::ReferenceUnavailable,
                 "the instrument store did not answer in time, so the instruments this names \
