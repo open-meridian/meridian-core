@@ -344,7 +344,9 @@ addresses and the administrators. It names what it finds. Fix what it names, tes
 press **Apply**.
 
 Applying writes it all at once and restarts what changed. It takes a couple of
-minutes. The Job that writes gives its rights up when it finishes.
+minutes. The Job that writes gives its rights up when it finishes; a later
+rollback, or an upgrade that fails part-way, can leave them bound until the
+next upgrade or rollback.
 
 ## 8. Sign in
 

@@ -152,7 +152,11 @@ fn run() -> Result<(), String> {
     // which holds nothing else: no database, no deployment key.
     if command.as_deref() == Some("settings-key") {
         let secret = required("MERIDIAN_SETTINGS_KEY_SECRET")?;
-        let binding = required("MERIDIAN_SETTINGS_KEY_BINDING")?;
+        let grant = meridian_first_run::cluster::Grant {
+            binding: required("MERIDIAN_SETTINGS_KEY_BINDING")?,
+            revision: required("MERIDIAN_SETTINGS_KEY_REVISION")?,
+            former: required("MERIDIAN_SETTINGS_KEY_FORMER_BINDING")?,
+        };
         let cluster = meridian_first_run::cluster::ApiServer::in_cluster(clock())
             .map_err(|failed| failed.0)?;
         let done = tokio::runtime::Builder::new_current_thread()
@@ -160,7 +164,7 @@ fn run() -> Result<(), String> {
             .build()
             .map_err(|failed| failed.to_string())?
             .block_on(meridian_config::sealing::provision(
-                &cluster, &secret, &binding,
+                &cluster, &secret, &grant,
             ))?;
         match done {
             meridian_config::sealing::Provisioned::Made => {

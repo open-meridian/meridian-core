@@ -25,6 +25,11 @@ leased component's roll across a grammar change"):
   watch saw that pod hold the Lease, its log showing the broker refusing
   it on both connections where the log reaches that far, and no more of
   them a store than the broker has servers. Any other restart is a fault;
+- a Job's pod is no member, and is held on a line of its own: every Job of
+  the roll's own revision, of those the release then has, succeeded with no
+  restart (`jobs_as_ruled`);
+- a pod of the published release restarts by a named allowance alone, which
+  ends with the releases that need it (rolls_published.py);
 - no member of this checkout's release takes a store's Lease once every
   server of the broker is rolled back (`taken_once_the_broker_rolled`):
   the loop the gate prevents;
@@ -51,6 +56,10 @@ value is 0; "this is honored on a best-effort basis, so it does not offer
 any guarantees on pod deletion order". So it is a preference, and the log
 says which pod went first (`went_first`).
 
+Each restarted container's last lines (BEFORE of them), and those of each pod
+that held its store's Lease in the roll, are kept in a file CI uploads
+(KEPT_AT); the log has twelve.
+
 Shared with e2e/failover/run.py, whose ha upgrade run watches each of its
 three rolls (`Rolls`).
 `rollout.py --self-test` holds the judgments to cases, no cluster
@@ -63,6 +72,8 @@ import re
 import subprocess
 import threading
 import time
+
+from rolls_published import Published
 
 DELETION_COST = "controller.kubernetes.io/pod-deletion-cost"
 # Above the implicit 0 of the standby beside it: the standby comes first.
@@ -193,6 +204,10 @@ BUS_REFUSED = ("the broker refused a subscription", "the broker refused a publis
 CONNECTING_AGAIN = "making its connection again"
 # How many of a restarted container's last lines are read.
 BEFORE = 400
+# Where they are kept beside the run: CI uploads each .e2e-*.log of a failed job.
+KEPT_AT = ".e2e-rolls-restarts.log"
+# The database's pods, by the component the chart labels them.
+DATABASE = "database"
 # How long a roll's first look is tried for, once a second: one call's
 # limit (Watch.asked).
 FIRST_LOOK_WITHIN = 30
@@ -322,6 +337,75 @@ def counted_at(roll, full):
                  and roll["pods"].get(e["who"], {}).get("job", "").startswith(f"{full}{MIGRATE}")), None)
 
 
+def replaced(roll, component=DATABASE):
+    """The pods of a component's set replaced in the roll: there at its
+    first look, and made again under their names."""
+    return sorted({e["who"] for e in roll["events"] if e["what"] == "made" and e["who"] in roll["first"]["pods"]
+                   and roll["pods"][e["who"]]["component"] == component})
+
+
+def listed(answer):
+    """The release's Jobs as the API answers them, `{name: succeeded}`: none
+    (not an empty one) where it did not."""
+    try:
+        return {job["metadata"]["name"]: bool((job.get("status") or {}).get("succeeded"))
+                for job in json.loads(answer)["items"]}
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def jobs_as_ruled(roll, there, ours, full, published, refusing=()):
+    """`(revision, succeeded, faults)`: the revision the roll's own Jobs are
+    named by, those that succeeded, and why the rest are not as ruled.
+
+    The chart names each start-up Job by its release's revision, and a
+    rollback runs the Jobs of the revision it goes back to: so this roll's
+    are those of its migrate Job's, made in it. Every pod of each made in the
+    roll succeeded with no restart. A Job of another revision, there from
+    the roll before, is held only to not restarting. On the published image
+    a restart, or a Job not done, is `published`'s to allow
+    (rolls_published.py).
+
+    `there` is the release's own Jobs after the roll (`listed`), which says
+    how many there are: one of this revision that never made a pod, by a
+    quota or a refused admission, is in no look, and is a fault on any image
+    unless the API says it succeeded.
+
+    Not judged: the published migrate Job where a rollback crosses a ruled
+    migration (`refusing`): the schema is ahead of it as of its stores."""
+    made = {e["who"] for e in roll["events"] if e["what"] == "made"}
+    jobs = {who: pod for who, pod in sorted(roll["pods"].items()) if pod.get("job") and pod["runtime"]}
+    revision = next((pod["job"].rpartition("-")[2] for who, pod in jobs.items()
+                     if who in made and pod["job"].startswith(f"{full}{MIGRATE}")), "")
+    succeeded, faults = [], [] if revision else ["the watch saw no migrate Job made, so this roll's Jobs are not known"]
+    for who, pod in jobs.items():
+        wrong = [f"{who}/{e['container']} restarted {e['by']} time(s), ended with exit {e['exit']}"
+                 for e in roll["events"] if e["what"] == "restarted" and e["who"] == who]
+        own = bool(revision) and who in made and pod["job"].endswith(f"-{revision}")
+        if own and not pod["done"]:
+            wrong.append(f"{who} has not succeeded")
+        if own and not wrong:
+            succeeded.append(pod["job"].removeprefix(f"{full}-"))
+        if not wrong or (refusing and ours not in pod["images"] and pod["job"].startswith(f"{full}{MIGRATE}")):
+            continue
+        # Read in more than one call, so put back in the order said.
+        said = sorted(roll["jobs"].get(who, []), key=lambda line: said_at(line) or 0)
+        why = published.job(who, pod["component"], said) if ours not in pod["images"] else "of the upgraded release"
+        if why:
+            faults.append(f"{', '.join(wrong)} ({why}; it last said: {said[-1][:300] if said else 'nothing read'})")
+    if there is None:
+        return revision, succeeded, [*faults, "the release's Jobs were not read, so one that never made a pod is not known"]
+    looked = {pod["job"] for who, pod in jobs.items() if who in made}
+    for name, done in sorted(there.items()):
+        if not revision or name in looked or not (name.startswith(f"{full}-") and name.endswith(f"-{revision}")):
+            continue
+        if done:
+            succeeded.append(name.removeprefix(f"{full}-"))
+        else:
+            faults.append(f"the Job {name} has not succeeded, and the watch saw no pod of it made")
+    return revision, succeeded, faults
+
+
 NO_COUNT_YET = "ready, the ownership record holds no writer-group count for its store yet"
 
 
@@ -406,7 +490,7 @@ def refused_twice(said):
     return False if whole or len(again) > 1 else None
 
 
-def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=()):
+def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), published=None):
     """`(faults, allowed)`: why the runtime's containers that restarted in
     a watched roll are not as ruled, and the restarts allowed, a line each.
 
@@ -424,7 +508,9 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=()):
     refusal shown, one too many, and a restart whose last words were not
     read are each a fault. A roll never looked at is one too.
 
-    Not judged here: the pods off this checkout's image of the workloads
+    A pod of the published release is `published`'s to allow, where given
+    (rolls_published.py). A Job's pod is not judged here (`jobs_as_ruled`),
+    nor are the pods off this checkout's image of the workloads
     `refusing`, and their readers', which a rollback across a ruled
     migration holds to ending with exit 1 on a schema ahead of them
     (rollout.refused_as_ruled)."""
@@ -435,9 +521,13 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=()):
     for event in (e for e in roll["events"] if e["what"] == "restarted" and e["runtime"]):
         who, pod = event["who"], roll["pods"].get(event["who"], {})
         component = pod.get("component", "")
-        if ours not in pod.get("images", []) and component.removesuffix("-reader") in refusing:
+        if pod.get("job") or ours not in pod.get("images", []) and component.removesuffix("-reader") in refusing:
             continue
         ended = f"{who}/{event['container']} restarted {event['by']} time(s), ended with exit {event['exit']}"
+        if published and ours not in pod.get("images", []):
+            why = published.restart(component, event)
+            faults += [f"{ended}: {why}"] if why else []
+            continue
         lease, since = f"{full}-{component}", last.get(who)
         # Who held its Lease since its exit before: the holder at the look
         # that saw that exit, and each seen since. The first counts though
@@ -772,7 +862,7 @@ class Watch:
     def __init__(self, namespace, release, run=subprocess.run, every=1.0, clock=time.time):
         self.namespace, self.release, self.run, self.every, self.clock = namespace, release, run, every, clock
         self.roll = {"first": None, "last": None, "events": [], "pods": {}, "said": {}, "looks": 0, "missed": 0,
-                     "standby": {}}
+                     "standby": {}, "jobs": {}}
         self.read = {}
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.follow, daemon=True)
@@ -793,7 +883,16 @@ class Watch:
         kept for the roll: a later read may no longer reach it."""
         lines, kept = self.lines(name, *args), self.roll["standby"].setdefault(name, [])
         kept += [line for line in lines if STANDBY in line and line not in kept]
+        if self.roll["pods"].get(name, {}).get("job"):
+            self.job_said(name, lines)
         return lines
+
+    def job_said(self, name, lines):
+        """A Job's own lines, kept as they are read: the kubelet no longer
+        had its last container's when its restart was seen (CI run
+        51541545223: "unable to retrieve container logs", with exit 0)."""
+        kept = self.roll["jobs"].setdefault(name, [])
+        kept += [line for line in lines if line not in kept and not line.startswith("unable to retrieve")]
 
     def look(self):
         """One look, its changes kept: False where the cluster did not answer."""
@@ -813,13 +912,16 @@ class Watch:
         for event in changed(roll["last"] or now, now):
             if event["what"] == "restarted":
                 event["said"] = self.lines(event["who"], "-c", event["container"], "--previous", f"--tail={BEFORE}")
+                if now["pods"][event["who"]]["job"]:
+                    self.job_said(event["who"], event["said"])
             elif event["what"] in ("ready", "not ready") and not event["going"]:
                 event["said"] = self.said(event["who"], "--all-containers", "--tail=400")
             roll["events"].append(event)
         for name, pod in now["pods"].items():
             if pod["going"]:
-                roll["said"][name] = self.said(name, "--all-containers", "--tail=40") or roll["said"].get(name, [])
-            elif pod["runtime"] and not pod["ready"] and at - self.read.get(name, 0) >= PROBE_EVERY:
+                roll["said"][name] = (self.said(name, "--all-containers", f"--tail={BEFORE}")
+                                      or roll["said"].get(name, []))
+            elif pod["runtime"] and not pod["ready"] and not pod["done"] and at - self.read.get(name, 0) >= PROBE_EVERY:
                 # Not ready: its words so far, a probe apart.
                 self.read[name] = at
                 self.said(name, "--all-containers", "--tail=400")
@@ -843,6 +945,10 @@ class Watch:
         if self.thread.is_alive():
             self.thread.join(timeout=60)
         self.look()
+        for name, pod in (self.roll["last"] or {"pods": {}})["pods"].items():
+            if pod["job"] and pod["runtime"] and not pod["done"]:
+                # Its last answer, which a read a probe ago may not have.
+                self.said(name, "--all-containers", f"--tail={BEFORE}")
         if self.roll["first"] is None:
             self.roll["first"] = self.roll["last"] = {"at": self.clock(), "pods": {}, "holders": {}}
         return self.roll
@@ -855,13 +961,16 @@ class Rolls:
     broker's refusal steps down (crates/member/src/member/refused.rs: a
     store's, never the launcher's). `ours` is this checkout's image. `s` is
     the run's checks (`check`, `note`); `say` prints a line of the run's
-    log; `clock` and `wait` are the time."""
+    log; `clock` and `wait` are the time. `published` answers the chart
+    version the run came from, and `kept_at` is where restarted containers'
+    logs go (none: nowhere)."""
 
     def __init__(self, namespace, release, full, ours, leased, stepping, run=subprocess.run, say=print,
-                 threaded=True, clock=time.time, wait=time.sleep):
+                 threaded=True, clock=time.time, wait=time.sleep, published=lambda: "", kept_at=KEPT_AT):
         self.namespace, self.release, self.full, self.ours = namespace, release, full, ours
         self.leased, self.stepping, self.run, self.say, self.threaded = list(leased), stepping, run, say, threaded
         self.clock, self.wait = clock, wait
+        self.published, self.kept_at, self.wrote = published, kept_at, False
         self.watch, self.kept = None, {}
 
     def begin(self, s, what):
@@ -903,6 +1012,43 @@ class Rolls:
         return seats_passed(now["holders"], now["pods"], [c for c in self.leased if c not in but], self.ours,
                             self.full)
 
+    def jobs(self):
+        """The release's Jobs now (`listed`), asked for once a second for
+        FIRST_LOOK_WITHIN until the cluster answers."""
+        began = self.clock()
+        while True:
+            there = listed(self.watch.asked("get", "jobs", "-l", f"app.kubernetes.io/instance={self.release}",
+                                            "-o", "json"))
+            if there is not None or self.clock() - began >= FIRST_LOOK_WITHIN:
+                return there
+            self.wait(1)
+
+    def keep_restarts(self, roll, what):
+        """Each restarted container of the runtime's last lines, and those
+        of each pod that held its store's Lease in the roll -- as read while
+        it went, or now -- in the file at `kept_at`, one for the run."""
+        restarts = [e for e in roll["events"] if e["what"] == "restarted" and e["runtime"]]
+        if not restarts or not self.kept_at:
+            return
+        parts, leases = [], []
+        for event in restarts:
+            parts += [f"== {what}: {event['who']}/{event['container']} restarted {event['by']} time(s), ended with exit "
+                      f"{event['exit']}; its last lines before:", *event["said"]]
+            leases.append(f"{self.full}-{roll['pods'][event['who']]['component']}")
+        for lease in dict.fromkeys(leases):
+            held = [roll["first"]["holders"].get(lease, "")] + [e["held"] for e in roll["events"]
+                                                                if e["what"] == "holder" and e["who"] == lease]
+            for who in dict.fromkeys(filter(None, held)):
+                there = who in roll["last"]["pods"]
+                parts += [f"== {what}: {who}, which held {lease}{'' if there else ', gone'}; its last lines:",
+                          *((self.watch.lines(who, "--all-containers", f"--tail={BEFORE}") if there else [])
+                            or roll["said"].get(who, []))]
+        with open(self.kept_at, "a" if self.wrote else "w", encoding="utf-8") as kept:
+            kept.write("\n".join(parts) + "\n")
+        self.wrote = True
+        self.say(f"    | {what}: the last {BEFORE} lines of each restarted container, and of each pod that held its "
+                 f"store's Lease, are kept in {self.kept_at}")
+
     def end(self, s, what, across=False, upgrade=False, but=(), broker=True):
         """After a roll: the watch stopped, what it saw printed, and the
         roll held to its rules. An `upgrade` restarts nothing and keeps each
@@ -915,7 +1061,9 @@ class Rolls:
         rules that begin there judged nothing: a fault, but where the run
         does not wait for the broker's servers itself (`broker` false:
         NATS's one-way step)."""
-        roll, self.watch = self.watch.stop(), None
+        roll = self.watch.stop()
+        self.keep_restarts(roll, what)
+        there, self.watch = self.jobs(), None
         for line in told(roll):
             self.say(f"    | {what}, watched: {line}")
         for component, pod in sorted(self.kept.items()):
@@ -923,13 +1071,22 @@ class Rolls:
             s.note(f"{what}: the {component}'s writer {pod} was steered to be kept: "
                    + (f"{first} went first, the writer itself: the preference was not honoured" if first == pod
                       else f"{first} went first, as steered" if first else "the roll deleted no pod of it"))
+        again = replaced(roll)
+        s.note(f"{what}: pods of the database's set replaced in this roll: {len(again)} ({', '.join(again) or 'none'})")
+        published = Published(self.published(), again, self.stepping)
         faults, allowed = restarts_as_ruled(roll, self.stepping if across else (), self.ours, self.full,
-                                            across=across, refusing=but)
+                                            across=across, refusing=but, published=published)
         s.check(not faults, f"{what}: no container of the runtime restarted"
                 + (f", but a writer the rolled-back broker refused, each time ended with {STEPPED_DOWN} saying "
                    f"\"{REFUSED_BY_THE_BROKER}\" after the watch saw it hold its Lease: {len(allowed)} step-down(s) "
                    f"({'; '.join(allowed) or 'none stepped down'})"
                    if across else "") + (f"; not as ruled: {'; '.join(faults)}" if faults else ""))
+        revision, succeeded, failed = jobs_as_ruled(roll, there, self.ours, self.full, published,
+                                                    refusing=but)
+        s.check(not failed, f"{what}: every Job of this roll's revision {revision or '(not known)'} succeeded with no "
+                f"restart ({', '.join(succeeded) or 'none'})" + (f"; not as ruled: {'; '.join(failed)}" if failed else ""))
+        for line in published.allowed:
+            s.note(f"{what}: allowed, for the published release alone (rolls_published.py): {line}")
         others = [f"{e['who']}/{e['container']} ({e['by']}, exit {e['exit']})" for e in roll["events"]
                   if e["what"] == "restarted" and not e["runtime"]]
         if others:

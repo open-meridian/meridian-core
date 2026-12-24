@@ -6,10 +6,12 @@ and each rule is held to planted violations."""
 import json
 import pathlib
 import re
+import tempfile
 import time
 from types import SimpleNamespace
 
 import rolls
+import rolls_published
 
 FULL = "fo-meridian-runtime"
 OURS, THEIRS = "meridian-runtime:local", "ghcr.io/open-meridian/meridian-runtime:e3dd285"
@@ -46,6 +48,23 @@ def upgraded(rolled=3):
     """The broker's three servers in an upgrade, the first `rolled` of them
     on this checkout's image."""
     return [pod(name, OURS if n < rolled else THEIRS, component="broker") for n, name in enumerate(BROKERS)]
+
+
+def job_pod(job, uid="x7k2p", done=True, **how):
+    """A pod of the release's Job `job` (`<its name>-<revision>`), as
+    Kubernetes labels it: succeeded, or `done` false and running."""
+    made = pod(f"{FULL}-{job}-{uid}", ready=False, component=job.rpartition("-")[0], **how)
+    made["metadata"]["labels"]["job-name"] = f"{FULL}-{job}"
+    made["status"]["phase"] = "Succeeded" if done else "Running"
+    return made
+
+
+def database(*made_again):
+    """The database's three pods, those numbered in `made_again` replaced."""
+    pods = [pod(f"database-{n}", "postgres:local", component="database") for n in range(3)]
+    for n in made_again:
+        pods[n]["metadata"]["uid"] = "again"
+    return pods
 
 
 def pod(name, image=OURS, ready=True, going=False, restarts=0, ended=None, component=None):
@@ -302,12 +321,20 @@ class Checks:
         return [what for ok, what in self.checked if not ok]
 
 
-def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unanswered=0, **how):
+def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unanswered=0, published="", kept=None,
+           podless=(), jobs_read=True, **how):
     """`Rolls` driven over `looks` as e2e/failover/run.py drives it, a look
     a second: `(checks, asked, printed, seats)`. `said` is each pod's log,
     `(at, line)` in order, read as far as the look's time; `before` what a
     restarted container said; the first `unanswered` reads of the pods are
-    not answered."""
+    not answered. Where no look has a Job's pod, each of the chart's Jobs is
+    there and done from the second on. The release's Jobs are those its pods
+    name, and `podless`, `(name, succeeded)` each; `jobs_read` false and they
+    are not answered. `published` is the chart the run came from, and `kept`
+    where the restarted containers' logs go."""
+    if not any("job-name" in p["metadata"]["labels"] for pods, _ in looks for p in pods):
+        jobs = [job_pod(f"{name}-7") for name in ("migrate", "first-run", "settings-key", "dashboard-key")]
+        looks = looks[:1] + [([*pods, *jobs], holders) for pods, holders in looks[1:]]
     now, asked, printed, s = {"at": 0, "waited": 0, "reads": 0}, [], [], Checks()
 
     def kubectl(args, **_):
@@ -320,6 +347,14 @@ def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unan
             if now["reads"] <= unanswered:
                 return SimpleNamespace(returncode=1, stdout="")
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": pods}))
+        if "jobs" in args:
+            succeeded = {f"{FULL}-{name}": done for name, done in podless}
+            for each in (p for p in pods if "job-name" in p["metadata"]["labels"]):
+                name = each["metadata"]["labels"]["job-name"]
+                succeeded[name] = succeeded.get(name, False) or each["status"]["phase"] == "Succeeded"
+            return SimpleNamespace(returncode=0 if jobs_read else 1, stdout=json.dumps({"items": [
+                {"metadata": {"name": name}, "status": {"succeeded": 1} if done else {}}
+                for name, done in succeeded.items()]}))
         if "leases" in args:
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": [
                 {"metadata": {"name": f"{FULL}-{component}"}, "spec": {"holderIdentity": held and f"{held}_17"}}
@@ -328,6 +363,7 @@ def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unan
             line for at, line in (said or {}).get(args[4], []) if at <= now["at"]]
         return SimpleNamespace(returncode=0 if lines else 1, stdout="\n".join(lines))
     run = rolls.Rolls("ns", "fo", FULL, OURS, leased, stepping, run=kubectl, say=printed.append, threaded=False,
+                      published=lambda: published, kept_at=kept,
                       clock=lambda: 100.0 + now["at"] + now["waited"],
                       wait=lambda seconds: now.update(waited=now["waited"] + seconds))
     run.begin(s, "the roll")
@@ -354,25 +390,25 @@ def the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds):
           True, "the Lease's holder is given a deletion cost above its standby's before the roll")
     holds(seats == [True, True, True, False, False], True,
           f"the seat is not passed until a published pod holds the Lease, ready ({seats})")
-    holds([ok for ok, _ in s.checked] == [True] * 6 and "bor-new-w/bor restarted 1 time(s)" in s.checked[1][1]
+    holds([ok for ok, _ in s.checked] == [True] * 7 and "bor-new-w/bor restarted 1 time(s)" in s.checked[1][1]
           and "1 step-down(s)" in s.checked[1][1], True,
           f"a rollback across the grammar change, its kept writer stepped down once: {s.checked}")
     holds(any("bor-new-s went first, as steered" in note for note in s.noted), True, f"which pod went first: {s.noted}")
     holds(any("the roll, watched:" in line and "bor-new-w/bor: restarted 1 time(s)" in line for line in printed), True,
           "the roll's lines are printed in the run's log")
     s, _, _, _ = rolled(rolled_back(extra=launcher), before=said)
-    holds([ok for ok, _ in s.checked] == [True, False], True, f"the same roll not across the grammar change: {s.checked}")
+    holds([ok for ok, _ in s.checked] == [True, False, True], True, f"the same roll not across the grammar change: {s.checked}")
     s, _, _, _ = rolled(rolled_back(extra=launcher), before=said, across=True, stepping=())
-    holds([ok for ok, _ in s.checked] == [True, False, True, True, True, True], True,
+    holds([ok for ok, _ in s.checked] == [True, False, True, True, True, True, True], True,
           f"and of a store whose writer never steps down: {s.checked}")
     s, _, _, _ = rolled(rolled_back(held="", extra=launcher)[:5], before=said, across=True)
-    holds([ok for ok, _ in s.checked] == [True] * 5 + [False], True, f"a seat nobody took is a fault: {s.checked}")
+    holds([ok for ok, _ in s.checked] == [True] * 6 + [False], True, f"a seat nobody took is a fault: {s.checked}")
     s, _, _, _ = rolled(rolled_back(stepped=(0, None), extra=launcher), across=True)
-    holds([ok for ok, _ in s.checked] == [True] * 6
+    holds([ok for ok, _ in s.checked] == [True] * 7
           and any("bor-new-w did not step down" in note for note in s.noted), True,
           f"a kept writer deleted with no step-down restarts nothing, and the log says so: {s.checked} {s.noted}")
     s, _, _, _ = rolled(rolled_back(extra=launcher), before=said, upgrade=True)
-    holds([ok for ok, _ in s.checked] == [True, False, True, True, True, True, True], True,
+    holds([ok for ok, _ in s.checked] == [True, False, *[True] * 6], True,
           f"an upgrade restarts nothing: {s.checked}")
 
 
@@ -664,16 +700,19 @@ def a_watched_roll_holds_each_new_word_to_its_rule(holds):
     stood = [(1.5, stamped(1.5, standing + "following the writer until its lease lapses component=\"instrument\""))]
 
     def migrate(revision, done):
-        """A migrate Job's pod of the release, as its Job labels it."""
-        job = pod(f"{FULL}-migrate-{revision}-x7k2p", ready=False, component="migrate")
-        job["metadata"]["labels"]["job-name"] = f"{FULL}-migrate-{revision}"
-        job["status"]["phase"] = "Succeeded" if done else "Running"
-        return job
+        return job_pod(f"migrate-{revision}", done=done)
 
-    def waited(until, rolled=0, counted=None, restarted=None, more=2):
+    def uncounted_and(s, *words):
+        """A roll whose own migrate Job never succeeded: that is a fault of
+        its own, and one more says `words`."""
+        jobs = [what for what in s.failed() if "migrate-7-x7k2p has not succeeded" in what]
+        rest = [what for what in s.failed() if what not in jobs]
+        return len(jobs) == len(rest) == 1 and all(word in rest[0] for word in words)
+
+    def waited(until, rolled=0, counted=2, restarted=None, more=2):
         """`instrument-new-1` not ready from +1s to `until`, the broker's
         last server rolled at `rolled`; the roll's migrate Job, revision 7,
-        made at +1s and done at `counted`, or never, beside revision 6's,
+        made at +1s and done at `counted`, or never (none), beside revision 6's,
         done before the roll; its container restarted at `restarted`,
         ended with exit 0."""
         def at(look):
@@ -737,8 +776,8 @@ def a_watched_roll_holds_each_new_word_to_its_rule(holds):
     holds(only(s, "at another writer-group count than the record's 20.0s after the migrate Job was done, past "
                f"{rolls.COUNT_WITHIN}s"), True,
           f"planted: another count for 20 s after the migrate Job was done fails ({s.failed()})")
-    s = one(stood + at_another + [(30, word(30, ready))], until=32)
-    holds(only(s, f"{another}\" for 27.5s", "the roll saw no migrate Job of its own done"), True,
+    s = one(stood + at_another + [(30, word(30, ready))], until=32, counted=None)
+    holds(uncounted_and(s, f"{another}\" for 27.5s", "the roll saw no migrate Job of its own done"), True,
           f"planted: another count said in a roll whose own migrate Job was never seen done, an earlier revision's "
           f"done before it, fails: the word was held to nothing ({s.failed()})")
     s = one(stood + at_another, until=10 ** 6, more=-10 ** 6 + 60, counted=20)
@@ -757,7 +796,7 @@ def a_watched_roll_holds_each_new_word_to_its_rule(holds):
     holds(s.failed() == [] and any("ready again once the record answered its count" in what for _, what in s.checked),
           True, f"a turn to not ready that says another count, ready 6 s after the migrate Job, passes ({s.failed()})")
     s, _, _, _ = driven(turned(None), said={"instrument-new-1": turn, "instrument-new-2": started}, **instrument)
-    holds(only(s, "turned not ready +50s", "the roll saw no migrate Job of its own done"), True,
+    holds(uncounted_and(s, "turned not ready +50s", "the roll saw no migrate Job of its own done"), True,
           f"planted: the same turn in a roll with no migrate Job seen done fails ({s.failed()})")
 
     # The record holds no count yet (the decisions log, 2026-12-24, "what the
@@ -834,6 +873,188 @@ def the_words_a_standby_says_are_the_list(holds):
     holds(said == set(rolls.WORDS), True, f"in one and not the other: {sorted(said ^ set(rolls.WORDS))}; the words rolls.py knows are those crates/member says")
 
 
+def a_roll_holds_its_jobs_to_succeeding_on_a_line_of_their_own(holds):
+    """A Job's pod is no member of the runtime: every Job of the roll's own
+    revision succeeded with no restart (CI run 51541545223: two failed the
+    line of the members' restarts, and nothing said the Jobs had not
+    succeeded)."""
+    w = [pod("bor-new-w"), *upgraded()]
+
+    def rolled(*jobs, first=(), **how):
+        return driven([([*w, *first], {"bor": "bor-new-w"}), *[([*w, *each], {"bor": "bor-new-w"}) for each in jobs]],
+                      upgrade=True, **how)[0]
+
+    def named(s, *said):
+        return len(s.failed()) == 1 and "every Job of this roll's revision" in s.failed()[0] \
+            and all(each in s.failed()[0] for each in said)
+    migrate, running = job_pod("migrate-5"), job_pod("first-run-5", done=False)
+    s = rolled([job_pod("migrate-5", done=False), running], [migrate, job_pod("first-run-5")])
+    holds(s.failed() == [] and any("revision 5" in what and "first-run-5" in what and "migrate-5" in what
+                                   for _, what in s.checked), True,
+          f"Jobs: a roll whose every Job succeeded passes, each named with the revision ({s.checked})")
+    refused = "ERROR meridian_first_run: the first-run job stopped failed=GET /api/v1/x -> 403: {\"kind\":\"Status\"}"
+    again = job_pod("first-run-5", done=False, restarts=1, ended=1)
+    s = rolled([migrate, again], before=[(f"{FULL}-first-run-5-x7k2p", [refused])])
+    holds(named(s, "first-run-5-x7k2p/first-run restarted 1 time(s)", "has not succeeded", "-> 403"), True,
+          f"Jobs, planted: a Job of this revision restarted and not done fails, on the Jobs' line alone, its last "
+          f"words said ({s.failed()})")
+    s = rolled([migrate, again], [migrate, job_pod("first-run-5", restarts=1, ended=1)])
+    holds(named(s, "restarted 1 time(s)"), True, f"Jobs, planted: one that succeeded after a restart fails ({s.failed()})")
+    s = rolled([migrate, running])
+    holds(named(s, "first-run-5", "has not succeeded"), True, f"Jobs, planted: one still running at the end fails ({s.failed()})")
+    failed = job_pod("migrate-5", uid="aaaaa", done=False)
+    s = rolled([failed], [failed, migrate])
+    holds(named(s, "migrate-5-aaaaa has not succeeded"), True, f"Jobs, planted: one that succeeded at its second pod fails ({s.failed()})")
+    s = rolled([running], [job_pod("first-run-5")])
+    holds(named(s, "saw no migrate Job made"), True, f"Jobs, planted: a roll whose migrate Job was never seen fails ({s.failed()})")
+    # The release's own Jobs say which there are: one that never made a pod
+    # is in no look of the pods.
+    s = rolled([migrate], podless=[("first-run-5", False)])
+    holds(named(s, "first-run-5 has not succeeded", "no pod"), True,
+          f"Jobs, planted: one of this revision that never made a pod fails ({s.failed()})")
+    s = rolled([migrate], podless=[("first-run-4", False), ("backup-29432105", False), ("first-run-5", True)])
+    holds(s.failed() == [] and any("first-run-5" in what for _, what in s.checked), True,
+          f"Jobs: another revision's, or a CronJob's, is not this roll's; one that succeeded with no pod seen is "
+          f"({s.failed()})")
+    s = rolled([migrate], jobs_read=False)
+    holds(named(s, "Jobs were not read"), True, f"Jobs, planted: a release whose Jobs were not read fails ({s.failed()})")
+    # Another revision's, there from the roll before: its restart is a fault
+    # of its own, and its state is not this roll's.
+    left = job_pod("first-run-2", done=False)
+    s = rolled([migrate, left], [migrate], first=[left])
+    holds(s.failed() == [], True, "Jobs: another revision's, not done when the roll replaced it, is not this roll's")
+    s = rolled([migrate, job_pod("first-run-2", done=False, restarts=1, ended=1)], [migrate], first=[left])
+    holds(named(s, "first-run-2-x7k2p/first-run restarted 1 time(s)"), True,
+          f"Jobs, planted: another revision's of this checkout's image restarted in the roll fails ({s.failed()})")
+
+
+def a_roll_keeps_its_restarted_containers_logs_and_says_the_database_pods_replaced(holds):
+    """What CI run 51541545223 could not be asked: twelve lines a restarted
+    container were printed, none kept."""
+    long = [f"line {n}" for n in range(rolls.BEFORE)]
+    looks = rolled_back(extra=[])
+    looks = [([*pods, *database(*range(min(at, 2)))], holders) for at, (pods, holders) in enumerate(looks)]
+    with tempfile.TemporaryDirectory() as scratch:
+        kept = pathlib.Path(scratch, "kept.log")
+        s, _, printed, _ = driven(looks, before=[("bor-new-w", [*long[len(STEPPED):], *STEPPED])], across=True, kept=kept,
+                                  said={"bor-old-1": [(1, "the next holder's words")],
+                                        "bor-new-w": [(1, "the first holder's words")]})
+        text = kept.read_text() if kept.exists() else ""
+    holds(s.failed() == [] and f"line {rolls.BEFORE - 1}" in text and "bor-new-w/bor restarted" in text, True,
+          f"kept: a restarted container's {rolls.BEFORE} lines go to the file, not the {12} printed ({s.failed()})")
+    holds("the next holder's words" in text and "the first holder's words" in text, True,
+          "kept: and the last lines of each pod that held its store's Lease, there or gone")
+    holds(any("pods of the database's set replaced in this roll: 2 (database-0, database-1)" in line
+              for line in s.noted + printed), True, f"the database pods replaced are printed ({s.noted})")
+
+
+def the_published_releases_restarts_are_allowed_by_name_and_no_others(holds):
+    """The named allowance (rolls_published.py), each of its conditions
+    planted broken. The lines are CI run 51541545223's."""
+    last = rolls_published.LACKING
+    lease = ("INFO meridian_member::member::standing: this member holds the lease: taking the writer's partitions over "
+             "component=\"bor\"")
+    cut = ("ERROR meridian_bor: the book is unavailable: db error: FATAL: terminating connection due to administrator "
+           "command [sqlstate 57P01]")
+    seat = "INFO meridian_member::member: took the seat through the ownership record component=\"bor\" epoch=121 items=0"
+    fenced = ("ERROR meridian_member::member: stepping down: this member no longer writes component=\"bor\" "
+              "why=\"the store's epoch is 124, past this writer's 123\"")
+    a, b = [lease, cut], [seat, fenced]
+
+    def rolled(said=a, ended=1, image=THEIRS, again=(0,), version=last, times=1, component="bor", **how):
+        """A roll in which `<component>-old-1` restarted `times`, a look
+        each, the database's pods `again` replaced."""
+        name = f"{component}-old-1"
+        looks = [([pod("bor-new-w"), pod(name, image), *upgraded(), *database()], {"bor": "bor-new-w"})]
+        looks += [([pod("bor-new-w"), pod(name, image, restarts=n, ended=ended), *upgraded(), *database(*again)],
+                   {"bor": "bor-new-w"}) for n in range(1, times + 1)]
+        return driven(looks, before=[(name, said)], published=version, upgrade=True, **how)[0]
+
+    def red(s, *said):
+        return len(s.failed()) == 1 and "no container of the runtime restarted" in s.failed()[0] \
+            and all(each in s.failed()[0] for each in said)
+    for what, how, line in (("cut off after it took the Lease", {}, cut),
+                            ("fenced after its own seat", {"said": b, "ended": 75}, fenced)):
+        s = rolled(**how)
+        holds(s.failed() == [] and any("allowed" in note and line in note and last in note for note in s.noted), True,
+              f"published: a writer of it {what}, a database pod replaced, is allowed and printed with its line "
+              f"({s.failed()} {s.noted})")
+    ended = "INFO async_nats: event: closed"
+    detail = ["ERROR meridian_bor: the book is unavailable: db error: FATAL: the database system is not accepting "
+              "connections", "DETAIL: Hot standby mode is disabled. [sqlstate 57P03]", ""]
+    for what, said in (("a line of no error after it", [lease, cut, ended]),
+                       ("the database's own detail on lines of their own", [lease, *detail]),
+                       ("an earlier error of another cause", [lease, "ERROR meridian_bor: another cause", cut])):
+        s = rolled(said=said)
+        holds(s.failed() == [], True, f"published: a writer cut off, {what}, is allowed ({s.failed()})")
+    # The proof is the error it ended on: one it recovered from proves nothing.
+    another, pool = "ERROR meridian_bor: another cause", "ERROR r2d2: error connecting to server"
+    for what, said, code in (("cut off, then ended on another cause", [lease, cut, another], 1),
+                             ("a connection refused, then another cause", [lease, pool, another], 1),
+                             ("another cause, then a connection refused", [lease, another, pool], 1),
+                             ("cut off, then a panic", [lease, cut, "thread 'main' panicked at src/main.rs:1:1:"], 1),
+                             ("cut off, then an error with no level", [lease, cut, "Error: another cause"], 1),
+                             ("fenced, then another cause", [seat, fenced, CAUSE], 75),
+                             ("fenced before its own seat", [fenced, seat], 75)):
+        s = rolled(said=said, ended=code)
+        holds(red(s, "-old-1"), True, f"published, planted: {what} fails ({s.failed()})")
+    major, minor, build = last.split(".")
+    for version in (f"{major}.{minor}.{int(build) + 1}", f"{major}.{int(minor) + 1}.0"):
+        s = rolled(version=version)
+        holds(red(s, version, "LACKING"), True, f"published, planted: a newer version's restart fails ({s.failed()})")
+    for version in ("", "latest", f"{last}-rc1"):
+        s = rolled(version=version)
+        holds(red(s, "is not known"), True, f"published, planted: with its version {version!r} it fails ({s.failed()})")
+    s = rolled(again=())
+    holds(red(s, "no pod of the database's set replaced"), True,
+          f"published, planted: a restart with no database pod replaced fails ({s.failed()})")
+    s = rolled(again=(0, 1), times=2)
+    holds(s.failed() == [], True, f"published: two of one store, two database pods replaced, are allowed ({s.failed()})")
+    s = rolled(again=(0, 1), times=3)
+    holds(red(s, "2 of the bor allowed already"), True, f"published, planted: one too many fails ({s.failed()})")
+    s = rolled(image=OURS)
+    holds(red(s, "no container restarts in this roll"), True,
+          f"published, planted: the same restart of this checkout's release fails ({s.failed()})")
+    for what, how in (("said nothing of the database", {"said": [lease, "ERROR meridian_bor: another cause"]}),
+                      ("cut off before it held the Lease", {"said": [cut, lease]}),
+                      ("ended with 1 fenced", {"said": b}), ("ended with 75 cut off", {"ended": 75}),
+                      ("fenced with no seat of its own shown", {"said": [fenced], "ended": 75}),
+                      ("fenced, giving another cause", {"said": [seat, CAUSE], "ended": 75}),
+                      ("its log not read", {"said": []}), ("of a workload with no Lease", {"component": "dashboard"})):
+        s = rolled(**how)
+        holds(red(s, "-old-1"), True, f"published, planted: a restart {what} fails ({s.failed()})")
+
+    # The published chart's Job pods, refused their rights after a rollback.
+    # Its words are its code's (crates/first-run/src/cluster.rs and
+    # crates/first-run-bin at eece34f2): the run's log kept none.
+    refused = ('ERROR meridian_first_run: the first-run job stopped failed=GET /api/v1/namespaces/default/secrets/d -> '
+               '403: {"kind":"Status","status":"Failure","reason":"Forbidden","code":403}')
+    w = [pod("bor-old-1", THEIRS), *upgraded()]
+
+    def jobs(version=last, image=THEIRS, said=refused, job="first-run-2", previous=()):
+        name = f"{FULL}-{job}-x7k2p"
+        looks = [(w, {"bor": "bor-old-1"})] + [
+            ([*w, job_pod("migrate-2", image=THEIRS), job_pod(job, done=False, image=image, restarts=n, ended=1)],
+             {"bor": "bor-old-1"}) for n in (1, 2)]
+        lines = [(0, line) for line in ([said] if isinstance(said, str) else said) if line]
+        return driven(looks, said={name: lines}, before=[(name, previous)] if previous else (),
+                      published=version, upgrade=True)[0]
+    unread = "unable to retrieve container logs for containerd://a24a8af8165f"
+    s = jobs(previous=[unread])
+    holds(s.failed() == [] and any("allowed" in note and "-> 403" in note for note in s.noted), True,
+          f"published: its Job on its 403, said in its own log where the last container's was not kept, is allowed "
+          f"({s.failed()} {s.noted})")
+    for what, how in (("a newer version", {"version": f"{major}.{minor}.{int(build) + 1}"}),
+                      ("this checkout's image", {"image": OURS}), ("no 403 said", {"said": "ERROR: another cause"}),
+                      ("a 403 before another cause", {"said": [refused, refused.replace("403", "500")]}),
+                      ("a 403 said after another cause", {"said": [stamped(3, refused.replace("403", "500")),
+                                                                   stamped(1, refused)]}),
+                      ("no log read", {"said": "", "previous": [unread]}), ("the migrate Job", {"job": "migrate-2"})):
+        s = jobs(**how)
+        holds(len(s.failed()) == 1 and "every Job of this roll's revision" in s.failed()[0], True,
+              f"published, planted: a Job's restart with {what} fails ({s.failed()})")
+
+
 def self_test(holds):
     the_words_a_standby_says_are_the_list(holds)
     the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds)
@@ -842,3 +1063,6 @@ def self_test(holds):
     a_rollback_across_the_grammar_allows_the_kept_writers_one_step_down_and_no_other_restart(holds)
     an_upgrade_holds_each_standby_ready_beside_a_published_holder(holds)
     a_roll_keeps_which_pod_went_first_and_what_each_said_last(holds)
+    a_roll_holds_its_jobs_to_succeeding_on_a_line_of_their_own(holds)
+    a_roll_keeps_its_restarted_containers_logs_and_says_the_database_pods_replaced(holds)
+    the_published_releases_restarts_are_allowed_by_name_and_no_others(holds)

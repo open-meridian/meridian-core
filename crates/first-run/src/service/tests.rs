@@ -70,8 +70,11 @@ impl Cluster for Remembering {
         Ok(())
     }
 
-    async fn drop_own_rights(&self, binding: &str) -> Result<(), crate::cluster::ClusterError> {
-        self.done.lock().unwrap().push(format!("dropped {binding}"));
+    async fn drop_own_rights(&self, grant: &Grant) -> Result<(), crate::cluster::ClusterError> {
+        self.done
+            .lock()
+            .unwrap()
+            .push(format!("dropped {}", grant.binding));
         Ok(())
     }
 
@@ -118,7 +121,7 @@ impl Cluster for Refusing {
     async fn restart(&self, _: &str) -> Result<(), crate::cluster::ClusterError> {
         refuse_if(self.0, "restart")
     }
-    async fn drop_own_rights(&self, _: &str) -> Result<(), crate::cluster::ClusterError> {
+    async fn drop_own_rights(&self, _: &Grant) -> Result<(), crate::cluster::ClusterError> {
         refuse_if(self.0, "drop")
     }
 
@@ -183,7 +186,11 @@ fn names() -> Names {
         dashboard_oidc_secret: "m-dashboard-oidc".into(),
         ldap_bind_secret: "m-ldap-bind".into(),
         addresses_secret: "m-addresses".into(),
-        own_binding: "m-first-run".into(),
+        own_grant: Grant {
+            binding: "m-first-run".into(),
+            revision: "3".into(),
+            former: "m-first-run-old".into(),
+        },
         restart: vec!["m-conductor".into(), "m-dashboard".into()],
     }
 }

@@ -81,7 +81,11 @@ fn run() -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("signing-key") {
         let secret = required("MERIDIAN_DASHBOARD_SIGNING_SECRET")?;
         let config_map = required("MERIDIAN_DASHBOARD_KEYS_CONFIG_MAP")?;
-        let binding = required("MERIDIAN_DASHBOARD_KEY_BINDING")?;
+        let grant = meridian_first_run::cluster::Grant {
+            binding: required("MERIDIAN_DASHBOARD_KEY_BINDING")?,
+            revision: required("MERIDIAN_DASHBOARD_KEY_REVISION")?,
+            former: required("MERIDIAN_DASHBOARD_KEY_FORMER_BINDING")?,
+        };
         let cluster = meridian_first_run::cluster::ApiServer::in_cluster(clock())
             .map_err(|failed| failed.0)?;
         let done = tokio::runtime::Builder::new_current_thread()
@@ -92,7 +96,7 @@ fn run() -> Result<(), String> {
                 &cluster,
                 &secret,
                 &config_map,
-                &binding,
+                &grant,
                 now_ns(),
             ))?;
         match done {
