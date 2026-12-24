@@ -151,7 +151,8 @@ SCHEMAS_SQL = (
 # rolled-back release's members and the upgraded copies a stalled rollout
 # keeps do not hear each other, and a rolled-back member that subscribed
 # while its broker server was still the upgraded release's was refused, and
-# on that release is never ready again: a race for each pod. Until v33
+# is subscribed again only on its next connection, at a server rolled back
+# (crates/bus/src/nats/refused.rs): a race for each pod. Until v33
 # item 3 the rollback arms assert, across this change and no other, that
 # the rollback applies and nothing is lost, hold each pod that is not ready
 # to one of two reasons by what it said, restart nothing, assert nothing
@@ -159,9 +160,22 @@ SCHEMAS_SQL = (
 # consensus; decisions log 2026-12-18, the CTO's option 6).
 # INTERIM(v33): across the bus's grammar change (four-token request subjects to six) the rollback arms hold each pod that is not ready to a schema ahead of it or to the upgraded broker having refused its subscriptions, by its log, restart nothing and assert nothing served while rolled back, until v33 item 3 has `meridian rollback-deployment` name or restart a member the broker refused
 # What a member says, once for each, as the broker refuses a subscription
-# of its (crates/bus/src/nats.rs): on the release before this checkout it
-# then never says it serves.
+# of its (crates/bus/src/nats/refused.rs): it serves once a connection it
+# makes after is at a server that holds them.
 BROKER_REFUSED = "the broker refused a subscription"
+# What its client says as each connection to the broker is made: a refusal
+# said before the pod's last is of an earlier connection, and no reason
+# (the review of PR 254's merge, F4).
+CONNECTED = "event: connected"
+
+
+def refused_on_its_connection(lines):
+    """Whether `lines`, a pod's log in order, say BROKER_REFUSED after the
+    last CONNECTED they hold: refused on the connection the pod has now.
+    A pod refused once, connected again and then not ready for another
+    cause is not held to the refusal."""
+    last = max((at for at, line in enumerate(lines) if CONNECTED in line), default=-1)
+    return any(BROKER_REFUSED in line for line in lines[last + 1:])
 # The second reason, as the arms say it.
 REFUSED_BY_THE_UPGRADED_BROKER = "refused by the upgraded broker before its server was rolled back"
 
@@ -500,8 +514,9 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
                 faults.append(f"{who}: restarted {restarts} times, ended with {exits or 'no exit'}; up, not ready "
                               f"and never restarted wanted while no rolled-back copy of the {', '.join(waits)} "
                               f"is ready")
-            elif not waits and BROKER_REFUSED not in said.get(who, ""):
-                faults.append(f"{who}: not ready, and it has not said \"{BROKER_REFUSED}\": neither a schema "
+            elif not waits and not refused_on_its_connection(said.get(who, "").splitlines()):
+                faults.append(f"{who}: not ready, and it has not said \"{BROKER_REFUSED}\" on the connection it "
+                              f"has now: neither a schema "
                               f"ahead of it nor {REFUSED_BY_THE_UPGRADED_BROKER}")
         return faults
     left, waiting = [], set()
@@ -651,8 +666,8 @@ def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=
 
     `across` the bus's grammar change, every other pod of the rolled-back
     release that is not ready is read too: what this run of its container
-    said, whole, kept as its lines saying BROKER_REFUSED or SCHEMA_AHEAD
-    (the first three) and its last forty."""
+    said, whole, kept as its lines saying SCHEMA_AHEAD, or BROKER_REFUSED
+    after its last CONNECTED (the first three), and its last forty."""
     def asked(*args):
         done = run(["kubectl", "--namespace", namespace, *args], capture_output=True, text=True,
                               errors="replace")
@@ -677,7 +692,9 @@ def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=
                 and ours not in [c.get("image") for c in pod.get("spec", {}).get("containers", [])]:
             lines = run(["kubectl", "--namespace", namespace, "logs", pod["metadata"]["name"], "--all-containers"],
                         capture_output=True, text=True, errors="replace").stdout.splitlines()
-            named = [line for line in lines[:-40] if BROKER_REFUSED in line or SCHEMA_AHEAD in line][:3]
+            since = max((at for at, line in enumerate(lines) if CONNECTED in line), default=-1)
+            named = [line for at, line in enumerate(lines[:-40])
+                     if SCHEMA_AHEAD in line or BROKER_REFUSED in line and at > since][:3]
             said[pod["metadata"]["name"]] = "\n".join(named + lines[-40:])
     for pod in (p for workload in unraised for p in upgraded_pods(workload, items["pods"], ours)):
         said[pod["metadata"]["name"]] = waits_said(namespace, pod["metadata"]["name"], run)

@@ -9251,7 +9251,7 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=(), across=False):
                 f"({'; '.join(left[:2])}; {'; '.join(rollout.refusal_said(said)[:2])})")
     else:
         s.check(state == "rolled out", f"{what}: every workload of the release rolled out after the upgrade{but}"
-                + (f" ({'; '.join(left[:4])})" if left else ""))
+                + (f" ({'; '.join(left)})" if left else ""))
     return state
 
 

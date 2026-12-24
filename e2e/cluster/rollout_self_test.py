@@ -61,6 +61,14 @@ def across_the_grammar_each_unready_pod_is_held_to_a_named_reason(holds):
            pods=served + [back("instrument", True)], said={})
     judged(False, "a pod not ready for a third reason", said={"instrument-old-x": "the key could not be read"})
     judged(False, "a pod not ready whose log was not read", said={})
+    # The review of PR 254's merge, F4: the published release is subscribed
+    # again on its next connection (nats/refused.rs), so a refusal is a
+    # reason only where it was said after the pod's last "connected".
+    again = "INFO async_nats: event: connected"
+    judged(False, "a pod refused once, connected again, then not ready for another cause",
+           said={"instrument-old-x": f"{refusal}\n{again}\nERROR the key could not be read"})
+    judged(True, "a pod refused again on the connection it has now",
+           said={"instrument-old-x": f"{refusal}\n{again}\n{refusal}"})
     judged(False, "a pod of the upgraded release not ready",
            pods=served + [copy("instrument-new-a", "instrument", ours, False), back("instrument")])
     judged(False, "a refused pod that is not Running", pods=served + kept("instrument")
