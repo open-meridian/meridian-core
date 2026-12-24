@@ -42,8 +42,6 @@ impl StandingBy {
         elector: &mut Elector<L>,
         told: &mut tokio::sync::watch::Receiver<bool>,
     ) -> bool {
-        said().set_mode(Mode::Standby);
-        let reporting = tokio::spawn(report_forever(Arc::clone(&self.bus), self.component));
         // What its look at the Lease and its following tell each other:
         // the holder, and what became of its ask (`asked.rs`). The
         // launcher's standby follows and asks nobody: no gate is on its
@@ -51,6 +49,19 @@ impl StandingBy {
         let seen = self
             .domain
             .map(|domain| Arc::new(Asked::asking(&self.bus, domain)));
+        self.until_held_seeing(elector, told, seen).await
+    }
+
+    /// [`Self::until_held`], its look and its following telling each other
+    /// by `seen`: its own, or one a test reads.
+    pub(crate) async fn until_held_seeing<L: Leases>(
+        &self,
+        elector: &mut Elector<L>,
+        told: &mut tokio::sync::watch::Receiver<bool>,
+        seen: Option<Arc<Asked>>,
+    ) -> bool {
+        said().set_mode(Mode::Standby);
+        let reporting = tokio::spawn(report_forever(Arc::clone(&self.bus), self.component));
         let following = self.domain.zip(seen.clone()).map(|(domain, seen)| {
             tokio::spawn(follow_as(
                 Arc::clone(&self.bus),

@@ -16,7 +16,9 @@ use super::*;
 
 /// A broker's server as one member's bus sees it: the connection the
 /// member has now, the refusals of its subscription counted on it, and
-/// whether it refuses the member's asks, each counted as it is read.
+/// whether it refuses the member's asks. An ask it refuses is dropped, so
+/// its asker hears nothing for as long as it waits, as at a real server,
+/// and the refusal is counted as it is made.
 struct Broker {
     inner: meridian_bus::MemoryBackend,
     connection: AtomicU64,
@@ -42,16 +44,30 @@ impl meridian_bus::Backend for Broker {
     fn dropped(&self) -> u64 {
         self.inner.dropped()
     }
+    fn request<'a>(
+        &'a self,
+        topic: &'a str,
+        _: meridian_bus::Envelope,
+        timeout: Duration,
+    ) -> meridian_bus::Answer<'a> {
+        Box::pin(async move {
+            if !self.refuses_asks.load(Ordering::SeqCst) {
+                // Taken, and nobody serves it.
+                return Err(meridian_bus::BusError::NoHandler(topic.to_string()));
+            }
+            self.publishes.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(timeout).await;
+            Err(meridian_bus::BusError::Timeout {
+                topic: topic.to_string(),
+                timeout_ms: timeout.as_millis() as u64,
+            })
+        })
+    }
     fn refused(&self, _: &str) -> Refusals {
-        let publishes = if self.refuses_asks.load(Ordering::SeqCst) {
-            self.publishes.fetch_add(1, Ordering::SeqCst) + 1
-        } else {
-            self.publishes.load(Ordering::SeqCst)
-        };
         Refusals {
             connection: self.connection.load(Ordering::SeqCst),
             subscriptions: self.subscriptions.load(Ordering::SeqCst),
-            publishes,
+            publishes: self.publishes.load(Ordering::SeqCst),
         }
     }
 }
@@ -62,6 +78,7 @@ impl Broker {
     fn made_again(&self, subscriptions: u64, asks: bool) {
         self.connection.fetch_add(1, Ordering::SeqCst);
         self.subscriptions.store(subscriptions, Ordering::SeqCst);
+        self.publishes.store(0, Ordering::SeqCst);
         self.refuses_asks.store(asks, Ordering::SeqCst);
     }
 }
@@ -323,4 +340,102 @@ async fn a_standbys_following_tells_its_look_what_became_of_each_ask() {
         "asked on this connection, and taken"
     );
     following.abort();
+}
+
+/// The whole of it, by the loops a member runs (the review of
+/// ebbdb1e5..13e80b34, "Could each named test pass with its fault still
+/// in": three passed with their wiring removed): a store's writer keeping
+/// its lease ([`super::super::kept::leased`], which `Holding::keep` runs)
+/// and standing by on it ([`StandingBy::until_held`]'s body), on one
+/// broker and one Lease.
+///
+/// A writer the broker refuses steps down, its Lease given up. The same
+/// member comes back a standby at the server that refuses it, and takes
+/// nothing. Its connection made at a server that takes its ask, it takes
+/// the Lease.
+#[tokio::test(start_paused = true)]
+async fn a_refused_writer_steps_down_comes_back_a_standby_that_takes_nothing_and_takes_its_lease_once_its_ask_is_taken(
+) {
+    let api = Unreliable::default();
+    let (broker, bus) = a_broker("refused-wired");
+    let standing_by = StandingBy {
+        bus: Arc::clone(&bus),
+        component: "bor",
+        domain: Some("book"),
+        ready_lag: Duration::from_secs(5),
+        look_every: SECOND,
+        newer: None,
+    };
+    let (_never, told) = tokio::sync::watch::channel(false);
+    let member = |named: &str| {
+        Elector::new(
+            api.clone(),
+            crate::lease::Settings {
+                name: "release-bor".into(),
+                holder: named.into(),
+                renew: Duration::from_secs(2),
+                duration: Duration::from_secs(6),
+            },
+        )
+    };
+    // Its first start: its server takes its ask, nobody serves it, and it
+    // takes the free Lease.
+    let mut elector = member("bor-a_1");
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let held = tokio::time::timeout(
+        10 * SECOND,
+        standing_by.until_held_seeing(&mut elector, &mut told.clone(), Some(seen)),
+    )
+    .await;
+    assert_eq!(held, Ok(true), "its ask taken: it takes the free Lease");
+    let downs = Downs::default();
+    let said = Arc::clone(&downs);
+    super::super::kept::leased(
+        Arc::new(tokio::sync::Mutex::new(elector)),
+        Some((Arc::clone(&bus), "book")),
+        ("bor", ServingOn::default()),
+        || 5,
+        Arc::new(|| Ok(5)),
+        move |_, why| said.lock().unwrap().push(why.to_string()),
+    );
+    tokio::time::sleep(20 * SECOND).await;
+    assert!(downs.lock().unwrap().is_empty(), "not refused: it writes");
+    // Its broker's server rolls to one that refuses it.
+    broker.made_again(3, true);
+    tokio::time::sleep(9 * SECOND).await;
+    assert_eq!(
+        downs.lock().unwrap().first().map(String::as_str),
+        Some(REFUSED_BY_THE_BROKER),
+        "refused for a lease duration: it steps down"
+    );
+    assert_eq!(holder(&api), Some(String::new()), "its Lease given up");
+    // Its pod starts it again: a standby, on a new connection to the
+    // server that refuses it, its own Lease free before it.
+    broker.made_again(3, true);
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let back = {
+        let (standing_by, seen) = (standing_by.clone(), Arc::clone(&seen));
+        let (mut elector, mut told) = (member("bor-a_2"), told.clone());
+        tokio::spawn(async move {
+            standing_by
+                .until_held_seeing(&mut elector, &mut told, Some(seen))
+                .await
+        })
+    };
+    tokio::time::sleep(30 * SECOND).await;
+    assert_eq!(
+        holder(&api),
+        Some(String::new()),
+        "back a standby, refused: it takes nothing"
+    );
+    // A server that takes its ask.
+    broker.made_again(0, false);
+    assert_eq!(
+        tokio::time::timeout(10 * SECOND, back)
+            .await
+            .map(Result::ok),
+        Ok(Some(true)),
+        "its ask taken on the connection it has: it takes its Lease"
+    );
+    assert_eq!(holder(&api), Some("bor-a_2".into()));
 }

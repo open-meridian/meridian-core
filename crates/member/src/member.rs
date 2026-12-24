@@ -49,6 +49,7 @@ use crate::lease::{Elector, KubeLeases, Leases, Settings, Standing};
 use crate::{now_ns, var};
 
 mod asked;
+mod kept;
 mod refused;
 mod standing;
 
@@ -1400,37 +1401,18 @@ impl Holding {
             });
             return;
         };
-        let down = Arc::new(down);
-        // And released where the broker refuses it (M2 4.1.2): a store's
-        // writer alone, whose standby's ask is its gate (`member/refused.rs`).
-        if let Some((by, domain)) = self
+        let refused_by = self
             .standing_by
             .as_ref()
-            .and_then(|by| Some((by, by.domain?)))
-        {
-            let downing = Arc::clone(&down);
-            tokio::spawn(refused::while_writing(
-                Asked::asking(&by.bus, domain),
-                Arc::clone(&elector),
-                (component, serving_on.clone()),
-                move |component, why| downing(component, why),
-            ));
-        }
-        let downing = Arc::clone(&down);
-        tokio::spawn(watch_the_epoch(
-            Arc::clone(&elector),
-            component,
-            serving_on.clone(),
+            .and_then(|by| Some((Arc::clone(&by.bus), by.domain?)));
+        kept::leased(
+            elector,
+            refused_by,
+            (component, serving_on),
             mine,
             epoch_now,
-            move |component, why| downing(component, why),
-        ));
-        tokio::spawn(renew_while_writing(
-            elector,
-            component,
-            serving_on,
-            move |component, why| down(component, why),
-        ));
+            down,
+        );
     }
 
     /// What a task of this writer's own steps down with, giving the lease
