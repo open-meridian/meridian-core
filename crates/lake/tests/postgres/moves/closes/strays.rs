@@ -295,3 +295,30 @@ fn a_stray_the_named_range_has_aged_out_is_let_go_and_keeps_its_rows() {
         assert_eq!(kept, 2, "its rows");
     }
 }
+
+/// A write to a range held as a mismatch, open in two databases, is refused
+/// as one held for a reason read ([`meridian_lake::StoreError::Unserved`]),
+/// which the stream passes with a warning; one whose open is still owed
+/// waits, and the stream behind it (M2 6.2; the ruling of 2026-12-24).
+#[test]
+fn a_write_to_a_range_held_as_a_mismatch_is_told_from_one_whose_open_is_owed() {
+    let write = |made: &Beside| {
+        let rows = vec![trade(&made.range, "held", "BTC-USD", 11)];
+        made.zeros[0].record(&made.range, rows, 2_000)
+    };
+    let (made, mover) = stray("lake-stray-stated");
+    made.set(2, "head = head + 1");
+    stays_held(&made, &mover, "lake database 2 holds it through");
+    let refused = write(&made).expect_err("held");
+    assert!(
+        matches!(&refused, meridian_lake::StoreError::Unserved(words)
+            if words.contains("lake database 2 holds it through")),
+        "{refused:?}"
+    );
+    let owed = beside("lake-owed-waits");
+    let refused = write(&owed).expect_err("not opened yet");
+    assert!(
+        matches!(refused, meridian_lake::StoreError::Held(_)),
+        "{refused:?}"
+    );
+}

@@ -768,21 +768,32 @@ impl Mover {
         read: &AsRead,
     ) -> Result<()> {
         let d = other.database_number();
-        let why = match other.fence_head(partition, generation, named, Some(read)) {
+        let (why, read) = match other.fence_head(partition, generation, named, Some(read)) {
             Ok(Ok(None | Some(false))) => return Ok(()),
             // On what is no longer so: nothing fenced, and nothing held.
             Ok(Err(changed)) => return Err(StoreError::Unavailable(changed)),
-            Ok(Ok(Some(true))) => format!(
-                "its row in lake database {d} is open beside its move's, opened from a change \
-                 the record lost: fenced there, and opened nowhere until it is reconciled"
-            ),
-            Err(failed) => format!(
-                "lake database {d} did not answer the fence of its row there, which its open \
-                 waits for: {failed}"
-            ),
+            Ok(Ok(Some(true))) => {
+                let why = format!(
+                    "its row in lake database {d} is open beside its move's, opened from a \
+                     change the record lost: fenced there, and opened nowhere until it is \
+                     reconciled"
+                );
+                (why, true)
+            }
+            Err(failed) => {
+                let why = format!(
+                    "lake database {d} did not answer the fence of its row there, which its open \
+                     waits for: {failed}"
+                );
+                (why, false)
+            }
         };
         let words = meridian_changes::not_served(partition, &why);
-        opener.hold_one(partition, words.clone());
+        if read {
+            opener.hold_stated(partition, words.clone());
+        } else {
+            opener.hold_one(partition, words.clone());
+        }
         tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
         Err(StoreError::Unavailable(words))
     }

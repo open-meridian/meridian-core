@@ -716,7 +716,7 @@ impl PostgresStore {
         let back = match TakeBack::read(&mut tx, stream, (partition, target), source_was)? {
             Ok(back) => back,
             Err(words) => {
-                to.hold_one(partition, words.clone());
+                to.hold_stated(partition, words.clone());
                 return Err(StoreError::Unavailable(words));
             }
         };

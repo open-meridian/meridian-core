@@ -531,6 +531,7 @@ impl PostgresStore {
     }
 
     fn conn(&self) -> Result<Connection> {
+        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does and is refused naming no database, so its caller's deadline answers first, until rows PR 1b refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A new database timeline met, or a commit refused on one: looked at
         // before this connection is used (M2 4.6). What holds a commit to
@@ -2235,6 +2236,11 @@ impl PostgresStore {
             )
             .map_err(unavailable)?
             .map(|row| row.get(0));
+        self.found_beside(account_id, here)
+    }
+
+    /// [`Self::found`], this database's own row of the account read as `here`.
+    fn found_beside(&self, account_id: &str, here: Option<String>) -> Result<Found> {
         // Only an account moves between partitions, and only where the
         // book has several: any other key's row here, or none, is its
         // record, and no other database is asked for it.
@@ -2368,6 +2374,11 @@ impl PostgresStore {
     /// 2026-11-24, findings 1 and 3): on a connection waited for
     /// [`HEAD_CHECKOUT`] at most, each statement given as long, and any
     /// failure the act's refusal to be asked again -- never an answer.
+    /// The bound is on the wait for a connection and on the statement, not
+    /// on the pool's own check of an idle session it hands out: one of a
+    /// database gone silent since is held until the network ends it
+    /// (`tcp_user_timeout`, 5 s in the cluster), each idle session once.
+    // INTERIM(v32): the pool's check of an idle session is outside this read's bound, so the first reads of a database gone silent wait for the network to end each idle session (`tcp_user_timeout`) and not for HEAD_CHECKOUT, until the whole checkout is bounded (the review of PR 257's hand-on, finding 3)
     fn asked<T>(
         &self,
         account_id: &str,
@@ -3265,9 +3276,18 @@ impl PostgresStore {
     /// command, so its batch takes it for one in the partition found -- its
     /// first, or the one the record placed it first in (DL 2026-12-20,
     /// rows part 5 item 4, Q1).
-    fn found_for(&self, command: &mut Command) -> Result<String> {
+    ///
+    /// `handing` where this member's view holds the account in another
+    /// group's partition: the record is asked before this database
+    /// ([`Self::found_to_hand_on`]).
+    fn found_for(&self, command: &mut Command, handing: bool) -> Result<String> {
         command.nowhere_else = false;
-        match self.found(&command.account_id)? {
+        let found = if handing {
+            self.found_to_hand_on(&command.account_id)?
+        } else {
+            self.found(&command.account_id)?
+        };
+        match found {
             Found::Opening(to)
                 if self.groups.owns(&to)
                     && !crate::moves::is_book_open(
@@ -3363,7 +3383,7 @@ impl PostgresStore {
             if !self.groups.owns(&partition) {
                 // The guess read again from the record before the act is
                 // handed on: the account may have moved to this group's.
-                let found = self.found_for(&mut command)?;
+                let found = self.found_for(&mut command, true)?;
                 if found != partition {
                     self.place(account_id, &found);
                     partition = found;
@@ -3392,7 +3412,7 @@ impl PostgresStore {
                 Err(StoreError::Moved(now))
                     if now.is_empty() || self.closed_toward_another(&now) =>
                 {
-                    let found = self.found_for(&mut command)?;
+                    let found = self.found_for(&mut command, false)?;
                     self.place(account_id, &found);
                     partition = found;
                 }
@@ -3417,7 +3437,7 @@ impl PostgresStore {
                 // followed; naming the close's, answered from the close.
                 Err(StoreError::Left(to)) => {
                     if self.named_by_record(account_id, &partition) {
-                        let found = self.found_for(&mut command)?;
+                        let found = self.found_for(&mut command, false)?;
                         if found == partition {
                             return Err(StoreError::Held(format!(
                                 "account {account_id} is moving in {partition}: ask again in a moment"

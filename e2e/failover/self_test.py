@@ -184,6 +184,57 @@ class RolledOut(unittest.TestCase):
         self.assertTrue(run.rolled_out(), "its standby pod is never ready, by design")
 
 
+class ALossIsReadAgain(unittest.TestCase):
+    """An acknowledged write read at home in no database is read again
+    before it is counted lost: an account between its close and its open,
+    or opened between the reads of two databases, is at home in none for a
+    moment (the review of PR 257's hand-on, kept_book.sql)."""
+
+    def setUp(self):
+        self.saved = (run.driver_acked, run.driver_kept_each, run.store_databases, run.time.sleep)
+        run.driver_acked = lambda: {"order": {"o1": 5, "o2": 6}, "placement": {}, "price": {}}
+        run.store_databases = lambda store: [(0, None), (1, None)]
+        run.time.sleep = lambda seconds: None
+        self.lost = {kind: set(held) for kind, held in run.DRIVER_LOST.items()}
+        for held in run.DRIVER_LOST.values():
+            held.clear()
+
+    def tearDown(self):
+        run.driver_acked, run.driver_kept_each, run.store_databases, run.time.sleep = self.saved
+        for kind, held in self.lost.items():
+            run.DRIVER_LOST[kind] = held
+
+    def reads(self, *orders):
+        """Each read of the stores in turn, the last from then on: the
+        orders at home in database 0 and in database 1."""
+        said = [{"order": [set(zero), set(one)], "placement": [set(), set()], "price": [set(), set()]}
+                for zero, one in orders]
+        made = []
+
+        def each(pod=None):
+            made.append(1)
+            return said[min(len(made), len(said)) - 1]
+        run.driver_kept_each = each
+        return made
+
+    def test_a_write_at_home_nowhere_in_one_read_and_in_the_next_is_not_lost(self):
+        made = self.reads(({"o1"}, set()), ({"o1"}, {"o2"}))
+        rpo = run.store_rpo()
+        self.assertEqual(rpo["book"]["lost"], [])
+        self.assertEqual(len(made), 2)
+        self.assertEqual(rpo["book"]["by_database"], {"each": [1, 1], "none": 0})
+
+    def test_a_write_at_home_nowhere_in_every_read_is_lost(self):
+        made = self.reads(({"o1"}, set()))
+        self.assertEqual(run.store_rpo()["book"]["lost"], ["o2"])
+        self.assertEqual(len(made), 1 + run.LOSS_READ_AGAIN)
+
+    def test_nothing_lost_is_read_once(self):
+        made = self.reads(({"o1"}, {"o2"}))
+        self.assertEqual(run.store_rpo()["book"]["lost"], [])
+        self.assertEqual(len(made), 1)
+
+
 class ForwardEnds(unittest.TestCase):
     def test_a_get_whose_forward_ends_is_forwarded_anew_and_answered(self):
         server = Server(first_closed(lambda method, path: (200, None, "answered")))
@@ -1418,6 +1469,7 @@ from self_test_moves import (  # noqa: E402,F401
     AMovesCloseIsWhatItsMembersSaid,
     ATakeBackPointIsNoGroupsPlace,
     TakeoversAreOrderedByWhatTheirStampsShow,
+    TheLakesAssignmentIsRecordedAtItsWritersSweep,
     TheLakesGroupOneHoldsARangeUnderItsToken,
     TheRebalanceClassMovesTheDriversDatasetWhole,
 )

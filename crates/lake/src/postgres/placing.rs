@@ -34,8 +34,11 @@ pub(super) struct Placing {
 
 /// The open ranges here naming a writer's group that its raise passes by,
 /// each with the words it is held unserved with: placed by the record in
-/// another group or database, or a split's child it could not be asked of.
-pub(super) type Away = BTreeMap<String, String>;
+/// another group (`Ok`), as one past the count short of its last move's close
+/// is, or to be asked of again (`Err`), placed in another
+/// of this group's databases or a split's child the record did not answer
+/// for.
+pub(super) type Away = BTreeMap<String, std::result::Result<String, String>>;
 
 /// The record's store name for the lake's items.
 const LAKE: &str = "lake";
@@ -253,18 +256,22 @@ impl PostgresStore {
             match row {
                 Ok(Some(row)) if row.placed_away(mine, count, self.database) => {
                     let words = elsewhere(&item.item, &row);
-                    away.insert(item.item, words);
+                    let held = match row.names_another(mine, count) {
+                        true => Ok(words),
+                        false => Err(words),
+                    };
+                    away.insert(item.item, held);
                 }
                 // Past the count, short of its last move's close: served by
                 // no group, as one the take answered (`raise`).
                 Ok(Some(row)) if row.writer_group >= count => {
                     let short = row.short_of_close(&item.item, &self.named_here(), head);
-                    away.extend(short.map(|words| (item.item, words)));
+                    away.extend(short.map(|words| (item.item, Ok(words))));
                 }
                 Ok(_) => {}
                 Err(words) if crate::range::dataset_of(&item.item) != item.item => {
                     let held = not_asked(&item.item, &words);
-                    away.insert(item.item, held);
+                    away.insert(item.item, Err(held));
                     record = Err(words);
                 }
                 Err(words) => return Err(unread(words)),
@@ -278,9 +285,11 @@ impl PostgresStore {
     /// 3.3, higher). Until it is opened here again, a write finds it placed
     /// here ([`Self::ask_held`]), or this writer's next raise.
     pub(super) fn hold_away(&self, away: &Away) {
-        for (range, words) in away {
+        for (range, held) in away {
+            let (Ok(words) | Err(words)) = held;
             tracing::warn!(range, %words, "a range open here is not raised");
-            self.fence.hold_as_recorded(range, words.clone());
+            self.fence
+                .hold_as_recorded(range, words.clone(), held.is_ok());
         }
     }
 
@@ -366,35 +375,20 @@ impl PostgresStore {
         Ok(true)
     }
 
-    /// Before the transaction of a write of `rows` to `dataset`: each range
-    /// they go to that this writer holds as the record had it at its raise,
-    /// asked of the record again ([`Self::ask_held`]). A row goes to its
-    /// key's anchor's range where it is `kept`, else to its own subject's, as
-    /// the transaction places it. Nothing is read where nothing is held.
-    pub(super) fn asked_first<'a>(
+    /// Before the transaction of a write to `dataset` of rows with `anchors`:
+    /// each range they go to that this writer holds as the record had it at
+    /// its raise, asked of the record again ([`Self::ask_held`]). Nothing is
+    /// read, `anchors` included, where nothing is held.
+    pub(super) fn asked_first(
         &self,
         dataset: &str,
-        rows: impl Iterator<Item = &'a Observation> + Clone,
-        kept: bool,
+        anchors: impl FnOnce() -> Result<std::collections::BTreeSet<u16>>,
     ) -> Result<()> {
         let held = self.held_ranges(dataset);
         if held.is_empty() {
             return Ok(());
         }
-        let latest = if kept {
-            let mut conn = self.conn()?;
-            let from_latest = self.latest_all(&mut *conn)?;
-            latest_of_each(&mut *conn, dataset, rows.clone(), from_latest)?
-        } else {
-            BTreeMap::new()
-        };
-        let anchors: std::collections::BTreeSet<u16> = rows
-            .map(|row| {
-                latest
-                    .get(&key_of(row))
-                    .map_or_else(|| crate::range::hash(row.subject()), |held| held.anchor)
-            })
-            .collect();
+        let anchors = anchors()?;
         for range in held {
             let (_, lo, hi) = crate::range::parse(&range);
             if anchors.range(lo..=hi).next().is_some() {
@@ -402,6 +396,29 @@ impl PostgresStore {
             }
         }
         Ok(())
+    }
+
+    /// The anchors a transaction recording `rows` of `dataset` places them
+    /// by, for [`Self::asked_first`]: each key's as it is held, by the look
+    /// that transaction makes, whichever subject the row names. Its own look,
+    /// not [`crate::service::anchors_of_rows`], as it guards the transaction:
+    /// a key not held goes by each subject it is sent under, where the
+    /// transaction goes by the first, so it asks of more ranges, never fewer.
+    pub(super) fn recorded_by<'a>(
+        &self,
+        dataset: &str,
+        rows: impl Iterator<Item = &'a Observation> + Clone,
+    ) -> Result<std::collections::BTreeSet<u16>> {
+        let mut conn = self.conn()?;
+        let from_latest = self.latest_all(&mut *conn)?;
+        let latest = latest_of_each(&mut *conn, dataset, rows.clone(), from_latest)?;
+        Ok(rows
+            .map(|row| {
+                latest
+                    .get(&key_of(row))
+                    .map_or_else(|| crate::range::hash(row.subject()), |held| held.anchor)
+            })
+            .collect())
     }
 
     /// The ranges of `dataset` this writer holds as the record had them.
@@ -424,7 +441,7 @@ impl PostgresStore {
             return Ok(());
         }
         let row = self.recorded_row(item).map_err(|unread| {
-            self.fence.record_answered(item, Err(unread.clone()));
+            self.fence.ask_again(item, unread.clone());
             StoreError::Unavailable(unread)
         })?;
         let (mine, count) = (self.groups.mine(), self.groups.count());
@@ -447,8 +464,13 @@ impl PostgresStore {
                 return Ok(());
             }
         }
-        let placed_here = away.map_or(Ok(()), |row| Err(elsewhere(item, &row)));
-        self.fence.record_answered(item, placed_here);
+        match away {
+            None => self.fence.record_answered(item, Ok(())),
+            Some(row) if row.names_another(mine, count) => {
+                self.fence.record_answered(item, Err(elsewhere(item, &row)))
+            }
+            Some(row) => self.fence.ask_again(item, elsewhere(item, &row)),
+        }
         Ok(())
     }
 
@@ -463,7 +485,7 @@ impl PostgresStore {
             return Ok(());
         };
         if !self.fence.is_record_answered(item) {
-            return Err(StoreError::Unavailable(words));
+            return Err(self.held_unserved(item, words));
         }
         // The answer read before the lock: the record places the range
         // elsewhere only after its row here is let go, which `tx` sees.
@@ -477,7 +499,20 @@ impl PostgresStore {
         }
         self.fence
             .serve_held_for(&BTreeMap::from([(item.to_string(), words)]));
-        self.fence.serves(item).map_err(StoreError::Unavailable)
+        self.fence
+            .serves(item)
+            .map_err(|words| self.held_unserved(item, words))
+    }
+
+    /// What refuses a write to `item`, held unserved with `words`: told
+    /// apart by its hold, never by them. One held since with others is not
+    /// known, so to be asked again.
+    fn held_unserved(&self, item: &str, words: String) -> StoreError {
+        if self.fence.is_stated(item, &words) {
+            StoreError::Unserved(words)
+        } else {
+            StoreError::Unavailable(words)
+        }
     }
 
     /// The record's row for `item`; none where it holds none, or no record
@@ -550,7 +585,14 @@ impl PostgresStore {
         };
         let (mine, count) = (self.groups.mine(), self.groups.count());
         if row.placed_away(mine, count, self.database) {
-            return Err(StoreError::Unavailable(elsewhere(item, &row)));
+            // In this writer's own other database, it is nobody else's to
+            // record: asked again, never passed over by the stream.
+            // INTERIM(v32): where a failover left a range short of its last move's close in the database the ownership record places it in, and another failover reopened its old row, further on, in another database of the same writer group, each write to it goes to the further one and is refused here, UNAVAILABLE naming the range and the record's database, and that group's stream stops behind it, until the range's mover has copied it again from the one other database holding it whole at that close, or, where not exactly one does, until a person restores it
+            let words = elsewhere(item, &row);
+            return Err(match row.names_another(mine, count) {
+                true => StoreError::Unserved(words),
+                false => StoreError::Unavailable(words),
+            });
         }
         if row.closed_sequence.is_none() {
             return Ok(());
@@ -563,7 +605,7 @@ impl PostgresStore {
             .map_err(unavailable)?
             .get(0);
         match row.short_of_close(item, &self.named_here(), head.max(0) as u64) {
-            Some(words) => Err(StoreError::Unavailable(words)),
+            Some(words) => Err(StoreError::Unserved(words)),
             None => Ok(()),
         }
     }

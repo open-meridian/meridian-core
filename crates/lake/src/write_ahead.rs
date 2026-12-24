@@ -1702,7 +1702,7 @@ async fn written_until_gone(
             // Kept to be tried again one write at a time (step 3d, group
             // commit; section 6.5): a batch is at most 512 KiB.
             let each = (batch.len() > 1).then(|| batch.clone());
-            // INTERIM(v32): a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent and the cluster check's pause of the lake green
+            // INTERIM(v32): a write to a dataset wholly in a lake database that answers waits in the stream behind one to a database that does not: its caller hears DEADLINE_EXCEEDED, or OVERLOADED with a retry-after, and a write not acknowledged may have been recorded; so do a write to a dataset whose ranges span writer groups, kept by the lake or not, or to one it keeps whose ranges span databases, and every write behind it, while database 0 is silent, its aliases read there, or, for a key about a record that replaced another, while a database holding one of the dataset's open ranges is, and any other too while those do not hold all of them, as before a range has moved home; one to a dataset not kept whose ranges are one writer group's and span databases holds nothing behind it, its rows passed over meanwhile with a warning and served to no reader; such a write sent to a member itself, kept or not, is refused UNAVAILABLE meanwhile, to be sent again; ended by A2, which lands with the lake's test a_write_to_the_first_database_is_acknowledged_while_the_second_is_silent green; the cluster check's pause of the lake is not asserted while this stands, and a run that keeps its bound says the registered gap was not met here, never that it is closed
             // Where a move's switch holds it past its bound, each write
             // this group answers is refused for it (review c5r M2).
             let held = writer.held_refusals(&batch);
@@ -1712,7 +1712,10 @@ async fn written_until_gone(
                 // stream's order. One that fails alone too stops here, and the
                 // writer goes on from the position the lake holds, as ever.
                 // INTERIM(v32): a write to a range this writer holds and does not serve is refused here each time it is taken, with every row written beside it to its dataset's other ranges, so nothing behind it in the stream is recorded for this writer's group, its other ranges' writes too, until that range is served again; gone when v32 takes the stream off the write path
-                (Err(StoreError::Unavailable(failed)), Some(each)) => {
+                (
+                    Err(StoreError::Unavailable(failed) | StoreError::Unserved(failed)),
+                    Some(each),
+                ) => {
                     tracing::warn!(
                         failed,
                         writes = each.len(),

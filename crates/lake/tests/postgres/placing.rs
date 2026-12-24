@@ -25,12 +25,6 @@ struct Placing {
 fn placing(tag: &str) -> Placing {
     let (url, migrated) = isolated(tag);
     drop(migrated);
-    let one = Arc::new(
-        PostgresStore::connect(&url, 4)
-            .unwrap()
-            .with_groups(Groups::new(1, 2).unwrap()),
-    );
-    one.adopt().unwrap();
     let record = Scratch::ownership_record(
         &test_database(),
         &unique(&format!("{tag}_record")).replace(['-', ':'], "_"),
@@ -42,17 +36,36 @@ fn placing(tag: &str) -> Placing {
             .unwrap();
     }
     meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
+    let (one, seat) = writer_of(1, &url, &record);
+    Placing {
+        url,
+        record,
+        one,
+        seat,
+    }
+}
+
+/// `group`'s writer of the lake at `url`, taken over under its seat's token
+/// from `record`, placing its new datasets through it.
+fn writer_of(group: u32, url: &str, record: &Scratch) -> (Arc<PostgresStore>, Token) {
+    let member = format!("lake-{group}");
+    let one = Arc::new(
+        PostgresStore::connect(url, 4)
+            .unwrap()
+            .with_groups(Groups::new(group, 2).unwrap()),
+    );
+    one.adopt().unwrap();
     let taken = meridian_changes::seat::take_items(
-        &*opener(&record),
-        &seat_of(1),
-        "lake-1",
+        &*opener(record),
+        &seat_of(group),
+        &member,
         "a test's writer",
     )
     .unwrap();
     Store::take_over(
         one.as_ref(),
         &meridian_changes::TookOver {
-            member: "lake-1".into(),
+            member: member.clone(),
             previous: String::new(),
             why: "a test's takeover".into(),
             at_ns: 1,
@@ -63,20 +76,15 @@ fn placing(tag: &str) -> Placing {
     .unwrap();
     let seat = taken.token;
     one.places_through_record(
-        opener(&record),
+        opener(record),
         Arc::new(move || {
             Some(assignment::Mover {
-                holder: "lake-1".into(),
+                holder: member.clone(),
                 seat,
             })
         }),
     );
-    Placing {
-        url,
-        record,
-        one,
-        seat,
-    }
+    (one, seat)
 }
 
 fn seat_of(writer_group: u32) -> Seat {
@@ -684,4 +692,149 @@ fn a_head_opened_between_a_looks_learn_and_its_raise_costs_one_look() {
     );
     write(&one, &moved, "after").expect("and the writer commits there");
     assert_eq!(head_row(&url, &moved).unwrap().1, opened);
+}
+
+/// Two members' broker: a write handed to a writer group is answered by
+/// the member that serves it, and noted.
+#[derive(Default)]
+pub(super) struct Handing {
+    inner: meridian_bus::MemoryBackend,
+    serving: std::sync::Mutex<std::collections::BTreeMap<u32, meridian_bus::Handler>>,
+    handed: std::sync::Mutex<Vec<u32>>,
+}
+
+impl meridian_bus::Backend for Handing {
+    fn publish(
+        &self,
+        topic: &str,
+        envelope: meridian_bus::Envelope,
+    ) -> Result<u64, meridian_bus::BusError> {
+        self.inner.publish(topic, envelope)
+    }
+
+    fn subscribe(&self, pattern: &str) -> meridian_bus::Subscription {
+        self.inner.subscribe(pattern)
+    }
+
+    fn subscribe_shared(&self, pattern: &str, group: &str) -> meridian_bus::Subscription {
+        self.inner.subscribe_shared(pattern, group)
+    }
+
+    fn dropped(&self) -> u64 {
+        self.inner.dropped()
+    }
+
+    fn serve_group(&self, _: &str, _: &str, group: u32, handler: meridian_bus::Handler) {
+        self.serving.lock().unwrap().insert(group, handler);
+    }
+
+    fn request_to_group<'a>(
+        &'a self,
+        topic: &'a str,
+        envelope: meridian_bus::Envelope,
+        _: std::time::Duration,
+        group: u32,
+    ) -> meridian_bus::Answer<'a> {
+        self.handed.lock().unwrap().push(group);
+        let handler = Arc::clone(&self.serving.lock().unwrap()[&group]);
+        Box::pin(async move {
+            let answered = tokio::task::spawn_blocking(move || handler(envelope));
+            match answered.await.unwrap() {
+                Ok((payload_type, payload)) => Ok(meridian_bus::Envelope {
+                    meta: None,
+                    payload_type,
+                    payload,
+                }),
+                Err(detail) => Err(meridian_bus::BusError::HandlerFailed {
+                    topic: topic.to_string(),
+                    detail,
+                }),
+            }
+        })
+    }
+}
+
+/// One write naming two datasets, asked of group 1: the first new, and
+/// placed with group 0 by the record since; the second group 1's own, and
+/// refused. The write is refused as the second is, and handed to nobody.
+/// Before, the mark the first left had the bus hand it whole to group 0,
+/// which took the first's row and answered a success: the second's was
+/// recorded nowhere, and its sender told it was.
+#[test]
+fn a_write_whose_second_dataset_is_refused_is_never_answered_by_the_first_ones_group() {
+    use meridian_domain::v1::{RecordObservationsReply, RecordTradesRequest};
+    use meridian_lake::service;
+    use prost::Message;
+    let lake = placing("place_mark");
+    let (zero, seat) = writer_of(0, &lake.url, &lake.record);
+    // The first by its name is the first written.
+    let (first, second) = (owned_by(1, "a"), owned_by(1, "b"));
+    write(&lake.one, &second, "held").expect("begun by its own group");
+    let by = assignment::Mover {
+        holder: "lake-0".into(),
+        seat,
+    };
+    let to_zero = assignment::Change::Assign {
+        writer_group: 0,
+        database: 0,
+    };
+    assignment::set(&*opener(&lake.record), &item(&first), &to_zero, &by)
+        .unwrap_or_else(|_| panic!("the record places it with group 0"));
+    // Group 0's member knows it for its own; group 1's has not heard.
+    zero.groups().assign(&first, Some(0));
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let broker = Arc::new(Handing::default());
+    let serving = [zero, Arc::clone(&lake.one)].map(|store| {
+        let groups = store.groups();
+        let (bus, served) = ha_lake_on(broker.clone(), store, groups, "coinbase-1", &first);
+        served.configured(&kept(&[&first, &second]));
+        bus.hand_writes_on(
+            service::INTERNAL_RECORD,
+            groups.mine(),
+            service::is_record_write,
+        );
+        (bus, served)
+    });
+    // The second's row restates its key at another valid time (rule 5).
+    let trades = [(&first, "new", 10), (&second, "held", 11)]
+        .map(
+            |(dataset, key, at)| match trade(dataset, key, "BTC-USD", at) {
+                Observation::Trade(trade) => *trade,
+                _ => unreachable!(),
+            },
+        )
+        .to_vec();
+    let answered = runtime.block_on(
+        serving[1].0.call_stamped(
+            service::RECORD_TRADES,
+            "meridian.v1.RecordTradesRequest",
+            RecordTradesRequest {
+                trades,
+                want_id: String::new(),
+            }
+            .encode_to_vec(),
+            None,
+            Some(std::time::Duration::from_secs(20)),
+            &meridian_bus::Stamp {
+                account_scope: Some(vec![]),
+                ..Default::default()
+            },
+        ),
+    );
+    let handed = broker.handed.lock().unwrap().clone();
+    let refused = answered
+        .map(|(_, reply)| RecordObservationsReply::decode(&reply[..]).unwrap())
+        .expect_err("the second's row is recorded nowhere")
+        .to_string();
+    assert!(
+        refused.contains("trades[1].meta.valid_from_ns"),
+        "{refused}"
+    );
+    assert!(handed.is_empty(), "handed on to {handed:?}");
+    assert_eq!(head_row(&lake.url, &first), None, "nothing of it recorded");
+    // The broker holds the handlers, and each its bus, which holds the
+    // broker: the stores, and the record they read, are never dropped.
+    lake.record.drop_now();
 }

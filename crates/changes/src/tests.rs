@@ -605,8 +605,8 @@ fn an_item_held_as_the_record_had_it_is_told_from_the_others() {
     let fence = Fence::new();
     fence.hold_unserved([("P1".to_string(), "silent".to_string())].into());
     fence.hold_one("P2", "moving".into());
-    fence.hold_as_recorded("P3", "elsewhere".into());
-    fence.hold_as_recorded("P4", "short".into());
+    fence.hold_as_recorded("P3", "elsewhere".into(), true);
+    fence.hold_as_recorded("P4", "short".into(), true);
     fence.hold_one("P4", "moving".into());
     assert_eq!(fence.held_as_recorded(), ["P3"]);
     for item in ["P1", "P2", "P4"] {
@@ -624,6 +624,45 @@ fn an_item_held_as_the_record_had_it_is_told_from_the_others() {
     for item in ["P1", "P2", "P4"] {
         assert!(fence.serves(item).is_err(), "{item}");
     }
+}
+
+/// An item held for a reason read is told from one held because something
+/// did not answer, or for a move's moment, by its hold and never by its
+/// words.
+#[test]
+fn an_item_held_for_a_reason_read_is_told_from_one_not_answered_for() {
+    let fence = Fence::new();
+    fence.hold_unserved([("P1".to_string(), "why".to_string())].into());
+    fence.hold_one("P2", "why".into());
+    fence.hold_stated("P3", "why".into());
+    fence.hold_as_recorded("P4", "why".into(), true);
+    fence.hold_as_recorded("P5", "why".into(), false);
+    let stated = |item| fence.is_stated(item, "why");
+    assert_eq!(
+        ["P1", "P2", "P3", "P4", "P5"].map(stated),
+        [false, false, true, true, false]
+    );
+    assert!(!fence.is_stated("P3", "another why"));
+    fence.ask_again("P3", "no answer".into());
+    assert!(stated("P3"), "not the record's to say");
+    fence.ask_again("P4", "no answer".into());
+    assert_eq!(fence.serves("P4"), Err("no answer".into()));
+    assert!(!fence.is_stated("P4", "no answer") && fence.is_held_as_recorded("P4"));
+    fence.record_answered("P4", Err("elsewhere".into()));
+    assert!(fence.is_stated("P4", "elsewhere"));
+}
+
+/// What a mover found of an item it owes is a reason read only where it is
+/// a mismatch: an open not made yet is waited for, never passed over.
+#[test]
+fn an_item_whose_open_is_owed_is_told_from_one_held_as_a_mismatch() {
+    let fence = Fence::new();
+    fence.hold_owed("P1", "why".into(), true);
+    fence.hold_owed("P2", "why".into(), false);
+    assert_eq!(
+        ["P1", "P2"].map(|item| fence.is_stated(item, "why")),
+        [true, false]
+    );
 }
 
 /// M2 3.3, 4.6: a writer's token and the identity it was made good on are

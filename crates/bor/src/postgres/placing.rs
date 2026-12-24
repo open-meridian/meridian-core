@@ -113,6 +113,102 @@ impl PostgresStore {
         }))
     }
 
+    /// [`Self::found`] for an act this member's view holds in another
+    /// group's partition, read before it is handed on (M2 4.5, "which
+    /// wins: the record's row"; 6.2; DL 2026-12-24, "an act that lands on a
+    /// member of a silent database's group" and "PR 257's hand-on after
+    /// its review"). The store asked is its own group's home, which may be
+    /// silent while the account's is not.
+    ///
+    /// - A key that is no account's never moves: handed on where it
+    ///   starts, nothing read. A pause, on `~control`, never waits on a
+    ///   database that is not its own.
+    /// - One partition, one database, or no record wired:
+    ///   [`Self::found`]. With one database there is no other to be
+    ///   silent, and this database's row is read first as it always was.
+    /// - Several databases: the record is asked first. Naming another
+    ///   group's partition, that group answers for it and no database is
+    ///   asked -- one read of this database fewer than [`Self::found`]
+    ///   makes.
+    /// - Naming a partition of this group's, or holding no row: this
+    ///   database's own row, read as another database's is
+    ///   ([`Self::account_row_asked`]); unread, the act is refused, to be
+    ///   asked again. The record naming this group's partition and the row
+    ///   another group's, the account is between its close and its switch
+    ///   in the record, this group's to make (M2 4.2): held for it,
+    ///   whatever database the row's partition is written in -- handed to
+    ///   the group it goes to, that group hands it back by the record's
+    ///   row until its caller's deadline. Otherwise the row decides as in
+    ///   [`Self::found`]. A record holding no row is never taken for an
+    ///   account placed nowhere while that row is unread: the seed reads
+    ///   the journals, so an account placed before it and never written
+    ///   has a row here and none in the record.
+    /// - The record not answering (M2 6.1): this database's own row
+    ///   settles it where it holds one, as before the record was asked
+    ///   first -- a row naming a partition written here is answered with
+    ///   no record read. No row, or the row unread, is refused naming the
+    ///   control database: never "not placed".
+    ///
+    /// The bound on the own row's read is [`Self::asked`]'s: on the
+    /// checkout's wait and on the statement, not on the pool's check of an
+    /// idle session, which a database that went silent holds until the
+    /// network ends it (`tcp_user_timeout`).
+    pub(super) fn found_to_hand_on(&self, account_id: &str) -> Result<Found> {
+        if !crate::store::is_account(account_id) {
+            return Ok(Found::Here(first_partition_of(account_id).to_string()));
+        }
+        if self.partitions < 2 || self.other_databases().is_empty() {
+            return self.found(account_id);
+        }
+        match self.recorded_now(account_id) {
+            Ok(None) => self.found(account_id),
+            // INTERIM(v32): the record names a partition the book has closed and moved on from, the account opened elsewhere since -- after a rollback to a release from before the record, a move there and an upgrade again -- so once the member of the account's group has forgotten it, its acts are handed to the closed partition's group, which holds them, and refused until then; ended by the seed run again, which follows the journals (the second review of PR 257's hand-on, finding 1)
+            // INTERIM(v32): the record names a partition the book has closed and moved on from where the control database lost the move's switch, by a failover or by a restore to before it: the account's acts are refused as after a rollback, until then; ended by the reconcile of the record with the books at its new generation (the second review of PR 257's hand-on, finding 1)
+            Ok(Some(Some(held))) if !self.groups.owns(&held.partition) => {
+                Ok(Found::Elsewhere(held.partition))
+            }
+            // INTERIM(v32): this database's own row is asked where the record's item row places this group's partition in another database, so with this member's home silent and its view naming another group's partition, an act on its own group's item in a healthy database is refused for the outage, until rows PR 1b answers it as elsewhere and hands it to this group's database before any batch here; and where that own row is a stale one, left by let-gos that failed, naming another group's partition while the record places the account in this group's other database, the act is held as between its close and its switch for as long as the row stays, ended by the same answer (the review of PR 257's hand-on, finding 6; its second review, finding 4)
+            Ok(Some(held)) => match self.account_row_asked(account_id)? {
+                Some(here) if held.is_some() && !self.groups.owns(&here) => {
+                    Ok(Found::Switching(here))
+                }
+                here => self.found_beside(account_id, here),
+            },
+            Err(silent) => match self.account_row_asked(account_id) {
+                Ok(Some(here)) => self.found_beside(account_id, Some(here)),
+                _ => Err(silent),
+            },
+        }
+    }
+
+    /// Whether `account_id` needs placing by this database's own row of
+    /// it, read as another database's is ([`Self::account_row_asked`]):
+    /// none, it does. Unread, it is refused, to be asked again, never
+    /// placed first (M2 section 5 rule 8). [`Store::placement_needed`]
+    /// asks it of the database the record's first placement names, and of
+    /// its own for an account the record holds no row of: one placed
+    /// before the record's seed and never written has a row here and none
+    /// in the record (DL 2026-12-24, as [`Self::found_to_hand_on`]). With
+    /// one database there is no other to be silent, and the read waits for
+    /// the pool as every read of it does: a busy pool is no refusal.
+    pub(crate) fn placement_needed_by_row(&self, account_id: &str) -> Result<bool> {
+        if self.partitions < 2 || self.placement_cached(account_id).is_some() {
+            return Ok(false);
+        }
+        let row = if self.other_databases().is_empty() {
+            self.account_row(account_id)?
+        } else {
+            self.account_row_asked(account_id)?
+        };
+        match row {
+            Some(partition) => {
+                self.place(account_id, &partition);
+                Ok(false)
+            }
+            None => Ok(true),
+        }
+    }
+
     /// The database `partition` is written in: the one the record's item
     /// row names (`named`, M2 2.3), else the one this member took it in
     /// with its seat, where its group owns it still by the view, else its

@@ -226,8 +226,20 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         paused, row = second.pause_faults(second.FLOOD_ITEM, [1000], 0, 40000, 15), "v32\ta row"
         self.assertTrue(paused)
         self.assertEqual(second.pause_as_registered("lake", paused, row, 15), [])
-        # Held beside its row: the check fails and says to delete the row.
-        self.names(second.pause_as_registered("lake", [], row, 15), "delete the row", "write_ahead.rs")
+        self.assertIn("a known gap until A2, not asserted", second.gap_said("lake", paused, row))
+        # The bound kept beside its row is no fault (PR 257, run 51527790962:
+        # the surviving item and the killed database were different groups',
+        # so the gap was not met). Said so, and never read as closed.
+        self.assertEqual(second.pause_as_registered("lake", [], row, 15), [])
+        kept = second.gap_said("lake", [], row)
+        self.assertIn("the registered gap was not met here", kept)
+        self.assertIn("not closed", kept)
+        self.assertNotIn("delete the row", kept)
+        # Nothing is said where no gap is registered, nor for the book.
+        self.assertEqual(second.gap_said("lake", [], ""), "")
+        self.assertEqual(second.gap_said("lake", paused, ""), "")
+        self.assertEqual(second.gap_said("book", [], row), "")
+        self.assertEqual(second.gap_said("book", paused, row), "")
         # Its row gone, the pause is asserted; the book's always is.
         self.assertEqual(second.pause_as_registered("lake", paused, "", 15), paused)
         self.assertEqual(second.pause_as_registered("lake", [], "", 15), [])
@@ -399,6 +411,54 @@ class TheClassAsksForItsArrangement(unittest.TestCase):
         self.assertIn("faults += pause_said(s, h, what, store, item, began_ms, ended_ms)", lose)
         self.assertRegex(lose, r'\n    if store == "lake":\n        beside_the_gap\(')
         self.assertEqual(source.count("pause_as_registered("), 2, "asked by pause_said alone")
+        said = source[source.index("def pause_said("):source.index("def beside_the_gap(")]
+        self.assertIn("s.note(f\"{what} first database: {known}\")", said, "what the gap's row left unasserted is said")
+
+    def test_the_gaps_marker_ends_with_its_unit_test_and_never_with_a_bound_kept_here(self):
+        place, words = second.PAUSE_GAP
+        root = os.path.join(os.path.dirname(second.__file__), "..", "..")
+        with open(os.path.join(root, place), encoding="utf-8") as held:
+            marker = next(line for line in held if "// INTERIM" in line and words in line)
+        self.assertIn("the registered gap was not met here", marker)
+        self.assertNotIn("pause of the lake green", marker)
+        self.assertTrue(second.pause_gap(), "its row in the register, generated from the marker")
+
+    def test_a_key_is_held_only_where_its_account_is_placed(self):
+        # PR 257, run 51527790962: the desk's account moved from database 1
+        # into database 0, which had let its old partition (P0) go; its
+        # rows there keep P0's label. And what a source keeps of an account
+        # it closed toward P3, another database's, is a copy from then on.
+        import sqlite3
+        heads = "create table book_partition_head (partition text, sequence integer, state text);"
+        tables = (heads + "create table book_account (account_id text, partition text);"
+                  "create table book_order (order_id text, account_id text, partition text);"
+                  "create table book_placement (placement_id text, account_id text, partition text);")
+        target, source = sqlite3.connect(":memory:"), sqlite3.connect(":memory:")
+        target.executescript(
+            tables + "insert into book_partition_head values ('P0', 7738, 'let-go'), ('P3', 12, 'open');"
+            "insert into book_account values ('ACC-DRIVE-DESK', 'P3');"
+            "insert into book_order values ('ORD-1', 'ACC-DRIVE-DESK', 'P0'), ('ORD-3', 'ACC-DRIVE-DESK', 'P3'),"
+            " ('ORD-9', 'ACC-OTHER', 'P3');"
+            "insert into book_placement values ('PLC-1', 'ACC-DRIVE-DESK', 'P0');")
+        source.executescript(
+            tables + "insert into book_partition_head values ('P0', 7800, 'open'), ('P3', 0, 'open');"
+            "insert into book_account values ('ACC-DRIVE-DESK', 'P3'), ('ACC-DRIVE-GONE', 'P0');"
+            "insert into book_order values ('ORD-1', 'ACC-DRIVE-DESK', 'P0'), ('ORD-2', 'ACC-DRIVE-DESK', 'P0'),"
+            " ('ORD-5', 'ACC-DRIVE-GONE', 'P0'), ('ORD-6', 'ACC-DRIVE-NOROW', 'P0');")
+
+        def home(db, kind):
+            store, sql = run.KEPT_SQL[kind]
+            self.assertEqual(store, "book")
+            return run.home_keys("\n".join(row[0] for row in db.execute(sql).fetchall()))
+        self.assertEqual(home(target, "order"), {"ORD-1", "ORD-3"})
+        self.assertEqual(home(target, "placement"), {"PLC-1"})
+        # ORD-2, lost in the target, is not held by the source that closed
+        # its account; an account still placed there is; one with no row is not.
+        self.assertEqual(home(source, "order"), {"ORD-5"})
+        for kind in ("order", "placement"):
+            self.assertNotIn("r.partition", run.KEPT_SQL[kind][1], "never by the row's own label")
+            self.assertNotIn("\n", run.KEPT_SQL[kind][1])
+            self.assertNotIn("--", run.KEPT_SQL[kind][1])
 
     def test_the_pulse_keeps_every_write_not_acknowledged(self):
         driver = open(os.path.join(os.path.dirname(run.__file__), "driver.py"), encoding="utf-8").read()

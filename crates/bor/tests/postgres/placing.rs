@@ -1422,3 +1422,6 @@ async fn a_write_between_a_close_and_its_switch_into_another_of_the_groups_datab
     );
     blocking(move || drop(h));
 }
+
+#[path = "placing/hand_on.rs"]
+mod hand_on;

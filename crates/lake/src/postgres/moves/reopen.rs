@@ -256,6 +256,12 @@ impl PostgresStore {
         self.fence.settled(item);
     }
 
+    /// [`Self::hold_one`], for a reason read that may last until a person
+    /// acts ([`meridian_changes::Fence::hold_stated`]).
+    pub fn hold_stated(&self, item: &str, why: String) {
+        self.fence.hold_stated(item, self.with_its_stream(why));
+    }
+
     /// `why`, a hold's words, and in `ha` what waits with it.
     pub(super) fn with_its_stream(&self, why: String) -> String {
         match self.stream_identity() {

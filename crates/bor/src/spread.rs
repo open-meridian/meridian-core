@@ -924,7 +924,8 @@ impl Store for Spread {
         //   book's, and it is placed again, in the record's partition. One
         //   database asked, never every head read to find it
         //   ([`Self::of`]), which waits a pool's 30 s on a database out of
-        //   reach;
+        //   reach; its row there unread, the act is refused, to be asked
+        //   again, never placed again;
         // - any other cause: not placed again, its act held for its open;
         // - no row: placed first.
         if !crate::store::is_account(account_id) {
@@ -941,10 +942,13 @@ impl Store for Spread {
                     let d = self
                         .own()
                         .database_of_partition(&held.partition, held.database);
-                    Ok(self.database(d).placement_held(account_id).is_none())
+                    self.database(d).placement_needed_by_row(account_id)
                 }
                 Some(_) => Ok(false),
-                None => self.own().placement_needed(account_id),
+                // Its own database's row. Either row is read within a
+                // bound, and never taken for none while it is unread (M2
+                // section 5 rule 8; DL 2026-12-24).
+                None => self.own().placement_needed_by_row(account_id),
             };
         }
         if self.placed_now(account_id)?.is_some() {
@@ -959,6 +963,7 @@ impl Store for Spread {
         // Its item not served (E3): its database raised again, once, and
         // placed there if it answers; else refused by name, never waited on
         // -- an item a move holds too, its words naming it (M2 4.2 step 5).
+        // INTERIM(v32): the database of another group's partition this member has not settled is looked for by its head in every database, so a first placement in a healthy one waits the pool's 30 s for an unrelated silent one, until rows PR 1b takes the database the record names for the partition (M2 6.2; the second review of PR 257's hand-on, finding 3)
         let served = |partition: &str| -> Result<()> {
             let store = self.database(self.of(partition));
             if let Err(why) = store.serves(partition) {
@@ -1313,6 +1318,7 @@ impl Store for Spread {
 
     fn owner(&self, record: Record, id: &str) -> Result<Option<String>> {
         // INTERIM(v32): each database is asked, database 0 first, so an act naming an order, a placement, an execution or a booking and no account is refused unavailable while one asked before its own is silent, until rows PR 1b takes the first owner any database names and refuses only where none is named and one is silent
+        // INTERIM(v32): an account a database holds a row of and the record none -- placed before the record's seed and never written -- is acted on by the member that finds that row with no row written in the record, so another group's member, finding none, places it first by its key: the same partition unless the partition count or its owner label changed since, where two databases would journal it, until rows PR 1b writes the record's row where the own row is adopted (the review of PR 257's hand-on, finding 7)
         for store in &self.stores {
             if let Some(owner) = store.owner(record, id)? {
                 return Ok(Some(owner));

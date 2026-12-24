@@ -2310,6 +2310,7 @@ fn again(failed: &StoreError) -> StoreError {
         StoreError::PositionMoved(words) => StoreError::PositionMoved(words.clone()),
         StoreError::SchemaAhead(words) => StoreError::SchemaAhead(words.clone()),
         StoreError::Unavailable(words) => StoreError::Unavailable(words.clone()),
+        StoreError::Unserved(words) => StoreError::Unserved(words.clone()),
         StoreError::NotOwned { partition, group } => StoreError::NotOwned {
             partition: partition.clone(),
             group: *group,
@@ -2506,7 +2507,9 @@ impl PostgresStore {
         // Adopted before a connection is taken: one store never waits on
         // itself for a second (step 3a).
         self.epoch_now()?;
-        self.asked_first(dataset, parts.iter().flatten(), true)?;
+        self.asked_first(dataset, || {
+            self.recorded_by(dataset, parts.iter().flatten())
+        })?;
         let mut conn = self.conn()?;
         self.prepare(&mut conn, &[dataset])?;
         self.placed_first(&mut conn, &[dataset])?;
@@ -2640,12 +2643,16 @@ impl PostgresStore {
         self.ranges_seen_are(dataset, &ranges);
         let from_latest = self.latest_all(tx)?;
         let latest = latest_of_each(tx, dataset, parts.iter().flatten(), from_latest)?;
-        // The aliases, read only where a key held names another subject.
+        // The aliases, read only where a key is about two subjects: the one
+        // it is held about, or its first row's here, and another row's.
+        let mut about: std::collections::HashMap<(i16, &str), &str> =
+            std::collections::HashMap::new();
         let differs = parts.iter().flatten().any(|row| {
-            !latest.is_empty()
-                && latest
-                    .get(&key_of(row))
-                    .is_some_and(|held| held.row.subject() != row.subject())
+            let key = (row.data_type().code(), row.meta().row_key.as_str());
+            let first = *about.entry(key).or_insert_with(|| {
+                (latest.get(&key_of(row))).map_or(row.subject(), |held| held.row.subject())
+            });
+            first != row.subject()
         });
         let aliases = if differs {
             aliases_in(tx)?
@@ -3473,16 +3480,20 @@ struct MonthsMade {
     refused: bool,
 }
 
-/// What refuses a write-ahead batch whole (step 3d): a part held by a
-/// move's switch, or a part with a range another writer group owns.
+/// What refuses a write-ahead batch whole: any part's refusal, so no row is
+/// passed over by the stream's place, but one that is the part's own answer
+/// -- the lake's rule 5, or its plugin shard's epoch passed -- and one of a
+/// range held unserved in another of the lake's databases for a reason read
+/// (M2 6.2; the ruling of 2026-12-24). A refusal of no kind named here
+/// refuses the batch.
 pub(crate) fn write_ahead_refusal<'a>(
     refused: impl IntoIterator<Item = &'a StoreError>,
-    mine: u32,
 ) -> Option<StoreError> {
     refused.into_iter().find_map(|failed| match failed {
-        StoreError::Held(_) => Some(again(failed)),
-        StoreError::NotOwned { group, .. } if *group != mine => Some(again(failed)),
-        _ => None,
+        StoreError::KeyFixed { .. } | StoreError::ShardFenced(_) => None,
+        // INTERIM(v32): a write in the stream to a range that another of the lake's databases holds unserved, or its own where the write's rows are split between databases, for a reason read (the ownership record places it elsewhere, it is short of its last move's close, or it is unserved until it is reconciled) is passed over and its rows are not recorded, so a row whose write was acknowledged can be absent from the lake, with a warning in the log naming its dataset, its rows and why: a caller still waiting on this group hears the refusal by name, one that gave up hears nothing, and where another group answers the write the refusal is dropped and that caller may be told its rows are kept; any other write to such a range in the member's own database stops the stream instead; the two differ until A2 takes the stream off the write path
+        StoreError::Unserved(_) => None,
+        _ => Some(again(failed)),
     })
 }
 
@@ -3502,7 +3513,9 @@ impl PostgresStore {
         let datasets: Vec<&str> = datasets.into_iter().collect();
         for of in &datasets {
             let parts = batch.parts.iter().filter(|(dataset, _)| dataset == of);
-            self.asked_first(of, parts.flat_map(|(_, rows)| rows), true)?;
+            self.asked_first(of, || {
+                self.recorded_by(of, parts.flat_map(|(_, rows)| rows))
+            })?;
         }
         let mut conn = self.conn()?;
         self.prepare(&mut conn, &datasets)?;
@@ -3585,10 +3598,9 @@ impl PostgresStore {
             // committed past, a held range's rows would be left to nobody if the
             // switch aborted, and a refused part's rows of this group's own
             // ranges to nobody at all.
-            if let Some(refused) = write_ahead_refusal(
-                answered.iter().filter_map(|part| part.as_ref().err()),
-                self.groups.mine(),
-            ) {
+            if let Some(refused) =
+                write_ahead_refusal(answered.iter().filter_map(|part| part.as_ref().err()))
+            {
                 return Err(refused);
             }
             // What this group's rows of each write split across groups did
@@ -3818,7 +3830,7 @@ impl Store for PostgresStore {
             // An unexpected database error: each part tried again alone
             // (section 6.5), so it is refused only for the part it was. A
             // part that did commit is decided unchanged the second time.
-            Err(StoreError::Unavailable(failed)) => {
+            Err(StoreError::Unavailable(failed) | StoreError::Unserved(failed)) => {
                 tracing::warn!(
                     dataset,
                     parts = each.len(),
@@ -4331,7 +4343,9 @@ impl Store for PostgresStore {
         if !several {
             self.owned(dataset)?;
         }
-        self.asked_first(dataset, rows.iter(), false)?;
+        // Read before the transaction, as its rows were routed here.
+        let anchors = crate::service::anchors_of_rows(self.groups, self, dataset, &rows)?;
+        self.asked_first(dataset, || Ok(anchors.iter().copied().collect()))?;
         let mut conn = self.conn()?;
         self.placed_first(&mut conn, &[dataset])?;
         transaction::write(&mut conn, unavailable, |tx| {
@@ -4341,8 +4355,8 @@ impl Store for PostgresStore {
                 return Err(StoreError::ShardFenced(fenced));
             }
             lock_dataset(tx, dataset)?;
-            // Each row in the open range of its first subject's hash, as a kept
-            // row is placed (step 3d): numbered there, its values kept nowhere.
+            // Each row in the open range holding its anchor (step 3d):
+            // numbered there, its values kept nowhere.
             // With several groups, each range's row taken as a batch takes it,
             // and the rows refused whole where one is held by a move's switch
             // or another group's: the lake routes them again (section 6.8).
@@ -4352,8 +4366,7 @@ impl Store for PostgresStore {
                 (open_ranges(&mut **tx, dataset)?, BTreeMap::new())
             };
             let mut by_range: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
-            for row in rows {
-                let anchor = crate::range::hash(row.subject());
+            for (row, anchor) in rows.into_iter().zip(anchors) {
                 by_range
                     .entry(crate::range::placed(dataset, &ranges, anchor).into_owned())
                     .or_default()

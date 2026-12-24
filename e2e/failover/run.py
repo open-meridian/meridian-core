@@ -2347,17 +2347,26 @@ def driver_acked():
 
 
 # What the stores hold of the driver, by kind: the store, and its read --
-# each key, and whether this database is its partition's or range's home:
-# 'left' where its head here is one a move let go (LET_GO), so the
-# key is a copy the move left behind, never read (the review's M1: a lake
-# move keeps the source's rows).
+# each key, and whether this database is its home: 'left' where the key is
+# a copy a move left behind, never read (the review's M1: a lake move keeps
+# the source's rows).
+#
+# The book's (kept_book.sql, which says why): by where the key's account is
+# placed in that database, never by the partition its row was written
+# under, which a move between databases copies as it was (PR 257, run
+# 51527790962). The lake's: by its row's range, whose head here a move let
+# go (LET_GO).
+def kept_book_sql(table, key):
+    """kept_book.sql's read of `table`, each row named by `key`: one
+    statement on one line."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kept_book.sql"), encoding="utf-8") as held:
+        said = " ".join(line.strip() for line in held if not line.startswith("--"))
+    return " ".join(said.split()).replace("{table}", table).replace("{key}", key)
+
+
 KEPT_SQL = {
-    "order": ("book", "select o.order_id || '|' || case when exists (select 1 from book_partition_head h "
-                      "where h.partition = o.partition and h.state = 'let-go') then 'left' else 'home' end "
-                      "from book_order o where o.account_id like 'ACC-DRIVE-%'"),
-    "placement": ("book", "select p.placement_id || '|' || case when exists (select 1 from book_partition_head h "
-                          "where h.partition = p.partition and h.state = 'let-go') then 'left' else 'home' end "
-                          "from book_placement p where p.account_id like 'ACC-DRIVE-%'"),
+    "order": ("book", kept_book_sql("book_order", "order_id")),
+    "placement": ("book", kept_book_sql("book_placement", "placement_id")),
     # A row's range: its `partition`, or its dataset's whole range where
     # it names none (kept before 3d).
     "price": ("lake", "select r.row_key || '|' || case when exists (select 1 from lake_partition p "
@@ -2413,6 +2422,29 @@ def where_kept(ids, each):
     return {(kind, i): tuple(d for d, held in enumerate(each[kind]) if i in held) for kind, i in ids}
 
 
+# How many times a loss is read again before it fails a run, and how long
+# between two reads.
+LOSS_READ_AGAIN = 3
+LOSS_READ_EVERY_S = 2
+
+
+def kept_read_again(ids, each, pod=None):
+    """`each` (driver_kept_each), read again while one of `ids` ((kind, id)
+    pairs) is at home in none of its store's databases: a loss is read
+    again before it fails the run. Each database is read on its own, so an
+    account between its close in one and its open in another, or opened
+    between the two reads, is at home in neither for that read (the review
+    of PR 257's hand-on). A key found at home in a later read is counted
+    where that read found it; what an earlier read found stays."""
+    for _ in range(LOSS_READ_AGAIN):
+        if all(where_kept(ids, each).values()):
+            break
+        time.sleep(LOSS_READ_EVERY_S)
+        again = driver_kept_each(pod)
+        each = {kind: [held | more for held, more in zip(each[kind], again[kind])] for kind in each}
+    return each
+
+
 def kept_by_database(acked, each):
     """Per store, how many of the acknowledged writes each of its databases
     holds, and how many none holds: counts only."""
@@ -2443,7 +2475,7 @@ def moved_and_kept(s, what, sampled):
     left behind in a database it left counts for nothing (the review's M2)
     -- and some are in database 1: the run shows writes moving, none
     vanishing (CI 43788516279 read the first database alone)."""
-    now = where_kept(set(sampled), driver_kept_each())
+    now = where_kept(set(sampled), kept_read_again({key for key, was in sampled.items() if was}, driver_kept_each()))
     for store, kinds in KEPT_KINDS.items():
         mine = [key for key in sampled if key[0] in kinds]
         shifts = {}
@@ -2474,9 +2506,12 @@ def store_rpo(since_ms=0, pod=None, each=None):
     for in the book's and the lake's own rows, in every database of each
     (read after what was acknowledged, so nothing acknowledged after is
     counted). Says the acknowledgements since `since_ms`, what is newly
-    lost (in none of them), and how many each database holds."""
+    lost (in none of them, read again before it is counted:
+    kept_read_again), and how many each database holds."""
     acked = driver_acked()
     each = each if each is not None else driver_kept_each(pod)
+    each = kept_read_again({(kind, i) for kind in KEPT_SQL for i in acked.get(kind, {})
+                            if i not in DRIVER_LOST[kind]}, each, pod)
     kept = driver_kept(each=each)
     said = {}
     for name, kinds in (("book", ("order", "placement")), ("lake", ("price",))):
@@ -10267,6 +10302,11 @@ def handed_on_counts():
 # gate's and the switch's bound each").
 SWEEP_EVERY_S = 60
 SWITCH_SECONDS = 30
+# The lake's own sweep, as its service runs it (meridian_bus::SWEEP_EVERY;
+# the lake's service.rs, `serve_grouped`): group 0's writer records each
+# range's writer group where it changed (`Lake::assign`) as it starts and at
+# each of these after.
+ASSIGN_EVERY_S = 15
 
 
 def sweep_moves_within(in_turn):
@@ -10318,6 +10358,44 @@ def lake_moved_by_the_count(s, dataset, group=1):
     there = happens(moved, within)
     s.check(there, f"writer groups: the lake's sweep has {dataset} open at writer group {group}, its own by the "
             f"count, before it is read (its row: {said[0] or 'none'}; {round(time.time() - began)} s of {within})")
+    return there
+
+
+def owner_record(partition, group):
+    """What a `PartitionOwner` naming `partition` at writer group `group`
+    holds, as the lake writes it in its `control` partition (prost, fields
+    in number order): `partition` (field 2), then `group` (field 3), side by
+    side. Group 0 is proto3's default and is not written, so only a group
+    past it is asked; the name and the group each fit one length byte."""
+    name = partition.encode()
+    assert 0 < group < 128 and len(name) < 128, (partition, group)
+    return bytes([0x12, len(name)]) + name + bytes([0x18, group])
+
+
+def lake_owner_recorded(s, partition, group=1):
+    """The lake's `control` partition holds `partition`'s `PartitionOwner`
+    at writer group `group` (the resilience spec's section 6.1 and its
+    names: "a partition's assignment to its group", kept in `control`),
+    waited for as the product writes it: by group 0's writer at its start
+    and at each of its sweeps after (`Lake::assign`), never in the move's
+    own transaction. A range the count's sweep moved after that writer
+    started is recorded at its next sweep, ASSIGN_EVERY_S on; one more is
+    allowed for a sweep that met a new timeline's raise and recorded none.
+    PR CI 51584223733 read once, 14.0 s after group 0's writer served, and
+    counted none; the two records were written 1.0 s later."""
+    within = 2 * ASSIGN_EVERY_S
+    held = owner_record(partition, group).hex()
+    count = [""]
+
+    def recorded():
+        count[0] = psql("select count(*) from lake_control_change where kind = 'meridian.v1.PartitionOwner' "
+                        f"and position(decode('{held}', 'hex') in body) > 0").strip()
+        return count[0].isdigit() and int(count[0]) > 0
+    began = time.time()
+    there = happens(recorded, within)
+    s.check(there, f"writer groups: the lake's {partition} recorded at writer group {group} in its control "
+            f"partition, by its writer's next sweep ({count[0] or 'no'} record(s); "
+            f"{round(time.time() - began)} s of {within})")
     return there
 
 
@@ -10431,9 +10509,9 @@ def writer_groups(s):
     s.check(by_one.isdigit() and int(by_one) > 0,
             f"writer groups: the driver's prices committed by the lake's group 1 since, at that epoch "
             f"({by_one} rows)")
-    owners = psql("select count(*) from lake_control_change where kind = 'meridian.v1.PartitionOwner'").strip()
-    s.check(owners.isdigit() and int(owners) > 0,
-            f"writer groups: the lake's datasets' groups recorded in its control partition ({owners} records)")
+    # The driver's dataset's own record, at group 1, waited for: group 0's
+    # writer writes it at a sweep, not as the count's move commits.
+    lake_owner_recorded(s, "drive-data:drive")
     # The book: P0 group 1's, control group 0's, each its own epoch. Read
     # in one statement and once settled, as the lake's.
     def book_groups():

@@ -47,11 +47,12 @@ FLOOD_ITEM = "drive-flood:drive"
 WRITTEN_AT_LEAST = 5
 WRITTEN_WITHIN_S = 60
 # The lake's pause, the one assertion of the class not held yet: a write to
-# the surviving database waits for the silent one until A2. Expected only
+# the surviving database waits for the silent one until A2. Not asserted
 # while the register keeps the gap's row, which names it in these words
-# (tools/interims.tsv, generated from the marker in the file named).
+# (tools/interims.tsv, generated from the marker in the file named); a run
+# that keeps the bound beside the row did not meet the gap, and says so.
 INTERIMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools", "interims.tsv")
-PAUSE_GAP = ("crates/lake/src/write_ahead.rs", "the cluster check's pause of the lake green")
+PAUSE_GAP = ("crates/lake/src/write_ahead.rs", "the cluster check's pause of the lake")
 # In the words of every refusal of a writer whose token was passed
 # (crates/changes/src/lib.rs, FENCED).
 FENCED = "fenced"
@@ -548,15 +549,31 @@ def pause_gap(path=INTERIMS):
 
 def pause_as_registered(store, faults, row, bound):
     """7, the lake: its pause while the other database is silent is a known
-    gap for as long as its row stands, and strictly: a run that holds the
-    bound beside the row fails, so the row goes with the gap. With no row,
-    and for the book always, the pause is a fault as any other. Nothing
-    but `pause_faults`' answer is excused here."""
+    gap for as long as its row stands, so the pause is not a fault of the
+    run. Nor is the bound kept beside the row: the gap is a write waiting
+    behind one to the silent database in its own group's stream, which a
+    run whose surviving item and killed database are different groups'
+    does not meet (PR 257, run 51527790962; `gap_said` says so, and never
+    that the gap is closed). With no row, and for the book always, the
+    pause is a fault as any other. Nothing but `pause_faults`' answer is
+    excused here."""
     if store != "lake" or not row:
         return faults
-    return [] if faults else [
-        f"wanted the lake's pause past {bound} s, as its row in tools/interims.tsv still says, read none: the gap is "
-        f"closed, or hidden; if closed, delete the row (its marker is in {PAUSE_GAP[0]}) and the pause is asserted"]
+    return []
+
+
+def gap_said(store, faults, row):
+    """7, the lake: what its register row left unasserted in this run, in
+    words for the run's output; nothing where no gap is registered. A run
+    that kept the bound did not meet the gap: its row and its marker stand
+    until the gap's own test is green, and the bound kept here closes
+    nothing."""
+    if store != "lake" or not row:
+        return ""
+    if faults:
+        return f"a known gap until A2, not asserted: {said_by(faults)}"
+    return ("the registered gap was not met here: no pause past the bound, and the gap is not closed by it -- its "
+            f"row in tools/interims.tsv stands until its marker's test is green ({PAUSE_GAP[0]})")
 
 
 def refusals_read(said):
@@ -783,8 +800,9 @@ def pause_said(s, h, what, store, item, began_ms, ended_ms):
     bound, row = h.HA[STORES[store]["component"]], pause_gap()
     faults = pause_faults(name, times(), began_ms, ended_ms, bound)
     judged = pause_as_registered(store, faults, row, bound)
-    if faults and not judged:
-        s.note(f"{what} first database: a known gap until A2, not asserted: {said_by(faults)}")
+    known = gap_said(store, faults, row)
+    if known:
+        s.note(f"{what} first database: {known}")
     return judged
 
 

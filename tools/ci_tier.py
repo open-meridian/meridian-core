@@ -90,7 +90,9 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       the rest after them (FIRST); the last job,
       always, withdraws the proof of a tree a job of the table failed on;
       and the release candidate's version and publish name the commit by
-      the same COMMIT_ABBREV characters; and every job declares the binaries
+      the same COMMIT_ABBREV characters; and each of the ownership model's
+      heavy searches is in exactly one of the Makefile's SIM_LEG_<n>, each
+      run by its own stage; and every job declares the binaries
       it is for, each a binary of the workspace, and every crate a binary
       links maps to a job declaring one (tools/job_map.py); P-5's signatures
       read where their steps are, the ready line the Makefile prints and the
@@ -146,12 +148,22 @@ STORES_BINARIES = ["meridian-bor", "meridian-conductor", "meridian-dashboard", "
 # report = 19.8, half again 29.7, so 30; the tests leg the rest, 31.1 - 17.8
 # = 13.3, half again 19.95, so 20. Re-set by that rule, down as well as up,
 # once they have green runs of their own.
+SIM_TIMEOUT = 28
 STAGE_LEGS = [
     {"stage": "settings-page", "artifacts": "images settings-binary", "images": "runtime settings-binary",
      "binaries": ["meridian-dashboard"]},
     {"stage": "tests dashboards", "artifacts": "images test-images", "images": "runtime tests interop", "timeout": 20,
      "binaries": EVERY_BINARY},
     {"stage": "stores", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
+    # The ownership model's heavy searches (make test-sim-ownership), each in
+    # one leg (the Makefile's SIM_LEG_1 and SIM_LEG_2; sim_check below):
+    # linked into no binary, so a pull request runs them by the rule for
+    # crates/sim below. The limit is the one leg's, unchanged: twice the
+    # sixteen searches' 831 s in the 4-CPU build VM (2026-12-19). In CI they
+    # took 1432 s, and the steps beside them 2.1 minutes (2026-12-24), so a
+    # leg takes about 14 of its 28.
+    {"stage": "sim-1", "artifacts": "test-images", "images": "tests", "timeout": SIM_TIMEOUT, "binaries": []},
+    {"stage": "sim-2", "artifacts": "test-images", "images": "tests", "timeout": SIM_TIMEOUT, "binaries": []},
     {"stage": "sdk first-run image", "artifacts": "images cluster-images",
      "images": "runtime interop version-check analytics", "binaries": EVERY_BINARY},
 ]
@@ -333,6 +345,8 @@ RULES: list[tuple[list[str], dict]] = [
     (["proto/*", "codegen/*", "Dockerfile.codegen", "e2e/interop/*", "e2e/book/*", "deploy/harness/*",
       "deploy/nats/*", "deploy/contract/*", "crates/analytics-engine/reference_cases/*"],
      {"stages": ["sdk first-run image"], "harness": ["lake", "orders", "tickets"]}),
+    # The ownership model: its heavy searches, beside its unit tests.
+    (["crates/sim/*"], {"stages": ["sim-1", "sim-2"]}),
     # Each store's suites.
     (["e2e/lake/*", "e2e/prepared/*", "e2e/activity/*"], {"harness": ["lake"]}),
     (["e2e/orders/*", "e2e/access-per-role/*", "e2e/plugin-area/*"], {"harness": ["orders"]}),
@@ -1076,12 +1090,52 @@ def order_check(jobs: dict[str, str]) -> list[str]:
     return missed
 
 
+def sim_searches(root: pathlib.Path) -> list[str]:
+    """The ownership model's heavy searches, by their whole names: the tests
+    of crates/sim that `make test-sim-ownership` selects, each `#[ignore]`d
+    and under `ownership::`, found as S7's quarantine finds them."""
+    from structure.common import tracked
+    from structure.quarantine import held_out, test_path, where_tested
+    found = []
+    for test, (_, place) in held_out(root, [p for p in tracked(root) if p.startswith("crates/sim/src/")]).items():
+        path, name = test.split("::", 1)
+        lines = (root / path).read_text(encoding="utf-8").split("\n")
+        whole = test_path(lines, int(place.rsplit(":", 1)[1]) - 1, name, where_tested(root, path)[3])
+        if "ownership::" in whole:
+            found.append(whole)
+    return sorted(found)
+
+
+def sim_check(makefile: str, searches: list[str], local_stages: list[str]) -> list[str]:
+    """Each heavy search is in exactly one of the Makefile's SIM_LEG_<n>, so
+    one added to the model is never one no CI job runs; each name there is a
+    search; and each leg is run by ci-local's stage of its number, which the
+    checks above hold to CI's legs."""
+    legs = {n: names.split() for n, names in
+            re.findall(r"^SIM_LEG_(\w+) := (.*)$", makefile.replace("\\\n", " "), re.M)}
+    missed = []
+    for search in searches:
+        held = [f"SIM_LEG_{n}" for n, names in legs.items() for name in names if name == search]
+        if len(held) != 1:
+            missed.append(f"the heavy search {search} is in {' and '.join(held) or 'no leg'}, and is in exactly one "
+                          "of the Makefile's SIM_LEG_<n> (one added joins the shorter)")
+    for n, names in legs.items():
+        missed += [f"SIM_LEG_{n} names {name}, which is no heavy search of crates/sim (#[ignore]d, under ownership::)"
+                   for name in names if name not in searches]
+        if (f"\nstage-sim-{n}:" not in makefile or f"sim-{n}" not in local_stages
+                or re.findall(rf"^stage-sim-{n}:.*\n(?:\t.*\n)*?\t.* test-sim-ownership SIM_LEG=(\w+)$",
+                              makefile, re.M) != [n]):
+            missed.append(f"SIM_LEG_{n} is not run by a stage-sim-{n} of ci-local's making test-sim-ownership SIM_LEG={n}")
+    return missed
+
+
 def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
     import job_map
     from ci_proof_steps import second_attempt_check
     root = makefile.resolve().parent
     return (check_text(workflow.read_text(encoding="utf-8"), makefile_stages(makefile)) + job_map.check(root, declared())
             + legs_check(workflow.read_text(encoding="utf-8"), stage_images(makefile.read_text(encoding="utf-8")))
+            + sim_check(makefile.read_text(encoding="utf-8"), sim_searches(root), makefile_stages(makefile))
             + abbrev_check((root / "tools/release-candidate.sh").read_text(encoding="utf-8"),
                            (root / ".github/workflows/publish.yaml").read_text(encoding="utf-8"))
             + second_attempt_check(workflow.read_text(encoding="utf-8"), makefile.read_text(encoding="utf-8"),

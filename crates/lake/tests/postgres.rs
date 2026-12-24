@@ -7818,7 +7818,8 @@ fn an_aliased_key_restated_after_a_merge_is_routed_to_its_anchors_range() {
                 member.as_ref(),
                 &dataset,
                 &rows
-            ),
+            )
+            .unwrap(),
             vec![1],
             "routed to the anchor's range's group"
         );
@@ -8774,12 +8775,24 @@ fn ha_lake_and_bus(
     instance: &str,
     dataset: &str,
 ) -> (Arc<meridian_bus::Bus>, Arc<meridian_lake::service::Lake>) {
+    let backend = Arc::new(meridian_bus::MemoryBackend::new());
+    ha_lake_on(backend, store, groups, instance, dataset)
+}
+
+/// [`ha_lake_and_bus`], its bus over `backend`.
+fn ha_lake_on(
+    backend: Arc<dyn meridian_bus::Backend>,
+    store: Arc<dyn Store>,
+    groups: meridian_changes::groups::Groups,
+    instance: &str,
+    dataset: &str,
+) -> (Arc<meridian_bus::Bus>, Arc<meridian_lake::service::Lake>) {
     use meridian_domain::v1::{InstrumentRecord, ResolveIdentifierReply, ResolveInstrumentReply};
     use meridian_lake::service;
     use prost::Message;
     let bus = Arc::new(meridian_bus::Bus::single(
         instance,
-        Arc::new(meridian_bus::MemoryBackend::new()),
+        backend,
         Arc::new(SystemClock),
     ));
     bus.serve(service::RESOLVE_INSTRUMENT, |envelope| {

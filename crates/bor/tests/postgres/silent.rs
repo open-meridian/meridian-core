@@ -73,12 +73,18 @@ impl Silence {
         }
     }
 
-    /// `url`, reached through this listener.
+    /// `url`, reached through this listener: at its address, 127.0.0.1,
+    /// whatever host the database is on (CI's is `core-postgres`).
     fn through(&self, url: &str) -> String {
         let config: postgres::Config = url.parse().expect("a postgres url");
-        let at = format!(":{}/", config.get_ports()[0]);
+        let host = match &config.get_hosts()[0] {
+            postgres::config::Host::Tcp(host) => host.clone(),
+            #[cfg(unix)]
+            other => panic!("the test database is not on TCP: {other:?}"),
+        };
+        let at = format!("@{host}:{}/", config.get_ports()[0]);
         assert_eq!(url.matches(&at).count(), 1, "{url}");
-        url.replace(&at, &format!(":{}/", self.port))
+        url.replace(&at, &format!("@127.0.0.1:{}/", self.port))
     }
 
     fn falls(&self) {
@@ -91,6 +97,23 @@ impl Silence {
     fn breaks(&self) {
         self.broken.store(true, Ordering::SeqCst);
     }
+}
+
+/// A database named by a host that is not this one, as CI's is
+/// (`core-postgres:5432`; run 51527790962), is reached through the
+/// listener where it listens: 127.0.0.1 at its port, the rest of the URL
+/// as it was. It needs no database.
+#[test]
+fn a_database_on_another_host_is_reached_through_the_listener_at_its_own_address() {
+    let silence = Silence {
+        port: 49152,
+        fallen: Arc::default(),
+        broken: Arc::default(),
+    };
+    assert_eq!(
+        silence.through("postgres://u:p@core-postgres:5432/x?options=-c%20search_path%3Ds"),
+        "postgres://u:p@127.0.0.1:49152/x?options=-c%20search_path%3Ds"
+    );
 }
 
 /// What a fixture made, dropped as its test's body ends: its stores are
@@ -687,5 +710,584 @@ async fn read_beside_a_silent_database() -> Result<(), String> {
         Ok(())
     } else {
         Err(late.join("; "))
+    }
+}
+
+/// PR 257, an act that lands on a member of the silent database's group
+/// (DL 2026-12-24 02:39; run 51527790962): an account in a partition of
+/// group 0's, at home in database 0, and database 1 -- group 1's home --
+/// silent. A placement, which names an order and no account, and a
+/// proposal, each sent to **group 1's member**, are answered within the
+/// bound: the record names another group's partition, so the act is handed
+/// to its owner and no database asked (M2 4.5, "which wins: the record's
+/// row"; 6.2: items in other databases are served). Before, the member
+/// read its own database's row of the account first, the silent one's, and
+/// the act was neither answered nor handed on. Each act is journalled once.
+#[test]
+fn an_act_through_the_silent_databases_group_is_handed_to_its_owner() {
+    handed_on(Landed::Fresh);
+}
+
+/// The same for an account moved out of database 1 before it fell silent:
+/// the record's row names the partition it moved to, and what database 1
+/// kept of it is not asked.
+#[test]
+fn an_act_on_an_account_moved_out_of_the_silent_database_is_handed_to_its_owner() {
+    handed_on(Landed::MovedOut);
+}
+
+/// And for an account the record places in the silent database itself, its
+/// group's own: never answered as done, never handed to the other group,
+/// and no row of it made in database 0 (M2 6.2: only items the record names
+/// there are affected).
+#[test]
+fn an_act_on_an_account_in_the_silent_database_is_not_handed_on() {
+    handed_on(Landed::InTheSilent);
+}
+
+/// Where the account of [`handed_on`] is when database 1 falls silent.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Landed {
+    /// Placed in group 0's partition, database 0's, and never moved.
+    Fresh,
+    /// Placed in group 1's partition at home in database 1, then moved to
+    /// group 0's in database 0.
+    MovedOut,
+    /// Placed in group 1's partition at home in database 1, and there.
+    InTheSilent,
+}
+
+fn handed_on(landed: Landed) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let answered = runtime.block_on(handed_on_beside_a_silent_database(landed));
+    runtime.shutdown_background();
+    if let Err(late) = answered {
+        panic!("{late}");
+    }
+}
+
+async fn handed_on_beside_a_silent_database(landed: Landed) -> Result<(), String> {
+    let (away, home1, home0) = (partition_of(1, 0), partition_of(1, 1), partition_of(0, 0));
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!((h.one.1.of(&home1), h.zero.1.of(&home0)), (1, 0));
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    resolving_the_call(&h.one.0);
+    resolving_the_call(&h.zero.0);
+    // Its owner's member while database 1 answers, and where it starts.
+    let (owner, first) = match landed {
+        Landed::Fresh => (&h.zero, &home0),
+        Landed::MovedOut | Landed::InTheSilent => (&h.one, &home1),
+    };
+    let account = accounts_in("ACC-SILENT-L", first, 1, &owner.0, owner.1.as_ref())
+        .await
+        .remove(0);
+    write_within(&owner.0, &account, "before", SERVED_WITHIN).await?;
+    let mut orders = Vec::new();
+    for _ in 0..2 {
+        orders.push(call_released(&owner.0, &account, SERVED_WITHIN).await?);
+    }
+    if landed == Landed::MovedOut {
+        let request = MoveAccountRequest {
+            account_id: account.clone(),
+            target_partition: home0.clone(),
+            reason: "out of database 1 before it falls silent".into(),
+            idempotency_key: String::new(),
+        };
+        // Its close by its source's member, its open by its target's, and
+        // what the source kept of it let go.
+        for bus in [&h.one.0, &h.zero.0, &h.one.0] {
+            let _ = send(
+                bus,
+                meridian_bor::moves::MOVE_ACCOUNT,
+                &request,
+                Some(PERSON),
+            )
+            .await;
+        }
+        let rows = blocking(|| {
+            (
+                h.zero.1.database(0).account_row(&account),
+                h.zero.1.database(1).account_row(&account),
+            )
+        });
+        if !matches!(&rows, (Ok(Some(at)), Ok(None)) if *at == home0) {
+            return Err(format!("the account was not moved to {home0}: {rows:?}"));
+        }
+        // An act of its new owner's on it, as any moved account has.
+        write_within(&h.zero.0, &account, "moved", SERVED_WITHIN).await?;
+    }
+    let journalled = |account: String| {
+        blocking(|| h.zero.1.database(0).journal(&account))
+            .map(|entries| entries.len())
+            .map_err(|failed| failed.to_string())
+    };
+    let before = journalled(account.clone())?;
+    silence.falls();
+    let mut faults = Vec::new();
+    let mut done = 0;
+    for act in ["placement", "proposal"] {
+        let began = Instant::now();
+        let answered = match act {
+            "placement" => call_placed(&h.one.0, &orders.remove(0), SERVED_WITHIN)
+                .await
+                .map(|_| ()),
+            _ => call_proposed(&h.one.0, &account, SERVED_WITHIN)
+                .await
+                .map(|_| ()),
+        };
+        let took = began.elapsed();
+        match (landed, &answered) {
+            (Landed::InTheSilent, Ok(())) => faults.push(format!(
+                "a {act} in the silent database was answered as done in {took:?}"
+            )),
+            (Landed::InTheSilent, Err(_)) => {}
+            (_, Ok(())) if took < SERVED_WITHIN => done += 1,
+            _ => faults.push(format!(
+                "a {act} through the silent database's group took {took:?}: {answered:?}"
+            )),
+        }
+    }
+    // Each act answered as done is in its database's journal once; an
+    // account of the silent database has nothing in database 0.
+    let after = journalled(account.clone())?;
+    let held = blocking(|| h.zero.1.database(0).account_row(&account));
+    match landed {
+        Landed::InTheSilent => {
+            if after != 0 || !matches!(held, Ok(None)) {
+                faults.push(format!(
+                    "database 0 holds {after} entries and the row {held:?} of an account of \
+                     database 1's"
+                ));
+            }
+        }
+        _ => {
+            if after != before + done {
+                faults.push(format!(
+                    "{done} acts answered as done, and {} entries journalled",
+                    after - before
+                ));
+            }
+        }
+    }
+    if faults.is_empty() {
+        Ok(())
+    } else {
+        Err(faults.join("; "))
+    }
+}
+
+/// The same ruling, for an account the record holds no row of: the seed
+/// reads the journals, so one placed before it and never written has a row
+/// in its database and none in the record. Group 1's member, its own
+/// database silent, never takes such an account for one to place first:
+/// asked whether it needs placing, it refuses, to be asked again, within
+/// the bound another database's read has -- for an account with a row in
+/// database 1 and for one with none. Group 0's member, its database
+/// answering, places the second. Before, the member waited for its own
+/// database as long as its pool does. Database 1 is gone here
+/// ([`Silence::breaks`]), as a silent one is in the cluster once
+/// `tcp_user_timeout` ends its sessions: on a host without that timeout a
+/// bounded read of a silent session still waits.
+#[test]
+fn an_account_the_record_holds_no_row_of_is_not_placed_first_while_its_members_database_is_gone() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let refused = runtime.block_on(unrecorded_beside_a_gone_database());
+    runtime.shutdown_background();
+    if let Err(fault) = refused {
+        panic!("{fault}");
+    }
+}
+
+async fn unrecorded_beside_a_gone_database() -> Result<(), String> {
+    let (away, home1) = (partition_of(1, 0), partition_of(1, 1));
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    let (hidden, new) = (unique("ACC-SILENT-HID"), unique("ACC-SILENT-NEW"));
+    blocking(|| {
+        postgres::Client::connect(&h.urls[1], postgres::NoTls)
+            .unwrap()
+            .execute(
+                "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)",
+                &[&hidden, &home1],
+            )
+            .unwrap()
+    });
+    silence.breaks();
+    let mut faults = Vec::new();
+    for account in [&hidden, &new] {
+        let began = Instant::now();
+        let (spread, asked) = (Arc::clone(&h.one.1), account.clone());
+        let needed = tokio::time::timeout(
+            SERVED_WITHIN * 2,
+            tokio::task::spawn_blocking(move || Store::placement_needed(spread.as_ref(), &asked)),
+        )
+        .await;
+        let took = began.elapsed();
+        match &needed {
+            Ok(Ok(Err(meridian_bor::store::StoreError::Unavailable(words))))
+                if words.contains("ask again") && took < SERVED_WITHIN => {}
+            _ => faults.push(format!(
+                "group 1's member, asked whether {account} needs placing, took {took:?}: \
+                 {needed:?}"
+            )),
+        }
+    }
+    let needed = blocking(|| Store::placement_needed(h.zero.1.as_ref(), &new));
+    if !matches!(needed, Ok(true)) {
+        faults.push(format!(
+            "group 0's member did not find {new} to place first: {needed:?}"
+        ));
+    }
+    if faults.is_empty() {
+        Ok(())
+    } else {
+        Err(faults.join("; "))
+    }
+}
+
+/// A fixture's body run on a runtime of its own, as each test here is.
+fn run(body: impl std::future::Future<Output = Result<(), String>>) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ended = runtime.block_on(body);
+    runtime.shutdown_background();
+    if let Err(fault) = ended {
+        panic!("{fault}");
+    }
+}
+
+/// The control database gone and the book's one database answering: both
+/// writer groups' items in it, as the chart's defaults place them
+/// (`bor.databases: 1`, `conductor.database` a database of its own). An
+/// account of group 0's, written through **group 1's member**, which found
+/// it before, is handed to its owner and answered within the bound (M2
+/// 6.1: "commits and reads go on under the tokens members hold"; DL
+/// 2026-12-24, CTO batch B, and "PR 257's hand-on after its review":
+/// where the book has one database the hand-on reads the member's own row
+/// first, as it always did, and the record not at all). The row names a
+/// partition written in this database: the view's owner is handed the
+/// act. Before, the record was asked first and its silence refused the
+/// act with that row unread. Each act is journalled once. Two groups
+/// sharing one of several databases: `placing::hand_on`'s
+/// `an_act_for_an_account_of_a_group_sharing_this_members_database_is_handed_on_while_the_record_is_silent`.
+///
+/// A member that never found the account is not held to this: its miss
+/// reads the record, and is refused naming the control database (DL
+/// 2026-12-20, rows part 5 item 4; `placing`'s
+/// `a_miss_with_the_record_silent_is_refused_naming_the_control_database`).
+/// The control database is gone here ([`Silence::breaks`]), not silent:
+/// the fixture's sessions on the record have no bound of their own.
+#[test]
+fn an_act_for_another_groups_account_is_handed_on_by_the_members_own_row_while_the_record_is_gone()
+{
+    run(handed_on_beside_a_gone_record());
+}
+
+async fn handed_on_beside_a_gone_record() -> Result<(), String> {
+    let home0 = partition_of(0, 0);
+    let control = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let control = Arc::clone(&control);
+        move || {
+            databases_reached(1, None, &[], &|d, url| match d {
+                1 => control.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!(
+        (h.zero.1.of(&home0), h.one.1.of(&partition_of(1, 0))),
+        (0, 0)
+    );
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    resolving_the_call(&h.one.0);
+    resolving_the_call(&h.zero.0);
+    let account = accounts_in("ACC-SILENT-R", &home0, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    write_within(&h.zero.0, &account, "before", SERVED_WITHIN).await?;
+    // Found by group 1's member while the record answers: its view of it.
+    write_within(&h.one.0, &account, "found", SERVED_WITHIN).await?;
+    let journalled = || {
+        blocking(|| h.zero.1.database(0).journal(&account))
+            .map(|entries| entries.len())
+            .map_err(|failed| failed.to_string())
+    };
+    let (before, handed) = (journalled()?, h.broker.handed.load(Ordering::SeqCst));
+    control.breaks();
+    let mut faults = Vec::new();
+    let mut done = 0;
+    for act in ["write", "proposal"] {
+        let began = Instant::now();
+        let answered = match act {
+            "write" => write_within(&h.one.0, &account, "record gone", SERVED_WITHIN).await,
+            _ => call_proposed(&h.one.0, &account, SERVED_WITHIN)
+                .await
+                .map(|_| ()),
+        };
+        let took = began.elapsed();
+        match answered {
+            Ok(()) if took < SERVED_WITHIN => done += 1,
+            _ => faults.push(format!(
+                "a {act} of group 0's account through group 1's member, the record gone, took \
+                 {took:?}: {answered:?}"
+            )),
+        }
+    }
+    let (after, handed_on) = (
+        journalled()?,
+        h.broker.handed.load(Ordering::SeqCst) - handed,
+    );
+    if after != before + done {
+        faults.push(format!(
+            "{done} acts answered as done, and {} entries journalled",
+            after - before
+        ));
+    }
+    if handed_on < done as u64 {
+        faults.push(format!(
+            "{done} acts answered, {handed_on} handed to group 0"
+        ));
+    }
+    if faults.is_empty() {
+        Ok(())
+    } else {
+        Err(faults.join("; "))
+    }
+}
+
+/// The other half of that ruling (M2 section 5 rule 8: "no answer is never
+/// read as 'no row'"; DL 2026-12-24, CTO batch B): the record gone, and
+/// the member's own row of the account settling nothing. Two databases,
+/// group 0's account in database 0, written through group 1's member,
+/// which found it before. Its own database, database 1, holds no row of
+/// the account: the act is refused `UNAVAILABLE`, to be asked again, naming
+/// the control database, within the bound -- never handed on by the view
+/// alone, never taken for an account placed nowhere. Then database 1 is
+/// gone too, its row unread: refused the same way. Nothing of either act
+/// is journalled.
+#[test]
+fn an_act_neither_the_record_nor_the_members_own_row_settles_is_refused_naming_the_control_database(
+) {
+    run(unsettled_beside_a_gone_record());
+}
+
+async fn unsettled_beside_a_gone_record() -> Result<(), String> {
+    let home0 = partition_of(0, 0);
+    let control = Arc::new(Silence::before(&url()));
+    let own = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let (control, own) = (Arc::clone(&control), Arc::clone(&own));
+        move || {
+            databases_reached(2, None, &[], &|d, url| match d {
+                1 => own.through(url),
+                2 => control.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!(
+        (h.zero.1.of(&home0), h.one.1.of(&partition_of(1, 0))),
+        (0, 1)
+    );
+    let account = accounts_in("ACC-SILENT-U", &home0, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    write_within(&h.zero.0, &account, "before", SERVED_WITHIN).await?;
+    write_within(&h.one.0, &account, "found", SERVED_WITHIN).await?;
+    let journalled = || {
+        blocking(|| h.zero.1.database(0).journal(&account))
+            .map(|entries| entries.len())
+            .map_err(|failed| failed.to_string())
+    };
+    let before = journalled()?;
+    let mut faults = Vec::new();
+    for (row, lost) in [("absent", &control), ("unread", &own)] {
+        lost.breaks();
+        let began = Instant::now();
+        let answered = write_within(&h.one.0, &account, row, SERVED_WITHIN).await;
+        let took = began.elapsed();
+        match &answered {
+            Err(refused)
+                if took < SERVED_WITHIN
+                    && refused.contains("the book is unavailable")
+                    && refused.contains(meridian_changes::seat::CONTROL_SILENT)
+                    && refused.contains("ask again") => {}
+            _ => faults.push(format!(
+                "the record gone and the member's own row {row}, the act took {took:?}: \
+                 {answered:?}"
+            )),
+        }
+    }
+    let after = journalled()?;
+    if after != before {
+        faults.push(format!(
+            "{} entries journalled of acts refused",
+            after - before
+        ));
+    }
+    if faults.is_empty() {
+        Ok(())
+    } else {
+        Err(faults.join("; "))
+    }
+}
+
+/// The review of PR 257's hand-on, finding 2 (M2 6.2; DL 2026-12-24, "PR
+/// 257's hand-on after its review"): a key that is no account's never
+/// moves, so an act on one that lands on another group's member is handed
+/// to its partition's owner with no database asked. A pause, journalled in
+/// the control partition, group 0's, in database 0, sent to **group 1's
+/// member** while database 1 is silent, is answered within the bound.
+/// Before, the member read its own database's row of `~control` first, the
+/// silent one's, and the pause was neither answered nor handed on.
+#[test]
+fn a_pause_through_the_silent_databases_group_is_handed_to_the_control_partitions_owner() {
+    run(paused_beside_a_silent_database());
+}
+
+async fn paused_beside_a_silent_database() -> Result<(), String> {
+    use meridian_bor::order_service::*;
+    let away = partition_of(1, 0);
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    let pause = || SetTradingInstructionRequest {
+        target: Some(TradingInstructionTarget {
+            instance_id: unique("plugin"),
+            ..Default::default()
+        }),
+        value: TradingInstructionValue::Pause as i32,
+        reason: "pause the plugin".into(),
+        setter_level: SetterLevel::PluginAdmin as i32,
+        idempotency_key: String::new(),
+    };
+    // Written once by its owner while every database answers: a group's
+    // first write of a partition the record names no database for reads
+    // the other databases' heads of it, once (`headed_elsewhere`).
+    let _: TradingInstructionReply = order_within(
+        &h.zero.0,
+        SET_TRADING_INSTRUCTION,
+        &pause(),
+        Some(PERSON),
+        SERVED_WITHIN,
+    )
+    .await?;
+    let handed = h.broker.handed.load(Ordering::SeqCst);
+    silence.falls();
+    let began = Instant::now();
+    let answered: Result<TradingInstructionReply, String> = order_within(
+        &h.one.0,
+        SET_TRADING_INSTRUCTION,
+        &pause(),
+        Some(PERSON),
+        SERVED_WITHIN,
+    )
+    .await;
+    let took = began.elapsed();
+    let handed = h.broker.handed.load(Ordering::SeqCst) - handed;
+    match answered.map(|reply| reply.journal.map(|journal| journal.partition)) {
+        Ok(Some(partition)) if partition == "control" && took < SERVED_WITHIN && handed == 1 => {
+            Ok(())
+        }
+        other => Err(format!(
+            "a pause through the silent database's group took {took:?}, handed on {handed} \
+             times: {other:?}"
+        )),
+    }
+}
+
+/// The review's finding 4 (M2 section 5 rule 8; 6.2): an account the
+/// record placed first in database 1, asked of a member that never found
+/// it while database 1 is gone, is refused, to be asked again, within the
+/// bound another database's read has -- its row there unread, never taken
+/// for none. Before, the unread row was taken for no row after the pool's
+/// wait, and the answer was "place it first".
+#[test]
+fn an_account_first_placed_in_a_gone_database_is_not_placed_first_again_while_its_row_is_unread() {
+    run(placed_in_a_gone_database());
+}
+
+async fn placed_in_a_gone_database() -> Result<(), String> {
+    let home1 = partition_of(1, 0);
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &[], &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!(h.one.1.of(&home1), 1);
+    let account = (0..)
+        .map(|n| unique(&format!("ACC-SILENT-P-{n}")))
+        .find(|a| meridian_bor::store::placement_of(a, 8) == home1)
+        .unwrap();
+    blocking(|| Store::place_first(h.one.1.as_ref(), &account, &account))
+        .map_err(|failed| failed.to_string())?;
+    silence.breaks();
+    let began = Instant::now();
+    let (spread, asked) = (Arc::clone(&h.zero.1), account.clone());
+    let needed = tokio::time::timeout(
+        SERVED_WITHIN * 2,
+        tokio::task::spawn_blocking(move || Store::placement_needed(spread.as_ref(), &asked)),
+    )
+    .await;
+    let took = began.elapsed();
+    match &needed {
+        Ok(Ok(Err(meridian_bor::store::StoreError::Unavailable(words))))
+            if words.contains("ask again") && took < SERVED_WITHIN =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "group 0's member, asked whether {account} needs placing, took {took:?}: {needed:?}"
+        )),
     }
 }

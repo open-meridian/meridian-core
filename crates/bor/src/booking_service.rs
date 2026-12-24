@@ -35,6 +35,7 @@ use meridian_pb::bounds;
 use prost::Message;
 
 use crate::book::Book;
+use crate::booked_children::{corrected_moves, left_to_the_sweep};
 use crate::booking::{self, ChildMove, MemberView};
 use crate::decide::{Context, Made};
 use crate::prior_reads::order_records;
@@ -502,15 +503,16 @@ fn said(
     correlation: Option<&str>,
     causation: Option<&str>,
 ) -> usize {
+    // Said of the child, never of the act it follows, committed here.
+    meridian_bus::owners::answered_here();
     match acted {
         Ok(Acted::Committed(decided)) => {
             crate::service::announce(bus, &decided, correlation, causation);
             1
         }
-        Ok(Acted::Duplicate(_)) => 0,
         Err(StoreError::Invalid(said)) if said == NOTHING_OWED => 0,
         // Another writer group's account (step 3d): its own writer does it.
-        Err(StoreError::NotOwned { .. }) => 0,
+        Ok(Acted::Duplicate(_)) | Err(StoreError::NotOwned { .. }) => 0,
         Err(failed) => {
             tracing::warn!(%failed, "a booking's child entry could not be made; the sweep makes it");
             0
@@ -949,7 +951,7 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             )?;
             if let Some((booking_id, book)) = booked.lock().expect("unpoisoned").take() {
                 let moves = booking::child_moves(&book, &booking_id, &decided_ctx)
-                    .map_err(|failed| failed.on_the_bus())?;
+                    .unwrap_or_else(left_to_the_sweep);
                 let meta = envelope.meta.as_ref();
                 make_children(
                     &bus2,
@@ -1078,27 +1080,9 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                             .collect()
                     })
                     .unwrap_or_default();
-                let moves = if after
-                    .ledger
-                    .bookings
-                    .get(&request.booking_id)
-                    .is_some_and(|held| held.state != meridian_domain::v1::BookingState::Cancelled)
-                {
-                    let members = block_members(
-                        store.as_ref(),
-                        &account,
-                        &after.ledger.bookings[&request.booking_id].booking.order_id,
-                    )?;
-                    let ctx = Context {
-                        members: member_views(store.as_ref(), &members)
-                            .map_err(|failed| failed.on_the_bus())?,
-                        ..decided_ctx.clone()
-                    };
-                    booking::child_moves(&after, &request.booking_id, &ctx)
-                        .map_err(|failed| failed.on_the_bus())?
-                } else {
-                    Vec::new()
-                };
+                let id = &request.booking_id;
+                let moves = corrected_moves(store.as_ref(), &account, &after, id, &decided_ctx)
+                    .unwrap_or_else(left_to_the_sweep);
                 let meta = envelope.meta.as_ref();
                 make_children(
                     &bus2,
@@ -1488,7 +1472,11 @@ fn booking_order(
 
 /// A block's members, where the order is one (W11.1). Refused where the
 /// book is not read, never taken for "no members" (M2 section 5 rule 8).
-fn block_members(store: &dyn Store, account: &str, order_id: &str) -> Result<Vec<String>, String> {
+pub(crate) fn block_members(
+    store: &dyn Store,
+    account: &str,
+    order_id: &str,
+) -> Result<Vec<String>, String> {
     let book = store.book(account).map_err(|failed| failed.on_the_bus())?;
     Ok(book
         .ledger
