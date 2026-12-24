@@ -11,6 +11,8 @@ mod absent;
 mod as_read;
 #[path = "closes/back_open.rs"]
 mod back_open;
+#[path = "closes/counts.rs"]
+mod counts;
 #[path = "closes/elsewhere.rs"]
 mod elsewhere;
 #[path = "closes/forgets.rs"]

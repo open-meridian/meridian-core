@@ -5,7 +5,7 @@
 //! time. The order in this database is the group's row, the range's row,
 //! the record. The book's is the same (`meridian-bor`'s `heads`).
 
-use std::time::Instant;
+use meridian_clock::Deadline;
 
 use meridian_changes::as_read::{AsRead, ANSWERS_WITHIN};
 use meridian_changes::token::Token;
@@ -23,7 +23,7 @@ pub(super) struct Locked {
     pub held: Option<Head>,
     /// When everything the act reads elsewhere under the lock is answered
     /// by, the record's read counted: below [`ACT_BOUND`] together.
-    pub by: Instant,
+    pub by: Deadline,
 }
 
 /// Why an act on a range's row is not made.
@@ -93,7 +93,7 @@ impl PostgresStore {
             )
             .map_err(unavailable)?
             .map(|row| Head::of(&row, 0));
-        let by = Instant::now() + ANSWERS_WITHIN;
+        let by = Deadline::after(ANSWERS_WITHIN);
         if let (Some(held), Some(mine)) = (&held, under) {
             if held.token > mine {
                 let head = held.token;

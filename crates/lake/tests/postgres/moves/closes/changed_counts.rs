@@ -4,7 +4,9 @@
 
 use super::taken_back::{at_place, place, point, stopped_between, IDENTITY};
 use super::*;
+use meridian_bus::write_ahead::STREAM;
 use meridian_lake::postgres::NO_STREAM;
+use meridian_lake::write_ahead::{group_key, stream_key};
 
 /// A lake's databases and its record, a range in them, and the write-ahead
 /// stream its members are in.
@@ -263,6 +265,98 @@ fn an_open_owed_past_a_lowered_count_is_moved_on_within_a_database() {
         Some(4),
         "group 0 goes on from there"
     );
+}
+
+/// The write at `sequence` of the stream, a trade of `range`, taken by
+/// group 0's writer from its place after `after`.
+fn taken(
+    store: &PostgresStore,
+    range: &str,
+    (after, sequence): (u64, u64),
+) -> meridian_lake::store::Result<()> {
+    use meridian_lake::store::{WriteAheadBatch, WriteAheadPosition};
+    let at = |sequence: u64| WriteAheadPosition {
+        sequence,
+        at_ns: sequence as i64,
+    };
+    let row = trade(range, &format!("w{sequence}"), "BTC-USD", sequence as i64);
+    let batch = WriteAheadBatch {
+        stream: group_key(&stream_key(STREAM, IDENTITY), 0),
+        after: Some(at(after)),
+        through: at(sequence),
+        parts: vec![(range.to_string(), vec![row])],
+        ..Default::default()
+    };
+    let answered = meridian_lake::Store::record_write_ahead(store, batch, 2_000)?;
+    answered.into_iter().try_for_each(|part| part.map(|_| ()))
+}
+
+/// The same, its writer taking the range's writes from the stream all the
+/// while. Let go there still naming the writer's group, the range's writes
+/// are refused and its place is not passed; moved on, each is taken once.
+#[test]
+fn a_writer_in_a_stream_passes_no_write_of_a_range_moved_on_within_a_database() {
+    let (url, zero, range, record) = seated_lake("lake-lowered-stream");
+    meridian_lake::Store::in_stream(&*zero, IDENTITY);
+    at_place(&url, 0, 4);
+    at_place(&url, 1, 9);
+    points::arm(
+        "lake.look.open",
+        &range,
+        Arc::new(|_: &str| Err("the mover stopped here".into())),
+    );
+    mover(&zero, Settings::default())
+        .through_record(opener(&record), taken_by(&record, "lake-0"))
+        .run(&range, 1, &Asked::default())
+        .ok();
+    points::disarm("lake.look.open", &range);
+    let refused = taken(&zero, &range, (4, 5));
+    assert!(refused.is_err(), "taken of a range let go: {refused:?}");
+    assert_eq!(place(&url, 0), Some(4), "passed at group 0's place");
+    let made = Lake {
+        urls: vec![url],
+        range,
+        record,
+        stream: IDENTITY,
+    };
+    let closed = head_of(&made.urls[0], &made.range);
+    let stores = made.stores(0, 1);
+    let mover = made.mover_over(stores.clone(), "lake-0-lowered", 1);
+    let (tried, first) = std::sync::mpsc::channel();
+    let writes = 5..=24_u64;
+    std::thread::scope(|scope| {
+        let (writer, of, writes) = (&stores[0], &made.range, writes.clone());
+        scope.spawn(move || {
+            let mut tried = Some(tried);
+            for sequence in writes {
+                let asked = std::time::Instant::now();
+                while let Err(refused) = taken(writer, of, (sequence - 1, sequence)) {
+                    tried.take().map(|tried| tried.send(()));
+                    let waited = asked.elapsed();
+                    assert!(waited < std::time::Duration::from_secs(20), "{refused}");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        });
+        first.recv().expect("refused before it is moved on");
+        mover.sweep();
+    });
+    let written = writes.clone().count() as i64;
+    made.served(0, 0, closed + written);
+    assert_eq!(place(&made.urls[0], 0), Some(24));
+    let keys: Vec<String> = session(&made.urls[0])
+        .query(
+            "SELECT row_key FROM lake_row WHERE partition = $1 AND sequence > $2 ORDER BY sequence",
+            &[&made.range, &closed],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(keys.len() as i64, written);
+    for (key, sequence) in keys.iter().zip(writes) {
+        assert!(key.contains(&format!("w{sequence}")), "{keys:?}");
+    }
 }
 
 /// Four writer groups over two databases, a range moved from group 0's to

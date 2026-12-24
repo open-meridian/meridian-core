@@ -66,12 +66,17 @@ impl PostgresStore {
                         let to = row.moving_to.map_or(row.writer_group, |(group, _)| group);
                         make_let_go(tx, partition, to)
                     }
-                    None => Ok(()),
+                    None => {
+                        tx.undo();
+                        Ok(())
+                    }
                 };
             };
             self.not_served_since(partition, &held, read)?;
             if copies && held.whole {
                 mark(tx, partition, false)?;
+            } else {
+                tx.undo();
             }
             Ok(())
         })
@@ -105,6 +110,8 @@ impl PostgresStore {
             };
             if held.whole != whole && held.digest != placing::ACCOUNTS_LET_GO {
                 mark(tx, partition, whole)?;
+            } else {
+                tx.undo();
             }
             Ok(())
         })

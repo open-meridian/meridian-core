@@ -4,7 +4,7 @@
 //! commits in two databases, and the second can be lost: an open made with
 //! no point known would leave writes already answered in neither database.
 
-use std::time::Instant;
+use meridian_clock::Deadline;
 
 use super::*;
 use crate::store::LeastPoint;
@@ -221,7 +221,7 @@ impl PostgresStore {
         partition: &str,
         kept: &str,
         read: Option<&AsRead>,
-        opened: &dyn Fn(Instant) -> Result<bool>,
+        opened: &dyn Fn(Deadline) -> Result<bool>,
     ) -> Result<()> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {

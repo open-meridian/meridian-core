@@ -1,7 +1,7 @@
 //! An open row of a range in a database the record does not name, let go
 //! there once the range is open where it does (M2 4.2, Crashes; I8).
 
-use std::time::Instant;
+use meridian_clock::Deadline;
 
 use meridian_changes::as_read::AsRead;
 use meridian_changes::back_open::{Held, Stray};
@@ -20,7 +20,7 @@ impl PostgresStore {
         &self,
         partition: &str,
         read: &AsRead,
-        decide: impl FnOnce(&Held, Instant) -> Result<Option<Stray>>,
+        decide: impl FnOnce(&Held, Deadline) -> Result<Option<Stray>>,
         hold: impl FnOnce(&str),
     ) -> Result<Option<Stray>> {
         let mut conn = self.conn()?;

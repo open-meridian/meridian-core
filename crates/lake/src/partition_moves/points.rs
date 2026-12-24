@@ -50,7 +50,12 @@ impl Mover {
     /// open there as the record says: its group, its token, and no shorter
     /// than its last move's close. No other database is asked, and one not
     /// answered by `by` says nothing.
-    fn opened(&self, partition: &str, row: &Assigned, by: Instant) -> Result<bool> {
+    fn opened(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        by: meridian_clock::Deadline,
+    ) -> Result<bool> {
         let here = self.database_named(partition, row.database)?;
         let held = owed::row_held(here, partition, by);
         Ok(held.token() == Some(row.token)

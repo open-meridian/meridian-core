@@ -30,6 +30,18 @@ impl Mover {
 
     /// `partition`'s row in the record now, as [`Self::reading`] takes it.
     fn reading_now(&self, partition: &str) -> Result<Option<AsRead>> {
+        if self.record.is_none() {
+            return Ok(None);
+        }
+        let row = self.assigned_now(partition)?.ok_or_else(|| {
+            StoreError::Unavailable(format!("the record holds no row of {partition}"))
+        })?;
+        self.reading(partition, &row)
+    }
+
+    /// `partition`'s row in the record now, none where it has none or none
+    /// is wired.
+    pub(super) fn assigned_now(&self, partition: &str) -> Result<Option<Assigned>> {
         let Some((open, _)) = &self.record else {
             return Ok(None);
         };
@@ -37,14 +49,10 @@ impl Mover {
             store: "bor".into(),
             item: partition.to_string(),
         };
-        let row = open()
+        open()
             .map_err(|failed| meridian_changes::seat::silent(&failed))
             .and_then(|mut client| assignment::now(&mut client, &item))
-            .map_err(StoreError::Unavailable)?
-            .ok_or_else(|| {
-                StoreError::Unavailable(format!("the record holds no row of {partition}"))
-            })?;
-        self.reading(partition, &row)
+            .map_err(StoreError::Unavailable)
     }
 
     /// `partition`'s head in `there`, asked under its lock in another

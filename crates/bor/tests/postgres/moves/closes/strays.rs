@@ -165,3 +165,22 @@ fn a_source_back_open_is_let_go_beside_a_silent_database() {
         .unwrap();
     assert_eq!(state, "let-go");
 }
+
+/// The copy the record names let go and whole at the close, its open lost,
+/// and an earlier move's source back open below that close: the one the
+/// record names is opened by its own mover, then the other is let go.
+#[test]
+fn a_whole_copy_is_opened_before_an_older_head_open_below_it_is_let_go() {
+    let (moved, _) = source_back_open("bor_stray_below");
+    moved.set(0, "state = 'let-go'");
+    let ran = moved.moved_back();
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    moved.set(0, "state = 'let-go', copy_whole = true");
+    super::lower::end_lost(&moved.urls[1], &moved.partition);
+    moved.set(1, "state = 'open', copy_whole = false");
+    moved.sweep("bor-0-next");
+    let state = |d: usize| head(&moved.urls[d], &moved.partition).3;
+    assert_eq!((state(0), state(1)), ("open".into(), "let-go".into()));
+    let served = moved.stores[0].serves(&moved.partition);
+    assert!(served.is_ok(), "{served:?}");
+}

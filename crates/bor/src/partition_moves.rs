@@ -264,7 +264,7 @@ impl Mover {
         if let Some(refused) = self.short_of_close(partition, &read, source)? {
             return Err(refused);
         }
-        self.nothing_owed(partition, &read)?;
+        self.nothing_owed(partition, &read, source)?;
         let to = (target, to_database);
         let why = if asked.reason.trim().is_empty() {
             "moved by the changed count of writer groups".to_string()
@@ -444,7 +444,19 @@ impl Mover {
                     // Owed nothing now. What an act refused before left held
                     // ends here where its open was committed after all, its
                     // answer lost, or another made it.
-                    Ok(()) => self.stores[here].held_as_found(&partition),
+                    Ok(owed::Left::Nothing) => self.stores[here].held_as_found(&partition),
+                    // Owed to a writer group past the count.
+                    Ok(owed::Left::On) => match self.moved_on(&partition, &held.assigned) {
+                        Ok(ended) => {
+                            if let Some((bus, store)) = &self.journalling {
+                                journal(bus, store.as_ref(), &ended);
+                            }
+                            finished.push(ended);
+                        }
+                        Err(failed) => {
+                            tracing::warn!(partition, %failed, "a partition is not moved on yet")
+                        }
+                    },
                     Err(failed) => tracing::warn!(
                         partition,
                         %failed,
@@ -887,6 +899,8 @@ impl Mover {
     /// databases let it go there and its target's open is owed (the
     /// review's C3) -- or home itself, where its head there is a move's
     /// pointer to its owner level with every other (step 3d; section 6.8).
+    /// Through the record, only ever the database it names: another's head
+    /// is what an earlier move left.
     fn misplaced(&self, partition: &str, owner: u32) -> Result<Option<usize>> {
         let home = meridian_changes::databases::of_group(owner, self.stores.len() as u32) as usize;
         let at_home = self.stores[home].tip(partition)?;
@@ -902,13 +916,21 @@ impl Mover {
             let Some(tip) = store.tip(partition)? else {
                 continue;
             };
-            if named(&tip) == owner && tip.head > here {
+            // The record asked only of a partition found so.
+            if named(&tip) == owner && tip.head > here && self.in_record(partition, d)? {
                 return Ok(Some(d));
             }
         }
         Ok(at_home
             .filter(|tip| tip.let_go && named(tip) == owner)
             .map(|_| home))
+    }
+
+    /// Whether the record's row of `partition` names database `d` now, or no
+    /// row or no record says.
+    fn in_record(&self, partition: &str, d: usize) -> Result<bool> {
+        let named = self.assigned_now(partition)?.and_then(|row| row.database);
+        Ok(named.is_none_or(|named| named as usize == d))
     }
 
     /// The group that owns `partition` now, as its source database's head

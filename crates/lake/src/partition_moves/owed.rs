@@ -6,6 +6,7 @@
 
 use meridian_changes::back_open::{self, Held};
 use meridian_changes::token::Token;
+use meridian_clock::Deadline;
 
 use super::*;
 use crate::postgres::RangeTip;
@@ -60,7 +61,7 @@ impl Row {
 
 /// `partition`'s row in `store`'s database, waited for until `by`, and never
 /// longer than a read of the record under a lock is.
-pub(super) fn row_held(store: &Arc<PostgresStore>, partition: &str, by: Instant) -> Row {
+pub(super) fn row_held(store: &Arc<PostgresStore>, partition: &str, by: Deadline) -> Row {
     let (answer, answered) = std::sync::mpsc::channel();
     let (asked, of) = (Arc::clone(store), partition.to_string());
     let ask = move || {
@@ -70,7 +71,7 @@ pub(super) fn row_held(store: &Arc<PostgresStore>, partition: &str, by: Instant)
         });
         let _ = answer.send(read.and_then(|read| read.map_err(|failed| failed.to_string())));
     };
-    let left = by.saturating_duration_since(Instant::now());
+    let left = by.left();
     Row(match std::thread::Builder::new().spawn(ask) {
         Ok(_) => answered
             .recv_timeout(left)
@@ -221,7 +222,7 @@ impl Mover {
         row: &Assigned,
         here: &Arc<PostgresStore>,
         tip: Option<&RangeTip>,
-        by: Instant,
+        by: Deadline,
     ) -> Result<Owed<'_>> {
         let owed = self.owed(partition, row, here, tip, by)?;
         if row.writer_group < self.groups.count() {
@@ -291,7 +292,7 @@ impl Mover {
         row: &Assigned,
         here: &Arc<PostgresStore>,
         tip: Option<&RangeTip>,
-        by: Instant,
+        by: Deadline,
     ) -> Result<Owed<'_>> {
         if tip.is_some_and(|tip| tip.closed) {
             return Ok(Owed::Nothing);
@@ -501,7 +502,7 @@ impl Mover {
         row: &Assigned,
         here: &Arc<PostgresStore>,
         closed: u64,
-        by: Instant,
+        by: Deadline,
     ) -> Result<Owed<'_>> {
         let mut whole = Vec::new();
         let mut read = Vec::new();
@@ -541,7 +542,7 @@ impl Mover {
 
     /// `partition`'s row in each of the lake's databases, asked of all at
     /// once under the row's lock in one of them, and waited for until `by`.
-    fn rows_held(&self, partition: &str, by: Instant) -> Vec<Row> {
+    fn rows_held(&self, partition: &str, by: Deadline) -> Vec<Row> {
         std::thread::scope(|scope| {
             let asked: Vec<_> = (self.stores.iter())
                 .map(|store| scope.spawn(move || row_held(store, partition, by)))

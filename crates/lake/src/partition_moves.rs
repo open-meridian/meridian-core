@@ -769,7 +769,7 @@ impl Mover {
         &self,
         partition: &str,
         read: &AsRead,
-        settled: &dyn Fn(&RangeTip, Instant) -> Result<()>,
+        settled: &dyn Fn(&RangeTip, meridian_clock::Deadline) -> Result<()>,
     ) -> Result<()> {
         let row = read.row();
         let here = self.database_named(partition, row.database)?;

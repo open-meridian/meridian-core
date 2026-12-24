@@ -98,6 +98,7 @@ impl PostgresStore {
             // Read for longer than the lock is held, it is not held now.
             tx.batch_execute("").map_err(unavailable)?;
             then(&decided);
+            tx.undo();
             Ok(decided)
         })
     }
@@ -136,6 +137,7 @@ impl PostgresStore {
                     )));
                 }
                 self.hold_one(partition, words.clone());
+                tx.undo();
                 Ok(())
             })
         };
@@ -203,6 +205,7 @@ impl PostgresStore {
                     tracing::warn!(partition, %words, "a partition is behind its last move's close");
                     self.hold_one(partition, words);
                 }
+                tx.undo();
                 Ok(())
             })?;
         }
@@ -323,6 +326,7 @@ impl PostgresStore {
             let tip = tip_of(&mut **tx, partition)?;
             let Some((held, tip)) = held.zip(tip).filter(|(held, _)| !held.let_go) else {
                 // Let go by another act since it was listed.
+                tx.undo();
                 return Ok(None);
             };
             let decided = decide(tip.held_in(&self.named_here(), held.token), held.digest)?;
@@ -341,8 +345,9 @@ impl PostgresStore {
                     // Read for longer than the lock is held, it is not held now.
                     tx.batch_execute("").map_err(unavailable)?;
                     hold(words);
+                    tx.undo();
                 }
-                None => {}
+                None => tx.undo(),
             }
             Ok(decided)
         })
@@ -425,9 +430,11 @@ impl PostgresStore {
         let marked = transaction::write(&mut conn, unavailable, |tx| {
             let held = self.lock_as_read("book.look.forget", tx, partition, read, None)?;
             let Some(held) = held.filter(|held| held.let_go) else {
+                tx.undo();
                 return Ok(false);
             };
             if !elsewhere(held.sequence)? {
+                tx.undo();
                 return Ok(false);
             }
             tx.execute(
@@ -450,9 +457,11 @@ impl PostgresStore {
                     self.lock_as_read("book.look.forget-account", tx, partition, read, None)?;
                 if !held.is_some_and(|held| held.let_go && held.digest == placing::ACCOUNTS_LET_GO)
                 {
+                    tx.undo();
                     return Ok(None);
                 }
                 if !named_by(tx, account, partition)? {
+                    tx.undo();
                     return Ok(Some(false));
                 }
                 meridian_changes::moves::points::reached("book.forget.account", partition)

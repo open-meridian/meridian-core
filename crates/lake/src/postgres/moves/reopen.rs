@@ -3,7 +3,7 @@
 //! at; and the fence of a range's row in a move's other database (DL
 //! 2026-12-19, M2 batch 1219b item 1).
 
-use std::time::Instant;
+use meridian_clock::Deadline;
 
 use super::*;
 use crate::postgres::heads::{Locked, NotMade};
@@ -38,7 +38,7 @@ impl PostgresStore {
         group: u32,
         token: meridian_changes::token::Token,
         read: Option<&AsRead>,
-        settled: &dyn Fn(&RangeTip, Instant) -> Result<()>,
+        settled: &dyn Fn(&RangeTip, Deadline) -> Result<()>,
     ) -> Result<u64> {
         let database = self.database;
         let mut conn = self.pool.get().map_err(unavailable)?;
@@ -105,7 +105,7 @@ impl PostgresStore {
         &self,
         partition: &str,
         read: &AsRead,
-        decide: impl FnOnce(Option<RangeTip>, Instant) -> Result<T>,
+        decide: impl FnOnce(Option<RangeTip>, Deadline) -> Result<T>,
         then: impl FnOnce(&T),
     ) -> Result<T> {
         let mut conn = self.conn()?;
