@@ -27,10 +27,10 @@ restart to its rules, and prints each allowed one with its line.
 
 import re
 
-# INTERIM(v32): restarts of the published release are allowed in the ha upgrade run, to chart 0.1.988, whose release lacks the fixes; red by itself once a newer chart is the published one, and this file goes then
+# INTERIM(v32): restarts of the published release are allowed in the ha upgrade run, to chart 0.1.994, whose release lacks the fixes; red by itself once a newer chart is the published one, and this file goes then
 # The last published chart whose release lacks them. A chart's version is its
 # CI run's number (.github/workflows/publish.yaml).
-LACKING = "0.1.988"
+LACKING = "0.1.994"
 HOLDS = "this member holds the lease"
 CUT = re.compile(r"57P01|57P03|the connect to |error connecting to server")
 SEATED = "took the seat through the ownership record"
