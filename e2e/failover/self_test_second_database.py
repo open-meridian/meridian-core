@@ -44,6 +44,18 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         self.names(second.work_faults("book", PLACED, {"P0": 9}, {}, seats), "own row")
         self.names(second.work_faults("book", PLACED, {"P0": 9}, rows, {}), "seat")
 
+    def test_an_item_written_away_from_its_owners_home_is_named_before_the_kill(self):
+        # The pair: every item at home holds; group 1's P2 written in
+        # database 0, as run 51484592394 had it, is named. Never written
+        # there, it has nothing to move.
+        away = PLACED + [("bor", "P2", 1, 0, "open")]
+        heads = {0: {"P1": (9, 41, "open"), "P2": (76, 28, "open")}, 1: {"P0": (90, 40, "open")}}
+        self.assertEqual(second.away_faults("book", PLACED, heads), [])
+        self.names(second.away_faults("book", away, heads), "P2", "writer group 1", "home 1", "database 0")
+        self.assertEqual(second.away_faults("book", away, {0: {"P2": (0, 28, "open")}, 1: {}}), [])
+        self.assertEqual(second.away_faults("lake", away, heads), [])
+        self.assertEqual(second.away_faults("book", [("bor", "control", 0, 1, "open")], {0: {}, 1: {"control": (5, 1, "open")}}), [])
+
     # 2
     def test_a_restart_or_no_promotion_fails(self):
         self.assertEqual(second.promotion_faults("db-0", "db-1", BEFORE, AFTER), [])
@@ -80,6 +92,35 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         self.names(second.commit_faults(cut, {"P0": (91, 52, 4, [52])}, group_of, TAKES, {"book": (0, down)}),
                    "only rising", "P0 sequence 95")
         self.names(second.commit_faults(cut, {"P0": (91, 52, 4, [52])}, group_of, TAKES, {"book": (2, 0)}), "once")
+
+    def test_a_moves_copy_is_no_commit_and_a_commit_past_it_is(self):
+        # What a change log holds past `cut`, as past_sql reads it.
+        def past(rows, cut):
+            read = {}
+            for item, sequence, epoch in sorted(rows):
+                if sequence > cut.get(item, (0,))[0]:
+                    first, at, many, every = read.get(item, (sequence, epoch, 0, []))
+                    read[item] = (first, at, many + 1, sorted({*every, epoch}))
+            return read
+        cut, group_of = {"P0": (90, 40, "open")}, {"P0": 1, "P2": 1}
+        native = [("P0", 91, 52)]
+        # Run 51484592394: P2 moved in after the promotion, closed at 76 in
+        # its source; 1 to 76 are its copy, at the epoch they were committed
+        # at there, and its own commits begin at 77.
+        copied = [("P2", sequence, 28) for sequence in range(1, 77)] + [("P2", 77, 52)]
+        judged = second.copies_past(cut, {"P2": 76})
+        self.assertEqual(second.commit_faults(cut, past(native + copied, judged), group_of, TAKES), [])
+        self.assertIn("('P2', 76::bigint)", second.past_sql(run.CHANGE_LOGS[0], {i: at for i, (at, _, _) in judged.items()}))
+        # Its twin: the same entries with no move that brought them are
+        # commits on the new timeline under an old token.
+        self.names(second.commit_faults(cut, past(native + copied, second.copies_past(cut, {})), group_of, TAKES),
+                   "P2", "sequence 1", "epoch 28")
+        # And so is its first commit past the copy, under the old token.
+        self.names(second.commit_faults(cut, past(native + copied[:76] + [("P2", 77, 28)], judged), group_of, TAKES),
+                   "P2", "sequence 77", "epoch 28")
+        # A head the standby held past the close is judged from the head.
+        self.assertEqual(second.copies_past(cut, {"P0": 60}), cut)
+        self.assertEqual(second.moved_in_read("76|P2\n9|drive-data:drive|x"), {"P2": 76, "drive-data:drive|x": 9})
 
     def test_the_cut_is_what_a_standby_held_twice_with_all_it_received(self):
         heads, cut = {"P0": (90, 40, "open")}, second.Cut()
@@ -151,7 +192,8 @@ class TheClassAsksForItsArrangement(unittest.TestCase):
             isolate=mock.Mock(), crash=mock.Mock(), database_pod=lambda store, d: "db-0", pods=lambda component: [],
             write_ahead_position=lambda pod=None: 0, writers_restarts=lambda: ({}, 0.0), HA=run.HA,
             happens=lambda ready, seconds, every=2.0: bool(ready()), figure=lambda *a, **k: None,
-            driver_acked=lambda: {}, rollout=run.rollout, psql=lambda sql, **_: "")
+            driver_acked=lambda: {}, rollout=run.rollout, psql=lambda sql, **_: "",
+            store_databases=lambda store: [(0, "db-0"), (1, "db-1")])
         for name, stand_in in over.items():
             setattr(at, name, stand_in)
         return at
@@ -189,16 +231,18 @@ class TheClassAsksForItsArrangement(unittest.TestCase):
         self.assertEqual([name for name in sorted(asked) if not hasattr(run, name)], [])
 
     def test_the_desks_account_is_moved_to_the_first_database_or_the_class_fails(self):
-        placed = "bor|P0|1|1|open\nbor|P1|0|0|open"
+        # P2 is group 1's, in the first database away from its home: never
+        # the desk's (run 51484592394 took it, the first by name then).
+        placed = "bor|P0|1|1|open\nbor|P2|1|0|open\nbor|P3|0|0|open"
 
         def reads(sql, pod=None):
             return placed if "ownership_assignment" in sql else {"db-1": "P0"}.get(pod, "")
-        for made, item in ((True, "P1"), (False, None)):
+        for made, item in ((True, "P3"), (False, None)):
             s, moved = Checks(), mock.Mock(return_value=made)
             h = self.harness(psql=reads, a_move=moved, DESK_ACCOUNT="ACC-DRIVE-DESK",
                              store_databases=lambda store: [(0, "db-0"), (1, "db-1")])
             self.assertEqual(second.desk_in_the_first(s, h, "dash"), item)
-            self.assertEqual(moved.call_args.args[2:], ("book", "account", "ACC-DRIVE-DESK", "P1", (1, 0)))
+            self.assertEqual(moved.call_args.args[2:], ("book", "account", "ACC-DRIVE-DESK", "P3", (1, 0)))
             self.assertEqual([ok for ok, _ in s.said], [] if made else [False])
 
     def test_the_cause_and_the_fields_are_the_stores(self):

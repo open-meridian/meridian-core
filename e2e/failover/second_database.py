@@ -57,6 +57,14 @@ def placed_sql():
             "from ownership_assignment order by store, item")
 
 
+def moved_in_sql(store, d):
+    """Each item of a store a move brought into its database `d`, with the
+    sequence its source closed at there (`closed_sequence`, migration 0045):
+    `sequence|item`."""
+    return ("select closed_sequence || '|' || item from ownership_assignment "
+            f"where store = '{STORES[store]['component']}' and database = {int(d)} and closed_sequence is not null")
+
+
 def seats_sql(store):
     """The record's seats of a store, and its feed's last sequence, in one
     statement: `feed|sequence` and `seat|group|generation|epoch`."""
@@ -220,6 +228,11 @@ def past_read(said):
     return past
 
 
+def moved_in_read(said):
+    """`moved_in_sql`'s lines: `{item: the sequence its source closed at}`."""
+    return {item: int(closed) for closed, item in (line.split("|", 1) for line in filter(None, said.splitlines()))}
+
+
 def recorded_read(said):
     """`recorded_sql`'s lines: `[((generation, epoch), member, why)]`."""
     return [((int(generation), int(epoch)), member, why) for generation, epoch, member, why in
@@ -262,6 +275,37 @@ def moving_faults(placed):
     """1: every move has settled: no item's row is `moving`."""
     moving = [f"{store}'s {item}" for store, item, _, _, state in placed if state == "moving"]
     return [f"wanted no assignment row moving, read {named(moving)}"] if moving else []
+
+
+def home_of(group, databases):
+    """A writer group's home database of `databases` (crates/changes/src/databases.rs)."""
+    return group % max(databases, 1)
+
+
+def away_faults(store, placed, heads):
+    """1: no item of the store sits written away from its owner's home.
+    `heads` is each database's heads, `{d: heads_read's}`. One that does is
+    due to move home: a kill would find its move, and its copy, in the
+    database it reads (run 51484592394). One never written where the record
+    places it has nothing to move, and the desk's account is never put in it
+    (`desk_in_the_first`)."""
+    away = [f"{item} (writer group {group}'s, home {home_of(group, len(heads))}) in database {at}"
+            for of, item, group, at, _ in placed
+            if of == STORES[store]["component"] and item != "control" and at != home_of(group, len(heads))
+            and heads.get(at, {}).get(item, (0, 0, ""))[0] > 0]
+    return [f"wanted every written item of the {store} in its owner's home database, read {named(away)}"] if away else []
+
+
+def copies_past(cut, moved_in):
+    """5: where check 5 judges each item from. `cut` is the heads the
+    promoted standby held, `moved_in` each item a move brought into this
+    database since, with the sequence its source closed at (`moved_in_read`).
+    Up to that sequence the database holds the move's copy of what was
+    committed elsewhere, under the epochs it was committed at there: no
+    commit on this timeline. Its own commits begin past it."""
+    past = {item: (max(at, moved_in.get(item, 0)), epoch, state) for item, (at, epoch, state) in cut.items()}
+    past.update({item: (closed, 0, "open") for item, closed in moved_in.items() if item not in cut})
+    return past
 
 
 def work_faults(store, placed, written, rows, seats, d=KILLED):
@@ -500,7 +544,9 @@ def holds_work(h, store, since_ms):
     for key, item in written_read(h.psql(written_sql(store), pod=victim)).items():
         if key in acked:
             written[item] = written.get(item, 0) + 1
-    faults = moving_faults(placed) + work_faults(store, placed, written, rows, seats)
+    heads = {d: heads_read(h.psql(heads_sql(store), pod=pod))[1] for d, pod in h.store_databases(store)}
+    faults = moving_faults(placed) + away_faults(store, placed, heads)
+    faults += work_faults(store, placed, written, rows, seats)
     return {"victim": victim, "placed": placed, "feed": feed, "seats": seats, "identity": identity, "rows": rows,
             "written": written}, faults
 
@@ -593,7 +639,8 @@ def lose(s, h, store, item):
 
     # 5 and 7: each database's change log past what it held.
     cut = cuts[promoted].heads
-    past, logs = changes_past(h, store, cut or {}, promoted) if cut is not None else ({}, {})
+    moved_in = moved_in_read(h.psql(moved_in_sql(store, KILLED)))
+    past, logs = changes_past(h, store, copies_past(cut, moved_in), promoted) if cut is not None else ({}, {})
     faults = commit_faults(cut, past, of_component(was["placed"], store, KILLED), read["takes"], logs)
     s.check(not faults, f"{what} database: nothing committed on the new timeline under the old token ({said_by(faults)})")
     name, times = item
@@ -643,17 +690,21 @@ def lose(s, h, store, item):
 def desk_in_the_first(s, h, dash):
     """The desk's account, written by a loop of its own, in the book's first
     database, so the driver writes there while the second is lost: the item
-    it is in, None where it could not be placed there."""
+    it is in, None where it could not be placed there. An item whose owner's
+    home is that database: one away from home is due to move back, and its
+    owner's seat is the killed database's."""
+    databases = h.store_databases("book")
     where = {d: h.psql(f"select partition from book_account where account_id = '{h.DESK_ACCOUNT}'", pod=pod)
-             for d, pod in h.store_databases("book")}
-    mine = of_component(placed_read(h.psql(placed_sql())), "book", OTHER)
+             for d, pod in databases}
+    mine = {item: group for item, group in of_component(placed_read(h.psql(placed_sql())), "book", OTHER).items()
+            if home_of(group, len(databases)) == OTHER}
     if where.get(OTHER) in mine:
         return where[OTHER]
     target = next(iter(sorted(item for item in mine if item != "control")), None)
     if target and h.a_move(s, dash, "book", "account", h.DESK_ACCOUNT, target, (KILLED, OTHER)):
         return target
     s.check(False, f"second database: the desk's account in the book's first database (wanted a partition the record "
-            f"places there, read {named(mine)}; the account in {where})")
+            f"places there, its owner's home, read {named(mine)}; the account in {where})")
     return None
 
 
