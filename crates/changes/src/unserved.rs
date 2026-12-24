@@ -79,13 +79,15 @@ impl Fence {
 
     /// [`Fence::hold_one`], for what the ownership record said of `item` at
     /// this writer's raise, which passed it by: placed elsewhere, or short of
-    /// its last move's close. Its mover repairs it in another process, so
+    /// its last move's close; `stated` where that is a reason read
+    /// ([`Fence::hold_stated`]), and not where the record did not answer, or
+    /// places it in this writer's own other database. Its mover repairs it in another process, so
     /// the store asks the record again before the item's next write
     /// ([`Fence::record_answered`]), and a later raise says it anew
     /// ([`Fence::forget_recorded`]).
-    pub fn hold_as_recorded(&self, item: &str, why: String) {
+    pub fn hold_as_recorded(&self, item: &str, why: String, stated: bool) {
         self.unserved()
-            .insert(item.to_string(), Unserved::new(why, true, true));
+            .insert(item.to_string(), Unserved::new(why, true, stated));
     }
 
     /// Whether `item` is held so.
@@ -122,10 +124,10 @@ impl Fence {
         }
     }
 
-    /// The record, asked of `item`, did not answer: held with `why` from now
-    /// on, which says nothing of where it is. Said of one held as the record
-    /// had it alone.
-    pub fn record_unread(&self, item: &str, why: String) {
+    /// `item` held with `why` from now on, which is no reason read: the
+    /// record, asked of it, did not answer, or places it in this writer's
+    /// own other database. Said of one held as the record had it alone.
+    pub fn ask_again(&self, item: &str, why: String) {
         if let Some(held) = self
             .unserved()
             .get_mut(item)

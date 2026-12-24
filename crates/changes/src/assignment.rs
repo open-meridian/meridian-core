@@ -106,8 +106,15 @@ impl Assigned {
     /// `here`: an open head of it there naming `group` is one a failover
     /// brought back, and no raise of `group`'s reaches it (M2 2.2; 4.6).
     pub fn placed_away(&self, group: u32, count: u32, here: u32) -> bool {
-        (self.writer_group != group && self.writer_group < count)
-            || self.database.is_some_and(|there| there != here)
+        self.names_another(group, count) || self.database.is_some_and(|there| there != here)
+    }
+
+    /// Whether the record names another writer group than `group`, of the
+    /// store's `count`: the item is that group's to write. One placed away
+    /// ([`Assigned::placed_away`]) and naming no other is `group`'s own, in
+    /// another of its databases, and nobody else writes it.
+    pub fn names_another(&self, group: u32, count: u32) -> bool {
+        self.writer_group != group && self.writer_group < count
     }
 }
 

@@ -2686,8 +2686,10 @@ impl Lake {
         Ok(by_dataset)
     }
 
-    /// The writer group each of `rows` of `dataset` goes to, by whether
-    /// `config` keeps them: [`owners_of_rows`], or [`owners_of_unkept`].
+    /// The writer group each of `rows` of `dataset`, sent to a member
+    /// itself, goes to, by whether `config` keeps them: [`owners_of_rows`],
+    /// or [`owners_of_unkept`]. Never the stream's rule: there each group
+    /// takes its own rows by its own settings, with nobody counting them.
     fn owners_of(
         &self,
         config: &DataConfig,
@@ -3031,7 +3033,9 @@ impl Lake {
             want_id: String,
             shard: Option<crate::store::ShardStamp>,
             envelope: Envelope,
-            kept: Vec<(String, usize)>,
+            /// Each dataset the lake keeps, its part of the batch and how
+            /// many rows are in it.
+            kept: Vec<(String, usize, usize)>,
             unkept: Vec<(String, Vec<Observation>)>,
             field: &'static str,
             keys: Vec<(i16, String)>,
@@ -3120,9 +3124,12 @@ impl Lake {
                 // whole write and commits its own ranges' rows alone; the
                 // rest are their owners' consumers' to commit. Unread, whose
                 // they are is not known: the batch is refused whole and
-                // taken again, its place not moved.
+                // taken again, its place not moved. By one rule, kept or
+                // not: a member hears a licence change on its own, and two
+                // going by different ones would each leave a row to the
+                // other.
                 let rows = if self.groups.several() {
-                    let owners = self.owners_of(&config, &dataset, &rows)?;
+                    let owners = owners_of_rows(self.groups, self.store.as_ref(), &dataset, &rows)?;
                     let mine: Vec<Observation> = rows
                         .into_iter()
                         .zip(owners)
@@ -3156,7 +3163,8 @@ impl Lake {
                             }),
                         }
                     }
-                    kept.kept.push((dataset.clone(), batch.parts.len()));
+                    kept.kept
+                        .push((dataset.clone(), batch.parts.len(), rows.len()));
                     batch.shards.resize(batch.parts.len(), None);
                     batch.shards.push(shard.clone());
                     batch.parts.push((dataset, rows));
@@ -3190,13 +3198,20 @@ impl Lake {
                 // A part the store refused alone (the lake's rule 5) is the
                 // write's answer; its other parts committed with the batch.
                 let mut refused = None;
-                for (dataset, part) in &write.kept {
+                for (dataset, part, rows) in &write.kept {
                     match done[*part].take().unwrap_or_else(|| Ok(Default::default())) {
                         Ok(recorded) => {
                             self.publish_changes(dataset, &recorded, None, now);
                             self.published(dataset, &recorded, &mut said);
                         }
+                        // Its caller may hear nothing of it: said here.
                         Err(failed) => {
+                            tracing::warn!(
+                                dataset,
+                                rows,
+                                %failed,
+                                "a write in the stream is passed over, its rows here not all recorded"
+                            );
                             refused.get_or_insert(refusal_of(failed, write.field, &write.keys));
                         }
                     }

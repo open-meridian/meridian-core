@@ -604,8 +604,8 @@ fn an_item_held_as_the_record_had_it_is_told_from_the_others() {
     let fence = Fence::new();
     fence.hold_unserved([("P1".to_string(), "silent".to_string())].into());
     fence.hold_one("P2", "moving".into());
-    fence.hold_as_recorded("P3", "elsewhere".into());
-    fence.hold_as_recorded("P4", "short".into());
+    fence.hold_as_recorded("P3", "elsewhere".into(), true);
+    fence.hold_as_recorded("P4", "short".into(), true);
     fence.hold_one("P4", "moving".into());
     assert_eq!(fence.held_as_recorded(), ["P3"]);
     for item in ["P1", "P2", "P4"] {
@@ -634,16 +634,17 @@ fn an_item_held_for_a_reason_read_is_told_from_one_not_answered_for() {
     fence.hold_unserved([("P1".to_string(), "why".to_string())].into());
     fence.hold_one("P2", "why".into());
     fence.hold_stated("P3", "why".into());
-    fence.hold_as_recorded("P4", "why".into());
+    fence.hold_as_recorded("P4", "why".into(), true);
+    fence.hold_as_recorded("P5", "why".into(), false);
     let stated = |item| fence.is_stated(item, "why");
     assert_eq!(
-        ["P1", "P2", "P3", "P4"].map(stated),
-        [false, false, true, true]
+        ["P1", "P2", "P3", "P4", "P5"].map(stated),
+        [false, false, true, true, false]
     );
     assert!(!fence.is_stated("P3", "another why"));
-    fence.record_unread("P3", "no answer".into());
+    fence.ask_again("P3", "no answer".into());
     assert!(stated("P3"), "not the record's to say");
-    fence.record_unread("P4", "no answer".into());
+    fence.ask_again("P4", "no answer".into());
     assert_eq!(fence.serves("P4"), Err("no answer".into()));
     assert!(!fence.is_stated("P4", "no answer") && fence.is_held_as_recorded("P4"));
     fence.record_answered("P4", Err("elsewhere".into()));

@@ -28,8 +28,9 @@ pub(super) struct Placing {
 
 /// The open ranges here naming a writer's group that its raise passes by,
 /// each with the words it is held unserved with: placed by the record in
-/// another group or database (`Ok`), or a split's child it could not be
-/// asked of (`Err`).
+/// another group (`Ok`), or to be asked of again (`Err`), placed in another
+/// of this group's databases or a split's child the record did not answer
+/// for.
 pub(super) type Away = BTreeMap<String, std::result::Result<String, String>>;
 
 /// The record's store name for the lake's items.
@@ -214,7 +215,11 @@ impl PostgresStore {
             match row {
                 Ok(Some(row)) if row.placed_away(mine, count, self.database) => {
                     let words = elsewhere(&item.item, &row);
-                    away.insert(item.item, Ok(words));
+                    let held = match row.names_another(mine, count) {
+                        true => Ok(words),
+                        false => Err(words),
+                    };
+                    away.insert(item.item, held);
                 }
                 Ok(_) => {}
                 Err(words) if crate::range::dataset_of(&item.item) != item.item => {
@@ -236,10 +241,8 @@ impl PostgresStore {
         for (range, held) in away {
             let (Ok(words) | Err(words)) = held;
             tracing::warn!(range, %words, "a range open here is not raised");
-            self.fence.hold_as_recorded(range, words.clone());
-            if held.is_err() {
-                self.fence.record_unread(range, words.clone());
-            }
+            self.fence
+                .hold_as_recorded(range, words.clone(), held.is_ok());
         }
     }
 
@@ -397,13 +400,17 @@ impl PostgresStore {
             return Ok(());
         }
         let row = self.recorded_row(item).map_err(|unread| {
-            self.fence.record_unread(item, unread.clone());
+            self.fence.ask_again(item, unread.clone());
             StoreError::Unavailable(unread)
         })?;
         let (mine, count) = (self.groups.mine(), self.groups.count());
-        let away = row.filter(|row| row.placed_away(mine, count, self.database));
-        let placed_here = away.map_or(Ok(()), |row| Err(elsewhere(item, &row)));
-        self.fence.record_answered(item, placed_here);
+        match row.filter(|row| row.placed_away(mine, count, self.database)) {
+            None => self.fence.record_answered(item, Ok(())),
+            Some(row) if row.names_another(mine, count) => {
+                self.fence.record_answered(item, Err(elsewhere(item, &row)))
+            }
+            Some(row) => self.fence.ask_again(item, elsewhere(item, &row)),
+        }
         Ok(())
     }
 
@@ -480,7 +487,13 @@ impl PostgresStore {
         };
         let (mine, count) = (self.groups.mine(), self.groups.count());
         if row.placed_away(mine, count, self.database) {
-            return Err(StoreError::Unserved(elsewhere(item, &row)));
+            // In this writer's own other database, it is nobody else's to
+            // record: asked again, never passed over by the stream.
+            let words = elsewhere(item, &row);
+            return Err(match row.names_another(mine, count) {
+                true => StoreError::Unserved(words),
+                false => StoreError::Unavailable(words),
+            });
         }
         if row.closed_sequence.is_none() {
             return Ok(());

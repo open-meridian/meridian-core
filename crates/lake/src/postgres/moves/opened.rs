@@ -88,7 +88,7 @@ impl PostgresStore {
             holds,
         );
         self.fence
-            .hold_as_recorded(partition, self.with_its_stream(words.clone()));
+            .hold_as_recorded(partition, self.with_its_stream(words.clone()), true);
         StoreError::Unserved(words)
     }
 
@@ -137,7 +137,7 @@ impl PostgresStore {
             if let Some(words) = words {
                 tracing::warn!(partition, %words, "a range is behind its last move's close");
                 self.fence
-                    .hold_as_recorded(partition, self.with_its_stream(words));
+                    .hold_as_recorded(partition, self.with_its_stream(words), true);
             }
         }
         Ok(())

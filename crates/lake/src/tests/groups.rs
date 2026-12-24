@@ -676,7 +676,8 @@ async fn a_write_another_groups_as_its_hold_ends_and_not_handed_on_is_sent_again
 }
 
 /// A write of one dataset, whole another group's as its hold ends, is still
-/// handed on whole and answered by that group: every row of it is its.
+/// handed on whole and answered by that group: every row of it is its. A
+/// guard of behaviour kept: it passes without the mark's fix.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_wholly_another_groups_as_its_hold_ends_is_handed_on_whole() {
     let g = two_groups();
@@ -693,7 +694,7 @@ async fn a_write_wholly_another_groups_as_its_hold_ends_is_handed_on_whole() {
 
 /// A write handed to a group that, its ranges' owners read again, owns none
 /// of it is handed on whole to the group the record names, though it was
-/// handed here.
+/// handed here. A guard of behaviour kept: it passes without the mark's fix.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_write_handed_to_a_group_the_record_no_longer_names_is_handed_on_whole() {
     let g = two_groups_routing(true);

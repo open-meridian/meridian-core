@@ -63,6 +63,18 @@ struct Answered(std::cell::RefCell<Vec<Standing>>);
 /// range's head is in: once moved home, it is there.
 const ROUTED_AGAIN: usize = 3;
 
+/// `failed`, one database's refusal of its part of a write, made the write's
+/// answer: over what the others recorded, and over a refusal the stream's
+/// place moves past where this one holds it
+/// ([`crate::postgres::write_ahead_refusal`]), so rows recorded nowhere are
+/// never hidden behind another database's answer.
+fn refused(answer: &mut Option<Result<Recorded>>, failed: StoreError) {
+    let holds = |failed: &StoreError| crate::postgres::write_ahead_refusal([failed]).is_some();
+    if !matches!(answer, Some(Err(held)) if holds(held) || !holds(&failed)) {
+        *answer = Some(Err(failed));
+    }
+}
+
 /// `more`, another database's part of the same write, added to `into`.
 fn merged(dataset: &str, into: &mut Recorded, more: Recorded) {
     if !into.partitions.is_empty() || !more.partitions.is_empty() {
@@ -356,7 +368,7 @@ impl Spread {
                 let dbs = match self.write_dbs(dataset, &rows, kept) {
                     Ok(dbs) => dbs,
                     Err(failed) => {
-                        answers[at] = Some(Err(failed));
+                        refused(&mut answers[at], failed);
                         continue;
                     }
                 };
@@ -401,9 +413,9 @@ impl Spread {
                             match answered {
                                 Ok(true) => pending.push((at, rows)),
                                 Ok(false) => {
-                                    answers[at] = Some(Err(StoreError::Unavailable(words)))
+                                    refused(&mut answers[at], StoreError::Unavailable(words))
                                 }
-                                Err(failed) => answers[at] = Some(Err(failed)),
+                                Err(failed) => refused(&mut answers[at], failed),
                             }
                         }
                         Ok(recorded) => match &mut answers[at] {
@@ -411,11 +423,7 @@ impl Spread {
                             Some(Err(_)) => {}
                             none => *none = Some(Ok(recorded)),
                         },
-                        Err(failed) => {
-                            if !matches!(answers[at], Some(Err(_))) {
-                                answers[at] = Some(Err(failed));
-                            }
-                        }
+                        Err(failed) => refused(&mut answers[at], failed),
                     }
                 }
             }

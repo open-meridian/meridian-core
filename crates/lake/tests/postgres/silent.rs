@@ -14,6 +14,9 @@ use meridian_changes::seat::Seat;
 use meridian_lake::spread::Spread;
 use meridian_lake::store::StoreError;
 
+#[path = "silent/passed_over.rs"]
+mod passed_over;
+
 /// Two lake databases, the second's sessions of the fresh member's giving up
 /// after a second: writer group 0's home is the first.
 struct Lake {
@@ -869,6 +872,34 @@ fn a_write_in_the_stream_is_never_passed_over_while_its_databases_raise_is_unans
     waits_out(&mut writer, write, silence, (&lake.urls[1], &dataset, "p1"));
 }
 
+/// The warnings logged on this thread, each its fields as written.
+#[derive(Clone, Default)]
+struct Heard(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Heard {
+    fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
+        *of.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Line(String);
+        impl tracing::field::Visit for Line {
+            fn record_debug(&mut self, field: &tracing::field::Field, said: &dyn std::fmt::Debug) {
+                self.0 += &format!("{field}={said:?} ");
+            }
+        }
+        let mut line = Line(String::new());
+        event.record(&mut line);
+        self.0.lock().unwrap().push(line.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// `dataset` as a take's answer names it: writer group 0's in `database`,
 /// its last move closed at `closed`.
 fn held_in(dataset: &str, database: u32, closed: Option<u64>) -> assignment::ItemToken {
@@ -890,7 +921,8 @@ fn held_in(dataset: &str, database: u32, closed: Option<u64>) -> assignment::Ite
 /// A write to a dataset another database holds unserved for what may last
 /// until a person acts -- short of its last move's close here -- is refused
 /// by name, and holds nothing behind it: the next write is recorded (M2 6.2;
-/// the ruling of 2026-12-24).
+/// the ruling of 2026-12-24). What is passed over is warned of, with its
+/// dataset, its rows and why.
 #[test]
 fn a_write_to_a_dataset_held_unserved_elsewhere_holds_no_write_behind_it() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -910,10 +942,20 @@ fn a_write_to_a_dataset_held_unserved_elsewhere_holds_no_write_behind_it() {
         })
         .unwrap();
     let (_served, mut writer) = streaming(member, &[&near, &far]);
-    let refused = writer
-        .take(vec![a_callers_write(&far, "p1", &on_far, 1, 5_000)])
-        .expect("passed over, its caller refused");
+    let heard = Heard::default();
+    let refused = tracing::subscriber::with_default(heard.clone(), || {
+        writer.take(vec![a_callers_write(&far, "p1", &on_far, 1, 5_000)])
+    })
+    .expect("passed over, its caller refused");
     let refused = refused[0].1.as_ref().expect_err("held unserved").clone();
+    let warned = heard.0.lock().unwrap().clone();
+    assert!(
+        warned.iter().any(|line| line.contains("passed over")
+            && line.contains(&format!("dataset=\"{far}\""))
+            && line.contains("rows=1")
+            && line.contains("until it is copied again")),
+        "what is passed over is said: {warned:?}"
+    );
     assert!(
         refused.contains(&far) && refused.contains("until it is copied again"),
         "{refused}"
@@ -1165,9 +1207,10 @@ fn a_new_key_about_a_record_that_stays_is_written_beside_a_silent_database_holdi
 }
 
 /// The rows of a dataset the lake serves and doesn't keep have no history,
-/// so each goes by its own subject alone: with the aliases unread they are
-/// served, sent to a member or taken from the stream. Before, they were
-/// refused until the aliases were read.
+/// so each sent to a member goes by its own subject alone, and is served with
+/// the aliases unread. From the stream they go as kept ones do, since two
+/// groups can hold different licences for a moment: the batch is refused,
+/// its place not moved, and taken once the aliases are read.
 #[test]
 fn rows_served_and_not_kept_are_served_while_the_aliases_are_unread() {
     use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
@@ -1197,8 +1240,15 @@ fn rows_served_and_not_kept_are_served_while_the_aliases_are_unread() {
         meridian_lake::write_ahead::Writer::start(served, "LAKE_WRITE_AHEAD", 0).unwrap();
     let silence = unread(&url, "lake_alias");
     let direct = runtime.block_on(sent(&bus, &dataset, "u1", &high));
-    let taken = writer.take(vec![a_callers_write(&dataset, "u2", &high, 1, 5_000)]);
+    let write = a_callers_write(&dataset, "u2", &high, 1, 5_000);
+    let held = writer.take(vec![write.clone()]).map(drop);
     drop(silence);
+    assert!(
+        matches!(held, Err(StoreError::Unavailable(_))) && writer.next() == 1,
+        "{held:?}"
+    );
+    writer.reread().unwrap();
+    let taken = writer.take(vec![write]);
     let direct = direct.expect("sent to a member");
     assert_eq!(direct.recorded, 1, "{direct:?}");
     let taken = taken.expect("taken from the stream").remove(0).1;
