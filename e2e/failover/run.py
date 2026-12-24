@@ -160,6 +160,7 @@ FIGURES = os.environ.get("E2E_FAILOVER_FIGURES", ".e2e-failover-figures.jsonl")
 # so the run and CI's claims-check judge a line by one rule.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import claims as claims_tool  # noqa: E402
+import second_database  # noqa: E402
 import shard_accounts  # noqa: E402
 import chart_restricted  # noqa: E402
 # Whether a release's workloads rolled out, judged as the CLI judges it: the
@@ -8320,7 +8321,7 @@ def started_again(member, before, began, run):
     return None
 
 
-def none_restarted(s, what, before):
+def none_restarted(s, what, before, of="rebalance", under="its moves"):
     """No container of a lake or book writer started again while a phase's
     moves ran, against its counts `before` them (`writers_restarts`): a
     move is never a fence (section 6.8), so no writer steps down on one. A
@@ -8333,24 +8334,25 @@ def none_restarted(s, what, before):
     whose run before ended after the phase began, started again in it
     too (`started_again`). The class fails, each named, and every
     member's logs, the readers' too, are kept with each one's run before
-    -- also where the runs never settled, the last read named."""
+    -- also where the runs never settled, the last read named. `of`
+    is the class it is said for, `under` what the phase put them under."""
     if before is None:
-        s.check(False, f"rebalance: {what}: the stores' writers' restarts read before its moves")
+        s.check(False, f"{of}: {what}: the stores' writers' restarts read before {under}")
         return
     (before, began), (now, settled) = before, settled_restarts()
     if not settled:
-        keep_store_logs(f"rebalance: the stores' writers' restarts did not settle, {what}")
+        keep_store_logs(f"{of}: the stores' writers' restarts did not settle, {what}")
         last = "no listing answered" if now is None else ", ".join(
             f"{member} {count}{f' ({doing})' if doing else ''}" for member, (count, doing, _) in sorted(now.items()))
-        s.check(False, f"rebalance: {what}: the stores' writers' restarts read the same for "
-                       f"{RESTARTS_SETTLED_SECONDS} s within {RESTARTS_SETTLED_WITHIN} s after its moves "
+        s.check(False, f"{of}: {what}: the stores' writers' restarts read the same for "
+                       f"{RESTARTS_SETTLED_SECONDS} s within {RESTARTS_SETTLED_WITHIN} s after {under} "
                        f"(the last read: {last}; the members' logs in {STORE_LOGS})")
         return
     again = sorted(filter(None, (started_again(member, before.get(member, 0), began, run)
                                  for member, run in now.items())))
     if again:
-        keep_store_logs(f"rebalance: a store's container started again, {what}")
-    s.check(not again, f"rebalance: {what}: no container of a store's writer started again while its moves ran "
+        keep_store_logs(f"{of}: a store's container started again, {what}")
+    s.check(not again, f"{of}: {what}: no container of a store's writer started again under {under} "
                        f"({len(again)}: {again}; its run before in {STORE_LOGS})")
 
 
@@ -10604,6 +10606,13 @@ def main():
                     asked_after()
                 except SystemExit as stopped:
                     s.check(False, f"after rebalance: {stopped}")
+            # Each store's second database lost, once every move has
+            # settled: in ha, where a standby is there to be promoted.
+            if PROFILE == "ha":
+                try:
+                    second_database.lost_each(s, sys.modules[__name__])
+                except SystemExit as stopped:
+                    s.check(False, f"second database: {stopped}")
         try:
             driver_history(s)
         except SystemExit as stopped:
