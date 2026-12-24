@@ -1193,7 +1193,7 @@ impl Store for Spread {
                 if answers[at].is_some() {
                     continue;
                 }
-                // INTERIM(v32): a key the lake holds no version of, in two writes of one batch, the stream's or two callers' in one lane, under a record and the one that replaced it, where one writer group writes the two subjects' ranges in two databases: each write is routed by its own subject, so the key is begun in both databases and both are answered a success; ended in v32.2 (A2) by `routed` taking a batch's anchors once over all its rows of the dataset, proved on both paths
+                // INTERIM(v32): a key the lake holds no version of, in two writes of one batch, the stream's or two callers' in one lane, under a record and the one that replaced it, where one writer group writes the two subjects' ranges in two databases: each write is routed by its own subject, so the key is begun in both databases and both are answered a success, in the stream only where the first write's range is in the group's own database, which commits last; ended in v32.2 (A2) by `routed` taking a batch's anchors once over all its rows of the dataset, proved on both paths
                 if self.write_dbs(dataset, rows)?.iter().all(|d| *d == own) {
                     places.push(at);
                     here.push((dataset.clone(), rows.clone()));

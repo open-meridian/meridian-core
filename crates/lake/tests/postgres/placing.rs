@@ -689,4 +689,7 @@ fn a_write_whose_second_dataset_is_refused_is_never_answered_by_the_first_ones_g
     );
     assert!(handed.is_empty(), "handed on to {handed:?}");
     assert_eq!(head_row(&lake.url, &first), None, "nothing of it recorded");
+    // The broker holds the handlers, and each its bus, which holds the
+    // broker: the stores, and the record they read, are never dropped.
+    lake.record.drop_now();
 }
