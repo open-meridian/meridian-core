@@ -254,3 +254,49 @@ async fn a_writer_whose_release_failed_comes_back_under_another_name_and_waits_f
     );
     assert_eq!(api.holder(), again);
 }
+
+/// The take-over's handover, item (a): a look at the record that fails
+/// defers this standby while it fails (asked.rs's INTERIM), and no longer
+/// once a later look answers its own count, nothing having told of
+/// another. Its writer holds the Lease; its looks answer its own count,
+/// fail once, and answer its own count from there; the writer releases
+/// after the failed look. The standby takes the released Lease at its next
+/// look. Before, the failed look was kept a whole lease duration: the
+/// standby read ready and left the free Lease about 5 s.
+#[tokio::test(start_paused = true)]
+async fn a_standby_whose_look_failed_once_takes_a_released_lease_at_its_next_own_answer() {
+    use super::refused::a_member;
+    let api = Unreliable::default();
+    let mut writer = a_member(&api, "bor-a_1");
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let looks = AtomicU64::new(0);
+    let newer: Arc<NewerLook> = Arc::new(move || match looks.fetch_add(1, Ordering::SeqCst) {
+        1 => Err("the read of the seat (SELECT ownership_seat_now): refused".into()),
+        _ => Ok(Count::Own),
+    });
+    let mut standby = a_member(&api, "bor-b_1");
+    let standing = tokio::spawn(async move {
+        let (_never, mut told) = tokio::sync::watch::channel(false);
+        super::super::standing::stand_by_seeing(
+            &mut standby,
+            Duration::from_secs(1),
+            "bor",
+            &mut told,
+            Some(newer),
+            None,
+        )
+        .await
+    });
+    // Past its second look, the one that failed.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    named(&api, "");
+    let took = tokio::time::timeout(Duration::from_secs(1), standing).await;
+    assert!(
+        matches!(took, Ok(Ok(true))),
+        "the record answers its own count again, and it left the released Lease: {took:?}"
+    );
+    assert_eq!(api.holder(), "bor-b_1");
+}

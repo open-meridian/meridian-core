@@ -18,12 +18,17 @@ pub(super) fn seated_holding_its_lease(
     told: &tokio::sync::watch::Receiver<bool>,
     seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
 ) -> Result<Option<meridian_changes::TookOver>, String> {
-    let renewals = Renewals::stepping_down_with("lake", ServingOn::default(), |_, _| {});
+    let renewals = Arc::new(Renewals::stepping_down_with(
+        "lake",
+        ServingOn::default(),
+        |_, _| {},
+    ));
     let seated = seated_and_raised(
         elector,
         (standing_by, &renewals),
         told,
         || {},
+        || Ok(()),
         seat,
         |_| Ok(0),
     );
@@ -37,7 +42,7 @@ struct Taker {
     api: Unreliable,
     elector: Lease,
     downs: Arc<std::sync::Mutex<Vec<String>>>,
-    renewals: Renewals,
+    renewals: Arc<Renewals>,
 }
 
 async fn a_taker() -> Taker {
@@ -45,9 +50,11 @@ async fn a_taker() -> Taker {
     let elector = Arc::new(tokio::sync::Mutex::new(holding_on(&api).await));
     let downs = Arc::new(std::sync::Mutex::new(Vec::new()));
     let said = Arc::clone(&downs);
-    let renewals = Renewals::stepping_down_with("lake", ServingOn::default(), move |_, why| {
-        said.lock().unwrap().push(why.to_string())
-    });
+    let renewals = Arc::new(Renewals::stepping_down_with(
+        "lake",
+        ServingOn::default(),
+        move |_, why| said.lock().unwrap().push(why.to_string()),
+    ));
     Taker {
         api,
         elector,
@@ -79,16 +86,35 @@ impl Taker {
         seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
         raise: impl FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
     ) -> Result<Option<(meridian_changes::TookOver, u64)>, String> {
+        self.take_reaching(standing_by, told, granted, || Ok(()), seat, raise)
+    }
+
+    /// [`Self::take_standing`], its database reached as `reach` says.
+    fn take_reaching(
+        &self,
+        standing_by: StandingBy,
+        told: &tokio::sync::watch::Receiver<bool>,
+        granted: impl FnMut(),
+        reach: impl FnMut() -> Result<(), String>,
+        seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
+        raise: impl FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+    ) -> Result<Option<(meridian_changes::TookOver, u64)>, String> {
         tokio::task::block_in_place(|| {
             seated_and_raised(
                 &self.elector,
                 (&standing_by, &self.renewals),
                 told,
                 granted,
+                reach,
                 seat,
                 raise,
             )
         })
+    }
+
+    /// How a lake member stands by again on `bus`.
+    fn lake(bus: &str) -> StandingBy {
+        standing_by_as_the_lake(a_bus_whose_writer_answers(bus))
     }
 
     /// How often the Lease changed holder, and how many writes of it
@@ -424,6 +450,274 @@ async fn a_stop_between_attempts_or_in_one_releases_the_lease_and_takes_it_no_mo
             "in one {in_one}: the Lease written after its release"
         );
     }
+}
+
+/// What a `reach` that hangs says once it gives up (r2d2's words).
+const NOT_REACHED: &str = "lake took nothing: its store's database is not reached, and a seat is \
+                           taken only while it is: timed out waiting for connection";
+
+/// R3 while an attempt is only reaching its database (the CTO, 2026-12-24,
+/// 04:24): `reach` sends nothing to the record, so it is no take in
+/// flight. A `reach` blocked past one lease duration from the grant, beside
+/// a standby that reaches the database: the renewals end and the Lease is
+/// released while it waits, and the standby holds it within its look.
+/// Nothing is sent to the record when `reach` returns. Before, the Lease
+/// was renewed for as long as `reach` waited -- up to its pool's 30 s --
+/// and given back only once it returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_reach_blocked_past_a_lease_duration_releases_the_lease_to_a_ready_standby_as_it_waits() {
+    let taker = a_taker().await;
+    let began = Instant::now();
+    let standby = a_ready_standby(&taker.api, "bor-b_1");
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let returned = Arc::new(AtomicU64::new(0));
+    let reached = Arc::clone(&returned);
+    // Stopped once the standby holds the Lease.
+    let stopped = tokio::spawn(async move {
+        let took = tokio::time::timeout(Duration::from_secs(30), standby).await;
+        let at = (began.elapsed(), reached.load(Ordering::SeqCst));
+        tell.send(true).unwrap();
+        (took, at)
+    });
+    let mut seats = 0;
+    let seated = taker.take_reaching(
+        Taker::lake("member-test-reaching-1"),
+        &told,
+        || {},
+        || {
+            std::thread::sleep(LEASE + Duration::from_secs(3));
+            returned.fetch_add(1, Ordering::SeqCst);
+            Err(NOT_REACHED.into())
+        },
+        |by| {
+            seats += 1;
+            Ok(by)
+        },
+        |_| Ok(7),
+    );
+    let (took, (at, returned_by_then)) = stopped.await.unwrap();
+    assert!(matches!(took, Ok(Ok(true))), "the standby never took it");
+    assert!(
+        at >= LEASE && at <= LEASE + Duration::from_secs(2),
+        "the standby held the Lease {at:?} after the grant: one lease duration and its own \
+         look were wanted, the reach still waiting"
+    );
+    assert_eq!(returned_by_then, 0, "released only once its reach returned");
+    assert!(matches!(seated, Ok(None)), "{seated:?}");
+    assert_eq!(seats, 0, "the record was sent a take");
+    assert_eq!(taker.api.holder(), "bor-b_1");
+    assert_eq!(taker.downs(), Vec::<String>::new());
+    assert!(!taker.renewals.running());
+}
+
+/// ... and with no standby: the Lease is released at one lease duration
+/// all the same, while `reach` waits, and nobody holds it. Only once that
+/// `reach` has returned does the member stand by again; it takes the free
+/// Lease, a new grant, reaches its database and seats.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_reach_blocked_past_a_lease_duration_with_no_standby_stands_by_again_once_it_returns() {
+    let taker = a_taker().await;
+    let (_tell, told) = tokio::sync::watch::channel(false);
+    let api = taker.api.clone();
+    let between = tokio::spawn(async move {
+        tokio::time::sleep(LEASE + Duration::from_secs(1)).await;
+        api.holder()
+    });
+    let said = std::cell::RefCell::new(Vec::new());
+    let seated = taker.take_reaching(
+        Taker::lake("member-test-reaching-2"),
+        &told,
+        || said.borrow_mut().push("granted"),
+        || {
+            said.borrow_mut().push("reach");
+            if said.borrow().len() == 1 {
+                std::thread::sleep(LEASE + Duration::from_secs(3));
+            }
+            Ok(())
+        },
+        |by| {
+            said.borrow_mut().push("seat");
+            Ok(by)
+        },
+        |_| Ok(7),
+    );
+    assert_eq!(
+        between.await.unwrap(),
+        "",
+        "its Lease kept past one lease duration, its reach still waiting"
+    );
+    assert!(matches!(seated, Ok(Some((_, 7)))), "{seated:?}");
+    assert_eq!(
+        said.into_inner(),
+        ["reach", "granted", "reach", "seat"],
+        "a take was sent on a Lease given back, or its new grant was not told"
+    );
+    assert_eq!(taker.api.holder(), "bor-a_1");
+    assert_eq!(taker.downs(), Vec::<String>::new());
+    taker.renewals.stop().await;
+}
+
+/// The CTO's condition: between the release and the blocked `reach`'s
+/// return the member is not ready, and takes no Lease again -- the free
+/// Lease is not written, and no grant is told -- though the Lease is free
+/// and nothing else gates it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_member_whose_reach_is_still_blocked_is_not_ready_and_takes_no_lease_again() {
+    let taker = a_taker().await;
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let grants = Arc::new(AtomicU64::new(0));
+    let (api, granted) = (taker.api.clone(), Arc::clone(&grants));
+    let between = tokio::spawn(async move {
+        tokio::time::sleep(LEASE + Duration::from_secs(1)).await;
+        let landed = api.landed.lock().unwrap().len();
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            seen.push((api.holder(), ready(), granted.load(Ordering::SeqCst)));
+        }
+        let written = api.landed.lock().unwrap().len() - landed;
+        tell.send(true).unwrap();
+        (seen, written)
+    });
+    crate::mark_ready(false);
+    let mut seats = 0;
+    let seated = taker.take_reaching(
+        Taker::lake("member-test-reaching-3"),
+        &told,
+        || {
+            grants.fetch_add(1, Ordering::SeqCst);
+        },
+        || {
+            std::thread::sleep(LEASE + Duration::from_secs(5));
+            Ok(())
+        },
+        |by| {
+            seats += 1;
+            Ok(by)
+        },
+        |_| Ok(7),
+    );
+    let (seen, written) = between.await.unwrap();
+    assert_eq!(
+        seen,
+        vec![(String::new(), false, 0); 6],
+        "its Lease's holder, its readiness and its grants while its reach was still blocked"
+    );
+    assert_eq!(
+        written, 0,
+        "the Lease was written while its reach was blocked"
+    );
+    assert!(matches!(seated, Ok(None)), "{seated:?}");
+    assert_eq!(seats, 0, "the record was sent a take");
+    assert!(!taker.renewals.running());
+}
+
+/// A stop while `reach` is blocked: the Lease is released at once, as on
+/// any planned stop, while it waits -- a standby takes over at its next
+/// look, not once the pool gives up. When `reach` returns nothing is sent
+/// to the record, and the Lease is written no more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_stop_while_reach_is_blocked_releases_the_lease_as_it_waits() {
+    let taker = a_taker().await;
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let returned = Arc::new(AtomicU64::new(0));
+    let (api, reached) = (taker.api.clone(), Arc::clone(&returned));
+    let between = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tell.send(true).unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        (api.holder(), reached.load(Ordering::SeqCst))
+    });
+    let mut seats = 0;
+    let seated = taker.take_reaching(
+        Taker::lake("member-test-reaching-stop"),
+        &told,
+        || {},
+        || {
+            std::thread::sleep(Duration::from_secs(4));
+            returned.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+        |by| {
+            seats += 1;
+            Ok(by)
+        },
+        |_| Ok(7),
+    );
+    assert_eq!(
+        between.await.unwrap(),
+        (String::new(), 0),
+        "a second after its stop, its reach still blocked: the Lease's holder"
+    );
+    assert!(matches!(seated, Ok(None)), "{seated:?}");
+    assert_eq!(seats, 0, "the record was sent a take, told to stop");
+    assert!(!taker.renewals.running());
+    let landed = taker.written().1;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        (taker.api.holder(), taker.written().1),
+        (String::new(), landed),
+        "the Lease written after its release"
+    );
+}
+
+/// The Lease is read, never assumed, before every seat take, a retry's
+/// included (the read-only review's point 1). A raise fails after the
+/// seat is taken; another member takes the Lease, and seats, just after
+/// this member's renewal, so no renewal has read it when the retry comes.
+/// The retry reads the Lease, finds it another's, sends nothing to the
+/// record and stands by again: the successor keeps its seat. Before, the
+/// retry took the seat again from whoever held it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_retry_reads_the_lease_before_its_take_and_takes_nothing_from_a_successor() {
+    let taker = a_taker().await;
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let tell = Arc::new(tell);
+    let (mut seats, mut reaches) = (0, 0);
+    let mut told_another_by_the_retry = None;
+    let seated = taker.take_reaching(
+        Taker::lake("member-test-lease-read"),
+        &told,
+        || {},
+        || {
+            reaches += 1;
+            if reaches == 2 {
+                told_another_by_the_retry = Some(taker.downs());
+            }
+            Ok(())
+        },
+        |by| {
+            seats += 1;
+            Ok(by)
+        },
+        |_| {
+            // Failed a second after the grant. The successor takes the
+            // Lease half a second past this member's renewal at 2 s; the
+            // retry comes at 3 s, the next renewal at 4 s.
+            std::thread::sleep(Duration::from_secs(1));
+            let (api, tell) = (taker.api.clone(), Arc::clone(&tell));
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                super::standing::named(&api, "bor-b_1");
+                tokio::time::sleep(Duration::from_millis(1_200)).await;
+                tell.send(true).unwrap();
+            });
+            Err(
+                "the book is unavailable: db error: FATAL: terminating connection due to \
+                 administrator command"
+                    .into(),
+            )
+        },
+    );
+    assert_eq!(
+        told_another_by_the_retry,
+        Some(Vec::new()),
+        "a renewal read the successor before the retry: this test's timing"
+    );
+    assert_eq!(seats, 1, "the retry took the seat from its successor");
+    assert!(matches!(seated, Ok(None)), "{seated:?}");
+    assert_eq!(taker.api.holder(), "bor-b_1", "the successor's Lease");
+    assert!(!taker.renewals.running());
 }
 
 /// A login that may not call the take, and a seat holder with a lease

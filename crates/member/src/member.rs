@@ -1132,7 +1132,8 @@ impl Holding {
                     seats.granted_anew();
                 }
             },
-            |by| self.seated_once_reached(by, &mut reach),
+            || reach().map_err(|failed| self.unreached(&failed)),
+            |by| self.seated(by),
             &mut take_over,
         )?;
         let Some((by, epoch)) = seated else {
@@ -1238,14 +1239,14 @@ impl Holding {
     where
         R: FnOnce() -> Result<(), String>,
     {
-        reach().map_err(|failed| {
-            NotSeated::unsettled(format!(
-                "{} took nothing: its store's database is not reached, and a seat is taken only \
-                 while it is: {failed}",
-                self.component
-            ))
-        })?;
+        reach().map_err(|failed| NotSeated::unsettled(self.unreached(&failed)))?;
         self.seated(by)
+    }
+
+    /// What a member whose `reach` failed says: the record is not called.
+    fn unreached(&self, failed: &str) -> String {
+        let component = self.component;
+        format!("{component} took nothing: its store's database is not reached, and a seat is taken only while it is: {failed}")
     }
 
     /// `by` with its seat's token, for a writer that took its lease: its

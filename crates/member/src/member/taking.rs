@@ -210,9 +210,10 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
 /// (`block_in_place`).
 pub(crate) fn seated_and_raised<L: Leases + 'static>(
     elector: &Arc<tokio::sync::Mutex<Elector<L>>>,
-    (standing_by, renewals): (&StandingBy, &Renewals),
+    (standing_by, renewals): (&StandingBy, &Arc<Renewals>),
     told: &tokio::sync::watch::Receiver<bool>,
     mut granted: impl FnMut(),
+    mut reach: impl FnMut() -> Result<(), String>,
     mut seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
     mut raise: impl FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
 ) -> Result<Option<(meridian_changes::TookOver, u64)>, String> {
@@ -256,7 +257,10 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
                 return Err(crate::Wait::NotYet(why));
             }
             let by = runtime.block_on(async { taking_over_by_its_lease(&*elector.lock().await) });
-            let not = match seat(by) {
+            let not = match reach()
+                .map_err(NotSeated::unsettled)
+                .and_then(|()| seat(by))
+            {
                 Ok(by) => match raise(&by) {
                     Ok(epoch) => return Ok((by, epoch)),
                     Err(failed) => NotSeated::unsettled(failed),
