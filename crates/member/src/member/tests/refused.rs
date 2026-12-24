@@ -489,6 +489,82 @@ async fn a_refused_standby_whose_connection_drops_stays_refused_through_the_gap(
     following.abort();
 }
 
+/// A standby's log says why it is or is not ready once each time that
+/// changes, with its connection's number, and never again at each ask:
+/// what reads a pod's log holds a standby not ready to one of these lines
+/// (the coordinator, 2026-12-23). Refused is a warning; the rest are not.
+#[test]
+fn a_standbys_log_says_why_it_is_not_ready_once_each_time_it_changes() {
+    use super::super::asked::{NOT_READY_NOT_ASKED, NOT_READY_REFUSED, NOT_READY_TAIL, READY};
+    let logged = Warned::default();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let on = |connection: u64, publishes: u64| Refusals {
+        connection,
+        publishes,
+        ..Refusals::default()
+    };
+    tracing::dispatcher::with_default(&dispatch, || {
+        let (broker, bus) = a_broker("refused-said");
+        let seen = Asked::asking(&bus, "book");
+        let counts = |lines: [&str; 4]| lines.map(|line| logged.count(line));
+        // Lines at `level` that say `line` of `connection`.
+        let said = |level: &str, line: &str, connection: u64| {
+            String::from_utf8_lossy(&logged.0.lock().unwrap())
+                .lines()
+                .filter(|said| {
+                    said.contains(&format!(" {level} "))
+                        && said.contains(&format!("{line} connection={connection}"))
+                })
+                .count()
+        };
+        let all = [
+            NOT_READY_NOT_ASKED,
+            NOT_READY_REFUSED,
+            NOT_READY_TAIL,
+            READY,
+        ];
+        // Nothing asked yet; then refused, three asks running.
+        assert!(!seen.ready([true, false], false));
+        for _ in 0..3 {
+            seen.asked(on(1, 0), on(1, 1), false);
+            assert!(!seen.ready([true, false], false));
+        }
+        assert_eq!(counts(all), [1, 1, 0, 0]);
+        assert_eq!(
+            said("WARN", NOT_READY_REFUSED, 1),
+            1,
+            "refused is a warning, naming its connection"
+        );
+        // Its connection made again: nothing asked on it; then its ask
+        // taken, the tail not held yet; then held: ready, said once.
+        broker.made_again(0, false);
+        assert!(!seen.ready([true, false], false));
+        assert_eq!(said("INFO", NOT_READY_NOT_ASKED, 2), 1);
+        seen.asked(on(2, 0), on(2, 0), true);
+        for _ in 0..3 {
+            assert!(!seen.ready([true, false], false));
+        }
+        for _ in 0..3 {
+            assert!(seen.ready([true, true], false));
+        }
+        assert_eq!(counts(all), [2, 1, 1, 1]);
+        assert_eq!(said("INFO", READY, 2), 1);
+        // Refused again on the same connection: said again, it changed.
+        seen.asked(on(2, 0), on(2, 1), false);
+        assert!(!seen.ready([true, true], false));
+        assert_eq!(counts(all), [2, 2, 1, 1]);
+    });
+}
+
 /// The whole of it, by the loops a member runs (the review of
 /// ebbdb1e5..13e80b34, "Could each named test pass with its fault still
 /// in": three passed with their wiring removed): a store's writer keeping

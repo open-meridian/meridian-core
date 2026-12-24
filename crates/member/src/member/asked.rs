@@ -74,12 +74,26 @@ pub(crate) enum NotTaking {
 pub(crate) const NOT_ASKING: &str =
     "not asking for the lease: the broker refuses this member on its connection";
 
+/// What a standby's log says, once each time it changes, of why it is or
+/// is not ready, with the number of the connection it has
+/// (`connection`): what reads a pod's log holds a standby not ready to one
+/// of these.
+pub(crate) const READY: &str = "a standby: ready, it could take the lease";
+pub(crate) const NOT_READY_REFUSED: &str =
+    "a standby: not ready, the broker refused its ask on this connection";
+pub(crate) const NOT_READY_NOT_ASKED: &str =
+    "a standby: not ready, nothing asked yet on this connection";
+pub(crate) const NOT_READY_TAIL: &str =
+    "a standby: not ready, the broker does not hold its change log's tail yet";
+
 #[derive(Default)]
 struct Said {
     /// What became of its last ask.
     ask: Ask,
     /// Whether its following last said ready.
     ready: bool,
+    /// What its log last said of its readiness, on which connection.
+    logged: Option<(&'static str, u64)>,
 }
 
 impl Asked {
@@ -150,13 +164,28 @@ impl Asked {
     /// broker has held the tail's subscription. A standby is ready where it
     /// could take the Lease; a `reader` by its lag alone.
     pub(crate) fn ready(&self, [within, tail_held]: [bool; 2], reader: bool) -> bool {
-        let ready = if reader {
-            within
-        } else {
-            tail_held && self.not_taking().is_none()
+        if reader {
+            self.said().ready = within;
+            return within;
+        }
+        let connection = self.refusals().connection;
+        let why = match self.not_taking() {
+            Some(NotTaking::Refused) => NOT_READY_REFUSED,
+            Some(NotTaking::NotAskedYet) => NOT_READY_NOT_ASKED,
+            None if !tail_held => NOT_READY_TAIL,
+            None => READY,
         };
-        self.said().ready = ready;
-        ready
+        let mut said = self.said();
+        said.ready = why == READY;
+        if said.logged != Some((why, connection)) {
+            said.logged = Some((why, connection));
+            if why == NOT_READY_REFUSED {
+                tracing::warn!(connection, "{why}");
+            } else {
+                tracing::info!(connection, "{why}");
+            }
+        }
+        said.ready
     }
 
     /// Whether its following last said ready: what a test reads, the
