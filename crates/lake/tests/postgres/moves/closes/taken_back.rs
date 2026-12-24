@@ -193,7 +193,7 @@ fn a_stopped_switch_from_a_group_with_no_place_is_taken_back_to_the_first_write(
 /// at a later place: each keeps its own point, and both are opened, their
 /// group taken back to the earlier.
 #[test]
-fn two_ranges_let_go_to_the_same_group_are_each_opened_from_their_own_point() {
+fn a_second_range_let_go_to_the_same_group_leaves_the_lower_point() {
     let (a, record, first) = streamed("lake-point-two");
     let second = (0..)
         .map(|n| format!("{first}-{n}"))

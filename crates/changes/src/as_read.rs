@@ -210,8 +210,9 @@ mod tests {
     /// as what it is, not as the record.
     #[test]
     fn a_database_that_never_answers_is_given_up_on_in_time() {
+        let (_held, silent) = std::sync::mpsc::channel::<()>();
         let began = std::time::Instant::now();
-        let looked = elsewhere_in_time(|| std::thread::sleep(Duration::from_secs(3)));
+        let looked = elsewhere_in_time(move || silent.recv_timeout(Duration::from_secs(3)));
         assert!(began.elapsed() < Duration::from_secs(1));
         let words = looked.unwrap_err();
         assert!(words.contains("other databases"), "{words}");
