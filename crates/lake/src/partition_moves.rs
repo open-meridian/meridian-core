@@ -49,6 +49,7 @@ mod owed;
 mod points;
 mod serving;
 mod strays;
+mod undone;
 pub use serving::serve;
 
 /// Whether the sweep owes the range the record's open `row` names anything
@@ -156,6 +157,9 @@ pub struct Mover {
     record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
     /// Its writer has no record named to it: no move is run.
     refuses: bool,
+    /// How many ranges the last sweep left where they are written, their
+    /// rows naming a group past the count: said again only where it changed.
+    past: std::sync::atomic::AtomicUsize,
 }
 
 /// A move intended in the record (M2 4.2 step 1): its item, and its row as
@@ -201,6 +205,7 @@ impl Mover {
             switched: Mutex::default(),
             record: None,
             refuses: false,
+            past: Default::default(),
         }
     }
 
@@ -482,6 +487,7 @@ impl Mover {
             .collect();
         let points = self.points_kept();
         let mut finished = Vec::new();
+        let mut past = 0;
         for held in &listed.items {
             let partition = held.item.clone();
             let done = match held.assigned.moving_to {
@@ -491,7 +497,13 @@ impl Mover {
                     let Some(listed) = heads.get(here).and_then(Option::as_ref) else {
                         continue;
                     };
-                    if !owes(&held.assigned, listed.get(&partition)) {
+                    let head = listed.get(&partition);
+                    if self.left_written(&partition, &held.assigned, head) {
+                        past += usize::from(held.assigned.writer_group >= self.groups.count());
+                        left.insert(partition);
+                        continue;
+                    }
+                    if !owes(&held.assigned, head) {
                         // Open as the record says: a hold an act refused
                         // before left here ends too, where its open was
                         // committed after all and this database silent then.
@@ -541,6 +553,7 @@ impl Mover {
                 self.only_there(&held.item, &held.assigned, &heads, &mut left);
             }
         }
+        self.say_past(past);
         (finished, left)
     }
 
@@ -636,6 +649,13 @@ impl Mover {
         // batch 1219b item 1).
         let across = !Arc::ptr_eq(source, to);
         let generation = reading.generation();
+        let at_close = tip.held == tip.head && read.closed_sequence == Some(tip.head);
+        if read.writer_group >= self.groups.count() && !at_close {
+            let why = "its row there was let go past its last move's close";
+            let words = owed::past_the_count(partition, read, why);
+            source.hold_one(partition, words.clone());
+            return Err(StoreError::Unavailable(words));
+        }
         let short = read.short_of_close(partition, &source.named_here(), tip.head);
         let undone = if target >= self.groups.count() {
             Some("its target's group is past the count")
@@ -683,6 +703,7 @@ impl Mover {
                 // deposes this mover here.
                 meridian_changes::moves::points::reached("lake.switch.fenced", partition)?;
             }
+            self.let_go_still(source, partition, &reading, closing)?;
             self.switch_record(&intended, closing)
         };
         let ended = self.warm_and_switch(
@@ -723,41 +744,6 @@ impl Mover {
         }
     }
 
-    /// A range's move, `moving` as `read`, whose source let go and which
-    /// is not finished (`why`), undone after the let-go (M2 4.2, Abort):
-    /// the record's abort -- open under its group, its token unchanged --
-    /// then the source opened again from its own rows under that token,
-    /// never from a copy. Not where its group is past the count, lowered
-    /// since: the record alone, its row left let go. The group that row
-    /// names is the one whose place in the write-ahead stream the range's
-    /// writes wait at, and an open under a group nobody writes for would
-    /// give the range to the group the count places it in, past them. Its
-    /// open is owed then, and made by the next sweep. Whether it is open.
-    fn undo_let_go(
-        &self,
-        partition: &str,
-        reading: &AsRead,
-        item: &Item,
-        why: &str,
-    ) -> Result<bool> {
-        let (open, seated) = self.record.as_ref().expect("moves through the record");
-        let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
-        let read = reading.row();
-        let abort = Change::Abort { read: read.clone() };
-        assignment::set(&**open, item, &abort, &mover).map_err(not_set)?;
-        tracing::info!(
-            partition,
-            from = read.writer_group,
-            why,
-            "a range's move its mover stopped in after its source let go is undone from the record"
-        );
-        if read.writer_group >= self.groups.count() {
-            return Ok(false);
-        }
-        self.reopen(partition, &reading.aborted(), &|_, _| Ok(()))
-            .map(|()| true)
-    }
-
     /// `partition`'s row in `other`, the move's other database, fenced
     /// before `opener` opens it, where the move is finished or undone under
     /// a generation above the one held there (DL 2026-12-19, M2 batch 1219b
@@ -795,57 +781,6 @@ impl Mover {
         opener.hold_one(partition, words.clone());
         tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
         Err(StoreError::Unavailable(words))
-    }
-
-    /// `partition`'s row let go in the database its `row` names, opened
-    /// again there from that database's own rows under the row's token,
-    /// named its group (M2 4.2, Abort: the source reopened under its
-    /// unchanged token); refused as fenced where the row is held at a token
-    /// above it. A target's row let go elsewhere at the same head, naming
-    /// another group, then names this group again, so its database never
-    /// answers the range (as a lost commit's).
-    ///
-    /// Only where `settled`, asked under its lock with the record, has
-    /// nothing against it: what another database holds of it.
-    fn reopen(
-        &self,
-        partition: &str,
-        read: &AsRead,
-        settled: &dyn Fn(&RangeTip, meridian_clock::Deadline) -> Result<()>,
-    ) -> Result<()> {
-        let row = read.row();
-        let here = self.database_named(partition, row.database)?;
-        let epoch =
-            here.reopen_settled(partition, row.writer_group, row.token, Some(read), settled)?;
-        let closing = here.range_tip(partition)?.map_or(0, |tip| tip.head);
-        self.groups.assign(partition, Some(row.writer_group));
-        for there in self.stores.iter().filter(|there| !Arc::ptr_eq(there, here)) {
-            let pointed = there
-                .range_tip(partition)
-                .ok()
-                .flatten()
-                .is_some_and(|tip| {
-                    tip.let_go && tip.head == closing && tip.writer_group != Some(row.writer_group)
-                });
-            if pointed {
-                if let Err(failed) =
-                    there.point_moved_in(here, partition, closing, row.writer_group, Some(read))
-                {
-                    tracing::warn!(
-                        partition,
-                        %failed,
-                        "a target's row let go by an undone move still names the target"
-                    );
-                }
-            }
-        }
-        tracing::info!(
-            partition,
-            group = row.writer_group,
-            epoch,
-            "a range let go by a move that did not switch is open again, from its own rows"
-        );
-        Ok(())
     }
 
     /// What an act of this mover's on `partition` goes by: `row`, as it read
@@ -1202,6 +1137,7 @@ impl Mover {
                 ))
             });
         }
+        self.moved_past_the_count(partition)?;
         // Held as a mismatch by the sweep: no move has a shorter way past it.
         let mut stores = self.stores.iter();
         if let Some(words) = stores.find_map(|store| store.mismatch(partition)) {
@@ -1236,10 +1172,6 @@ impl Mover {
         // here.
         meridian_changes::moves::points::reached("lake.move.intended", partition)
             .map_err(StoreError::Unavailable)?;
-        let switch = |through: &Through, closing: u64| match through {
-            Through::Intended(intended) => self.switch_record(intended, closing),
-            Through::Named(read) => Ok(read.token),
-        };
         // Named there already: guarded under the range's row before it is
         // let go (no intent to abort, were its open refused after).
         let named = match &through {
@@ -1256,6 +1188,16 @@ impl Mover {
         if let Some(read) = on.filter(|read| read.row().writer_group >= self.groups.count()) {
             source.raise_let_go(partition, read)?;
         }
+        let switch = |through: &Through, closing: u64| match through {
+            Through::Intended(intended) => {
+                if let Some(read) = &reading {
+                    self.let_go_still(source, partition, read, closing)?;
+                }
+                self.switch_record(intended, closing)
+            }
+            Through::Named(read) => Ok(read.token),
+        };
+        let switch = &switch;
         let switched = through
             .as_ref()
             .map(|through| (through, move |closing: u64| switch(through, closing)));

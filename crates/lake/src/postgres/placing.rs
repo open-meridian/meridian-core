@@ -167,7 +167,8 @@ impl PostgresStore {
     /// Each open range here naming this writer's group that the take `by`
     /// did not answer and the record places in another group or database,
     /// naming where: as the book's (`placed_away`). One the record holds no
-    /// row of is raised with the rest. Where the record does not answer,
+    /// row of is raised with the rest, and one it places in a group past the
+    /// count, but where it is short of its last move's close. Where the record does not answer,
     /// refused, nothing raised -- but for a split's child, which no take
     /// names where it was split after the seed: that child alone is passed
     /// by, and the rest raised and served (M2 6.2, E3; DL 2026-12-23). It is
@@ -184,19 +185,24 @@ impl PostgresStore {
         let Some(placing) = self.placing.get().filter(|_| by.token.is_some()) else {
             return Ok(away);
         };
-        let unanswered: Vec<String> = client
+        let unanswered: Vec<(String, u64)> = client
             .query(
                 // One a split closed is no item and admits no write (M2
                 // 2.2; `heads_in`): the seed gave it no row.
-                "SELECT dataset, writer_group FROM lake_partition
+                "SELECT dataset, writer_group, head FROM lake_partition
                   WHERE state = 'open' AND closed_at IS NULL ORDER BY dataset",
                 &[],
             )
             .map_err(unavailable)?
             .iter()
             .filter(|head| owned_in_row(self.groups, head))
-            .map(|head| head.get::<_, String>(0))
-            .filter(|range| !by.answers(range))
+            .map(|head| {
+                (
+                    head.get::<_, String>(0),
+                    head.get::<_, i64>(2).max(0) as u64,
+                )
+            })
+            .filter(|(range, _)| !by.answers(range))
             .collect();
         if unanswered.is_empty() {
             return Ok(away);
@@ -210,7 +216,7 @@ impl PostgresStore {
         // Asked no more once it has not answered: each ask waits as long.
         let mut record = (placing.open)().map_err(|failed| silent(&failed));
         let (mine, count) = (self.groups.mine(), self.groups.count());
-        for range in unanswered {
+        for (range, head) in unanswered {
             let item = Item {
                 store: LAKE.into(),
                 item: range,
@@ -223,6 +229,12 @@ impl PostgresStore {
                 Ok(Some(row)) if row.placed_away(mine, count, self.database) => {
                     let words = elsewhere(&item.item, &row);
                     away.insert(item.item, words);
+                }
+                // Past the count, short of its last move's close: served by
+                // no group, as one the take answered (`raise`).
+                Ok(Some(row)) if row.writer_group >= count => {
+                    let short = row.short_of_close(&item.item, &self.named_here(), head);
+                    away.extend(short.map(|words| (item.item, words)));
                 }
                 Ok(_) => {}
                 Err(words) if crate::range::dataset_of(&item.item) != item.item => {

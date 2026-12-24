@@ -133,17 +133,32 @@ fn a_move_on_that_did_not_switch_forgets_no_place() {
     undone_then_moved_on(&made, 0, &made.mover("lake-0-again", 3));
 }
 
-/// An ordinary move of group 3's, let go and then undone, the count lowered
-/// past its target and past group 3 itself.
+/// An ordinary move of group 3's, let go, and the count lowered past its
+/// target and past group 3 itself: held by name and neither undone nor
+/// switched, until the count is raised again and the sweep ends it.
 #[test]
-fn a_move_undone_past_a_lowered_count_forgets_no_place_of_its_source() {
+fn a_move_let_go_before_a_lowered_count_is_held_until_it_is_raised() {
     let made = of_four("lake-onward-own");
     stopped_at(&made, "lake.switch.let-go", || {
         made.mover("lake-0", 4)
             .run(&made.range, 2, &Asked::default())
             .ok();
     });
-    undone_then_moved_on(&made, 3, &made.mover("lake-0-again", 2));
+    let (before, held) = (now(&made.record, &made.range), row(&made));
+    assert_eq!((before.writer_group, before.moving_to), (3, Some((2, 0))));
+    let store = made.stores(0, 2);
+    let lowered = made.mover_over(store.clone(), "lake-0-again", 2);
+    for _ in 0..2 {
+        assert!(lowered.sweep().is_empty());
+        assert_eq!(now(&made.record, &made.range), before);
+        assert_eq!(row(&made), held);
+    }
+    let words = store[0].item_served(&made.range).expect_err("held");
+    assert!(words.contains("writer groups to 4 again"), "{words}");
+    made.mover("lake-0-back", 4).finish_or_undo();
+    let after = now(&made.record, &made.range);
+    assert_eq!((after.writer_group, after.moving_to), (2, None));
+    made.served(0, 2, 1);
 }
 
 /// The lowest place as group 0 of two reads it, its own next write 21.
@@ -156,7 +171,8 @@ fn lowest(made: &Lake) -> u64 {
 }
 
 /// The stream's age bound counts the place of a group past the count while a
-/// range's row names it, open or let go; none at all, let go, is the
+/// range's row let go names it, and not one open, whose writes the group the
+/// count places it in takes from its own place; none at all, let go, is the
 /// stream's first write.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_lowest_place_counts_a_group_past_the_count_a_range_still_names() {
@@ -165,7 +181,7 @@ async fn the_lowest_place_counts_a_group_past_the_count_a_range_still_names() {
         for group in 0..4 {
             at_place(&made.urls[0], group, if group == 3 { 4 } else { 20 });
         }
-        assert_eq!(lowest(&made), 5, "open");
+        assert_eq!(lowest(&made), 21, "open");
         stopped_at(&made, "lake.look.open", || {
             made.mover("lake-0", 4)
                 .run(&made.range, 2, &Asked::default())

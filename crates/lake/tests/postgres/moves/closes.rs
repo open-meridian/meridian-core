@@ -38,6 +38,8 @@ mod unheld;
 mod unrecorded;
 #[path = "closes/waits.rs"]
 mod waits;
+#[path = "closes/written_past.rs"]
+mod written_past;
 
 pub(super) fn session(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()

@@ -299,3 +299,93 @@ fn a_range_let_go_under_an_older_token_off_its_close_is_held_past_a_lowered_coun
     let words = one.item_served(&range).expect_err("held");
     assert!(words.contains("to 2 again"), "{words}");
 }
+
+/// `act` on the range's row between the mover's intent of a move onward and
+/// its raise: that raise then leaves the row as it is. Whether the token
+/// was the older one still at the intent.
+fn not_raised(what: &str, act: &'static str) {
+    let (urls, range, record) = past_the_count("lake-onward-raise");
+    session(&urls[0])
+        .execute(
+            "UPDATE lake_partition SET epoch = epoch - 1 WHERE dataset = $1",
+            &[&range],
+        )
+        .unwrap();
+    let one = of_one(&urls[0]);
+    let next = mover(&one, Settings::default())
+        .through_record(opener(&record), seat_of(&record, "lake-0-next", 1));
+    let left = Arc::new(std::sync::Mutex::new(None));
+    let (at, url, of, in_record) = (
+        Arc::clone(&left),
+        urls[0].to_string(),
+        range.clone(),
+        record.clone(),
+    );
+    points::arm(
+        "lake.move.intended",
+        &range,
+        Arc::new(move |_: &str| {
+            let row = |url: &str| {
+                let read = "SELECT generation, epoch FROM lake_partition WHERE dataset = $1";
+                let row = session(url).query_one(read, &[&of]).unwrap();
+                (row.get::<_, i32>(0), row.get::<_, i64>(1))
+            };
+            let (held, token) = (row(&url), now(&in_record, &of).token);
+            assert!(
+                held < (token.generation as i32, token.epoch as i64),
+                "raised before its intent"
+            );
+            session(&url).execute(act, &[&of]).unwrap();
+            *at.lock().unwrap() = Some(row(&url));
+            Ok(())
+        }),
+    );
+    next.finish_or_undo();
+    points::disarm("lake.move.intended", &range);
+    let left = left.lock().unwrap().take().expect("intended");
+    let (_, epoch, generation, _) = range_row(&urls[0], &range);
+    assert_eq!((generation, epoch), left, "{what}");
+    assert_eq!(recorded(&record, &range).0, 1, "{what}: not switched");
+}
+
+/// The mover raises the row it moves onward after its own intent, and only
+/// one let go, exactly at the close and below the record's token.
+#[test]
+fn a_move_onward_raises_only_a_row_let_go_at_its_close_below_its_token() {
+    not_raised(
+        "open",
+        "UPDATE lake_partition SET state = 'open' WHERE dataset = $1",
+    );
+    not_raised(
+        "past its close",
+        "UPDATE lake_partition SET head = head + 1 WHERE dataset = $1",
+    );
+    not_raised(
+        "above",
+        "UPDATE lake_partition SET epoch = epoch + 100 WHERE dataset = $1",
+    );
+}
+
+/// Opened again between a move onward's let-go and its switch, as a
+/// failover that lost the let-go leaves it: not switched.
+#[test]
+fn a_move_onward_is_looked_at_again_before_its_switch() {
+    let (urls, range, record) = past_the_count("lake-onward-look");
+    let one = of_one(&urls[0]);
+    let next = mover(&one, Settings::default())
+        .through_record(opener(&record), seat_of(&record, "lake-0-next", 1));
+    let (url, of) = (urls[0].to_string(), range.clone());
+    points::arm(
+        "lake.switch.let-go",
+        &range,
+        Arc::new(move |_: &str| {
+            let open =
+                "UPDATE lake_partition SET state = 'open', head = head + 1 WHERE dataset = $1";
+            session(&url).execute(open, &[&of]).unwrap();
+            Ok(())
+        }),
+    );
+    next.finish_or_undo();
+    points::disarm("lake.switch.let-go", &range);
+    assert_eq!(recorded(&record, &range).0, 1, "switched past the close");
+}
