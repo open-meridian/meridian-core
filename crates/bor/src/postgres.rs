@@ -50,6 +50,7 @@ mod heads;
 mod look;
 mod placing;
 mod seed;
+pub(crate) mod whole;
 pub use conservation::{conservation_is_on, conservation_once};
 pub use seed::SeedHeld;
 
@@ -2616,7 +2617,7 @@ impl PostgresStore {
                     tx.query_opt(
                         &format!(
                             "SELECT sequence, epoch, last_digest, writer_group, generation, state,
-                                    {}
+                                    {}, copy_whole
                                FROM book_partition_head WHERE partition = $1 FOR UPDATE",
                             meridian_changes::timeline::IDENTITY
                         ),
@@ -2688,11 +2689,7 @@ impl PostgresStore {
                             let sequence = held.get::<_, i64>(0).max(0) as u64;
                             if let_go
                                 || row.short_of_close(partition, "", sequence).is_some()
-                                || placing::never_opened(
-                                    row.closed_sequence,
-                                    held.get(0),
-                                    held.get(1),
-                                )
+                                || !whole::known_whole(row.closed_sequence, sequence, held.get(7))
                             {
                                 return Err(Unbatched::Opens(row));
                             }
@@ -4906,7 +4903,7 @@ fn raise(
     // them wherever the database sorts it, and is held already.
     let owned: Vec<String> = tx
         .query(
-            "SELECT partition, writer_group, sequence, state, epoch FROM book_partition_head
+            "SELECT partition, writer_group, sequence, state, copy_whole FROM book_partition_head
               ORDER BY partition FOR UPDATE",
             &[],
         )?
@@ -4915,13 +4912,18 @@ fn raise(
         // An open head behind the sequence its item's last move closed at:
         // a failover lost the end of what was compared before the record
         // named it here. Not raised, so never served short (M2 4.2 step 5;
-        // 4.6); nor one no writer opened since. `hold_short` names it.
+        // 4.6); nor one not known to hold what that move copied. `hold_short`
+        // names it.
         .filter(|row| {
             row.get::<_, &str>(3) == meridian_changes::moves::LET_GO
                 || (by
                     .short_of_close(row.get(0), "", row.get::<_, i64>(2).max(0) as u64)
                     .is_none()
-                    && !placing::never_opened(by.closed_at(row.get(0)), row.get(2), row.get(4)))
+                    && whole::known_whole(
+                        by.closed_at(row.get(0)),
+                        row.get::<_, i64>(2).max(0) as u64,
+                        row.get(4),
+                    ))
         })
         .map(|row| row.get::<_, String>(0))
         // An item the record names in another database is raised there,
@@ -5320,6 +5322,8 @@ pub struct Tip {
     pub epoch: u64,
     /// Let go by a move (M2 3.3): nothing commits under it.
     pub let_go: bool,
+    /// It says this database holds the partition whole ([`whole`]).
+    pub whole: bool,
 }
 
 /// A partition's head as one of the book's databases holds it.
@@ -5328,6 +5332,8 @@ pub struct Head {
     pub let_go: bool,
     /// Let go, and this database's accounts of it since ([`placing::ACCOUNTS_LET_GO`]).
     pub accounts_let_go: bool,
+    /// It says this database holds the partition whole ([`whole`]).
+    pub whole: bool,
     pub sequence: u64,
     pub token: meridian_changes::token::Token,
     pub writer_group: Option<u32>,
@@ -5336,7 +5342,8 @@ pub struct Head {
 fn tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<Tip>> {
     let Some(head) = client
         .query_opt(
-            "SELECT sequence, last_digest, writer_group, epoch, state FROM book_partition_head
+            "SELECT sequence, last_digest, writer_group, epoch, state, copy_whole
+               FROM book_partition_head
               WHERE partition = $1",
             &[&partition],
         )
@@ -5357,6 +5364,7 @@ fn tip_of(client: &mut impl GenericClient, partition: &str) -> Result<Option<Tip
         writer_group: head.get::<_, Option<i32>>(2).map(|g| g as u32),
         epoch: head.get::<_, i64>(3) as u64,
         let_go: head.get::<_, &str>(4) == meridian_changes::moves::LET_GO,
+        whole: head.get(5),
         held: held
             .as_ref()
             .map_or(0, |row| row.get::<_, i64>(0).max(0) as u64),
@@ -6214,7 +6222,8 @@ impl PostgresStore {
                     // home.
                     let epoch = to.open_at(partition, closing, target, &source.head_digest)?;
                     tx.execute(
-                        "UPDATE book_partition_head SET state = 'let-go' WHERE partition = $1",
+                        "UPDATE book_partition_head SET state = 'let-go', copy_whole = false
+                          WHERE partition = $1",
                         &[&partition],
                     )
                     .map_err(unavailable)?;
@@ -6225,7 +6234,9 @@ impl PostgresStore {
                 // committed or fenced; now the source lets go.
                 let epoch = group_epoch(&mut *to.conn()?, target)?;
                 tx.execute(
-                    "UPDATE book_partition_head SET writer_group = $2, state = 'let-go' WHERE partition = $1",
+                    "UPDATE book_partition_head
+                        SET writer_group = $2, state = 'let-go', copy_whole = false
+                      WHERE partition = $1",
                     &[&partition, &(target as i32)],
                 )
                 .map_err(unavailable)?;
@@ -6480,7 +6491,7 @@ impl PostgresStore {
 
     /// `partition`'s head here let go at `closing`, its digest `digest`,
     /// naming writer group `group` (its state `let-go`; M2 3.3), in the
-    /// copy's own last transaction `tx`: nothing commits under it, and a
+    /// copy's own last transaction `tx`, and marked whole by it: nothing commits under it, and a
     /// write that finds it waits. A head held here keeps its token; one
     /// made here is made at epoch 0, let go. One here past `closing` holds
     /// more than the copy -- opened and written since it was asked for, or
@@ -6500,11 +6511,12 @@ impl PostgresStore {
         let pointed = tx
             .execute(
                 "INSERT INTO book_partition_head (partition, sequence, epoch, origin, writer_group,
-                                                  state, last_digest)
-                 VALUES ($1, $4, 0, $3, $2, 'let-go', $5)
+                                                  state, last_digest, copy_whole)
+                 VALUES ($1, $4, 0, $3, $2, 'let-go', $5, true)
                  ON CONFLICT (partition) DO UPDATE
                     SET writer_group = EXCLUDED.writer_group, state = 'let-go',
-                        sequence = EXCLUDED.sequence, last_digest = EXCLUDED.last_digest
+                        sequence = EXCLUDED.sequence, last_digest = EXCLUDED.last_digest,
+                        copy_whole = true
                   WHERE book_partition_head.sequence <= EXCLUDED.sequence",
                 &[
                     &partition,
@@ -6586,7 +6598,19 @@ impl PostgresStore {
             let epoch = token.epoch;
             meridian_changes::moves::points::reached("book.open.epoch", partition)
                 .map_err(StoreError::Unavailable)?;
-            self.lock_as_read(tx, partition, read, compared.then_some(token))?;
+            let held = self.lock_as_read(tx, partition, read, compared.then_some(token))?;
+            let closed = read.and_then(|read| read.row().closed_sequence);
+            if compared
+                && held.is_some_and(|held| {
+                    held.sequence == closing
+                        && (held.let_go || held.token < token)
+                        && !whole::known_whole(closed, held.sequence, held.whole)
+                })
+            {
+                let words = whole::not_whole_words(partition, &self.named_here());
+                short = Some(words.clone());
+                return Err(StoreError::Unavailable(words));
+            }
             // A head this database had none of is made only at or above
             // the greatest generation of its heads, compared in the
             // statement that makes it (M2 3.3; DL 2026-12-18 N1): a mover
@@ -6777,7 +6801,7 @@ impl PostgresStore {
                 self.database_number()
             )));
         }
-        if heads::accounts_not_whole(&tip.head_digest) {
+        if tip.head_digest == placing::ACCOUNTS_LET_GO {
             return Err(StoreError::Unavailable(format!(
                 "{partition}'s accounts were let go in book database {}, its head let go there at \
                  sequence {}, once it was open in another: not reopened without them",
@@ -6816,7 +6840,14 @@ impl PostgresStore {
         }
         let mut conn = self.conn()?;
         let epoch = transaction::write(&mut conn, unavailable, |tx| {
-            self.lock_as_read(tx, partition, read, Some(token))?;
+            let held = self.lock_as_read(tx, partition, read, Some(token))?;
+            let closed = read.and_then(|read| read.row().closed_sequence);
+            if held.is_some_and(|held| !whole::known_whole(closed, held.sequence, held.whole)) {
+                return Err(StoreError::Unavailable(whole::not_whole_words(
+                    partition,
+                    &self.named_here(),
+                )));
+            }
             let reopened = tx
                 .execute(
                     "UPDATE book_partition_head
@@ -6979,9 +7010,9 @@ impl PostgresStore {
             .conn()?
             .query(
                 "SELECT partition, state, sequence, generation, epoch, writer_group,
-                        coalesce(last_digest = ANY($1), false)
+                        coalesce(last_digest = $1, false), copy_whole
                    FROM book_partition_head",
-                &[&[placing::ACCOUNTS_LET_GO, heads::COPY_BEGUN].as_slice()],
+                &[&placing::ACCOUNTS_LET_GO],
             )
             .map_err(unavailable)?
             .iter()
@@ -6992,6 +7023,7 @@ impl PostgresStore {
                         let_go: row.get::<_, &str>(1) == meridian_changes::moves::LET_GO,
                         accounts_let_go: row.get::<_, &str>(1) == meridian_changes::moves::LET_GO
                             && row.get(6),
+                        whole: row.get(7),
                         sequence: row.get::<_, i64>(2).max(0) as u64,
                         token: meridian_changes::captured::stored(row.get(3), row.get(4)),
                         writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),

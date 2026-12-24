@@ -1,0 +1,91 @@
+//! The mark a head keeps that says this database holds its partition whole
+//! (`copy_whole`, a candidate name; M2 3.3, 4.2 step 5). An account placed
+//! writes no entry, so neither the sequence nor the digest of a head at its
+//! last move's close says whether the accounts the move copied are there.
+//! The mark is set by the copy's last commit ([`PostgresStore::point_to`])
+//! and by a let-go within one database, cleared by a copy's first act and by
+//! a let-go toward another database, and kept by everything else.
+
+use super::*;
+use meridian_changes::as_read::AsRead;
+
+/// Whether an entry or the mark, `marked`, says that a head at `sequence`
+/// holds whole what its partition's last move closed at `closed`. An entry
+/// past the close was written here since that move opened here. No close, no
+/// move brought it: nothing is asked.
+///
+/// A partition held by this is served once it is copied again from the one
+/// other database that holds it whole; where none does, nothing ends it.
+// INTERIM(v32): a book partition at its last move's close whose head is not marked whole, and that no other database holds whole, stays held though its accounts may all be there; ended by the mover comparing them with the record's, which answers one account at a time and not a partition's
+pub(crate) fn known_whole(closed: Option<u64>, sequence: u64, marked: bool) -> bool {
+    closed.is_none_or(|closed| marked || sequence > closed)
+}
+
+/// The words `partition` is held unserved with where `place`'s head of it is
+/// not known to hold what its last move copied.
+pub(crate) fn not_whole_words(partition: &str, place: &str) -> String {
+    meridian_changes::not_served(
+        partition,
+        &format!(
+            "its last move placed it in {place}, which is not known to hold what the move copied: \
+             unserved until it is copied again"
+        ),
+    )
+}
+
+impl PostgresStore {
+    /// The first act of a copy of `partition` into this database: under its
+    /// head's lock, on the record's word, and before any row of it is
+    /// written, the mark cleared. No head is held while it copies.
+    pub(crate) fn begin_copy(&self, partition: &str, read: Option<&AsRead>) -> Result<()> {
+        self.first_act(partition, read, true)
+    }
+
+    /// The first act of a move finished from the record: as
+    /// [`Self::begin_copy`], the mark kept. What is copied again is entries
+    /// alone, and the mark is what says the accounts came with the copy.
+    pub(crate) fn begin_finish(&self, partition: &str, read: &AsRead) -> Result<()> {
+        self.first_act(partition, Some(read), false)
+    }
+
+    fn first_act(&self, partition: &str, read: Option<&AsRead>, copies: bool) -> Result<()> {
+        let mut conn = self.conn()?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            let Some(held) = self.lock_as_read(tx, partition, read, None)? else {
+                return Ok(());
+            };
+            self.not_served_since(partition, &held, read)?;
+            if copies && held.whole {
+                mark(tx, partition, false)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// `partition`'s source here, let go by the move `read` holds moving,
+    /// marked `whole` again before the record undoes that move, or not
+    /// before the record switches it. It was whole when the move was
+    /// intended, and nothing is let go of it while the record holds it
+    /// moving: its accounts let go say so in its digest's place.
+    pub(crate) fn mark_source(&self, partition: &str, read: &AsRead, whole: bool) -> Result<()> {
+        let mut conn = self.conn()?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            let held = self.lock_as_read(tx, partition, Some(read), None)?;
+            if held.is_some_and(|held| {
+                held.let_go && held.whole != whole && held.digest != placing::ACCOUNTS_LET_GO
+            }) {
+                mark(tx, partition, whole)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn mark(tx: &mut Transaction<'_>, partition: &str, whole: bool) -> Result<()> {
+    tx.execute(
+        "UPDATE book_partition_head SET copy_whole = $2 WHERE partition = $1",
+        &[&partition, &whole],
+    )
+    .map_err(unavailable)?;
+    Ok(())
+}

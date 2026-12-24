@@ -26,32 +26,6 @@ pub(super) struct Placing {
     seated: Arc<Seated>,
 }
 
-/// Whether an open head of a partition whose last move closed at `closed`,
-/// itself at `sequence` and `epoch`, is known to be one no writer opened
-/// since: nothing written at it, and no epoch. At a close of 0 its sequence
-/// says nothing, and the accounts the move brought are not there (M2 4.2
-/// step 5). A written head is never one.
-///
-/// It finds less than it is asked. Databases are made with their heads at
-/// the control head's epoch, 1 or more, and one of those back at 0 without
-/// its accounts is not found: it reads the same as an empty partition.
-// INTERIM(v32): a book partition moved with accounts and no entry, its copy then lost to a failover, is found only where its head is at epoch 0, and one a restore brought back at epoch 0 with nothing written is held; ended by the copy leaving a mark at the head that its open keeps
-pub(crate) fn never_opened(closed: Option<u64>, sequence: i64, epoch: i64) -> bool {
-    closed.is_some() && sequence == 0 && epoch == 0
-}
-
-/// The words `partition` is held unserved with where `place`'s head of it is
-/// one no writer opened since its move.
-fn not_opened_words(partition: &str, place: &str) -> String {
-    meridian_changes::not_served(
-        partition,
-        &format!(
-            "its last move placed it in {place}, which no longer holds what the move copied: \
-             unserved until it is copied again"
-        ),
-    )
-}
-
 impl PostgresStore {
     /// Each first placement made through the ownership record `open` makes
     /// sessions on, and each account this store has not seen looked up
@@ -613,8 +587,10 @@ impl PostgresStore {
                 )))
             }
         };
-        if !tip.let_go && never_opened(row.closed_sequence, tip.head as i64, tip.epoch as i64) {
-            let words = not_opened_words(partition, &self.named_here());
+        if row.short_of_close(partition, "", tip.head).is_none()
+            && !whole::known_whole(row.closed_sequence, tip.head, tip.whole)
+        {
+            let words = whole::not_whole_words(partition, &self.named_here());
             self.hold_one(partition, words.clone());
             return Err(StoreError::Unavailable(words));
         }
@@ -714,7 +690,7 @@ impl PostgresStore {
         }
         for row in client
             .query(
-                "SELECT partition, sequence, epoch FROM book_partition_head
+                "SELECT partition, sequence, copy_whole FROM book_partition_head
                   WHERE partition = ANY($1) AND state = 'open'",
                 &[&moved],
             )
@@ -724,8 +700,8 @@ impl PostgresStore {
             let holds = row.get::<_, i64>(1).max(0) as u64;
             let place = self.named_here();
             let words = by.short_of_close(partition, &place, holds).or_else(|| {
-                never_opened(by.closed_at(partition), row.get(1), row.get(2))
-                    .then(|| not_opened_words(partition, &place))
+                (!whole::known_whole(by.closed_at(partition), holds, row.get(2)))
+                    .then(|| whole::not_whole_words(partition, &place))
             });
             if let Some(words) = words {
                 tracing::warn!(partition, %words, "a partition is behind its last move's close");
@@ -851,8 +827,6 @@ pub(super) fn not_its_last_entrys(
 ) -> String {
     let why = if digest == ACCOUNTS_LET_GO {
         "its accounts were let go there once it was open in another"
-    } else if digest == heads::COPY_BEGUN {
-        "a copy begun there has not ended"
     } else {
         "its digest there is not its last entry's"
     };

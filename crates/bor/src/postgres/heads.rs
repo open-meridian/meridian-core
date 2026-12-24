@@ -9,17 +9,6 @@ use meridian_changes::token::Token;
 
 use super::*;
 
-/// What a head let go here holds in its digest's place from the first act
-/// of a copy into it until its last: the accounts here are not whole, and
-/// none is let go any more. Neither copied from nor opened, as
-/// [`placing::ACCOUNTS_LET_GO`].
-pub(super) const COPY_BEGUN: &[u8] = b"copy begun";
-
-/// Whether `digest` says its head's accounts are not whole here.
-pub(super) fn accounts_not_whole(digest: &[u8]) -> bool {
-    digest == placing::ACCOUNTS_LET_GO || digest == COPY_BEGUN
-}
-
 /// A head as an act holds it, under its lock.
 pub(super) struct Held {
     pub let_go: bool,
@@ -27,6 +16,8 @@ pub(super) struct Held {
     pub digest: Vec<u8>,
     pub token: Token,
     pub writer_group: Option<u32>,
+    /// It says this database holds the partition whole ([`whole`]).
+    pub whole: bool,
 }
 
 impl PostgresStore {
@@ -52,7 +43,7 @@ impl PostgresStore {
         let held = tx
             .query_opt(
                 "SELECT state, sequence, coalesce(last_digest, ''::bytea), generation, epoch,
-                        writer_group
+                        writer_group, copy_whole
                    FROM book_partition_head WHERE partition = $1 FOR UPDATE",
                 &[&partition],
             )
@@ -63,6 +54,7 @@ impl PostgresStore {
                 digest: row.get(2),
                 token: meridian_changes::captured::stored(row.get(3), row.get(4)),
                 writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),
+                whole: row.get(6),
             });
         if let (Some(held), Some(mine)) = (&held, under) {
             if held.token > mine {
@@ -84,7 +76,10 @@ impl PostgresStore {
     /// `partition`'s head here let go in `tx` at `closing`, for a move or an
     /// owed copy that goes by `read`: naming `group` where it goes to
     /// another database (M2 4.2 step 2). An owed copy's source is let go
-    /// only at exactly its last move's close.
+    /// only at exactly its last move's close, and a move's only where its
+    /// head is known to hold what its last move copied. Within one database
+    /// nothing is copied, and the head says it is whole; toward another it
+    /// says so no more: what is left here is an earlier stay's.
     pub(super) fn let_go_as_read(
         &self,
         tx: &mut Transaction<'_>,
@@ -93,8 +88,18 @@ impl PostgresStore {
         group: Option<u32>,
         read: &AsRead,
     ) -> Result<()> {
-        self.lock_as_read(tx, partition, Some(read), None)?;
+        let held = self.lock_as_read(tx, partition, Some(read), None)?;
         let row = read.row();
+        if row.moving_to.is_some()
+            && held.is_some_and(|held| {
+                !held.let_go && !whole::known_whole(row.closed_sequence, held.sequence, held.whole)
+            })
+        {
+            return Err(StoreError::Unavailable(whole::not_whole_words(
+                partition,
+                &self.named_here(),
+            )));
+        }
         if let Some(closed) = row.closed_sequence.filter(|closed| *closed != closing) {
             if row.moving_to.is_none() {
                 return Err(StoreError::Unavailable(
@@ -109,35 +114,13 @@ impl PostgresStore {
         }
         tx.execute(
             "UPDATE book_partition_head
-                SET state = 'let-go', writer_group = coalesce($2, writer_group)
+                SET state = 'let-go', writer_group = coalesce($2, writer_group),
+                    copy_whole = $2::integer IS NULL
               WHERE partition = $1",
             &[&partition, &group.map(|group| group as i32)],
         )
         .map_err(unavailable)?;
         Ok(())
-    }
-
-    /// The first act of a copy of `partition` into this database: under its
-    /// head's lock, on the record's word, and before any row of it is
-    /// written. Accounts being let go here stop at the next one, those left
-    /// are the copy's to write over, and the head says they are not whole
-    /// until the copy's last commit. No head is held while it copies.
-    pub(crate) fn begin_copy(&self, partition: &str, read: Option<&AsRead>) -> Result<()> {
-        let mut conn = self.conn()?;
-        transaction::write(&mut conn, unavailable, |tx| {
-            let Some(held) = self.lock_as_read(tx, partition, read, None)? else {
-                return Ok(());
-            };
-            self.not_served_since(partition, &held, read)?;
-            if held.let_go && held.digest == placing::ACCOUNTS_LET_GO {
-                tx.execute(
-                    "UPDATE book_partition_head SET last_digest = $2 WHERE partition = $1",
-                    &[&partition, &COPY_BEGUN],
-                )
-                .map_err(unavailable)?;
-            }
-            Ok(())
-        })
     }
 
     /// `held`, `partition`'s head here, is not one a mover after this one
@@ -206,7 +189,8 @@ impl PostgresStore {
                 return Ok(false);
             }
             tx.execute(
-                "UPDATE book_partition_head SET last_digest = $2 WHERE partition = $1",
+                "UPDATE book_partition_head SET last_digest = $2, copy_whole = false
+                  WHERE partition = $1",
                 &[&partition, &placing::ACCOUNTS_LET_GO],
             )
             .map_err(unavailable)?;
