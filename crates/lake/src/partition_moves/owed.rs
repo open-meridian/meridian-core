@@ -26,6 +26,45 @@ enum Owed<'a> {
     Hold(String, Vec<&'a Arc<PostgresStore>>),
 }
 
+/// One database's row of a range and the token it is held at, none where it
+/// has none, or why it did not answer.
+pub(super) struct Row(std::result::Result<Option<(RangeTip, Token)>, String>);
+
+impl Row {
+    pub(super) fn tip(&self) -> Option<&RangeTip> {
+        self.0.as_ref().ok()?.as_ref().map(|(tip, _)| tip)
+    }
+
+    pub(super) fn token(&self) -> Option<Token> {
+        self.0.as_ref().ok()?.as_ref().map(|(_, token)| *token)
+    }
+
+    fn is_open(&self) -> bool {
+        self.tip().is_some_and(|tip| !tip.let_go && !tip.closed)
+    }
+}
+
+/// `partition`'s row in `store`'s database, waited for until `by`, and never
+/// longer than a read of the record under a lock is.
+pub(super) fn row_held(store: &Arc<PostgresStore>, partition: &str, by: Instant) -> Row {
+    let (answer, answered) = std::sync::mpsc::channel();
+    let (asked, of) = (Arc::clone(store), partition.to_string());
+    let ask = move || {
+        let read = meridian_changes::as_read::elsewhere_in_time(move || {
+            let tip = asked.range_tip(&of)?;
+            Ok::<_, StoreError>(tip.zip(asked.token_held(&of)?))
+        });
+        let _ = answer.send(read.and_then(|read| read.map_err(|failed| failed.to_string())));
+    };
+    let left = by.saturating_duration_since(Instant::now());
+    Row(match std::thread::Builder::new().spawn(ask) {
+        Ok(_) => answered
+            .recv_timeout(left)
+            .unwrap_or_else(|_| Err("not answered in time".into())),
+        Err(failed) => Err(failed.to_string()),
+    })
+}
+
 impl Mover {
     /// `partition`, its row `row` the record holds `open`, where its row in
     /// the database the record names is a move's target let go after the
@@ -48,10 +87,20 @@ impl Mover {
     /// database that holds it whole there ([`Self::whole_at`]; 4.2 step 5).
     /// Open exactly at that close under an older token, its let-go alone
     /// lost: let go again and opened, as its move would have.
-    pub(super) fn open_owed(&self, partition: &str, row: &Assigned) -> Result<()> {
+    ///
+    /// The one way a range the record holds `open` is let go, copied or
+    /// opened where its row there is not open: the sweep's, and a move's
+    /// asked for by the count or by hand ([`Self::owing`]). Answers the
+    /// switch it ran, none where it reopened the range or owed it nothing.
+    pub(super) fn open_owed(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        asked: &Asked,
+    ) -> Result<Option<Ended>> {
         let here = self.database_named(partition, row.database)?;
         if here.range_tip(partition)?.is_some_and(|tip| tip.closed) {
-            return Ok(());
+            return Ok(None);
         }
         let read = self.reading(partition, row)?;
         meridian_changes::moves::points::reached("lake.owed.asked", partition)
@@ -59,7 +108,7 @@ impl Mover {
         let owed = here.under_its_lock(
             partition,
             &read,
-            |tip| self.owed(partition, row, here, tip.as_ref()),
+            |tip, by| self.owed(partition, row, here, tip.as_ref(), by),
             |owed| {
                 if let Owed::Hold(words, stores) = owed {
                     for store in stores {
@@ -72,24 +121,25 @@ impl Mover {
             // Opened by another mover since: this member's hold of it ends.
             Owed::Nothing => {
                 here.held_as_found(partition);
-                Ok(())
+                Ok(None)
             }
             Owed::Hold(words, _) => Err(StoreError::Unavailable(words)),
-            Owed::Switch(source, from) => {
-                self.switch_owed(partition, &read, source, from, here, None)
-            }
-            Owed::From(owed, source, from) => {
-                self.switch_owed(partition, &read, source, from, here, Some(owed))
-            }
+            Owed::Switch(source, from) => self
+                .switch_owed(partition, &read, (source, from), here, None, asked)
+                .map(Some),
+            Owed::From(owed, source, from) => self
+                .switch_owed(partition, &read, (source, from), here, Some(owed), asked)
+                .map(Some),
             // Asked once more under the lock its open is made in.
             Owed::Reopen => {
                 meridian_changes::moves::points::reached("lake.owed.listed", partition)
                     .map_err(StoreError::Unavailable)?;
-                self.reopen(partition, &read, &|tip| match self.owed(
+                self.reopen(partition, &read, &|tip, by| match self.owed(
                     partition,
                     row,
                     here,
                     Some(tip),
+                    by,
                 )? {
                     Owed::Reopen => Ok(()),
                     Owed::Hold(words, _) => Err(StoreError::Unavailable(words)),
@@ -98,19 +148,54 @@ impl Mover {
                              read: not reopened"
                     ))),
                 })
+                .map(|()| None)
             }
         }
     }
 
+    /// `partition`'s row in the record, where a move of it to `to`, a group
+    /// and its database, finds something owed first ([`Self::open_owed`]).
+    /// None where its row in the database the record names is open; where a
+    /// move is under way, which its intent refuses; and for a move home the
+    /// record has named with no close of one there, which left its pointer
+    /// at home at most.
+    pub(super) fn owing(&self, partition: &str, to: (u32, u32)) -> Result<Option<Assigned>> {
+        let Some((open, _)) = &self.record else {
+            return Ok(None);
+        };
+        let item = Item {
+            store: "lake".into(),
+            item: partition.to_string(),
+        };
+        let row = open()
+            .map_err(|failed| meridian_changes::seat::silent(&failed))
+            .and_then(|mut client| assignment::now(&mut client, &item))
+            .map_err(StoreError::Unavailable)?;
+        let Some(row) = row.filter(|row| row.moving_to.is_none()) else {
+            return Ok(None);
+        };
+        let here = self.database_named(partition, row.database)?;
+        let head = here.heads_held()?.remove(partition);
+        let home = row.closed_sequence.is_none()
+            && (row.writer_group, row.database) == (to.0, Some(to.1))
+            && (head.as_ref()).is_none_or(|head| head.writer_group == Some(row.writer_group));
+        Ok(Some(row).filter(|row| !home && owes(row, head.as_ref())))
+    }
+
     /// What `partition` is owed in `here`, the database its open `row`
     /// names, where its row, under its lock, is as `tip`
-    /// ([`Self::open_owed`]).
+    /// ([`Self::open_owed`]). What it reads of the others is answered by
+    /// `by`. One that is not is named in the hold, where the act rests on
+    /// it: every one for a finish or a copy again, whose source has to be
+    /// found; for a reopen, the one the row let go points to, or every one
+    /// where it points nowhere; none for a switch within this database.
     fn owed(
         &self,
         partition: &str,
         row: &Assigned,
         here: &Arc<PostgresStore>,
         tip: Option<&RangeTip>,
+        by: Instant,
     ) -> Result<Owed<'_>> {
         if tip.is_some_and(|tip| tip.closed) {
             return Ok(Owed::Nothing);
@@ -120,7 +205,7 @@ impl Mover {
             .closed_sequence
             .filter(|closed| tip.is_none() || holds < *closed)
         {
-            return self.whole_at(partition, row, here, closed);
+            return self.whole_at(partition, row, here, closed, by);
         }
         let Some(tip) = tip else {
             return Ok(Owed::Nothing);
@@ -138,15 +223,49 @@ impl Mover {
                 .and_then(named_here)
                 .unwrap_or(Owed::Nothing));
         }
-        // A database not read opens nothing this time.
         let group = row.writer_group;
-        let rows = self.rows_held(partition)?;
+        let rows = self.rows_held(partition, by);
+        let points_to = tip
+            .writer_group
+            .filter(|named| *named != group)
+            .map(|named| self.database_of(named));
+        let rests_on = |store: &Arc<PostgresStore>| match points_to {
+            Some(to) if Arc::ptr_eq(to, here) => row.closed_sequence != Some(tip.head),
+            Some(to) => Arc::ptr_eq(to, store),
+            None => true,
+        };
+        let open = (self.stores.iter().zip(&rows))
+            .filter(|(store, read)| !Arc::ptr_eq(store, here) && read.is_open())
+            .map(|(store, _)| store);
+        let open: Vec<_> = open.collect();
+        if let Some(words) = self.silent(partition, here, &rows, |store| {
+            !open.is_empty() || rests_on(store)
+        }) {
+            return Ok(Owed::Hold(words, self.beside(here, open)));
+        }
         if let Some(owed) = self.back_open(partition, row, here, &rows) {
             return Ok(owed);
         }
+        let held = self.as_held(&rows);
+        if let Some(past) = held
+            .iter()
+            .flatten()
+            .find(|it| it.head.max(it.rows) > tip.head)
+        {
+            let why = format!(
+                "{} let it go at sequence {}, and {} holds it through {}: opened nowhere until it \
+                 is reconciled",
+                here.named_here(),
+                tip.head,
+                past.place,
+                past.head.max(past.rows)
+            );
+            let words = meridian_changes::not_served(partition, &why);
+            return Ok(Owed::Hold(words, self.beside(here, Vec::new())));
+        }
         let mut at_home = None;
-        for (other, (its, _)) in self.stores.iter().zip(rows) {
-            let Some(its) = its.filter(|_| !Arc::ptr_eq(other, here)) else {
+        for (other, its) in self.stores.iter().zip(rows) {
+            let Some(its) = its.tip().filter(|_| !Arc::ptr_eq(other, here)) else {
                 continue;
             };
             if at_home.is_none()
@@ -182,13 +301,10 @@ impl Mover {
         partition: &str,
         row: &Assigned,
         here: &Arc<PostgresStore>,
-        rows: &[(Option<RangeTip>, Option<Token>)],
+        rows: &[Row],
     ) -> Option<Owed<'_>> {
         let open: Vec<_> = (self.stores.iter().zip(rows))
-            .filter(|(store, (tip, _))| {
-                !Arc::ptr_eq(store, here)
-                    && tip.as_ref().is_some_and(|tip| !tip.let_go && !tip.closed)
-            })
+            .filter(|(store, read)| !Arc::ptr_eq(store, here) && read.is_open())
             .map(|(store, _)| store)
             .collect();
         if open.is_empty() {
@@ -201,7 +317,7 @@ impl Mover {
         let source = back_open::source_of(row, at, &self.as_held(rows));
         Some(match source {
             Ok(source) => {
-                let named = rows[source].0.as_ref().and_then(|tip| tip.writer_group);
+                let named = rows[source].tip().and_then(|tip| tip.writer_group);
                 Owed::From(
                     back_open::Owed::Finish,
                     &self.stores[source],
@@ -219,17 +335,55 @@ impl Mover {
                         places.join(" and ")
                     ),
                 );
-                Owed::Hold(words, [&self.stores[at]].into_iter().chain(open).collect())
+                Owed::Hold(words, self.beside(here, open))
             }
         })
     }
 
+    /// `here`, as this mover holds it, and `others`.
+    fn beside<'a>(
+        &'a self,
+        here: &Arc<PostgresStore>,
+        others: Vec<&'a Arc<PostgresStore>>,
+    ) -> Vec<&'a Arc<PostgresStore>> {
+        let here = self.stores.iter().filter(|store| Arc::ptr_eq(store, here));
+        here.chain(others).collect()
+    }
+
+    /// The words `partition` is held in for the databases that did not
+    /// answer among `rows`, of those `rests_on` says the act rests on: none
+    /// where each of those did.
+    fn silent(
+        &self,
+        partition: &str,
+        here: &Arc<PostgresStore>,
+        rows: &[Row],
+        rests_on: impl Fn(&Arc<PostgresStore>) -> bool,
+    ) -> Option<String> {
+        let silent: Vec<_> = (self.stores.iter().zip(rows))
+            .filter(|(store, _)| rests_on(store))
+            .filter_map(|(store, read)| {
+                let failed = read.0.as_ref().err()?;
+                Some(format!("{} did not answer ({failed})", store.named_here()))
+            })
+            .collect();
+        (!silent.is_empty()).then(|| {
+            let why = format!(
+                "the record names {}, where its row is not open, and what is owed there rests on \
+                 every database that may hold it: {}",
+                here.named_here(),
+                silent.join(" and ")
+            );
+            meridian_changes::not_served(partition, &why)
+        })
+    }
+
     /// Each database's row of a range, as the one rule reads it.
-    fn as_held(&self, rows: &[(Option<RangeTip>, Option<Token>)]) -> Vec<Option<Held>> {
+    fn as_held(&self, rows: &[Row]) -> Vec<Option<Held>> {
         (self.stores.iter().zip(rows))
-            .map(|(store, (tip, token))| {
-                let tip = tip.as_ref()?;
-                Some(tip.held_in(&store.named_here(), token.unwrap_or_default()))
+            .map(|(store, read)| {
+                let tip = read.tip()?;
+                Some(tip.held_in(&store.named_here(), read.token().unwrap_or_default()))
             })
             .collect()
     }
@@ -240,21 +394,25 @@ impl Mover {
     /// there under a token below the `row`'s of its generation, its let-go
     /// lost too. None such, or more than one, or a database that holds it
     /// past that close: the range held unserved, named with each database
-    /// read (M2 4.2 step 5; 10.16). A database not read answers none this
-    /// time.
+    /// read (M2 4.2 step 5; 10.16); so too with one that does not answer.
     fn whole_at(
         &self,
         partition: &str,
         row: &Assigned,
         here: &Arc<PostgresStore>,
         closed: u64,
+        by: Instant,
     ) -> Result<Owed<'_>> {
         let mut whole = Vec::new();
         let mut read = Vec::new();
-        let rows = self.rows_held(partition)?;
+        let rows = self.rows_held(partition, by);
+        if let Some(words) = self.silent(partition, here, &rows, |_| true) {
+            return Ok(Owed::Hold(words, self.beside(here, Vec::new())));
+        }
         let mut why = back_open::none_past(closed, &self.as_held(&rows)).err();
-        for (store, (tip, held)) in self.stores.iter().zip(rows) {
-            let tip = tip.unwrap_or_default();
+        for (store, row_there) in self.stores.iter().zip(rows) {
+            let held = row_there.token();
+            let tip = row_there.tip().cloned().unwrap_or_default();
             read.push((store.named_here(), tip.head));
             // No row, no copy: absent, it reads the same as a close at 0.
             let left = tip.let_go || held.is_some_and(|held| held < row.token);
@@ -270,44 +428,42 @@ impl Mover {
             return Ok(Owed::From(back_open::Owed::CopyAgain, source, *from));
         }
         let words = assignment::close_held_by(partition, closed, whole.len(), &read, why);
-        let here = self.stores.iter().filter(|store| Arc::ptr_eq(store, here));
-        Ok(Owed::Hold(words, here.collect()))
+        Ok(Owed::Hold(words, self.beside(here, Vec::new())))
     }
 
-    /// `partition`'s row in each of the lake's databases, and the token it
-    /// is held at there: asked under the row's lock in one of them, and
-    /// waited for as a read of the record there is.
-    pub(super) fn rows_held(
-        &self,
-        partition: &str,
-    ) -> Result<Vec<(Option<RangeTip>, Option<Token>)>> {
-        let (stores, of) = (self.stores.clone(), partition.to_string());
-        meridian_changes::as_read::elsewhere_in_time(move || {
-            stores
-                .iter()
-                .map(|store| Ok((store.range_tip(&of)?, store.token_held(&of)?)))
+    /// `partition`'s row in each of the lake's databases, asked of all at
+    /// once under the row's lock in one of them, and waited for until `by`.
+    fn rows_held(&self, partition: &str, by: Instant) -> Vec<Row> {
+        std::thread::scope(|scope| {
+            let asked: Vec<_> = (self.stores.iter())
+                .map(|store| scope.spawn(move || row_held(store, partition, by)))
+                .collect();
+            let not_asked = |_| Row(Err("not asked".into()));
+            (asked.into_iter())
+                .map(|asked| asked.join().unwrap_or_else(not_asked))
                 .collect()
         })
-        .map_err(StoreError::Unavailable)?
     }
 
     /// `partition`'s switch run again from its open `row`, from `source`,
     /// whose row names `from`, into `here`, the database the row names:
     /// copied and compared as a move's is, opened there under the row's
-    /// token, the record not written.
+    /// token, the record not written. `asked` is the move it was asked by.
     fn switch_owed(
         &self,
         partition: &str,
         read: &AsRead,
-        source: &Arc<PostgresStore>,
-        from: u32,
+        (source, from): (&Arc<PostgresStore>, u32),
         here: &Arc<PostgresStore>,
         owed: Option<back_open::Owed>,
-    ) -> Result<()> {
+        asked: &Asked,
+    ) -> Result<Ended> {
         let row = read.row();
         let group = row.writer_group;
         if group >= self.groups.count() {
-            return Ok(());
+            return Err(StoreError::Unavailable(format!(
+                "{partition}'s open is owed to writer group {group}, past the count: not opened"
+            )));
         }
         meridian_changes::moves::points::reached("lake.owed.listed", partition)
             .map_err(StoreError::Unavailable)?;
@@ -337,7 +493,7 @@ impl Mover {
         match self.warm_and_switch(
             partition,
             group,
-            &Asked::default(),
+            asked,
             from,
             source,
             here,
@@ -348,13 +504,13 @@ impl Mover {
                 owed,
             }),
         )? {
-            Ended::Moved(_) => {
+            Ended::Moved(moved) => {
                 tracing::info!(
                     partition,
                     group,
                     "a move's target let go after the record's switch is opened from the record"
                 );
-                Ok(())
+                Ok(Ended::Moved(moved))
             }
             Ended::Aborted(aborted, _) => {
                 let words = format!(

@@ -1,5 +1,5 @@
 //! A move to the group and database the ownership record names for the
-//! range already -- a range moved home, a target its switch left let go --
+//! range already, with no close of a move there -- a range moved home --
 //! guarded before its source lets go (CTO 2026-12-22, "a lake range the
 //! record and the lake give to different groups"; M2 4.2: a move ends
 //! served, by its target or, aborted, by its source). No switch is made

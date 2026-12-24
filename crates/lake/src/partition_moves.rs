@@ -152,8 +152,8 @@ struct Intended {
 }
 
 /// How a move runs through the record: intended there now, or named there
-/// already -- its row names the target's group and database, switched
-/// before (its open owed) -- so the open is under the row's token.
+/// already -- its row names the target's group and database, and keeps no
+/// close of a move there -- so the open is under the row's token.
 enum Through {
     Intended(Intended),
     Named(Assigned),
@@ -221,15 +221,16 @@ impl Mover {
     /// The move's intent (M2 4.2 step 1): `partition`'s row `open` under
     /// its group -> `moving` to `target` in database `to_database`. None
     /// where the moves are not run through the record; the row's token
-    /// where the record names that group and database already (a range
-    /// moved home to the database its row names, or a target its switch
-    /// left let go): the open is under it. Refused by name where the record
-    /// holds no row for it, or refuses the intent, or where `source` holds
-    /// it short of its last move's close.
+    /// where the record names that group and database already and keeps no
+    /// close of a move there (a range moved home to the database its row
+    /// names): the open is under it. Refused by name where the record holds
+    /// no row for it, or refuses the intent, or names another database than
+    /// `source`, or keeps a close of its move there already, or where
+    /// `source` holds it short of its last move's close.
     fn intend(
         &self,
         partition: &str,
-        source: &PostgresStore,
+        source: &Arc<PostgresStore>,
         target: u32,
         to_database: u32,
         asked: &Asked,
@@ -265,14 +266,31 @@ impl Mover {
         drop(client);
         let to = (target, to_database);
         if (read.writer_group, read.database, read.moving_to) == (target, Some(to_database), None) {
-            // Held nowhere as far as its last move closed: a failover lost
-            // the end, and a move closing short of it would serve it short
-            // (M2 4.2 step 5).
-            let holds = self.owner_now(partition)?.map_or(0, |(_, tip)| tip.head);
-            if let Some(words) = read.short_of_close(partition, "the lake", holds) {
-                return Err(StoreError::Unavailable(words));
+            // Closed there by a move: what its row there lacks is owed
+            // ([`Self::open_owed`]), and no other way opens it.
+            if read.closed_sequence.is_some() {
+                return Err(StoreError::FailedPrecondition {
+                    field: "partition",
+                    words: format!(
+                        "the ownership record names writer group {target} in lake database \
+                         {to_database} for {partition} already: nothing to move"
+                    ),
+                });
             }
             return Ok(Some(Through::Named(read)));
+        }
+        // The one head the record names is the one a move closes: a row in
+        // another database is a move's left there, whatever it says.
+        if !Arc::ptr_eq(source, self.database_named(partition, read.database)?) {
+            return Err(StoreError::FailedPrecondition {
+                field: "partition",
+                words: format!(
+                    "{partition} is not moved from {}: the ownership record names lake database \
+                     {} for it",
+                    source.named_here(),
+                    read.database.unwrap_or(0)
+                ),
+            });
         }
         let holds = source.range_tip(partition)?.map_or(0, |tip| tip.head);
         if let Some(closed) = read.closed_sequence.filter(|closed| holds < *closed) {
@@ -451,7 +469,8 @@ impl Mover {
                         self.end_points(&partition, &held.assigned, &points);
                         continue;
                     }
-                    self.open_owed(&partition, &held.assigned).map(|()| None)
+                    self.open_owed(&partition, &held.assigned, &Asked::default())
+                        .map(|_| None)
                 }
             };
             match done {
@@ -636,7 +655,7 @@ impl Mover {
             why,
             "a range's move its mover stopped in after its source let go is undone from the record"
         );
-        self.reopen(partition, &reading.aborted(), &|_| Ok(()))
+        self.reopen(partition, &reading.aborted(), &|_, _| Ok(()))
     }
 
     /// `partition`'s row in `other`, the move's other database, fenced
@@ -692,7 +711,7 @@ impl Mover {
         &self,
         partition: &str,
         read: &AsRead,
-        settled: &dyn Fn(&RangeTip) -> Result<()>,
+        settled: &dyn Fn(&RangeTip, Instant) -> Result<()>,
     ) -> Result<()> {
         let row = read.row();
         let here = self.database_named(partition, row.database)?;
@@ -1040,6 +1059,17 @@ impl Mover {
         asked: &Asked,
         away: Option<(u32, usize)>,
     ) -> Result<Ended> {
+        let to_database = meridian_changes::databases::of_group(target, self.stores.len() as u32);
+        if let Some(row) = self.owing(partition, (target, to_database))? {
+            let opened = self.open_owed(partition, &row, asked)?;
+            let there = (row.writer_group, row.database) == (target, Some(to_database));
+            return opened.filter(|_| there).ok_or_else(|| {
+                StoreError::Unavailable(format!(
+                    "{partition}'s last move was not finished: it is now, where the ownership \
+                     record names the range. Not moved further by this: ask again"
+                ))
+            });
+        }
         let (from, source) = match away {
             Some((group, d)) => (group, &self.stores[d]),
             None => {
@@ -1050,7 +1080,6 @@ impl Mover {
             }
         };
         let to = self.database_of(target);
-        let to_database = meridian_changes::databases::of_group(target, self.stores.len() as u32);
         let through = self.intend(partition, source, target, to_database, asked)?;
         // A mover stopped here leaves the record `moving` and its source
         // open, undone from the record (M2 4.2, Crashes): a test stops it

@@ -52,24 +52,68 @@ impl Switching<'_> {
             .map_err(|why| StoreError::Unavailable(meridian_changes::not_served(partition, &why)))
     }
 
-    /// Asked under the source's row's lock right before its let-go in `tx`:
+    /// The source's let-go in `tx`, under its row's lock: made only where
     /// the record and the mover's seat are still as the move read them (M2
     /// 4.2 step 2), and, where an open is owed, the row is not open under
     /// the record's token or a later one, which a mover after this one
     /// opened it under. A range the record names its target for already is
-    /// open at its source under that token between databases.
+    /// open at its source under that token between databases. `across`, to
+    /// another database: the writer group it is let go to, and what that
+    /// group is taken back to. The database's own refusal inside.
     pub(super) fn let_go(
         &self,
         store: &PostgresStore,
         tx: &mut postgres::Transaction<'_>,
         partition: &str,
-        same: bool,
-    ) -> Result<()> {
-        let held = store.lock_as_read("lake.look.let-go", tx, partition, Some(self.read), None)?;
-        if self.read.row().moving_to.is_some() || !(same || self.named.is_none()) {
-            return Ok(());
-        }
-        store.not_open_under(held.as_ref(), partition, Some(self.read.row().token))
+        across: Option<(u32, &TakeBack<'_>)>,
+    ) -> Result<std::result::Result<(), postgres::Error>> {
+        let row = self.read.row();
+        let owed = row.moving_to.is_none() && (across.is_none() || self.named.is_none());
+        let opened = owed.then_some(row.token);
+        store.let_go_row(tx, partition, across, Some(self.read), opened)
+    }
+}
+
+impl PostgresStore {
+    /// `partition`'s row here let go in `tx`, the one way it is, on the
+    /// record's word as `read` has it: none for a move with no record.
+    /// Refused where it is open under `opened` or a later token. `across`
+    /// and the answer: [`Switching::let_go`]'s.
+    ///
+    /// Across, the latest versions in the range itself are the target's to
+    /// keep now: this database's are deleted, so a latest read here never
+    /// answers one the target has replaced. Its rows stay, read where it
+    /// went. Beside its pointer it keeps what the target is taken back to:
+    /// the sweep's, where the target's open was owed ([`TakeBack::keep`]).
+    pub(super) fn let_go_row(
+        &self,
+        tx: &mut postgres::Transaction<'_>,
+        partition: &str,
+        across: Option<(u32, &TakeBack<'_>)>,
+        read: Option<&AsRead>,
+        opened: Option<meridian_changes::token::Token>,
+    ) -> Result<std::result::Result<(), postgres::Error>> {
+        let locked = self.lock_as_read("lake.look.let-go", tx, partition, read, None)?;
+        self.not_open_under(locked.held.as_ref(), partition, opened)?;
+        let Some((target, back)) = across else {
+            let let_go = "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1";
+            return Ok(tx.execute(let_go, &[&partition]).map(|_| ()));
+        };
+        let dataset = crate::range::dataset_of(partition);
+        let let_go = tx
+            .execute(
+                "DELETE FROM lake_latest WHERE dataset = $1 AND partition = $2",
+                &[&dataset, &partition],
+            )
+            .and_then(|_| back.keep(tx))
+            .and_then(|()| {
+                tx.execute(
+                    "UPDATE lake_partition SET writer_group = $2, state = 'let-go'
+                      WHERE dataset = $1",
+                    &[&partition, &(target as i32)],
+                )
+            });
+        Ok(let_go.map(|_| ()))
     }
 }
 

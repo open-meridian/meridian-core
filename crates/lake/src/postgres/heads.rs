@@ -5,7 +5,9 @@
 //! time. The order in this database is the group's row, the range's row,
 //! the record. The book's is the same (`meridian-bor`'s `heads`).
 
-use meridian_changes::as_read::AsRead;
+use std::time::Instant;
+
+use meridian_changes::as_read::{AsRead, ANSWERS_WITHIN};
 use meridian_changes::token::Token;
 
 use super::*;
@@ -14,6 +16,15 @@ use super::*;
 /// holding it: above the read of the record it makes meanwhile
 /// ([`meridian_changes::as_read::ANSWERS_WITHIN`]).
 const ACT_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A range's row as an act locked it.
+pub(super) struct Locked {
+    /// As it is held here: none where it has no row.
+    pub held: Option<Head>,
+    /// When everything the act reads elsewhere under the lock is answered
+    /// by, the record's read counted: below [`ACT_BOUND`] together.
+    pub by: Instant,
+}
 
 /// Why an act on a range's row is not made.
 pub(super) enum NotMade {
@@ -54,8 +65,7 @@ impl PostgresStore {
     /// `read` is none only where no record is wired. `tx` stands idle no
     /// longer than [`ACT_BOUND`] from here on. An open at `under` meeting a
     /// row held above it is fenced, whatever the record says or whether it
-    /// answers (M2 3.3, lower; 4.1 step 4). `act` names the act to a test
-    /// ([`at_look`]).
+    /// answers (M2 3.3, lower; 4.1 step 4). `act` names the act to a test ([`at_look`]).
     pub(super) fn lock_as_read(
         &self,
         act: &str,
@@ -63,7 +73,7 @@ impl PostgresStore {
         partition: &str,
         read: Option<&AsRead>,
         under: Option<Token>,
-    ) -> std::result::Result<Option<Head>, NotMade> {
+    ) -> std::result::Result<Locked, NotMade> {
         at_look(act, partition).map_err(StoreError::Unavailable)?;
         tx.batch_execute(&format!(
             "SET LOCAL lock_timeout = {bound};
@@ -79,6 +89,7 @@ impl PostgresStore {
             )
             .map_err(unavailable)?
             .map(|row| Head::of(&row, 0));
+        let by = Instant::now() + ANSWERS_WITHIN;
         if let (Some(held), Some(mine)) = (&held, under) {
             if held.token > mine {
                 let head = held.token;
@@ -93,7 +104,7 @@ impl PostgresStore {
                 ))
             })?;
         }
-        Ok(held)
+        Ok(Locked { held, by })
     }
 
     /// The first act of a copy of `partition` into this database: its row
@@ -104,8 +115,9 @@ impl PostgresStore {
     pub(crate) fn begin_copy(&self, partition: &str, read: &AsRead) -> Result<()> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            let held =
-                self.lock_as_read("lake.look.begin-copy", tx, partition, Some(read), None)?;
+            let held = self
+                .lock_as_read("lake.look.begin-copy", tx, partition, Some(read), None)?
+                .held;
             let row = read.row();
             let whole = held
                 .as_ref()

@@ -3,8 +3,10 @@
 //! at; and the fence of a range's row in a move's other database (DL
 //! 2026-12-19, M2 batch 1219b item 1).
 
+use std::time::Instant;
+
 use super::*;
-use crate::postgres::heads::NotMade;
+use crate::postgres::heads::{Locked, NotMade};
 
 impl PostgresStore {
     /// Range `partition`'s row here, let go by a move that was then
@@ -23,25 +25,28 @@ impl PostgresStore {
         token: meridian_changes::token::Token,
         read: Option<&AsRead>,
     ) -> Result<u64> {
-        self.reopen_settled(partition, group, token, read, &|_| Ok(()))
+        self.reopen_settled(partition, group, token, read, &|_, _| Ok(()))
     }
 
     /// [`Self::reopen_let_go`], only where `settled` has nothing against the
-    /// row as it is under its lock, asked after the record: what another
-    /// database holds of the range (M2 4.7 step 5).
+    /// row as it is under its lock, asked after the record and answered by
+    /// the time given it: what another database holds of the range (M2 4.7
+    /// step 5).
     pub(crate) fn reopen_settled(
         &self,
         partition: &str,
         group: u32,
         token: meridian_changes::token::Token,
         read: Option<&AsRead>,
-        settled: &dyn Fn(&RangeTip) -> Result<()>,
+        settled: &dyn Fn(&RangeTip, Instant) -> Result<()>,
     ) -> Result<u64> {
         let database = self.database;
         let mut conn = self.pool.get().map_err(unavailable)?;
         let mut short = None;
         let epoch = transaction::write(&mut conn, unavailable, |tx| {
-            self.lock_as_read("lake.look.reopen", tx, partition, read, Some(token))?;
+            let by = self
+                .lock_as_read("lake.look.reopen", tx, partition, read, Some(token))?
+                .by;
             let tip = range_tip_of(&mut **tx, partition)?.ok_or_else(|| {
                 StoreError::Unavailable(format!(
                     "{partition} has no row in lake database {database}: nothing to reopen"
@@ -67,7 +72,7 @@ impl PostgresStore {
                     tip.head, tip.held
                 )));
             }
-            settled(&tip)?;
+            settled(&tip, by)?;
             tx.execute(
                 "UPDATE lake_partition
                     SET state = 'open', writer_group = $2, epoch = $3, generation = $4
@@ -94,19 +99,21 @@ impl PostgresStore {
 
     /// What `decide` makes of `partition`'s row here, none where it has
     /// none, under that row's lock and once the record is asked again: what
-    /// it reads of another database is read after both (M2 4.2). `then`
-    /// follows while the lock is still held, and nothing is written.
+    /// it reads of another database is read after both, by the time given it
+    /// (M2 4.2). `then` follows while the lock is still held, and nothing is written.
     pub(crate) fn under_its_lock<T>(
         &self,
         partition: &str,
         read: &AsRead,
-        decide: impl FnOnce(Option<RangeTip>) -> Result<T>,
+        decide: impl FnOnce(Option<RangeTip>, Instant) -> Result<T>,
         then: impl FnOnce(&T),
     ) -> Result<T> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
-            self.lock_as_read("lake.look.owed", tx, partition, Some(read), None)?;
-            let decided = decide(range_tip_of(&mut **tx, partition)?)?;
+            let by = self
+                .lock_as_read("lake.look.owed", tx, partition, Some(read), None)?
+                .by;
+            let decided = decide(range_tip_of(&mut **tx, partition)?, by)?;
             // Read for longer than the lock is held, it is not held now.
             tx.batch_execute("").map_err(unavailable)?;
             then(&decided);
@@ -161,8 +168,10 @@ impl PostgresStore {
         let mut conn = self.pool.get().map_err(unavailable)?;
         transaction::write(&mut conn, unavailable, |tx| {
             let held = match self.lock_as_read("lake.look.fence", tx, partition, read, None) {
-                Ok(Some(held)) => held,
-                Ok(None) => return Ok(Ok(None)),
+                Ok(Locked {
+                    held: Some(held), ..
+                }) => held,
+                Ok(_) => return Ok(Ok(None)),
                 Err(NotMade::Record(words)) => return Ok(Err(words)),
                 Err(NotMade::Store(failed)) => return Err(failed),
             };

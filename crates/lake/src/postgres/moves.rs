@@ -629,13 +629,9 @@ impl PostgresStore {
             if let Some(switch) = switching {
                 // Through the record: let go at N here first (4.2 step 2);
                 // the record's switch, then the open under its token.
-                switch.let_go(self, &mut tx, partition, true)?;
-                let let_go = tx
-                    .execute(
-                        "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1",
-                        &[&partition],
-                    )
-                    .and_then(|_| tx.commit());
+                let let_go = switch
+                    .let_go(self, &mut tx, partition, None)?
+                    .and_then(|()| tx.commit());
                 match let_go {
                     Ok(()) => {}
                     Err(failed) if timed_out(&failed) => return Ok(Switched::TimedOut),
@@ -748,32 +744,13 @@ impl PostgresStore {
         if left(began).is_zero() {
             return Ok(Switched::TimedOut);
         }
-        // The latest versions in the range itself are the target's to keep
-        // now: this database's let go, so a latest read here never answers
-        // one the target has replaced. Its rows stay, read where it went.
-        // A pointer's source keeps, beside it, what the target is taken back
-        // to: the sweep's, where the target's open was owed (the review's C3
-        // and C4; [`TakeBack::keep`]).
-        let let_go = |tx: &mut postgres::Transaction<'_>| -> Result<()> {
-            tx.execute(
-                "DELETE FROM lake_latest WHERE dataset = $1 AND partition = $2",
-                &[&crate::range::dataset_of(partition), &partition],
-            )
-            .map_err(unavailable)?;
-            back.keep(tx)?;
-            tx.execute(
-                "UPDATE lake_partition SET writer_group = $2, state = 'let-go' WHERE dataset = $1",
-                &[&partition, &(target as i32)],
-            )
-            .map_err(unavailable)?;
-            Ok(())
-        };
         if from == target && switching.is_none() {
             // The same group, home: the target opened first; the source a
             // pointer after, so a write routed there goes home. Through the
             // record, as another group's: let go first (4.2 step 2).
             let epoch = to.open_moved_in(self, partition, closing, target, back.place())?;
-            let_go(&mut tx)?;
+            self.let_go_row(&mut tx, partition, Some((target, &back)), None, None)?
+                .map_err(unavailable)?;
             if let Err(failed) = tx.commit() {
                 tracing::warn!(partition, %failed, "a range moved home: its old row stays its group's, level with home");
             } else {
@@ -787,17 +764,19 @@ impl PostgresStore {
         let epoch = group_epoch(&mut *to.conn()?, target)?;
         let read = switching.map(|switching| switching.read);
         to.point_moved_in(self, partition, closing, target, read)?;
-        if let Some(switching) = switching {
-            if let Err(changed) = switching.let_go(self, &mut tx, partition, false) {
-                drop(tx);
-                // As a let-go not committed, below.
-                if let Err(failed) = to.point_moved_in(self, partition, closing, from, read) {
-                    tracing::info!(partition, %failed, "a pointer left as the record's next mover finds it");
-                }
-                return Err(changed);
+        let across = Some((target, &back));
+        let let_go = match switching {
+            Some(switching) => switching.let_go(self, &mut tx, partition, across),
+            None => self.let_go_row(&mut tx, partition, across, None, None),
+        };
+        if let Err(refused) = let_go.and_then(|made| made.map_err(unavailable)) {
+            drop(tx);
+            // As a let-go not committed, below.
+            if let Err(failed) = to.point_moved_in(self, partition, closing, from, read) {
+                tracing::info!(partition, %failed, "a pointer left as the record's next mover finds it");
             }
+            return Err(refused);
         }
-        let_go(&mut tx)?;
         let committed = tx
             .commit()
             .map_err(|failed| (timed_out(&failed), unavailable(failed)))
@@ -1352,7 +1331,9 @@ impl PostgresStore {
         } else {
             "lake.look.open"
         };
-        let row = self.lock_as_read(act, &mut tx, partition, read, token)?;
+        let row = self
+            .lock_as_read(act, &mut tx, partition, read, token)?
+            .held;
         let held = row.as_ref().map(|row| row.token);
         if let_go {
             self.not_past(row.as_ref(), partition, closing)?;
