@@ -891,14 +891,20 @@ impl Member {
             return Ok(None);
         }
         let holder = elector.settings().holder.clone();
-        Ok(Some(Holding {
-            elector: Some(Arc::new(tokio::sync::Mutex::new(elector))),
+        let elector = Arc::new(tokio::sync::Mutex::new(elector));
+        let holding = Holding {
+            elector: Some(Arc::clone(&elector)),
             component: self.component,
             seats: self.seats.clone(),
             holder,
             standing_by: Some(standing_by),
             ..Holding::sole_of(self.component)
-        }))
+        };
+        // Renewed from here, where the Lease is taken (M2 4.1 step 1):
+        // whatever its binary does before it asks for its epoch, its Lease
+        // does not lapse under it (the take-over review's finding 1).
+        holding.renewals.begin(&elector);
+        Ok(Some(holding))
     }
 }
 
@@ -1093,13 +1099,45 @@ impl Holding {
         told: &tokio::sync::watch::Receiver<bool>,
         stamped: S,
         adopt: A,
+        reach: R,
+        take_over: T,
+    ) -> Result<Option<u64>, String>
+    where
+        S: FnOnce() -> Result<bool, String>,
+        A: FnOnce() -> Result<u64, String>,
+        R: FnMut() -> Result<(), String>,
+        T: FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+    {
+        self.epoch_naming(told, stamped, adopt, reach, || Ok(()), take_over)
+    }
+
+    /// [`Self::epoch`], for a store whose partitions or ranges are each
+    /// named a writer group (the book, the lake): `named` names those no
+    /// row names and reads them all, which its raise goes by. For a
+    /// writer that took a lease it is part of every attempt, with `reach`
+    /// and after it, at every attempt and every new grant: its Lease is
+    /// read first, a failure is an attempt that got nothing through --
+    /// tried again in place, never the end of its process -- and its Lease
+    /// is let go of while it is out past one lease duration, as under
+    /// `reach` ([`taking`]; the take-over review's finding 1: before, it
+    /// ran once between the Lease and this call, unrenewed, and a failure
+    /// ended the process holding its Lease). A writer with no lease does
+    /// not run it: it names its owners before it calls this, as it always
+    /// has.
+    pub fn epoch_naming<S, A, R, N, T>(
+        &self,
+        told: &tokio::sync::watch::Receiver<bool>,
+        stamped: S,
+        adopt: A,
         mut reach: R,
+        named: N,
         mut take_over: T,
     ) -> Result<Option<u64>, String>
     where
         S: FnOnce() -> Result<bool, String>,
         A: FnOnce() -> Result<u64, String>,
         R: FnMut() -> Result<(), String>,
+        N: FnMut() -> Result<(), String>,
         T: FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
     {
         if !self.took_over() {
@@ -1126,6 +1164,25 @@ impl Holding {
                 self.component
             ));
         };
+        self.epoch_by_its_lease((elector, standing_by), told, reach, named, take_over)
+    }
+
+    /// [`Self::epoch_naming`] for a writer that took `elector`'s lease,
+    /// over any Leases.
+    fn epoch_by_its_lease<L, R, N, T>(
+        &self,
+        (elector, standing_by): (&Arc<tokio::sync::Mutex<Elector<L>>>, &StandingBy),
+        told: &tokio::sync::watch::Receiver<bool>,
+        mut reach: R,
+        mut named: N,
+        mut take_over: T,
+    ) -> Result<Option<u64>, String>
+    where
+        L: Leases + 'static,
+        R: FnMut() -> Result<(), String>,
+        N: FnMut() -> Result<(), String>,
+        T: FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+    {
         let seated = taking::seated_and_raised(
             elector,
             (standing_by, &self.renewals),
@@ -1135,7 +1192,10 @@ impl Holding {
                     seats.granted_anew();
                 }
             },
-            || reach().map_err(|failed| self.unreached(&failed)),
+            || {
+                reach().map_err(|failed| self.unreached(&failed))?;
+                named()
+            },
             |by| self.seated(by),
             &mut take_over,
         )?;

@@ -846,3 +846,152 @@ fn after_the_stamp_a_start_and_a_sole_raise_leave_no_row_at_generation_0() {
         assert_eq!(at_none, 0, "{table} holds a row at generation 0");
     }
 }
+
+/// The book's seat of writer group 0, at two groups.
+fn bor_seat() -> meridian_changes::seat::Seat {
+    meridian_changes::seat::Seat {
+        store: "bor".into(),
+        writer_group: 0,
+        writer_groups: 2,
+    }
+}
+
+/// A store at `named` whose record holds the book's seat, seeded and
+/// passed, nobody holding it.
+fn a_seeded_seat(named: &str) -> Scratch {
+    let (url, _store) = store_at(named);
+    meridian_changes::seat::seed(&mut client(&url), &bor_seat(), 0).unwrap();
+    meridian_changes::seat::pass_seed(&mut client(&url), "bor").unwrap();
+    url
+}
+
+/// A member's sessions on the record at `url`, the first take sent on them
+/// lost before it committed: another session holds the generation's row,
+/// which every take locks first, and the take's statement is cancelled at
+/// its session's timeout -- an answer not known. The holder lets go as the
+/// read-back's session is opened, `at_read_back` run first on a session
+/// of its own; every session after is plain.
+fn lost_once(
+    url: &str,
+    at_read_back: impl Fn(&mut postgres::Client),
+) -> impl Fn() -> Result<postgres::Client, String> {
+    let url = url.to_string();
+    let opened = std::sync::atomic::AtomicUsize::new(0);
+    let holder = std::sync::Mutex::new(None);
+    move || {
+        let mut session = client(&url);
+        match opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => {
+                let mut held = client(&url);
+                held.batch_execute("BEGIN; SELECT 1 FROM ownership_generation FOR UPDATE")
+                    .unwrap();
+                *holder.lock().unwrap() = Some(held);
+                session
+                    .batch_execute("SET statement_timeout = 300")
+                    .unwrap();
+            }
+            1 => {
+                if let Some(mut held) = holder.lock().unwrap().take() {
+                    held.batch_execute("ROLLBACK").unwrap();
+                }
+                at_read_back(&mut client(&url));
+            }
+            _ => {}
+        }
+        Ok(session)
+    }
+}
+
+/// The take-over review's finding 3 (the CTO, 2026-12-24, batch d point
+/// 5a; M2 4.1.1 (e)): a take whose answer was lost and which the read-back
+/// shows did not land, no other member holding the seat, is an attempt
+/// that got nothing through -- the record refused nothing -- so it is
+/// typed as one a member tries again in place, and the next attempt takes
+/// the seat. The read is kept meanwhile. Before, it was typed a refusal of
+/// the seat, and a leased member gave its Lease back and ended.
+#[test]
+fn a_lost_take_that_did_not_land_is_an_attempt_that_got_nothing_through() {
+    use meridian_changes::seat::{now, take_items_since, NotTaken};
+    let url = a_seeded_seat("seat_lost_not_landed");
+    let open = lost_once(&url, |_| {});
+    let mut first = None;
+    let lost = take_items_since(
+        &open,
+        &bor_seat(),
+        "bor-a_1",
+        "the lease lapsed",
+        &mut first,
+    )
+    .expect_err("its answer was lost, and it did not land");
+    assert!(matches!(lost, NotTaken::Failed(_)), "{lost:?}");
+    assert!(!lost.refused(), "the record refused nothing: {lost:?}");
+    assert!(first.is_some(), "the seat as the lost take read it is kept");
+    assert_eq!(now(&mut client(&url), &bor_seat()).unwrap().holder, None);
+    let taken = take_items_since(
+        &open,
+        &bor_seat(),
+        "bor-a_1",
+        "the lease lapsed",
+        &mut first,
+    )
+    .expect("the next attempt takes the seat");
+    let after = now(&mut client(&url), &bor_seat()).unwrap();
+    assert_eq!(after.holder.as_deref(), Some("bor-a_1"));
+    assert_eq!(after.epoch, taken.token.epoch);
+    assert!(first.is_none(), "a take won forgets the read");
+}
+
+/// The same for a re-take on a new database timeline (M2 4.6), the seat
+/// this member's own before and after the lost take: tried again, and
+/// taken again at a higher epoch.
+#[test]
+fn a_lost_re_take_that_did_not_land_is_an_attempt_that_got_nothing_through() {
+    use meridian_changes::seat::{take, take_again, NotTaken};
+    let url = a_seeded_seat("seat_lost_again");
+    let plain = || Ok::<_, String>(client(&url));
+    let held = take(&plain, &bor_seat(), "bor-a_1", "the lease lapsed").unwrap();
+    let open = lost_once(&url, |_| {});
+    let lost = take_again(&open, &bor_seat(), "bor-a_1", "a new timeline", held.epoch)
+        .expect_err("its answer was lost, and it did not land");
+    assert!(matches!(lost, NotTaken::Failed(_)), "{lost:?}");
+    let again = take_again(&open, &bor_seat(), "bor-a_1", "a new timeline", held.epoch)
+        .expect("the next attempt takes the seat again");
+    assert!(again.epoch > held.epoch, "{again:?} after {held:?}");
+}
+
+/// And unchanged: a lost take whose read-back finds another member took
+/// the seat since is that member's seat, told by its type, and ends the
+/// taker as before.
+#[test]
+fn a_lost_take_whose_read_back_finds_another_holder_is_another_took() {
+    use meridian_changes::seat::{now, take, take_items_since, NotTaken};
+    let url = a_seeded_seat("seat_lost_another");
+    let at = url.to_string();
+    let open = lost_once(&url, move |_| {
+        take(
+            &|| Ok::<_, String>(client(&at)),
+            &bor_seat(),
+            "bor-b_2",
+            "the lease lapsed",
+        )
+        .unwrap();
+    });
+    let mut first = None;
+    let lost = take_items_since(
+        &open,
+        &bor_seat(),
+        "bor-a_1",
+        "the lease lapsed",
+        &mut first,
+    )
+    .expect_err("another took it");
+    assert!(matches!(lost, NotTaken::AnotherTook(_)), "{lost:?}");
+    assert!(lost.refused(), "{lost:?}");
+    assert_eq!(
+        now(&mut client(&url), &bor_seat())
+            .unwrap()
+            .holder
+            .as_deref(),
+        Some("bor-b_2")
+    );
+}

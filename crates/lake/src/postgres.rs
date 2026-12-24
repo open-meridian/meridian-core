@@ -642,6 +642,15 @@ impl PostgresStore {
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A connection opened on a new database timeline: the epoch raised
         // before this one commits anything there (contract v30, stage C).
+        // Following it can take the seat again through the ownership
+        // record (M2 4.6), but only for a store that writes under an
+        // epoch: `follow_on` answers at once while this store's fence is
+        // still zero, and it stays zero until this store's first raise
+        // succeeds. So a member's `reach` and its naming of owners before
+        // its first raise, which come here, send the record no take, and
+        // its Lease may be let go of under them (`meridian_member`'s
+        // taking.rs, `let_go_reaching`). After a raise the same calls can
+        // re-take: no attempt at a seat follows a raise that succeeded.
         if self.watch.moved() {
             match self.follow_on(&mut conn) {
                 Err(failed) => {

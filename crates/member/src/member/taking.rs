@@ -66,6 +66,8 @@ pub(crate) struct Renewals {
     serving_on: ServingOn,
     down: Arc<Down>,
     running: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// When they last began: the moment of the grant they renew.
+    begun: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl Renewals {
@@ -84,16 +86,22 @@ impl Renewals {
             serving_on,
             down: Arc::new(down),
             running: std::sync::Mutex::new(None),
+            begun: std::sync::Mutex::new(None),
         }
     }
 
     /// Renew `elector`'s Lease from now, every renew, where no renewals
-    /// of it run already.
+    /// of it run already: called where the Lease is taken
+    /// ([`super::Member::wait_to_write_unless`]'s return, and each grant
+    /// after a stand-by), so nothing a member does between its Lease and
+    /// its seat lets the Lease lapse under it.
     pub(crate) fn begin<L: Leases + 'static>(&self, elector: &Arc<tokio::sync::Mutex<Elector<L>>>) {
         let mut running = self.running.lock().unwrap_or_else(|held| held.into_inner());
         if running.as_ref().is_some_and(|task| !task.is_finished()) {
             return;
         }
+        *self.begun.lock().unwrap_or_else(|held| held.into_inner()) =
+            Some(meridian_clock::moment());
         let down = Arc::clone(&self.down);
         *running = Some(tokio::spawn(renew_while_writing(
             Arc::clone(elector),
@@ -109,6 +117,15 @@ impl Renewals {
         Self::stepping_down_with(component, serving_on.clone(), |component, why| {
             super::step_down(component, why)
         })
+    }
+
+    /// When the grant they renew was taken: when they began, or now where
+    /// none began.
+    fn since(&self) -> tokio::time::Instant {
+        self.begun
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .unwrap_or_else(meridian_clock::moment)
     }
 
     /// Whether they run.
@@ -187,18 +204,28 @@ pub(crate) async fn given_back_where_refused<L: Leases>(
 ///   Between attempts, never under a seat take or a raise in flight: a
 ///   take that commits under the next taker's read ends that taker
 ///   refused.
-/// - **`reach` is no take in flight:** it sends nothing to the record. One
+/// - **`reach` is no take in flight:** it takes nothing in the record. It
+///   is the store's own work before its seat: the read that proves its
+///   database answers and, for the book and the lake, each partition's or
+///   range's writer group named and read ([`super::Holding::epoch_naming`]),
+///   run again at every attempt and every new grant, so no raise goes by
+///   owners read under an earlier grant. One
 ///   lease duration from the grant with `reach` still out, the renewals
 ///   end and the Lease is released while it waits ([`let_go_reaching`]),
 ///   as it is at once where `told` says to stop meanwhile. Nothing is
 ///   sent to the record when that `reach` returns, whatever it answers,
 ///   and only then does the member stand by again: until it has returned
 ///   it is not ready and takes no Lease.
-/// - **Its Lease is read, never assumed, before every `seat`**
-///   ([`its_own_still`]), a retry's included. Another's, or nobody's:
-///   nothing is sent to the record, and it stands by again. Before, a
-///   retry after a raise that failed took the seat from a successor its
-///   renewal had not read yet.
+/// - **Its Lease is read, never assumed, before every `reach` and every
+///   `seat`** ([`its_own_still`]), a retry's included. Another's, or
+///   nobody's: nothing is written to its store, nothing is sent to the
+///   record, and it stands by again. Before, a retry after a raise that
+///   failed took the seat from a successor its renewal had not read yet.
+/// - **A raise that fails is said in its report** (`waiting`, which
+///   `status` shows), in the raise's own words, from the first failed
+///   attempt until it serves or stands by again (rule 1051; the CTO,
+///   2026-12-24): tried again for ever, it would otherwise say why only
+///   in its log.
 /// - **Refused for what time settles** -- the store's seed not passed, its
 ///   shape not seeded, no raise named for the control database's identity
 ///   (M2 2.5: "v32 members come up and stand by") -- it gives its lease
@@ -236,12 +263,17 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
     // (`block_in_place`).
     let runtime = tokio::runtime::Handle::current();
     let duration = runtime.block_on(async { elector.lock().await.settings().duration });
+    // Begun where the Lease was taken, by a binary's member: nothing new
+    // begins here then.
     renewals.begin(elector);
     // When it took the Lease it holds, and what its last attempt under it
     // reached nothing with.
-    let mut taken = meridian_clock::moment();
+    let mut taken = renewals.since();
     let mut unreached: Option<String> = None;
     let mut given_back = false;
+    // Whether its report says why its raise fails.
+    let mut raise_said = false;
+    let held = || runtime.block_on(its_own_still(elector, component));
     let seated = crate::wait_within_unless(
         &format!("{component}'s seat in the ownership record"),
         None,
@@ -268,62 +300,80 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
             if let Some(why) = unreached.take_if(|_| taken.elapsed() >= duration) {
                 runtime.block_on(given_back_unreached(elector, renewals, component, &why));
                 given_back = true;
+                no_longer_said(&mut raise_said);
                 return Err(crate::Wait::NotYet(why));
             }
-            // Reached first, its Lease let go of where that outlasts it.
-            let (returned, returns) = tokio::sync::oneshot::channel();
-            let letting_go = runtime.spawn(let_go_reaching(
-                (Arc::clone(elector), Arc::clone(renewals)),
-                component,
-                duration.saturating_sub(taken.elapsed()),
-                told.clone(),
-                returns,
-            ));
-            let reached = reach();
-            let _ = returned.send(());
-            if runtime.block_on(letting_go).unwrap_or(false) {
-                given_back = true;
-                return Err(crate::Wait::NotYet(reached.err().unwrap_or_else(|| {
-                    format!(
-                        "{component} reached its store's database only once its lease was given back"
-                    )
-                })));
-            }
-            let not =
-                match reached.and_then(|()| runtime.block_on(its_own_still(elector, component))) {
-                    Err(failed) => NotSeated::unsettled(failed),
-                    Ok(false) => {
-                        let why = format!(
+            // Its Lease read first: `reach` writes its store's owners, and
+            // a member that knows its Lease has gone writes nothing.
+            let reached = match held() {
+                Ok(true) => {
+                    // Reached, its Lease let go of where that outlasts it.
+                    let (returned, returns) = tokio::sync::oneshot::channel();
+                    let letting_go = runtime.spawn(let_go_reaching(
+                        (Arc::clone(elector), Arc::clone(renewals)),
+                        component,
+                        duration.saturating_sub(taken.elapsed()),
+                        told.clone(),
+                        returns,
+                    ));
+                    let reached = reach();
+                    let _ = returned.send(());
+                    if runtime.block_on(letting_go).unwrap_or(false) {
+                        given_back = true;
+                        no_longer_said(&mut raise_said);
+                        return Err(crate::Wait::NotYet(reached.err().unwrap_or_else(|| {
+                            format!(
+                                "{component} reached its store's database only once its lease was given back"
+                            )
+                        })));
+                    }
+                    // And again before its seat: `reach` may have been long.
+                    reached.and_then(|()| held())
+                }
+                unheld => unheld,
+            };
+            let not = match reached {
+                Err(failed) => NotSeated::unsettled(failed),
+                Ok(false) => {
+                    let why = format!(
                         "{component} took nothing: its lease is not its own any more, and a seat \
                          is taken only on a lease read as its own"
                     );
-                        tracing::warn!(
+                    tracing::warn!(
                         component,
                         "a standby again: its lease is not its own any more; nothing is sent to \
                          the ownership record"
                     );
-                        // Released where it names this member still, unrenewed
-                        // a lease duration as this member saw it.
-                        runtime.block_on(async {
-                            renewals.stop().await;
-                            release_on_stop(elector, component).await;
-                        });
-                        said().set_mode(Mode::Standby);
-                        given_back = true;
-                        return Err(crate::Wait::NotYet(why));
+                    // Released where it names this member still, unrenewed
+                    // a lease duration as this member saw it.
+                    runtime.block_on(async {
+                        renewals.stop().await;
+                        release_on_stop(elector, component).await;
+                    });
+                    said().set_mode(Mode::Standby);
+                    given_back = true;
+                    no_longer_said(&mut raise_said);
+                    return Err(crate::Wait::NotYet(why));
+                }
+                Ok(true) => {
+                    let by = runtime
+                        .block_on(async { taking_over_by_its_lease(&*elector.lock().await) });
+                    match seat(by) {
+                        Ok(by) => match raise(&by) {
+                            Ok(epoch) => {
+                                no_longer_said(&mut raise_said);
+                                return Ok((by, epoch));
+                            }
+                            Err(failed) => {
+                                said().set_waiting(failed.clone());
+                                raise_said = true;
+                                NotSeated::unsettled(failed)
+                            }
+                        },
+                        Err(not) => not,
                     }
-                    Ok(true) => {
-                        let by = runtime
-                            .block_on(async { taking_over_by_its_lease(&*elector.lock().await) });
-                        match seat(by) {
-                            Ok(by) => match raise(&by) {
-                                Ok(epoch) => return Ok((by, epoch)),
-                                Err(failed) => NotSeated::unsettled(failed),
-                            },
-                            Err(not) => not,
-                        }
-                    }
-                };
+                }
+            };
             if !not.refused && !not.no_right {
                 if taken.elapsed() < duration {
                     unreached = Some(not.words.clone());
@@ -332,6 +382,7 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
                         elector, renewals, component, &not.words,
                     ));
                     given_back = true;
+                    no_longer_said(&mut raise_said);
                 }
                 return Err(crate::Wait::NotYet(not.words));
             }
@@ -349,6 +400,7 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
             );
             said().set_mode(Mode::Standby);
             given_back = true;
+            no_longer_said(&mut raise_said);
             Err(crate::Wait::NotYet(not.words))
         },
     )?;
@@ -361,8 +413,16 @@ pub(crate) fn seated_and_raised<L: Leases + 'static>(
     Ok(seated)
 }
 
+/// A member whose report said why its raise fails says it no more: it
+/// serves, or stands by again.
+fn no_longer_said(raise_said: &mut bool) {
+    if std::mem::take(raise_said) {
+        said().done_waiting();
+    }
+}
+
 /// Whether the Lease is this member's still, read now and never assumed
-/// from its last renewal: what every seat take waits on. Not read, it is
+/// from its last renewal: what every `reach` and every seat take waits on. Not read, it is
 /// not known, and no take is sent on it.
 // INTERIM(v33): between the read of its Lease and its seat take a member is not told that another took the Lease and seated: its take then deposes that successor, which steps down fenced; the record's compare-and-set cannot close it, being on the seat as this same take reads it, and a take that landed has forgotten the seat it first read (seat.rs, `first`); the stretch is one read of the Lease and the take's own connect, up to 5 s, and needs the Lease to pass and the successor to seat within it (the read-only review's point 1; the coordinator, 2026-12-24)
 async fn its_own_still<L: Leases>(
@@ -380,8 +440,17 @@ async fn its_own_still<L: Leases>(
 }
 
 /// A member's Lease let go of while its `reach` is out (R3 while an
-/// attempt is only reaching its database): `reach` sends nothing to the
-/// record, so the Lease is given back under it -- once `left`, what is
+/// attempt is only reaching its database): `reach` takes nothing in the
+/// record, so the Lease is given back under it. That holds of all it does
+/// (the CTO, 2026-12-24, on the take-over review's finding 1): its read of
+/// its store's head epoch; the book's pin and read of its partitions'
+/// writer groups, which send the record nothing; and the lake's, whose pin
+/// *reads* the record's rows of its unnamed ranges on a session looked at
+/// first -- a read, and no seat, item or shape changed by it -- and writes
+/// its own database only `SET writer_group WHERE writer_group IS NULL`, a
+/// value fixed by the range and the record's row or the count: a member
+/// whose Lease has gone writes there what its successor would, and the
+/// first write stands. Given back once `left`, what is
 /// left of one lease duration from its grant, has passed, or at once where
 /// `told` says to stop. Whether it was, said once `returns` says that
 /// `reach` has returned: a give-back begun is finished first, never cut.
@@ -419,6 +488,7 @@ async fn let_go_reaching<L: Leases>(
 /// it. With the database down for everyone the Lease passes from member to
 /// member; no seat moves and no `change` row is written (4.1.1(a)).
 // INTERIM(v33): with a store's database down for every member, the store's Lease passes from member to member about every 7 s (one lease duration, then the next member's look), each pod turning not ready as it takes it and ready again as it stands by; no seat moves and no `change` row is written (M2 4.1.1(a)); 4.1.1(d)'s limit, whose proposal is owed (DL 2026-12-24, "PR 254, a take-over while the database changes its primary")
+// INTERIM(v33): a raise that fails for a lasting reason no type tells, its seat take succeeding, is tried again for as long as it lasts, the member saying why in its report (`waiting`): each attempt takes the seat again, so the record gains an ownership `change` row about every 2 s, about 43,000 a day for each store failing so, and the store's Lease a transition about every 7 s; no cap and no backoff (a backoff inside one grant saves about three takes in 6 s, and a bound across grants needs something members share); ended by the proposal owed for M2 4.1.1(d), which also asks whether a member that reads the seat as its own at its epoch under the same grant need take it again (the CTO, 2026-12-24, batch d point 3)
 // INTERIM(v33): nothing bounds a seat take or a raise as a whole, and a Lease is never released under one in flight, a raise waiting for a connection of the store's pool included: by reading, the seat take is 5 s to connect and up to eight statements of 5 s (45 s), with a read-back of up to 30 s more where its answer was lost, and the raise up to 30 s for a pooled connection (r2d2's default; `meridian_changes::pool` sets none) and 5 s a statement; so a holder whose take or raise hangs beside a standby that reaches the database keeps its Lease one lease duration and up to that sum, 6 s + 75 s at the take's worst (the coordinator and the CTO, 2026-12-24)
 async fn given_back_unreached<L: Leases>(
     elector: &tokio::sync::Mutex<Elector<L>>,

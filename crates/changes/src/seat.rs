@@ -22,7 +22,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::generation::{end, said, session, Session};
+use crate::generation::{end, said, session, Session, Unread};
 use crate::token::Token;
 
 /// Every refusal of a take begins with this.
@@ -100,8 +100,8 @@ pub struct Taken {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotTaken {
     /// The record answered, and the seat is not this member's to take
-    /// ([`REFUSED`] before its words): its count is not the record's, or
-    /// the take's answer was lost and the seat read back is unchanged.
+    /// ([`REFUSED`] before its words): its count is not the record's, or a
+    /// re-take finds nobody holding it at an epoch not this member's.
     Refused(String),
     /// The record answered, and the seat is taken by nobody until time
     /// settles what it waits on ([`REFUSED`] before its words, SQLSTATE
@@ -125,7 +125,9 @@ pub enum NotTaken {
     NoRight(String),
     /// Nothing the record said of the seat: the record not reached, a
     /// session not to be used, a read that failed, a transaction not
-    /// begun, a read-back that failed.
+    /// begun, a read-back that failed, or a take whose answer was lost
+    /// and which the read-back shows did not land, no other member
+    /// holding the seat.
     Failed(String),
 }
 
@@ -180,12 +182,9 @@ pub fn now(client: &mut postgres::Client, seat: &Seat) -> Result<Now, String> {
 /// naming the login not made, where a read that failed is tried again.
 fn first_read(client: &mut postgres::Client, seat: &Seat) -> Result<Now, NotTaken> {
     read_now(client, seat).map_err(|failed| {
-        let words = format!("{READ}: {}", said(&failed));
-        match failed.as_db_error() {
-            Some(db) if db.code() == &postgres::error::SqlState::INSUFFICIENT_PRIVILEGE => {
-                NotTaken::NoRight(words)
-            }
-            _ => NotTaken::Failed(words),
+        match Unread::of(&failed, format!("{READ}: {}", said(&failed))) {
+            Unread::NoRight(words) => NotTaken::NoRight(words),
+            Unread::Failed(words) => NotTaken::Failed(words),
         }
     })
 }
@@ -378,7 +377,15 @@ pub fn take_items(
     holder: &str,
     why: &str,
 ) -> Result<Taken, NotTaken> {
-    taking(open, seat, holder, why, None, &mut None)
+    taking(&plainly(open), seat, holder, why, None, &mut None)
+}
+
+/// `open`, an opener that types nothing: every session it does not open
+/// is one not reached ([`Unread::Failed`]).
+fn plainly(
+    open: &dyn Fn() -> Result<postgres::Client, String>,
+) -> impl Fn() -> Result<postgres::Client, Unread> + '_ {
+    move || open().map_err(Unread::Failed)
 }
 
 /// [`take_items`], for a member whose earlier take through `first` was
@@ -387,10 +394,25 @@ pub fn take_items(
 /// taken from nobody another took it to since -- [`NotTaken::AnotherTook`]
 /// instead, final for the member's process (M2 I5 as ruled 2026-12-20).
 /// A take refused or lost whose read after failed sets `first` where it
-/// is not set; a take won clears it. The member keeps it until its next
-/// start.
+/// is not set, and so does a lost take the read-back shows did not land;
+/// a take won clears it. The member keeps it until its next start.
 pub fn take_items_since(
     open: &dyn Fn() -> Result<postgres::Client, String>,
+    seat: &Seat,
+    holder: &str,
+    why: &str,
+    first: &mut Option<Now>,
+) -> Result<Taken, NotTaken> {
+    take_items_since_on(&plainly(open), seat, holder, why, first)
+}
+
+/// [`take_items_since`], on sessions whose opener tells a right its login
+/// lacks by type ([`Unread::NoRight`]: not opened, or not passed by its
+/// look, for SQLSTATE 42501): answered [`NotTaken::NoRight`], as a seat's
+/// read or a take refused so is, never read out of the words. What a
+/// member takes its seat through.
+pub fn take_items_since_on(
+    open: &dyn Fn() -> Result<postgres::Client, Unread>,
     seat: &Seat,
     holder: &str,
     why: &str,
@@ -421,11 +443,23 @@ pub fn take_again(
     why: &str,
     held: u64,
 ) -> Result<Token, NotTaken> {
+    take_again_on(&plainly(open), seat, holder, why, held)
+}
+
+/// [`take_again`], on sessions whose opener tells a right its login lacks
+/// by type ([`take_items_since_on`]).
+pub fn take_again_on(
+    open: &dyn Fn() -> Result<postgres::Client, Unread>,
+    seat: &Seat,
+    holder: &str,
+    why: &str,
+    held: u64,
+) -> Result<Token, NotTaken> {
     taking(open, seat, holder, why, Some(held), &mut None).map(|taken| taken.token)
 }
 
 fn taking(
-    open: &dyn Fn() -> Result<postgres::Client, String>,
+    open: &dyn Fn() -> Result<postgres::Client, Unread>,
     seat: &Seat,
     holder: &str,
     why: &str,
@@ -448,14 +482,20 @@ fn taking(
 }
 
 fn taking_on(
-    open: &dyn Fn() -> Result<postgres::Client, String>,
+    open: &dyn Fn() -> Result<postgres::Client, Unread>,
     seat: &Seat,
     holder: &str,
     why: &str,
     again: Option<u64>,
     first: &mut Option<Now>,
 ) -> Result<Taken, NotTaken> {
-    let mut client = open().map_err(NotTaken::Failed)?;
+    // A session not opened, or not passed by its look, for a right its
+    // login lacks is told by its type here too, as the read's and the
+    // take's are: no other try settles it.
+    let mut client = open().map_err(|failed| match failed {
+        Unread::NoRight(words) => NotTaken::NoRight(words),
+        Unread::Failed(words) => NotTaken::Failed(words),
+    })?;
     let read = first_read(&mut client, seat)?;
     if let Some(before) = first.as_ref() {
         if moved_to_another(&mut client, seat, &read, before, holder).map_err(NotTaken::Failed)? {
@@ -582,10 +622,17 @@ fn taking_on(
             "{REFUSED} not taken: the take's answer was lost ({words}), and the read-back \
              finds the seat another's since: another took it"
         ))),
-        Ok((None, false)) => Err(NotTaken::Refused(format!(
-            "{REFUSED} not taken: the take's answer was lost ({words}), and the read-back \
-             finds the seat not this member's"
-        ))),
+        // Not landed, and no other member holds the seat: the record
+        // refused nothing, and the attempt got nothing through (M2 4.1.1
+        // (e); the CTO, 2026-12-24). The read is kept, as where the
+        // read-back failed: a take by another before the next try is told.
+        Ok((None, false)) => {
+            first.get_or_insert(read);
+            Err(NotTaken::Failed(format!(
+                "not taken: the take's answer was lost ({words}), and the read-back finds the \
+                 seat not taken, by this member or another"
+            )))
+        }
         Err(failed) => {
             first.get_or_insert(read);
             Err(NotTaken::Failed(format!(

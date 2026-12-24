@@ -100,7 +100,7 @@ impl<'a> Record<'a> {
 }
 
 impl ControlRecord for Record<'_> {
-    async fn generation(&mut self) -> Result<u32, String> {
+    async fn generation(&mut self) -> Result<u32, Unread> {
         Ok(self.read_as.take().unwrap_or(self.generation))
     }
 
@@ -139,7 +139,7 @@ impl ControlRecord for Record<'_> {
         Ok(self.generation >= generation)
     }
 
-    async fn names(&mut self) -> Result<bool, String> {
+    async fn names(&mut self) -> Result<bool, Unread> {
         Ok(self.named)
     }
 }
@@ -157,7 +157,9 @@ fn identity(system: &str, timeline: u32) -> String {
 
 async fn raised_on(api: &Api, record: &mut Record<'_>, timeline: u32) -> Result<Raised, String> {
     let identity = identity("7350000000000000001", timeline);
-    raise_for_new_timeline(api, record, &identity, "bor-0", "2026-12-12T00:00:00Z").await
+    raise_for_new_timeline(api, record, &identity, "bor-0", "2026-12-12T00:00:00Z")
+        .await
+        .map_err(String::from)
 }
 
 #[tokio::test]
@@ -429,7 +431,7 @@ async fn an_empty_identity_raises_nothing() {
     let said = raise_for_new_timeline(&api, &mut record, "", "bor-0", "2026-12-12T00:00:00Z")
         .await
         .expect_err("nothing answered");
-    assert_eq!(said, IN_RECOVERY);
+    assert_eq!(said.words(), IN_RECOVERY);
     assert_eq!(*api.writes.lock().unwrap(), 0, "no floor entry");
     assert!(record.causes.is_empty(), "no call");
 }
@@ -522,7 +524,7 @@ fn a_look_lets_a_session_be_used_only_once_its_identity_is_answered() {
     let said = look
         .answer("7350000000000000001/00000002")
         .expect_err("refused twice");
-    assert!(said.contains("refused twice"), "{said}");
+    assert!(said.words().contains("refused twice"), "{said}");
     assert_eq!(*calls.lock().unwrap(), 2);
 
     let (look, calls) = look_answering(vec![refused(), Ok(Raised::Answered(3))]);
@@ -542,7 +544,7 @@ fn a_look_lets_a_session_be_used_only_once_its_identity_is_answered() {
     let said = look
         .answer("7350000000000000001/00000002")
         .expect_err("the API server down");
-    assert!(said.starts_with(WAITING), "{said}");
+    assert!(said.words().starts_with(WAITING), "{said}");
     assert_eq!(
         look.answer("7350000000000000001/00000002"),
         Ok(()),
@@ -556,7 +558,7 @@ fn a_look_lets_a_session_be_used_only_once_its_identity_is_answered() {
     assert_eq!(*calls.lock().unwrap(), 3);
 
     let (look, calls) = look_answering(vec![]);
-    assert_eq!(look.answer(""), Err(IN_RECOVERY.to_string()));
+    assert_eq!(look.answer(""), Err(IN_RECOVERY.to_string().into()));
     assert_eq!(
         *calls.lock().unwrap(),
         0,
@@ -606,7 +608,7 @@ fn a_session_refused_by_a_database_shutting_down_says_the_servers_words_and_sqls
     let tls = meridian_changes::tls::database_tls().expect("no TLS configured in a unit test");
     let refused = match opened(&config, tls) {
         Ok(_) => panic!("a session was made on a server that refuses every one"),
-        Err(refused) => refused,
+        Err(refused) => String::from(refused),
     };
     assert!(
         refused.starts_with("the connect to the record: "),

@@ -784,32 +784,35 @@ impl Drop for Seatless {
 fn a_take_on_a_session_holding_no_seat_names_the_login_not_made() {
     let url = record_at("seatless");
     let seatless = Seatless::on(&url);
-    let at = seatless.url.clone();
-    let seats = Seats::through(
-        Seat {
-            store: "bor".into(),
-            writer_group: 0,
-            writer_groups: 1,
-        },
-        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
-        Look::planted(
-            |_| Ok(Raised::Won(1)),
-            |_| Ok("7350000000000000001/00000001".into()),
-        ),
-    );
-    let refused = seats
-        .take("bor-0", "a test's take")
-        .map(|taken| taken.token)
-        .expect_err("a session holding no seat takes none");
-    assert!(!refused.refused(), "no refusal of the seat: {refused:?}");
-    let refused = refused.to_string();
-    assert!(
-        refused.contains("meridian_bor")
-            && refused.contains(&seatless.name)
-            && refused.contains("CREATE ROLE meridian_bor LOGIN")
-            && refused.contains(&format!("IN ROLE {}", seatless.name)),
-        "the take names the bor's own login, the session's role and the SQL: {refused}"
-    );
+    // Whatever looks first, passing, waiting or raising (the take-over
+    // review's finding 2): told by SQLSTATE 42501, typed, and named.
+    let planted = |_: &str| Ok(Raised::Won(1));
+    let passed = Look::planted(planted, |_| Ok("7350000000000000001/00000001".into()));
+    let raising = Look::at(&seatless.url, empty_floor(), "conductor-a".into()).unwrap();
+    for looked in [passed, Look::waiting(), raising] {
+        let at = seatless.url.clone();
+        let seats = Seats::through(
+            Seat {
+                store: "bor".into(),
+                writer_group: 0,
+                writer_groups: 1,
+            },
+            move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+            looked,
+        );
+        let refused = as_a_member(|| seats.take("bor-0", "a test's take"))
+            .map(|taken| taken.token)
+            .expect_err("a session holding no seat takes none");
+        assert!(refused.no_right() && !refused.refused(), "{refused:?}");
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("meridian_bor")
+                && refused.contains(&seatless.name)
+                && refused.contains("CREATE ROLE meridian_bor LOGIN")
+                && refused.contains(&format!("IN ROLE {}", seatless.name)),
+            "the take names the bor's own login, the session's role and the SQL: {refused}"
+        );
+    }
 }
 
 /// T12 (M2 6.1): while the control database does not answer, a take of a

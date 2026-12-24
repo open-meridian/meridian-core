@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use meridian_changes::generation::Unread;
 use meridian_changes::seat::{NotTaken, Seat};
 use meridian_changes::token::Token;
 
@@ -25,6 +26,10 @@ pub const FLOOR_VAR: &str = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP";
 /// How a member opens a session on the record.
 pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 
+/// [`Open`], a session refused for a right its login lacks told by its
+/// type: how a [`Seats`] opens its own.
+type Opening = dyn Fn() -> Result<postgres::Client, Unread> + Send + Sync;
+
 /// A member's seat, and the record it takes it through. Every session its
 /// take path opens is looked at first ([`crate::floor::Look`], M2 6.4):
 /// no `Seats` is made without the look -- [`Self::from_env`] makes the
@@ -32,7 +37,7 @@ pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 #[derive(Clone)]
 pub struct Seats {
     seat: Seat,
-    open: Arc<Open>,
+    open: Arc<Opening>,
     look: Arc<crate::floor::Look>,
     /// The token this member last took the seat at, through this `Seats`
     /// or a clone of it: what a re-take answers for (verify-b1-pr2-r3 N1).
@@ -41,7 +46,7 @@ pub struct Seats {
     /// refused or lost and the seat could not be read after: until its next
     /// Lease grant ([`Self::granted_anew`]), or with no lease its next
     /// start, no other holder is taken from (review rows PR 1 R4 F6 b;
-    /// [`meridian_changes::seat::take_items_since`]).
+    /// [`meridian_changes::seat::take_items_since_on`]).
     first: Arc<std::sync::Mutex<Option<meridian_changes::seat::Now>>>,
 }
 
@@ -121,7 +126,7 @@ impl Seats {
     {
         Self {
             seat,
-            open: Arc::new(open),
+            open: Arc::new(move || open().map_err(Unread::Failed)),
             look: Arc::new(look),
             taken: Arc::default(),
             first: Arc::default(),
@@ -129,12 +134,17 @@ impl Seats {
     }
 
     /// A session on the record, looked at before anything it answers is
-    /// used (M2 6.4): the take's, and the read-back's.
-    fn looked(&self) -> Result<postgres::Client, String> {
+    /// used (M2 6.4): the take's, and the read-back's. One not opened, or
+    /// not passed by its look, for a right its login lacks says so by its
+    /// type ([`Unread::NoRight`]; SQLSTATE 42501, never the words).
+    fn looked(&self) -> Result<postgres::Client, Unread> {
         // A session not opened is the control database not answering: the
         // take is refused naming it (M2 6.1, T12), and the writer keeps
         // what it holds.
-        let mut client = (self.open)().map_err(|failed| meridian_changes::seat::silent(&failed))?;
+        let mut client = (self.open)().map_err(|failed| match failed {
+            Unread::Failed(words) => Unread::Failed(meridian_changes::seat::silent(&words)),
+            no_right => no_right,
+        })?;
         self.look.on(&mut client)?;
         Ok(client)
     }
@@ -148,7 +158,7 @@ impl Seats {
     /// are: what its store's mover makes each compare-and-set of a move on
     /// (4.2).
     pub fn session(&self) -> Result<postgres::Client, String> {
-        self.looked()
+        self.looked().map_err(String::from)
     }
 
     /// The token this member last took the seat at, through this `Seats`
@@ -161,7 +171,7 @@ impl Seats {
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
     pub fn take(&self, holder: &str, why: &str) -> Result<meridian_changes::seat::Taken, NotTaken> {
         let mut first = self.first.lock().unwrap_or_else(|held| held.into_inner());
-        meridian_changes::seat::take_items_since(
+        meridian_changes::seat::take_items_since_on(
             &|| self.looked(),
             &self.seat,
             holder,
@@ -186,6 +196,22 @@ impl Seats {
         *self.first.lock().unwrap_or_else(|held| held.into_inner()) = None;
     }
 
+    /// Whether a take under this grant left the seat as it read it.
+    #[cfg(test)]
+    pub(crate) fn keeps_a_read(&self) -> bool {
+        self.first
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .is_some()
+    }
+
+    /// `read` kept as a refused or lost take of this process read it:
+    /// what a test plants one with.
+    #[cfg(test)]
+    pub(crate) fn kept_a_read(&self, read: meridian_changes::seat::Now) {
+        *self.first.lock().unwrap_or_else(|held| held.into_inner()) = Some(read);
+    }
+
     /// `token`, kept as the one this member last took the seat at.
     fn took(&self, token: Token) -> Token {
         *self.taken.lock().unwrap_or_else(|held| held.into_inner()) = Some(token);
@@ -194,8 +220,9 @@ impl Seats {
 
     /// `failed`, named where this member's sessions hold no seat
     /// ([`named`]), asked on a session of its own -- and only of a take
-    /// its login lacks the right to call ([`NotTaken::NoRight`], told by
-    /// its type, never its words), which is never a refusal of the seat:
+    /// its login lacks the right to make ([`NotTaken::NoRight`], told by
+    /// its type, never its words, wherever the take's session was opened,
+    /// looked at or first read), which is never a refusal of the seat:
     /// any other take that fails (a refusal, an answer lost across a
     /// failover) opens no session more than its own, the take's and the
     /// read-back's, and is as it was.
@@ -220,7 +247,7 @@ impl Seats {
     /// read, and only read: no look, so a standby raises nothing before it
     /// holds the lease.
     pub fn newer(&self) -> Result<crate::member::Count, String> {
-        let mut client = (self.open)()?;
+        let mut client = (self.open)().map_err(String::from)?;
         let now = meridian_changes::seat::now(&mut client, &self.seat)
             .map_err(|failed| named(&mut client, &self.seat.store, failed))?;
         Ok(crate::member::Count::of(
@@ -241,7 +268,7 @@ impl Seats {
     pub fn take_again(&self, holder: &str, why: &str, held: u64) -> Result<Token, NotTaken> {
         let last = *self.taken.lock().unwrap_or_else(|held| held.into_inner());
         let held = last.map_or(held, |token| token.epoch);
-        meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why, held)
+        meridian_changes::seat::take_again_on(&|| self.looked(), &self.seat, holder, why, held)
             .map(|token| self.took(token))
             .map_err(|failed| self.named(failed))
     }

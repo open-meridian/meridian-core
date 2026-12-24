@@ -514,29 +514,36 @@ fn run() -> Result<(), String> {
         // start and every few seconds, and again wherever a write found
         // them changed. Read before the epoch is adopted, which goes by
         // them, and before this writer's seat is taken: the pin reads the
-        // record's rows, which no seat take changes. The record silent,
-        // nothing is pinned and the start waits as for its seat: in place
-        // where it holds no lease, heard if told to stop; ended, keeping
-        // its lease, where it holds one.
-        if groups.several() {
+        // record's rows, which no seat take changes, and takes nothing
+        // there. The record silent, nothing is pinned and the start waits
+        // as for its seat. Where it holds no lease: here, once, in place,
+        // heard if told to stop. Where it holds one: in every attempt at
+        // its seat (`epoch_naming`), its Lease renewed and read first, an
+        // attempt that named or read nothing tried again in place and its
+        // Lease given back after one lease duration; never the end of its
+        // process (the take-over review's finding 1).
+        let pin = || -> Result<u64, String> {
+            let mut pinned = 0;
+            for store in &every_database {
+                pinned += store.pin_owners().map_err(|failed| failed.to_string())?;
+            }
+            Ok(pinned)
+        };
+        // By the furthest row over every database, a written row before a
+        // move's pointer (the review's C4).
+        let read_owners = || {
+            record
+                .read_owners_again()
+                .map_err(|failed| failed.to_string())
+        };
+        if groups.several() && !holding.took_over() {
             let named = tokio::task::block_in_place(|| -> Result<Option<()>, String> {
                 if groups.holds_control() {
-                    let pin = || -> Result<u64, String> {
-                        let mut pinned = 0;
-                        for store in &every_database {
-                            pinned += store.pin_owners().map_err(|failed| failed.to_string())?;
-                        }
-                        Ok(pinned)
-                    };
-                    let pinned = if member.leased() {
-                        Some(pin()?)
-                    } else {
-                        meridian_member::wait_until_unless(
-                            "the lake's ranges to be named their writer groups",
-                            &told,
-                            || pin().map_err(Wait::NotYet),
-                        )?
-                    };
+                    let pinned = meridian_member::wait_until_unless(
+                        "the lake's ranges to be named their writer groups",
+                        &told,
+                        || pin().map_err(Wait::NotYet),
+                    )?;
                     match pinned {
                         None => return Ok(None),
                         Some(0) => {}
@@ -545,11 +552,7 @@ fn run() -> Result<(), String> {
                         }
                     }
                 }
-                // By the furthest row over every database, a written row
-                // before a move's pointer (the review's C4).
-                record
-                    .read_owners_again()
-                    .map_err(|failed| failed.to_string())?;
+                read_owners()?;
                 Ok(Some(()))
             })?;
             if named.is_none() {
@@ -563,7 +566,7 @@ fn run() -> Result<(), String> {
         // generation (DL 2026-12-21). Told to stop meanwhile, it takes and
         // adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {
-            holding.epoch(
+            holding.epoch_naming(
                 &told,
                 // Whether any database it adopts in -- its own, and each
                 // its ranges' heads are ahead in (step 3d) -- carries a
@@ -589,6 +592,19 @@ fn run() -> Result<(), String> {
                         .head_epoch()
                         .map(|_| ())
                         .map_err(|failed| format!("the lake's database: {failed}"))
+                },
+                || {
+                    if !groups.several() {
+                        return Ok(());
+                    }
+                    if groups.holds_control() {
+                        let pinned = pin()
+                            .map_err(|failed| format!("the lake's writer groups: {failed}"))?;
+                        if pinned > 0 {
+                            tracing::info!(pinned, "each range named its writer group");
+                        }
+                    }
+                    read_owners().map_err(|failed| format!("the lake's writer groups: {failed}"))
                 },
                 |by| {
                     store

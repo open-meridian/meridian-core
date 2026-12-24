@@ -675,16 +675,12 @@ async fn a_retry_reads_the_lease_before_its_take_and_takes_nothing_from_a_succes
     let (tell, told) = tokio::sync::watch::channel(false);
     let tell = Arc::new(tell);
     let (mut seats, mut reaches) = (0, 0);
-    let mut told_another_by_the_retry = None;
     let seated = taker.take_reaching(
         Taker::lake("member-test-lease-read"),
         &told,
         || {},
         || {
             reaches += 1;
-            if reaches == 2 {
-                told_another_by_the_retry = Some(taker.downs());
-            }
             Ok(())
         },
         |by| {
@@ -711,10 +707,15 @@ async fn a_retry_reads_the_lease_before_its_take_and_takes_nothing_from_a_succes
         },
     );
     assert_eq!(
-        told_another_by_the_retry,
-        Some(Vec::new()),
+        taker.downs(),
+        Vec::<String>::new(),
         "a renewal read the successor before the retry: this test's timing"
     );
+    // The CTO's condition on the take-over review's finding 1: `reach`
+    // holds the book's and the lake's pin, a write to the store, and a
+    // member that knows its Lease has gone writes nothing. Before, the
+    // Lease was read only after `reach`: red with 2 reaches.
+    assert_eq!(reaches, 1, "the retry reached, and pinned, on a Lease gone");
     assert_eq!(seats, 1, "the retry took the seat from its successor");
     assert!(matches!(seated, Ok(None)), "{seated:?}");
     assert_eq!(taker.api.holder(), "bor-b_1", "the successor's Lease");
@@ -809,16 +810,161 @@ async fn a_taker_that_did_not_reach_the_record_keeps_its_lease() {
 async fn a_taker_whose_login_may_not_call_the_take_keeps_its_lease() {
     let api = Unreliable::default();
     let elector = tokio::sync::Mutex::new(holding_on(&api).await);
-    let not = NotSeated {
-        words: "lake took nothing: its seat lake/1 was not taken through the ownership record: \
-                seat take refused: this login holds no EXECUTE on ownership_take_seat: \
-                permission denied for function ownership_take_seat"
+    let not = NotSeated::no_right(
+        "lake took nothing: its seat lake/1 was not taken through the ownership record: \
+         seat take refused: this login holds no EXECUTE on ownership_take_seat: \
+         permission denied for function ownership_take_seat"
             .into(),
-        refused: false,
-        another: false,
-        not_yet: false,
-        no_right: false,
-    };
+    );
     given_back_where_refused(Some(&elector), "lake", &not).await;
     assert_eq!(api.holder(), "bor-a_1", "{not:?}");
+}
+
+/// The take-over review's finding 1 (the CTO, 2026-12-24): the book's and
+/// the lake's naming and read of their owners is part of every attempt of
+/// a writer that took a lease, with `reach`. One that fails once -- the
+/// database's primary changing under it -- is an attempt that got nothing
+/// through: tried again in place, the Lease kept and renewed, the process
+/// not ended, and run again before the raise. Before, it ran once between
+/// the Lease and the seat, outside the attempt, and its failure ended the
+/// process holding the Lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_leased_writers_owners_read_that_fails_once_is_tried_again_its_lease_kept_and_renewed() {
+    let taker = a_taker().await;
+    let (_tell, told) = tokio::sync::watch::channel(false);
+    let holding = Holding::sole("launcher");
+    let standing_by = Taker::lake("member-test-owners-read");
+    let before = taker.written();
+    let (mut reaches, mut named, mut raises) = (0, 0, 0);
+    let epoch = tokio::task::block_in_place(|| {
+        holding.epoch_by_its_lease(
+            (&taker.elector, &standing_by),
+            &told,
+            || {
+                reaches += 1;
+                Ok(())
+            },
+            || {
+                named += 1;
+                if named == 1 {
+                    return Err("the book is unavailable: db error: FATAL: the database \
+                                system is shutting down"
+                        .into());
+                }
+                Ok(())
+            },
+            |_| {
+                raises += 1;
+                Ok(9)
+            },
+        )
+    });
+    assert_eq!(epoch, Ok(Some(9)), "ended, or not seated");
+    assert_eq!((reaches, named, raises), (2, 2, 1));
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let after = taker.written();
+    assert_eq!(taker.api.holder(), "bor-a_1");
+    assert_eq!(after.0, before.0, "the Lease changed hands");
+    assert!(after.1 > before.1, "the Lease was not renewed: {after:?}");
+    holding.renewals.stop().await;
+}
+
+/// The CTO's ruling of 2026-12-24 (batch d, point 3; rule 1051): a leased
+/// member whose raise keeps failing says why in its report's `waiting`,
+/// which `status` shows -- the raise's own words, within one attempt --
+/// and no longer once a raise succeeds. Before, it cycled saying why only
+/// in its log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_raise_that_keeps_failing_is_said_in_the_report_until_one_succeeds() {
+    const WHY: &str = "the lake could not take over: the lake is unavailable: db error: ERROR: \
+                       cannot execute UPDATE in a read-only transaction";
+    let taker = a_taker().await;
+    let (_tell, told) = tokio::sync::watch::channel(false);
+    let seen = std::cell::RefCell::new(Vec::new());
+    let mut raises = 0;
+    let seated = taker.take_reaching(
+        Taker::lake("member-test-raise-said"),
+        &told,
+        || {},
+        || {
+            seen.borrow_mut().push(said().waiting());
+            Ok(())
+        },
+        Ok,
+        |_| {
+            raises += 1;
+            if raises < 3 {
+                Err(WHY.into())
+            } else {
+                Ok(7)
+            }
+        },
+    );
+    assert!(matches!(seated, Ok(Some((_, 7)))), "{seated:?}");
+    assert_eq!(seen.into_inner(), ["", WHY, WHY]);
+    assert_eq!(said().waiting(), "", "said still, once it serves");
+    taker.renewals.stop().await;
+}
+
+/// R4's wire (the take-over review, "R4's wire is untested"): the leased
+/// half of `Holding::epoch` tells its seat of each new Lease grant, so the
+/// seat a lost take read under the last grant is forgotten. Its record is
+/// never reached here: each attempt reaches nothing, the Lease is given
+/// back after one lease duration and taken again, and from that grant the
+/// read is kept no more. Red with the `granted_anew` call taken out: kept
+/// at every attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_leased_writers_new_grant_forgets_the_seat_its_lost_take_read() {
+    let taker = a_taker().await;
+    let (tell, told) = tokio::sync::watch::channel(false);
+    let seats = crate::record::Seats::through(
+        meridian_changes::seat::Seat {
+            store: "lake".into(),
+            writer_group: 1,
+            writer_groups: 2,
+        },
+        || Err("the connect to the record: refused".into()),
+        crate::floor::Look::waiting(),
+    );
+    seats.kept_a_read(meridian_changes::seat::Now {
+        holder: Some("bor-b_1".into()),
+        epoch: 4,
+        generation: 1,
+        writer_groups: Some(2),
+    });
+    let holding = Holding::started("lake", seats.clone(), "bor-a_1");
+    let standing_by = Taker::lake("member-test-r4-wire");
+    let watched = seats.clone();
+    tokio::spawn(async move {
+        // Until the read is forgotten, or for long enough that it never
+        // will be; then one more attempt, and a stop.
+        for _ in 0..200 {
+            if !watched.keeps_a_read() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        tell.send(true).unwrap();
+    });
+    let mut kept = Vec::new();
+    let epoch = tokio::task::block_in_place(|| {
+        holding.epoch_by_its_lease(
+            (&taker.elector, &standing_by),
+            &told,
+            || {
+                kept.push(seats.keeps_a_read());
+                Ok(())
+            },
+            || Ok(()),
+            |_| Ok(0),
+        )
+    });
+    assert_eq!(epoch, Ok(None), "told to stop, its record never reached");
+    assert_eq!(kept.first(), Some(&true), "{kept:?}");
+    assert_eq!(
+        kept.last(),
+        Some(&false),
+        "a new grant kept the seat its lost take read: {kept:?}"
+    );
 }
