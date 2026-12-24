@@ -31,7 +31,7 @@ fn once_at(point: &'static str, partition: &str, then: impl Fn(&str) + Send + Sy
 
 /// `mover`'s move of `partition` to `target`, its source let go and not
 /// switched: another takes the mover's seat once the let-go is committed.
-fn stopped(mover: &Mover, record: &str, partition: &str, target: u32) {
+pub(super) fn stopped(mover: &Mover, record: &str, partition: &str, target: u32) {
     let record = record.to_string();
     once_at("book.switch.committed", partition, move |_| {
         let open = || {

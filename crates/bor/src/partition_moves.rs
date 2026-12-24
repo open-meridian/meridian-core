@@ -39,6 +39,7 @@ use meridian_domain::v1::{
 };
 use prost::Message;
 
+use crate::postgres::whole;
 use crate::postgres::{Head, PostgresStore, Switched, Switching, Tip};
 use crate::store::{Result, Store, StoreError};
 
@@ -263,19 +264,26 @@ impl Mover {
 
     /// Why `partition` is not moved from `source`, which holds it short of
     /// the close on its `row`: closed there, the record would say no more
-    /// that anything is missing (M2 4.2 step 5; I7). None where it holds
-    /// that much, or no switch wrote a close.
+    /// that anything is missing (M2 4.2 step 5; I7); or is not known to
+    /// hold what that move copied. None where it holds it all, or no switch
+    /// wrote a close.
     fn short_of_close(
         &self,
         partition: &str,
         row: &Assigned,
         source: &PostgresStore,
     ) -> Result<Option<StoreError>> {
-        let holds = source.tip(partition)?.map_or(0, |tip| tip.head);
-        Ok(row
-            .closed_sequence
-            .filter(|closed| holds < *closed)
-            .map(|closed| self.not_moved_short(partition, closed, source, holds)))
+        let tip = source.tip(partition)?.unwrap_or_default();
+        if let Some(closed) = row.closed_sequence.filter(|closed| tip.head < *closed) {
+            return Ok(Some(
+                self.not_moved_short(partition, closed, source, tip.head),
+            ));
+        }
+        let whole = whole::known_whole(row.closed_sequence, tip.head, tip.whole);
+        Ok((!whole).then(|| StoreError::Precondition {
+            field: "partition",
+            words: whole::not_whole_words(partition, &source.named_here()),
+        }))
     }
 
     /// The refusal of a move of `partition` from `source`, which holds it
@@ -517,7 +525,7 @@ impl Mover {
         let at = if short {
             None
         } else if across {
-            to.begin_copy(partition, Some(&reading))?;
+            to.begin_finish(partition, &reading)?;
             let copied = to.tip(partition)?.map_or(0, |held| held.held);
             to.copy_partition_from(source, partition, copied)?;
             // Its head let go at the close as the copy's last commit left
@@ -525,7 +533,7 @@ impl Mover {
             // an earlier copy's, let go since, keeps its close.
             to.heads_held()?
                 .get(partition)
-                .filter(|held| held.let_go && !held.accounts_let_go && held.sequence == closing)
+                .filter(|held| held.let_go && held.whole && held.sequence == closing)
                 .map(|_| to.chain_of(partition, 0, &[], closing))
                 .transpose()?
                 .and_then(std::result::Result::ok)
@@ -544,6 +552,7 @@ impl Mover {
                     mover.seat.generation,
                     &reading,
                 )?;
+                source.mark_source(partition, &reading, true)?;
             }
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
@@ -584,6 +593,7 @@ impl Mover {
                 mover.seat.generation,
                 &reading,
             )?;
+            source.mark_source(partition, &reading, false)?;
         }
         let switch = Change::Switch {
             read: read.clone(),
@@ -679,6 +689,11 @@ impl Mover {
             ))
         })?;
         match named.tip(partition)? {
+            // Not known to hold what its last move copied: what an earlier
+            // stay left there at the same close, the copy lost.
+            Some(tip) if !whole::known_whole(row.closed_sequence, tip.head, tip.whole) => {
+                self.copy_again(partition, row, here, row.closed_sequence.unwrap_or(0))
+            }
             // A copy's head, let go at the row's close naming its group:
             // the target of a move the record switched whose open failed
             // (`Switched::LetGo`).
@@ -695,8 +710,8 @@ impl Mover {
 
     /// What `partition`, its `row` open, is owed where its `head` in the
     /// database the row names is not open under it (M2 4.2 step 5): copied
-    /// again where the head is behind its last move's close, or gone, or one
-    /// no writer was admitted under, or at it from an earlier stay, its
+    /// again where the head is behind its last move's close, or gone, or not
+    /// known to hold what that move copied, or at it from an earlier stay, its
     /// accounts let go there since;
     /// opened where it is let go, or open exactly at the close under an
     /// older token naming another group, its let-go alone lost. Nothing
@@ -715,7 +730,8 @@ impl Mover {
             Some(closed)
                 if head.sequence < closed
                     || (head.accounts_let_go && head.sequence == closed)
-                    || (!head.let_go && head.sequence == 0 && head.token.epoch == 0) =>
+                    || (!head.let_go
+                        && !whole::known_whole(Some(closed), head.sequence, head.whole)) =>
             {
                 self.copy_again(partition, row, here, closed)
             }
@@ -771,8 +787,7 @@ impl Mover {
             // head there places one.
             let left = head.let_go
                 || (head.token < row.token
-                    && (closed > 0
-                        || (head.token.epoch > 0 && !store.accounts_in(partition)?.is_empty())));
+                    && (closed > 0 || !store.accounts_in(partition)?.is_empty()));
             if d != here
                 && left
                 && (tip.head, tip.held) == (closed, closed)

@@ -142,4 +142,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "writer_group_identity",
         sql: include_str!("../migrations/0021_writer_group_identity.sql"),
     },
+    // Whether a head says its database holds the partition whole: what a
+    // head at its last move's close is opened by (M2 3.3, 4.2 step 5).
+    Migration {
+        version: 22,
+        name: "head_copy_whole",
+        sql: include_str!("../migrations/0022_head_copy_whole.sql"),
+    },
 ];
