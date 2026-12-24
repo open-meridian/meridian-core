@@ -1901,13 +1901,13 @@ pub async fn let_go_stepping_down<L: Leases>(
 }
 
 /// A writer's step-down for a task of its own ([`Holding::stepping_down`]).
-pub struct SteppingDown {
-    elector: Option<Arc<tokio::sync::Mutex<Elector<KubeLeases>>>>,
+pub struct SteppingDown<L: Leases = KubeLeases> {
+    elector: Option<Arc<tokio::sync::Mutex<Elector<L>>>>,
     component: &'static str,
     serving_on: ServingOn,
 }
 
-impl SteppingDown {
+impl<L: Leases> SteppingDown<L> {
     /// The lease given up where it still names this member (within
     /// [`STEP_DOWN_RELEASE`]), then [`step_down`]; where this is a fence,
     /// its serve-on waited out first ([`Self::before_stepping_down`]).

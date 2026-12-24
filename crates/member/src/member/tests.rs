@@ -10,6 +10,7 @@ pub(super) use ready::{count, follow_as};
 mod refused;
 mod standing;
 mod taking;
+mod waited;
 use taking::seated_holding_its_lease;
 
 /// A writer's log of one partition, `P0`, whose head the test moves.
@@ -4364,7 +4365,7 @@ async fn a_task_stepping_down_with_no_fence_ends_at_once_while_it_serves_on() {
         .await
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let stepping = SteppingDown {
+    let stepping = SteppingDown::<KubeLeases> {
         elector: None,
         component: "lake",
         serving_on: serving_on.clone(),
@@ -4379,7 +4380,7 @@ async fn a_task_stepping_down_with_no_fence_ends_at_once_while_it_serves_on() {
     // Its fence seen by another of its tasks: a fence's step-down.
     serving_on.fence("lake");
     assert!(refused.load(Ordering::SeqCst), "fenced, it never refused");
-    let stepping = SteppingDown {
+    let stepping = SteppingDown::<KubeLeases> {
         elector: None,
         component: "lake",
         serving_on,
