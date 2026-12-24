@@ -183,7 +183,8 @@ enum Probe {
 /// `meridian_app`, or a role that may not create in its schema, as first
 /// run's serving role may not. A role that may -- the record's owner, one
 /// login a deployment was given for both -- is used as it is, at once.
-/// No answer from the database is no answer about the login: for
+/// No answer from the database -- no session made, or its membership
+/// question cut before the answer -- is no answer about the login: for
 /// `meridian_app` its own is used, as before; for a role named otherwise it
 /// is tried again.
 fn own_login_answers(config: &postgres::Config, serving: &Serving, role: &str) -> bool {
@@ -263,7 +264,10 @@ fn probed(probe: &postgres::Config, role: &str) -> Probe {
             &[&role],
         ) {
             Ok(row) if row.get::<_, bool>(0) => Probe::Member,
-            _ => Probe::NotMember,
+            Ok(_) => Probe::NotMember,
+            // Let in, and the question cut before its answer, as by the
+            // database stopping: no answer about the login, never "no".
+            Err(_) => Probe::NoAnswer,
         },
         Err(failed) if refused(&failed) => Probe::Refused,
         Err(_) => Probe::NoAnswer,
@@ -744,5 +748,62 @@ mod tests {
             said.contains("CREATE ROLE meridian_dashboard LOGIN"),
             "{said}"
         );
+    }
+
+    /// A server that lets every session start, whatever its login, and
+    /// ends it at the first thing asked of it: what a database stopping
+    /// does to a session between its start and its first answer.
+    fn starts_and_answers_nothing() -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for accepted in listener.incoming() {
+                std::thread::spawn(move || {
+                    let mut stream = accepted.unwrap();
+                    let mut length = [0u8; 4];
+                    if stream.read_exact(&mut length).is_err() {
+                        return;
+                    }
+                    let mut rest =
+                        vec![0u8; (u32::from_be_bytes(length) as usize).saturating_sub(4)];
+                    if stream.read_exact(&mut rest).is_err() {
+                        return;
+                    }
+                    // AuthenticationOk, then ReadyForQuery, idle.
+                    if stream
+                        .write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I")
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // Asked its first thing, it ends the session.
+                    let mut asked = [0u8; 1];
+                    let _ = stream.read(&mut asked);
+                });
+            }
+        });
+        port
+    }
+
+    /// A component's own login let in and its membership question cut
+    /// before the answer -- the database stopping between the two -- is no
+    /// answer about the login. It read as "no member": a migrate's seed
+    /// kept that for the process, was made again as the serving role, which
+    /// holds no seat, and said the component's login was not made.
+    #[test]
+    fn a_membership_question_cut_before_its_answer_is_no_answer_about_the_login() {
+        let port = starts_and_answers_nothing();
+        let probe: postgres::Config =
+            format!("postgres://meridian_lake:m@127.0.0.1:{port}/m?sslmode=disable")
+                .parse()
+                .unwrap();
+        let found = match probed(&probe, SERVING_ROLE) {
+            Probe::Member => "a member",
+            Probe::NotMember => "no member",
+            Probe::Refused => "refused",
+            Probe::NoAnswer => "no answer",
+        };
+        assert_eq!(found, "no answer");
     }
 }

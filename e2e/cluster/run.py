@@ -936,8 +936,8 @@ def waiting_for_the_raise(s, what, release, namespace, seconds=300):
 
 
 def street_taken_over(s, what, release, namespace, ask, wrote, seconds=300):
-    """The street store, upgraded again over the published pod that went on
-    writing at the token `wrote` begins with: taken over by its upgraded pod
+    """The street store, upgraded again over the published release's pod,
+    which wrote at the token `wrote` begins with: taken over by its upgraded pod
     (rollout.not_taken_over), waited for within `seconds` and checked.
     Answers the epoch and the last sequence committed below it, or None."""
     left, now = ["not read"], None
@@ -949,7 +949,7 @@ def street_taken_over(s, what, release, namespace, ask, wrote, seconds=300):
                               errors="replace")
         now = rollout.street_take(ask(rollout.STREET_TAKE_SQL))
         left = rollout.not_taken_over(wrote[:2], now, [p["metadata"]["name"] for p in rollout.upgraded_pods(
-            rollout.SERVES_THROUGH, json.loads(done.stdout)["items"], IMAGE)])
+            "street", json.loads(done.stdout)["items"], IMAGE)])
         return not left
     try:
         wait_for("the street store's takeover", taken, seconds=seconds)
@@ -961,18 +961,17 @@ def street_taken_over(s, what, release, namespace, ask, wrote, seconds=300):
 
 
 def rolled_back_as_ruled(s, what, moved, release=None, namespace=None, seconds=600, across=False,
-                         waited=None):
+                         unraised=()):
     """After a rollback: every workload of the release rolled out
     (rolled_out), or, where the upgrade moved a ruled store's schema
     (`moved`, moved_by_the_upgrade), the state ruled until v33 item 2:
     everything rolled out but that store's workload, whose pod on the
     rolled-back release is refused -- restarted, exit 1, saying its schema is
     newer than its binary understands -- its other copies still the upgraded
-    release's and serving (rollout.refused_as_ruled). Waited for within the
+    release's and serving, or, for a workload in `unraised`, still waiting
+    for the raise (rollout.refused_as_ruled). Waited for within the
     limit `rolled_out` has, no longer; what the refused pod said is printed,
-    so the run's log keeps it. With `waited`, read before the rollback, the
-    street store's published pod may have served through it all
-    (rollout.refused_as_ruled).
+    so the run's log keeps it.
 
     `across` the bus's grammar change (rollout.py, BROKER_REFUSED): every
     other workload rolled out too, or each of its pods that is not ready
@@ -980,7 +979,7 @@ def rolled_back_as_ruled(s, what, moved, release=None, namespace=None, seconds=6
     it said; nothing is restarted."""
     state, left, said = rollout.rollback_settled(
         namespace or NAMESPACE, release or RELEASE, sorted(moved), IMAGE, seconds, across=across,
-        read=lambda *args, **asked: rollout.rollback_read(*args, waited=waited, **asked))
+        unraised=unraised)
     for pod, lines in sorted(said.items()):
         print("\n".join(f"    | {pod}: {line[:300]}" for line in lines.splitlines()[-12:]), flush=True)
     if state == "refused as ruled" and across:
@@ -992,10 +991,9 @@ def rolled_back_as_ruled(s, what, moved, release=None, namespace=None, seconds=6
     elif state == "refused as ruled":
         s.check(True, f"{what}: every workload of the release rolled out but the "
                 f"{', '.join(rollout.RULED_AHEAD[store] for store in sorted(moved))}'s, refused on a schema ahead "
-                f"of it with exit 1 and its upgraded copies, as its strategy keeps them, serving, and any that "
-                f"waits on one with none serving up and not ready"
-                + (", or the street's published pod, never stopped and still serving" if waited else "")
-                + ", as ruled until v33 item 2 "
+                f"of it with exit 1 and its upgraded copies, as its strategy keeps them, serving"
+                f"{' or still waiting for the raise' if unraised else ''}, and any that "
+                f"waits on one with none serving up and not ready, as ruled until v33 item 2 "
                 f"({'; '.join(left[:2])}; {'; '.join(rollout.refusal_said(said)[:2])})")
     else:
         s.check(state == "rolled out", f"{what}: every workload of the release rolled out"
@@ -3875,9 +3873,10 @@ volumeBindingMode: WaitForFirstConsumer
                     f"release refuses to start ({', '.join(waited)}) and no other"
                     f"{' but a Deployment whose pod the upgraded broker refused' if across else ''}, and did not "
                     f"call the rollback done: exit {back.returncode}")
+            # Those shown to wait for the raise before the rollback: a copy the
+            # rollback keeps of one still does, the conductor refused too.
             rolled_back_as_ruled(s, "host paths: rolled back", moved, release, namespace, seconds=0,
-                                 waited=(unraised["street"], rollout.migrated_at_ns(moved["street"][1]))
-                                 if unraised and "street" in moved else None, across=across)
+                                 unraised=[workload for workload, why in unraised.items() if not why], across=across)
         elif across:
             s.check(back.returncode == 0 or (back.returncode == 1
                                              and rollout.waited_only_for(back.stdout + back.stderr, every)),

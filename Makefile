@@ -291,6 +291,7 @@ PRE_PUSH_MAP := \
 	crates/analytics-engine/reference_cases/*=contract \
 	deploy/chart/*=chart \
 	tools/check_kubernetes_rights.py=chart \
+	tools/chart_no_surge.py=chart \
 	Dockerfile=image \
 	tools/notices/*=image \
 	tools/notices-check.sh=image \
@@ -3745,6 +3746,37 @@ chart-check:
 	@$(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check 2>/dev/null \
 		| awk '/^---/{d=0;c=0;next} /^kind: Deployment$$/{d=1} d&&$$0=="  name: check-meridian-runtime-bor"{c=1} c&&/^      maxSurge: 0$$/{f=1} END{exit !f}' \
 		|| { echo "chart-check FAILED: the book's Deployment surges, so two of it would write one partition's journal" >&2; exit 1; }
+	@# A seat holder with no Lease never surges (tools/chart_no_surge.py). A
+	@# writer holding no Lease takes its seat at every start, and one that sees
+	@# a later take exits: where its Deployment surged, an upgrade's new pod
+	@# took the seat, the old pod restarted and took it back, and the new pod
+	@# restarted in turn (CI run 51298530781: the instrument and street stores,
+	@# once each). So each of the five seat holders' writers,
+	@# each writer group's copy too, told no Lease is Recreate or maxSurge 0:
+	@# on both sets of values this target starts from, in each profile, with
+	@# each value that shapes a member's Deployment (a standby, writer groups,
+	@# readers, the key's source) and on the restricted check's renders. Red
+	@# with a surge planted in the defaults' render.
+	@$(PY) tools/chart_no_surge.py --self-test >/dev/null || { $(PY) tools/chart_no_surge.py --self-test; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	secret="--set key.existingSecret=k --set key.generate=false"; \
+	render() { made="$$($(HELM_TEMPLATE) check deploy/chart "$$@" 2>&1)" \
+		|| { echo "chart-check FAILED: the no-surge check's render ($$*) did not render: $$made" >&2; return 1; }; \
+		printf '%s\n---\n# chart-check: a render ends\n' "$$made"; }; \
+	plain="$$(render $$base)" || exit 1; \
+	all="$$(echo "$$plain" && render $(CHART_VALUES) && render $$base $$secret --set resilience.profile=ha \
+			--set lake.readers=1 --set bor.readers=1 --set instrument.readers=1 --set bor.writerGroups=2 --set lake.writerGroups=2 \
+		&& render $$base --set bor.writerGroups=2 --set lake.writerGroups=2 --set lake.readers=1 --set bor.readers=1 --set instrument.readers=1 \
+		&& render $$base $$secret --set street.standby=1 --set conductor.standby=1 \
+		&& render $$base $$secret --set bor.standby=1 --set lake.standby=1 --set instrument.standby=1 \
+		&& render $$base --set sidecars[0].instanceId=edge-1 --set sidecars[0].roles={custody} --set sidecars[0].plugin.image=x/edge:1 \
+		&& render $$base --set sidecars[0].instanceId=feed-1 --set sidecars[0].roles={data} --set sidecars[0].plugin.image=example/plugin:1 \
+			--set sidecars[0].shards=2 --set sidecars[0].standby=true --set pluginStorage.enabled=false \
+		&& render $$base --set backup.recipient=age1check --set backup.path=/b --set backup.walArchive.enabled=true \
+		&& render $$base --set backup.recipient=age1check --set backup.existingClaim=c --set backup.walArchive.enabled=true)" || exit 1; \
+	echo "$$all" | $(PY) tools/chart_no_surge.py --group-copy || { echo "chart-check FAILED: a seat holder with no Lease surges" >&2; exit 1; }; \
+	echo "$$plain" | sed 's/^      maxSurge: 0$$/      maxSurge: 1/' | $(PY) tools/chart_no_surge.py 2>/dev/null \
+		&& { echo "chart-check FAILED: the no-surge check passed the defaults' render with a surge planted, so it proves nothing" >&2; exit 1; }; true
 	@# The Ingress (spec/live-plugin-development, ruling 1): none unless asked
 	@# for; asked for, two names to the dashboard's one port, the plugins' a
 	@# wildcard below the host; TLS for both; the address offered to the

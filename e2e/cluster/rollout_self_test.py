@@ -775,55 +775,97 @@ def self_test():
           f"the broker's set excused by name, read across a dashboard migration ({whole}; {why})")
     holds(bool(told.get("dashboard-old-wpsmt")), True, "and the refused copy's log read")
     # Host paths, PR CI 50963125803: 0044 applied with no conductor to raise,
-    # so the street store's upgraded pod was never ready and its published one
-    # never stopped; rolled back, that pod is the Deployment's again. Admitted
-    # with every condition of 2026-12-21's ruling, and each failing by itself
-    # is a fault. The migration is the run's; its rows as migrations_sql says.
-    migrated = migrated_at_ns("15 rows, newest 15, last applied at 1797911080527725783")
-    holds(migrated == 1797911080527725783, True, "when the last migration was applied, from its rows")
-    holds(migrated_at_ns("0 rows, newest 0, last applied at 0") or migrated_at_ns(""), False, "no migration: no time")
-    before, after = "2026-12-22T03:43:02Z", "2026-12-22T03:44:41Z"
-    holds(stamp_s(before) * 1_000_000_000 < migrated < stamp_s(after) * 1_000_000_000, True, "the two times straddle it")
+    # so the street store's upgraded pod was never ready. Its published pod
+    # went on writing then, because its Deployment surged, and that state was
+    # admitted. A seat holder with no lease no longer surges (the chart's
+    # memberStrategy; tools/chart_no_surge.py; CI run 51298530781, where the
+    # surge restarted the instrument and street stores at every roll), so
+    # the admission is gone: nothing here can be told a store served through,
+    # and the street store is held as the book is, by its Deployment's own
+    # strategy.
+    import inspect
+    import rollout as module
+    holds([name for name in ("SERVES_THROUGH", "not_served_through") if hasattr(module, name)], False,
+          "no workload is named as serving through an upgrade whose new pod waits")
+    holds([call.__name__ for call in (refused_as_ruled, rollback_read) if "waited" in inspect.signature(call).parameters],
+          False, "no caller can admit a published pod that never stopped")
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "run.py")) as source:
+        holds(re.search(r"SERVES_THROUGH|waited=|never stopped and still serving", source.read()), False,
+              "and no arm of the run asks for it")
 
-    def published(made=before, started=before, ready=True, restarts=0, component="street"):
-        pod = copy(f"{component}-old-fb79t", theirs, ready, restarts=restarts, waiting=False, component=component)
-        pod["metadata"]["creationTimestamp"] = made
-        pod["status"]["containerStatuses"][0]["state"] = {"running": {"startedAt": started} if started else {}}
-        return pod
+    holds(stamp_s("2026-12-22T03:44:41Z") - stamp_s("2026-12-22T03:43:02Z") == 99 and stamp_s("1970-01-01T00:00:01Z") == 1,
+          True, "a time as the API says it, in seconds")
+
+    def published(ready=True, restarts=0, component="street"):
+        return copy(f"{component}-old-fb79t", theirs, ready, restarts=restarts, waiting=False, component=component)
     surge = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}}
-    street = labelled(deployment("street", 1, 1, 1, strategy=surge), "street")
     said_so = (f"INFO meridian_member: waiting for street's seat in the ownership record: the record names no raise "
                f"answering it yet: {WAITS_FOR_THE_RAISE}; the member told the floor (the conductor) raises for it")
     waiting_pod = copy("street-new-kt5xf", ours, False, waiting=False, component="street")
+    ahead = ("ERROR meridian_street: the street store's tables are at schema version 15, which is newer than this "
+             "binary understands (14).")
 
-    def through(want, what, workload="street", waited=((), migrated), **state):
-        back = {"moved": [workload], "deployments": [street], "statefulsets": [], "ours": ours, "said": {},
-                "pods": [published()], **state}
-        why = refused_as_ruled(**back, waited=waited)
+    def street(want, what, strategy=NO_SURGE, ready=0, **state):
+        back = {"moved": ["street"], "statefulsets": [], "ours": ours, "said": {"street-old-fb79t": ahead},
+                "deployments": [labelled(deployment("street", 1, 1, ready, strategy=strategy), "street")], **state}
+        why = refused_as_ruled(**back)
         if bool(why) == want:
-            failed.append(f"a store migrated beneath a pod that never stopped, {what}: {'as ruled' if want else 'a fault'} "
+            failed.append(f"the street store rolled back across its migration, {what}: {'as ruled' if want else 'a fault'} "
                           f"was wanted, it said {why or 'as ruled'}")
-    through(True, "every condition met")
-    through(False, "nothing read before the rollback", waited=None)
-    through(False, "the pod made since the migration, serving", pods=[published(made=after, started=after)])
-    through(False, "the pod's container started since the migration", pods=[published(started=after)])
-    through(False, "the pod made in the migration's own second", pods=[published(started="2026-12-22T03:44:40Z")])
-    through(False, "when the pod's container started not said", pods=[published(started=None)])
-    through(False, "when the store was migrated not read", waited=((), None))
-    through(False, "the pod restarted", pods=[published(restarts=1)])
-    through(False, "the pod not ready", pods=[published(ready=False)])
-    through(False, "the Deployment not rolled out on it",
-            deployments=[labelled(deployment("street", 1, 1, 0, strategy=surge), "street")])
-    through(False, "the upgraded pod ready before the rollback",
-            waited=(not_waiting("street", [copy("street-new-kt5xf", ours, True, waiting=False, component="street")], ours,
-                                {"street-new-kt5xf": said_so}), migrated))
-    through(False, "the upgraded pod unready for another reason",
-            waited=(not_waiting("street", [waiting_pod], ours, {"street-new-kt5xf": "no database answers"}), migrated))
-    through(False, "an upgraded pod left beside it", pods=[published(), waiting_pod])
-    for store, workload in (("book", "bor"), ("lake", "lake")):
-        through(False, f"the {store}'s, which its strategy stops first", moved=[store],
-                deployments=[labelled(deployment(workload, 1, 1, 1, strategy=NO_SURGE), workload)],
-                pods=[published(component=workload)])
+    refused_pod = copy("street-old-fb79t", theirs, False, restarts=2, exits=(1,), component="street")
+    street(True, "no surge: its one pod on the rolled-back release, refused, and none serving", pods=[refused_pod])
+    street(False, "no surge: a published pod serving on the schema ahead of it", ready=1, pods=[published()])
+    street(False, "no surge: an upgraded pod left beside the refused one", pods=[refused_pod, waiting_pod])
+    street(True, "a chart before this one, which surges: the upgraded copy kept and serving beside the refused pod",
+           strategy=surge, ready=1, pods=[refused_pod, copy("street-new-kt5xf", ours, True, waiting=False, component="street")])
+    street(False, "a chart before this one, which surges: a published pod alone, serving", strategy=surge, ready=1,
+           pods=[published()])
+    # PR CI 51326284684 (host paths): the published chart's street Deployment
+    # surges, so the rollback keeps the upgraded pod, and with the conductor
+    # refused too that pod still waits for the raise: unready before the
+    # rollback and after it. Held to that, and only where it was shown to
+    # wait before the rollback; each condition failing by itself is a fault.
+    still = {"strategy": surge, "unraised": ["street"], "pods": [refused_pod, waiting_pod],
+             "said": {"street-old-fb79t": ahead, "street-new-kt5xf": said_so}}
+    street(True, "surging, its upgraded pod kept, still waiting for the raise", **still)
+    street(False, "surging, its upgraded pod unready and not shown to wait before", **{**still, "unraised": []})
+    street(False, "surging, another workload shown to wait before", **{**still, "unraised": ["bor"]})
+    street(False, "surging, the kept pod not saying what it waits for", **{**still, "said": {"street-old-fb79t": ahead}})
+    street(False, "surging, the kept pod restarted", **{**still, "pods": [
+        refused_pod, copy("street-new-kt5xf", ours, False, restarts=1, waiting=False, component="street")]})
+    street(False, "surging, the kept pod serving with no conductor to raise", ready=1, **{**still, "pods": [
+        refused_pod, copy("street-new-kt5xf", ours, True, waiting=False, component="street")]})
+    street(False, "surging, the kept pod gone", **{**still, "pods": [refused_pod]})
+    street(False, "surging, a published pod serving beside the one that waits", ready=1,
+           **{**still, "pods": [published(), waiting_pod]})
+    street(False, "surging, the pod on the rolled-back release not refused for its schema",
+           **{**still, "said": {"street-new-kt5xf": said_so, "street-old-fb79t": "panicked"}})
+    # The same where the rollback also crosses the bus's grammar change: a
+    # moved store's kept copy is held as above, never by what the broker says.
+    street(True, "surging, its upgraded pod still waiting for the raise, across the grammar change", across=True, **still)
+    street(False, "surging, its upgraded pod not shown to wait before, across the grammar change", across=True,
+           **{**still, "unraised": []})
+    street(False, "surging, the kept pod not saying what it waits for, across the grammar change", across=True,
+           **{**still, "said": {"street-old-fb79t": f"{ahead}\n{BROKER_REFUSED}", "street-new-kt5xf": BROKER_REFUSED}})
+
+    def kept_waiting(args, **_):
+        kind = args[4] if args[3] == "get" else None
+        listed = {"deployments": [labelled(deployment("street", 1, 1, 0, strategy=surge), "street")], "statefulsets": [],
+                  "pods": [refused_pod, waiting_pod]}
+        return Answered(json.dumps({"items": listed[kind]}) if kind else
+                        f"started\n{said_so}\nanother line" if args[4] == "street-new-kt5xf" else ahead)
+    _, why, told = rollback_read("ns", "trial", ["street"], ours, unraised=["street"], run=kept_waiting)
+    holds(not why and told.get("street-new-kt5xf") == said_so, True,
+          f"the rollback's read takes the kept pod's words with the refused one's ({sorted(told)}; {why})")
+    _, why, told = rollback_read("ns", "trial", ["street"], ours, unraised=["street"], run=kept_waiting, across=True)
+    holds(not why and told.get("street-new-kt5xf") == said_so, True,
+          f"and across the grammar change the same ({sorted(told)}; {why})")
+    passed = []
+    rollback_settled("ns", "trial", ["street"], ours, 0, read=lambda *args: passed.append(args[5]) or ([], [], {}),
+                     unraised=["street"])
+    holds(passed == [["street"]], True, "the wait passes the workloads shown to wait to each read")
+    holds(none_serving(["street"], [labelled(deployment("street", 1, 1, 0, strategy=NO_SURGE), "street")]) == ["street"],
+          True, "and with no surge and one copy, a rollback across its migration leaves no street store serving")
     holds(not_waiting("street", [waiting_pod], ours, {"street-new-kt5xf": said_so}), False,
           "the upgraded pod unready and saying what it waits for")
     holds(not_waiting("street", [published()], ours, {}), True, "no upgraded pod")
