@@ -943,7 +943,9 @@ impl Store for Spread {
                     Ok(self.database(d).placement_held(account_id).is_none())
                 }
                 Some(_) => Ok(false),
-                None => self.own().placement_needed(account_id),
+                // Its own database's row read within a bound, and never
+                // placed first while it is unread (DL 2026-12-24).
+                None => self.own().placement_needed_unrecorded(account_id),
             };
         }
         if self.placed_now(account_id)?.is_some() {

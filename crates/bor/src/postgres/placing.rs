@@ -138,6 +138,57 @@ impl PostgresStore {
         }))
     }
 
+    /// [`Self::found`] for an act this member's view holds in another
+    /// group's partition, read before it is handed on (M2 4.5, "which
+    /// wins: the record's row"; 6.2; DL 2026-12-24, "an act that lands on a
+    /// member of a silent database's group"). The store asked is its own
+    /// group's home, which may be silent while the account's is not: so
+    /// the record is asked first, and where it names another group's
+    /// partition that group answers for it and no database is asked --
+    /// one read of this database fewer than [`Self::found`] makes. Where
+    /// the record names a partition of this group's, or holds no row, this
+    /// database's own row decides as in [`Self::found`], read as another
+    /// database's is ([`Self::account_row_asked`]): unread, the act is
+    /// refused, to be asked again. A record holding no row is never taken
+    /// for an account placed nowhere while that row is unread: the seed
+    /// reads the journals, so an account placed before it and never
+    /// written has a row here and none in the record. A key that is no
+    /// account's, one partition, or no record wired: [`Self::found`].
+    pub(super) fn found_to_hand_on(&self, account_id: &str) -> Result<Found> {
+        if !crate::store::is_account(account_id) || self.partitions < 2 {
+            return self.found(account_id);
+        }
+        match self.recorded_now(account_id)? {
+            None => self.found(account_id),
+            Some(Some(held)) if !self.groups.owns(&held.partition) => {
+                Ok(Found::Elsewhere(held.partition))
+            }
+            Some(_) => {
+                let here = self.account_row_asked(account_id)?;
+                self.found_beside(account_id, here)
+            }
+        }
+    }
+
+    /// [`Store::placement_needed`] for an account the record holds no row
+    /// of: whether this database holds none either, read as another
+    /// database's is ([`Self::account_row_asked`]). Unread, it is refused,
+    /// to be asked again, never placed first: an account placed before the
+    /// record's seed and never written has a row here and none in the
+    /// record (DL 2026-12-24, as [`Self::found_to_hand_on`]).
+    pub(crate) fn placement_needed_unrecorded(&self, account_id: &str) -> Result<bool> {
+        if self.partitions < 2 || self.placement_cached(account_id).is_some() {
+            return Ok(false);
+        }
+        match self.account_row_asked(account_id)? {
+            Some(partition) => {
+                self.place(account_id, &partition);
+                Ok(false)
+            }
+            None => Ok(true),
+        }
+    }
+
     /// The database `partition` is written in: the one the record's item
     /// row names (`named`, M2 2.3), else the one this member took it in
     /// with its seat, where its group owns it still by the view, else its
