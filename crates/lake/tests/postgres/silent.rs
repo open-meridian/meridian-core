@@ -962,18 +962,13 @@ fn a_write_routed_again_is_never_passed_over_while_its_database_is_silent() {
     assert_eq!(versions(&lake.urls[0], &dataset, "p1"), 0, "one history");
 }
 
-/// A dataset one group writes in two databases, a key of it restated after a
-/// merge: the aliases, read when the batch is split between its databases
-/// and again as its rows are routed, failing at the second read alone. The
-/// batch is refused, the stream's place not moved. Before, the place moved
-/// past the row.
-#[test]
-fn a_write_whose_range_is_unread_as_it_is_routed_is_never_passed_over() {
+/// A dataset writer group 0 writes in two databases -- its lower half in the
+/// second, not moved home yet, with key p1 of it -- its low subject replaced
+/// by a high one, which is answered, and the group's member.
+fn one_group_in_two_databases(tag: &str) -> (Across, String, Spread) {
     use meridian_lake::partition_moves::{Asked, Ended};
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let _on = runtime.enter();
-    let a = across("unread-routed", true);
-    let (_, high) = halves_of("unread-routed");
+    let a = across(tag, true);
+    let (_, high) = halves_of(tag);
     let lower = a.lower();
     let mover = a.mover();
     assert!(mover.begin(&lower));
@@ -1012,6 +1007,19 @@ fn a_write_whose_range_is_unread_as_it_is_routed_is_never_passed_over() {
     for store in &stores {
         store.read_owners().unwrap();
     }
+    (a, high, member)
+}
+
+/// A dataset one group writes in two databases, a key of it restated after a
+/// merge: the aliases, read when the batch is split between its databases
+/// and again as its rows are routed, failing at the second read alone. The
+/// batch is refused, the stream's place not moved. Before, the place moved
+/// past the row.
+#[test]
+fn a_write_whose_range_is_unread_as_it_is_routed_is_never_passed_over() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let (a, high, member) = one_group_in_two_databases("unread-routed");
     let (_served, mut writer) = streaming(member, &[&a.dataset]);
     // The aliases' second read from here fails, and no other.
     postgres::Client::connect(&a.urls[0], postgres::NoTls)
@@ -1047,4 +1055,111 @@ fn a_write_whose_range_is_unread_as_it_is_routed_is_never_passed_over() {
         (0, 2),
         "restated once, in its range"
     );
+}
+
+/// A key found in none of a dataset's ranges is asked of the databases
+/// holding its open ranges alone: one that holds none of them, silent,
+/// refuses no write (M2 6.2: only what a silent database holds is
+/// affected). Before, every database was asked, and any silent one refused
+/// each new key about a record that had replaced another.
+#[test]
+fn a_new_key_about_a_record_that_stays_is_written_beside_a_silent_database_holding_none_of_its_dataset(
+) {
+    use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    clocked();
+    let urls = databases(3);
+    let of_group = |group: u32| -> (Vec<Arc<PostgresStore>>, Spread) {
+        let groups = Groups::new(group, 3).unwrap();
+        let stores: Vec<_> = (0..3)
+            .map(|d| {
+                Arc::new(
+                    PostgresStore::connect(&a_second_each(&urls[d]), 3)
+                        .unwrap()
+                        .with_groups(groups)
+                        .with_databases(3)
+                        .in_database(d as u32),
+                )
+            })
+            .collect();
+        let member = Spread::new(stores.clone(), groups);
+        member.adopt().unwrap();
+        (stores, member)
+    };
+    let (zeros, zero) = of_group(0);
+    let (twos, two) = of_group(2);
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:three{n}")))
+        .find(|dataset| owner(dataset, 3) == 0)
+        .unwrap();
+    let (low, high) = halves_of("three");
+    zero.record(
+        &dataset,
+        vec![
+            trade(&dataset, "l0", &low, 10),
+            trade(&dataset, "h0", &high, 11),
+        ],
+        1_000,
+    )
+    .unwrap();
+    zero.split_partition(&dataset, "admin-1", "two halves", 1_100)
+        .unwrap();
+    for store in &zeros {
+        store.pin_owners().unwrap();
+    }
+    for store in zeros.iter().chain(&twos) {
+        store.read_owners().unwrap();
+    }
+    let upper = format!("{dataset}/8000-ffff");
+    let mover = Mover::new(
+        zeros.clone(),
+        zeros[0].groups(),
+        Settings::default(),
+        Arc::new(SystemClock),
+    );
+    assert!(mover.begin(&upper));
+    let ended = mover.run(&upper, 2, &Asked::default()).unwrap();
+    assert!(matches!(ended, Ended::Moved(_)), "{ended:?}");
+    zero.keep_alias(&high, &low, 2_500).unwrap();
+    for store in zeros.iter().chain(&twos) {
+        store.read_owners().unwrap();
+    }
+    let since = trade(&dataset, "h1", &high, 7_003);
+    two.record(&dataset, vec![since], 2_600).unwrap();
+    let groups = zeros[0].groups();
+    let (_bus, served) = ha_lake_and_bus(Arc::new(zero), groups, "coinbase-1", &dataset);
+    let mut writer =
+        meridian_lake::write_ahead::Writer::start(served, "LAKE_WRITE_AHEAD", 0).unwrap();
+    // The lower half known to be at home.
+    let known = a_callers_write(&dataset, "l1", &low, 1, 5_000);
+    writer.take(vec![known]).expect("every database answers");
+    let mut silence = unread(&urls[1], "lake_partition");
+    silence
+        .batch_execute("LOCK TABLE lake_latest, lake_row IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let new = a_callers_write(&dataset, "l2", &low, 2, 5_000);
+    let taken = writer.take(vec![new]).map(drop);
+    drop(silence);
+    assert!(
+        taken.is_ok(),
+        "refused for a database without it: {taken:?}"
+    );
+    assert_eq!(versions(&urls[0], &dataset, "l2"), 1);
+    // One first recorded in the high half since it moved, restated about the
+    // record that stays, is that half's group's: with that database silent,
+    // whose it is is not known.
+    let restated = a_callers_write(&dataset, "h1", &low, 3, 5_000);
+    let silence = unread(&urls[2], "lake_latest");
+    let taken = writer.take(vec![restated.clone()]).map(drop);
+    drop(silence);
+    assert!(
+        matches!(taken, Err(StoreError::Unavailable(_))),
+        "taken as a new key: {taken:?}"
+    );
+    writer.reread().unwrap();
+    writer
+        .take(vec![restated])
+        .expect("another group's to record");
+    assert_eq!(versions(&urls[0], &dataset, "h1"), 0, "begun again");
 }

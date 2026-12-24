@@ -98,6 +98,33 @@ impl Repaired {
 }
 
 impl Answered {
+    /// Whether the ranges of `dataset` the databases answered are the whole
+    /// of it, each open and written in one of them, once ([`Self::whole`]):
+    /// a move's pointer at its target is not, its rows' last place unread.
+    fn all_of(&self, dataset: &str) -> bool {
+        let mut open: Vec<(u32, u32)> = self
+            .0
+            .borrow()
+            .iter()
+            .filter(|row| row.written && row.served && !row.closed)
+            .map(|row| crate::range::parse(&row.partition))
+            .filter(|(of, ..)| *of == dataset)
+            .map(|(_, lo, hi)| (u32::from(lo), u32::from(hi)))
+            .collect();
+        open.sort_unstable();
+        let next = open.into_iter().fold(
+            0,
+            |next, (lo, hi)| {
+                if lo <= next {
+                    next.max(hi + 1)
+                } else {
+                    next
+                }
+            },
+        );
+        next > u32::from(crate::range::TOP) && self.whole().is_ok()
+    }
+
     /// Whether the databases read answered each range once: every range
     /// open in one of them was answered by exactly one, from a row at or
     /// past every move's pointer of it the others hold.
@@ -1485,21 +1512,60 @@ impl Store for Spread {
         dataset: &str,
         keys: &[(i16, String)],
     ) -> Result<BTreeMap<(i16, String), u16>> {
-        // A key's latest is in the database of its range: each asked for
-        // the keys not found yet.
+        // A key's latest is in the database of its range, so the databases
+        // of the dataset's open ranges are asked -- where this member's
+        // group writes its own, another's at its home -- and refuse where
+        // one does not answer. Another is asked only where the ranges those
+        // answered are not the whole dataset -- one not moved home yet, or a
+        // move gone by -- and refuses only while what the rest answered is
+        // not either: a database holding none of its ranges holds up nothing
+        // (M2 6.2).
+        let open = crate::range::leaves(&self.groups.ranges_of(dataset));
+        let first: std::collections::BTreeSet<u32> = open
+            .iter()
+            .map(|(range, owner)| {
+                if *owner == self.groups.mine() {
+                    self.of(&range.partition)
+                } else {
+                    meridian_changes::databases::of_group(*owner, self.count())
+                }
+            })
+            .collect();
+        let others = (0..self.count()).filter(|d| !first.contains(d));
         let mut found = BTreeMap::new();
-        for store in &self.stores {
+        let mut unread = None;
+        let answered = Answered::default();
+        for d in first.iter().copied().chain(others) {
+            if !first.contains(&d) && answered.all_of(dataset) {
+                return Ok(found);
+            }
             let left: Vec<(i16, String)> = keys
                 .iter()
                 .filter(|key| !found.contains_key(*key))
                 .cloned()
                 .collect();
             if left.is_empty() {
-                break;
+                return Ok(found);
             }
-            found.extend(store.anchors(dataset, &left)?);
+            // Its ranges after its keys: one it still holds then, it held
+            // when they were read.
+            let store = self.database(d);
+            let read = store
+                .anchors(dataset, &left)
+                .and_then(|anchors| Ok((anchors, store.standing_of(dataset, false)?)));
+            match read {
+                Ok((anchors, rows)) => {
+                    found.extend(anchors);
+                    answered.0.borrow_mut().extend(rows);
+                }
+                Err(failed) if first.contains(&d) => return Err(failed),
+                Err(failed) => unread = Some(failed),
+            }
         }
-        Ok(found)
+        match unread {
+            Some(failed) if found.len() < keys.len() && !answered.all_of(dataset) => Err(failed),
+            _ => Ok(found),
+        }
     }
 
     fn aliases(&self) -> Result<BTreeMap<String, String>> {
