@@ -87,6 +87,9 @@ COPY crates/ crates/
 # (decisions/020), and what the tests assert against: the one the deployment
 # actually runs, rather than a copy of it that drifts in silence.
 COPY deploy/ deploy/
+# The failover harness's read of the book, which the book's own test compiles
+# in (crates/bor/tests/postgres/kept.rs).
+COPY e2e/failover/kept_book.sql e2e/failover/
 
 # The gate's one compile of the workspace. Every debug binary and every test
 # binary the gates run is compiled here, once, and the stages and images that

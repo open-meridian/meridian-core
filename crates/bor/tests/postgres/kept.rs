@@ -8,15 +8,15 @@ use super::*;
 use meridian_bor::order_service::PROPOSE_ORDER;
 use std::collections::BTreeSet;
 
+/// The harness's own file, compiled in: the image CI runs these tests from
+/// holds no `e2e` but what its build is given (Dockerfile.rust's `base`),
+/// so a file it lacks fails the build and not a test.
+const KEPT_BOOK: &str = include_str!("../../../../e2e/failover/kept_book.sql");
+
 /// The harness's read of `table` in the database at `url`: the keys it
 /// counts held there (`home`), and how many it read in all.
 fn kept(url: &str, table: &str, key: &str) -> (BTreeSet<String>, usize) {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../e2e/failover/kept_book.sql"
-    );
-    let sql: String = std::fs::read_to_string(path)
-        .unwrap()
+    let sql: String = KEPT_BOOK
         .lines()
         .filter(|line| !line.starts_with("--"))
         .collect::<Vec<_>>()
