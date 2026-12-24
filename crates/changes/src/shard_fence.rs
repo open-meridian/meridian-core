@@ -533,6 +533,9 @@ pub fn seat(
     table: &'static str,
     numbered: &BTreeMap<(String, u32), Held>,
 ) -> Result<usize, postgres::Error> {
+    if numbered.is_empty() {
+        return Ok(0);
+    }
     durably(tx)?;
     let (mut instances, mut shards) = (Vec::new(), Vec::new());
     let (mut epochs, mut throughs, mut streams) = (Vec::new(), Vec::new(), Vec::new());

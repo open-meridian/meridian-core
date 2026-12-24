@@ -16953,7 +16953,7 @@ fn a_raise_past_its_time_begins_no_other_database_and_the_next_goes_on() {
         .unwrap();
     zero.record_shard_take(&taken).unwrap();
     let (locked, wait) = std::sync::mpsc::channel();
-    let holding: Vec<_> = [(1, 3_000), (2, 5_500)]
+    let holding: Vec<_> = [(1, 3_000), (2, 7_000)]
         .into_iter()
         .map(|(database, until)| {
             let (url, locked) = (urls[database].to_string(), locked.clone());
@@ -17005,6 +17005,11 @@ fn a_raise_whose_connection_is_refused_says_the_sqlstate_at_every_try() {
         .unwrap();
     let tries: Vec<_> = (0..3).map(|_| zero.reseat_shards()).collect();
     admin.batch_execute(&allowing(true)).unwrap();
+    // Allowed again, it is reached: tried within the pool's own pause.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    while zero.reseat_shards().is_err() {
+        assert!(std::time::Instant::now() < until, "never reached again");
+    }
     for failed in tries {
         let Err(StoreError::Unavailable(why)) = failed else {
             panic!("{failed:?}");

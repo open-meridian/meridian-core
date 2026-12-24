@@ -129,9 +129,10 @@ pub fn pool<M: r2d2::ManageConnection>(size: u32) -> r2d2::Builder<M> {
 }
 
 /// Why a pool's last attempt to connect failed, by the database's own
-/// words and SQLSTATE ([`serving::described`]): the pool itself keeps an
-/// error's first line, which for every refusal is "db error", and gives it
-/// to one waiter only. The pool's error handler, its log line kept.
+/// words and SQLSTATE ([`serving::described`]), until one is made: the pool
+/// itself keeps an error's first line, which for every refusal is "db
+/// error", and gives it to one waiter only. The pool's error handler, its
+/// log line kept, and its event handler.
 #[derive(Clone, Debug, Default)]
 pub struct NotConnected(std::sync::Arc<std::sync::Mutex<Option<String>>>);
 
@@ -143,13 +144,16 @@ impl r2d2::HandleError<postgres::Error> for NotConnected {
     }
 }
 
+impl r2d2::HandleEvent for NotConnected {
+    fn handle_acquire(&self, _made: r2d2::event::AcquireEvent) {
+        *self.0.lock().expect("not poisoned") = None;
+    }
+}
+
 impl NotConnected {
-    /// Why `pool` gave no connection, where it holds none; none where it
-    /// holds some, all in use, or none was refused.
-    pub fn why<M: r2d2::ManageConnection>(&self, pool: &r2d2::Pool<M>) -> Option<String> {
-        if pool.state().connections > 0 {
-            return None;
-        }
+    /// The words, where no connection was made since; none where the last
+    /// attempt made one.
+    pub fn why(&self) -> Option<String> {
         self.0.lock().expect("not poisoned").clone()
     }
 }

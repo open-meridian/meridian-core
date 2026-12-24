@@ -457,6 +457,7 @@ impl PostgresStore {
         let not_connected = meridian_changes::NotConnected::default();
         let pool = meridian_changes::pool(pool_size)
             .error_handler(Box::new(not_connected.clone()))
+            .event_handler(Box::new(not_connected.clone()))
             .connection_customizer(Box::new(meridian_changes::timeline::Watching(
                 std::sync::Arc::clone(&watch),
             )))
@@ -663,14 +664,14 @@ impl PostgresStore {
     }
 
     /// [`Self::conn`], waited for `within` at most where there is one, not
-    /// the pool's own 30 s. None given in time where the pool holds none
-    /// is refused by the database's own words and SQLSTATE.
+    /// the pool's own 30 s. None given in time, and the last attempt to
+    /// make one refused, it says the database's own words and SQLSTATE.
     fn conn_within(&self, within: Option<std::time::Duration>) -> Result<Connection> {
         let mut conn = match within {
             Some(within) => self.pool.get_timeout(within),
             None => self.pool.get(),
         }
-        .map_err(|failed| match self.not_connected.why(&self.pool) {
+        .map_err(|failed| match self.not_connected.why() {
             Some(why) => {
                 StoreError::Unavailable(format!("timed out waiting for connection: {why}"))
             }
