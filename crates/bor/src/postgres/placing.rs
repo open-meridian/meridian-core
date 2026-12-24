@@ -187,10 +187,12 @@ impl PostgresStore {
         }
         match self.recorded_now(account_id) {
             Ok(None) => self.found(account_id),
+            // INTERIM(v32): the record names a partition the book has closed and moved on from, the account opened elsewhere since -- after a rollback to a release from before the record, a move there and an upgrade again -- so once the member of the account's group has forgotten it, its acts are handed to the closed partition's group, which holds them, and refused until then; ended by the seed run again, which follows the journals (the second review of PR 257's hand-on, finding 1)
+            // INTERIM(v32): the record names a partition the book has closed and moved on from where the control database lost the move's switch, by a failover or by a restore to before it: the account's acts are refused as after a rollback, until then; ended by the reconcile of the record with the books at its new generation (the second review of PR 257's hand-on, finding 1)
             Ok(Some(Some(held))) if !self.groups.owns(&held.partition) => {
                 Ok(Found::Elsewhere(held.partition))
             }
-            // INTERIM(v32): this database's own row is asked where the record's item row places this group's partition in another database, so with this member's home silent and its view naming another group's partition, an act on its own group's item in a healthy database is refused for the outage, until rows PR 1b answers it as elsewhere and hands it to this group's database before any batch here (the review of PR 257's hand-on, finding 6)
+            // INTERIM(v32): this database's own row is asked where the record's item row places this group's partition in another database, so with this member's home silent and its view naming another group's partition, an act on its own group's item in a healthy database is refused for the outage, until rows PR 1b answers it as elsewhere and hands it to this group's database before any batch here; and where that own row is a stale one, left by let-gos that failed, naming another group's partition while the record places the account in this group's other database, the act is held as between its close and its switch for as long as the row stays, ended by the same answer (the review of PR 257's hand-on, finding 6; its second review, finding 4)
             Ok(Some(held)) => match self.account_row_asked(account_id)? {
                 Some(here) if held.is_some() && !self.groups.owns(&here) => {
                     Ok(Found::Switching(here))
@@ -211,12 +213,19 @@ impl PostgresStore {
     /// asks it of the database the record's first placement names, and of
     /// its own for an account the record holds no row of: one placed
     /// before the record's seed and never written has a row here and none
-    /// in the record (DL 2026-12-24, as [`Self::found_to_hand_on`]).
+    /// in the record (DL 2026-12-24, as [`Self::found_to_hand_on`]). With
+    /// one database there is no other to be silent, and the read waits for
+    /// the pool as every read of it does: a busy pool is no refusal.
     pub(crate) fn placement_needed_by_row(&self, account_id: &str) -> Result<bool> {
         if self.partitions < 2 || self.placement_cached(account_id).is_some() {
             return Ok(false);
         }
-        match self.account_row_asked(account_id)? {
+        let row = if self.other_databases().is_empty() {
+            self.account_row(account_id)?
+        } else {
+            self.account_row_asked(account_id)?
+        };
+        match row {
             Some(partition) => {
                 self.place(account_id, &partition);
                 Ok(false)

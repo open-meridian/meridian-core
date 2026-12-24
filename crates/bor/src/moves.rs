@@ -656,6 +656,7 @@ pub fn finish_opens(
                 &moved.from_partition,
                 moved.closing_sequence,
             );
+            // INTERIM(v32): every database is asked for the open, so while any is silent no close owed one is opened, not even one between two groups of a healthy database, and its account's acts are refused for the outage, until rows PR 1b asks only the databases of the close's two partitions (the second review of PR 257's hand-on, finding 2)
             let elsewhere = databases
                 .iter()
                 .any(|other| other.holds_entry(&moved.account_id, &key).unwrap_or(true));

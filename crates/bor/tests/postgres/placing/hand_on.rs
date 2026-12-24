@@ -179,3 +179,68 @@ async fn an_account_between_its_close_and_its_switch_is_not_sent_back_and_forth_
     }
     blocking(move || drop(h));
 }
+
+/// The second review of PR 257's hand-on, finding 5 (DL 2026-12-24): where
+/// the book has one database, a first placement's own row is read as every
+/// read of it is, waiting for the pool: its sessions all busy for two
+/// seconds, the account is placed once one is free. Before, it was refused
+/// after the second another database's read is bounded by, with no other
+/// database to be silent.
+#[test]
+fn a_first_placement_in_the_only_database_waits_for_a_busy_pool_and_is_placed() {
+    const SESSIONS: u32 = 2;
+    let record = record_of("bor_pool_busy", 2);
+    let (url, migrated) = isolated();
+    migrated.make_partitions(8).unwrap();
+    let groups = Groups::new(0, 2).unwrap();
+    let store = Arc::new(
+        PostgresStore::connect(&url, SESSIONS)
+            .unwrap()
+            .with_groups(groups)
+            .with_partitions(8),
+    );
+    store.pin_owners().unwrap();
+    store.places_through_record(opener(&record), unseated());
+    Store::adopt(store.as_ref()).unwrap();
+    let spread = meridian_bor::spread::Spread::new(vec![Arc::clone(&store)], groups);
+    let partition = group_zeros();
+    let account = account_for(&partition);
+    // Each session waits for the journal, which one outside the pool holds.
+    let mut holder = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let mut held = holder.transaction().unwrap();
+    held.batch_execute("LOCK TABLE book_entry IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..SESSIONS {
+            scope.spawn(|| Store::journal(store.as_ref(), "ACC-BUSY").unwrap());
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while held
+            .query_one(
+                "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 'book_entry'::regclass",
+                &[],
+            )
+            .unwrap()
+            .get::<_, i64>(0)
+            < i64::from(SESSIONS)
+        {
+            assert!(std::time::Instant::now() < deadline, "the pool is not busy");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let needed = scope.spawn(|| Store::placement_needed(&spread, &account));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        held.rollback().unwrap();
+        assert!(
+            needed.join().unwrap().expect("refused for a busy pool"),
+            "never placed"
+        );
+    });
+    assert_eq!(
+        Store::place_first(&spread, &account, &account).unwrap(),
+        partition
+    );
+    assert_eq!(
+        book_row(&url, &account).as_deref(),
+        Some(partition.as_str())
+    );
+}

@@ -962,6 +962,7 @@ impl Store for Spread {
         // Its item not served (E3): its database raised again, once, and
         // placed there if it answers; else refused by name, never waited on
         // -- an item a move holds too, its words naming it (M2 4.2 step 5).
+        // INTERIM(v32): the database of another group's partition this member has not settled is looked for by its head in every database, so a first placement in a healthy one waits the pool's 30 s for an unrelated silent one, until rows PR 1b takes the database the record names for the partition (M2 6.2; the second review of PR 257's hand-on, finding 3)
         let served = |partition: &str| -> Result<()> {
             let store = self.database(self.of(partition));
             if let Err(why) = store.serves(partition) {
