@@ -684,6 +684,40 @@ def self_test():
            strategy=surge, ready=1, pods=[refused_pod, copy("street-new-kt5xf", ours, True, waiting=False, component="street")])
     street(False, "a chart before this one, which surges: a published pod alone, serving", strategy=surge, ready=1,
            pods=[published()])
+    # PR CI 51326284684 (host paths): the published chart's street Deployment
+    # surges, so the rollback keeps the upgraded pod, and with the conductor
+    # refused too that pod still waits for the raise: unready before the
+    # rollback and after it. Held to that, and only where it was shown to
+    # wait before the rollback; each condition failing by itself is a fault.
+    still = {"strategy": surge, "unraised": ["street"], "pods": [refused_pod, waiting_pod],
+             "said": {"street-old-fb79t": ahead, "street-new-kt5xf": said_so}}
+    street(True, "surging, its upgraded pod kept, still waiting for the raise", **still)
+    street(False, "surging, its upgraded pod unready and not shown to wait before", **{**still, "unraised": []})
+    street(False, "surging, another workload shown to wait before", **{**still, "unraised": ["bor"]})
+    street(False, "surging, the kept pod not saying what it waits for", **{**still, "said": {"street-old-fb79t": ahead}})
+    street(False, "surging, the kept pod restarted", **{**still, "pods": [
+        refused_pod, copy("street-new-kt5xf", ours, False, restarts=1, waiting=False, component="street")]})
+    street(False, "surging, the kept pod serving with no conductor to raise", ready=1, **{**still, "pods": [
+        refused_pod, copy("street-new-kt5xf", ours, True, waiting=False, component="street")]})
+    street(False, "surging, the kept pod gone", **{**still, "pods": [refused_pod]})
+    street(False, "surging, a published pod serving beside the one that waits", ready=1,
+           **{**still, "pods": [published(), waiting_pod]})
+    street(False, "surging, the pod on the rolled-back release not refused for its schema",
+           **{**still, "said": {"street-new-kt5xf": said_so, "street-old-fb79t": "panicked"}})
+
+    def kept_waiting(args, **_):
+        kind = args[4] if args[3] == "get" else None
+        listed = {"deployments": [labelled(deployment("street", 1, 1, 0, strategy=surge), "street")], "statefulsets": [],
+                  "pods": [refused_pod, waiting_pod]}
+        return Answered(json.dumps({"items": listed[kind]}) if kind else
+                        f"started\n{said_so}\nanother line" if args[4] == "street-new-kt5xf" else ahead)
+    _, why, told = rollback_read("ns", "trial", ["street"], ours, unraised=["street"], run=kept_waiting)
+    holds(not why and told.get("street-new-kt5xf") == said_so, True,
+          f"the rollback's read takes the kept pod's words with the refused one's ({sorted(told)}; {why})")
+    passed = []
+    rollback_settled("ns", "trial", ["street"], ours, 0, read=lambda *args: passed.append(args[5]) or ([], [], {}),
+                     unraised=["street"])
+    holds(passed == [["street"]], True, "the wait passes the workloads shown to wait to each read")
     holds(none_serving(["street"], [labelled(deployment("street", 1, 1, 0, strategy=NO_SURGE), "street")]) == ["street"],
           True, "and with no surge and one copy, a rollback across its migration leaves no street store serving")
     holds(not_waiting("street", [waiting_pod], ours, {"street-new-kt5xf": said_so}), False,

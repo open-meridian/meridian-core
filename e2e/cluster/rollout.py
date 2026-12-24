@@ -248,6 +248,13 @@ def not_waiting(workload, pods, ours, said):
     return left
 
 
+def waits_said(namespace, name, run=subprocess.run):
+    """The last line in which the pod `name` says it waits for the raise."""
+    lines = run(["kubectl", "--namespace", namespace, "logs", name, "--all-containers", "--tail=-1"],
+                capture_output=True, text=True, errors="replace").stdout.splitlines()
+    return next((line for line in reversed(lines) if WAITS_FOR_THE_RAISE in line), "")
+
+
 def waiting_read(namespace, release, ours, run=subprocess.run):
     """Each of WAITING's workloads on the upgraded release as its cluster
     holds it now: `({workload: why it is not waiting for the raise}, {pod:
@@ -260,8 +267,7 @@ def waiting_read(namespace, release, ours, run=subprocess.run):
         raise RuntimeError(f"kubectl get pods: {listed.stderr.strip()[-200:]}")
     pods, said = json.loads(listed.stdout)["items"], {}
     for pod in (p for workload in WAITING for p in upgraded_pods(workload, pods, ours)):
-        lines = asked("logs", pod["metadata"]["name"], "--all-containers", "--tail=-1").stdout.splitlines()
-        said[pod["metadata"]["name"]] = next((line for line in reversed(lines) if WAITS_FOR_THE_RAISE in line), "")
+        said[pod["metadata"]["name"]] = waits_said(namespace, pod["metadata"]["name"], run)
     return {workload: not_waiting(workload, pods, ours, said) for workload in WAITING}, said
 
 
@@ -357,7 +363,7 @@ def not_taken_over(wrote, now, upgraded):
     return left
 
 
-def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=None):
+def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=None, unraised=()):
     """Why a release rolled back across the migrations of `moved` (stores,
     each in the ruled map, RULED_AHEAD unless `ruled`) is not in the state
     ruled for it; nothing when it is. From its Deployments, StatefulSets and
@@ -375,6 +381,11 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
       with exit 1 and saying SCHEMA_AHEAD. With a standby every copy serves;
       with none and two copies one serves; with one copy the store's
       component does not serve;
+    - or, for a workload in `unraised` alone (those whose upgraded pods were
+      shown waiting for the conductor's raise before the rollback,
+      not_waiting), the copies kept are those same waiting ones: with no
+      conductor to raise they are as they were, none ready, none restarted,
+      each saying WAITS_FOR_THE_RAISE. One ready is a fault: nothing raised;
     - a workload that waits on a moved store's component (WAITS_ON) that
       has no copy left serving: up but not ready, every pod Running and
       never restarted, none saying SCHEMA_AHEAD -- its own schema did not
@@ -420,7 +431,13 @@ def refused_as_ruled(moved, deployments, statefulsets, pods, ours, said, ruled=N
             left.append(f"{name}: {len(back)} of its pods on the rolled-back release and {len(kept)} on the "
                         f"upgraded one; {back_wanted} and {kept_wanted} wanted, as its strategy leaves them")
             continue
-        if status.get("readyReplicas", 0) != kept_wanted or not all(pod_ready(p) for p in kept):
+        if kept and workload in unraised:
+            left += not_waiting(workload, pods, ours, said)
+            left += [f"{p['metadata']['name']}: restarted {ended(p)[1]} times while it waits; never wanted"
+                     for p in kept if ended(p)[1]]
+            if status.get("readyReplicas", 0):
+                left.append(f"{name}: {status['readyReplicas']} ready; none wanted while it waits for the raise")
+        elif status.get("readyReplicas", 0) != kept_wanted or not all(pod_ready(p) for p in kept):
             left.append(f"{name}: {status.get('readyReplicas', 0)} ready; {kept_wanted} wanted, each copy still on "
                         f"the upgraded release and no other")
         for refused in back:
@@ -517,7 +534,7 @@ def excusing(statefulsets, excused):
     return [item for item in statefulsets if item["metadata"]["name"] not in excused]
 
 
-def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.run):
+def rollback_read(namespace, release, moved, ours, excused=(), unraised=(), run=subprocess.run):
     """A rolled-back release as its cluster holds it now: what of it has not
     rolled out (`unfinished`), why it is not refused as ruled across the
     migrations of `moved` (`refused_as_ruled`), and what each pod of a moved
@@ -525,7 +542,9 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
     ended and since. The StatefulSets named in `excused` are not read
     (`excusing`): the names given, never the moved stores' workloads (until
     2026-12-12 these replaced them, and the ha arm's broker set was waited
-    for across NATS's one-way step).
+    for across NATS's one-way step). `unraised` is refused_as_ruled's, and
+    each upgraded pod of a workload in it is read for its last line saying it
+    waits for the raise.
     RuntimeError where the cluster does not answer; `run` is how kubectl is
     run."""
     def asked(*args):
@@ -548,9 +567,11 @@ def rollback_read(namespace, release, moved, ours, excused=(), run=subprocess.ru
             said[name] = "".join(run(
                 ["kubectl", "--namespace", namespace, "logs", name, "--all-containers", "--tail=40", *which],
                 capture_output=True, text=True, errors="replace").stdout for which in (["--previous"], []))
+    for pod in (p for workload in unraised for p in upgraded_pods(workload, items["pods"], ours)):
+        said[pod["metadata"]["name"]] = waits_said(namespace, pod["metadata"]["name"], run)
     statefulsets = excusing(items["statefulsets"], excused)
     return (unfinished(items["deployments"], statefulsets),
-            refused_as_ruled(moved, items["deployments"], statefulsets, items["pods"], ours, said),
+            refused_as_ruled(moved, items["deployments"], statefulsets, items["pods"], ours, said, unraised=unraised),
             said)
 
 
@@ -917,11 +938,11 @@ def floor_asked(namespace, full, write=False, run=subprocess.run):
 
 
 def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rollback_read, sleep=time.sleep,
-                     excused=()):
+                     excused=(), unraised=()):
     """A rollback waited for, within `seconds`, until every workload of the
     release has rolled out or, across the migrations of `moved`, it is
     refused as ruled; read once where `seconds` is 0. The StatefulSets
-    named in `excused` are not waited for. Answers which ("rolled out",
+    named in `excused` are not waited for; `unraised` is refused_as_ruled's. Answers which ("rolled out",
     "refused as ruled", or "" for neither), what was left at the last look,
     and what the refused pods said."""
     left, said = ["not read"], {}
@@ -929,7 +950,7 @@ def rollback_settled(namespace, release, moved, ours, seconds, every=5, read=rol
         if look:
             sleep(every)
         try:
-            whole, ruled, said = read(namespace, release, moved, ours, excused)
+            whole, ruled, said = read(namespace, release, moved, ours, excused, unraised)
         except (RuntimeError, ValueError, KeyError) as failed:
             left = [str(failed)[:200]]
             continue
