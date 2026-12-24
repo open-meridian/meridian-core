@@ -291,8 +291,8 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
                 continue;
             }
         }
-        // The gate (M2 4.1.2; `asked.rs`): a standby whose ask the broker
-        // refused on its present connection, that has asked nothing on it
+        // The gate (M2 4.1.2; `asked.rs`): a standby whose ask or whose
+        // tail the broker refused on its present connection, that has asked nothing on it
         // yet, whose tail the broker does not hold there, or that has no
         // connection now, watches the Lease and takes nothing. One that names this member already, by a take whose
         // answer was lost, is released where the member is refused -- no

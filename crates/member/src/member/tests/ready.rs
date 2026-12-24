@@ -193,8 +193,9 @@ async fn a_standby_whose_tail_the_broker_does_not_hold_is_not_ready_and_takes_no
 /// F5, by connection: the tail held on one connection says nothing of the
 /// next. A standby ready on its connection, its connection made again at a
 /// server that takes its ask and has not settled its tail: not ready, and
-/// no free Lease taken, until the broker holds the tail there. Before, the
-/// tail was asked of the broker once, at the member's start.
+/// no free Lease taken, until the broker holds the tail there. Not settled
+/// is no refusal, and its connection is not made again for it. Before F5,
+/// the tail was asked of the broker once, at the member's start.
 #[tokio::test(start_paused = true)]
 async fn a_connection_made_again_holds_no_tail_until_the_broker_holds_it_there() {
     let (broker, bus) = a_broker("ready-tail-again");
@@ -209,15 +210,21 @@ async fn a_connection_made_again_holds_no_tail_until_the_broker_holds_it_there()
     tokio::time::sleep(3 * SECOND).await;
     assert_eq!(seen.not_taking(), None, "asked and held on its connection");
     assert!(ready());
-    // Made again, at a server that refuses its tail's subscription.
-    broker.made_again(1, false);
+    // Made again, at a server that has not settled its tail's subscription.
+    broker.unsettled.store(true, Ordering::SeqCst);
+    broker.made_again(0, false);
     let api = Unreliable::default();
     let looking = a_standby_looking(&api, "bor-b_1", &seen);
     tokio::time::sleep(8 * SECOND).await;
     assert_eq!(seen.not_taking(), Some(NotTaking::TailNotHeld));
     assert!(!ready(), "the tail was held on the connection before only");
     assert_eq!(holder(&api), None, "and no free Lease is taken on this one");
-    broker.subscriptions.store(0, Ordering::SeqCst);
+    assert_eq!(
+        broker.reconnects.load(Ordering::SeqCst),
+        0,
+        "not settled for a lease duration and more: no refusal, nothing moved"
+    );
+    broker.unsettled.store(false, Ordering::SeqCst);
     assert!(
         tokio::time::timeout(3 * SECOND, looking)
             .await
@@ -226,6 +233,72 @@ async fn a_connection_made_again_holds_no_tail_until_the_broker_holds_it_there()
         "it holds the lease"
     );
     following.abort();
+}
+
+/// The review of c2c7e322..b925dfdd, finding 2: a refused tail moves the
+/// connection, as a refused ask does. A standby at a server that takes its
+/// ask and refuses its tail's subscription, its Lease free, while another
+/// server would hold it: not ready, saying the tail is refused, it makes
+/// its connection again after one lease duration, and takes the Lease
+/// there within two looks. Before, a refusal read as "not held yet": it
+/// asked the same server each second for good, and the seat stayed free
+/// (the test here waited 8 s and then cleared the refusal by hand).
+#[tokio::test(start_paused = true)]
+async fn a_standby_whose_tail_is_refused_makes_its_connection_again_and_takes_the_free_lease() {
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (broker, bus) = a_broker("ready-tail-refused");
+    // Its server refuses its tail's subscription; the next holds it.
+    broker.subscriptions.store(1, Ordering::SeqCst);
+    broker.next.lock().unwrap().push_back((0, false));
+    let api = Unreliable::default();
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let standing = standing_by_on(&api, "bor-b_1", &bus, &seen, None);
+    let began = tokio::time::Instant::now();
+    tokio::time::sleep(5 * SECOND).await;
+    assert!(!ready(), "its tail refused: not ready");
+    assert_eq!(holder(&api), None, "and it takes no free Lease");
+    assert_eq!(
+        broker.reconnects.load(Ordering::SeqCst),
+        0,
+        "refused for under a lease duration: it stays"
+    );
+    // A look to count it refused from, the lease duration, a look to
+    // take it: asked for a second past that.
+    let took = tokio::time::timeout(LEASE - 5 * SECOND + 3 * SECOND, standing).await;
+    let after = began.elapsed();
+    println!(
+        "a refused tail to the take: {} ms, {} connection(s) made again",
+        after.as_millis(),
+        broker.reconnects.load(Ordering::SeqCst)
+    );
+    assert!(
+        matches!(took, Ok(Ok(true))),
+        "no Lease taken {after:?} on, past a lease duration and two looks: its look says {:?}, and it \
+         made its connection again {} time(s)",
+        seen.not_taking(),
+        broker.reconnects.load(Ordering::SeqCst)
+    );
+    assert!(
+        after <= LEASE + 2 * SECOND,
+        "taken {after:?} on: a look, a lease duration and a look were wanted"
+    );
+    assert_eq!(broker.reconnects.load(Ordering::SeqCst), 1, "moved once");
+    assert_eq!(holder(&api), Some("bor-b_1".into()));
+    assert_eq!(
+        logged.count(" WARN meridian_member::member::asked: a standby: not ready, the broker refused its change log's tail on this connection connection=1"),
+        1,
+        "a refused tail is said in its own words, a warning, once"
+    );
 }
 
 /// The review's F6, its words: a standby that leaves a free Lease to a

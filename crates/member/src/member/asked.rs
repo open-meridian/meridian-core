@@ -49,8 +49,10 @@
 //!
 //! **A refused standby makes its connection again** once a lease duration
 //! ([`Asked::move_if_refused`]), in its look's task, so never beside a
-//! take, until a server takes its ask: nothing else moves a member from a
-//! server that answers its heartbeats and refuses it.
+//! take, until a server takes its ask and holds its tail: nothing else
+//! moves a member from a server that answers its heartbeats and refuses
+//! it. A tail refused counts as an ask refused; one the broker has not
+//! settled yet does not.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -89,12 +91,14 @@ enum Ask {
 /// it was asked on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Tail {
-    /// Not asked yet, not held yet, or the connection was made again while
-    /// it was asked.
+    /// Not asked yet, not settled yet, or the connection was made again
+    /// while it was asked.
     #[default]
     NotYet,
     /// The broker holds its subscription.
     Held(u64),
+    /// A server refused its subscription.
+    Refused(u64),
 }
 
 /// Why a standby takes no free Lease at this look.
@@ -102,12 +106,13 @@ enum Tail {
 pub(crate) enum NotTaking {
     /// Nothing has been asked on the connection it has now.
     NotAskedYet,
-    /// The broker refused its ask on the connection it has now.
+    /// The broker refused its ask, or its change log's tail, on the
+    /// connection it has now.
     Refused,
     /// It has no connection to the broker now.
     NoConnection,
-    /// The broker does not hold its change log's tail on the connection it
-    /// has now, or has not said so yet.
+    /// The broker has not said it holds its change log's tail on the
+    /// connection it has now.
     TailNotHeld,
 }
 
@@ -127,6 +132,8 @@ pub(crate) const READY_DEFERRING: &str =
     "a standby: ready, leaving a free lease to a member at the record's writer-group count";
 pub(crate) const NOT_READY_REFUSED: &str =
     "a standby: not ready, the broker refused its ask on this connection";
+pub(crate) const NOT_READY_TAIL_REFUSED: &str =
+    "a standby: not ready, the broker refused its change log's tail on this connection";
 pub(crate) const NOT_READY_NOT_ASKED: &str =
     "a standby: not ready, nothing asked yet on this connection";
 pub(crate) const NOT_READY_NO_CONNECTION: &str =
@@ -207,7 +214,9 @@ impl Asked {
         self.judged().0
     }
 
-    /// [`Self::not_taking`], and what its log says of it.
+    /// [`Self::not_taking`], and what its log says of it. A tail refused
+    /// on this connection is a refusal as an ask's is, said in its own
+    /// words (DL 2026-12-23, "a task of its own", 3).
     fn judged(&self) -> (Option<NotTaking>, &'static str) {
         let now = self.refusals();
         if now.lost {
@@ -217,6 +226,8 @@ impl Asked {
         let on = now.connection;
         if said.ask == Ask::Refused(on) {
             (Some(NotTaking::Refused), NOT_READY_REFUSED)
+        } else if said.tail == Tail::Refused(on) {
+            (Some(NotTaking::Refused), NOT_READY_TAIL_REFUSED)
         } else if said.ask != Ask::Taken(on) {
             (Some(NotTaking::NotAskedYet), NOT_READY_NOT_ASKED)
         } else if said.tail != Tail::Held(on) {
@@ -231,9 +242,20 @@ impl Asked {
     /// connection where it was one throughout, and on none otherwise.
     /// Whether it was.
     pub(crate) fn tail_held(&self, before: Refusals, after: Refusals) -> bool {
+        self.tail_said(before, after, Tail::Held(after.connection))
+    }
+
+    /// A server refused the tail's subscription, read as
+    /// [`Self::tail_held`] is: the client does not send it again on this
+    /// connection (the bus's `nats/refused.rs`).
+    pub(crate) fn tail_refused(&self, before: Refusals, after: Refusals) -> bool {
+        self.tail_said(before, after, Tail::Refused(after.connection))
+    }
+
+    fn tail_said(&self, before: Refusals, after: Refusals, tail: Tail) -> bool {
         let one = before.connection == after.connection && !before.lost && !after.lost;
         if one {
-            self.said().tail = Tail::Held(after.connection);
+            self.said().tail = tail;
         }
         one
     }
@@ -252,11 +274,11 @@ impl Asked {
         !now.lost && self.said().tail == Tail::Held(now.connection)
     }
 
-    /// A standby's look, made `at`: refused on the connection it has for
-    /// `duration`, a lease's, it makes its connection again, for a server
-    /// that takes its ask (M2 4.1.2) -- once a lease duration, the count
-    /// beginning again with each. In its look's task, so never beside a
-    /// take.
+    /// A standby's look, made `at`: refused its ask or its tail on the
+    /// connection it has for `duration`, a lease's, it makes its
+    /// connection again, for a server that takes them (M2 4.1.2) -- once a
+    /// lease duration, the count beginning again with each. In its look's
+    /// task, so never beside a take.
     pub(crate) async fn move_if_refused(&self, component: &str, at: Instant, duration: Duration) {
         let refused = self.not_taking() == Some(NotTaking::Refused);
         let on = self.refusals().connection;
@@ -332,7 +354,7 @@ impl Asked {
         said.ready = why == READY || why == READY_DEFERRING;
         if said.logged != Some((why, connection)) {
             said.logged = Some((why, connection));
-            if why == NOT_READY_REFUSED {
+            if why == NOT_READY_REFUSED || why == NOT_READY_TAIL_REFUSED {
                 tracing::warn!(connection, "{why}");
             } else {
                 tracing::info!(connection, "{why}");
@@ -436,12 +458,16 @@ pub(crate) async fn verdict(bus: Arc<Bus>, domain: &'static str, seen: Arc<Asked
             (before, held) = done(&mut asking_for_the_tail) => {
                 asking_for_the_tail = None;
                 let after = seen.refusals();
-                #[allow(clippy::single_match)]
                 match held {
                     Ok(()) => {
                         seen.tail_held(before, after);
                     }
-                    // Not held: asked again at the next turn.
+                    // Not settled: asked again at the next turn, and no
+                    // refusal (`Asked::refused_past` reads it alike).
+                    Err(meridian_bus::BusError::Unsettled { .. }) => {}
+                    Err(_) if bus.refused(&tail).subscriptions > 0 => {
+                        seen.tail_refused(before, after);
+                    }
                     Err(_) => {}
                 }
             }
