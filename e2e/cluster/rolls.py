@@ -10,9 +10,9 @@ leased component's roll across a grammar change"):
 
 - an upgrade restarts no container, and no standby of this checkout's
   release turns not ready while a pod of the published one holds its Lease
-  (`restarts_as_ruled`, `unready_beside_a_published_holder`) unless the
-  broker refused its ask: a standby is ready exactly when it could take
-  the seat, answered or not (the third round of 2026-12-23);
+  (`restarts_as_ruled`, `unready_beside_a_published_holder`) unless its
+  log says why it could not take the seat: a standby is ready exactly when
+  it could, answered or not (the third round of 2026-12-23);
 - a rollback across the bus's grammar change restarts nothing either, but
   one thing. The writer of this checkout's release that a store's
   Deployment kept is refused its subscriptions by the rolled-back broker,
@@ -57,12 +57,16 @@ REFUSED_BY_THE_BROKER = "the broker refuses this writer's subscriptions"
 # The containers a roll is held to restarting none of: the runtime's, of
 # either release (as e2e/cluster/run.py's upgrade holds them).
 RUNTIME = "meridian-runtime"
-# What a broker client says as its connection is lost (rollout.py,
-# DISCONNECTED), and what a pod's log holds once the broker has refused a
-# publish of its: the bus's own line (crates/bus/src/nats/refused.rs) or
-# the server's words, which the client logs.
-DISCONNECTED = "event: disconnected"
-PUBLISH_REFUSED = ("the broker refused a publish", "Permissions Violation for Publish")
+# What a standby's log says of its readiness, after its level and target,
+# and the reasons it gives for not being ready, each with its connection's
+# number after (crates/member/src/member/asked.rs). Said once each time the
+# reason or the connection changes; nothing is said before its first ask
+# returns, when it has never been ready.
+STANDBY = "a standby: "
+NOT_READY = ("the broker refused its ask on this connection",
+             "nothing asked yet on this connection",
+             "it has no connection to the broker now",
+             "the broker does not hold its change log's tail yet")
 
 
 def seen(pod):
@@ -197,16 +201,20 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=()):
     return faults, allowed
 
 
-def ask_refused(lines):
-    """Whether `lines`, a pod's log in order, say the broker refused a
-    publish of its on the connection it has now or the one before: what a
-    standby's ask of a writer it may not publish to leaves in its log. The
-    one before too: a refused standby makes its connection again once a
-    lease duration, and its pod turns not ready up to three probes after
-    the refusal, so the log read then may end just after a connection made
-    again, its next ask not yet refused."""
-    lost = [at for at, line in enumerate(lines) if DISCONNECTED in line]
-    return any(said in line for line in lines[(lost[-2] + 1 if len(lost) > 1 else 0):] for said in PUBLISH_REFUSED)
+def not_ready_for(lines):
+    """Why a standby is not ready, by its own word: the reason its log, in
+    order in `lines`, last gave, or nothing. A standby says why it is or is
+    not ready once each time that changes (STANDBY, NOT_READY; crates/
+    member/src/member/asked.rs), and its pod turns not ready up to three
+    probes after, so the log read then may say ready again already: the
+    reason is the last of its readiness's last two words. A reason said
+    before it was last ready twice over is another turn's."""
+    said = [line.split(STANDBY, 1)[1] for line in lines if STANDBY in line]
+    for word in reversed(said[-2:]):
+        for why in NOT_READY:
+            if word.startswith(f"not ready, {why}"):
+                return why
+    return None
 
 
 def unready_beside_a_published_holder(roll, leased, ours, full):
@@ -216,14 +224,16 @@ def unready_beside_a_published_holder(roll, leased, ours, full):
     2026-12-23, "third round"). So each time a pod of a leased store on
     this checkout's image (`ours`) turned not ready, its deletion not
     begun, while a pod of another release held the store's Lease, is a
-    fault unless the broker refused its ask (`ask_refused`, by its log read
-    as it turned): the published writer never answers it, and the standby
-    that was not ready beside one is what kept that writer for good (run
-    51472980591).
+    fault unless its log, read as it turned, says why it could not
+    (`not_ready_for`): the broker refused its ask, its server not rolled
+    yet; or its server rolled under it -- no connection now, nothing asked
+    yet on the one made, the tail not held there yet. The published writer
+    never answers it, and the standby that was not ready beside one is what
+    kept that writer for good (run 51472980591).
 
-    One the broker refused, its server not rolled yet, is named in
-    `refused`, and is a fault where it is still there and not ready at the
-    roll's last look, every server rolled."""
+    One that said why is named in `refused`, and is a fault where it is
+    still there and not ready at the roll's last look, every server
+    rolled."""
     faults, refused = [], []
     for event in roll["events"]:
         who, pod = event["who"], roll["pods"].get(event["who"], {})
@@ -236,12 +246,13 @@ def unready_beside_a_published_holder(roll, leased, ours, full):
         when = (f"{who} turned not ready +{round(event['at'] - roll['first']['at'])}s while {held}, of the "
                 f"published release, held the {pod['component']}'s Lease")
         now = roll["last"]["pods"].get(who)
-        if not ask_refused(event.get("said", [])):
-            faults.append(f"{when}, and its log does not say the broker refused its ask")
+        why = not_ready_for(event.get("said", []))
+        if not why:
+            faults.append(f"{when}, and its log does not say why it could not take the Lease")
         elif now and not now["going"] and not now["ready"]:
-            faults.append(f"{when}, the broker refusing its ask, and is still not ready at the roll's end")
+            faults.append(f"{when}, saying \"{why}\", and is still not ready at the roll's end")
         else:
-            refused.append(f"{when}, the broker refusing its ask: ready again once its server rolled")
+            refused.append(f"{when}, saying \"{why}\": ready again once its server rolled")
     return faults, refused
 
 
@@ -432,9 +443,9 @@ class Rolls:
             s.note(f"{what}: containers not the runtime's restarted, not judged here: {'; '.join(others)}")
         if upgrade:
             unready, refused = unready_beside_a_published_holder(roll, self.leased, self.ours, self.full)
-            s.check(not unready, f"{what}: no standby of the upgraded release whose ask the broker takes turned not "
-                    f"ready while a pod of the published one held its Lease, and one it refused was ready again "
-                    f"once its server rolled ({'; '.join(unready + refused) or 'none turned not ready'})")
+            s.check(not unready, f"{what}: no standby of the upgraded release turned not ready while a pod of the "
+                    f"published one held its Lease but said why it could not take it, and was ready again once "
+                    f"its server rolled ({'; '.join(unready + refused) or 'none turned not ready'})")
         if across:
             stepped = {line.split("/")[0] for line in allowed}
             for component, pod in sorted(self.kept.items()):

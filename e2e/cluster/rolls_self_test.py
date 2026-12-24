@@ -145,8 +145,12 @@ def an_upgrade_holds_each_standby_ready_beside_a_published_holder(holds):
             ([pod("instrument-new-1"), pod("instrument-new-2")], {"instrument": "instrument-new-1"}),
         ]
 
-    refusal = ('ERROR meridian_bus::nats::refused: the broker refused a publish: said once for this subject on '
-               'this connection, and counted each time subject="platform.reference.internal.read-changes.x.any"')
+    # What a standby's log says of its readiness, once each time it changes
+    # (crates/member/src/member/asked.rs), as tracing prints it.
+    def line(level, why, connection=1):
+        return f"2026-12-23T21:00:00Z {level} meridian_member::member::asked: a standby: {why} connection={connection}"
+    refusal = line(" WARN", "not ready, the broker refused its ask on this connection")
+    ready = line(" INFO", "ready, it could take the lease")
 
     def judged(looks, said=()):
         roll = watched(looks, last=[("instrument-new-1", list(said))])
@@ -163,13 +167,33 @@ def an_upgrade_holds_each_standby_ready_beside_a_published_holder(holds):
     unready, refused, _ = judged(upgraded(first_ready=False), said=[refusal])
     holds(not unready and len(refused) == 1, True,
           f"one whose ask the broker refused on its connection, ready again by the end, is no fault ({unready})")
-    lost = ["INFO async_nats: event: disconnected", "INFO async_nats: event: connected"]
-    unready, refused, _ = judged(upgraded(first_ready=False), said=[refusal, *lost])
+    # The other reasons a standby could not take the seat, each said by its
+    # own line: its server rolled under it (no connection; then nothing
+    # asked yet on the one made; then the tail not held yet).
+    for why in ("not ready, nothing asked yet on this connection",
+                "not ready, it has no connection to the broker now",
+                "not ready, the broker does not hold its change log's tail yet"):
+        unready, refused, _ = judged(upgraded(first_ready=False), said=[ready, line(" INFO", why, 2)])
+        holds(not unready and len(refused) == 1 and why.removeprefix("not ready, ") in refused[0], True,
+              f"one that said \"{why}\", ready again by the end, is no fault ({unready})")
+    # Read up to three probes late: it may have said ready again since.
+    unready, refused, _ = judged(upgraded(first_ready=False), said=[ready, refusal, ready])
     holds(not unready and len(refused) == 1, True,
-          f"nor one refused that has just made its connection again, its next ask not yet refused ({unready})")
-    unready, refused, _ = judged(upgraded(first_ready=False), said=[refusal, *lost, *lost])
+          f"nor one whose log says a reason and then ready again, read late ({unready})")
+    # A reason said before it was last ready and not since is not this
+    # turn's: ready, not ready for a reason, ready, ready -- and then not
+    # ready with nothing said.
+    unready, refused, _ = judged(upgraded(first_ready=False),
+                                 said=[refusal, ready, line(" INFO", "ready, it could take the lease", 2)])
     holds(len(unready) == 1 and not refused, True,
-          f"one refused two connections ago, its ask taken since, is held as any standby is ({unready})")
+          f"one whose last two words of its readiness are both ready has said no reason ({unready})")
+    # The bus's own line of a refused publish is no longer the reason: the
+    # member says its own.
+    publish = ('ERROR meridian_bus::nats::refused: the broker refused a publish: said once for this subject on '
+               'this connection, and counted each time subject="platform.reference.internal.read-changes.x.any"')
+    unready, refused, _ = judged(upgraded(first_ready=False), said=[publish])
+    holds(len(unready) == 1 and not refused, True,
+          f"a refused publish in its log, and no word of its readiness, is no reason ({unready})")
     unready, refused, _ = judged(upgraded(first_ready=False)[:3], said=[refusal])
     holds(len(unready) == 1 and "still not ready" in unready[0] and not refused, True,
           f"one refused and still not ready at the roll's end is a fault ({unready})")
