@@ -2,6 +2,8 @@
 //! switch never does with it: let go of a source, or point over a row,
 //! that says more was held (M2 4.2 step 5; I7).
 
+use meridian_changes::back_open::{Held, Owed, State};
+
 use super::*;
 
 /// The ownership record's switch of a move (M2 4.2 step 4), as the mover
@@ -14,6 +16,9 @@ pub struct Switching<'a> {
     pub named: Option<meridian_changes::token::Token>,
     /// The range's row in the record, and the mover's seat, as it read them.
     pub read: &'a meridian_changes::as_read::AsRead,
+    /// What the range is owed from its source in another database, where the
+    /// record has switched its move already: none for a move under way.
+    pub owed: Option<Owed>,
 }
 
 impl Switching<'_> {
@@ -24,6 +29,27 @@ impl Switching<'_> {
             .row()
             .closed_sequence
             .is_some_and(|closed| closing < closed)
+    }
+
+    /// Asked under the source's row's lock before anything is copied or let
+    /// go: where an open is owed from another database, `partition`'s row
+    /// in `store` is still the source it is owed from
+    /// ([`Owed::refused_from`]). A write that came since it was read keeps
+    /// it as it is.
+    pub(super) fn still_owed(
+        &self,
+        store: &PostgresStore,
+        tx: &mut postgres::Transaction<'_>,
+        partition: &str,
+        tip: &RangeTip,
+    ) -> Result<()> {
+        let Some(owed) = self.owed else {
+            return Ok(());
+        };
+        let token = reopen::token_of(tx, partition)?.unwrap_or_default();
+        let source = tip.held_in(&store.named_here(), token);
+        owed.refused_from(self.read.row(), &source)
+            .map_err(|why| StoreError::Unavailable(meridian_changes::not_served(partition, &why)))
     }
 
     /// Asked under the source's row's lock right before its let-go in `tx`:
@@ -44,6 +70,24 @@ impl Switching<'_> {
             return Ok(());
         }
         store.not_open_under(held.as_ref(), partition, Some(self.read.row().token))
+    }
+}
+
+impl RangeTip {
+    /// This row of `place`'s, held at `token`, as the one rule reads it.
+    pub(crate) fn held_in(&self, place: &str, token: meridian_changes::token::Token) -> Held {
+        Held {
+            place: place.to_string(),
+            state: match (self.closed, self.let_go) {
+                (true, _) => State::Ended,
+                // Its rows alone say how much of it is there.
+                (false, true) => State::LetGo { whole: true },
+                (false, false) => State::Open,
+            },
+            head: self.head,
+            rows: self.held,
+            token,
+        }
     }
 }
 

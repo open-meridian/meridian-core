@@ -119,13 +119,12 @@ const LINES: [Line; 12] = [
         },
         ends: [&[(1, 1)], &[(1, 1)]],
     },
-    // The same of an open owed. The seat changed, the next mover leaves the
-    // range open where it was and held, by name, in both: its copy whole
-    // now, that source reads as a mismatch the record does not settle.
+    // The same of an open owed. The seat changed, the next mover finishes the
+    // move: the copy whole now, and its source still open at the close.
     Line {
         stands: Stands::SourceOpen,
         after: &["lake.look.point"],
-        ends: [&[(0, 0)], &[(0, 0)]],
+        ends: [&[(0, 0)], &[(1, 1)]],
         ..owed(4)
     },
     Line {
@@ -210,11 +209,13 @@ impl Made {
                 (a, record, partition)
             }
             Stands::SourceOpen => {
-                let (a, record, partition, _) = between(short);
+                // Of the record's generation: no other is let go again.
+                let (a, record, partition, _) = moved_across_then(tag, short);
                 no_stream(&a);
                 session(&a.urls[0])
                     .execute(
-                        "UPDATE lake_partition SET writer_group = 0, state = 'open'
+                        "UPDATE lake_partition
+                            SET writer_group = 0, state = 'open', generation = 1
                           WHERE dataset = $1",
                         &[&partition],
                     )

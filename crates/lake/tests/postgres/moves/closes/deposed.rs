@@ -150,3 +150,41 @@ fn a_pointed_row_keeps_the_greater_token_held_there() {
         .unwrap();
     assert_eq!(range_row(&a.urls[1], &partition).1, 99);
 }
+
+/// A copy made again whose mover stopped before its source, back open, was
+/// let go. Before, held in both for good.
+#[test]
+fn a_copy_made_again_beside_a_source_still_open_is_finished_by_the_next_sweep() {
+    let (a, record, partition, closed) = moved_across_then("lake-fault-2", |url, of, whole| {
+        back_at(url, of, whole - 1, "let-go")
+    });
+    session(&a.urls[0])
+        .execute(
+            "UPDATE lake_partition SET writer_group = 0, state = 'open', generation = 1
+              WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap();
+    no_stream(&a);
+    points::arm(
+        "lake.look.let-go",
+        &partition,
+        Arc::new(|_: &str| Err("the mover stopped here".into())),
+    );
+    sweep(&a, &record);
+    points::disarm("lake.look.let-go", &partition);
+    let row = now(&record, &partition);
+    assert_eq!(row.moving_to, None, "the record's row is open");
+    assert_eq!(head_of(&a.urls[1], &partition), closed, "the copy whole");
+    sweep(&a, &record);
+    let ends = (
+        range_row(&a.urls[0], &partition).3,
+        range_row(&a.urls[1], &partition).3,
+    );
+    assert_eq!(
+        ends,
+        ("let-go".into(), "open".into()),
+        "{:?}",
+        a.zeros[1].item_served(&partition)
+    );
+}

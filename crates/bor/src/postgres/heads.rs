@@ -5,6 +5,7 @@
 //! order in this database is the group's row, the head, the record.
 
 use meridian_changes::as_read::AsRead;
+use meridian_changes::back_open::{Held as HeldIn, State};
 use meridian_changes::token::Token;
 
 use super::*;
@@ -18,6 +19,25 @@ pub(super) struct Held {
     pub writer_group: Option<u32>,
     /// It says this database holds the partition whole ([`whole`]).
     pub whole: bool,
+}
+
+impl Tip {
+    /// This head of `place`'s, held at `token`, as the one rule reads it. It
+    /// says it is whole by its mark and its own rows, its accounts not let
+    /// go since.
+    pub(crate) fn held_in(&self, place: &str, token: Token) -> HeldIn {
+        let whole = self.whole && self.head_digest == self.held_digest;
+        HeldIn {
+            place: place.to_string(),
+            state: match self.let_go {
+                true => State::LetGo { whole },
+                false => State::Open,
+            },
+            head: self.head,
+            rows: self.held,
+            token,
+        }
+    }
 }
 
 impl PostgresStore {
@@ -213,6 +233,23 @@ impl PostgresStore {
         if let Err(failed) = found {
             tracing::warn!(partition, %failed, "a partition's head was not read: it stays held");
         }
+    }
+
+    /// Under `partition`'s head's lock in `tx`: that head, as `tip` has it,
+    /// is still the source it is `owed` from
+    /// ([`Owed::refused_from`]).
+    pub(super) fn still_owed(
+        &self,
+        tx: &mut Transaction<'_>,
+        partition: &str,
+        owed: Owed,
+        read: &AsRead,
+        tip: &Tip,
+    ) -> Result<()> {
+        let token = lock_head(tx, partition)?.map(|held| held.token);
+        let source = tip.held_in(&self.named_here(), token.unwrap_or_default());
+        owed.refused_from(read.row(), &source)
+            .map_err(|why| StoreError::Unavailable(meridian_changes::not_served(partition, &why)))
     }
 
     /// `partition`'s head here let go in `tx` at `closing`, for a move or an

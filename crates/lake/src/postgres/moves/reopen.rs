@@ -119,15 +119,7 @@ impl PostgresStore {
         &self,
         partition: &str,
     ) -> Result<Option<meridian_changes::token::Token>> {
-        Ok(self
-            .conn()?
-            .query_opt(
-                "SELECT state, head, generation, epoch, writer_group FROM lake_partition
-                  WHERE dataset = $1",
-                &[&partition],
-            )
-            .map_err(unavailable)?
-            .map(|row| Head::of(&row, 0).token))
+        token_of(&mut *self.conn()?, partition)
     }
 
     /// How this database holds each range's row, read at once.
@@ -208,4 +200,19 @@ impl PostgresStore {
     pub fn database_number(&self) -> u32 {
         self.database
     }
+}
+
+/// [`PostgresStore::token_held`], as `client` reads it.
+pub(super) fn token_of(
+    client: &mut impl GenericClient,
+    partition: &str,
+) -> Result<Option<meridian_changes::token::Token>> {
+    Ok(client
+        .query_opt(
+            "SELECT state, head, generation, epoch, writer_group FROM lake_partition
+              WHERE dataset = $1",
+            &[&partition],
+        )
+        .map_err(unavailable)?
+        .map(|row| Head::of(&row, 0).token))
 }

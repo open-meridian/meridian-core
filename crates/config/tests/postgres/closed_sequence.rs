@@ -247,7 +247,11 @@ fn an_items_own_epoch_is_answered_apart_from_its_tokens() {
     );
     let listed = assignment::list(&mut record, "bor", Some(1)).unwrap();
     let held = listed.items.iter().find(|held| held.item == "P1");
-    assert_eq!(held.map(|held| &held.assigned), Some(&now), "the list's too");
+    assert_eq!(
+        held.map(|held| &held.assigned),
+        Some(&now),
+        "the list's too"
+    );
 }
 
 /// A record whose functions do not answer an item's own epoch yet, a store
@@ -258,23 +262,7 @@ fn a_record_before_the_items_own_epoch_answers_none() {
     let (url, _store, _mover) = movable("own_item_epoch_none", "bor");
     let mut record = client(&url);
     record
-        .batch_execute(
-            "ALTER FUNCTION ownership_item_now(text, text) RENAME TO item_now_46;
-             ALTER FUNCTION ownership_list_items(text, integer) RENAME TO list_items_46;
-             CREATE FUNCTION ownership_item_now(store text, item text, OUT writer_group integer,
-                 OUT database integer, OUT state text, OUT target_group integer,
-                 OUT target_database integer, OUT generation integer, OUT epoch bigint,
-                 OUT closed_sequence bigint) LANGUAGE sql AS $$
-                 SELECT writer_group, database, state, target_group, target_database, generation,
-                        epoch, closed_sequence FROM item_now_46($1, $2) $$;
-             CREATE FUNCTION ownership_list_items(s text, g integer)
-             RETURNS TABLE (watermark bigint, seat_epoch bigint, item text, writer_group integer,
-                 database integer, state text, target_group integer, target_database integer,
-                 generation integer, epoch bigint, closed_sequence bigint) LANGUAGE sql AS $$
-                 SELECT watermark, seat_epoch, item, writer_group, database, state, target_group,
-                        target_database, generation, epoch, closed_sequence
-                   FROM list_items_46($1, $2) $$;",
-        )
+        .batch_execute(meridian_changes::scratch::BEFORE_ITEM_EPOCH)
         .unwrap();
     let now = assignment::now(&mut record, &item("bor", "P1")).unwrap();
     let now = now.expect("the item");

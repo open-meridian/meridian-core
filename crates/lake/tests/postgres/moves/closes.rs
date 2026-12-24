@@ -10,6 +10,8 @@ use meridian_changes::moves::points;
 mod age_bound;
 #[path = "closes/as_read.rs"]
 mod as_read;
+#[path = "closes/back_open.rs"]
+mod back_open;
 #[path = "closes/begun.rs"]
 mod begun;
 #[path = "closes/deposed.rs"]
@@ -493,7 +495,8 @@ fn a_copy_is_made_again_from_a_source_whose_let_go_was_lost_too() {
     no_stream(&a);
     session(&a.urls[0])
         .execute(
-            "UPDATE lake_partition SET writer_group = 0, state = 'open' WHERE dataset = $1",
+            "UPDATE lake_partition SET writer_group = 0, state = 'open', generation = 1
+              WHERE dataset = $1",
             &[&partition],
         )
         .unwrap();

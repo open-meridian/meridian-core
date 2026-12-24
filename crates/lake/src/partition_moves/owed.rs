@@ -4,6 +4,7 @@
 //! names, the record asked again first, and what the other databases hold
 //! is read after that: never on rows read before.
 
+use meridian_changes::back_open::{self, Held};
 use meridian_changes::token::Token;
 
 use super::*;
@@ -18,6 +19,9 @@ enum Owed<'a> {
     Reopen,
     /// Its switch again, from this database's row, which names the group.
     Switch(&'a Arc<PostgresStore>, u32),
+    /// The same between databases, its row there open or this one short of
+    /// its close, asked of that row again under its own lock.
+    From(back_open::Owed, &'a Arc<PostgresStore>, u32),
     /// To be held unserved in each of these databases' stores, so named.
     Hold(String, Vec<&'a Arc<PostgresStore>>),
 }
@@ -34,7 +38,9 @@ impl Mover {
     /// naming the row's group whose own rows there reach that head (a move
     /// between databases, whose rows both name the target; never a stale
     /// pointer, which holds none of them). Any other row: left as it is.
-    /// Nothing opened where its row is open in another database (T22):
+    /// Its row open in another database, where a failover lost its let-go:
+    /// that move finished from it where it is shown to be its source still
+    /// ([`back_open::source_of`]), and nothing opened anywhere else (T22):
     /// the range held unserved there and here, named.
     ///
     /// Behind the sequence its last move closed at, or gone: a failover
@@ -69,7 +75,12 @@ impl Mover {
                 Ok(())
             }
             Owed::Hold(words, _) => Err(StoreError::Unavailable(words)),
-            Owed::Switch(source, from) => self.switch_owed(partition, &read, source, from, here),
+            Owed::Switch(source, from) => {
+                self.switch_owed(partition, &read, source, from, here, None)
+            }
+            Owed::From(owed, source, from) => {
+                self.switch_owed(partition, &read, source, from, here, Some(owed))
+            }
             // Asked once more under the lock its open is made in.
             Owed::Reopen => {
                 meridian_changes::moves::points::reached("lake.owed.listed", partition)
@@ -127,30 +138,17 @@ impl Mover {
                 .and_then(named_here)
                 .unwrap_or(Owed::Nothing));
         }
-        // Its row open in another database: a mismatch the record does not
-        // settle (M2 4.7 step 5, T22: a lost `moving` commit, the record
-        // taken back to the source while the target opened). Held unserved
-        // on both sides, naming the two databases, never guessed; a
-        // database not read opens nothing this time.
+        // A database not read opens nothing this time.
         let group = row.writer_group;
+        let rows = self.rows_held(partition)?;
+        if let Some(owed) = self.back_open(partition, row, here, &rows) {
+            return Ok(owed);
+        }
         let mut at_home = None;
-        for (other, (its, _)) in self.stores.iter().zip(self.rows_held(partition)?) {
+        for (other, (its, _)) in self.stores.iter().zip(rows) {
             let Some(its) = its.filter(|_| !Arc::ptr_eq(other, here)) else {
                 continue;
             };
-            if !its.let_go && !its.closed {
-                let words = meridian_changes::not_served(
-                    partition,
-                    &format!(
-                        "the record names {}, where its row is let go, and its row is open in \
-                         {}: unserved until it is reconciled",
-                        here.named_here(),
-                        other.named_here()
-                    ),
-                );
-                let here = self.stores.iter().filter(|store| Arc::ptr_eq(store, here));
-                return Ok(Owed::Hold(words, here.chain([other]).collect()));
-            }
             if at_home.is_none()
                 && its.let_go
                 && its.writer_group == Some(group)
@@ -171,13 +169,79 @@ impl Mover {
         Ok(source.unwrap_or(Owed::Reopen))
     }
 
+    /// What `partition` is owed where it is let go in `here`, the database
+    /// its open `row` names, and open in another of `rows`, each database's:
+    /// none where no other holds it open. Its last move's source, its let-go
+    /// lost: that move finished from it (M2 4.2 step 5). Any other: a
+    /// mismatch the record does not settle (4.7 step 5, T22: a lost `moving`
+    /// commit, the record taken back to the source while the target opened),
+    /// held unserved on every side, naming the databases and why, never
+    /// guessed.
+    fn back_open(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        here: &Arc<PostgresStore>,
+        rows: &[(Option<RangeTip>, Option<Token>)],
+    ) -> Option<Owed<'_>> {
+        let open: Vec<_> = (self.stores.iter().zip(rows))
+            .filter(|(store, (tip, _))| {
+                !Arc::ptr_eq(store, here)
+                    && tip.as_ref().is_some_and(|tip| !tip.let_go && !tip.closed)
+            })
+            .map(|(store, _)| store)
+            .collect();
+        if open.is_empty() {
+            return None;
+        }
+        let at = self
+            .stores
+            .iter()
+            .position(|store| Arc::ptr_eq(store, here))?;
+        let source = back_open::source_of(row, at, &self.as_held(rows));
+        Some(match source {
+            Ok(source) => {
+                let named = rows[source].0.as_ref().and_then(|tip| tip.writer_group);
+                Owed::From(
+                    back_open::Owed::Finish,
+                    &self.stores[source],
+                    named.unwrap_or(row.writer_group),
+                )
+            }
+            Err(why) => {
+                let places: Vec<_> = open.iter().map(|store| store.named_here()).collect();
+                let words = meridian_changes::not_served(
+                    partition,
+                    &format!(
+                        "the record names {}, where its row is let go, and its row is open in \
+                         {}: unserved until it is reconciled ({why})",
+                        here.named_here(),
+                        places.join(" and ")
+                    ),
+                );
+                Owed::Hold(words, [&self.stores[at]].into_iter().chain(open).collect())
+            }
+        })
+    }
+
+    /// Each database's row of a range, as the one rule reads it.
+    fn as_held(&self, rows: &[(Option<RangeTip>, Option<Token>)]) -> Vec<Option<Held>> {
+        (self.stores.iter().zip(rows))
+            .map(|(store, (tip, token))| {
+                let tip = tip.as_ref()?;
+                Some(tip.held_in(&store.named_here(), token.unwrap_or_default()))
+            })
+            .collect()
+    }
+
     /// The copy of `partition` again, owed from the one database other than
     /// `here` that holds it whole at `closed`, its last move's close, and
     /// the group its row there names: its row let go there, or back open
-    /// there under a token below the `row`'s, its let-go lost too. None
-    /// such, or more than one: the range held unserved, named with each
-    /// database read (M2 4.2 step 5; 10.16). A database not read answers
-    /// none this time.
+    /// there under a token below the `row`'s of its generation, its let-go
+    /// lost too. None such, or more than one, or a database that holds it
+    /// past that close: the range held unserved, named with each database
+    /// read (M2 4.2 step 5; 10.16). A database not read answers none this
+    /// time.
     fn whole_at(
         &self,
         partition: &str,
@@ -187,21 +251,21 @@ impl Mover {
     ) -> Result<Owed<'_>> {
         let mut whole = Vec::new();
         let mut read = Vec::new();
-        for (store, (tip, held)) in self.stores.iter().zip(self.rows_held(partition)?) {
+        let rows = self.rows_held(partition)?;
+        let why = None;
+        for (store, (tip, held)) in self.stores.iter().zip(rows) {
             let tip = tip.unwrap_or_default();
             read.push((store.named_here(), tip.head));
             // No row, no copy: absent, it reads the same as a close at 0.
-            // A row brought back open is one at any token below the record's,
-            // fenced at epoch 0 too.
             let left = tip.let_go || held.is_some_and(|held| held < row.token);
             if !Arc::ptr_eq(store, here) && left && (tip.head, tip.held) == (closed, closed) {
                 whole.push((store, tip.writer_group.unwrap_or(row.writer_group)));
             }
         }
-        if let [(source, from)] = whole[..] {
-            return Ok(Owed::Switch(source, from));
+        if let ([(source, from)], None) = (&whole[..], &why) {
+            return Ok(Owed::From(back_open::Owed::CopyAgain, source, *from));
         }
-        let words = assignment::close_held_by(partition, closed, whole.len(), &read);
+        let words = assignment::close_held_by(partition, closed, whole.len(), &read, why);
         let here = self.stores.iter().filter(|store| Arc::ptr_eq(store, here));
         Ok(Owed::Hold(words, here.collect()))
     }
@@ -234,6 +298,7 @@ impl Mover {
         source: &Arc<PostgresStore>,
         from: u32,
         here: &Arc<PostgresStore>,
+        owed: Option<back_open::Owed>,
     ) -> Result<()> {
         let row = read.row();
         let group = row.writer_group;
@@ -276,6 +341,7 @@ impl Mover {
                 switch: &switch,
                 named: None,
                 read,
+                owed,
             }),
         )? {
             Ended::Moved(_) => {
@@ -286,10 +352,20 @@ impl Mover {
                 );
                 Ok(())
             }
-            Ended::Aborted(..) => Err(StoreError::Unavailable(format!(
-                "{partition}'s target, let go after the record's switch, does not hold it at its \
-                 source's close: not opened"
-            ))),
+            Ended::Aborted(aborted, _) => {
+                let words = format!(
+                    "{partition}'s target, let go after the record's switch, does not hold it at \
+                     its source's close: not opened"
+                );
+                // Neither side is served from what differs.
+                if owed == Some(back_open::Owed::Finish)
+                    && aborted.cause == MoveAbortCause::Digest as i32
+                {
+                    source.hold_one(partition, words.clone());
+                    here.hold_one(partition, words.clone());
+                }
+                Err(StoreError::Unavailable(words))
+            }
         }
     }
 }

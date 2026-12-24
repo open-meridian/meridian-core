@@ -280,3 +280,33 @@ fn a_copy_made_again_whose_open_was_refused_is_served_by_the_next_sweep() {
         super::super::super::seats::act_once(stores[0].as_ref(), &moved.account).expect("written");
     }
 }
+
+/// A copy made again whose mover stopped before its source, back open, was
+/// let go. Before, held in both for good.
+#[test]
+fn a_copy_made_again_beside_a_source_still_open_is_finished_by_the_next_sweep() {
+    let moved = moved_across("bor_fault_2", 2);
+    moved.accounts_lost();
+    losing(&moved.urls[0])
+        .execute(
+            "UPDATE book_partition_head SET writer_group = 0, state = 'open', generation = 1
+              WHERE partition = $1",
+            &[&moved.partition],
+        )
+        .unwrap();
+    points::arm(
+        "book.look.let-go",
+        &moved.partition,
+        Arc::new(|_: &str| Err("the mover stopped here".into())),
+    );
+    moved.sweep("bor-0-stopped");
+    points::disarm("book.look.let-go", &moved.partition);
+    let row = now(&moved.record, &moved.partition);
+    assert_eq!(row.moving_to, None, "the record's row is open");
+    assert!(moved.accounts(1).contains(&moved.account), "the copy whole");
+    let said = super::looks::said_by(|| {
+        moved.sweep("bor-0-next");
+        String::new()
+    });
+    assert_eq!(head(&moved.urls[0], &moved.partition).3, "let-go", "{said}");
+}

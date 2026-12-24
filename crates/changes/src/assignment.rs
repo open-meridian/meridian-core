@@ -171,14 +171,21 @@ pub fn not_moved_short(
 /// last move closed at `closed`, and it is not copied again: `whole` other
 /// databases hold it there, not one. Each database read is named with the
 /// sequence it holds the item through (M2 4.2 step 5; 10.16).
-pub fn close_held_by(item: &str, closed: u64, whole: usize, read: &[(String, u64)]) -> String {
+pub fn close_held_by(
+    item: &str,
+    closed: u64,
+    whole: usize,
+    read: &[(String, u64)],
+    kept: Option<String>,
+) -> String {
     let read: Vec<String> = read
         .iter()
         .map(|(place, holds)| format!("{place} holds it through {holds}"))
         .collect();
-    let why = match whole {
-        0 => "no database holds the close".to_string(),
-        several => format!(
+    let why = match (kept, whole) {
+        (Some(kept), _) => kept,
+        (None, 0) => "no database holds the close".to_string(),
+        (None, several) => format!(
             "{several} other databases hold the close, and which is its source is \
                             not known"
         ),

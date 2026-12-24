@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
+use meridian_changes::back_open;
 use meridian_changes::groups::Groups;
 use meridian_domain::v1::{
     IntegrityFinding, MoveAbortCause, MoveBookPartitionReply, MoveBookPartitionRequest,
@@ -1042,7 +1043,11 @@ impl Mover {
         let switching = switch
             .as_ref()
             .zip(reading.as_ref())
-            .map(|(switch, read)| Switching { switch, read });
+            .map(|(switch, read)| Switching {
+                switch,
+                read,
+                owed: None,
+            });
         let ended = self.warm_and_switch(
             partition,
             target,
@@ -1096,9 +1101,17 @@ impl Mover {
                 finding,
             )
         };
+        // A finish's target is whole already: its mark and its accounts are
+        // kept, whatever stops the finish.
+        let finish = read.filter(|_| {
+            switching.is_some_and(|switching| switching.owed == Some(back_open::Owed::Finish))
+        });
         // Warm: across databases, the partition copied, then its change log.
         let mut copied = if across {
-            to.begin_copy(partition, read)?;
+            match finish {
+                Some(read) => to.begin_finish(partition, read)?,
+                None => to.begin_copy(partition, read)?,
+            }
             to.copy_partition_from(source, partition, 0)?
         } else {
             0
@@ -1174,13 +1187,19 @@ impl Mover {
                 // Its source let go: not aborted, but finished or undone
                 // later, and the copy's accounts are what a finish opens
                 // (M2 4.2, Crashes).
-                if across && matches!(source.tip(partition), Ok(Some(tip)) if !tip.let_go) {
+                if across
+                    && finish.is_none()
+                    && matches!(source.tip(partition), Ok(Some(tip)) if !tip.let_go)
+                {
                     self.let_go_aborted(source, to, partition, closed, read);
                 }
                 return Err(failed);
             }
         };
-        if across && !matches!(switched, Switched::Moved { .. } | Switched::LetGo { .. }) {
+        if across
+            && finish.is_none()
+            && !matches!(switched, Switched::Moved { .. } | Switched::LetGo { .. })
+        {
             self.let_go_aborted(source, to, partition, closed, read);
         }
         match switched {

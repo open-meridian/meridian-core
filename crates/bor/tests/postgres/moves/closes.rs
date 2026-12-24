@@ -9,6 +9,8 @@ use super::*;
 mod absent;
 #[path = "closes/as_read.rs"]
 mod as_read;
+#[path = "closes/back_open.rs"]
+mod back_open;
 #[path = "closes/elsewhere.rs"]
 mod elsewhere;
 #[path = "closes/forgets.rs"]
@@ -536,7 +538,8 @@ fn a_copy_is_made_again_from_a_source_whose_let_go_was_lost_too() {
     moved.accounts_lost();
     losing(&moved.urls[0])
         .execute(
-            "UPDATE book_partition_head SET writer_group = 0, state = 'open' WHERE partition = $1",
+            "UPDATE book_partition_head SET writer_group = 0, state = 'open', generation = 1
+              WHERE partition = $1",
             &[&moved.partition],
         )
         .unwrap();

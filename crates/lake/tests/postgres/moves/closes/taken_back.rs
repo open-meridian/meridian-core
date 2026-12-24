@@ -140,7 +140,7 @@ fn a_source_back_open_after_the_switch_gives_no_point() {
         back_at(&a.urls[0], partition, closed, "open");
         session(&a.urls[0])
             .execute(
-                "UPDATE lake_partition SET epoch = 1, writer_group = 0 WHERE dataset = $1",
+                "UPDATE lake_partition SET epoch = 1, writer_group = 0, generation = 1 WHERE dataset = $1",
                 &[&partition],
             )
             .unwrap();

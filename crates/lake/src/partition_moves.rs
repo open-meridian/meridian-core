@@ -589,6 +589,7 @@ impl Mover {
                 switch: &switch,
                 named: None,
                 read: &reading,
+                owed: None,
             }),
         )?;
         match ended {
@@ -1085,6 +1086,7 @@ impl Mover {
                 switch,
                 named,
                 read,
+                owed: None,
             });
         let ended = self.warm_and_switch(
             partition,

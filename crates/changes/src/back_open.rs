@@ -52,9 +52,10 @@ pub fn source_of(row: &Assigned, here: usize, held: &[Option<Held>]) -> Result<u
         _ => return Err("the record holds no close of a move it switched".into()),
     };
     // 2: the copy the record names, let go and whole.
-    let whole = held.get(here).and_then(Option::as_ref).is_some_and(|held| {
-        held.state == State::LetGo { whole: true } && held.at(closed)
-    });
+    let whole = held
+        .get(here)
+        .and_then(Option::as_ref)
+        .is_some_and(|held| held.state == State::LetGo { whole: true } && held.at(closed));
     if !whole {
         return Err(format!(
             "the copy the record names is not let go and whole at its last move's close {closed}"
@@ -108,6 +109,35 @@ pub fn still_the_source(row: &Assigned, source: &Held) -> Result<(), String> {
             source.token.epoch
         )),
         Some(_) => Ok(()),
+    }
+}
+
+/// What a move the record has switched is owed where its target is not open
+/// at the last close: asked of its source under the source's own lock,
+/// before anything there is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owed {
+    /// Its finish: the source back open beside its copy, let go and whole.
+    Finish,
+    /// Its copy again: the target short of the close, or gone.
+    CopyAgain,
+}
+
+impl Owed {
+    /// Why it is not made from `source`, as it is under its lock now, of
+    /// the item in the record's `row`.
+    pub fn refused_from(self, row: &Assigned, source: &Held) -> Result<(), String> {
+        let open = source.state == State::Open;
+        match self {
+            Self::Finish if open => still_the_source(row, source),
+            Self::Finish => Err(format!("{} no longer holds it open", source.place)),
+            Self::CopyAgain if !source.at(row.closed_sequence.unwrap_or(0)) => Err(format!(
+                "{} holds it through {}, not at its last move's close",
+                source.place,
+                source.head.max(source.rows)
+            )),
+            Self::CopyAgain => Ok(()),
+        }
     }
 }
 

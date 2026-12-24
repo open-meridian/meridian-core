@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use meridian_changes::as_read::AsRead;
+use meridian_changes::back_open::Owed;
 use meridian_changes::groups::Groups;
 use meridian_changes::transaction;
 use postgres::{GenericClient, Row, Transaction};
@@ -5479,6 +5480,9 @@ pub struct Switching<'a> {
     /// read them. A source that holds less than the row's close is not let
     /// go ([`Switched::Short`]).
     pub read: &'a AsRead,
+    /// What the partition is owed from its source in another database, where
+    /// the record has switched its move already: none for a move under way.
+    pub owed: Option<Owed>,
 }
 
 /// How a move's switch ended (step 3d; section 6.8).
@@ -6063,6 +6067,14 @@ impl PostgresStore {
                     if short(closing) {
                         warm.undo();
                         return Ok(Err(Switched::Short { holds: closing }));
+                    }
+                    // Still the source it is owed from, before anything of
+                    // it is let go or its copy pointed on: a write that came
+                    // since it was read keeps both as they are.
+                    if let Some((owed, read)) =
+                        switching.and_then(|switching| Some((switching.owed?, switching.read)))
+                    {
+                        self.still_owed(tx, partition, owed, read, &source)?;
                     }
                     // The target at N: the change log copied up to N while the
                     // source is held, its chain taken again from where it was

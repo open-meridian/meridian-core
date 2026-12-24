@@ -591,6 +591,7 @@ impl PostgresStore {
             if switching.short(closing) {
                 return Ok(Switched::Short { holds: closing });
             }
+            switching.still_owed(self, &mut tx, partition, &source)?;
         }
         let from = source.writer_group.unwrap_or_else(|| {
             self.groups

@@ -5,6 +5,9 @@
 //! hold is read after that: never on heads read before. The lake's is the
 //! same (`meridian-lake`'s `owed`).
 
+use meridian_changes::as_read::AsRead;
+use meridian_changes::back_open::Held;
+
 use super::*;
 use crate::postgres::ACCOUNTS_LET_GO;
 
@@ -18,8 +21,11 @@ enum Owed {
     Switched,
     /// Its open from its own chain: a let-go no switch followed.
     Reopened,
-    /// To be held unserved here and in this other database, so named.
-    Held(String, usize),
+    /// Its last move finished from this database, whose head of it is back
+    /// open and names this writer group.
+    Finished(usize, u32),
+    /// To be held unserved here and in these other databases, so named.
+    Held(String, Vec<usize>),
 }
 
 /// Where a partition is copied again from.
@@ -36,12 +42,13 @@ impl Mover {
     /// `partition`'s head let go in the database its `open` row names,
     /// opened again there ([`Self::reopen`]) where no other database holds
     /// its head open and written past sequence 0 (every database is made
-    /// with an unwritten head of each partition). One that does is a
-    /// mismatch the record does not settle
-    /// (M2 4.7 step 5, T22: a lost `moving` commit -- the record taken back
-    /// to the source while the target opened): the item is held unserved
-    /// on both sides, naming the two databases, never guessed. A database
-    /// not read reopens nothing this time.
+    /// with an unwritten head of each partition). One that does is its last
+    /// move's source, its let-go lost, and that move is finished from it
+    /// ([`back_open::source_of`]; M2 4.2 step 5); or a mismatch the record
+    /// does not settle (4.7 step 5, T22: a lost `moving` commit -- the
+    /// record taken back to the source while the target opened): the item is
+    /// held unserved on every side, naming the databases and why, never
+    /// guessed. A database not read reopens nothing this time.
     fn open_let_go(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = row.database.unwrap_or(0) as usize;
         let named = self.named(partition, here)?;
@@ -55,12 +62,21 @@ impl Mover {
             |tip| self.let_go_owed(partition, row, here, tip),
             |owed| {
                 if let Owed::Held(words, there) = owed {
-                    self.stores[*there].hold_one(partition, words.clone());
+                    for there in there {
+                        self.stores[*there].hold_one(partition, words.clone());
+                    }
                     named.hold_one(partition, words.clone());
                 }
             },
         )?;
         match owed {
+            Owed::Finished(there, from) => self.switch_owed(
+                partition,
+                &read,
+                (there, from),
+                here,
+                back_open::Owed::Finish,
+            ),
             Owed::Nothing => Ok(()),
             Owed::Copied(closed) => self.copy_again(partition, row, here, closed),
             Owed::Switched => self.open_switched(partition, row, here),
@@ -82,7 +98,7 @@ impl Mover {
             return Ok(Owed::Nothing);
         };
         if let Some(there) = self.open_elsewhere(partition, here)? {
-            return Ok(Owed::Held(open_in_both(partition, here, there), there));
+            return self.back_open(partition, row, here, there);
         }
         // Not known to hold what its last move copied: what an earlier
         // stay left there at the same close, the copy lost.
@@ -101,17 +117,57 @@ impl Mover {
         })
     }
 
+    /// What `partition`, let go in database `here`, which its open `row`
+    /// names, and open in `there`, is owed: its last move finished from its
+    /// source, or a hold.
+    fn back_open(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        here: usize,
+        there: usize,
+    ) -> Result<Owed> {
+        let of = partition.to_string();
+        let held = self.elsewhere(move |stores| {
+            stores
+                .iter()
+                .map(|store| held_in(store, &of))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok(match back_open::source_of(row, here, &held) {
+            Ok(source) => {
+                let named = self.stores[source]
+                    .tip(partition)?
+                    .and_then(|tip| tip.writer_group);
+                Owed::Finished(source, named.unwrap_or(row.writer_group))
+            }
+            Err(why) => {
+                let open = |held: &Option<Held>| {
+                    held.as_ref()
+                        .is_some_and(|held| held.state == back_open::State::Open)
+                };
+                let mut every: Vec<usize> = (0..held.len())
+                    .filter(|d| *d != here && open(&held[*d]))
+                    .collect();
+                if every.is_empty() {
+                    every.push(there);
+                }
+                Owed::Held(open_in_both(partition, here, &every, Some(&why)), every)
+            }
+        })
+    }
+
     /// The database other than `here` that holds `partition`'s head open and
-    /// written past sequence 0, none where none does. One not read in time
-    /// is no answer.
+    /// written, past sequence 0 or an account placed at it; none where none
+    /// does. One not read in time is no answer.
     fn open_elsewhere(&self, partition: &str, here: usize) -> Result<Option<usize>> {
         let of = partition.to_string();
         self.elsewhere(move |stores| {
             for (d, other) in stores.iter().enumerate().filter(|(d, _)| *d != here) {
-                if other
-                    .tip(&of)?
-                    .is_some_and(|tip| !tip.let_go && tip.head > 0)
-                {
+                let Some(tip) = other.tip(&of)?.filter(|tip| !tip.let_go) else {
+                    continue;
+                };
+                if tip.head > 0 || !other.accounts_in(&of)?.is_empty() {
                     return Ok(Some(d));
                 }
             }
@@ -125,7 +181,10 @@ impl Mover {
     pub(super) fn open_nowhere_else(&self, partition: &str, here: usize) -> Result<()> {
         match self.open_elsewhere(partition, here)? {
             Some(there) => Err(StoreError::Unavailable(open_in_both(
-                partition, here, there,
+                partition,
+                here,
+                &[there],
+                None,
             ))),
             None => Ok(()),
         }
@@ -221,11 +280,34 @@ impl Mover {
                 }
             },
         )?;
-        let (source, from) = match again {
-            Again::Whole => return Ok(()),
-            Again::Held(words) => return Err(StoreError::Unavailable(words)),
-            Again::From(there, from) => (&self.stores[there], from),
-        };
+        match again {
+            Again::Whole => Ok(()),
+            Again::Held(words) => Err(StoreError::Unavailable(words)),
+            Again::From(there, from) => self.switch_owed(
+                partition,
+                &reading,
+                (there, from),
+                here,
+                back_open::Owed::CopyAgain,
+            ),
+        }
+    }
+
+    /// `partition`'s switch run again from its open row, as `reading` has
+    /// it, from database `there`, whose head of it names `from`, into
+    /// `here`, the database the row names: copied and compared as a move's
+    /// is, at exactly the row's close, the record not written.
+    fn switch_owed(
+        &self,
+        partition: &str,
+        reading: &AsRead,
+        (there, from): (usize, u32),
+        here: usize,
+        owed: back_open::Owed,
+    ) -> Result<()> {
+        let row = reading.row();
+        let (source, to) = (&self.stores[there], self.named(partition, here)?);
+        let closed = row.closed_sequence.unwrap_or(0);
         if row.writer_group >= self.groups.count() {
             return Ok(());
         }
@@ -245,7 +327,7 @@ impl Mover {
                     closing,
                 ));
             }
-            self.fence_other(partition, (source, from), to, generation, &reading)
+            self.fence_other(partition, (source, from), to, generation, reading)
                 .map_err(|failed| failed.to_string())?;
             Ok(row.token)
         };
@@ -258,7 +340,8 @@ impl Mover {
             to,
             Some(&Switching {
                 switch: &switch,
-                read: &reading,
+                read: reading,
+                owed: Some(owed),
             }),
         )? {
             Ended::Moved(_) => {
@@ -267,9 +350,22 @@ impl Mover {
                     group = row.writer_group,
                     database = here,
                     closed,
-                    "a partition whose move's copy was lost after its switch is copied again"
+                    ?owed,
+                    "a partition whose move lost its copy or its source's let-go after its switch \
+                     is brought to its close again"
                 );
                 Ok(())
+            }
+            // Neither side is served from what differs.
+            Ended::Aborted(aborted, _)
+                if owed == back_open::Owed::Finish
+                    && aborted.cause == MoveAbortCause::Digest as i32 =>
+            {
+                let why = format!("the two differ at its last move's close {closed}");
+                let words = open_in_both(partition, here, &[there], Some(&why));
+                source.hold_one(partition, words.clone());
+                to.hold_one(partition, words.clone());
+                Err(StoreError::Unavailable(words))
             }
             Ended::Aborted(..) => Err(StoreError::Unavailable(format!(
                 "{partition} was not copied again into book database {here} at its last move's \
@@ -296,9 +392,10 @@ impl Mover {
             return Ok(Again::Whole);
         }
         let (of, under) = (partition.to_string(), row.token);
-        let (whole, read) = self.elsewhere(move |stores| {
+        let (whole, read, why) = self.elsewhere(move |stores| {
             let mut whole = Vec::new();
             let mut read = Vec::new();
+            let why = None;
             for (d, store) in stores.iter().enumerate() {
                 let head = store.heads_held()?.remove(&of).unwrap_or_default();
                 let tip = store.tip(&of)?.unwrap_or_default();
@@ -324,28 +421,49 @@ impl Mover {
                     whole.push((d, tip.writer_group));
                 }
             }
-            Ok((whole, read))
+            Ok((whole, read, why))
         })?;
         Ok(match whole[..] {
-            [(source, from)] => Again::From(source, from.unwrap_or(row.writer_group)),
+            [(source, from)] if why.is_none() => {
+                Again::From(source, from.unwrap_or(row.writer_group))
+            }
             _ => Again::Held(assignment::close_held_by(
                 partition,
                 closed,
                 whole.len(),
                 &read,
+                why,
             )),
         })
     }
 }
 
+/// `store`'s head of `partition`, as the one rule reads it: none where it
+/// has none, or one no one wrote, open at 0 with no account placed at it, as
+/// every database is made with.
+fn held_in(store: &PostgresStore, partition: &str) -> Result<Option<Held>> {
+    let Some(tip) = store.tip(partition)? else {
+        return Ok(None);
+    };
+    if !tip.let_go && tip.head.max(tip.held) == 0 && store.accounts_in(partition)?.is_empty() {
+        return Ok(None);
+    }
+    let head = store.heads_held()?.remove(partition).unwrap_or_default();
+    Ok(Some(tip.held_in(&store.named_here(), head.token)))
+}
+
 /// The words `partition` is held unserved with where the record names
-/// database `here`, its head let go there, and it is open in `there`.
-fn open_in_both(partition: &str, here: usize, there: usize) -> String {
+/// database `here`, its head let go there, and it is open in `there`; and
+/// `why` its last move is not finished from there, where that was asked.
+fn open_in_both(partition: &str, here: usize, there: &[usize], why: Option<&str>) -> String {
+    let there: Vec<_> = there.iter().map(|d| format!("book database {d}")).collect();
+    let why = why.map_or_else(String::new, |why| format!(" ({why})"));
     meridian_changes::not_served(
         partition,
         &format!(
             "the record names book database {here}, where its head is let go, and its head is open \
-             in book database {there}: unserved until it is reconciled"
+             in {}: unserved until it is reconciled{why}",
+            there.join(" and ")
         ),
     )
 }
