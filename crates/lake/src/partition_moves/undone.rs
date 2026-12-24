@@ -3,6 +3,24 @@
 use super::*;
 
 impl Mover {
+    /// A move of `partition` let go and not switched, its row changed since
+    /// by a take of its source's group: undone from the record, as the sweep
+    /// undoes one. Left to the next sweep where that is refused.
+    pub(super) fn undo_taken(&self, partition: &str, intended: &Intended) {
+        let Some(target) = intended.moving.moving_to else {
+            return;
+        };
+        let ended = self.assigned_now(partition).and_then(|row| match row {
+            Some(row) if intended.moving.only_taken_since(&row) => {
+                self.finish_or_undo_one(partition, &row, target, true)
+            }
+            _ => Ok(None),
+        });
+        if let Err(failed) = ended {
+            tracing::warn!(partition, %failed, "a move let go and not switched is left to the next sweep");
+        }
+    }
+
     /// A range's move, `moving` as `read`, whose source let go and which
     /// is not finished (`why`), undone after the let-go (M2 4.2, Abort):
     /// the record's abort -- open under its group, its token unchanged --

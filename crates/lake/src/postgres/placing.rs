@@ -189,7 +189,7 @@ impl PostgresStore {
     /// asked of before its next write ([`Self::ask_held`]), never raised
     /// unasked: a child the seed gave a row moves on its own, and a failover
     /// brings its old row back.
-    // INTERIM(v32): a lake with one writer group whose ownership record is in a separate database can't bring up or fail over its writer while that database is silent; where the record is in the lake's only database nothing changes; no build that ends it is ruled yet
+    // INTERIM(v32): a lake with one writer group whose ownership record is in a separate database can't bring up or fail over its writer while that database is silent; where the record is in the lake's only database nothing changes; until M2 4.1 states it as the design's limit
     // INTERIM(v32): a split's child passed by here while the ownership record is silent is raised at its next write alone, so one not written again keeps the token before this take on the database's new timeline; until each child has a row of its own in the record, which a take answers
     pub(super) fn placed_away(
         &self,

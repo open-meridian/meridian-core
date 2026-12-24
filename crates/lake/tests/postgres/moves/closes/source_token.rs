@@ -140,11 +140,68 @@ fn a_source_whose_take_lands_after_its_let_go_is_not_switched() {
     );
     let ran = mover.run(&range, 0, &Asked::default());
     points::disarm("lake.switch.committed", &range);
-    if head_of(&a.urls[1], &range) == closed {
-        failed_over();
-    }
-    assert!(ran.is_err(), "{ran:?}");
+    // Refused before its let-go, and undone in this run.
+    let words = format!("{:?}", ran.expect_err("not switched"));
+    assert!(words.contains("not raised here yet"), "{words}");
+    assert_eq!(recorded(&record, &range), (1, None), "undone");
+    assert_eq!(head_of(&a.urls[1], &range), closed, "let go");
+    failed_over();
     one_history(&a, &record, &range, closed);
+}
+
+/// Its group's seat taken between a move's let-go and its switch, which the
+/// record then refuses: undone in the run it was asked in, between databases
+/// and within one, and served there once the take is raised.
+#[test]
+fn a_take_between_the_let_go_and_the_switch_undoes_the_move_in_the_same_run() {
+    for (point, across) in [
+        ("lake.switch.committed", true),
+        ("lake.switch.let-go", false),
+    ] {
+        let (mover, one, url, record, range, _kept) = if across {
+            let (a, record, range) = of_group_1("lake-take-between");
+            let mover = a.mover().through_record(opener(&record), mover_of(&record));
+            let (one, url) = (Arc::clone(&a.ones[1]), a.urls[1].clone());
+            (mover, one, url, record, range, Some(a))
+        } else {
+            let (url, zero, range, record) = seated_lake("lake-take-within");
+            let mover = mover(&zero, Settings::default())
+                .through_record(opener(&record), mover_of(&record));
+            let there = mover.run(&range, 1, &Asked::default());
+            assert!(matches!(there, Ok(Ended::Moved(_))), "{there:?}");
+            let one = PostgresStore::connect(&url, 4)
+                .unwrap()
+                .with_groups(Groups::new(1, 2).unwrap());
+            one.read_owners().unwrap();
+            one.take_over(&take_items_of(&record, 1, "lake-1")).unwrap();
+            (mover, Arc::new(one), url, record, range, None)
+        };
+        let closed = head_of(&url, &range);
+        let took = Arc::new(std::sync::Mutex::new(None));
+        let (taken, of) = (Arc::clone(&took), record.to_string());
+        points::arm(
+            point,
+            &range,
+            Arc::new(move |_: &str| {
+                *taken.lock().unwrap() = Some(take_items_of(&of, 1, "lake-1-next"));
+                Ok(())
+            }),
+        );
+        let ran = mover.run(&range, 0, &Asked::default());
+        points::disarm(point, &range);
+        assert_eq!(recorded(&record, &range), (1, None), "{point}: {ran:?}");
+        let by = took
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| panic!("{point}: {ran:?}"));
+        ran.expect_err("not switched");
+        assert_eq!(range_row(&url, &range).3, "open", "{point}");
+        one.take_over(&by).expect("its take raised");
+        one.record(&range, vec![trade(&range, "after", "BTC-USD", 12)], 2_000)
+            .expect("served");
+        assert_eq!(head_of(&url, &range), closed + 1, "{point}");
+    }
 }
 
 /// `range` let go in database 1 toward group 0, its mover deposed before the
@@ -366,26 +423,66 @@ fn a_move_onward_raises_only_a_row_let_go_at_its_close_below_its_token() {
     );
 }
 
-/// Opened again between a move onward's let-go and its switch, as a
-/// failover that lost the let-go leaves it: not switched.
-#[test]
-fn a_move_onward_is_looked_at_again_before_its_switch() {
+/// `act` on the range's row between a move onward's last let-go and its
+/// switch: looked at again, it is not switched.
+fn not_switched(what: &str, act: &'static str) {
     let (urls, range, record) = past_the_count("lake-onward-look");
     let one = of_one(&urls[0]);
     let next = mover(&one, Settings::default())
         .through_record(opener(&record), seat_of(&record, "lake-0-next", 1));
     let (url, of) = (urls[0].to_string(), range.clone());
+    let acted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done = Arc::clone(&acted);
     points::arm(
         "lake.switch.let-go",
         &range,
         Arc::new(move |_: &str| {
-            let open =
-                "UPDATE lake_partition SET state = 'open', head = head + 1 WHERE dataset = $1";
-            session(&url).execute(open, &[&of]).unwrap();
+            session(&url)
+                .batch_execute(&act.replace("$1", &format!("'{of}'")))
+                .unwrap();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }),
     );
     next.finish_or_undo();
     points::disarm("lake.switch.let-go", &range);
-    assert_eq!(recorded(&record, &range).0, 1, "switched past the close");
+    assert!(acted.load(std::sync::atomic::Ordering::SeqCst), "{what}");
+    assert_eq!(recorded(&record, &range).0, 1, "{what}: switched");
+}
+
+/// Opened again, as a failover that lost the let-go leaves it.
+#[test]
+fn a_move_onward_opened_again_before_its_switch_is_not_switched() {
+    not_switched(
+        "open",
+        "UPDATE lake_partition SET state = 'open' WHERE dataset = $1",
+    );
+}
+
+/// Let go and whole still, one row past the close it is switched at.
+#[test]
+fn a_move_onward_past_its_close_before_its_switch_is_not_switched() {
+    not_switched(
+        "past its close",
+        "CREATE TEMP TABLE more AS SELECT * FROM lake_row WHERE partition = $1
+          ORDER BY sequence DESC LIMIT 1;
+         UPDATE more SET sequence = sequence + 1, row_key = row_key || '-more';
+         INSERT INTO lake_row SELECT * FROM more;
+         UPDATE lake_partition SET head = head + 1 WHERE dataset = $1",
+    );
+}
+
+/// Let go at its close still, its rows gone.
+#[test]
+fn a_move_onward_short_of_its_rows_before_its_switch_is_not_switched() {
+    not_switched("not whole", "DELETE FROM lake_row WHERE partition = $1");
+}
+
+/// Let go at its close still, under another token than the record's row's.
+#[test]
+fn a_move_onward_under_another_token_before_its_switch_is_not_switched() {
+    not_switched(
+        "another token",
+        "UPDATE lake_partition SET epoch = epoch + 1 WHERE dataset = $1",
+    );
 }

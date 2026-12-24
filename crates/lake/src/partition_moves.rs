@@ -491,15 +491,15 @@ impl Mover {
         for held in &listed.items {
             let partition = held.item.clone();
             let done = match held.assigned.moving_to {
-                Some(to) => self.finish_or_undo_one(&partition, &held.assigned, to),
+                Some(to) => self.finish_or_undo_one(&partition, &held.assigned, to, false),
                 None => {
                     let here = held.assigned.database.unwrap_or(0) as usize;
                     let Some(listed) = heads.get(here).and_then(Option::as_ref) else {
                         continue;
                     };
                     let head = listed.get(&partition);
-                    if self.left_written(&partition, &held.assigned, head) {
-                        past += usize::from(held.assigned.writer_group >= self.groups.count());
+                    if let Some(as_is) = self.left_written(&partition, &held.assigned, head) {
+                        past += usize::from(as_is == owed::AsIs::PastTheCount);
                         left.insert(partition);
                         continue;
                     }
@@ -608,12 +608,14 @@ impl Mover {
 
     /// [`Self::finish_or_undo`] of `partition`, its row `read` as the
     /// record holds it, `moving` to `(target, to_database)`: its move's
-    /// ending where it is finished.
+    /// ending where it is finished. Undone, never finished, where its
+    /// source's group's seat was `taken` since its let-go.
     fn finish_or_undo_one(
         &self,
         partition: &str,
         read: &Assigned,
         (target, to_database): (u32, u32),
+        taken: bool,
     ) -> Result<Option<Ended>> {
         let (open, seated) = self.record.as_ref().expect("moves through the record");
         let item = Item {
@@ -657,7 +659,9 @@ impl Mover {
             return Err(StoreError::Unavailable(words));
         }
         let short = read.short_of_close(partition, &source.named_here(), tip.head);
-        let undone = if target >= self.groups.count() {
+        let undone = if taken {
+            Some("its source's group's seat was taken since its let-go")
+        } else if target >= self.groups.count() {
             Some("its target's group is past the count")
         } else if read.writer_group >= self.groups.count()
             && source.token_held(partition)? != Some(read.token)
@@ -1228,6 +1232,16 @@ impl Mover {
             match &ended {
                 Ok(Ended::Aborted(..)) => self.abort_record(intended),
                 Err(_) if open_here() => self.abort_record(intended),
+                // The seat of its source's group taken since it was let go:
+                // undone here, not at the next sweep (4.2, a take between
+                // the two).
+                Err(_)
+                    if reading
+                        .as_ref()
+                        .is_some_and(|read| read.not_changed().is_err()) =>
+                {
+                    self.undo_taken(partition, intended)
+                }
                 _ => {}
             }
         }

@@ -34,6 +34,18 @@ fn member(made: &Lake, group: u32, groups: u32) -> Spread {
 /// write, the count then lowered to two and group 1, which that places it
 /// in, taken over; and the mover at two.
 fn three_to_two(tag: &str, count: usize) -> (Lake, Mover) {
+    let made = lowered_to_two(tag, count);
+    let mover = made.mover("lake-0", 2);
+    let by = take_items_among(&made.record, 1, "lake-1", 2);
+    member(&made, 1, 2).take_over(&by).unwrap();
+    let (row, held) = (now(&made.record, &made.range), held(&made));
+    assert!(held > row.token, "{held:?} {row:?}");
+    (made, mover)
+}
+
+/// [`three_to_two`] before its mover, and before group 1, which the count of
+/// two places the range in, is taken over.
+fn lowered_to_two(tag: &str, count: usize) -> Lake {
     let range = (0..)
         .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
         .find(|range| [3, 2].map(|groups| placed(range, groups)) == [2, 1])
@@ -55,12 +67,7 @@ fn three_to_two(tag: &str, count: usize) -> (Lake, Mover) {
     made.stores(2, 3)[home].pin_owners().unwrap();
     let by = take_items_among(&made.record, 2, "lake-2", 3);
     first[2].take_over(&by).unwrap();
-    let mover = made.mover("lake-0", 2);
-    let by = take_items_among(&made.record, 1, "lake-1", 2);
-    member(&made, 1, 2).take_over(&by).unwrap();
-    let (row, held) = (now(&made.record, &made.range), held(&made));
-    assert!(held > row.token, "{held:?} {row:?}");
-    (made, mover)
+    made
 }
 
 /// The token its open row is held at.
@@ -112,6 +119,67 @@ fn a_range_open_past_a_lowered_count_is_moved_by_nothing() {
         assert_eq!((after, made.rows()), (row, rows));
         assert_eq!(write(&one, &made, "t1").expect("written on"), 2);
     }
+}
+
+/// Not raised by the group the count places it in: held by name, with the
+/// count to go back to, and not said to be written there. Once that group's
+/// take is raised it is written, and the next sweep ends the hold.
+#[test]
+fn a_range_past_a_lowered_count_not_raised_yet_is_held_by_name() {
+    for count in [3, 1] {
+        let made = lowered_to_two("lake-past-unraised", count);
+        let zero = made.stores(0, 2);
+        let mover = made.mover_over(zero.clone(), "lake-0", 2);
+        let (row, rows) = (now(&made.record, &made.range), made.rows());
+        assert!(held(&made) <= row.token);
+        let home = &zero[2 % count];
+        let said = super::looks::Said::default();
+        tracing::subscriber::with_default(said.clone(), || {
+            for _ in 0..2 {
+                assert!(mover.sweep().is_empty());
+            }
+        });
+        let said = said.0.lock().unwrap().join("\n");
+        assert!(!said.contains("past the count are written"), "{said}");
+        let words = home.item_served(&made.range).expect_err("held");
+        assert!(words.contains("not raised by writer group 1"), "{words}");
+        assert!(words.contains("writer groups to 3 again"), "{words}");
+        let after = now(&made.record, &made.range);
+        assert_eq!((after, made.rows()), (row, rows));
+        let one = member(&made, 1, 2);
+        let its = zero[0].groups();
+        let here = write(&Spread::new(zero.clone(), its), &made, "here");
+        let words = format!("{:?}", here.expect_err("another group's"));
+        assert!(words.contains("group: 1"), "{words}");
+        let by = take_items_among(&made.record, 1, "lake-1", 2);
+        one.take_over(&by).unwrap();
+        write(&one, &made, "t1").expect("written");
+        assert!(mover.sweep().is_empty());
+        assert_eq!(home.item_served(&made.range), Ok(()), "raised");
+    }
+}
+
+/// Raised between the sweep's read and its look under the row's lock: not
+/// held.
+#[test]
+fn a_range_raised_as_the_sweep_looks_is_not_held_as_not_raised() {
+    let made = lowered_to_two("lake-past-raising", 1);
+    let zero = made.stores(0, 2);
+    let mover = made.mover_over(zero.clone(), "lake-0", 2);
+    let (one, record) = (member(&made, 1, 2), made.record.to_string());
+    points::arm(
+        "lake.look.owed",
+        &made.range,
+        Arc::new(move |_: &str| {
+            let by = take_items_among(&record, 1, "lake-1", 2);
+            one.take_over(&by).expect("its take raised");
+            Ok(())
+        }),
+    );
+    mover.sweep();
+    points::disarm("lake.look.owed", &made.range);
+    assert!(held(&made) > now(&made.record, &made.range).token);
+    assert_eq!(zero[0].item_served(&made.range), Ok(()));
 }
 
 /// Three writer groups to one and back to three, written at each count: the

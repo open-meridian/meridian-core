@@ -161,6 +161,158 @@ fn a_move_let_go_before_a_lowered_count_is_held_until_it_is_raised() {
     made.served(0, 2, 1);
 }
 
+/// A range open in group 2 of four, in database 0 of two, whose move by hand
+/// to group 3 in database 1 stopped after its let-go; the count lowered to
+/// two and that move undone in the record alone. Its row names group 3, whose
+/// place is 900, and its writes wait at group 2's, 500.
+fn undone_across(tag: &str) -> (Lake, Vec<Arc<PostgresStore>>, Mover) {
+    let range = (0..)
+        .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
+        .find(|range| [4, 2].map(|groups| placed(range, groups)) == [2, 0])
+        .unwrap();
+    let record = record_of(&tag.replace('-', "_"), &range, 4, (2, 0));
+    let made = Lake {
+        urls: databases(2),
+        range,
+        record,
+        stream: IDENTITY,
+    };
+    for group in 0..4 {
+        for store in made.stores(group, 4) {
+            store.adopt().unwrap();
+        }
+    }
+    let first = made.stores(2, 4);
+    let rows = vec![trade(&made.range, "t0", "BTC-USD", 10)];
+    first[0].record(&made.range, rows, 1_000).unwrap();
+    first[0].pin_owners().unwrap();
+    session(&made.record)
+        .execute(
+            "UPDATE ownership_assignment SET closed_sequence = 1 WHERE item = $1",
+            &[&made.range],
+        )
+        .unwrap();
+    for url in &made.urls {
+        for group in 0..4 {
+            at_place(url, group, if group == 2 { 500 } else { 900 });
+        }
+    }
+    let by_hand = made.mover("lake-0", 4);
+    let deposing = made.record.clone();
+    points::arm(
+        "lake.switch.committed",
+        &made.range,
+        Arc::new(move |_: &str| {
+            super::raised::seat_of(&deposing, "lake-0-between", 4);
+            Ok(())
+        }),
+    );
+    by_hand.run(&made.range, 3, &Asked::default()).ok();
+    points::disarm("lake.switch.committed", &made.range);
+    let stopped = now(&made.record, &made.range);
+    assert_eq!((stopped.writer_group, stopped.moving_to), (2, Some((3, 1))));
+    assert_eq!(row(&made), (3, "let-go".into()));
+    let stores = made.stores(0, 2);
+    let lowered = made.mover_over(stores.clone(), "lake-0-lowered", 2);
+    lowered.finish_or_undo();
+    let undone = now(&made.record, &made.range);
+    assert_eq!((undone.writer_group, undone.moving_to), (2, None));
+    (made, stores, lowered)
+}
+
+/// Not moved on to group 0 by the sweep or by hand, which would go on from
+/// 900 and leave 501 taken by nobody: held, naming the count to go back to.
+/// Back there, a move by hand first opens it for the group the record names
+/// and says so; asked again, it switches from that group's place, and each
+/// write is taken once.
+#[test]
+fn a_range_naming_an_undone_moves_target_is_held_past_a_lowered_count() {
+    let (made, stores, lowered) = undone_across("lake-onward-undone");
+    for by_hand in [false, false, true] {
+        match by_hand {
+            false => assert!(lowered.sweep().is_empty()),
+            true => {
+                let ran = lowered.run(&made.range, 0, &Asked::default());
+                let words = format!("{:?}", ran.expect_err("not moved"));
+                assert!(words.contains("writer groups to 3 again"), "{words}");
+            }
+        }
+        let named = now(&made.record, &made.range);
+        assert_eq!((named.writer_group, named.moving_to), (2, None));
+        assert_eq!(row(&made), (3, "let-go".into()), "as it was let go");
+    }
+    let words = stores[0].item_served(&made.range).expect_err("held");
+    assert!(words.contains("writer groups to 3 again"), "{words}");
+    let back = made.mover("lake-0-back", 4);
+    let first = back.run(&made.range, 0, &Asked::default());
+    let words = format!("{:?}", first.expect_err("opened first"));
+    assert!(words.contains("sk again"), "{words}");
+    made.served(0, 2, 1);
+    let ran = back.run(&made.range, 0, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    made.served(0, 0, 1);
+    taken_by_its_group(&made);
+}
+
+/// Writes 501 to 503 delivered to the group the record names, from its place.
+fn taken_by_its_group(made: &Lake) {
+    let group = now(&made.record, &made.range).writer_group;
+    let at = place(&made.urls[0], group);
+    assert_eq!(at, Some(500), "write 501 is taken by nobody");
+    let store = &made.stores(group, 4)[0];
+    let by = take_items_among(&made.record, group, "lake-next", 4);
+    store.take_over(&by).expect("its take raised");
+    for sequence in 501..=503 {
+        taken(store, &made.range, (sequence - 1, sequence)).expect("taken");
+    }
+    made.each_once(1, 501..=503);
+}
+
+/// The same range after the lowered count's sweeps alone: the group the
+/// record then names goes on from the place the range's writes wait at.
+#[test]
+fn no_write_of_a_range_undone_past_a_lowered_count_is_passed_by() {
+    let (made, _, lowered) = undone_across("lake-onward-passed");
+    for _ in 0..3 {
+        lowered.sweep();
+    }
+    let group = now(&made.record, &made.range).writer_group;
+    let at = place(&made.urls[0], group);
+    assert_eq!(at, Some(500), "501 is taken by nobody: group {group}");
+}
+
+/// A move onward stopped once it had raised the let-go row, and undone by a
+/// count lowered again: the row stands at the epoch the record's last switch
+/// minted or above, so group 0, which it names, is not shown to be what that
+/// switch moved from. Held until the count is raised again.
+#[test]
+fn a_move_onward_undone_after_its_raise_is_held_until_the_count_is_raised() {
+    let made = of_four("lake-onward-raised");
+    let first = made.mover("lake-0", 4);
+    let ran = first.run(&made.range, 0, &Asked::default());
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    stopped_at(&made, "lake.look.open", || {
+        first.run(&made.range, 3, &Asked::default()).ok();
+    });
+    stopped_at(&made, "lake.switch.let-go", || {
+        made.mover("lake-0-lowered", 3).sweep();
+    });
+    let moving = now(&made.record, &made.range);
+    assert_eq!((moving.writer_group, moving.moving_to), (3, Some((2, 0))));
+    let store = made.stores(0, 2);
+    let lowered = made.mover_over(store.clone(), "lake-0-again", 2);
+    for _ in 0..3 {
+        assert!(lowered.sweep().is_empty());
+        let named = now(&made.record, &made.range);
+        assert_eq!((named.writer_group, named.moving_to), (3, None));
+        assert_eq!(row(&made), (0, "let-go".into()));
+    }
+    let words = store[0].item_served(&made.range).expect_err("held");
+    assert!(words.contains("writer groups to 4 again"), "{words}");
+    made.mover("lake-0-back", 4).finish_or_undo();
+    made.served(0, 3, head_of(&made.urls[0], &made.range));
+}
+
 /// The lowest place as group 0 of two reads it, its own next write 21.
 fn lowest(made: &Lake) -> u64 {
     let groups = Groups::new(0, 2).unwrap();
