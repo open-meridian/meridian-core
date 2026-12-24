@@ -183,6 +183,7 @@ impl PostgresStore {
     /// may be silent (M2 4.6; 6.2, E3). A session's server changes its
     /// identity only out of recovery, where it answers none, so what
     /// `client` answers here holds for its raise.
+    // INTERIM(v32): a writer group's first raise in a lake database past the first, and one where its row keeps no identity, waits for database 0's shard rows with no failover behind it: with database 0 silent nothing is raised there and the group's datasets there are not served, those no plugin shard writes included, and where it is the group's home its whole take is refused; until such a raise goes on without them and the writes that name a shard alone are refused, or the wait is decided to stand
     pub(super) fn numbered_for(&self, client: &mut impl GenericClient) -> Result<Numbered> {
         let (now, row) = group_row(client, self.groups, self.database).map_err(unavailable)?;
         if row.is_some_and(|row| good_here(Some(&row.good_on), &now).is_ok()) {

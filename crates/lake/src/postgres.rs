@@ -817,7 +817,7 @@ impl PostgresStore {
     ) -> Result<(i32, i64)> {
         // An item its member holds and does not serve (M2 4.1, the new owner's
         // side, per item; E3) is refused by name, never written without it.
-        // INTERIM(v32): a write to a head above or below its writer's token, and the first to a held range once the ownership record has answered for it, reads the record with the dataset's lock held, so the dataset's other writes wait too: up to 5 s to connect to each address and 5 s a statement, which the record's server enforces; a server process that stops answering on a host still up is waited for with no bound, there and by a write to a held range before it takes a lock, which its dataset's next writes in the same process wait behind; until the record's reads have a deadline of their own
+        // INTERIM(v32): a write to a head above or below its writer's token, and every write to a range held as short of its last move's close until its mover has copied it, though the ownership record was asked before the lock too, reads the record with the dataset's lock held, so the dataset's other writes wait too: up to 5 s to connect to each address and 5 s a statement, which the record's server enforces; a server process that stops answering on a host still up is waited for with no bound, there and by a write to a held range before it takes a lock, which its dataset's next writes in the same process wait behind; until the record's reads have a deadline of their own, and a held range is compared with the answer read before the lock
         self.served_now(tx, key)?;
         // This writer's token for this item (M2 2.3: a token per item), read
         // once with the identity it was made good on.

@@ -441,8 +441,9 @@ impl PostgresStore {
     /// raises it. Read under the row's lock in `tx`, at the first write to a
     /// head below its writer's token alone -- a dataset's first, made below
     /// it (3.3 N1), and one its writer's raise did not reach: every write
-    /// after finds it at the token. And at a write to one held as the record
-    /// had it, which has answered just before ([`Self::served_now`]).
+    /// after finds it at the token. And at every write to one held as the
+    /// record had it, which has answered just before, until neither holds it
+    /// ([`Self::served_now`]).
     pub(super) fn admitted_below(&self, tx: &mut Transaction<'_>, item: &str) -> Result<()> {
         let row = self.recorded_row(item).map_err(StoreError::Unavailable)?;
         let Some(row) = row else {

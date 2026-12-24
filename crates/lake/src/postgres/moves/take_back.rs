@@ -61,6 +61,7 @@ impl<'a> TakeBack<'a> {
                 let_go: true,
                 home: true,
                 ..
+            // INTERIM(v32): the point is kept for the writer group, not for the range: in ha, where a range's open was lost after its own point was used, and another range moving from the same database to the same group is then stopped after its let-go, the first is opened at the other's place in the stream, and writes to it already answered between the two are taken by neither database; ended by a point each range keeps for itself
             } => stream_position(client, key)?.map(Point::Kept),
             Source {
                 let_go: false,
