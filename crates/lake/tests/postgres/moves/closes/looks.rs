@@ -76,10 +76,9 @@ struct Line {
 }
 
 /// The looks of an open owed between two databases, in their order.
-const OWED: [&str; 9] = [
+const OWED: [&str; 8] = [
     "lake.look.owed",
     "lake.look.begin-copy",
-    "lake.look.copied",
     "lake.look.point",
     "lake.look.let-go",
     "lake.look.fence",
@@ -89,9 +88,8 @@ const OWED: [&str; 9] = [
 ];
 
 /// Those of a move asked for, between two databases.
-const ASKED: [&str; 4] = [
+const ASKED: [&str; 3] = [
     "lake.look.begin-copy",
-    "lake.look.copied",
     "lake.look.point",
     "lake.look.let-go",
 ];
@@ -106,7 +104,7 @@ const fn owed(upto: usize) -> Line {
     }
 }
 
-const LINES: [Line; 15] = [
+const LINES: [Line; 14] = [
     owed(1),
     // The same act where what it decides is a hold.
     Line {
@@ -116,7 +114,6 @@ const LINES: [Line; 15] = [
     },
     owed(2),
     owed(3),
-    owed(4),
     // Refused, it asks for its pointer to name the source again.
     Line {
         stands: Stands::Asked,
@@ -135,18 +132,18 @@ const LINES: [Line; 15] = [
         stands: Stands::SourceOpen,
         after: &["lake.look.point"],
         ends: [&[(0, 0)], &[(1, 1)]],
-        ..owed(5)
+        ..owed(4)
     },
     Line {
         stands: Stands::LetGoLost,
         looks: &["lake.look.owed", "lake.look.let-go"],
         ends: [&[(0, 0)], &[(0, 1)]],
-        ..owed(5)
+        ..owed(4)
     },
-    owed(6),
+    owed(5),
     // The open's own look would refuse what this one lets by.
+    owed(6),
     owed(7),
-    owed(8),
     // Opened by now: the record moves it on, and that move is undone.
     Line {
         row: Elsewhere {
@@ -154,7 +151,7 @@ const LINES: [Line; 15] = [
             ..BACK
         },
         ends: [&[(1, 1)], &[(1, 1)]],
-        ..owed(9)
+        ..owed(8)
     },
     Line {
         stands: Stands::Undone,
@@ -378,7 +375,7 @@ fn change(record: &str, partition: &str, to: Changed) {
 /// What a mover says as it goes, each event's fields in one line: a refusal
 /// its sweep meets is told nowhere else.
 #[derive(Clone, Default)]
-struct Said(Arc<Mutex<Vec<String>>>);
+pub(super) struct Said(pub(super) Arc<Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for Said {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {

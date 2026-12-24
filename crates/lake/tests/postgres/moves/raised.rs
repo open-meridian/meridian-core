@@ -29,10 +29,14 @@ pub(super) fn raised(record: &str, taker: Option<u32>) {
     let listed = assignment::list(&mut client, "lake", None).unwrap();
     MADE.with_borrow(|made| {
         for (database, url) in made {
-            // One dropped since has no head.
             let Ok(mut lake) = postgres::Client::connect(url, postgres::NoTls) else {
                 continue;
             };
+            // One dropped since, the database or its schema, has no head.
+            let there = lake.query_one("SELECT to_regclass('lake_partition') IS NOT NULL", &[]);
+            if !there.unwrap().get::<_, bool>(0) {
+                continue;
+            }
             lake.batch_execute("SET session_replication_role = replica")
                 .unwrap();
             for held in &listed.items {

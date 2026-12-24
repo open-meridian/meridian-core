@@ -70,17 +70,6 @@ fn owes(row: &Assigned, head: Option<&Head>) -> bool {
         })
 }
 
-/// Whether an item's row changed from `read` to `now` in its token alone: its
-/// group's seat taken, and nothing else.
-fn taken_since(read: &Assigned, now: &Assigned) -> bool {
-    let token = read.token;
-    let but_its_token = Assigned {
-        token,
-        ..now.clone()
-    };
-    now.token != token && *read == but_its_token
-}
-
 /// A compare-and-set on the record that changed nothing, as the store says
 /// it: refused by the record by name, or not answered.
 fn not_set(failed: NotSet) -> StoreError {
@@ -405,7 +394,7 @@ impl Mover {
                 return Ok(());
             };
             let read = match self.assigned_now(&intended.item.item) {
-                Ok(Some(row)) if taken_since(&intended.moving, &row) => row,
+                Ok(Some(row)) if intended.moving.only_taken_since(&row) => row,
                 _ => return Err(refused.to_string()),
             };
             assignment::set(&**open, &intended.item, &Change::Abort { read }, &mover)
@@ -1348,14 +1337,12 @@ impl Mover {
         // What the move goes by, asked again after each copy and at each
         // wait: a move that can no longer switch copies no more (M2 4.2,
         // Crashes).
-        let still = || match switching {
-            Some(switching) => crate::postgres::at_look("lake.look.copied", partition)
-                .and_then(|()| switching.read.still())
-                .map_err(StoreError::Unavailable),
-            None => Ok(()),
+        let not_changed = || {
+            let asked = switching.map_or(Ok(()), |switching| switching.read.not_changed());
+            asked.map_err(|why| StoreError::Unavailable(format!("{partition} is not moved: {why}")))
         };
         if across {
-            still()?;
+            not_changed()?;
         }
         // Gate: the target's lag under readyLagMs within switchSeconds.
         // A target group whose writer has not taken over in its database
@@ -1375,7 +1362,7 @@ impl Mover {
                     return Ok(aborted(MoveAbortCause::Lag, None));
                 }
                 std::thread::sleep(Duration::from_millis(100));
-                still()?;
+                not_changed()?;
                 continue;
             }
             let lag = match self.settings.injected_lag() {
@@ -1411,7 +1398,7 @@ impl Mover {
                 copied = to.copy_range_from(source, partition, copied)?;
             }
             std::thread::sleep(Duration::from_millis(100));
-            still()?;
+            not_changed()?;
         }
         // Hold and switch, under the range's row.
         let (switched, times) = source.switch_range_timed(
