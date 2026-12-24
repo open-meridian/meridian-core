@@ -247,6 +247,13 @@ impl Mover {
         let placed = || self.database_of(self.placed(partition));
         Ok(match owed {
             Owed::Reopen if reaches && Arc::ptr_eq(placed(), here) => {
+                if !whole && here.token_held(partition)? != Some(row.token) {
+                    // No take of its group's to come, and not at its close.
+                    let why = "its row there was let go under an older token";
+                    let words = past_the_count(partition, row, why);
+                    let stores = self.beside(here, Vec::new());
+                    return Ok(Owed::Hold(words, stores, Found::Waits));
+                }
                 Owed::On(Some(row.writer_group))
             }
             // Its let-go lost: only its group's writer raises what is open.

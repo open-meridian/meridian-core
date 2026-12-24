@@ -123,6 +123,39 @@ impl PostgresStore {
         })
     }
 
+    /// `partition`'s row here, let go, raised to the token of the record's
+    /// row, `moving` by this mover's own intent as `read` has it, and let go
+    /// still: what a take of the row's group does, where that group is past
+    /// the count and nobody takes for it (M2 4.2 step 2). Under the row's
+    /// lock, the record asked again; only a head whole, exactly at the row's
+    /// close and below its token. Any other is left as it is.
+    pub(crate) fn raise_let_go(&self, partition: &str, read: &AsRead) -> Result<()> {
+        let mut conn = self.conn()?;
+        transaction::write(&mut conn, unavailable, |tx| {
+            let held = self
+                .lock_as_read("lake.look.raise", tx, partition, Some(read), None)?
+                .held;
+            let (tip, row) = (range_tip_of(&mut **tx, partition)?, read.row());
+            let whole = tip.is_some_and(|tip| {
+                !tip.closed && tip.held == tip.head && row.closed_sequence == Some(tip.head)
+            });
+            if !whole || !held.is_some_and(|held| held.let_go && held.token < row.token) {
+                tx.undo();
+                return Ok(());
+            }
+            tx.execute(
+                "UPDATE lake_partition SET generation = $2, epoch = $3 WHERE dataset = $1",
+                &[
+                    &partition,
+                    &i32::try_from(row.token.generation).unwrap_or(i32::MAX),
+                    &(row.token.epoch as i64),
+                ],
+            )
+            .map_err(unavailable)?;
+            Ok(())
+        })
+    }
+
     /// The token `partition`'s row here is held at, none where it has none.
     pub(crate) fn token_held(
         &self,

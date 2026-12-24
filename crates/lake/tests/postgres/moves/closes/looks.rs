@@ -6,6 +6,7 @@
 //! move as the record then says. An act with no line in [`LINES`] fails
 //! [`every_act_that_looks_at_the_record_has_its_line`].
 
+use super::source_token::{of_one, past_the_count};
 use super::*;
 use std::sync::Mutex;
 
@@ -53,6 +54,9 @@ enum Stands {
     OpenInBoth,
     /// Group 1's, let go in its one database, and its move undone.
     Undone,
+    /// Let go in its one database toward group 1, its open owed, and the
+    /// count lowered to one.
+    PastTheCount,
     /// Moved to group 1 in database 1 and open there, its source open again
     /// at the close under group 0, its let-go lost. In no stream.
     Beside,
@@ -72,9 +76,10 @@ struct Line {
 }
 
 /// The looks of an open owed between two databases, in their order.
-const OWED: [&str; 8] = [
+const OWED: [&str; 9] = [
     "lake.look.owed",
     "lake.look.begin-copy",
+    "lake.look.copied",
     "lake.look.point",
     "lake.look.let-go",
     "lake.look.fence",
@@ -84,8 +89,9 @@ const OWED: [&str; 8] = [
 ];
 
 /// Those of a move asked for, between two databases.
-const ASKED: [&str; 3] = [
+const ASKED: [&str; 4] = [
     "lake.look.begin-copy",
+    "lake.look.copied",
     "lake.look.point",
     "lake.look.let-go",
 ];
@@ -100,7 +106,7 @@ const fn owed(upto: usize) -> Line {
     }
 }
 
-const LINES: [Line; 13] = [
+const LINES: [Line; 15] = [
     owed(1),
     // The same act where what it decides is a hold.
     Line {
@@ -110,6 +116,7 @@ const LINES: [Line; 13] = [
     },
     owed(2),
     owed(3),
+    owed(4),
     // Refused, it asks for its pointer to name the source again.
     Line {
         stands: Stands::Asked,
@@ -128,18 +135,18 @@ const LINES: [Line; 13] = [
         stands: Stands::SourceOpen,
         after: &["lake.look.point"],
         ends: [&[(0, 0)], &[(1, 1)]],
-        ..owed(4)
+        ..owed(5)
     },
     Line {
         stands: Stands::LetGoLost,
         looks: &["lake.look.owed", "lake.look.let-go"],
         ends: [&[(0, 0)], &[(0, 1)]],
-        ..owed(4)
+        ..owed(5)
     },
-    owed(5),
-    // The open's own look would refuse what this one lets by.
     owed(6),
+    // The open's own look would refuse what this one lets by.
     owed(7),
+    owed(8),
     // Opened by now: the record moves it on, and that move is undone.
     Line {
         row: Elsewhere {
@@ -147,12 +154,20 @@ const LINES: [Line; 13] = [
             ..BACK
         },
         ends: [&[(1, 1)], &[(1, 1)]],
-        ..owed(8)
+        ..owed(9)
     },
     Line {
         stands: Stands::Undone,
         looks: &["lake.look.owed", "lake.look.reopen"],
         ends: [&[(0, 0)], &[(0, 1)]],
+        ..owed(1)
+    },
+    // Moved on from a group past the count: undone in the record by the next
+    // mover, whose sweep after moves it on.
+    Line {
+        stands: Stands::PastTheCount,
+        looks: &["lake.look.owed", "lake.look.raise"],
+        ends: [&[(0, 0)], &[]],
         ..owed(1)
     },
     // The record moves it back by now: that move is undone by the next
@@ -193,6 +208,15 @@ impl Made {
         };
         let short = |url: &str, of: &str, whole: i64| back_at(url, of, whole - 1, "let-go");
         let (a, record, partition) = match stands {
+            Stands::PastTheCount => {
+                let (urls, partition, record) = past_the_count(&tag.replace('-', "_"));
+                return Self {
+                    zeros: vec![of_one(&urls[0])],
+                    urls,
+                    partition,
+                    record,
+                };
+            }
             Stands::LetGoLost | Stands::Undone => {
                 let (url, zero, partition, record) = let_go_lost(&tag.replace('-', "_"));
                 if let Stands::Undone = stands {
@@ -284,7 +308,10 @@ impl Made {
             },
             Arc::new(SystemClock),
         )
-        .through_record(opener(&self.record), taken_by(&self.record, holder))
+        .through_record(
+            opener(&self.record),
+            taken_of(&self.record, holder, self.zeros[0].groups().count()),
+        )
     }
 
     /// Where the range is open, and naming which group.

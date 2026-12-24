@@ -70,6 +70,17 @@ fn owes(row: &Assigned, head: Option<&Head>) -> bool {
         })
 }
 
+/// Whether an item's row changed from `read` to `now` in its token alone: its
+/// group's seat taken, and nothing else.
+fn taken_since(read: &Assigned, now: &Assigned) -> bool {
+    let token = read.token;
+    let but_its_token = Assigned {
+        token,
+        ..now.clone()
+    };
+    now.token != token && *read == but_its_token
+}
+
 /// A compare-and-set on the record that changed nothing, as the store says
 /// it: refused by the record by name, or not answered.
 fn not_set(failed: NotSet) -> StoreError {
@@ -379,7 +390,9 @@ impl Mover {
     }
 
     /// The record's abort of an intended move that did not let go (M2 4.2,
-    /// Abort): open under its group again, its token unchanged. Not made,
+    /// Abort): open under its group again, its token unchanged. Where the
+    /// row changed only in its token since, a take of its group's seat, it is
+    /// read again and aborted as it is now (Crashes). Not made,
     /// the row stays `moving`, for the mover or the next holder of its seat
     /// to undo from the record (Crashes); said.
     fn abort_record(&self, intended: &Intended) {
@@ -388,7 +401,14 @@ impl Mover {
             read: intended.moving.clone(),
         };
         let aborted = Self::seated(seated).and_then(|mover| {
-            assignment::set(&**open, &intended.item, &abort, &mover)
+            let Err(refused) = assignment::set(&**open, &intended.item, &abort, &mover) else {
+                return Ok(());
+            };
+            let read = match self.assigned_now(&intended.item.item) {
+                Ok(Some(row)) if taken_since(&intended.moving, &row) => row,
+                _ => return Err(refused.to_string()),
+            };
+            assignment::set(&**open, &intended.item, &Change::Abort { read }, &mover)
                 .map(|_| ())
                 .map_err(|failed| failed.to_string())
         });
@@ -630,6 +650,11 @@ impl Mover {
         let short = read.short_of_close(partition, &source.named_here(), tip.head);
         let undone = if target >= self.groups.count() {
             Some("its target's group is past the count")
+        } else if read.writer_group >= self.groups.count()
+            && source.token_held(partition)? != Some(read.token)
+        {
+            // Raised only after the intent of the mover that moves it on.
+            Some("its source is let go under another token, its group past the count")
         } else {
             short
                 .as_ref()
@@ -1222,13 +1247,9 @@ impl Mover {
         // here.
         meridian_changes::moves::points::reached("lake.move.intended", partition)
             .map_err(StoreError::Unavailable)?;
-        let switch_asked = std::cell::Cell::new(false);
-        let switch = |through: &Through, closing: u64| {
-            switch_asked.set(true);
-            match through {
-                Through::Intended(intended) => self.switch_record(intended, closing),
-                Through::Named(read) => Ok(read.token),
-            }
+        let switch = |through: &Through, closing: u64| match through {
+            Through::Intended(intended) => self.switch_record(intended, closing),
+            Through::Named(read) => Ok(read.token),
         };
         // Named there already: guarded under the range's row before it is
         // let go (no intent to abort, were its open refused after).
@@ -1241,6 +1262,11 @@ impl Mover {
             Some(Through::Named(read)) => Some(self.reading(partition, read)?),
             None => None,
         };
+        // Moved on from a group past the count, whose take no one makes.
+        let on = (reading.as_ref()).filter(|_| matches!(through, Some(Through::Intended(_))));
+        if let Some(read) = on.filter(|read| read.row().writer_group >= self.groups.count()) {
+            source.raise_let_go(partition, read)?;
+        }
         let switched = through
             .as_ref()
             .map(|through| (through, move |closing: u64| switch(through, closing)));
@@ -1263,13 +1289,14 @@ impl Mover {
             switching.as_ref(),
         );
         if let Some(Through::Intended(intended)) = &through {
-            // Not let go: aborted in the record too (M2 4.2, Abort). Let go
+            // Not let go, or open again by a failover before the switch was
+            // refused: aborted in the record too (M2 4.2, Abort). Let go
             // and not switched: the row stays `moving`, finished or undone
             // from the record (Crashes).
             let open_here = || matches!(source.range_tip(partition), Ok(Some(tip)) if !tip.let_go);
             match &ended {
                 Ok(Ended::Aborted(..)) => self.abort_record(intended),
-                Err(_) if !switch_asked.get() && open_here() => self.abort_record(intended),
+                Err(_) if open_here() => self.abort_record(intended),
                 _ => {}
             }
         }
@@ -1318,6 +1345,18 @@ impl Mover {
         } else {
             0
         };
+        // What the move goes by, asked again after each copy and at each
+        // wait: a move that can no longer switch copies no more (M2 4.2,
+        // Crashes).
+        let still = || match switching {
+            Some(switching) => crate::postgres::at_look("lake.look.copied", partition)
+                .and_then(|()| switching.read.still())
+                .map_err(StoreError::Unavailable),
+            None => Ok(()),
+        };
+        if across {
+            still()?;
+        }
         // Gate: the target's lag under readyLagMs within switchSeconds.
         // A target group whose writer has not taken over in its database
         // is not ready at all: it has no epoch, and a move never makes one
@@ -1336,6 +1375,7 @@ impl Mover {
                     return Ok(aborted(MoveAbortCause::Lag, None));
                 }
                 std::thread::sleep(Duration::from_millis(100));
+                still()?;
                 continue;
             }
             let lag = match self.settings.injected_lag() {
@@ -1371,6 +1411,7 @@ impl Mover {
                 copied = to.copy_range_from(source, partition, copied)?;
             }
             std::thread::sleep(Duration::from_millis(100));
+            still()?;
         }
         // Hold and switch, under the range's row.
         let (switched, times) = source.switch_range_timed(
