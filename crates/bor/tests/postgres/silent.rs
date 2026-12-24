@@ -556,3 +556,136 @@ async fn gated_beside_a_lost_database(lost: fn(&Silence)) -> Result<(), String> 
         Err(late.join("; "))
     }
 }
+
+/// PR 257, the `read_after` wait (DL 2026-12-23 22:20, point 2): a read
+/// carrying the `read_after` of an item written at home in database 0 is
+/// held to that item's head, which is database 0's to answer. With
+/// database 1 silent it should be held within the bound, through the
+/// member of the other group, which did not commit the write and so looks
+/// the head up. Today the look reads every database's heads
+/// (`Spread::heads`), the silent one's too, and the read waits: a member
+/// holds no placement of another group's item in memory to narrow it by.
+/// Red, kept ignored until PR 1b's item 2.
+#[test]
+#[ignore = "not built yet: a read's read_after held by the head of the database the record places its partition in, not every database's (PR 1b item 2)"]
+fn a_read_after_an_item_in_the_first_database_is_held_while_another_is_silent() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let held = runtime.block_on(read_after_beside_a_silent_database());
+    runtime.shutdown_background();
+    if let Err(late) = held {
+        panic!("{late}");
+    }
+}
+
+async fn read_after_beside_a_silent_database() -> Result<(), String> {
+    let (away, at_home) = (partition_of(1, 0), partition_of(0, 0));
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!((h.one.1.of(&away), h.zero.1.of(&at_home)), (0, 0));
+    let account = accounts_in("ACC-SILENT-R", &at_home, 1, &h.zero.0, h.zero.1.as_ref())
+        .await
+        .remove(0);
+    write_within(&h.zero.0, &account, "before", SERVED_WITHIN).await?;
+    let head =
+        blocking(|| h.zero.1.database(0).heads()).map_err(|failed| failed.to_string())?[&at_home];
+    let asked = meridian_bor::store::watermark_of(&[(at_home.clone(), head)].into());
+    silence.falls();
+    let began = Instant::now();
+    let bus = Arc::clone(&h.one.0);
+    let held = tokio::time::timeout(
+        SERVED_WITHIN * 2,
+        tokio::task::spawn_blocking(move || {
+            meridian_bus::read_after::begin_read();
+            bus.reads_after()
+                .answer(LIST_POSITIONS, &asked, || Ok::<(), String>(()))
+                .map(|_| ())
+        }),
+    )
+    .await;
+    let took = began.elapsed();
+    if !matches!(held, Ok(Ok(Ok(())))) || took >= SERVED_WITHIN {
+        return Err(format!(
+            "a read after {at_home}'s head {head}, database 0's, took {took:?}: {held:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// PR 257, the reads (DL 2026-12-23 22:20, point 1; 22:23, point 2): the
+/// arrangement of the first test, and a read naming the account whose
+/// partition the record places in database 0, by its owner's member and by
+/// the other group's, each answered within the bound while database 1 is
+/// silent. Today a read naming an account asks its partition's head in its
+/// owner's home and in every other database first (`Spread::follow_owner`,
+/// an interim), and waits for the silent one; the acts that read an
+/// account's book before their lock wait with it. Refused late, never
+/// answered empty. Red, kept ignored until PR 1b's item 2.
+#[test]
+#[ignore = "not built yet: reads, and the acts that read the book, naming an account in a healthy database answered while another is silent (PR 1b item 2)"]
+fn a_read_naming_an_account_in_the_first_database_is_answered_while_its_owners_home_is_silent() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let read = runtime.block_on(read_beside_a_silent_database());
+    runtime.shutdown_background();
+    if let Err(late) = read {
+        panic!("{late}");
+    }
+}
+
+async fn read_beside_a_silent_database() -> Result<(), String> {
+    let (away, home) = (partition_of(1, 0), partition_of(1, 1));
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    let _swept = Swept::after(&h);
+    assert_eq!((h.one.1.of(&away), h.one.1.of(&home)), (0, 1));
+    let served = accounts_in("ACC-SILENT-Q", &away, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    write_within(&h.one.0, &served, "before", SERVED_WITHIN).await?;
+    silence.falls();
+    let mut late = Vec::new();
+    for (who, member) in [("its owner's", &h.one), ("the other group's", &h.zero)] {
+        let began = Instant::now();
+        let (spread, account) = (Arc::clone(&member.1), served.clone());
+        let read = tokio::time::timeout(
+            SERVED_WITHIN * 2,
+            tokio::task::spawn_blocking(move || spread.journal(&account).map(|j| j.len())),
+        )
+        .await;
+        let took = began.elapsed();
+        if !matches!(&read, Ok(Ok(Ok(entries))) if *entries > 0) || took >= SERVED_WITHIN {
+            late.push(format!("a read by {who} member took {took:?}: {read:?}"));
+        }
+    }
+    if late.is_empty() {
+        Ok(())
+    } else {
+        Err(late.join("; "))
+    }
+}
