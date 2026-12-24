@@ -448,11 +448,20 @@ impl Mover {
                     finished.push(ended);
                 }
                 Ok(None) => {}
-                Err(failed) => tracing::warn!(
-                    partition,
-                    %failed,
-                    "a move the record holds moving was not finished or undone: it stays moving"
-                ),
+                Err(failed) => {
+                    let databases = [held.assigned.database, Some(to.1)];
+                    for database in databases.into_iter().flatten() {
+                        if let Some(store) = self.stores.get(database as usize) {
+                            store.held_as_found(&partition);
+                        }
+                    }
+                    tracing::warn!(
+                        partition,
+                        %failed,
+                        "a move the record holds moving was not finished or undone: it stays \
+                         moving"
+                    );
+                }
             }
         }
         finished
@@ -516,6 +525,8 @@ impl Mover {
         // (M2 4.2 step 5 and Abort).
         source.hold_moving(partition);
         to.hold_moving(partition);
+        meridian_changes::moves::points::reached("book.finish.held", partition)
+            .map_err(StoreError::Unavailable)?;
         let closing = tip.head;
         // Short of its last move's close: never finished there, and what
         // its target holds is not copied over (4.2 step 5; I7).
@@ -768,6 +779,8 @@ impl Mover {
                 "the record names database {here} for {partition}, which this book does not reach"
             ))
         })?;
+        let reading = self.reading(partition, row)?.expect("through the record");
+        let found = to.tip(partition)?;
         let mut whole = Vec::new();
         let mut read = Vec::new();
         for (d, store) in self.stores.iter().enumerate() {
@@ -798,8 +811,7 @@ impl Mover {
         }
         let [source] = whole[..] else {
             let words = assignment::close_held_by(partition, closed, whole.len(), &read);
-            to.hold_one(partition, words.clone());
-            return Err(StoreError::Unavailable(words));
+            return Err(to.hold_as_found(partition, Some(&reading), found.as_ref(), words));
         };
         if row.writer_group >= self.groups.count() {
             return Ok(());
@@ -815,7 +827,6 @@ impl Mover {
             .unwrap_or(row.writer_group);
         meridian_changes::moves::points::reached("book.again.read", partition)
             .map_err(StoreError::Unavailable)?;
-        let reading = self.reading(partition, row)?.expect("through the record");
         let switch = |closing: u64| -> std::result::Result<_, String> {
             if closing != closed {
                 return Err(assignment::not_the_close(
@@ -904,12 +915,11 @@ impl Mover {
         if open(&tip) {
             return Ok(());
         }
-        let holds = tip.map_or(0, |tip| tip.head);
-        if let Some(words) = row.short_of_close(partition, &source.named_here(), holds) {
-            source.hold_one(partition, words.clone());
-            return Err(StoreError::Unavailable(words));
-        }
+        let holds = tip.as_ref().map_or(0, |tip| tip.head);
         let read = self.reading(partition, row)?;
+        if let Some(words) = row.short_of_close(partition, &source.named_here(), holds) {
+            return Err(source.hold_as_found(partition, read.as_ref(), tip.as_ref(), words));
+        }
         let reopened = source.reopen_let_go(partition, row.writer_group, row.token, read.as_ref());
         let epoch = match reopened {
             Ok(epoch) => epoch,

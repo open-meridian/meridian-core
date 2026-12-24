@@ -655,7 +655,6 @@ impl Mover {
     /// above it. A target's row let go elsewhere at the same head, naming
     /// another group, then names this group again, so its database never
     /// answers the range (as a lost commit's).
-    // INTERIM(v32): in a narrow window a book partition held for an open that another mover made first can stay held until the next take; ended by a hold set from what the act answered, as the lake's are
     ///
     /// Only where `settled`, asked under its lock with the record, has
     /// nothing against it: what another database holds of it.

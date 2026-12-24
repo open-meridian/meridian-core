@@ -34,23 +34,7 @@ impl PostgresStore {
         read: Option<&AsRead>,
         under: Option<Token>,
     ) -> Result<Option<Held>> {
-        bounded(tx)?;
-        let held = tx
-            .query_opt(
-                "SELECT state, sequence, coalesce(last_digest, ''::bytea), generation, epoch,
-                        writer_group, copy_whole
-                   FROM book_partition_head WHERE partition = $1 FOR UPDATE",
-                &[&partition],
-            )
-            .map_err(unavailable)?
-            .map(|row| Held {
-                let_go: row.get::<_, &str>(0) == meridian_changes::moves::LET_GO,
-                sequence: row.get::<_, i64>(1).max(0) as u64,
-                digest: row.get(2),
-                token: meridian_changes::captured::stored(row.get(3), row.get(4)),
-                writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),
-                whole: row.get(6),
-            });
+        let held = lock_head(tx, partition)?;
         if let (Some(held), Some(mine)) = (&held, under) {
             if held.token > mine {
                 let head = held.token;
@@ -66,6 +50,139 @@ impl PostgresStore {
             })?;
         }
         Ok(held)
+    }
+
+    /// `partition` held unserved here with `words`, decided on its head as
+    /// `found`, none where it had none: under that head's lock and on the
+    /// record's word, and only while the head is still so. An open by
+    /// another since is not held; one after waits for the lock, and ends the
+    /// hold. Answers the refusal, whose words say which.
+    pub(crate) fn hold_as_found(
+        &self,
+        partition: &str,
+        read: Option<&AsRead>,
+        found: Option<&Tip>,
+        words: String,
+    ) -> StoreError {
+        let run = || -> Result<()> {
+            meridian_changes::moves::points::reached("book.hold.found", partition)
+                .map_err(StoreError::Unavailable)?;
+            let mut conn = self.conn()?;
+            transaction::write(&mut conn, unavailable, |tx| {
+                let held = self.lock_as_read(tx, partition, read, None)?;
+                let same = match (&held, found) {
+                    (None, None) => true,
+                    (Some(held), Some(tip)) => {
+                        (held.let_go, held.sequence, held.token.epoch, held.whole)
+                            == (tip.let_go, tip.head, tip.epoch, tip.whole)
+                            && held.digest == tip.head_digest
+                    }
+                    _ => false,
+                };
+                if !same {
+                    return Err(StoreError::Unavailable(format!(
+                        "{partition}'s head in {} changed since it was read: ask again",
+                        self.named_here()
+                    )));
+                }
+                self.hold_one(partition, words.clone());
+                Ok(())
+            })
+        };
+        match run() {
+            Ok(()) => StoreError::Unavailable(words),
+            Err(failed) => failed,
+        }
+    }
+
+    /// Each item of the take `by` whose open head here is behind the
+    /// sequence its last move closed at, or not known to hold what that move
+    /// copied, or gone, which this writer's raise passed by: held unserved
+    /// and named (M2 4.2 step 5). Looked for first, then each held under its
+    /// head's lock as it is then. By what the take answered: the record is
+    /// not asked again, so a silent one leaves none served short.
+    pub(super) fn hold_short(
+        &self,
+        client: &mut postgres::Client,
+        by: &meridian_changes::TookOver,
+    ) -> Result<()> {
+        let (here, place) = (self.database_number(), self.named_here());
+        let moved: Vec<&str> = by
+            .items
+            .iter()
+            .filter(|held| held.assigned.closed_sequence.is_some())
+            .map(|held| held.item.as_str())
+            .filter(|item| !by.lives_elsewhere(item, here))
+            .collect();
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let short = |partition: &str, head: Option<(bool, u64, bool)>| {
+            let (let_go, holds, marked) = head.unwrap_or_default();
+            if let_go {
+                return None;
+            }
+            by.short_of_close(partition, &place, holds).or_else(|| {
+                (!whole::known_whole(by.closed_at(partition), holds, marked))
+                    .then(|| whole::not_whole_words(partition, &place))
+            })
+        };
+        let heads: std::collections::BTreeMap<String, (bool, u64, bool)> = client
+            .query(
+                "SELECT partition, state = 'let-go', sequence, copy_whole
+                   FROM book_partition_head WHERE partition = ANY($1)",
+                &[&moved],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| {
+                let sequence = row.get::<_, i64>(2).max(0) as u64;
+                (row.get(0), (row.get(1), sequence, row.get(3)))
+            })
+            .collect();
+        for partition in moved {
+            if short(partition, heads.get(partition).copied()).is_none() {
+                continue;
+            }
+            meridian_changes::moves::points::reached("book.hold.found", partition)
+                .map_err(StoreError::Unavailable)?;
+            transaction::write(client, unavailable, |tx| {
+                let held = lock_head(tx, partition)?;
+                let head = held.map(|held| (held.let_go, held.sequence, held.whole));
+                if let Some(words) = short(partition, head) {
+                    tracing::warn!(partition, %words, "a partition is behind its last move's close");
+                    self.hold_one(partition, words);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// What this member holds of `partition` after a mover's act on it was
+    /// refused: a move's hold of it ends where another mover opened it here
+    /// first, as its head says under its lock. One for another reason stays.
+    pub(crate) fn held_as_found(&self, partition: &str) {
+        let moving =
+            meridian_changes::not_served(partition, meridian_changes::moves::OPENED_NOT_YET);
+        if self.fence.serves(partition).err().as_ref() != Some(&moving) {
+            return;
+        }
+        let found = self.conn().and_then(|mut conn| {
+            transaction::write(&mut conn, unavailable, |tx| {
+                if lock_head(tx, partition)?.is_some_and(|held| !held.let_go) {
+                    self.fence
+                        .serve_held_for(&std::collections::BTreeMap::from([(
+                            partition.to_string(),
+                            moving.clone(),
+                        )]));
+                }
+                Ok(())
+            })
+        });
+        if let Err(failed) = found {
+            tracing::warn!(partition, %failed, "a partition's head was not read: it stays held");
+        }
     }
 
     /// `partition`'s head here let go in `tx` at `closing`, for a move or an
@@ -365,4 +482,26 @@ fn named_by(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<
         )
         .map_err(unavailable)?
         .is_some_and(|row| row.get::<_, &str>(0) == partition))
+}
+
+/// `partition`'s head here locked in `tx`, none where it holds none. `tx`
+/// is bounded from here on ([`bounded`]).
+fn lock_head(tx: &mut Transaction<'_>, partition: &str) -> Result<Option<Held>> {
+    bounded(tx)?;
+    Ok(tx
+        .query_opt(
+            "SELECT state, sequence, coalesce(last_digest, ''::bytea), generation, epoch,
+                    writer_group, copy_whole
+               FROM book_partition_head WHERE partition = $1 FOR UPDATE",
+            &[&partition],
+        )
+        .map_err(unavailable)?
+        .map(|row| Held {
+            let_go: row.get::<_, &str>(0) == meridian_changes::moves::LET_GO,
+            sequence: row.get::<_, i64>(1).max(0) as u64,
+            digest: row.get(2),
+            token: meridian_changes::captured::stored(row.get(3), row.get(4)),
+            writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),
+            whole: row.get(6),
+        }))
 }

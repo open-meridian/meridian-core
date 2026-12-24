@@ -574,7 +574,8 @@ impl PostgresStore {
     ) -> Result<u64> {
         let here = self.database_number();
         let mine = self.groups.mine();
-        let tip = match (self.tip(partition)?, row.closed_sequence) {
+        let found = self.tip(partition)?;
+        let tip = match (found.clone(), row.closed_sequence) {
             (Some(tip), _) => tip,
             // The head the copy made here, lost with the rest of it.
             (None, Some(_)) => Tip::default(),
@@ -588,8 +589,7 @@ impl PostgresStore {
             && !whole::known_whole(row.closed_sequence, tip.head, tip.whole)
         {
             let words = whole::not_whole_words(partition, &self.named_here());
-            self.hold_one(partition, words.clone());
-            return Err(StoreError::Unavailable(words));
+            return Err(self.hold_as_found(partition, read, found.as_ref(), words));
         }
         if !tip.let_go && row.short_of_close(partition, "", tip.head).is_none() {
             // Opened already: the open below finds it so, never opened
@@ -623,8 +623,7 @@ impl PostgresStore {
                 closing,
                 holds,
             );
-            self.hold_one(partition, words.clone());
-            return Err(StoreError::Unavailable(words));
+            return Err(self.hold_as_found(partition, read, found.as_ref(), words));
         }
         let chained = tip.held >= tip.head
             && self.chain_of(partition, 0, &[], tip.held)?.ok().as_ref() == Some(&tip.held_digest);
@@ -638,8 +637,7 @@ impl PostgresStore {
                     tip.held
                 ),
             );
-            self.hold_one(partition, words.clone());
-            return Err(StoreError::Unavailable(words));
+            return Err(self.hold_as_found(partition, read, found.as_ref(), words));
         }
         let epoch = self.open_under(
             partition,
@@ -664,48 +662,6 @@ impl PostgresStore {
     /// This database, as this store's messages name it.
     pub(crate) fn named_here(&self) -> String {
         format!("book database {}", self.database_number())
-    }
-
-    /// Each item of the take `by` whose open head here is behind the
-    /// sequence its last move closed at, which this writer's raise passed
-    /// by, held unserved and named with both (M2 4.2 step 5).
-    pub(super) fn hold_short(
-        &self,
-        client: &mut impl GenericClient,
-        by: &meridian_changes::TookOver,
-    ) -> Result<()> {
-        let here = self.database_number();
-        let moved: Vec<&str> = by
-            .items
-            .iter()
-            .filter(|held| held.assigned.closed_sequence.is_some())
-            .map(|held| held.item.as_str())
-            .filter(|item| !by.lives_elsewhere(item, here))
-            .collect();
-        if moved.is_empty() {
-            return Ok(());
-        }
-        for row in client
-            .query(
-                "SELECT partition, sequence, copy_whole FROM book_partition_head
-                  WHERE partition = ANY($1) AND state = 'open'",
-                &[&moved],
-            )
-            .map_err(unavailable)?
-        {
-            let partition: &str = row.get(0);
-            let holds = row.get::<_, i64>(1).max(0) as u64;
-            let place = self.named_here();
-            let words = by.short_of_close(partition, &place, holds).or_else(|| {
-                (!whole::known_whole(by.closed_at(partition), holds, row.get(2)))
-                    .then(|| whole::not_whole_words(partition, &place))
-            });
-            if let Some(words) = words {
-                tracing::warn!(partition, %words, "a partition is behind its last move's close");
-                self.hold_one(partition, words);
-            }
-        }
-        Ok(())
     }
 
     /// What this writer's open of `partition` goes by: `row`, as read, and

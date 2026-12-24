@@ -11,6 +11,8 @@ mod absent;
 mod as_read;
 #[path = "closes/forgets.rs"]
 mod forgets;
+#[path = "closes/holds.rs"]
+mod holds;
 #[path = "closes/lower.rs"]
 mod lower;
 #[path = "closes/mark.rs"]
