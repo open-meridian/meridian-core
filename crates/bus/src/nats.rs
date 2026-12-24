@@ -718,7 +718,10 @@ impl Backend for NatsBackend {
     }
 
     fn refused(&self, topic: &str) -> crate::backend::Refusals {
-        self.refused.now(&Self::subject(topic))
+        crate::backend::Refusals {
+            lost: self.client.connection_state() != async_nats::connection::State::Connected,
+            ..self.refused.now(&Self::subject(topic))
+        }
     }
 
     fn reconnect(&self) -> crate::backend::Settled<'_> {

@@ -4,7 +4,14 @@
 //!
 //! **One predicate, used twice.** A standby may take the Lease, and is
 //! ready, where the broker took its last ask of its writer on the
-//! connection it has now ([`Asked::not_taking`]). Ready needs the broker
+//! connection it has now ([`Asked::not_taking`]); with no connection now,
+//! neither. A connection that drops turns it not ready from its next ask
+//! until the first ask taken on the connection made, about a second after
+//! it, and moves no seat: its writer's Lease is not its to take, a free
+//! one waits for a member the broker takes, and a writer keeps its own
+//! through the gap (M5 7.2). With the broker down for every member and
+//! the writer gone, the Lease stays free until a member's connection is
+//! made and its ask taken. Ready needs the broker
 //! to have held the tail's subscription too ([`held`]), and rests on its
 //! database having answered before it stood by (its schema verified at its
 //! start).
@@ -74,6 +81,8 @@ pub(crate) enum NotTaking {
     NotAskedYet,
     /// The broker refused its ask on the connection it has now.
     Refused,
+    /// It has no connection to the broker now.
+    NoConnection,
 }
 
 /// What a standby says, once, while the broker refuses its ask and its
@@ -90,6 +99,8 @@ pub(crate) const NOT_READY_REFUSED: &str =
     "a standby: not ready, the broker refused its ask on this connection";
 pub(crate) const NOT_READY_NOT_ASKED: &str =
     "a standby: not ready, nothing asked yet on this connection";
+pub(crate) const NOT_READY_NO_CONNECTION: &str =
+    "a standby: not ready, it has no connection to the broker now";
 pub(crate) const NOT_READY_TAIL: &str =
     "a standby: not ready, the broker does not hold its change log's tail yet";
 
@@ -136,14 +147,16 @@ impl Asked {
     /// dropped under a refused member clears the count and keeps its
     /// number until the next is made, and a server may say its refusal
     /// after the ask stopped waiting. A member never refused keeps "taken"
-    /// through asks that hear nothing, so a frozen writer or a broker that
-    /// is down blocks no takeover. What is left: one ask's second in which
-    /// a first refusal said late reads as taken.
+    /// through asks that hear nothing, so a frozen writer blocks no
+    /// takeover. An ask made with no connection ([`Refusals::lost`]) is no
+    /// ask on any: the verdict before it does not stand through the gap.
+    /// What is left: one ask's second in which a first refusal said late
+    /// reads as taken.
     // INTERIM(v33): a server's first refusal of an ask counted after the ask stopped waiting reads as taken for that one ask's second; a seat taken in it ends by the refused writer's step-down (M2 4.1.2)
     pub(crate) fn asked(&self, before: Refusals, after: Refusals, taken: bool) {
         let on = after.connection;
         let mut said = self.said();
-        said.ask = if before.connection != on {
+        said.ask = if before.connection != on || before.lost || after.lost {
             Ask::NotYet
         } else if !taken && (after.publishes > 0 || said.ask == Ask::Refused(on)) {
             Ask::Refused(on)
@@ -153,12 +166,17 @@ impl Asked {
     }
 
     /// Why this standby takes no free Lease now: none where its last ask
-    /// was taken by its server on the connection it has now.
+    /// was taken by its server on the connection it has now. With no
+    /// connection now it takes none, whatever its last ask said: the
+    /// broker takes its traffic on none (the coordinator, 2026-12-23).
     pub(crate) fn not_taking(&self) -> Option<NotTaking> {
-        let now = self.refusals().connection;
+        let now = self.refusals();
+        if now.lost {
+            return Some(NotTaking::NoConnection);
+        }
         match self.said().ask {
-            Ask::Taken(on) if on == now => None,
-            Ask::Refused(on) if on == now => Some(NotTaking::Refused),
+            Ask::Taken(on) if on == now.connection => None,
+            Ask::Refused(on) if on == now.connection => Some(NotTaking::Refused),
             _ => Some(NotTaking::NotAskedYet),
         }
     }
@@ -237,6 +255,7 @@ impl Asked {
         }
         let connection = self.refusals().connection;
         let why = match self.not_taking() {
+            Some(NotTaking::NoConnection) => NOT_READY_NO_CONNECTION,
             Some(NotTaking::Refused) => NOT_READY_REFUSED,
             Some(NotTaking::NotAskedYet) => NOT_READY_NOT_ASKED,
             None if !tail_held => NOT_READY_TAIL,

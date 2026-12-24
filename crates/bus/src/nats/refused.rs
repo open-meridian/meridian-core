@@ -139,6 +139,7 @@ impl Refused {
             connection,
             subscriptions,
             publishes,
+            lost: false,
         }
     }
 

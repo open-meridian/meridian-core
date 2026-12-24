@@ -37,6 +37,9 @@ struct Broker {
     unsettled: AtomicBool,
     /// How long the broker takes to settle a subscription asked of it.
     settles_in: std::sync::Mutex<Duration>,
+    /// Whether the member's connection is lost, the next not made yet: its
+    /// asks hear nothing, and nothing is said of them.
+    lost: AtomicBool,
 }
 
 /// When a server's refusal of an ask is counted.
@@ -75,6 +78,13 @@ impl meridian_bus::Backend for Broker {
         timeout: Duration,
     ) -> meridian_bus::Answer<'a> {
         Box::pin(async move {
+            if self.lost.load(Ordering::SeqCst) {
+                tokio::time::sleep(timeout).await;
+                return Err(meridian_bus::BusError::Timeout {
+                    topic: topic.to_string(),
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
             if !self.refuses_asks.load(Ordering::SeqCst) {
                 // Taken, and nobody serves it.
                 return Err(meridian_bus::BusError::NoHandler(topic.to_string()));
@@ -102,6 +112,7 @@ impl meridian_bus::Backend for Broker {
             connection: self.connection.load(Ordering::SeqCst),
             subscriptions: self.subscriptions.load(Ordering::SeqCst),
             publishes: self.publishes.load(Ordering::SeqCst),
+            lost: self.lost.load(Ordering::SeqCst),
         }
     }
     fn reconnect(&self) -> meridian_bus::Settled<'_> {
@@ -139,6 +150,7 @@ impl Broker {
     /// `subscriptions` of its change log's and, where `asks`, its asks.
     fn made_again(&self, subscriptions: u64, asks: bool) {
         self.connection.fetch_add(1, Ordering::SeqCst);
+        self.lost.store(false, Ordering::SeqCst);
         self.subscriptions.store(subscriptions, Ordering::SeqCst);
         self.publishes.store(0, Ordering::SeqCst);
         self.refuses_asks.store(asks, Ordering::SeqCst);
@@ -159,6 +171,7 @@ fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
         next: std::sync::Mutex::default(),
         unsettled: AtomicBool::new(false),
         settles_in: std::sync::Mutex::default(),
+        lost: AtomicBool::new(false),
     });
     let bus = Arc::new(Bus::single(
         named,
@@ -785,6 +798,125 @@ async fn a_refused_standby_whose_connection_drops_stays_refused_through_the_gap(
     );
     assert!(!seen.is_ready());
     following.abort();
+}
+
+/// The coordinator's ruling of 2026-12-23, from the one property: a member
+/// with no connection to the broker now could not take the seat, so it is
+/// not ready and takes no free Lease, and its last verdict does not stand
+/// through the gap. Its connection made again, nothing is asked on it yet;
+/// its ask taken there, it is ready and takes the Lease. No seat moved
+/// because the connection dropped (M5 7.2): the Lease was free before it
+/// and is taken once, after. Before, "taken" stood through every ask that
+/// heard nothing, and the member read ready and took the Lease with no
+/// connection at all.
+#[tokio::test(start_paused = true)]
+async fn a_standby_with_no_connection_to_the_broker_is_not_ready_and_takes_no_free_lease() {
+    use super::super::asked::NOT_READY_NO_CONNECTION;
+    let logged = Warned::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer({
+                let logged = logged.clone();
+                move || logged.clone()
+            })
+            .finish(),
+    );
+    let (broker, bus) = a_broker("no-connection");
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let on = |connection: u64| Refusals {
+        connection,
+        ..Refusals::default()
+    };
+    // Its ask taken on its first connection: it could take the Lease.
+    seen.asked(on(1), on(1), true);
+    assert_eq!(seen.not_taking(), None);
+    assert!(seen.ready([true, true], false));
+    // The connection is lost, the next not made: at once it takes nothing,
+    // whatever its last ask said.
+    broker.lost.store(true, Ordering::SeqCst);
+    assert_eq!(
+        seen.not_taking(),
+        Some(NotTaking::NoConnection),
+        "no connection now: it could not take the seat"
+    );
+    let api = Unreliable::default();
+    let looking = a_standby_looking(&api, "bor-b_1", &seen);
+    // Three asks that hear nothing, as its following makes them.
+    for _ in 0..3 {
+        let lost = Refusals {
+            lost: true,
+            ..on(1)
+        };
+        seen.asked(lost, lost, false);
+        assert!(
+            !seen.ready([true, true], false),
+            "no connection now: not ready"
+        );
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+    }
+    assert_eq!(logged.count(NOT_READY_NO_CONNECTION), 1, "said once");
+    assert_eq!(
+        holder(&api),
+        None,
+        "no connection for three looks: the free Lease is not taken"
+    );
+    // Made again, at a server that takes its ask: nothing asked on it yet.
+    broker.made_again(0, false);
+    assert_eq!(seen.not_taking(), Some(NotTaking::NotAskedYet));
+    assert!(!seen.ready([true, true], false));
+    seen.asked(on(2), on(2), true);
+    assert!(
+        seen.ready([true, true], false),
+        "its ask taken on the connection made: ready"
+    );
+    assert!(
+        tokio::time::timeout(3 * SECOND, looking)
+            .await
+            .expect("it takes the Lease within its next looks")
+            .expect("its look"),
+        "it holds the lease"
+    );
+    assert_eq!(
+        holder(&api),
+        Some("bor-b_1".into()),
+        "one take, of a Lease free throughout: no seat moved for the lost connection"
+    );
+}
+
+/// A connection lost and made again with no ask between is the same: the
+/// verdict of the connection before does not stand on the one made, by
+/// its number, and the Lease that names a member with no connection --
+/// by a take whose answer was lost -- stays its own: a writer's seat does
+/// not move because the broker's connection dropped (M5 7.2).
+#[tokio::test(start_paused = true)]
+async fn a_lease_that_names_a_member_with_no_connection_stays_its_own() {
+    let api = Unreliable::default();
+    let mut taker = a_member(&api, "bor-b_1");
+    assert_eq!(
+        taker.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let taken = api.held.lock().unwrap().clone().unwrap().transitions;
+    let (broker, bus) = a_broker("named-no-connection");
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    broker.lost.store(true, Ordering::SeqCst);
+    assert_eq!(seen.not_taking(), Some(NotTaking::NoConnection));
+    let looking = a_standby_looking(&api, "bor-b_1", &seen);
+    assert!(
+        tokio::time::timeout(3 * SECOND, looking)
+            .await
+            .expect("it finds the Lease its own")
+            .expect("its look"),
+        "the Lease names it: it holds it"
+    );
+    assert_eq!(holder(&api), Some("bor-b_1".into()));
+    assert_eq!(
+        api.held.lock().unwrap().clone().unwrap().transitions,
+        taken,
+        "kept, never released and taken again"
+    );
 }
 
 /// A standby's log says why it is or is not ready once each time that

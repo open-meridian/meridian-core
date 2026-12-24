@@ -933,6 +933,10 @@ pub struct Refusals {
     /// The refusals of a publish to the topic, one for each time a server
     /// said it: a request refused again is counted again.
     pub publishes: u64,
+    /// Whether the member has no connection now: the one counted on was
+    /// lost and the next is not made yet. Nothing is refused on none, and
+    /// nothing is taken either.
+    pub lost: bool,
 }
 
 /// A transport the bus can route onto.

@@ -213,12 +213,14 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
             }
         }
         // The gate (M2 4.1.2; `asked.rs`): a standby whose ask the broker
-        // refused on its present connection, or that has asked nothing on
-        // it yet, watches the Lease and takes nothing. One that names this
-        // member already, by a take whose answer was lost, is released
-        // where the member is refused -- no seat is held on a connection
-        // that refuses its change log -- and looked at as its own where
-        // nothing is asked yet.
+        // refused on its present connection, that has asked nothing on it
+        // yet, or that has no connection now, watches the Lease and takes
+        // nothing. One that names this member already, by a take whose
+        // answer was lost, is released where the member is refused -- no
+        // seat is held on a connection that refuses its change log -- and
+        // looked at as its own otherwise: no refusal is shown, and a seat
+        // does not move for a connection lost or just made (M5 7.2).
+        // INTERIM(v33): a Lease that names a member on a connection where nothing is asked yet, or with none, is kept as its own with no ask taken first; safe because the take that named it passed this gate, and a writer the broker refuses there gives the Lease up within a lease duration and its reconnect (refused.rs)
         if let Some(why) = seen.and_then(Asked::not_taking) {
             let watched = elector.watch(Instant::now()).await;
             let mine = matches!(&watched, Ok(Some(holder)) if *holder == elector.settings().holder);
