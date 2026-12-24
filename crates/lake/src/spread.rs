@@ -414,7 +414,7 @@ impl Spread {
                         }
                         Ok(recorded) => match &mut answers[at] {
                             Some(Ok(into)) => merged(dataset, into, recorded),
-                            // INTERIM(v32): a write's rows of one dataset recorded in one database beside a refusal of the rest in another are answered by the refusal alone and are not published live, so live readers hear them only by catching up, and sent again they are found unchanged and not published either; until what a database recorded is published whatever another refused
+                            // INTERIM(v32): a write's rows of one dataset recorded in one database beside a refusal of the rest in another are answered by the refusal alone and are not published live, so live readers hear them only by catching up, and sent again those kept are found unchanged and not published either, and those served and not kept are served and numbered again; until what a database recorded is published whatever another refused
                             Some(Err(_)) => {}
                             none => *none = Some(Ok(recorded)),
                         },
@@ -1193,7 +1193,7 @@ impl Store for Spread {
                 if answers[at].is_some() {
                     continue;
                 }
-                // INTERIM(v32): a key the lake holds no version of, in two writes of one batch of the stream under a record and the one that replaced it, where one writer group writes the two subjects' ranges in two databases and the first write's is in its own: each write is routed by what is committed and its own database's are committed last, so the key is begun in both databases and both writes are answered a success; ended by v32.2 (A2), which takes the stream off the write path
+                // INTERIM(v32): a key the lake holds no version of, in two writes of one batch, the stream's or two callers' in one lane, under a record and the one that replaced it, where one writer group writes the two subjects' ranges in two databases: each write is routed by its own subject, so the key is begun in both databases and both are answered a success; ended in v32.2 (A2) by `routed` taking a batch's anchors once over all its rows of the dataset, proved on both paths
                 if self.write_dbs(dataset, rows)?.iter().all(|d| *d == own) {
                     places.push(at);
                     here.push((dataset.clone(), rows.clone()));

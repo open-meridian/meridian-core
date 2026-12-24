@@ -55,14 +55,26 @@ fn two_rows(
     rows: [(&str, &str); 2],
     sequence: u64,
 ) -> meridian_lake::write_ahead::Taken {
+    let rows = rows.map(|(key, subject)| trade(dataset, key, subject, 7_100));
+    one_write_of(dataset, rows.into(), sequence)
+}
+
+/// [`a_callers_write`] in `dataset`'s chain, of `rows`, whichever datasets
+/// they are of.
+fn one_write_of(
+    dataset: &str,
+    rows: Vec<Observation>,
+    sequence: u64,
+) -> meridian_lake::write_ahead::Taken {
     use prost::Message;
-    let mut write = a_callers_write(dataset, rows[0].0, rows[0].1, sequence, 5_000);
-    let trades = rows.map(|(key, subject)| match trade(dataset, key, subject, 7_100) {
+    let key = rows[0].meta().row_key.clone();
+    let mut write = a_callers_write(dataset, &key, rows[0].subject(), sequence, 5_000);
+    let trades = rows.into_iter().map(|row| match row {
         Observation::Trade(trade) => *trade,
         _ => unreachable!(),
     });
     write.envelope.payload = meridian_domain::v1::RecordTradesRequest {
-        trades: trades.into(),
+        trades: trades.collect(),
         want_id: String::new(),
     }
     .encode_to_vec();
@@ -697,13 +709,43 @@ fn a_new_key_twice_in_one_batch_is_recorded_only_where_an_alias_joins_its_subjec
     assert_eq!(store.heads().unwrap()[&dataset], head, "nothing of them");
 }
 
+/// `write` taken by `writer`, refused with `why` and passed: each of
+/// `datasets` is warned of once, with its rows and why, the first refused and
+/// the rest never tried behind it.
+fn each_said_once(
+    writer: &mut meridian_lake::write_ahead::Writer,
+    write: meridian_lake::write_ahead::Taken,
+    datasets: &[(&str, u32)],
+    why: &str,
+) {
+    let next = write.sequence + 1;
+    let heard = Heard::default();
+    let answers =
+        tracing::subscriber::with_default(heard.clone(), || writer.take(vec![write])).unwrap();
+    let refused = answers[0].1.as_ref().expect_err("refused");
+    assert!(refused.contains(why), "{refused}");
+    assert_eq!(writer.next(), next, "passed");
+    let warned = heard.0.lock().unwrap().clone();
+    let said: Vec<_> = (warned.iter())
+        .filter(|line| line.contains("passed over"))
+        .collect();
+    for (dataset, rows) in datasets {
+        let named = said.iter().filter(|line| {
+            line.contains(&format!("dataset=\"{dataset}\""))
+                && line.contains(&format!("rows={rows} "))
+                && line.contains(why)
+        });
+        assert_eq!(named.count(), 1, "{rows} of {dataset}: {warned:?}");
+    }
+    assert_eq!(said.len(), datasets.len(), "{warned:?}");
+}
+
 /// One write of two datasets, the first kept and refused as its key was
 /// recorded under another subject, the second served and not kept: the
 /// second is never tried, the stream's place past it, and that is said with
 /// its dataset, its rows and why. Before, nothing named it.
 #[test]
 fn a_part_never_tried_behind_a_refused_one_is_warned_of() {
-    use prost::Message;
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _on = runtime.enter();
     let lake = Lake::new();
@@ -717,38 +759,97 @@ fn a_part_never_tried_behind_a_refused_one_is_warned_of() {
     let begun = two_rows(&first, [("p1", &subject), ("p2", &subject)], 1);
     let answers = writer.take(vec![begun]).expect("taken");
     assert!(answers.iter().all(|(_, said)| said.is_ok()), "{answers:?}");
-    let mut write = a_callers_write(&first, "p1", &subject, 2, 5_000);
-    let trades = [
+    let rows = vec![
         trade(&first, "p1", &unique("LCL-ANOTHER"), 7_100),
         trade(&second, "s1", &subject, 7_100),
         trade(&second, "s2", &subject, 7_100),
     ];
-    write.envelope.payload = meridian_domain::v1::RecordTradesRequest {
-        trades: trades
-            .map(|trade| match trade {
-                Observation::Trade(trade) => *trade,
-                _ => unreachable!(),
-            })
-            .into(),
-        want_id: String::new(),
-    }
-    .encode_to_vec();
-    let heard = Heard::default();
-    let answers =
-        tracing::subscriber::with_default(heard.clone(), || writer.take(vec![write])).unwrap();
-    let refused = answers[0].1.as_ref().expect_err("its first part's");
-    assert!(refused.contains("fixes its first subject"), "{refused}");
-    assert_eq!(writer.next(), 3, "passed");
-    let warned = heard.0.lock().unwrap().clone();
-    for (dataset, rows) in [(&first, 1), (&second, 2)] {
-        assert!(
-            warned.iter().any(|line| line.contains("passed over")
-                && line.contains(&format!("dataset=\"{dataset}\""))
-                && line.contains(&format!("rows={rows}"))
-                && line.contains("fixes its first subject")),
-            "{rows} of {dataset} never tried, and not said: {warned:?}"
-        );
-    }
+    each_said_once(
+        &mut writer,
+        one_write_of(&first, rows, 2),
+        &[(&first, 1), (&second, 2)],
+        "fixes its first subject",
+    );
+}
+
+/// The same of a write whose datasets are all served and not kept, the first
+/// refused as another database holds it unserved: the two behind it are never
+/// tried, and each is named once. Before, neither was.
+#[test]
+fn every_part_never_tried_behind_a_refused_serve_is_warned_of() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let lake = Lake::new();
+    let (first, subject) = lake.standing_in(1, "a-held");
+    let (second, _) = lake.standing_in(0, "b-served");
+    let (third, _) = lake.standing_in(0, "c-served");
+    let (_stores, member) = lake.fresh();
+    member
+        .take_over(&meridian_changes::TookOver {
+            token: Some(meridian_changes::token::Token {
+                generation: 1,
+                epoch: 2,
+            }),
+            items: vec![
+                held_in(&first, 1, Some(9)),
+                held_in(&second, 0, None),
+                held_in(&third, 0, None),
+            ],
+            ..meridian_changes::TookOver::unnamed("a test")
+        })
+        .unwrap();
+    let all = [&*first, &*second, &*third];
+    let (served, mut writer) = streaming(member, &all);
+    let mut licences = kept(&all);
+    licences.licences = all.map(|dataset| not_kept(dataset).licences).concat();
+    served.configured(&licences);
+    let rows = vec![
+        trade(&first, "s1", &subject, 7_100),
+        trade(&second, "s2", &subject, 7_100),
+        trade(&second, "s3", &subject, 7_100),
+        trade(&third, "s4", &subject, 7_100),
+    ];
+    each_said_once(
+        &mut writer,
+        one_write_of(&first, rows, 1),
+        &[(&first, 1), (&second, 2), (&third, 1)],
+        "until it is copied again",
+    );
+}
+
+/// The same behind a count that comes short: a write in the chain of a
+/// dataset in one range, served and not kept, which also holds a row of a
+/// kept one split between groups, in the other group's range. That row is the
+/// other group's to record and is not counted here, so the write is refused
+/// and the serve never tried. Before, nothing named it.
+#[test]
+fn a_part_never_tried_behind_a_short_count_is_warned_of() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _on = runtime.enter();
+    let a = crossed("short-count");
+    let (low, _) = halves_of("short-count-3");
+    let served = (0..)
+        .map(|n| unique(&format!("coinbase-1:served{n}")))
+        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == 0)
+        .unwrap();
+    let member = &a.members[0];
+    let (_bus, lake) = ha_lake_and_bus(member.clone(), member.groups(), "coinbase-1", &served);
+    let mut licences = kept(&[&a.dataset, &served]);
+    licences.licences = not_kept(&served).licences;
+    lake.configured(&licences);
+    let mut writer =
+        meridian_lake::write_ahead::Writer::start(lake, "LAKE_WRITE_AHEAD", 0).unwrap();
+    let rows = vec![
+        trade(&a.dataset, "n1", &low, 7_100),
+        trade(&served, "s1", &low, 7_100),
+        trade(&served, "s2", &low, 7_100),
+    ];
+    each_said_once(
+        &mut writer,
+        one_write_of(&served, rows, 1),
+        &[(&served, 2)],
+        "0 of this write's 1 rows are accounted for",
+    );
 }
 
 /// The versions of key "n" each range holds, in each of `lake`'s databases.

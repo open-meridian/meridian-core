@@ -255,11 +255,14 @@ pub fn ranges_of_rows(
 /// row is routed to, the database it is written in and the range it is
 /// served in, whether or not the lake keeps it (the ruling of 2026-12-24): a
 /// key can hold an anchor from when its dataset was kept, and by two rules
-/// one group takes a row the store then finds another's. A row recorded is placed by the anchor its key is held
-/// under, whichever subject it names, and a key held under another subject
-/// than its row's is one an alias names both of, or the row is refused (the
-/// lake's rule 5): so the replaced one counts as the one that stays does,
-/// and no anchor is read for a subject no alias names.
+/// one group takes a row the store then finds another's.
+///
+/// A row recorded is placed by the anchor its key is held under, whichever
+/// subject it names, and a key held under another subject than its row's is
+/// one an alias names both of, or, where the key's held version is in the
+/// database the row is written in, the row is refused (rule 5); held in
+/// another database, it is not found. So the replaced one counts as the one
+/// that stays does, and no anchor is read for a subject no alias names.
 ///
 /// Nothing is read of a dataset this member knows no ranges of. The aliases
 /// or the anchors unread, the rows' ranges are not known, and the write is
@@ -274,6 +277,7 @@ pub(crate) fn anchors_of_rows(
     rows: &[Observation],
 ) -> crate::store::Result<Vec<u16>> {
     let key = |row: &Observation| (row.data_type().code(), row.meta().row_key.clone());
+    // INTERIM(v32): with one writer group a member knows no ranges of a dataset split into several, so a row served and not kept whose key was first recorded under another record of a replacement goes by its own subject and not by that anchor, and can be served in another range than its key's; so can one by a member of several groups that has not read the split yet, where its own group writes that range; ended by rows PR 1b
     let mut anchors = if groups.ranges_of(dataset).is_empty() {
         BTreeMap::new()
     } else {
@@ -281,6 +285,7 @@ pub(crate) fn anchors_of_rows(
         let named: BTreeSet<String> = (store.aliases().map_err(unread)?.into_iter())
             .flat_map(|(replaced, stays)| [replaced, stays])
             .collect();
+        // INTERIM(v32): a key held in one database, sent under a subject no alias joins to its own whose range is in another database, one group's or another's, is recorded there as a new key and answered a success, where the spec refuses it INVALID_ARGUMENT (scale-out 6.1); nothing recorded is lost; the proposal that prices a probe of every key is decided with A2's direct-write cost, and this line ends by its outcome
         let renamed: Vec<(i16, String)> = rows
             .iter()
             .filter(|row| named.contains(row.subject()))
@@ -768,7 +773,8 @@ fn row_keys(rows: &[Observation]) -> Vec<(i16, String)> {
         .collect()
 }
 
-/// `rows` of `dataset` refused as the stream's place moves past them, said:
+/// `rows` of `dataset` refused as the stream's place moves past them, or
+/// never tried behind what `failed` says of their write, said:
 /// their caller may hear nothing of it.
 fn passed_over(dataset: &str, rows: usize, failed: &dyn std::fmt::Display) {
     tracing::warn!(
@@ -3200,17 +3206,11 @@ impl Lake {
                         }
                     }
                 }
-                if let Some(refused) = refused {
-                    for (dataset, rows) in &write.unkept {
-                        passed_over(dataset, rows.len(), &refused);
-                    }
-                    return Err(refused);
-                }
                 // Every row of a kept dataset accounted for (ruled
                 // 2026-11-15); a write whose ranges span groups is held to
                 // it once every group's part is in, where it is answered.
                 let counted = said.reply.recorded + said.reply.restated + said.reply.unchanged;
-                if !write.spans && counted < write.sent.kept {
+                if refused.is_none() && !write.spans && counted < write.sent.kept {
                     tracing::warn!(
                         counted,
                         sent = write.sent.kept,
@@ -3221,18 +3221,27 @@ impl Lake {
                     // INTERIM(v32): marked with contract 31's row 24 (review-p31b-2 F1); v32.2 takes the stream off the write path, and this answer with it.
                     // A short count with no hand-off is the scale-out spec's
                     // 6.7, "an answer accounts for every row", not row 24's.
-                    return Err(crate::write_ahead::unaccounted(counted, write.sent.kept));
+                    refused = Some(crate::write_ahead::unaccounted(counted, write.sent.kept));
                 }
-                // INTERIM(v32): a row of the stream served and not kept is served once the stream's place has moved past its write, so where its serve is then refused (its range moved or held since its owners were read, its database not answering, or the aliases or anchors that place it unread), with a warning in the log, or is never tried (another part of its write refused first, or this member stopped between the two), no reader is served it; ended by v32.2, which takes the stream off the write path
+                // INTERIM(v32): a row of the stream served and not kept is served once the stream's place has moved past its write, so where its serve is then refused (its range moved or held since its owners were read, its database not answering, or the aliases or anchors that place it unread), or is never tried behind another part of its write refused or a count of its rows come short, each with a warning in the log, or this member stops between the two, with none, no reader is served it; ended by v32.2, which takes the stream off the write path
                 for (dataset, rows) in write.unkept {
                     let count = rows.len();
-                    let served = self
-                        .write_one(&dataset, rows, &write.want_id, write.shard.as_ref(), now)
-                        .map_err(|failed| {
+                    // Behind a refusal none is tried, and each is said.
+                    if let Some(refused) = &refused {
+                        passed_over(&dataset, count, refused);
+                        continue;
+                    }
+                    match self.write_one(&dataset, rows, &write.want_id, write.shard.as_ref(), now)
+                    {
+                        Ok(served) => self.published(&dataset, &served, &mut said),
+                        Err(failed) => {
                             passed_over(&dataset, count, &failed);
-                            refusal_of(failed, write.field, &write.keys)
-                        })?;
-                    self.published(&dataset, &served, &mut said);
+                            refused = Some(refusal_of(failed, write.field, &write.keys));
+                        }
+                    }
+                }
+                if let Some(refused) = refused {
+                    return Err(refused);
                 }
                 let reply = self.answered(said, &write.want_id, &write.envelope, now)?;
                 Ok((

@@ -307,6 +307,7 @@ pub(crate) fn same_record(aliases: &BTreeMap<String, String>, was: &str, is: &st
         }
         false
     };
+    // INTERIM(v32): two records each replaced by a third are one record, but a key held under one and sent under the other is refused as another record's (INVALID_ARGUMENT; sent under the one that stays it is taken); ended by rows PR 1b, where `same_record` compares the records the two subjects stay as
     was == is || reaches(was, is) || reaches(is, was)
 }
 
