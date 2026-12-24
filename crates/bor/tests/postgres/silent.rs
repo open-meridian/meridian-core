@@ -289,6 +289,12 @@ async fn order_within<M: Message, R: Message + Default>(
 
 /// One call proposed and released in `account` through `bus`.
 async fn call_released(bus: &Bus, account: &str, within: Duration) -> Result<Order, String> {
+    let order = call_proposed(bus, account, within).await?;
+    call_let_go(bus, &order, within).await
+}
+
+/// One call proposed in `account` through `bus`.
+async fn call_proposed(bus: &Bus, account: &str, within: Duration) -> Result<Order, String> {
     let proposed: OrderReply = order_within(
         bus,
         PROPOSE_ORDER,
@@ -309,7 +315,11 @@ async fn call_released(bus: &Bus, account: &str, within: Duration) -> Result<Ord
         within,
     )
     .await?;
-    let order = proposed.order.unwrap();
+    Ok(proposed.order.unwrap())
+}
+
+/// `order` released through `bus`.
+async fn call_let_go(bus: &Bus, order: &Order, within: Duration) -> Result<Order, String> {
     let released: OrderReply = order_within(
         bus,
         RELEASE_ORDER,
@@ -427,5 +437,99 @@ async fn priced_beside_a_silent_database() -> Result<(), String> {
         Ok(())
     } else {
         Err(faults.join("; "))
+    }
+}
+
+/// PR 257, the gated acts: a proposal reads the escape hatch's setting, a
+/// placement the agent-orders setting and the kill gate, each from the
+/// control partition's book before its lock. The control partition is
+/// database 0's (M2 2.2), so that read asks database 0 and no other: with
+/// database 1 silent, a proposal, its release and its placement are
+/// answered within the bound in the partition away from its owner's home
+/// and in one at home in database 0. Before, the read looked for
+/// `~control`'s row in every database wherever database 0 held none, and
+/// every such act in the book waited for the silent one.
+#[test]
+fn a_gated_act_in_the_first_database_is_answered_while_another_is_silent() {
+    gated(Silence::falls);
+}
+
+/// The same with database 1 gone ([`Silence::breaks`]), where the read
+/// that waited was refused instead, and every such act with it.
+#[test]
+fn a_gated_act_in_the_first_database_is_answered_while_another_is_gone() {
+    gated(Silence::breaks);
+}
+
+fn gated(lost: fn(&Silence)) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let answered = runtime.block_on(gated_beside_a_lost_database(lost));
+    runtime.shutdown_background();
+    if let Err(late) = answered {
+        panic!("{late}");
+    }
+}
+
+async fn gated_beside_a_lost_database(lost: fn(&Silence)) -> Result<(), String> {
+    let (away, at_home) = (partition_of(1, 0), partition_of(0, 0));
+    let silence = Arc::new(Silence::before(&url()));
+    let h = std::mem::ManuallyDrop::new(blocking({
+        let placed = [(away.clone(), 0)];
+        let silence = Arc::clone(&silence);
+        move || {
+            databases_reached(2, None, &placed, &|d, url| match d {
+                1 => silence.through(url),
+                _ => url.to_string(),
+            })
+        }
+    }));
+    assert_eq!((h.one.1.of(&away), h.zero.1.of(&at_home)), (0, 0));
+    meridian_domain::money::learn("USD", "INS-CASH-USD");
+    let mut acted = Vec::new();
+    for (which, member, partition) in [
+        ("away from its owner's home", &h.one, &away),
+        ("at home in database 0", &h.zero, &at_home),
+    ] {
+        resolving_the_call(&member.0);
+        let account = accounts_in("ACC-SILENT-G", partition, 1, &member.0, member.1.as_ref())
+            .await
+            .remove(0);
+        write_within(&member.0, &account, "before", SERVED_WITHIN).await?;
+        acted.push((which, member, account));
+    }
+    lost(&silence);
+    let mut late = Vec::new();
+    for (which, member, account) in &acted {
+        let mut order = None;
+        for act in ["proposal", "release", "placement"] {
+            let began = Instant::now();
+            let answered = match (act, &order) {
+                ("proposal", _) => call_proposed(&member.0, account, SERVED_WITHIN)
+                    .await
+                    .map(|proposed| order = Some(proposed)),
+                ("release", Some(proposed)) => call_let_go(&member.0, proposed, SERVED_WITHIN)
+                    .await
+                    .map(|released| order = Some(released)),
+                (_, Some(released)) => call_placed(&member.0, released, SERVED_WITHIN)
+                    .await
+                    .map(|_| ()),
+                (_, None) => Err("its order was never proposed".into()),
+            };
+            let took = began.elapsed();
+            if answered.is_err() || took >= SERVED_WITHIN {
+                late.push(format!(
+                    "a {act} in the partition {which} took {took:?}: {answered:?}"
+                ));
+            }
+        }
+    }
+    if late.is_empty() {
+        Ok(())
+    } else {
+        Err(late.join("; "))
     }
 }

@@ -30,8 +30,11 @@ use crate::postgres::PostgresStore;
 use crate::store::{
     Acted, AttributesRead, BreaksRead, Committed, Decide, FiguresRead, HistoryRead,
     InstructionsRead, LocatesRead, Mark, OrdersPage, OrdersRead, Page, PositionsRead, Record,
-    Result, Store, StoreError,
+    Result, Store, StoreError, CONTROL_ACCOUNT,
 };
+
+mod pages;
+use pages::{merge_mark, split_cursor, Filled};
 
 /// A book member's stores, one per database, database 0 first.
 pub struct Spread {
@@ -58,71 +61,6 @@ const ROUTED_AGAIN: usize = 3;
 /// How many times a read naming an account is made again where the
 /// account went while it was read.
 const READ_AGAIN: usize = 3;
-
-/// A page some read answers, filled from one database after another.
-trait Filled: Default {
-    fn len(&self) -> usize;
-    fn cursor(&self) -> &str;
-    fn set_cursor(&mut self, cursor: String);
-    fn take(&mut self, other: Self);
-}
-
-impl<T: Default> Filled for Page<T> {
-    fn len(&self) -> usize {
-        self.records.len()
-    }
-    fn cursor(&self) -> &str {
-        &self.next_cursor
-    }
-    fn set_cursor(&mut self, cursor: String) {
-        self.next_cursor = cursor;
-    }
-    fn take(&mut self, other: Self) {
-        self.records.extend(other.records);
-        merge_mark(&mut self.as_of, other.as_of);
-    }
-}
-
-impl Filled for OrdersPage {
-    fn len(&self) -> usize {
-        self.orders.len() + self.placements.len() + self.executions.len() + self.unplaced.len()
-    }
-    fn cursor(&self) -> &str {
-        &self.next_cursor
-    }
-    fn set_cursor(&mut self, cursor: String) {
-        self.next_cursor = cursor;
-    }
-    fn take(&mut self, other: Self) {
-        self.orders.extend(other.orders);
-        self.placements.extend(other.placements);
-        self.executions.extend(other.executions);
-        self.unplaced.extend(other.unplaced);
-        merge_mark(&mut self.as_of, other.as_of);
-    }
-}
-
-fn merge_mark(into: &mut Mark, from: Mark) {
-    for (partition, head) in from {
-        let at = into.entry(partition).or_insert(head);
-        *at = (*at).max(head);
-    }
-}
-
-/// A fanned-out read's cursor: the database it reached and that database's
-/// own cursor, `<d>:<cursor>`.
-fn split_cursor(cursor: &str) -> Result<(usize, String)> {
-    if cursor.is_empty() {
-        return Ok((0, String::new()));
-    }
-    let (d, rest) = cursor.split_once(':').ok_or_else(|| {
-        StoreError::Invalid(format!("cursor {cursor:?} is no cursor this read gave"))
-    })?;
-    let d = d.parse().map_err(|_| {
-        StoreError::Invalid(format!("cursor {cursor:?} is no cursor this read gave"))
-    })?;
-    Ok((d, rest.to_string()))
-}
 
 impl Spread {
     /// The stores of every database, database 0 first, for a member of
@@ -614,7 +552,13 @@ impl Spread {
         account_id: &str,
         read: impl Fn(&PostgresStore) -> Result<T>,
     ) -> Result<T> {
-        if self.stores.len() == 1 {
+        // The book's own `~control` is the control partition's, database
+        // 0's alone (M2 2.2), and never moves: read there, and no other
+        // database asked for a row of it. Asked, a silent one held every
+        // act that reads a setting or the kill gate before its lock, in
+        // every partition, wherever database 0 held no row of `~control`
+        // yet (PR 257; DL 2026-12-23 22:59, ruling 1).
+        if self.stores.len() == 1 || account_id == CONTROL_ACCOUNT {
             return read(self.home());
         }
         // Its partition moved since this member last read the writer
@@ -1057,7 +1001,8 @@ impl Store for Spread {
         // database that writes its partition, never from a copy a move
         // brought another -- so a copy that differs, its move aborted, is
         // never read as the account's.
-        if self.stores.len() == 1 {
+        // `~control`'s is database 0's alone ([`Self::read_held`]).
+        if self.stores.len() == 1 || account_id == CONTROL_ACCOUNT {
             return self.home().journal(account_id);
         }
         // Its partition moved since this member last read the writer
@@ -1484,17 +1429,5 @@ impl Store for Spread {
         out.sort();
         out.dedup();
         Ok(out)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_fanned_cursor_names_its_database() {
-        assert_eq!(split_cursor("").unwrap(), (0, String::new()));
-        assert_eq!(split_cursor("1:abc:def").unwrap(), (1, "abc:def".into()));
-        assert!(split_cursor("nope").is_err());
     }
 }
