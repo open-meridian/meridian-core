@@ -73,12 +73,18 @@ impl Silence {
         }
     }
 
-    /// `url`, reached through this listener.
+    /// `url`, reached through this listener: at its address, 127.0.0.1,
+    /// whatever host the database is on (CI's is `core-postgres`).
     fn through(&self, url: &str) -> String {
         let config: postgres::Config = url.parse().expect("a postgres url");
-        let at = format!(":{}/", config.get_ports()[0]);
+        let host = match &config.get_hosts()[0] {
+            postgres::config::Host::Tcp(host) => host.clone(),
+            #[cfg(unix)]
+            other => panic!("the test database is not on TCP: {other:?}"),
+        };
+        let at = format!("@{host}:{}/", config.get_ports()[0]);
         assert_eq!(url.matches(&at).count(), 1, "{url}");
-        url.replace(&at, &format!(":{}/", self.port))
+        url.replace(&at, &format!("@127.0.0.1:{}/", self.port))
     }
 
     fn falls(&self) {
@@ -91,6 +97,23 @@ impl Silence {
     fn breaks(&self) {
         self.broken.store(true, Ordering::SeqCst);
     }
+}
+
+/// A database named by a host that is not this one, as CI's is
+/// (`core-postgres:5432`; run 51527790962), is reached through the
+/// listener where it listens: 127.0.0.1 at its port, the rest of the URL
+/// as it was. It needs no database.
+#[test]
+fn a_database_on_another_host_is_reached_through_the_listener_at_its_own_address() {
+    let silence = Silence {
+        port: 49152,
+        fallen: Arc::default(),
+        broken: Arc::default(),
+    };
+    assert_eq!(
+        silence.through("postgres://u:p@core-postgres:5432/x?options=-c%20search_path%3Ds"),
+        "postgres://u:p@127.0.0.1:49152/x?options=-c%20search_path%3Ds"
+    );
 }
 
 /// What a fixture made, dropped as its test's body ends: its stores are
