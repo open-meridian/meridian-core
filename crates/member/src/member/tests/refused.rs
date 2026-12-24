@@ -35,6 +35,8 @@ struct Broker {
     /// Whether the broker fails to settle a subscription asked of it: the
     /// connection gone again.
     unsettled: AtomicBool,
+    /// How long the broker takes to settle a subscription asked of it.
+    settles_in: std::sync::Mutex<Duration>,
 }
 
 /// When a server's refusal of an ask is counted.
@@ -114,6 +116,8 @@ impl meridian_bus::Backend for Broker {
     }
     fn subscribed_to<'a>(&'a self, topic: &'a str) -> meridian_bus::Settled<'a> {
         Box::pin(async move {
+            let settles_in = *self.settles_in.lock().unwrap();
+            tokio::time::sleep(settles_in).await;
             if self.unsettled.load(Ordering::SeqCst) {
                 return Err(meridian_bus::BusError::Unsettled {
                     detail: "the connection is gone".into(),
@@ -154,6 +158,7 @@ fn a_broker(named: &str) -> (Arc<Broker>, Arc<Bus>) {
         reconnects: AtomicU64::new(0),
         next: std::sync::Mutex::default(),
         unsettled: AtomicBool::new(false),
+        settles_in: std::sync::Mutex::default(),
     });
     let bus = Arc::new(Bus::single(
         named,
@@ -352,6 +357,85 @@ async fn a_writer_told_to_stop_is_not_stepped_down_by_a_refusal() {
     assert!(
         downs.lock().unwrap().is_empty(),
         "its lease given up on its stop"
+    );
+}
+
+/// A stop that lands while a refused writer waits on the connection it
+/// made again ends it by its stop: it is not stepped down under it, and
+/// its Lease is its stop's to release (the review of ebbdb1e5..13e80b34,
+/// "Stop at the same moment"). Before, the stop was looked for once,
+/// before the connection was made again, and a stop after that look ended
+/// the process stepped down, with 75 in place of 0.
+#[tokio::test(start_paused = true)]
+async fn a_stop_landing_while_a_refused_writer_makes_its_connection_again_ends_it_by_its_stop() {
+    let (broker, api, _elector, serving_on, downs) = a_writer_watched("refused-stop-between").await;
+    *broker.settles_in.lock().unwrap() = 3 * SECOND;
+    broker.made_again(3, true);
+    // Refused a lease duration, it makes its connection again a little
+    // after 6 s, and waits 3 s on the broker: told to stop inside that.
+    tokio::time::sleep(8 * SECOND).await;
+    assert_eq!(broker.reconnects.load(Ordering::SeqCst), 1);
+    assert!(downs.lock().unwrap().is_empty());
+    serving_on.0.at.send_replace(SERVING_ON);
+    tokio::time::sleep(30 * SECOND).await;
+    assert!(
+        downs.lock().unwrap().is_empty(),
+        "told to stop before it stepped down: it ends by its stop"
+    );
+    assert_eq!(
+        holder(&api),
+        Some("bor-a_1".into()),
+        "and its Lease is its stop's to release"
+    );
+}
+
+/// A Lease that names a refused member -- by a take whose answer was lost,
+/// its ask refused since -- is released there, not kept: no seat is held
+/// on a connection that refuses its change log (the review's "Lost-answer
+/// take while refused"). Before, the member looked at it as its own, took
+/// the seat, and stepped down a lease duration later.
+#[tokio::test(start_paused = true)]
+async fn a_lease_that_names_a_refused_member_is_released_and_not_kept() {
+    let api = Unreliable::default();
+    // Its take landed and its answer was lost: the Lease names it.
+    let mut taker = a_member(&api, "bor-b_1");
+    assert_eq!(
+        taker.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    let (_broker, bus) = a_broker("refused-named");
+    let seen = Arc::new(Asked::asking(&bus, "book"));
+    let refused = Refusals {
+        connection: 1,
+        publishes: 1,
+        ..Refusals::default()
+    };
+    seen.asked(
+        Refusals {
+            publishes: 0,
+            ..refused
+        },
+        refused,
+        false,
+    );
+    let looking = a_standby_looking(&api, "bor-b_1", &seen);
+    tokio::time::sleep(3 * SECOND).await;
+    assert_eq!(
+        holder(&api),
+        Some(String::new()),
+        "refused on its connection: the Lease that names it is released"
+    );
+    assert!(!looking.is_finished(), "and it stands by, holding nothing");
+    // Not refused, a Lease that names it is its own, as before.
+    let now = seen.refusals().connection;
+    let taken = Refusals {
+        connection: now,
+        ..Refusals::default()
+    };
+    seen.asked(taken, taken, true);
+    assert!(
+        tokio::time::timeout(5 * SECOND, looking).await.is_ok(),
+        "its ask taken: it takes the free Lease"
     );
 }
 

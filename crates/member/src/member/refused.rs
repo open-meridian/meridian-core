@@ -41,7 +41,8 @@
 //!   connection, and the count begins again on the next.
 //! - **A drain at the same moment** ends the writer by its stop: told to
 //!   stop and serving on, or its Lease already given up, it is not stepped
-//!   down.
+//!   down. Looked for before its connection is made again, after its
+//!   verdict, and once more after its Lease is given up.
 //!
 //! Readiness stays said once: this says nothing of it but what the
 //! step-down itself does.
@@ -131,6 +132,11 @@ pub(crate) async fn while_writing<L, D>(
         if asks.refused_past(left, duration).await != Some(true) {
             continue;
         }
+        // Told to stop while it waited on the connection made: its stop
+        // ends it, and releases its Lease.
+        if stopping() || elector.lock().await.gave_up() {
+            continue;
+        }
         tracing::warn!(
             component,
             refused_s = duration.as_secs(),
@@ -138,6 +144,9 @@ pub(crate) async fn while_writing<L, D>(
              giving its lease up, for a member the broker does not refuse"
         );
         let_go_stepping_down(&elector, component).await;
+        if stopping() {
+            return;
+        }
         return down(component, REFUSED_BY_THE_BROKER);
     }
 }

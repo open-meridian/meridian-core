@@ -10,6 +10,7 @@ use meridian_bus::Bus;
 use super::asked::{NotTaking, NOT_ASKING};
 use super::{
     follow_as, give_up_if_mine, member_name, report_forever, said, Asked, Mode, NewerLook,
+    RELEASE_TRIED_EVERY, STEP_DOWN_RELEASE,
 };
 use crate::lease::{Elector, Leases, Standing};
 use crate::now_ns;
@@ -213,13 +214,28 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         }
         // The gate (M2 4.1.2; `asked.rs`): a standby whose ask the broker
         // refused on its present connection, or that has asked nothing on
-        // it yet, watches the Lease and takes nothing -- but one that names
-        // this member already, by a take whose answer was lost, is looked
-        // at as its own.
+        // it yet, watches the Lease and takes nothing. One that names this
+        // member already, by a take whose answer was lost, is released
+        // where the member is refused -- no seat is held on a connection
+        // that refuses its change log -- and looked at as its own where
+        // nothing is asked yet.
         if let Some(why) = seen.and_then(Asked::not_taking) {
             let watched = elector.watch(Instant::now()).await;
             let mine = matches!(&watched, Ok(Some(holder)) if *holder == elector.settings().holder);
-            if !mine {
+            if mine && why == NotTaking::Refused {
+                tracing::warn!(
+                    component,
+                    "a standby: its lease names it, and the broker refuses this member on its \
+                     connection: giving the lease up"
+                );
+                // Given up as a member stepping down gives its own up, and
+                // stood by on again: it may take it once its ask is taken.
+                let until = tokio::time::Instant::now() + STEP_DOWN_RELEASE;
+                let release = elector.release_if_mine_by(now_ns(), until, RELEASE_TRIED_EVERY);
+                let _ = tokio::time::timeout_at(until, release).await;
+                elector.stand_by_again();
+            }
+            if !mine || why == NotTaking::Refused {
                 match watched {
                     Ok(Some(holder)) => {
                         if !said_waiting {
