@@ -3844,7 +3844,7 @@ impl Store for PostgresStore {
             }))
     }
 
-    fn least_point(&self, stream: &str) -> Result<Option<u64>> {
+    fn least_point(&self, stream: &str) -> Result<crate::store::LeastPoint> {
         moves::least_point(&mut *self.conn()?, stream)
     }
 

@@ -5,6 +5,7 @@
 //! no point known would leave writes already answered in neither database.
 
 use super::*;
+use crate::store::LeastPoint;
 
 /// A range's source as a switch between databases finds it, under its lock.
 pub(super) struct Source {
@@ -42,22 +43,31 @@ const TAKES_BACK: &str = " takes back ";
 
 /// The least place a point kept here holds in the stream kept as `stream`,
 /// whichever range and writer group it is for; one that says nothing is
-/// taken back ([`NOTHING`]) holds none.
+/// taken back ([`NOTHING`]) holds none. And the ranges' rows it is read
+/// beside, in one statement.
 pub(in crate::postgres) fn least_point(
     client: &mut impl GenericClient,
     stream: &str,
-) -> Result<Option<u64>> {
+) -> Result<LeastPoint> {
     let of_a_group = format!("{stream}.group-");
-    Ok(client
+    let read = client
         .query_one(
-            "SELECT min(sequence) FROM lake_write_ahead
-              WHERE sequence > $1 AND strpos(stream, $2) > 0
-                AND (starts_with(stream, $3) OR starts_with(stream, $4))",
+            "SELECT (SELECT min(sequence) FROM lake_write_ahead
+                      WHERE sequence > $1 AND strpos(stream, $2) > 0
+                        AND (starts_with(stream, $3) OR starts_with(stream, $4))),
+                    (SELECT md5(coalesce(string_agg(
+                               format('%s %s %s %s %s', dataset, state, writer_group, generation,
+                                      epoch), ',' ORDER BY dataset), ''))
+                       FROM lake_partition)",
             &[&NOTHING, &TAKES_BACK, &point_key(stream, ""), &of_a_group],
         )
-        .map_err(unavailable)?
-        .get::<_, Option<i64>>(0)
-        .map(|sequence| sequence as u64))
+        .map_err(unavailable)?;
+    Ok(LeastPoint {
+        at: read
+            .get::<_, Option<i64>>(0)
+            .map(|sequence| sequence as u64),
+        ranges: vec![read.get(1)],
+    })
 }
 
 /// The place a point holds where its range moves home within its group:

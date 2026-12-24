@@ -3,6 +3,7 @@
 //! again every write past its take-back point, so the bound may drop none of
 //! them, whatever the writer groups have passed since.
 
+use super::deposed::once_at;
 use super::taken_back::*;
 use super::*;
 use meridian_bus::write_ahead::STREAM;
@@ -146,37 +147,101 @@ async fn a_range_let_go_again_as_the_places_are_read_is_counted() {
         let lake = lake(&a, Groups::new(0, 2).unwrap());
         let (a, record) = (Arc::new(a), Arc::new(record));
         let (all, taken) = (Arc::clone(&a), Arc::clone(&record));
-        points::arm(
-            "lake.lowest.places",
-            &base,
-            Arc::new(move |_: &str| {
-                sweep(&all, &taken);
-                Ok(())
-            }),
-        );
+        once_at("lake.lowest.places", &base, move || sweep(&all, &taken));
         let (all, taken, range) = (Arc::clone(&a), Arc::clone(&record), partition.clone());
+        once_at("lake.lowest.points", &base, move || {
+            assert_eq!(state_of(&all.urls[1], &range), "open", "the first is made");
+            let back = all
+                .mover()
+                .through_record(opener(&taken), taken_by(&taken, "lake-0-next"));
+            assert!(back.begin(&range));
+            stopped_between(&range, || {
+                back.run(&range, 0, &Asked::default()).ok();
+            });
+            at_place(&all.urls[1], 1, 9);
+        });
+        let lowest = lowest_place(&lake, &base, 10).unwrap();
+        assert_eq!(state_of(&a.urls[1], &partition), "let-go");
+        assert_eq!(point(&a.urls[1], 0, &partition), Some(1), "owed again");
+        assert_eq!(lowest, 2, "the next write the second open takes again");
+    });
+}
+
+/// A range moved on to group 1 and back again within one reading of the
+/// places: each open made and its point deleted before the points are read,
+/// and each group's place read before it was taken back, or once it had
+/// gone on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_moved_twice_as_the_places_are_read_is_counted() {
+    tokio::task::block_in_place(|| {
+        let (a, record, partition) = owed_an_open("lake-age-twice");
+        let base = stream_key(STREAM, IDENTITY);
+        let lake = lake(&a, Groups::new(0, 2).unwrap());
+        let (a, record) = (Arc::new(a), Arc::new(record));
+        let (all, taken) = (Arc::clone(&a), Arc::clone(&record));
+        once_at("lake.lowest.places", &base, move || sweep(&all, &taken));
+        let (all, taken, range) = (Arc::clone(&a), Arc::clone(&record), partition.clone());
+        let groups_read = std::sync::atomic::AtomicUsize::new(0);
         points::arm(
-            "lake.lowest.points",
+            "lake.lowest.group",
             &base,
             Arc::new(move |_: &str| {
-                assert_eq!(state_of(&all.urls[1], &range), "open", "the first is made");
-                let back = all
-                    .mover()
-                    .through_record(opener(&taken), taken_by(&taken, "lake-0-next"));
-                assert!(back.begin(&range));
-                stopped_between(&range, || {
-                    back.run(&range, 0, &Asked::default()).ok();
-                });
-                at_place(&all.urls[1], 1, 9);
+                match groups_read.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    // Group 0's place read again, group 1's not yet.
+                    2 => {
+                        assert_eq!(state_of(&all.urls[1], &range), "open", "the first is made");
+                        let back = all
+                            .mover()
+                            .through_record(opener(&taken), taken_by(&taken, "lake-0-back"));
+                        assert!(back.begin(&range));
+                        stopped_between(&range, || {
+                            back.run(&range, 0, &Asked::default()).ok();
+                        });
+                        at_place(&all.urls[1], 1, 9);
+                    }
+                    // Both read, the points not yet.
+                    3 => sweep(&all, &taken),
+                    _ => {}
+                }
                 Ok(())
             }),
         );
         let lowest = lowest_place(&lake, &base, 10).unwrap();
-        points::disarm("lake.lowest.places", &base);
-        points::disarm("lake.lowest.points", &base);
-        assert_eq!(state_of(&a.urls[1], &partition), "let-go");
-        assert_eq!(point(&a.urls[1], 0, &partition), Some(1), "owed again");
+        points::disarm("lake.lowest.group", &base);
+        assert_eq!(state_of(&a.urls[0], &partition), "open", "back again");
         assert_eq!(lowest, 2, "the next write the second open takes again");
+    });
+}
+
+/// Ranges that move at every reading: no lowest place, never a guess.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lake_whose_ranges_move_at_every_reading_gives_no_lowest_place() {
+    tokio::task::block_in_place(|| {
+        let (a, _record, partition) = streamed("lake-age-moving");
+        let base = stream_key(STREAM, IDENTITY);
+        let lake = lake(&a, Groups::new(0, 2).unwrap());
+        assert!(lowest_place(&lake, &base, 10).is_ok());
+        let url = a.urls[1].to_string();
+        session(&url)
+            .execute(
+                "INSERT INTO lake_partition (dataset, head, epoch, origin)
+                 VALUES ($1, 0, 1, 1) ON CONFLICT DO NOTHING",
+                &[&format!("{partition}-other")],
+            )
+            .unwrap();
+        points::arm(
+            "lake.lowest.places",
+            &base,
+            Arc::new(move |_: &str| {
+                session(&url)
+                    .execute("UPDATE lake_partition SET epoch = epoch + 1", &[])
+                    .unwrap();
+                Ok(())
+            }),
+        );
+        let read = lowest_place(&lake, &base, 10);
+        points::disarm("lake.lowest.places", &base);
+        assert!(read.is_err(), "{read:?}");
     });
 }
 
