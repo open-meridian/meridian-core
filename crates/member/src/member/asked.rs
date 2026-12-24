@@ -293,7 +293,7 @@ impl Asked {
     /// record's count on that word, and left the Lease to members that
     /// never take it (DL 2026-12-23, "a task of its own", 5; M2 4.3 step
     /// 5: "members at new counts that find no target yet stay unready").
-    // INTERIM(v33): a standby whose writer-group count is not the ownership record's leaves a free Lease alone and stays ready, so "ready exactly when it could take the seat" does not hold for it; not ready, a roll that changes the count may never remove the members at the record's count (not traced); its log says which (the review of ebbdb1e5..c2c7e322, F6)
+    // INTERIM(v33): a standby whose look at the ownership record failed leaves a free Lease alone for one lease duration and stays ready, so "ready exactly when it could take the seat" does not hold for it in that time; not ready, every standby of a store would turn not ready at each failed read of the control database (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 5)
     pub(crate) fn defers(&self, defers: Defers) {
         self.said().defers = defers;
     }
@@ -371,9 +371,10 @@ impl Asked {
     /// where it could take the Lease ([`Self::not_taking`]) and its look
     /// does not defer to another writer-group count ([`Self::defers`]).
     /// Only its verdict's task says it ([`verdict`]).
-    // INTERIM(v33): a node lost with a store's writer and its standby's broker server on it has never been run: the standby takes the Lease only once its connection is made again and an ask taken there, by reading about 2 s more beside a lapse of 6 s; no 10 s is claimed for the node class before the case runs (DL 2026-12-23, "PR 254's last points", 1)
+    // INTERIM(v33): a node lost with a store's writer and its standby's broker server on it has never been run: the standby takes the Lease only once its connection is made again, an ask taken and the tail held there, both begun as the connection is seen; by reading about 10 to 12 s from the loss (up to 5 s for the heartbeat to find the server silent, 2 s for a dead server tried first, 1 s for an ask that times out beside 2 s for each unreachable server the tail's check still tries, 1 s to the next look) beside a lapse of about 6 s; no 10 s is claimed for the node class before the case runs (DL 2026-12-23, "PR 254's last points", 1; the review of c2c7e322..b925dfdd, finding 6)
     // INTERIM(v33): neither `meridian status` nor `doctor` names a store whose Lease is free because no member has a connection to the broker ("no writer: no member has a connection to the broker"); the member's log and its readiness reason say it, until the CLI's next release
     // INTERIM(v33): a standby beside a live writer of its own release that has stopped answering reads ready, its lag reported and not judged; a roll then replaces the frozen writer (DL 2026-12-23, third round)
+    // INTERIM(v33): a writer with no connection to the broker, its database and the API server still answering, keeps its Lease: nothing is refused on no connection (refused.rs), and a standby with a connection cannot take a Lease that is held; ruled nowhere, a proposal is owed (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 6)
     pub(crate) fn ready(&self) -> bool {
         let connection = self.refusals().connection;
         let (not_taking, why) = self.judged();

@@ -188,3 +188,68 @@ async fn a_leased_writer_seated_after_standing_by_again_records_the_take_it_hold
         "why it took the lease, and from whom, each time it did"
     );
 }
+
+/// The review of c2c7e322..b925dfdd, finding 5 (DL 2026-12-23, "a task of
+/// its own", 4): a writer whose release fails at its step-down ends its
+/// process, and the process its pod starts has another name, `<pod>_<its
+/// start>`. Its Lease names a process that has ended until it lapses: the
+/// new process, its ask taken and its tail held, is not found the Lease's
+/// own and does not hold it before then, and takes it within a lease
+/// duration and two looks of the release that failed. The register said
+/// it came back named by its own Lease and kept it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_whose_release_failed_comes_back_under_another_name_and_waits_for_the_lapse() {
+    use super::refused::a_member;
+    let api = Unreliable::default();
+    let first = "bor-a_17f3a2b4c5d6e7f8";
+    let mut writer = a_member(&api, first);
+    assert_eq!(
+        writer.look(Instant::now(), now_ns()).await,
+        Ok(Standing::Held)
+    );
+    // Its step-down: every write of the release fails, for its second.
+    api.writes_failing.store(1_000, Ordering::SeqCst);
+    let failed = Instant::now();
+    let_go_stepping_down(&tokio::sync::Mutex::new(writer), "bor").await;
+    api.writes_failing.store(0, Ordering::SeqCst);
+    assert_eq!(api.holder(), first, "the release failed: it is still named");
+    // Its pod starts it again: the same pod, a later start.
+    let again = "bor-a_17f3a2b4d0000000";
+    let seen = Asked::default();
+    let on = seen.refusals();
+    seen.asked(on, on, true);
+    assert!(seen.tail_held(on, on));
+    let mut back = a_member(&api, again);
+    let (_never, mut told) = tokio::sync::watch::channel(false);
+    let standing = super::super::standing::stand_by_seeing(
+        &mut back,
+        Duration::from_secs(1),
+        "bor",
+        &mut told,
+        None,
+        Some(&seen),
+    );
+    tokio::pin!(standing);
+    let lease = Duration::from_secs(6);
+    let early = tokio::time::timeout(lease - Duration::from_secs(2), &mut standing).await;
+    assert!(
+        early.is_err(),
+        "it held the Lease {:?} after the release failed, before the lapse: found its own",
+        failed.elapsed()
+    );
+    assert_eq!(api.holder(), first, "named to the process that ended");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2) + Duration::from_secs(3), standing)
+            .await
+            .expect("it takes the Lease once it lapses"),
+        "it holds the lease"
+    );
+    let took = failed.elapsed();
+    println!("a failed release to the next take: {took:?}");
+    assert!(
+        took >= lease && took <= lease + Duration::from_secs(3),
+        "taken {took:?} after the release failed: the lapse, the release's own second and two \
+         looks were wanted"
+    );
+    assert_eq!(api.holder(), again);
+}

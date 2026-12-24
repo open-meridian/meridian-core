@@ -12,10 +12,10 @@ use super::{said, ASK_EVERY};
 ///
 /// Where the lag is not `judged` -- a standby's, which applies nothing it
 /// hears and is ready exactly when it could take its Lease (M2 2.5;
-/// `asked.rs`) -- the lag is said the same and the readiness left as its
-/// last ask left it: turned not ready here, the process and its probe
-/// said one thing while its following and its log said another (the
-/// review of ebbdb1e5..c2c7e322, F1).
+/// `asked.rs`) -- the lag is said the same and the readiness left to its
+/// verdict's task, which alone says it: turned not ready here, the process
+/// and its probe said one thing while its log said another (the review of
+/// ebbdb1e5..c2c7e322, F1).
 pub(super) async fn minding<T>(
     since: Option<Instant>,
     bound: Duration,

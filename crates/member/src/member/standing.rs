@@ -24,7 +24,8 @@ pub(crate) struct StandingBy {
     /// The change log's domain it follows; none for the launcher, which
     /// keeps no store.
     pub(crate) domain: Option<&'static str>,
-    /// The lag it is ready under.
+    /// The lag it reports, and a reader's readiness bound: a standby is
+    /// not judged by it.
     pub(crate) ready_lag: Duration,
     /// How often it looks at the lease.
     pub(crate) look_every: Duration,
@@ -323,12 +324,12 @@ pub(crate) async fn stand_by_seeing<L: Leases>(
         // tail the broker refused on its present connection, that has asked nothing on it
         // yet, whose tail the broker does not hold there, or that has no
         // connection now, watches the Lease and takes nothing. One that names this member already, by a take whose
-        // answer was lost, is released where the member is refused -- no
+        // answer was lost or as it stands by again in the one process, is released where the member is refused -- no
         // seat is held on a connection that refuses its change log -- and
         // looked at as its own otherwise: no refusal is shown, and a seat
         // does not move for a connection lost or just made (M5 7.2).
         // INTERIM(v33): a Lease that names a member on a connection where nothing is asked yet, the tail is not held yet, or with none, is kept as its own with no ask taken first; safe because the take that named it passed this gate, and a writer the broker refuses there gives the Lease up within a lease duration and its reconnect (refused.rs)
-        // INTERIM(v33): a writer whose release failed at its step-down comes back named by its own unlapsed Lease and keeps it, though refused since the take that named it: it gives the Lease up within a lease duration and its reconnect (refused.rs), one more cycle of about 7 to 8 s for each failed release, until a release succeeds or the Lease lapses in its restart
+        // INTERIM(v33): a writer whose release failed at its step-down ends its process all the same, and its Lease names a process that has ended until it lapses: the store has no writer for up to one lease duration longer; the process that comes back has another name (`<pod>_<start>`), is never found the Lease's own, and takes it through this gate once it lapses (DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 4)
         if let Some(why) = seen.and_then(Asked::not_taking) {
             let watched = elector.watch(Instant::now()).await;
             let mine = matches!(&watched, Ok(Some(holder)) if *holder == elector.settings().holder);

@@ -380,8 +380,9 @@ fn a_run_is_the_same_run_for_the_same_seed() {
 //   API call failed at the release, no link cut in this election. A broker
 //   down for every member with the writer gone is shown by no model;
 // - a member's name: it keeps one after a release. In the code the process
-//   that comes back has another, so a Lease whose release failed must
-//   lapse or be found its own (standing.rs);
+//   that comes back has another, so a Lease whose release failed names a
+//   process that has ended until it lapses, and the store has no writer
+//   for up to one lease duration longer (standing.rs);
 // - where a connection made again lands: here always on another server.
 //   The real client may land where it left, so a writer one server of
 //   three refuses can step down though two would take it.

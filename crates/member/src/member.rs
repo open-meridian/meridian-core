@@ -607,15 +607,16 @@ pub const STEP_DOWN_RELEASE: Duration = Duration::from_secs(1);
 /// connection reset) is asked again, rather than leaving the lease to lapse.
 pub const RELEASE_TRIED_EVERY: Duration = Duration::from_millis(200);
 
-/// What a standby's lag is held under by default where the chart says
-/// nothing: five seconds, a tail far behind any healthy writer's.
+/// What a reader's lag is held under by default where the chart says
+/// nothing: five seconds, a tail far behind any healthy writer's. A standby
+/// reports its lag and is not judged by it.
 pub const READY_LAG_DEFAULT_MS: u64 = 5_000;
 
 impl Member {
     /// `MERIDIAN_LEASE_NAME` names the lease (unset: no lease, one member);
     /// `MERIDIAN_POD_NAME` this member; `MERIDIAN_LEASE_RENEW_SECONDS` and
     /// `MERIDIAN_LEASE_DURATION_SECONDS` (2 and 6) its timing;
-    /// `MERIDIAN_READY_LAG_MS` the lag a standby is ready under.
+    /// `MERIDIAN_READY_LAG_MS` the lag a reader is ready under.
     pub fn from_env(component: &'static str, domain: Option<&'static str>) -> Result<Self, String> {
         let whole = |name: &str, default: u64| -> Result<u64, String> {
             match var(name) {
@@ -798,8 +799,8 @@ impl Member {
     /// Wait until this member may write.
     ///
     /// With no lease, at once: the one member writes, as it always has. With
-    /// one, as a standby: following its writer's change log, ready while its
-    /// lag is under its bound, looking at the lease twice a renew, until it
+    /// one, as a standby: following its writer's change log, ready while it
+    /// could take the lease, looking at the lease twice a renew, until it
     /// takes it. The member reports as a standby meanwhile.
     pub async fn wait_to_write(&self, bus: &Arc<Bus>) -> Result<Holding, String> {
         // Never told: the sender is kept for as long as the wait.
@@ -2274,10 +2275,11 @@ async fn one_look_at_a_time<T: Send + 'static>(
 /// tail (ruling 1062).
 const ASK_EVERY: Duration = Duration::from_secs(1);
 
-/// A standby following its writer's change log: each page heard on the
-/// tail applied where it follows the last, a page missed read from the
-/// writer, and the writer asked every second -- for its liveness, and so it
-/// keeps publishing the tail. Ready while its lag is under `bound`.
+/// A member following its writer's change log: each page heard on the
+/// tail taken where it follows the last, a page missed read from the
+/// writer, and the writer asked every second -- for its epoch, and so it
+/// keeps publishing the tail. A reader is ready while its lag is under
+/// `bound`; a standby only reports its lag ([`follow_tail`]).
 ///
 /// A reader's following applies each change too, from the heads it started
 /// at: a page that follows on, a gap read from the writer, and a partition
@@ -3143,6 +3145,7 @@ struct Lineage<'a> {
 }
 
 impl Lineage<'_> {
+    // INTERIM(v33): a reader whose read-back of a partition failed once can read ready without that partition's last changes: it stays unchecked, a page on the tail can empty the unchecked set between two asks, a kept change opens no gap, and no reconcile is owed at the next ask; older than PR 254, by reading, and ended by the partition's next page or a read left behind (the review of c2c7e322..b925dfdd, finding 1; DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 6)
     async fn read_back(
         &self,
         unchecked: &mut std::collections::BTreeSet<String>,

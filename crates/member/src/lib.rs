@@ -1148,8 +1148,8 @@ impl Drop for Ready {
 }
 
 /// Say whether this member serves, by its readiness file, from anywhere in
-/// the process: a standby is ready while its lag is under its bound, and a
-/// member stepping down is not (step 3b). Nothing where the variable is
+/// the process: a standby is ready while it could take its Lease, a reader
+/// while its lag is under its bound, and a member stepping down is not. Nothing where the variable is
 /// unset. Beside it, `member.json` says the member's mode, lag and
 /// partitions, which `meridian status` reads in the pod (the probe shape).
 pub fn mark_ready(serving: bool) {
