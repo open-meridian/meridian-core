@@ -2515,3 +2515,95 @@ async fn a_booking_alert_or_setting_re_sent_after_a_lost_reply_posts_once() {
 
 #[path = "conservation_tests.rs"]
 mod conservation_tests;
+
+/// `account` another writer group's, and this member one that hands a
+/// command on: the group has no member here, so a command handed to it is
+/// refused, and one answered its own success was handed to nobody.
+fn written_by_another_group(w: &Wired, account: &str) {
+    use crate::writer::{is_command, INTERNAL_COMMAND};
+    w.store.written_by(account, 1);
+    w.bus.hand_writes_on(INTERNAL_COMMAND, 0, is_command);
+}
+
+/// How many entries of `kind` are in `account`'s journal.
+fn journalled(w: &Wired, account: &str, kind: &str) -> usize {
+    let journal = w.store.journal(account).unwrap();
+    journal.iter().filter(|e| e.meta.kind == kind).count()
+}
+
+/// A booking committed here, its allocation's account another writer
+/// group's, is answered its own success and handed to nobody: the child is
+/// that group's to make. Before, the child's "another group's" had the bus
+/// hand the committed command on, and its caller was answered by that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_booking_whose_child_is_another_groups_is_answered_its_own_success() {
+    let w = wired();
+    account(&w, ACC).await;
+    account(&w, OTHER).await;
+    let (order, executions) = filled_in(&w, ACC, "10", &["10"]).await;
+    let line = |held: &str, quantity: &str| AllocationLine {
+        account_id: held.into(),
+        quantity: d(quantity),
+        ..Default::default()
+    };
+    order_command(
+        &w,
+        SET_ALLOCATION_INSTRUCTION,
+        "meridian.v1.SetAllocationInstructionRequest",
+        &SetAllocationInstructionRequest {
+            order_id: order.order_id.clone(),
+            allocation_instruction: Some(AllocationInstruction {
+                lines: vec![line(ACC, "6"), line(OTHER, "4")],
+            }),
+            reason: "the client's split".into(),
+            idempotency_key: String::new(),
+        },
+        &anywhere(PM),
+    )
+    .await
+    .unwrap();
+    written_by_another_group(&w, OTHER);
+    let allocations = vec![
+        allocation(ACC, "6", "1364.46"),
+        allocation(OTHER, "4", "909.64"),
+    ];
+    let answered = book(&w, &order.order_id, &executions, allocations, false).await;
+    assert_eq!(journalled(&w, ACC, crate::booking::BOOKED), 1, "committed");
+    assert_eq!(journalled(&w, OTHER, crate::booking::ALLOCATION_MOVED), 0);
+    let booking = answered.expect("a committed booking is answered its success");
+    // Its correction withdraws the child, another group's too.
+    let cancelled = correct(
+        &w,
+        &CorrectBookingRequest {
+            booking_id: booking.booking_id,
+            kind: BookingCorrectionKind::Cancel as i32,
+            reason: "booked in error".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("a committed correction is answered its success");
+    assert_eq!(booking_state(&cancelled), BookingState::Cancelled);
+}
+
+/// A net committed here, one of its members in another writer group's
+/// account, is answered its own success and handed to nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_net_whose_member_is_another_groups_is_answered_its_own_success() {
+    let w = wired();
+    for held in [FUND1, FUND2, BLOCK] {
+        account(&w, held).await;
+    }
+    let allocates = set_account_attribute_request::Attribute::AllocationAccount(true);
+    attribute(&w, BLOCK, allocates).await;
+    let buyer = fx_released(&w, FUND1, Side::Buy, "10000", "2026-10-15").await;
+    let seller = fx_released(&w, FUND2, Side::Sell, "6000", "2026-10-15").await;
+    written_by_another_group(&w, FUND2);
+    let net = propose(&w, &net_of(&[buyer.clone(), seller.clone()]))
+        .await
+        .expect("a committed net is answered its success");
+    assert_eq!(state(&net), OrderState::Released);
+    let link = order_now(&w, &buyer).link.expect("this group's is linked");
+    assert_eq!(link.parent_order_id, net.order_id);
+    assert!(order_now(&w, &seller).link.is_none(), "the other's is owed");
+}

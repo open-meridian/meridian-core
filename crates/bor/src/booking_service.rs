@@ -502,15 +502,16 @@ fn said(
     correlation: Option<&str>,
     causation: Option<&str>,
 ) -> usize {
+    // Said of the child, never of the act it follows, committed here.
+    meridian_bus::owners::answered_here();
     match acted {
         Ok(Acted::Committed(decided)) => {
             crate::service::announce(bus, &decided, correlation, causation);
             1
         }
-        Ok(Acted::Duplicate(_)) => 0,
         Err(StoreError::Invalid(said)) if said == NOTHING_OWED => 0,
         // Another writer group's account (step 3d): its own writer does it.
-        Err(StoreError::NotOwned { .. }) => 0,
+        Ok(Acted::Duplicate(_)) | Err(StoreError::NotOwned { .. }) => 0,
         Err(failed) => {
             tracing::warn!(%failed, "a booking's child entry could not be made; the sweep makes it");
             0
