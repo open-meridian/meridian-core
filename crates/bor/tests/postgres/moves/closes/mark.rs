@@ -2,6 +2,7 @@
 //! move's close is opened only where it says the copy there is whole.
 
 use super::*;
+use meridian_changes::moves::points;
 
 /// A partition back in database 1 at the close it left it at, an account
 /// placed in database 0 meanwhile, and the second copy lost: what the first
@@ -101,6 +102,48 @@ fn a_source_at_its_close_is_reopened_when_its_move_is_undone() {
     assert!(!tip.let_go && tip.whole, "{tip:?}");
     assert_eq!(tip.head, moved.closed);
     assert_eq!(now(&moved.record, &moved.partition).database, Some(1));
+}
+
+/// A move left after its let-go, its source open again and written past that
+/// close as the next mover goes on: neither switched nor undone on the close
+/// that mover read. Before, the source was left unmarked and the record
+/// changed all the same.
+#[test]
+fn a_move_is_neither_finished_nor_undone_from_a_source_not_at_its_close() {
+    for undone in [false, true] {
+        let moved = written_in_the_first(&format!("bor_mark_source_{undone}"), 2);
+        let mover = mover_over(
+            moved.stores.clone(),
+            moved.stores[0].groups(),
+            &moved.record,
+            mover_of(&moved.record),
+        );
+        super::as_read::stopped(&mover, &moved.record, &moved.partition, 1);
+        if undone {
+            moved.set(1, "copy_whole = false");
+        }
+        let row = now(&moved.record, &moved.partition);
+        assert!(row.moving_to.is_some(), "{row:?}");
+        let (url, of) = (moved.urls[0].to_string(), moved.partition.clone());
+        points::arm(
+            "book.finish.held",
+            &moved.partition,
+            Arc::new(move |_: &str| -> Result<(), String> {
+                losing(&url)
+                    .execute(
+                        "UPDATE book_partition_head SET state = 'open', sequence = sequence + 1
+                          WHERE partition = $1",
+                        &[&of],
+                    )
+                    .unwrap();
+                Ok(())
+            }),
+        );
+        moved.sweep("bor-0-next");
+        points::disarm("book.finish.held", &moved.partition);
+        let after = now(&moved.record, &moved.partition);
+        assert_eq!(after.moving_to, row.moving_to, "undone {undone}: {after:?}");
+    }
 }
 
 /// A store from before the mark: a head open where its partition is written

@@ -246,7 +246,9 @@ impl PostgresStore {
         read: &AsRead,
         tip: &Tip,
     ) -> Result<()> {
-        let token = lock_head(tx, partition)?.map(|held| held.token);
+        // Its transaction keeps the switch's own bound, which the copy that
+        // follows needs: never the shorter one of an open.
+        let token = head_locked(tx, partition)?.map(|held| held.token);
         let source = tip.held_in(&self.named_here(), token.unwrap_or_default());
         owed.refused_from(read.row(), &source)
             .map_err(|why| StoreError::Unavailable(meridian_changes::not_served(partition, &why)))
@@ -617,6 +619,11 @@ fn named_by(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<
 /// is bounded from here on ([`bounded`]).
 fn lock_head(tx: &mut Transaction<'_>, partition: &str) -> Result<Option<Held>> {
     bounded(tx)?;
+    head_locked(tx, partition)
+}
+
+/// [`lock_head`], `tx` bounded as it was.
+fn head_locked(tx: &mut Transaction<'_>, partition: &str) -> Result<Option<Held>> {
     Ok(tx
         .query_opt(
             "SELECT state, sequence, coalesce(last_digest, ''::bytea), generation, epoch,

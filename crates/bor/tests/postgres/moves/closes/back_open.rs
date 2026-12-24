@@ -192,6 +192,40 @@ fn a_finish_that_ends_before_its_let_go_is_made_again() {
     moved.is_finished();
 }
 
+/// A finish runs within its move's bound, as the move did: its copy takes
+/// longer than an open may, and its source is let go. Before, the source's
+/// session was ended as it waited, at every sweep.
+#[test]
+fn a_finish_takes_as_long_as_its_move_may() {
+    let moved = beside(moved_across("bor_beside_slow", 3));
+    let mover = Mover::new(
+        moved.stores.clone(),
+        moved.stores[0].groups(),
+        Settings {
+            switch: std::time::Duration::from_secs(10),
+            ..Default::default()
+        },
+        Arc::new(meridian_clock::SystemClock),
+    )
+    .through_record(
+        opener(&moved.record),
+        fixed(taken_by(&moved.record, "bor-0-slow")),
+    );
+    points::arm(
+        "book.look.point-to",
+        &moved.partition,
+        Arc::new(|_: &str| -> Result<(), String> {
+            std::thread::sleep(std::time::Duration::from_millis(1_500));
+            Ok(())
+        }),
+    );
+    mover.finish_or_undo();
+    points::disarm("book.look.point-to", &moved.partition);
+    assert_eq!(head(&moved.urls[0], &moved.partition).3, "let-go");
+    let (_, opened) = moved.open_asked();
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+}
+
 /// 1: a row with no close, as one a release before the close was kept
 /// switched.
 #[test]

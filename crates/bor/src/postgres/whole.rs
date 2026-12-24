@@ -76,19 +76,32 @@ impl PostgresStore {
         })
     }
 
-    /// `partition`'s source here, let go by the move `read` holds moving,
-    /// marked `whole` again before the record undoes that move, or not
-    /// before the record switches it. It was whole when the move was
-    /// intended, and nothing is let go of it while the record holds it
-    /// moving: its accounts let go say so in its digest's place.
-    pub(crate) fn mark_source(&self, partition: &str, read: &AsRead, whole: bool) -> Result<()> {
+    /// `partition`'s source here, let go at `closing` by the move `read`
+    /// holds moving, marked `whole` again before the record undoes that
+    /// move, or not before the record switches it: refused, and the record
+    /// left as it is, where the head is not let go at `closing` any more. It
+    /// was whole when the move was intended, and nothing is let go of it
+    /// while the record holds it moving: its accounts let go say so in its
+    /// digest's place.
+    pub(crate) fn mark_source(
+        &self,
+        partition: &str,
+        read: &AsRead,
+        closing: u64,
+        whole: bool,
+    ) -> Result<()> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
             let held =
                 self.lock_as_read("book.look.mark-source", tx, partition, Some(read), None)?;
-            if held.is_some_and(|held| {
-                held.let_go && held.whole != whole && held.digest != placing::ACCOUNTS_LET_GO
-            }) {
+            let Some(held) = held.filter(|held| held.let_go && held.sequence == closing) else {
+                return Err(StoreError::Unavailable(format!(
+                    "{partition}'s head in {} is not let go at {closing}, where its move closed: \
+                     neither switched nor undone",
+                    self.named_here()
+                )));
+            };
+            if held.whole != whole && held.digest != placing::ACCOUNTS_LET_GO {
                 mark(tx, partition, whole)?;
             }
             Ok(())

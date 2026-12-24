@@ -593,7 +593,7 @@ impl Mover {
                     mover.seat.generation,
                     &reading,
                 )?;
-                source.mark_source(partition, &reading, true)?;
+                source.mark_source(partition, &reading, closing, true)?;
             }
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
@@ -634,7 +634,7 @@ impl Mover {
                 mover.seat.generation,
                 &reading,
             )?;
-            source.mark_source(partition, &reading, false)?;
+            source.mark_source(partition, &reading, closing, false)?;
         }
         let switch = Change::Switch {
             read: read.clone(),
