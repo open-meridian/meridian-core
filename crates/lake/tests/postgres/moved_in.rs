@@ -282,7 +282,7 @@ fn an_open_under_a_token_done_already_answers_done_and_never_takes_the_head_back
     };
     assert_eq!(
         writer
-            .open_under(&writer, &dataset, closing, 0, None, Some(at))
+            .open_under(&writer, &dataset, closing, 0, None, Some(at), None)
             .expect("opened"),
         41
     );
@@ -297,7 +297,7 @@ fn an_open_under_a_token_done_already_answers_done_and_never_takes_the_head_back
     assert!(written > closing, "{written} {closing}");
     assert_eq!(
         writer
-            .open_under(&writer, &dataset, closing, 0, None, Some(at))
+            .open_under(&writer, &dataset, closing, 0, None, Some(at), None)
             .expect("the same open again answers done"),
         41
     );
@@ -869,7 +869,7 @@ fn a_move_between_databases_to_the_group_the_record_names_already_is_refused_abo
         .expect("a row")
         .head;
     a.zeros[1]
-        .point_moved_in(&a.zeros[0], &partition, head, 1)
+        .point_moved_in(&a.zeros[0], &partition, head, 1, None)
         .unwrap();
     let held = Token {
         generation: named.token.generation,

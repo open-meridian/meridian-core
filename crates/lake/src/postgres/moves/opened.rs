@@ -18,14 +18,13 @@ pub(super) enum Stands {
     Short(u64),
 }
 
-/// `partition`'s row here, as `held` read it under its lock (generation,
-/// epoch, state, writer group, head), against an open for writer group
+/// `partition`'s row here, as `held` read it under its lock, against an open for writer group
 /// `group` at `closing` under the record's token `mine`. Held above the
 /// token: refused as fenced, nothing changed (3.3, lower). Open under
 /// another token or group, or short of the close: refused, nothing
 /// changed -- never taken back to the close over rows written under it.
 pub(super) fn stands(
-    held: Option<&postgres::Row>,
+    held: Option<&Head>,
     partition: &str,
     closing: u64,
     group: u32,
@@ -34,7 +33,7 @@ pub(super) fn stands(
     let Some(row) = held else {
         return Ok(Stands::Short(0));
     };
-    let head = meridian_changes::captured::stored(row.get(0), row.get(1));
+    let head = row.token;
     if head > mine {
         return Err(meridian_changes::Fenced { mine, head }.into());
     }
@@ -42,8 +41,8 @@ pub(super) fn stands(
     // keeps its commits in order, so with that one every row before it.
     // Anywhere else, a failover lost the end of the copy (4.2 step 5; 4.6).
     // Open below the token at the close: the let-go alone was lost.
-    let at = row.get::<_, i64>(4).max(0) as u64;
-    if row.get::<_, &str>(2) == meridian_changes::moves::LET_GO || (head < mine && at < closing) {
+    let at = row.sequence;
+    if row.let_go || (head < mine && at < closing) {
         return Ok(if at == closing {
             Stands::Opens
         } else {
@@ -53,10 +52,7 @@ pub(super) fn stands(
     if head < mine && at == closing {
         return Ok(Stands::Opens);
     }
-    if head == mine
-        && row.get::<_, Option<i32>>(3) == Some(group as i32)
-        && row.get::<_, i64>(4) >= closing as i64
-    {
+    if head == mine && row.writer_group == Some(group) && at >= closing {
         return Ok(Stands::Opened);
     }
     Err(StoreError::Unavailable(format!(

@@ -5,7 +5,11 @@
 use super::*;
 
 /// One stop of a mover at `point`, `then` run there.
-fn once_at(point: &'static str, partition: &str, then: impl Fn() + Send + Sync + 'static) {
+pub(super) fn once_at(
+    point: &'static str,
+    partition: &str,
+    then: impl Fn() + Send + Sync + 'static,
+) {
     points::arm(
         point,
         partition,
@@ -112,15 +116,16 @@ fn an_open_owed_is_made_only_on_the_row_and_the_seat_as_the_record_holds_them() 
         let first = mover(&zero, Settings::default())
             .through_record(opener(&record), taken_by(&record, "lake-0-first"));
         let taker = record.clone();
+        let was = range_row(&url, &dataset);
         once_at("lake.owed.listed", &dataset, move || {
             take_items_of(&taker, group, "lake-next");
         });
         first.finish_or_undo();
         points::disarm("lake.owed.listed", &dataset);
         assert_eq!(
-            range_row(&url, &dataset).3,
-            "let-go",
-            "{tag}: opened on a row or a seat read before it changed"
+            range_row(&url, &dataset),
+            was,
+            "{tag}: let go or opened on a row or a seat read before it changed"
         );
         mover(&zero, Settings::default())
             .through_record(opener(&record), taken_by(&record, "lake-0-after"))
@@ -141,7 +146,7 @@ fn a_pointed_row_keeps_the_greater_token_held_there() {
         )
         .unwrap();
     a.zeros[1]
-        .point_moved_in(&a.zeros[0], &partition, closed as u64, 1)
+        .point_moved_in(&a.zeros[0], &partition, closed as u64, 1, None)
         .unwrap();
     assert_eq!(range_row(&a.urls[1], &partition).1, 99);
 }

@@ -5,6 +5,7 @@
 //! groups. The warm, the gate and the records are [`crate::moves`]'.
 
 use super::*;
+use meridian_changes::as_read::AsRead;
 
 mod held;
 mod named;
@@ -39,6 +40,21 @@ pub struct Head {
     pub sequence: u64,
     pub token: meridian_changes::token::Token,
     pub writer_group: Option<u32>,
+}
+
+impl Head {
+    /// `row`, its columns from `first` on `state, head, generation, epoch,
+    /// writer_group`.
+    pub(super) fn of(row: &postgres::Row, first: usize) -> Self {
+        Self {
+            let_go: row.get::<_, &str>(first) == meridian_changes::moves::LET_GO,
+            sequence: row.get::<_, i64>(first + 1).max(0) as u64,
+            token: meridian_changes::captured::stored(row.get(first + 2), row.get(first + 3)),
+            writer_group: row
+                .get::<_, Option<i32>>(first + 4)
+                .map(|group| group as u32),
+        }
+    }
 }
 
 /// How long a range's switch between databases took, part by part (step
@@ -526,7 +542,8 @@ impl PostgresStore {
         let bounded = left(began).as_millis().max(1).to_string();
         let taken = tx
             .execute(
-                "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)",
+                "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true),
+                        set_config('idle_in_transaction_session_timeout', $1, true)",
                 &[&bounded],
             )
             .and_then(|_| {
@@ -573,9 +590,6 @@ impl PostgresStore {
             if switching.short(closing) {
                 return Ok(Switched::Short { holds: closing });
             }
-            if same {
-                switching.not_opened_since(&mut tx, self, partition)?;
-            }
         }
         let from = source.writer_group.unwrap_or_else(|| {
             self.groups
@@ -613,6 +627,7 @@ impl PostgresStore {
             if let Some(switch) = switching {
                 // Through the record: let go at N here first (4.2 step 2);
                 // the record's switch, then the open under its token.
+                switch.let_go(self, &mut tx, partition, true)?;
                 let let_go = tx
                     .execute(
                         "UPDATE lake_partition SET state = 'let-go' WHERE dataset = $1",
@@ -638,8 +653,15 @@ impl PostgresStore {
                     .zip(identity)
                     .filter(|_| from != target)
                     .map(|(key, identity)| (key, at, identity));
-                let epoch =
-                    self.open_under(self, partition, closing, target, taken_back, Some(token))?;
+                let epoch = self.open_under(
+                    self,
+                    partition,
+                    closing,
+                    target,
+                    taken_back,
+                    Some(token),
+                    Some(&switch.read.switched(token, closing)),
+                )?;
                 return Ok(Switched::Moved { closing, epoch });
             }
             let epoch = group_epoch(&mut tx, target)?;
@@ -687,7 +709,8 @@ impl PostgresStore {
             at,
             let_go: source.let_go,
             home: from == target,
-            switched: switching.is_some_and(|s| s.named.is_none() && s.read.moving_to.is_none()),
+            switched: switching
+                .is_some_and(|s| s.named.is_none() && s.read.row().moving_to.is_none()),
         };
         let stream = ours_key.as_deref().zip(identity);
         let back = match TakeBack::read(&mut tx, stream, (partition, target), source_was)? {
@@ -752,7 +775,7 @@ impl PostgresStore {
             if let Err(failed) = tx.commit() {
                 tracing::warn!(partition, %failed, "a range moved home: its old row stays its group's, level with home");
             } else {
-                back.used(self, partition);
+                back.used(self, partition, None);
             }
             return Ok(Switched::Moved { closing, epoch });
         }
@@ -760,8 +783,18 @@ impl PostgresStore {
         // write that finds it there waits, never committed or fenced; then
         // the source lets go.
         let epoch = group_epoch(&mut *to.conn()?, target)?;
-        let read = switching.map(|switching| switching.read.token);
-        to.point_under(self, partition, closing, target, read)?;
+        let read = switching.map(|switching| switching.read);
+        to.point_moved_in(self, partition, closing, target, read)?;
+        if let Some(switching) = switching {
+            if let Err(changed) = switching.let_go(self, &mut tx, partition, false) {
+                drop(tx);
+                // As a let-go not committed, below.
+                if let Err(failed) = to.point_moved_in(self, partition, closing, from, read) {
+                    tracing::info!(partition, %failed, "a pointer left as the record's next mover finds it");
+                }
+                return Err(changed);
+            }
+        }
         let_go(&mut tx)?;
         let committed = tx
             .commit()
@@ -779,7 +812,7 @@ impl PostgresStore {
             if !let_go {
                 // The target's pointer named the source again, so its
                 // database never answers the range.
-                to.point_moved_in(self, partition, closing, from)?;
+                to.point_moved_in(self, partition, closing, from, read)?;
                 return if timed_out {
                     Ok(Switched::TimedOut)
                 } else {
@@ -811,14 +844,28 @@ impl PostgresStore {
             );
             return Ok(Switched::LetGo { closing, epoch });
         }
-        match to.open_under(self, partition, closing, target, back.place(), token) {
+        let after = switching
+            .zip(token)
+            .map(|(switching, token)| switching.read.switched(token, closing));
+        let opened = to.open_under(
+            self,
+            partition,
+            closing,
+            target,
+            back.place(),
+            token,
+            after.as_ref(),
+        );
+        match opened {
             Ok(epoch) => {
                 self.serve([partition]);
-                back.used(self, partition);
+                back.used(self, partition, after.as_ref());
                 Ok(Switched::Moved { closing, epoch })
             }
             Err(failed) => {
                 tracing::warn!(partition, %failed, "a range let go: its target opens on the sweep");
+                self.held_as_found(partition);
+                to.held_as_found(partition);
                 Ok(Switched::LetGo { closing, epoch })
             }
         }
@@ -1200,12 +1247,14 @@ impl PostgresStore {
         target: u32,
         taken_back: Option<(&str, Option<WriteAheadPosition>, i64)>,
     ) -> Result<u64> {
-        self.open_under(from, partition, closing, target, taken_back, None)
+        self.open_under(from, partition, closing, target, taken_back, None, None)
     }
 
     /// [`Self::open_moved_in`], under `token` where given -- the ownership
     /// record's for the range after its switch (M2 4.2 step 5) -- else the
-    /// target group's own here.
+    /// target group's own here. `read` is what the open goes by, asked of
+    /// the record again under the row's lock.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_under(
         &self,
         from: &PostgresStore,
@@ -1214,21 +1263,27 @@ impl PostgresStore {
         target: u32,
         taken_back: Option<(&str, Option<WriteAheadPosition>, i64)>,
         token: Option<meridian_changes::token::Token>,
+        read: Option<&AsRead>,
     ) -> Result<u64> {
-        self.moved_in(from, partition, closing, target, false, taken_back, token)
+        self.moved_in(
+            from, partition, closing, target, false, taken_back, token, read,
+        )
     }
 
     /// Range `partition`'s row here let go, naming writer group `group`, at
     /// `closing`, as `from`'s database holds it otherwise: nothing commits
-    /// under it, and a write that finds it waits (the review's C3).
+    /// under it, and a write that finds it waits (the review's C3). For a move
+    /// through the ownership record, on what it `read` there: never over a
+    /// row open here under that row's token or a later one.
     pub fn point_moved_in(
         &self,
         from: &PostgresStore,
         partition: &str,
         closing: u64,
         group: u32,
+        read: Option<&AsRead>,
     ) -> Result<()> {
-        self.moved_in(from, partition, closing, group, true, None, None)?;
+        self.moved_in(from, partition, closing, group, true, None, None, read)?;
         Ok(())
     }
 
@@ -1242,6 +1297,7 @@ impl PostgresStore {
         let_go: bool,
         taken_back: Option<(&str, Option<WriteAheadPosition>, i64)>,
         token: Option<meridian_changes::token::Token>,
+        read: Option<&AsRead>,
     ) -> Result<u64> {
         use std::io::{Read, Write};
         let mut row = Vec::new();
@@ -1289,19 +1345,11 @@ impl PostgresStore {
         // whole token, the copied row's or the one held here. Under the
         // record's token only a row let go is opened; one opened already
         // under it is answered as it is, nothing written.
-        let row = tx
-            .query_opt(
-                "SELECT generation, epoch, state, writer_group, head FROM lake_partition
-                  WHERE dataset = $1 FOR UPDATE",
-                &[&partition],
-            )
-            .map_err(unavailable)?;
-        let held = row
-            .as_ref()
-            .map(|row| meridian_changes::captured::stored(row.get(0), row.get(1)));
+        let row = self.lock_as_read(&mut tx, partition, read, token)?;
+        let held = row.as_ref().map(|row| row.token);
         if let_go {
             self.not_past(row.as_ref(), partition, closing)?;
-            self.not_open_under(row.as_ref(), partition, token)?;
+            self.not_open_under(row.as_ref(), partition, read.map(|read| read.row().token))?;
         }
         if let (Some(mine), false) = (token, let_go) {
             match opened::stands(row.as_ref(), partition, closing, group, mine)? {

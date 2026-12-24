@@ -6,6 +6,8 @@
 use super::*;
 use meridian_changes::moves::points;
 
+#[path = "closes/as_read.rs"]
+mod as_read;
 #[path = "closes/begun.rs"]
 mod begun;
 #[path = "closes/deposed.rs"]
@@ -553,7 +555,7 @@ fn a_copy_with_two_databases_at_its_close_is_not_made_again_and_both_are_named()
     let source = zeros[2].range_tip(&dataset).unwrap().expect("a row");
     zeros[1].copy_range_from(&zeros[2], &dataset, 0).unwrap();
     zeros[1]
-        .point_moved_in(&zeros[2], &dataset, source.head, 0)
+        .point_moved_in(&zeros[2], &dataset, source.head, 0, None)
         .unwrap();
     mover("lake-0-next").finish_or_undo();
     assert_eq!(

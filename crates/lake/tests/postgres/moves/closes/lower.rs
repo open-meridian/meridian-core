@@ -177,7 +177,7 @@ fn a_source_that_loses_its_end_after_the_intent_is_not_let_go() {
 fn a_let_go_row_that_holds_more_is_not_lowered_by_a_copy() {
     let (a, _record, partition, closed) = open_across("lake-lower-point");
     back_at(&a.urls[1], &partition, closed - 1, "open");
-    let pointed = a.zeros[0].point_moved_in(&a.zeros[1], &partition, (closed - 1) as u64, 0);
+    let pointed = a.zeros[0].point_moved_in(&a.zeros[1], &partition, (closed - 1) as u64, 0, None);
     assert_eq!(head_of(&a.urls[0], &partition), closed, "{pointed:?}");
     let words = pointed.expect_err("lowered").to_string();
     assert!(words.contains(&partition), "{words}");

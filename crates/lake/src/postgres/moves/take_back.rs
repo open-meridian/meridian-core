@@ -124,13 +124,19 @@ impl<'a> TakeBack<'a> {
     /// `partition`'s target open, its take-back committed with it: the point
     /// kept in `source`, its source's database, deleted. Another range's
     /// open still owed then has none, and is refused by name.
-    pub(super) fn used(&self, source: &PostgresStore, partition: &str) {
+    /// Under the source's row's lock and on the record's word, as every act
+    /// on what is kept beside it; refused, the point stays, which takes a
+    /// later open back further than it needs, never less.
+    pub(super) fn used(&self, source: &PostgresStore, partition: &str, read: Option<&AsRead>) {
         let (Some((key, _)), Point::Fresh(_) | Point::Kept(_)) = (self.stream, &self.point) else {
             return;
         };
         let deleted = source.conn().and_then(|mut conn| {
-            conn.execute("DELETE FROM lake_write_ahead WHERE stream = $1", &[&key])
-                .map_err(unavailable)
+            transaction::write(&mut conn, unavailable, |tx| {
+                source.lock_as_read(tx, partition, read, None)?;
+                tx.execute("DELETE FROM lake_write_ahead WHERE stream = $1", &[&key])
+                    .map_err(unavailable)
+            })
         });
         if let Err(failed) = deleted {
             tracing::warn!(partition, %failed, "a moved range's take-back point stays beside its pointer");

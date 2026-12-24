@@ -91,6 +91,11 @@ impl AsRead {
         &self.row
     }
 
+    /// The generation of the seat it acts by.
+    pub fn generation(&self) -> u32 {
+        self.actor.seat.generation
+    }
+
     /// As after this move's switch, which answered `token` at `closing`: open
     /// in its target. A row that was open already, its open owed, stays it.
     pub fn switched(&self, token: Token, closing: u64) -> Self {

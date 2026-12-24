@@ -24,6 +24,7 @@ use meridian_domain::v1::{
     EntitlementsChangedEvent, InstrumentType, ObservationsWantedEvent, SourcePriority,
 };
 
+mod heads;
 mod look;
 mod moves;
 mod pinned;

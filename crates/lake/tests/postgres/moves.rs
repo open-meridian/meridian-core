@@ -726,7 +726,7 @@ fn a_target_left_let_go_is_opened_from_its_source_never_from_a_stale_pointer_at_
     // A stale pointer to group 0 at the same head in database 1, which
     // holds none of the range's rows.
     zeros[1]
-        .point_moved_in(&zeros[2], &dataset, source.head, 0)
+        .point_moved_in(&zeros[2], &dataset, source.head, 0, None)
         .unwrap();
     let stale = zeros[1].range_tip(&dataset).unwrap().expect("the pointer");
     assert!(
@@ -855,7 +855,7 @@ fn a_ranges_move_finished_at_a_later_generation_fences_its_source_before_the_tar
         (1, Some(1), None)
     );
     // The straggler: the source's member opens it again under its old token.
-    let reopened = a.zeros[0].reopen_let_go(&partition, 0, straggler);
+    let reopened = a.zeros[0].reopen_let_go(&partition, 0, straggler, None);
     assert_eq!(
         open_in(&a.urls, &partition),
         [1],
@@ -922,6 +922,7 @@ fn a_ranges_move_undone_at_a_later_generation_refuses_a_straggler_open_under_an_
         1,
         None,
         Some(straggler),
+        None,
     );
     assert!(
         matches!(opened, Err(meridian_lake::store::StoreError::Fenced(_))),
@@ -1049,7 +1050,7 @@ fn a_ranges_move_whose_rerun_fenced_its_source_then_aborted_reopens_the_source_a
         .through_record(opener(&record), taken_by(&record, "lake-0-third"));
     let deposing = record.clone();
     points::arm(
-        "lake.switch.committed",
+        "lake.switch.fenced",
         &partition,
         Arc::new(move |_: &str| -> Result<(), String> {
             let seat = Seat {
@@ -1063,7 +1064,7 @@ fn a_ranges_move_whose_rerun_fenced_its_source_then_aborted_reopens_the_source_a
         }),
     );
     let ended = third.finish_or_undo();
-    points::disarm("lake.switch.committed", &partition);
+    points::disarm("lake.switch.fenced", &partition);
     assert!(ended.is_empty(), "not switched: {ended:?}");
     assert_eq!(now(&record, &partition).moving_to, Some((1, 1)), "moving");
     let (_, epoch, generation, state) = range_row(&a.urls[0], &partition);

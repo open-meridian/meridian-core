@@ -4,6 +4,7 @@
 //! 2026-12-19, M2 batch 1219b item 1).
 
 use super::*;
+use crate::postgres::heads::NotMade;
 
 impl PostgresStore {
     /// Range `partition`'s row here, let go by a move that was then
@@ -12,72 +13,64 @@ impl PostgresStore {
     /// behind them -- named writer group `group`'s, under `token`, the
     /// record's for the range. Never brought down: a row held at a token
     /// above `token` is refused as fenced, nothing changed (3.3, lower).
-    /// One transaction. Answers the epoch.
+    /// Behind its last move's close, as `read` has it: held unserved by
+    /// name, not opened. One transaction, `read` asked of the record again
+    /// under the row's lock. Answers the epoch.
     pub fn reopen_let_go(
         &self,
         partition: &str,
         group: u32,
         token: meridian_changes::token::Token,
+        read: Option<&AsRead>,
     ) -> Result<u64> {
         let database = self.database;
-        let tip = self.range_tip(partition)?.ok_or_else(|| {
-            StoreError::Unavailable(format!(
-                "{partition} has no row in lake database {database}: nothing to reopen"
-            ))
-        })?;
-        if !tip.let_go || tip.closed {
-            return Err(StoreError::Unavailable(format!(
-                "{partition}'s row in lake database {database} is not let go by a move: nothing to \
-                 reopen"
-            )));
-        }
-        if tip.held != tip.head {
-            return Err(StoreError::Unavailable(format!(
-                "{partition}'s row in lake database {database} is at sequence {} and its rows here \
-                 reach {}: not reopened",
-                tip.head, tip.held
-            )));
-        }
         let mut conn = self.pool.get().map_err(unavailable)?;
+        let mut short = None;
         let epoch = transaction::write(&mut conn, unavailable, |tx| {
-            let reopened = tx
-                .execute(
-                    "UPDATE lake_partition
-                        SET state = 'open', writer_group = $2, epoch = $3, generation = $4
-                      WHERE dataset = $1 AND state = 'let-go' AND head = $5
-                        AND (generation, epoch) <= ($4, $3)",
-                    &[
-                        &partition,
-                        &(group as i32),
-                        &(token.epoch as i64),
-                        &i32::try_from(token.generation).unwrap_or(i32::MAX),
-                        &(tip.head as i64),
-                    ],
-                )
-                .map_err(unavailable)?;
-            if reopened == 1 {
-                return Ok(token.epoch);
+            self.lock_as_read(tx, partition, read, Some(token))?;
+            let tip = range_tip_of(&mut **tx, partition)?.ok_or_else(|| {
+                StoreError::Unavailable(format!(
+                    "{partition} has no row in lake database {database}: nothing to reopen"
+                ))
+            })?;
+            if !tip.let_go || tip.closed {
+                return Err(StoreError::Unavailable(format!(
+                    "{partition}'s row in lake database {database} is not let go by a move: \
+                     nothing to reopen"
+                )));
             }
-            let held = tx
-                .query_opt(
-                    "SELECT generation, epoch FROM lake_partition WHERE dataset = $1",
-                    &[&partition],
-                )
-                .map_err(unavailable)?
-                .map(|row| meridian_changes::token::Token {
-                    generation: u32::try_from(row.get::<_, i32>(0)).unwrap_or_default(),
-                    epoch: row.get::<_, i64>(1) as u64,
-                });
-            match held {
-                Some(head) if head > token => {
-                    Err(meridian_changes::Fenced { mine: token, head }.into())
-                }
-                _ => Err(StoreError::Unavailable(format!(
-                    "{partition}'s row in lake database {database} changed since it was read: not \
-                     reopened"
-                ))),
+            if let Some(words) = read.and_then(|read| {
+                read.row()
+                    .short_of_close(partition, &self.named_here(), tip.head)
+            }) {
+                short = Some(words.clone());
+                return Err(StoreError::Unavailable(words));
             }
-        })?;
+            if tip.held != tip.head {
+                return Err(StoreError::Unavailable(format!(
+                    "{partition}'s row in lake database {database} is at sequence {} and its rows \
+                     here reach {}: not reopened",
+                    tip.head, tip.held
+                )));
+            }
+            tx.execute(
+                "UPDATE lake_partition
+                    SET state = 'open', writer_group = $2, epoch = $3, generation = $4
+                  WHERE dataset = $1",
+                &[
+                    &partition,
+                    &(group as i32),
+                    &(token.epoch as i64),
+                    &i32::try_from(token.generation).unwrap_or(i32::MAX),
+                ],
+            )
+            .map_err(unavailable)?;
+            Ok(token.epoch)
+        });
+        if let Some(words) = short {
+            self.hold_one(partition, words);
+        }
+        let epoch = epoch?;
         self.groups.assign(partition, Some(group));
         // Open again here: served by this writer (M2 4.2, Abort).
         self.serve([partition]);
@@ -94,17 +87,7 @@ impl PostgresStore {
             )
             .map_err(unavailable)?
             .iter()
-            .map(|row| {
-                (
-                    row.get(0),
-                    Head {
-                        let_go: row.get::<_, &str>(1) == meridian_changes::moves::LET_GO,
-                        sequence: row.get::<_, i64>(2).max(0) as u64,
-                        token: meridian_changes::captured::stored(row.get(3), row.get(4)),
-                        writer_group: row.get::<_, Option<i32>>(5).map(|group| group as u32),
-                    },
-                )
-            })
+            .map(|row| (row.get(0), Head::of(row, 1)))
             .collect())
     }
 
@@ -120,31 +103,34 @@ impl PostgresStore {
     /// does not open. None where nothing was fenced: no row here, one at
     /// that generation or above, or an open row naming another group, which
     /// is not the move's.
-    pub fn fence_head(&self, partition: &str, generation: u32, named: u32) -> Result<Option<bool>> {
+    /// An answer inside where the record, asked again under the row's lock,
+    /// is not as `read`: why, nothing fenced.
+    #[allow(clippy::type_complexity)]
+    pub fn fence_head(
+        &self,
+        partition: &str,
+        generation: u32,
+        named: u32,
+        read: Option<&AsRead>,
+    ) -> Result<std::result::Result<Option<bool>, String>> {
         let mut conn = self.pool.get().map_err(unavailable)?;
         transaction::write(&mut conn, unavailable, |tx| {
-            let Some(held) = tx
-                .query_opt(
-                    "SELECT generation, state, writer_group FROM lake_partition
-                      WHERE dataset = $1 FOR UPDATE",
-                    &[&partition],
-                )
-                .map_err(unavailable)?
-            else {
-                return Ok(None);
+            let held = match self.lock_as_read(tx, partition, read, None) {
+                Ok(Some(held)) => held,
+                Ok(None) => return Ok(Ok(None)),
+                Err(NotMade::Record(words)) => return Ok(Err(words)),
+                Err(NotMade::Store(failed)) => return Err(failed),
             };
-            let open = held.get::<_, &str>(1) != meridian_changes::moves::LET_GO;
-            let below = u32::try_from(held.get::<_, i32>(0)).unwrap_or_default() < generation;
-            let the_moves = held.get::<_, Option<i32>>(2) == Some(named as i32);
-            if !below || (open && !the_moves) {
-                return Ok(None);
+            let the_moves = held.writer_group == Some(named);
+            if held.token.generation >= generation || (!held.let_go && !the_moves) {
+                return Ok(Ok(None));
             }
             tx.execute(
                 "UPDATE lake_partition SET generation = $2, epoch = 0 WHERE dataset = $1",
                 &[&partition, &i32::try_from(generation).unwrap_or(i32::MAX)],
             )
             .map_err(unavailable)?;
-            Ok(Some(open))
+            Ok(Ok(Some(!held.let_go)))
         })
     }
 
