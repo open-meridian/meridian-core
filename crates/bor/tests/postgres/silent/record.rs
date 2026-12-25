@@ -165,3 +165,33 @@ fn many_first_placements_at_once_are_each_answered() {
         assert!(heard.contains("no route to host"), "{heard}");
     }
 }
+
+/// The take-over's rule B as re-ruled, condition 2 (CTO 2026-12-24), in the
+/// owners' read: a session on the record refused for a right its login
+/// lacks (SQLSTATE 42501, told by its type) names no owner, as a silent
+/// record does, and is never worded as the control database's silence: the
+/// words keep the server's code and name the right. Before, every session
+/// not opened was worded as that silence.
+#[test]
+fn a_right_not_granted_at_the_owners_read_is_never_called_silence() {
+    let h = two_databases();
+    let store = PostgresStore::connect(&h.urls[0], 2).unwrap();
+    let store = Arc::new(store.with_groups(Groups::new(0, 2).unwrap()));
+    store.places_through_record(Arc::new(|| Err("not used".into())), Arc::new(|| None));
+    store.names_through_record(Arc::new(|| {
+        Err(meridian_changes::generation::Unread::NoRight(
+            "the read of the record's generation: db error: ERROR: permission denied for \
+             function ownership_generation_now [sqlstate 42501]"
+                .to_string(),
+        ))
+    }));
+    match PostgresStore::read_owners_from(&[store]) {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains("[sqlstate 42501]")
+                && words.contains("permission denied for function ownership_generation_now")
+                && !words.contains(CONTROL_SILENT),
+            "{words}"
+        ),
+        other => panic!("refused naming the right: {other:?}"),
+    }
+}

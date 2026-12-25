@@ -199,9 +199,10 @@ impl Seats {
 
     /// [`Self::session`], one not opened or not passed by its look for a
     /// right its login lacks told by its type ([`Unread::NoRight`]): what
-    /// the lake's pin reads the record's rows on, so a right not granted
-    /// yet is never worded as the control database's silence (the
-    /// take-over's rule B as re-ruled, condition 2; CTO 2026-12-24).
+    /// the lake's pin and the book's owners' read read the record on, so a
+    /// right not granted yet is never worded as the control database's
+    /// silence (the take-over's rule B as re-ruled, condition 2; CTO
+    /// 2026-12-24).
     pub fn session_by_type(&self) -> Result<postgres::Client, Unread> {
         self.looked()
     }
@@ -290,8 +291,7 @@ impl Seats {
     /// hold the lease taking nothing. A store the record holds no count for
     /// yet -- its migrate has not seeded it -- answers none, which is not
     /// another count ([`crate::member::Count`]). Blocking: the record is
-    /// read, and only read: no look, so a standby raises nothing before it
-    /// holds the lease.
+    /// read, and only read: no look, so this read raises nothing.
     pub fn newer(&self) -> Result<crate::member::Count, String> {
         let mut client = (self.open)().map_err(String::from)?;
         let now = meridian_changes::seat::now(&mut client, &self.seat)

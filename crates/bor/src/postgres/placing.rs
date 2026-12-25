@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use meridian_changes::as_read::{in_time, AsRead, Asks};
 use meridian_changes::assignment::{Assigned, Seated};
+use meridian_changes::generation::Unread;
 use meridian_changes::reach::Reach;
 use meridian_changes::seat::{silent, silent_where_cancelled};
 
@@ -68,6 +69,11 @@ type Owned = (
     bool,
 );
 
+/// How the owners' read opens the session it reads the record on
+/// ([`PostgresStore::names_through_record`]): one refused for a right its
+/// login lacks told by its type.
+pub type OpenByType = dyn Fn() -> std::result::Result<postgres::Client, Unread> + Send + Sync;
+
 /// The ownership record a writer places and looks up its accounts
 /// through, and its own seat in it as held at each ask.
 pub(super) struct Placing {
@@ -116,6 +122,14 @@ impl PostgresStore {
             reach: Arc::new(Reach::new(BOOK)),
             asks: Asks::default(),
         });
+    }
+
+    /// The owners' read of the record ([`Self::owners_in_record`]) made on
+    /// sessions `open` makes, in place of the placing's: the same sessions
+    /// in a binary, one refused for a right its login lacks told by its
+    /// type. Set once.
+    pub fn names_through_record(&self, open: Arc<OpenByType>) {
+        let _ = self.naming.set(open);
     }
 
     /// How many databases this store's member runs.
@@ -855,7 +869,11 @@ impl PostgresStore {
     /// asks, its group reads the same and what a writer holds of it is from
     /// before (M2 section 5, rule 5). None where no record is wired, for the
     /// heads to name them as before. A record that does not answer refuses,
-    /// naming the control database, and the map stays as it was.
+    /// naming the control database, and the map stays as it was; a session
+    /// refused for a right its login lacks (SQLSTATE 42501, by its type
+    /// where [`Self::names_through_record`] is wired) refuses in the
+    /// server's words, naming the right, never as that silence (the
+    /// take-over's rule B as re-ruled, condition 2; CTO 2026-12-24).
     pub(crate) fn owners_in_record(&self) -> Result<Option<Vec<Owned>>> {
         let Some(placing) = self.placing.get() else {
             return Ok(None);
@@ -865,7 +883,16 @@ impl PostgresStore {
                 "the book's writer groups cannot be read from the record: {words}: ask again"
             ))
         };
-        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
+        let opened = match self.naming.get() {
+            Some(open) => open(),
+            None => (placing.open)().map_err(Unread::Failed),
+        };
+        let mut client = opened.map_err(|failed| match failed {
+            Unread::NoRight(words) => unread(format!(
+                "this login lacks a right the read needs, which its grant gives: {words}"
+            )),
+            Unread::Failed(words) => unread(silent(&words)),
+        })?;
         let mut feed = placing.feed.lock().expect("the feed poisoned");
         let before: std::collections::BTreeMap<String, _> = feed
             .iter()

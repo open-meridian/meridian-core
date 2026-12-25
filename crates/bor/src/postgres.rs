@@ -166,6 +166,9 @@ pub struct PostgresStore {
     /// The ownership record its accounts are placed and looked up in (M2
     /// 4.5), where its writer holds a seat there.
     placing: std::sync::OnceLock<placing::Placing>,
+    /// The sessions its owners' read reads the record on, where set
+    /// ([`Self::names_through_record`]).
+    naming: std::sync::OnceLock<Arc<placing::OpenByType>>,
 }
 
 /// How long a read waits for a connection to ask a database a partition's
@@ -240,6 +243,7 @@ impl PostgresStore {
             asks: Default::default(),
             retakes_as: "bor",
             placing: std::sync::OnceLock::new(),
+            naming: std::sync::OnceLock::new(),
         })
     }
 

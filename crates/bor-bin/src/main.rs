@@ -483,6 +483,13 @@ fn run() -> Result<(), String> {
                 store.places_through_record(Arc::clone(open), Arc::clone(seated));
             }
         }
+        // The owners' read of the record, a right not granted yet told by
+        // its type and never worded as the record's silence.
+        if let Some(open) = holding.sessions_by_type() {
+            for store in &every_database {
+                store.names_through_record(Arc::clone(&open));
+            }
+        }
         // Each partition's writer group as its head names it (step 3d;
         // ruled 2026-11-14): the control partition's group names every
         // one not named yet, by the count now, so a later change of the

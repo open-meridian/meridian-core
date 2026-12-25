@@ -475,10 +475,11 @@ async fn its_own_still<L: Leases>(
 /// shape for this member (the CTO, 2026-12-24, on the take-over's reviews);
 /// a generation raised by a look on a new timeline (M2 6.4) is any
 /// connector's, and asks for no Lease. That holds of all it does: its read
-/// of its store's head epoch; the book's pin and read of its partitions'
-/// writer groups, in its own databases alone; and the lake's, whose pin
-/// *reads* the record's rows of its unnamed ranges on a session looked at
-/// first -- a read, and no seat, item or shape changed by it -- and writes
+/// of its store's head epoch; the book's pin, in its own databases alone,
+/// and its read of its partitions' writer groups, which *reads* the
+/// record's items on a session looked at first; and the lake's, whose pin
+/// *reads* the record's rows of its unnamed ranges on such a session too
+/// -- reads, and no seat, item or shape changed by them -- and writes
 /// its own database only `SET writer_group WHERE writer_group IS NULL`, a
 /// value fixed by the range and the record's row or the count: a member
 /// whose Lease has gone writes there what its successor would, and the
@@ -544,8 +545,9 @@ async fn given_back_unreached<L: Leases>(
 impl super::Holding {
     /// Sessions on the record as [`Self::mover`] opens them, one refused
     /// for a right its login lacks told by its type
-    /// ([`crate::record::Seats::session_by_type`]): what the lake's pin
-    /// reads the record's rows on. None where it takes no seat.
+    /// ([`crate::record::Seats::session_by_type`]): what the lake's pin and
+    /// the book's owners' read read the record on. None where it takes no
+    /// seat.
     pub fn sessions_by_type(&self) -> Option<Arc<crate::record::Opening>> {
         let seats = self.seats.clone()?;
         Some(Arc::new(move || seats.session_by_type()))
