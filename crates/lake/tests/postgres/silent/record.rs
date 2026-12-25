@@ -10,7 +10,7 @@ use super::super::reads::{moved_away, reader};
 use super::super::split::{seeded, taken_over, wired, Held};
 use super::*;
 use meridian_changes::seat::CONTROL_SILENT;
-use meridian_lake::partition_moves::{Mover, OpenRecord, Settings};
+use meridian_lake::partition_moves::{Asked, Ended, Mover, OpenRecord, Settings};
 
 /// The record behind a server that can stop answering: it takes sessions
 /// then and says nothing to them.
@@ -193,4 +193,72 @@ fn a_sweep_whose_record_never_answers_of_a_range_ends_in_time() {
     let ended = in_time(move || mover.sweep());
     assert!(ended.is_empty(), "{ended:?}");
     assert_eq!(record.opened(), 2, "the list, and one range");
+}
+
+/// Each listing of `record`'s items `seconds` longer than it was: one is
+/// longer than a record that says nothing is waited for.
+fn lists_slowly(record: &Scratch, seconds: u32) {
+    postgres::Client::connect(record, postgres::NoTls)
+        .unwrap()
+        .batch_execute(&format!(
+            "ALTER FUNCTION ownership_list_items(text, integer) RENAME TO listed_at_once;
+             DO $do$ BEGIN EXECUTE format(
+                 'CREATE FUNCTION ownership_list_items(text, integer) RETURNS %s LANGUAGE plpgsql
+                  AS $$BEGIN PERFORM pg_sleep({seconds});
+                       RETURN QUERY SELECT * FROM listed_at_once($1, $2); END$$',
+                 pg_get_function_result('listed_at_once'::regproc)); END $do$",
+        ))
+        .unwrap();
+}
+
+/// A record that answers and takes longer to list the lake's items than a
+/// silent one is waited for is given the time: given up on, each look would
+/// begin the listing again and refuse every read that needs the map.
+#[test]
+fn a_record_slow_to_list_is_waited_for_at_the_first_look() {
+    let (a, record, _mover, seated) = moved_away("lake-record-slow");
+    lists_slowly(&record, 1);
+    let reader = reader(&a, opener(&record), &seated);
+    let read = latest_keys(&reader, &a.dataset, &a.low);
+    assert_eq!(read.expect("the first listing"), ["l0"]);
+}
+
+/// The same of a map held: any change of the lake's lists its items again.
+/// Given up on, the map stays as it was, and so does what the next look
+/// has to list.
+#[test]
+fn a_record_slow_to_list_is_waited_for_at_a_change_of_the_lakes() {
+    let (a, record, mover, seated) = moved_away("lake-record-slow-change");
+    let reader = reader(&a, opener(&record), &seated);
+    let read = |dataset: &str| latest_keys(&reader, dataset, &a.low);
+    assert_eq!(read(&a.dataset).unwrap(), ["l0"]);
+    lists_slowly(&record, 1);
+    let home = mover.run(&a.dataset, 0, &Asked::default());
+    assert!(matches!(home, Ok(Ended::Moved(_))), "{home:?}");
+    let first = read(&a.dataset).map_err(|failed| failed.to_string());
+    let second = read(&a.dataset).map_err(|failed| failed.to_string());
+    assert_eq!(second, Ok(vec!["l0".to_string()]), "after {first:?}");
+    assert_eq!(read("lake-record-never-written").unwrap(), [""; 0]);
+}
+
+/// One that answers and does not end its listing is given up on 5 s after
+/// it was asked, in all, and named silent.
+#[test]
+fn a_record_that_never_ends_its_listing_refuses_a_read_in_five_seconds() {
+    let (a, record, _mover, seated) = moved_away("lake-record-endless");
+    let reader = reader(&a, opener(&record), &seated);
+    assert_eq!(latest_keys(&reader, &a.dataset, &a.low).unwrap(), ["l0"]);
+    lists_slowly(&record, 9);
+    // A change of the lake's: a seat taken.
+    mover_of(&record);
+    let began = std::time::Instant::now();
+    let refused = latest_keys(&reader, "lake-record-never-written", &a.low);
+    let waited = began.elapsed();
+    let refused = refused.expect_err("not listed").to_string();
+    assert!(refused.contains(CONTROL_SILENT), "{refused}");
+    let five = Duration::from_secs(5);
+    assert!(
+        five <= waited && waited < five + Duration::from_secs(2),
+        "{waited:?}"
+    );
 }

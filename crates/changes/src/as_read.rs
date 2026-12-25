@@ -24,6 +24,11 @@ pub type OpenRecord = dyn Fn() -> Result<postgres::Client, String> + Send + Sync
 /// refused by name and its locks let go by itself.
 pub const ANSWERS_WITHIN: Duration = Duration::from_millis(750);
 
+/// How long a look at the record that may list a store's items is waited
+/// for in all, once the record has answered its first statement (M2 6.1): a
+/// record with many items is slow, not silent.
+pub const LISTS_WITHIN: Duration = crate::serving::STATEMENT_TIMEOUT;
+
 /// The reads given up on and still waiting on their server, at most: past
 /// it a read is refused unasked, so a record that takes connections and
 /// never answers can't gather threads.
@@ -67,6 +72,49 @@ impl Asks {
         each_in_time([(self, look)])
             .next()
             .unwrap_or_else(|| Err("not asked".into()))
+    }
+
+    /// What `read` reads in a session on the record `open` opens, which may
+    /// list a store's items: a record that has not answered its first
+    /// statement within [`ANSWERS_WITHIN`] is silent, and one that has is
+    /// given [`LISTS_WITHIN`] in all, the opening with it.
+    pub fn list_in_time<T: Send + 'static>(
+        &self,
+        open: &Arc<OpenRecord>,
+        read: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let began = Instant::now();
+        let ask = Ask(self.clone(), self.began(began).map_err(|why| silent(&why))?);
+        let (say, said) = mpsc::channel();
+        let open = Arc::clone(open);
+        std::thread::Builder::new()
+            .name("record-list".into())
+            .spawn(move || {
+                let _ask = ask;
+                let answered = open().map_err(|failed| silent(&failed));
+                let read = answered.and_then(|mut client| {
+                    client
+                        .simple_query("SELECT 1")
+                        .map_err(|failed| silent(&failed.to_string()))?;
+                    let _ = say.send(None);
+                    read(&mut client).map_err(silent_where_cancelled)
+                });
+                let _ = say.send(Some(read));
+            })
+            .map_err(|failed| silent(&failed.to_string()))?;
+        let mut within = ANSWERS_WITHIN;
+        loop {
+            match said.recv_timeout(within.saturating_sub(began.elapsed())) {
+                Ok(Some(read)) => return read,
+                Ok(None) => within = LISTS_WITHIN,
+                Err(_) => {
+                    return Err(silent(&format!(
+                        "not answered within {} ms",
+                        within.as_millis()
+                    )))
+                }
+            }
+        }
     }
 
     /// One more ask, its number: none while [`UNANSWERED_AT_MOST`] are

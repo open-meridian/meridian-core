@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use meridian_changes::as_read::Asks;
 use meridian_changes::assignment::Assigned;
 use meridian_changes::feed::Follower;
-use meridian_changes::seat::{silent, silent_where_cancelled};
 
 use super::LAKE;
 use crate::partition_moves::OpenRecord;
@@ -77,7 +76,8 @@ impl Owners {
 
     /// The items as of the record's last change when this was asked, or
     /// later. One look at a time, each waited for no longer than
-    /// [`Asks::in_time`] waits, whatever the record's server does. Those who
+    /// [`Asks::list_in_time`] waits, whatever the record's server does: a
+    /// change of the lake's lists its items again, so every look may. Those who
     /// ask while one is under way share the next, its failure too, and that
     /// one's failure where it fails: a record that does not answer holds
     /// none of them longer than one look. A look begun before the ask may
@@ -119,22 +119,17 @@ impl Followed {
         asks: &Asks,
         open: &Arc<OpenRecord>,
     ) -> std::result::Result<Arc<Items>, String> {
-        let (open, held) = (Arc::clone(open), self.follower.clone());
-        let looked = asks.in_time(move || {
-            let mut client = open().map_err(|failed| silent(&failed))?;
+        let held = self.follower.clone();
+        let looked = asks.list_in_time(open, move |client| {
             let Some(mut follower) = held else {
-                return Follower::list(&mut client, LAKE, None).map_err(silent_where_cancelled);
+                return Follower::list(client, LAKE, None);
             };
-            follower
-                .follow(&mut client)
-                .map_err(silent_where_cancelled)?;
+            follower.follow(client)?;
             Ok(follower)
         });
-        let follower = looked
-            .unwrap_or_else(|unanswered| Err(silent(&unanswered)))
-            .map_err(|failed| {
-                format!("where the lake's ranges are could not be read: {failed}: ask again")
-            })?;
+        let follower = looked.map_err(|failed| {
+            format!("where the lake's ranges are could not be read: {failed}: ask again")
+        })?;
         let items = follower
             .items()
             .iter()
