@@ -19,11 +19,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 /// The seat a writer's store is wired to answer.
-type Held = Arc<Mutex<Option<assignment::Mover>>>;
+pub(super) type Held = Arc<Mutex<Option<assignment::Mover>>>;
 
 /// `store` wired to the record `open` reaches, `held` its seat at each ask,
 /// as a member wires it before it takes over.
-fn wired(store: &PostgresStore, open: Arc<OpenRecord>, held: &Held) -> Arc<assignment::Seated> {
+pub(super) fn wired(
+    store: &PostgresStore,
+    open: Arc<OpenRecord>,
+    held: &Held,
+) -> Arc<assignment::Seated> {
     let held = Arc::clone(held);
     let seated: Arc<assignment::Seated> = Arc::new(move || held.lock().unwrap().clone());
     store.places_through_record(open, Arc::clone(&seated));
@@ -33,7 +37,7 @@ fn wired(store: &PostgresStore, open: Arc<OpenRecord>, held: &Held) -> Arc<assig
 /// `group`'s seat of `count` taken in the record by the process `holder`,
 /// kept in `held` as a member keeps it, and `store` taken over under it by
 /// the member `lake-<group>`.
-fn taken_over(
+pub(super) fn taken_over(
     store: &PostgresStore,
     record: &Scratch,
     (group, count): (u32, u32),

@@ -981,7 +981,7 @@ impl Mover {
     /// database it names: another's row is what an earlier move left.
     ///
     /// A database in `silent` is not asked, and one that does not answer
-    /// goes there: refused either way.
+    /// goes there: refused either way, but where the record names another.
     fn misplaced(&self, partition: &str, silent: &mut Silent) -> Result<Option<(u32, usize)>> {
         let mut tip_in = |store: &Arc<PostgresStore>| {
             let d = self.number_of(store);
@@ -998,33 +998,42 @@ impl Mover {
             tip
         };
         let dataset = crate::range::dataset_of(partition);
-        let mut named = None;
-        for (d, store) in self.stores.iter().enumerate() {
+        // The owner the row in `store` names, where it stands further on
+        // than at that owner's home: once moved home, the home holds it
+        // level, and it is not moved again. Or level with a home that is a
+        // move's pointer to it: its open owed (the review's C3).
+        let mut from_home = |store: &Arc<PostgresStore>| -> Result<Option<u32>> {
             let Some(tip) = tip_in(store)? else {
-                continue;
+                return Ok(None);
             };
             let owner = tip
                 .writer_group
                 .filter(|group| *group < self.groups.count())
                 .unwrap_or_else(|| meridian_changes::groups::owner(dataset, self.groups.count()));
-            // Further on than at its owner's home: once moved home, the
-            // home holds it level, and it is not moved again. Or level with
-            // a home that is a move's pointer to it: its open owed (the
-            // review's C3).
             let home = self.database_of(owner);
             let at_home = tip_in(home)?;
             let pointed = at_home.as_ref().is_some_and(|at| at.let_go);
-            if !Arc::ptr_eq(store, home)
+            let further = !Arc::ptr_eq(store, home)
                 && !tip.closed
                 && (at_home.as_ref().map_or(0, |at| at.head) < tip.head
-                    || (pointed && at_home.as_ref().is_some_and(|at| at.head <= tip.head)))
-            {
-                // Asked once, and only of a range found so.
-                let of_record = match named {
-                    Some(read) => read,
-                    None => *named.insert(self.named_now(partition)?),
-                };
-                if of_record.is_none_or(|database| database as usize == d) {
+                    || (pointed && at_home.as_ref().is_some_and(|at| at.head <= tip.head)));
+            Ok(further.then_some(owner))
+        };
+        let mut named = None;
+        for (d, store) in self.stores.iter().enumerate() {
+            let owner = from_home(store);
+            if matches!(owner, Ok(None)) {
+                continue;
+            }
+            // Asked once, and only of a range found so or not read: what
+            // stands in a database the record does not name is no answer,
+            // nor is that database's silence.
+            let of_record = match named {
+                Some(read) => read,
+                None => *named.insert(self.named_now(partition)?),
+            };
+            if of_record.is_none_or(|database| database as usize == d) {
+                if let Some(owner) = owner? {
                     return Ok(Some((owner, d)));
                 }
             }

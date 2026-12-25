@@ -119,6 +119,11 @@ impl Mover {
             crate::range::dataset_of(partition),
             self.groups.count(),
         );
+        // Its lineage may be in a silent database alone, and with it that an
+        // admin placed it by hand: it stays until that database answers.
+        if !silent.is_empty() && super::held::of_a_split(partition) {
+            return None;
+        }
         // Its lineage as the database it was split in holds it: the longest.
         let lineage = self
             .stores

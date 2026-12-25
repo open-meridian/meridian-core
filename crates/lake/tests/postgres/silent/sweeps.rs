@@ -3,7 +3,7 @@
 
 use super::*;
 use meridian_changes::now_ns;
-use meridian_lake::partition_moves::{Mover, Settings};
+use meridian_lake::partition_moves::{Asked, Ended, Mover, Settings};
 
 /// Five datasets in the first database and the second silent: the sweep
 /// waits for it once, under the lock every move takes, and each dataset is
@@ -45,4 +45,110 @@ fn a_sweep_asks_a_silent_database_once_whatever_the_datasets_beside_it() {
     mover.sweep();
     let took = Duration::from_nanos((now_ns() - asked) as u64);
     assert!(took < Duration::from_secs(1), "answering again: {took:?}");
+}
+
+/// Three writer groups over the two databases, groups 0 and 2 writing the
+/// first and both seated: a dataset of group 0's in it, group 2's by the
+/// count, and group 0's mover, which waits for a rollout as a member's does.
+fn beside(lake: &Lake, tag: &str) -> (Mover, Arc<PostgresStore>, String) {
+    let dataset = (0..)
+        .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
+        .find(|dataset| owner(dataset, 3) == 2)
+        .unwrap();
+    let stores_of = |group: u32| -> Vec<Arc<PostgresStore>> {
+        (0..2)
+            .map(|d| {
+                let url = &lake.urls[d as usize];
+                let joined = if url.contains('?') { '&' } else { '?' };
+                let bounded = format!("{url}{joined}options=-c%20statement_timeout%3D1000");
+                let store = PostgresStore::connect(&bounded, 4).unwrap();
+                let store = store.with_groups(Groups::new(group, 3).unwrap());
+                Arc::new(store.with_databases(2).in_database(d))
+            })
+            .collect()
+    };
+    let one_group = PostgresStore::connect(&lake.urls[0], 1).unwrap();
+    one_group.adopt().unwrap();
+    one_group
+        .record(&dataset, vec![day(&dataset, "LCL-BTC", 1)], 1_000)
+        .unwrap();
+    postgres::Client::connect(&lake.urls[0], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE lake_partition SET writer_group = 0 WHERE dataset = $1",
+            &[&dataset],
+        )
+        .unwrap();
+    let tag = format!("lake_silent_{tag}");
+    let record = super::super::split::seeded(&tag, 3, &[&dataset]);
+    let open = super::super::moves::opener(&record);
+    let stores = stores_of(0);
+    let zero = stores[0].clone();
+    let held = super::super::split::Held::default();
+    let seat = super::super::split::wired(&stores[0], open.clone(), &held);
+    super::super::split::taken_over(&stores[0], &record, (0, 3), "lake-0", Some(&held));
+    let two = stores_of(2);
+    let twos = super::super::split::Held::default();
+    super::super::split::wired(&two[0], open.clone(), &twos);
+    super::super::split::taken_over(&two[0], &record, (2, 3), "lake-2", Some(&twos));
+    let mover = Mover::new(
+        stores,
+        Groups::new(0, 3).unwrap(),
+        Settings::default(),
+        Arc::new(SystemClock),
+    )
+    .through_record(open, seat)
+    .waiting_for_rollout("this".into(), Duration::from_secs(60));
+    (mover, zero, dataset)
+}
+
+/// A move by hand within the first database, the second silent: the record
+/// names the first, so the second's silence is no answer about where the
+/// range stands, and the move is made. Before, it was refused until the
+/// second answered.
+#[test]
+fn a_move_by_hand_within_one_database_is_made_beside_a_silent_one() {
+    let lake = Lake::new();
+    let (mover, _zero, dataset) = beside(&lake, "byhand");
+    let _admin = lake.silent(1);
+    let ended = mover.run(&dataset, 2, &Asked::default());
+    assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+    let row = super::super::moves::range_row(&lake.urls[0], &dataset);
+    assert_eq!((row.0, row.3.as_str()), (2, "open"));
+}
+
+/// The count's move alike: the sweep makes it beside the silent database.
+/// Before, the range was left until that database answered.
+#[test]
+fn the_counts_move_within_one_database_is_made_beside_a_silent_one() {
+    let lake = Lake::new();
+    let (mover, _zero, dataset) = beside(&lake, "bycount");
+    let _admin = lake.silent(1);
+    let ended = mover.sweep();
+    assert!(matches!(ended[..], [Ended::Moved(_)]), "{ended:?}");
+    let row = super::super::moves::range_row(&lake.urls[0], &dataset);
+    assert_eq!((row.0, row.3.as_str()), (2, "open"));
+}
+
+/// A split dataset's ranges the count would move are left beside a silent
+/// database, which may hold the lineage that says an admin placed them by
+/// hand, and it is asked once; they are moved once it answers.
+#[test]
+fn the_counts_moves_of_a_split_datasets_ranges_wait_for_a_silent_database() {
+    let lake = Lake::new();
+    let (mover, zero, dataset) = beside(&lake, "splitcount");
+    zero.split_partition(&dataset, "tests", "a test", 1_500)
+        .unwrap();
+    let mut admin = lake.silent(1);
+    let asked = now_ns();
+    let ended = mover.sweep();
+    let took = Duration::from_nanos((now_ns() - asked) as u64);
+    assert!(ended.is_empty(), "{ended:?}");
+    assert!(took < Duration::from_secs(2), "asked again: {took:?}");
+    admin.batch_execute("ROLLBACK").unwrap();
+    let ended = mover.sweep();
+    assert!(
+        matches!(ended[..], [Ended::Moved(_), Ended::Moved(_)]),
+        "{ended:?}"
+    );
 }
