@@ -21,6 +21,9 @@ use meridian_pb::v1::{Catalogue, DatasetDeclaration};
 use prost::Message;
 use std::time::{Duration, Instant};
 
+#[path = "owner_map_reader.rs"]
+mod reader;
+
 /// The book at two writer groups, P0 and P1 in group 0 and P2 in group 1,
 /// and the lake at one, with its control partition and two datasets, one
 /// split in two; every seed passed, on the control database the record's
