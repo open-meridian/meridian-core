@@ -178,7 +178,7 @@ v32	deploy/contract/components.json
 v32	deploy/contract/components.json	
 v32	deploy/contract/components.json	
 v32	deploy/contract/topics.json	
-v32	e2e/cluster/rolls_published.py	restarts of the published release are allowed in the ha upgrade run, to chart 0.1.994, whose release lacks the fixes; red by itself once a newer chart is the published one, and this file goes then
+v32	e2e/cluster/rolls_published.py	restarts of the published release are allowed in the ha upgrade run, to chart 0.1.1011, whose release lacks the fixes; red by itself once a newer chart is the published one, and this file goes then
 v32	e2e/failover/run.py	where JetStream runs, the ha rollback arm excuses the broker's set while it is rolled back from NATS 2.14.10 onto a published chart whose broker is NATS 2.10, a downgrade NATS does not support (2.12 and later downgrade only to 2.11.9 or later); what the servers did is printed, and everything is asserted again after the second upgrade; gone in the first core change after the chart that carries 2.14.10 is the published one
 v32	tools/check_kubernetes_rights.py	the generation floor's cells (the restore orchestrator 5.2), in
 v32	tools/check_kubernetes_rights.py	the ha profile's Role cells table L does not carry; v32.8's L carries them and this list goes.
