@@ -803,5 +803,40 @@ async fn the_upgrades_backfill_gives_a_bonds_fill_its_orders_capacity_and_says_w
     ));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_backfill_is_not_done_while_another_groups_account_owes_one() {
+    // The control partition's writer passes over every account, and another
+    // writer group's own writer backfills its own. Said done before that
+    // writer had, its start found nothing left to do and the account was
+    // never backfilled.
+    let w = wired();
+    let order = ProposeOrderRequest {
+        capacity: Capacity::Principal as i32,
+        ..bond_order("50000")
+    };
+    let (_, placement) = placed(&w, order, "50000").await;
+    let mut filled = fill(&placement, "50000", "TRACE-ELSEWHERE");
+    filled.price = usd("98.375");
+    execute(&w, &filled).await.unwrap();
+    w.clock.advance(1_000_000_000);
+    let backfill = || {
+        tokio::task::block_in_place(|| {
+            crate::fixed_income_backfill::backfill(&w.bus, w.store.as_ref()).unwrap()
+        })
+    };
+    let said = || {
+        let control = w.store.book(crate::store::CONTROL_ACCOUNT).unwrap();
+        control.ledger.fixed_income_backfill.map(|(_, done)| done)
+    };
+    w.store.written_by(ACC, 1);
+    assert_eq!((backfill(), said()), (0, Some(false)));
+    // The account's own writer starts.
+    w.store.written_by("another", 1);
+    assert_eq!(backfill(), 1);
+    // And once it owes nothing, whoever writes it, the whole book is done.
+    w.store.written_by(ACC, 1);
+    assert_eq!((backfill(), said()), (0, Some(true)));
+}
+
 #[path = "unanswered_reads_tests.rs"]
 mod unanswered_reads;
