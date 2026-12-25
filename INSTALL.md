@@ -348,6 +348,12 @@ minutes. The Job that writes gives its rights up when it finishes; a later
 rollback, or an upgrade that fails part-way, can leave them bound until the
 next upgrade or rollback.
 
+While rolled back across this release, the configuration store's older copy
+restarts naming the schema, its newer copies stay and are not ready, and nobody
+holds its Lease. The dashboard can't be used, though its pod may show as ready
+for a time. This is expected. Apply this release again; it returns in about a
+minute.
+
 ## 8. Sign in
 
 Stop the port-forward if you used one. Open the dashboard at the address you
