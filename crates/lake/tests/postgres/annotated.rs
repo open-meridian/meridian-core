@@ -176,3 +176,41 @@ fn an_annotation_waits_for_its_datasets_own_database_or_the_record() {
     zero.reconcile().expect("it answers again");
     assert_eq!(kept(&urls[1], &dataset), [7]);
 }
+
+/// An item placed in a database past this member's count since each store
+/// last looked for what it does not reach (a look of every few seconds): the
+/// counts' own map says so, and every count is refused naming the item,
+/// never short by it.
+#[test]
+fn a_count_with_an_item_placed_past_this_members_databases_is_refused() {
+    let (urls, dataset, record) = held_in_one("annotated-past");
+    let counted = zero_of(&urls, opener(&record)).counts().expect("counted");
+    assert!(counted.contains_key(&dataset), "{counted:?}");
+    let zero = zero_of(&urls, opener(&record));
+    for d in 0..3 {
+        zero.database(d).look_out_of_reach().expect("looked");
+    }
+    // Its rows are where this member does not reach: no database it asks
+    // answers for the item.
+    for (url, sql) in [
+        (&*urls[1], "DELETE FROM lake_partition WHERE dataset = $1"),
+        (
+            &*record,
+            "UPDATE ownership_assignment SET database = 3 WHERE item = $1",
+        ),
+    ] {
+        let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+        assert_eq!(client.execute(sql, &[&dataset]).unwrap(), 1, "{sql}");
+    }
+    for (what, counted) in [
+        ("counts", zero.counts().map(drop)),
+        ("rows in force", zero.rows_in_force().map(drop)),
+        ("quality", zero.quality_counts().map(drop)),
+    ] {
+        let refused = counted.expect_err(what).to_string();
+        assert!(
+            refused.contains(&dataset) && refused.contains("database 3"),
+            "{what}: {refused}"
+        );
+    }
+}
