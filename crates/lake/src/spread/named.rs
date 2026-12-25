@@ -288,12 +288,12 @@ impl Spread {
     /// database this member does not reach, or in none, refuses the sum by
     /// name, as it does a read of it ([`Self::route`]).
     fn every_item(&self, open: &crate::partition_moves::OpenRecord, fresh: bool) -> Result<Routed> {
-        let mut owners = self.owners.lock().expect("owners poisoned");
-        if fresh || owners.follower.is_none() {
-            Self::followed(&mut owners, open)?;
-        }
+        let items = match self.owners.held().filter(|_| !fresh) {
+            Some(held) => held,
+            None => self.owners.follow(open)?,
+        };
         let mut routed = Routed::default();
-        for (item, held) in &owners.by_item {
+        for (item, held) in items.iter() {
             self.route(&mut routed, item.clone(), held)?;
         }
         Ok(routed)

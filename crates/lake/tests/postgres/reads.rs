@@ -371,3 +371,121 @@ fn with_the_record_wired_the_timers_look_at_the_owners_follows_the_record_asking
         "the record's group for it"
     );
 }
+
+/// The record at `record`, silent once told: each session asked for is
+/// counted, waits while it is held and then fails, as one does at the
+/// connect's bound.
+#[derive(Default)]
+struct HeldBack {
+    silent: AtomicBool,
+    held: AtomicBool,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+fn held_back(record: &Scratch) -> (Arc<OpenRecord>, Arc<HeldBack>) {
+    let back = Arc::new(HeldBack::default());
+    let (record, told) = (record.clone(), Arc::clone(&back));
+    let open: Arc<OpenRecord> = Arc::new(move || {
+        if told.silent.load(Ordering::SeqCst) {
+            told.asked.fetch_add(1, Ordering::SeqCst);
+            while told.held.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            return Err("a test's control database does not answer".into());
+        }
+        postgres::Client::connect(&record, postgres::NoTls).map_err(|failed| failed.to_string())
+    });
+    (open, back)
+}
+
+impl HeldBack {
+    /// The record silent, each session asked for held, and `look` made on
+    /// a thread of its own: once it has asked for one.
+    fn held_under<T: Send + 'static>(
+        &self,
+        look: impl FnOnce() -> T + Send + 'static,
+    ) -> std::thread::JoinHandle<T> {
+        self.held.store(true, Ordering::SeqCst);
+        self.silent.store(true, Ordering::SeqCst);
+        let look = std::thread::spawn(look);
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while self.asked.load(Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < by, "no session asked for");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        look
+    }
+}
+
+/// M2 6.1 (DL 2026-12-25 02:12, the reads' 3): the member's timer follows
+/// the record, which does not answer; a read of an item the map holds, and
+/// a sum, are answered meanwhile. Before, both waited behind the timer's
+/// look, and behind every read's that missed.
+#[test]
+fn a_read_of_an_item_the_map_holds_waits_for_no_look_at_a_silent_record() {
+    let (a, record, _mover, seated) = moved_away("lake-map-lock");
+    let (open, back) = held_back(&record);
+    let reader = Arc::new(reader(&a, open, &seated));
+    reader.read_owners_again().unwrap();
+    // As at a member's start: what is out of its reach was read once.
+    for d in 0..reader.count() {
+        reader.database(d).look_out_of_reach().unwrap();
+    }
+    let timer = Arc::clone(&reader);
+    let look = back.held_under(move || timer.read_owners_again());
+    let (said, answered) = std::sync::mpsc::channel();
+    let (asking, dataset, low) = (Arc::clone(&reader), a.dataset.clone(), a.low.clone());
+    let read = std::thread::spawn(move || {
+        let rows = latest_keys(&asking, &dataset, &low).map_err(|f| format!("{f:?}"));
+        let counted = asking.counts().map(|by| by.get(&dataset).copied());
+        let _ = said.send((rows, counted.map_err(|f| format!("{f:?}"))));
+    });
+    let got = answered.recv_timeout(std::time::Duration::from_secs(10));
+    back.held.store(false, Ordering::SeqCst);
+    let looked = look.join().unwrap();
+    read.join().unwrap();
+    assert_eq!(
+        got.map_err(|_| "not answered within 10 s: behind the look".to_string()),
+        Ok((Ok(vec!["l0".to_string()]), Ok(Some((2, 0))))),
+    );
+    assert!(looked.is_err(), "the look itself failed: {looked:?}");
+}
+
+/// Reads that miss the map while a look at a silent record is under way
+/// share the next one, refused together: never a look each, in turn, every
+/// one as long as the record's silence.
+#[test]
+fn reads_that_miss_the_map_at_once_share_one_look_at_the_record() {
+    let (a, record, _mover, seated) = moved_away("lake-map-shared");
+    let (open, back) = held_back(&record);
+    let reader = Arc::new(reader(&a, open, &seated));
+    reader.read_owners_again().unwrap();
+    // As at a member's start: what is out of its reach was read once.
+    for d in 0..reader.count() {
+        reader.database(d).look_out_of_reach().unwrap();
+    }
+    let timer = Arc::clone(&reader);
+    let look = back.held_under(move || timer.read_owners_again());
+    let missing: Vec<_> = (0..8)
+        .map(|n| {
+            let (asking, low) = (Arc::clone(&reader), a.low.clone());
+            let dataset = unique(&format!("coinbase-1:never-placed{n}"));
+            std::thread::spawn(move || latest_keys(&asking, &dataset, &low))
+        })
+        .collect();
+    // Each is waiting by then; one that is not looks once more.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    back.held.store(false, Ordering::SeqCst);
+    look.join().unwrap().unwrap_err();
+    for read in missing {
+        match read.join().unwrap() {
+            Err(StoreError::Unavailable(words)) => assert!(
+                words.contains(CONTROL_SILENT),
+                "refused, naming the control database: {words}"
+            ),
+            other => panic!("a read that missed, the record silent: {other:?}"),
+        }
+    }
+    let asked = back.asked.load(Ordering::SeqCst);
+    assert!(asked <= 4, "{asked} looks at a silent record for 8 reads");
+}

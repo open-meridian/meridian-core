@@ -35,6 +35,7 @@ use meridian_domain::v1::{EntitlementsChangedEvent, SourcePriority};
 
 mod copied;
 mod named;
+mod owners;
 
 use crate::partition_moves::held;
 use crate::postgres::{PostgresStore, Standing};
@@ -64,38 +65,7 @@ pub struct Spread {
     /// The ownership record's map of the lake's items, where the record is
     /// wired: listed at the first read, followed on a miss and on a read a
     /// move went by (M2 2.3, the feed; section 5 rules 2 to 4).
-    owners: std::sync::Mutex<Owners>,
-}
-
-/// The lake's items as the ownership record's feed gives them (M2 2.3): a
-/// cache, kept by list-then-watch. A stale one costs a read made again,
-/// never an answer without a range's rows.
-#[derive(Default)]
-struct Owners {
-    follower: Option<meridian_changes::feed::Follower>,
-    /// The follower's items by name, made again whenever it lists them.
-    by_item: BTreeMap<String, meridian_changes::assignment::Assigned>,
-}
-
-impl Owners {
-    fn index(&mut self) {
-        self.by_item = self
-            .follower
-            .iter()
-            .flat_map(|follower| follower.items())
-            .map(|each| (each.item.clone(), each.assigned.clone()))
-            .collect();
-    }
-
-    /// `dataset`'s items: the dataset's own and each of its ranges'.
-    fn of(&self, dataset: &str) -> Vec<(String, meridian_changes::assignment::Assigned)> {
-        self.by_item
-            .range(dataset.to_string()..)
-            .take_while(|(item, _)| item.starts_with(dataset))
-            .filter(|(item, _)| crate::range::is_of(item, dataset))
-            .map(|(item, assigned)| (item.clone(), assigned.clone()))
-            .collect()
-    }
+    owners: owners::Owners,
 }
 
 /// The record's store name for the lake's items.
@@ -998,34 +968,6 @@ impl Spread {
         Ok(database)
     }
 
-    /// `owners` followed to the record's last change, listed where it was
-    /// never read (M2 2.3, the feed: list-then-watch). A record that does
-    /// not answer refuses, naming the control database (T12); the map
-    /// held is kept as it was.
-    fn followed(owners: &mut Owners, open: &crate::partition_moves::OpenRecord) -> Result<()> {
-        let unread = |failed: String| {
-            StoreError::Unavailable(format!(
-                "where the lake's ranges are could not be read: {}: ask again",
-                meridian_changes::seat::silent_where_cancelled(failed)
-            ))
-        };
-        let mut client =
-            open().map_err(|failed| unread(meridian_changes::seat::silent(&failed)))?;
-        match owners.follower.as_mut() {
-            Some(follower) => {
-                follower.follow(&mut client).map_err(unread)?;
-            }
-            None => {
-                owners.follower = Some(
-                    meridian_changes::feed::Follower::list(&mut client, LAKE, None)
-                        .map_err(unread)?,
-                );
-            }
-        }
-        owners.index();
-        Ok(())
-    }
-
     /// Each of `datasets`' items as the record's map holds them: listed at
     /// the first ask, followed to the record's last change where `fresh`,
     /// or where one of `datasets` has no item in it (a miss: placed since
@@ -1043,18 +985,21 @@ impl Spread {
             Vec<(String, meridian_changes::assignment::Assigned)>,
         )>,
     > {
-        let mut owners = self.owners.lock().expect("owners poisoned");
-        let missed = |owners: &Owners| datasets.iter().any(|dataset| owners.of(dataset).is_empty());
-        if fresh || owners.follower.is_none() || missed(&owners) {
-            Self::followed(&mut owners, open)?;
-        }
+        let has = |held: &Arc<owners::Items>| {
+            let missed = |dataset: &String| held.of(dataset).is_empty();
+            !fresh && !datasets.iter().any(missed)
+        };
+        let items = match self.owners.held().filter(has) {
+            Some(held) => held,
+            None => self.owners.follow(open)?,
+        };
         let mut out: Vec<(
             String,
             Vec<(String, meridian_changes::assignment::Assigned)>,
         )> = Vec::new();
         for dataset in datasets {
             if !out.iter().any(|(held, _)| held == dataset) {
-                out.push((dataset.clone(), owners.of(dataset)));
+                out.push((dataset.clone(), items.of(dataset)));
             }
         }
         Ok(out)
@@ -1376,17 +1321,8 @@ impl Store for Spread {
         // feed (M2 2.3): the map followed to the record's last change, each
         // item's group as the record names it, and no lake database asked.
         if let Some(open) = self.own().record_open() {
-            let named: Vec<(String, u32)> = {
-                let mut owners = self.owners.lock().expect("owners poisoned");
-                Self::followed(&mut owners, &*open)?;
-                owners
-                    .by_item
-                    .iter()
-                    .map(|(item, assigned)| (item.clone(), assigned.writer_group))
-                    .collect()
-            };
-            for (item, group) in named {
-                self.groups.assign(&item, Some(group));
+            for (item, assigned) in self.owners.follow(&*open)?.iter() {
+                self.groups.assign(item, Some(assigned.writer_group));
             }
             return Ok(());
         }
