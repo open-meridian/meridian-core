@@ -42,6 +42,13 @@ pub const OWNER_MOST: usize = 32;
 /// a map change asks sooner (ruled 2026-12-14, part 2a's question 1).
 pub const HOLD_EVERY: Duration = Duration::from_millis(250);
 
+/// The longest a request waits for its account's lookup, and never more than
+/// half of what its deadline leaves; it is then asked of `any` (5.1). A
+/// product constant, no setting: equal to `ANSWERS_WITHIN` in
+/// `crates/changes`, what a silent record is given, which this crate does not
+/// depend on.
+pub const LOOK_UP_WITHIN: Duration = Duration::from_millis(750);
+
 /// Writer group `n`'s writer: writes, and reads that must see its own acts.
 pub fn writer(group: u32) -> String {
     format!("g{group}")

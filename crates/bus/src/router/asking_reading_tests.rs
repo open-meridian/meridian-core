@@ -131,8 +131,12 @@ impl Asker {
     }
 
     async fn order(&self) -> crate::Result<(String, Vec<u8>)> {
+        self.order_within(SECOND).await
+    }
+
+    async fn order_within(&self, deadline: Duration) -> crate::Result<(String, Vec<u8>)> {
         self.bus
-            .call(ORDER, "t", Vec::new(), None, Some(SECOND))
+            .call(ORDER, "t", Vec::new(), None, Some(deadline))
             .await
     }
 
@@ -206,22 +210,57 @@ async fn twenty_requests_for_one_account_at_once_make_one_lookup() {
     assert_eq!(asker.asked(), expected);
 }
 
-/// A lookup nobody answers leaves the request the time an answer needs to
-/// get back, spent on `any`: answered inside its deadline, or by it where
-/// `any` is silent too, as it would have been with no lookup.
+/// A lookup nobody answers is given up after 750 ms, or half of what the
+/// request has left where that is less, and the request is asked of `any`
+/// with the rest: answered inside its deadline, or by it where `any` is
+/// silent too, as it would have been with no lookup.
 #[tokio::test(start_paused = true)]
-async fn a_silent_lookup_never_takes_a_request_past_its_deadline() {
-    for any_answers in [true, false] {
-        let asker = Asker::new(|_| None, move |_| any_answers.then(answered));
-        let start = meridian_clock::moment();
-        let ended = asker.order().await;
-        let took = meridian_clock::moment() - start;
-        assert_eq!(ended.is_ok(), any_answers, "{ended:?}");
-        assert!(took <= SECOND, "{took:?}");
-        assert_eq!(asker.asked(), ["look up ACC-1", ANY]);
-        let given = asker.broker.given.lock().unwrap().clone();
-        assert_eq!(given, [SECOND / 4], "ANSWER_BACK");
+async fn a_silent_lookup_is_given_up_and_leaves_its_request_most_of_its_deadline() {
+    for (deadline, looked_up) in [
+        (10 * SECOND, routing::LOOK_UP_WITHIN),
+        (SECOND, SECOND / 2),
+        (SECOND / 5, SECOND / 10),
+    ] {
+        for any_answers in [true, false] {
+            let asker = Asker::new(|_| None, move |_| any_answers.then(answered));
+            // Not remembered: the next looks again.
+            for _ in 0..2 {
+                let start = meridian_clock::moment();
+                let ended = asker.order_within(deadline).await;
+                let took = meridian_clock::moment() - start;
+                assert_eq!(ended.is_ok(), any_answers, "{ended:?}");
+                assert!(took <= deadline, "{took:?}");
+                assert_eq!(asker.asked(), ["look up ACC-1", ANY]);
+                let given = std::mem::take(&mut *asker.broker.given.lock().unwrap());
+                assert_eq!(given, [deadline - looked_up]);
+            }
+        }
     }
+    assert_eq!(routing::LOOK_UP_WITHIN, Duration::from_millis(750));
+}
+
+/// Nobody serving the conductor's read ends the lookup at once: nothing of
+/// the request's time is spent on it.
+#[tokio::test]
+async fn a_lookup_no_conductor_serves_ends_at_once() {
+    let heard = Heard::default();
+    let bus = Arc::new(bus_over(Owners {
+        heard: Arc::clone(&heard),
+        answer: Box::new(|topic, _, _| (topic != READ_OWNER_MAP).then(answered)),
+    }));
+    let reader = Arc::new(OwnerMapReader::new(
+        Arc::clone(&bus),
+        Arc::new(OwnerMap::new()),
+        Box::new(|| vec!["bor".to_string()]),
+    ));
+    bus.route_by(reader, items(&["ACC-1"])).unwrap();
+    let start = meridian_clock::moment();
+    let ten = Some(10 * SECOND);
+    bus.call(ORDER, "t", Vec::new(), None, ten).await.unwrap();
+    let took = meridian_clock::moment() - start;
+    assert!(took < routing::HOLD_EVERY, "{took:?}");
+    let asked: Vec<String> = heard.lock().unwrap().iter().map(|h| h.0.clone()).collect();
+    assert_eq!(asked, [READ_OWNER_MAP, ORDER]);
 }
 
 /// Placed nowhere by the record, or its lookup refused: `any`, and nothing

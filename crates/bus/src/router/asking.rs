@@ -67,16 +67,16 @@ struct Asked<'a> {
 
 impl RoutedBy {
     /// Where the request that names `asked` goes: its account looked up
-    /// first where the map holds no owner for it, by `by` at the latest.
-    /// One the record places nowhere, or whose lookup is not answered, goes
-    /// to `any`.
-    async fn address(&self, asked: &Asked<'_>, by: &Deadline) -> Address {
+    /// first where the map holds no owner for it, for no longer than
+    /// [`looking_up`] gives of its `deadline`. One the record places
+    /// nowhere, or whose lookup is not answered, goes to `any`.
+    async fn address(&self, asked: &Asked<'_>, deadline: &Deadline) -> Address {
         let &Asked { row, item, account } = asked;
         let map = self.map();
         if let RoutedBy::Reader(reader) = self {
             let owned = row.answerer != routing::Answerer::Any;
             if account && owned && map.owner(row.store, item, true).is_none() {
-                if let Err(why) = reader.look_up(row.store, item, by).await {
+                if let Err(why) = reader.look_up(row.store, item, &looking_up(deadline)).await {
                     tracing::debug!("{item} of {} is asked of any: {why}", row.store);
                 }
             }
@@ -85,8 +85,15 @@ impl RoutedBy {
     }
 }
 
-/// When what a request asks of the map must have ended: its `deadline` less
-/// the time its answer needs to get back.
+/// When a request's lookup must have ended: after
+/// [`routing::LOOK_UP_WITHIN`], or half of what its `deadline` leaves where
+/// that is less, the rest being the request's own.
+fn looking_up(deadline: &Deadline) -> Deadline {
+    Deadline::after(routing::LOOK_UP_WITHIN.min(deadline.left() / 2))
+}
+
+/// When the map's read before a re-send must have ended: the request's
+/// `deadline` less the time its answer needs to get back.
 fn before_answering(deadline: &Deadline) -> Deadline {
     Deadline::after(routing::hold_budget(deadline.left()))
 }
@@ -347,10 +354,7 @@ impl Bus {
         let sent = if item.is_empty() {
             Address::any()
         } else {
-            asking
-                .by
-                .address(&asked, &before_answering(&deadline))
-                .await
+            asking.by.address(&asked, &deadline).await
         };
         self.asked_of(
             &backend, topic, envelope, &deadline, &asking.by, &asked, sent,
@@ -406,7 +410,7 @@ impl Bus {
                         RoutedBy::Map(_) => false,
                     };
                     sent = if read {
-                        by.address(asked, &ends).await
+                        by.address(asked, deadline).await
                     } else {
                         held
                     };
