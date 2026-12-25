@@ -64,25 +64,31 @@ impl Asks {
         &self,
         look: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, String> {
-        each_in_time([(self, look)])
+        self.within(ANSWERS_WITHIN, look)
+    }
+
+    /// [`Self::in_time`], waited for no longer than `bound`.
+    pub fn within<T: Send + 'static>(
+        &self,
+        bound: Duration,
+        look: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        each_within(bound, [(self, look)])
             .next()
             .unwrap_or_else(|| Err("not asked".into()))
     }
 
-    /// One more ask, its number: none while [`UNANSWERED_AT_MOST`] are
-    /// given up on and still waiting. One within its time is not counted,
-    /// so many at once are refused nothing.
-    fn began(&self, now: Instant) -> Result<u64, String> {
+    /// One more ask, waited for until `until`, its number: none while
+    /// [`UNANSWERED_AT_MOST`] are given up on and still waiting. One within
+    /// its time is not counted, so many at once are refused nothing.
+    fn began(&self, now: Instant, until: Instant) -> Result<u64, String> {
         let mut waiting = self.0.lock().expect("the asks poisoned");
-        let given_up = waiting
-            .values()
-            .filter(|began| now.saturating_duration_since(**began) >= ANSWERS_WITHIN)
-            .count();
+        let given_up = waiting.values().filter(|until| now >= **until).count();
         if given_up >= UNANSWERED_AT_MOST {
             return Err(format!("{given_up} reads are not answered"));
         }
         let ask = waiting.last_key_value().map_or(0, |(last, _)| last + 1);
-        waiting.insert(ask, now);
+        waiting.insert(ask, until);
         Ok(ask)
     }
 }
@@ -103,13 +109,20 @@ impl Drop for Ask {
 pub fn each_in_time<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     looks: impl IntoIterator<Item = (&'a Asks, L)>,
 ) -> impl Iterator<Item = Result<T, String>> {
+    each_within(ANSWERS_WITHIN, looks)
+}
+
+fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
+    bound: Duration,
+    looks: impl IntoIterator<Item = (&'a Asks, L)>,
+) -> impl Iterator<Item = Result<T, String>> {
     let (answer, answers) = mpsc::channel();
     let now = Instant::now();
-    let until = now + ANSWERS_WITHIN;
+    let until = now + bound;
     let mut asked = 0;
     for (asks, look) in looks {
         asked += 1;
-        let begun = asks.began(now).and_then(|ask| {
+        let begun = asks.began(now, until).and_then(|ask| {
             let (ask, answer) = (Ask(asks.clone(), ask), answer.clone());
             std::thread::Builder::new()
                 .name("database-read".into())
@@ -126,12 +139,7 @@ pub fn each_in_time<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
     (0..asked).map(move |_| {
         answers
             .recv_timeout(until.saturating_duration_since(Instant::now()))
-            .unwrap_or_else(|_| {
-                Err(format!(
-                    "not answered within {} ms",
-                    ANSWERS_WITHIN.as_millis()
-                ))
-            })
+            .unwrap_or_else(|_| Err(format!("not answered within {} ms", bound.as_millis())))
     })
 }
 

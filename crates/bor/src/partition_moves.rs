@@ -253,10 +253,8 @@ impl Mover {
             store: "bor".into(),
             item: partition.to_string(),
         };
-        let mut client = open()
-            .map_err(|failed| StoreError::Unavailable(meridian_changes::seat::silent(&failed)))?;
-        let read = assignment::now(&mut client, &item)
-            .map_err(StoreError::Unavailable)?
+        let read = self
+            .assigned_now(partition)?
             .ok_or_else(|| StoreError::Precondition {
                 field: "partition",
                 words: format!(
@@ -264,7 +262,6 @@ impl Mover {
                      partition the record places"
                 ),
             })?;
-        drop(client);
         let source = self.source_of(partition, &read, unnamed)?;
         if let Some(refused) = self.short_of_close(partition, &read, source)? {
             return Err(refused);
@@ -377,7 +374,8 @@ impl Mover {
             };
             // Its source's seat taken since: the same move under a new
             // token, undone as it is now.
-            match assignment::now(&mut open()?, &intended.item)? {
+            let now = self.assigned_now(&intended.item.item);
+            match now.map_err(|failed| failed.to_string())? {
                 Some(read) if intended.moving.only_taken_since(&read) => {
                     set(&Change::Abort { read }).map_err(|failed| failed.to_string())?;
                     Ok(())
@@ -1245,18 +1243,15 @@ impl Mover {
     /// by a take of its source's group: undone from the record, as the sweep
     /// undoes one. Left to the next sweep where that is refused.
     fn undo_let_go(&self, partition: &str, intended: &Intended) {
-        let (Some((open, _)), Some(target)) = (&self.record, intended.moving.moving_to) else {
+        let Some(target) = intended.moving.moving_to else {
             return;
         };
-        let ended = open()
-            .and_then(|mut record| assignment::now(&mut record, &intended.item))
-            .map_err(StoreError::Unavailable)
-            .and_then(|row| match row {
-                Some(row) if intended.moving.only_taken_since(&row) => {
-                    self.finish_or_undo_one(partition, &row, target, true)
-                }
-                _ => Ok(None),
-            });
+        let ended = self.assigned_now(partition).and_then(|row| match row {
+            Some(row) if intended.moving.only_taken_since(&row) => {
+                self.finish_or_undo_one(partition, &row, target, true)
+            }
+            _ => Ok(None),
+        });
         if let Err(failed) = ended {
             tracing::warn!(partition, %failed, "a move let go and not switched is left to the next sweep");
         }
