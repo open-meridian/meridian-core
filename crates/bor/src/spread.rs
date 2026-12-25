@@ -335,9 +335,12 @@ impl Spread {
                     "the ownership record holds no row of partition {partition}"
                 ))
             })?;
-            let d = row.database.unwrap_or_else(|| {
-                meridian_changes::databases::of_group(row.writer_group, self.count())
-            });
+            // None: a seed found only where a move let it go.
+            let d = row.database.ok_or_else(|| {
+                unread(format!(
+                    "the ownership record names no database for partition {partition}"
+                ))
+            })?;
             placed
                 .get_mut(d as usize)
                 .ok_or_else(|| {
@@ -353,22 +356,22 @@ impl Spread {
             if partitions.is_empty() {
                 continue;
             }
-            // Its heads first, in bounded time: an entry committed since is
-            // read with the rest.
+            // As far as each one's last move closed, opened there yet or
+            // not. One no move ever switched has every entry in the one
+            // database its row names, whatever epoch its head was raised
+            // to: its row's token rises with its group's seat, before its
+            // head does. Asked first, in bounded time and with none to ask
+            // of too: a database that does not answer refuses here.
+            let closed: Vec<(&String, u64)> = partitions
+                .iter()
+                .filter_map(|named| Some((named, rows.get(named)?.closed_sequence?)))
+                .collect();
+            let asked: Vec<String> = closed.iter().map(|(named, _)| (*named).clone()).collect();
             let heads = self.stores[d]
-                .heads_in_time(partitions)
+                .heads_in_time(&asked)
                 .map_err(|failed| unread(format!("database {d}: {failed}")))?;
-            for partition in partitions {
-                let row = &rows[partition];
-                // As far as its last move's close, opened there yet or not;
-                // one that never moved, raised as the record's row says.
-                let whole = heads.get(partition).is_some_and(|(sequence, epoch)| {
-                    match row.closed_sequence {
-                        Some(closed) => *sequence >= closed,
-                        None => *epoch >= row.token.epoch,
-                    }
-                });
-                if !whole {
+            for (partition, closed) in closed {
+                if heads.get(partition).is_none_or(|held| *held < closed) {
                     return Err(unread(format!(
                         "database {d} does not hold partition {partition} as the ownership \
                          record places it there"

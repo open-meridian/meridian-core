@@ -153,3 +153,40 @@ async fn a_move_whose_read_of_the_partitions_is_unanswered_closes_nothing() {
     });
     blocking(move || drop(h));
 }
+
+/// Group 0's seat taken again in the record and no head raised by it yet,
+/// as a take cut off leaves it: its never-moved partitions' heads are at an
+/// earlier epoch than their rows. Every entry of theirs is where their rows
+/// say all the same, so another group's account is moved, not held for a
+/// take that may never end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_account_is_moved_while_another_groups_take_has_raised_no_head() {
+    let h = blocking(two_databases);
+    let (from, to) = (partition_of(1, 0), partition_of(1, 1));
+    let account = accounts_in("ACC-TAKE-CUT", &from, 1, &h.one.0, h.one.1.as_ref())
+        .await
+        .remove(0);
+    blocking(|| {
+        let theirs = partition_of(0, 0);
+        let (_, taken) = seat_taken(&h.record, 0, 2);
+        let row = taken.items.iter().find(|held| held.item == theirs);
+        let row = &row.expect("group 0's partition").assigned;
+        let head: i64 = postgres::Client::connect(&h.urls[0], postgres::NoTls)
+            .unwrap()
+            .query_one(
+                "SELECT epoch FROM book_partition_head WHERE partition = $1",
+                &[&theirs],
+            )
+            .unwrap()
+            .get(0);
+        assert!(row.token.epoch > head as u64, "{row:?}, its head at {head}");
+        assert_eq!(row.closed_sequence, None, "never moved");
+        let moved = asked(&h, &h.one.1, &account, &to, "there").expect("moved");
+        assert_eq!(
+            (moved.from_partition, moved.to_partition),
+            (from, to.clone())
+        );
+        assert_eq!(held_in(&h, &account), Some(to));
+    });
+    blocking(move || drop(h));
+}

@@ -27,27 +27,28 @@ impl PostgresStore {
         Ok(Some(rows.map(|row| (row.item, row.assigned)).collect()))
     }
 
-    /// Each of `partitions`' heads here, its sequence and its epoch, asked
+    /// The sequence each of `partitions`' heads is at here, asked
     /// in bounded time ([`Self::asked_or`]).
-    pub(crate) fn heads_in_time(
-        &self,
-        partitions: &[String],
-    ) -> Result<BTreeMap<String, (u64, u64)>> {
+    pub(crate) fn heads_in_time(&self, partitions: &[String]) -> Result<BTreeMap<String, u64>> {
         let partitions = partitions.to_vec();
         let rows = self.asked_or(
             |why| StoreError::Unavailable(why.to_string()),
             move |tx| {
                 tx.query(
-                    "SELECT partition, sequence, epoch FROM book_partition_head
+                    "SELECT partition, sequence FROM book_partition_head
                       WHERE partition = ANY($1)",
                     &[&partitions],
                 )
             },
         )?;
-        let unsigned = |value: i64| u64::try_from(value).unwrap_or_default();
         Ok(rows
             .iter()
-            .map(|row| (row.get(0), (unsigned(row.get(1)), unsigned(row.get(2)))))
+            .map(|row| {
+                (
+                    row.get(0),
+                    u64::try_from(row.get::<_, i64>(1)).unwrap_or_default(),
+                )
+            })
             .collect())
     }
 }
