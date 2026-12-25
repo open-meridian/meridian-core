@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use meridian_changes::as_read::{in_time, AsRead};
 use meridian_changes::assignment::{Assigned, Seated};
 use meridian_changes::reach::{out_of_reach, Out, Reach};
 use meridian_changes::seat::{silent, silent_where_cancelled};
@@ -26,7 +27,7 @@ const COPY_LOCKS: i64 = 0x626f_6f6c_0000_0000_u64 as i64;
 
 /// How long a let-go waits for a move's copy to end: past it, the next
 /// sweep's.
-const LET_GO_WAITS: std::time::Duration = std::time::Duration::from_secs(1);
+pub(super) const LET_GO_WAITS: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The key of the lock on `partition`'s copied accounts.
 fn copy_lock_key(partition: &str) -> i64 {
@@ -313,6 +314,102 @@ impl PostgresStore {
         }))
     }
 
+    /// [`Self::found`] for an act this member's view holds in another
+    /// group's partition, read before it is handed on (M2 4.5, "which
+    /// wins: the record's row"; 6.2; DL 2026-12-24, "an act that lands on a
+    /// member of a silent database's group" and "PR 257's hand-on after
+    /// its review"). The store asked is its own group's home, which may be
+    /// silent while the account's is not.
+    ///
+    /// - A key that is no account's never moves: handed on where it
+    ///   starts, nothing read. A pause, on `~control`, never waits on a
+    ///   database that is not its own.
+    /// - One partition, one database, or no record wired:
+    ///   [`Self::found`]. With one database there is no other to be
+    ///   silent, and this database's row is read first as it always was.
+    /// - Several databases: the record is asked first. Naming another
+    ///   group's partition, that group answers for it and no database is
+    ///   asked -- one read of this database fewer than [`Self::found`]
+    ///   makes.
+    /// - Naming a partition of this group's, or holding no row: this
+    ///   database's own row, read as another database's is
+    ///   ([`Self::account_row_asked`]); unread, the act is refused, to be
+    ///   asked again. The record naming this group's partition and the row
+    ///   another group's, the account is between its close and its switch
+    ///   in the record, this group's to make (M2 4.2): held for it,
+    ///   whatever database the row's partition is written in -- handed to
+    ///   the group it goes to, that group hands it back by the record's
+    ///   row until its caller's deadline. Otherwise the row decides as in
+    ///   [`Self::found`]. A record holding no row is never taken for an
+    ///   account placed nowhere while that row is unread: the seed reads
+    ///   the journals, so an account placed before it and never written
+    ///   has a row here and none in the record.
+    /// - The record not answering (M2 6.1): this database's own row
+    ///   settles it where it holds one, as before the record was asked
+    ///   first -- a row naming a partition written here is answered with
+    ///   no record read. No row, or the row unread, is refused naming the
+    ///   control database: never "not placed".
+    ///
+    /// The bound on the own row's read is [`Self::asked`]'s: on the
+    /// checkout's wait and on the statement, not on the pool's check of an
+    /// idle session, which a database that went silent holds until the
+    /// network ends it (`tcp_user_timeout`).
+    pub(super) fn found_to_hand_on(&self, account_id: &str) -> Result<Found> {
+        if !crate::store::is_account(account_id) {
+            return Ok(Found::Here(first_partition_of(account_id).to_string()));
+        }
+        if self.partitions < 2 || self.other_databases().is_empty() {
+            return self.found(account_id);
+        }
+        match self.recorded_now(account_id) {
+            Ok(None) => self.found(account_id),
+            // INTERIM(v32): the record names a partition the book has closed and moved on from, the account opened elsewhere since -- after a rollback to a release from before the record, a move there and an upgrade again -- so once the member of the account's group has forgotten it, its acts are handed to the closed partition's group, which holds them, and refused until then; ended by the seed run again, which follows the journals (the second review of PR 257's hand-on, finding 1)
+            // INTERIM(v32): the record names a partition the book has closed and moved on from where the control database lost the move's switch, by a failover or by a restore to before it: the account's acts are refused as after a rollback, until then; ended by the reconcile of the record with the books at its new generation (the second review of PR 257's hand-on, finding 1)
+            Ok(Some(Some(held))) if !self.groups.owns(&held.partition) => {
+                Ok(Found::Elsewhere(held.partition))
+            }
+            // INTERIM(v32): this database's own row is asked where the record's item row places this group's partition in another database, so with this member's home silent and its view naming another group's partition, an act on its own group's item in a healthy database is refused for the outage, until rows PR 1b answers it as elsewhere and hands it to this group's database before any batch here; and where that own row is a stale one, left by let-gos that failed, naming another group's partition while the record places the account in this group's other database, the act is held as between its close and its switch for as long as the row stays, ended by the same answer (the review of PR 257's hand-on, finding 6; its second review, finding 4)
+            Ok(Some(held)) => match self.account_row_asked(account_id)? {
+                Some(here) if held.is_some() && !self.groups.owns(&here) => {
+                    Ok(Found::Switching(here))
+                }
+                here => self.found_beside(account_id, here),
+            },
+            Err(silent) => match self.account_row_asked(account_id) {
+                Ok(Some(here)) => self.found_beside(account_id, Some(here)),
+                _ => Err(silent),
+            },
+        }
+    }
+
+    /// Whether `account_id` needs placing by this database's own row of
+    /// it, read as another database's is ([`Self::account_row_asked`]):
+    /// none, it does. Unread, it is refused, to be asked again, never
+    /// placed first (M2 section 5 rule 8). [`Store::placement_needed`]
+    /// asks it of the database the record's first placement names, and of
+    /// its own for an account the record holds no row of: one placed
+    /// before the record's seed and never written has a row here and none
+    /// in the record (DL 2026-12-24, as [`Self::found_to_hand_on`]). With
+    /// one database there is no other to be silent, and the read waits for
+    /// the pool as every read of it does: a busy pool is no refusal.
+    pub(crate) fn placement_needed_by_row(&self, account_id: &str) -> Result<bool> {
+        if self.partitions < 2 || self.placement_cached(account_id).is_some() {
+            return Ok(false);
+        }
+        let row = if self.other_databases().is_empty() {
+            self.account_row(account_id)?
+        } else {
+            self.account_row_asked(account_id)?
+        };
+        match row {
+            Some(partition) => {
+                self.place(account_id, &partition);
+                Ok(false)
+            }
+            None => Ok(true),
+        }
+    }
+
     /// The database `partition` is written in: the one the record's item
     /// row names (`named`, M2 2.3), else the one this member took it in
     /// with its seat, where its group owns it still by the view, else its
@@ -450,8 +547,8 @@ impl PostgresStore {
                  of it as it closed there: ask again"
             )));
         }
-        if kept.is_some() && !closed(kept) {
-            let gone = self.forget_moved_out(account_id)?;
+        if let Some(kept) = kept.filter(|kept| Some(kept) != toward.as_ref()) {
+            let gone = self.forget_moved_out(account_id, &kept)?;
             tracing::info!(
                 account_id,
                 gone,
@@ -529,82 +626,11 @@ impl PostgresStore {
         }
     }
 
-    /// What this database projected of the accounts `partition` places let
-    /// go, their entries kept, in one transaction here (M2 4.2, Abort; DL
-    /// 2026-12-22, "PR 1b session 5's questions", 1): the lock a move's copy
-    /// into this database holds while it places ([`Self::lock_copies`]);
-    /// then `written`, read under it: the database that holds the partition
-    /// whole now, or none where nothing here is to go; then the accounts,
-    /// and their rows. A move is `moving` in the record before it copies
-    /// anything, so a copy committed before the lock was had is seen by that
-    /// read, and one begun after waits for this to end. Where the lock is
-    /// not had within [`LET_GO_WAITS`], nothing goes: the next sweep's.
-    ///
-    /// An account closed here toward `partition` whose open `written` does
-    /// not hold yet is kept, row and projections: they are what its open
-    /// copies ([`Self::brought_from`]), and no other database holds them.
-    /// Its move lets it go once it opens. Says how many accounts went.
-    pub(crate) fn forget_partition<'a>(
-        &self,
-        partition: &str,
-        written: impl Fn() -> Result<Option<&'a PostgresStore>>,
-    ) -> Result<usize> {
-        // Nothing here to let go, on most sweeps: no lock taken, and the
-        // record not asked again.
-        if self.accounts_in(partition)?.is_empty() {
-            return Ok(0);
-        }
-        let mut conn = self.conn()?;
-        let gone = transaction::write(&mut conn, unavailable, |tx| {
-            if !Self::lock_copies(tx, partition, LET_GO_WAITS)? {
-                tx.undo();
-                tracing::info!(
-                    partition,
-                    "a partition's copies are left to the next sweep: a move is copying it here"
-                );
-                return Ok(Vec::new());
-            }
-            // However many its accounts (section 10a).
-            meridian_changes::serving::unbounded(tx).map_err(unavailable)?;
-            let Some(written) = written()? else {
-                return Ok(Vec::new());
-            };
-            let waits = Self::waiting_for_opens(tx, partition, written)?;
-            if !waits.is_empty() {
-                tracing::info!(
-                    accounts = ?waits,
-                    partition,
-                    "accounts closed toward a partition written elsewhere are kept for their opens"
-                );
-            }
-            let listed: Vec<String> = tx
-                .query(
-                    "SELECT account_id FROM book_account
-                      WHERE partition = $1 AND NOT account_id = ANY($2)",
-                    &[&partition, &waits],
-                )
-                .map_err(unavailable)?
-                .iter()
-                .map(|row| row.get(0))
-                .collect();
-            // A test moves an account here, or begins a move of the
-            // partition: listed, and nothing let go yet.
-            meridian_changes::moves::points::reached("book.let-go.listed", partition)
-                .map_err(StoreError::Unavailable)?;
-            Self::forget_rows(tx, partition, &listed)
-        })?;
-        let mut placed = self.placed.lock().expect("placements poisoned");
-        for account in &gone {
-            placed.remove(account);
-        }
-        Ok(gone.len())
-    }
-
     /// Of the accounts `tx`'s database places in `partition`, those closed
     /// here toward it by a move whose open is not in `written`, the database
     /// that holds `partition`'s entries whole.
-    fn waiting_for_opens(
-        tx: &mut Transaction<'_>,
+    pub(super) fn waiting_for_opens(
+        tx: &mut impl GenericClient,
         partition: &str,
         written: &PostgresStore,
     ) -> Result<Vec<String>> {
@@ -770,13 +796,12 @@ impl PostgresStore {
 
     /// `gone`, let go here as `partition` arrived ([`Self::let_go_left`]),
     /// found nowhere by this store from now on, until looked up again.
-    pub(super) fn unplace(&self, partition: &str, gone: &[String]) {
+    pub(super) fn unplace_left(&self, partition: &str, gone: &[String]) {
         if gone.is_empty() {
             return;
         }
-        let mut placed = self.placed.lock().expect("placements poisoned");
         for account in gone {
-            placed.remove(account);
+            self.unplace(account);
         }
         tracing::info!(
             partition,
@@ -989,13 +1014,70 @@ impl PostgresStore {
         let Some(placing) = self.placing.get() else {
             return Ok(None);
         };
-        let mut client = (placing.open)().map_err(|failed| unlearnt(partition, silent(&failed)))?;
+        let open = Arc::clone(&placing.open);
         let item = meridian_changes::assignment::Item {
             store: "bor".into(),
             item: partition.into(),
         };
-        meridian_changes::assignment::now(&mut client, &item)
-            .map_err(|failed| unlearnt(partition, failed))
+        in_time(move || {
+            let mut client = open().map_err(|failed| silent(&failed))?;
+            meridian_changes::assignment::now(&mut client, &item)
+        })
+        .map_err(|failed| unlearnt(partition, failed))
+    }
+
+    /// Each open head here naming this writer's group that the take `by`
+    /// did not answer and the record places in another group or database: a
+    /// failover lost the let-go of a move that took it there. Read in the
+    /// record, before a raise's transaction, so the raise leaves it alone
+    /// (M2 2.2; 4.6). One the record holds no row of is raised with the
+    /// rest. Where the record does not answer, refused: nothing is raised.
+    /// And the rows of those whose writer group is past the count, which no
+    /// take answers and this group raises.
+    pub(super) fn placed_away(
+        &self,
+        client: &mut impl GenericClient,
+        by: &meridian_changes::TookOver,
+    ) -> Result<Unanswered> {
+        let mut found = Unanswered::default();
+        if !self.looks_up_in_record() || by.token.is_none() {
+            return Ok(found);
+        }
+        for head in client
+            .query(
+                "SELECT partition, writer_group FROM book_partition_head
+                  WHERE state = 'open' ORDER BY partition",
+                &[],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .filter(|head| owned_in_row(self.groups, head))
+        {
+            let partition: String = head.get(0);
+            if partition == CONTROL_PARTITION || by.answers(&partition) {
+                continue;
+            }
+            let (mine, count) = (self.groups.mine(), self.groups.count());
+            let Some(row) = self.row_in_record(&partition)? else {
+                continue;
+            };
+            if row.placed_away(mine, count, self.database_number()) {
+                tracing::warn!(
+                    partition,
+                    group = row.writer_group,
+                    database = row.database,
+                    "a head open here under this writer group is placed elsewhere by the record: \
+                     not raised"
+                );
+                found.away.insert(partition);
+            } else if row.writer_group >= count {
+                found.past.push(meridian_changes::assignment::ItemToken {
+                    item: partition,
+                    assigned: row,
+                });
+            }
+        }
+        Ok(found)
     }
 
     /// Whether `row`, read just before, is this writer's to learn: open,
@@ -1036,7 +1118,11 @@ impl PostgresStore {
 
     /// Whether `row` is open naming this writer's group, whose seat this
     /// member still holds ([`Self::mine_to_learn`]), whatever database it
-    /// names.
+    /// names. Refused, to be asked again, where the seat is this same
+    /// member's at another token than the one it holds: its own later take,
+    /// made for another of its databases, deposes nobody (M2 4.1 step 4).
+    /// Never compared, and the look comes forward and takes the seat again
+    /// (4.6).
     fn my_seats(&self, partition: &str, row: &Assigned) -> Result<bool> {
         Ok(row.moving_to.is_none() && self.seat_still_held(partition, row)?)
     }
@@ -1068,11 +1154,26 @@ impl PostgresStore {
             writer_group: self.groups.mine(),
             writer_groups: self.groups.count(),
         };
-        let mut client = (placing.open)().map_err(|failed| unlearnt(partition, silent(&failed)))?;
-        let now = meridian_changes::seat::now(&mut client, &seat)
-            .map_err(|failed| unlearnt(partition, silent_where_cancelled(failed)))?;
-        Ok(now.holder.as_deref() == Some(held.holder.as_str())
-            && (now.generation, now.epoch) == (held.seat.generation, held.seat.epoch))
+        let (open, asked) = (Arc::clone(&placing.open), seat.clone());
+        let now = in_time(move || {
+            let mut client = open().map_err(|failed| silent(&failed))?;
+            meridian_changes::seat::now(&mut client, &asked).map_err(silent_where_cancelled)
+        })
+        .map_err(|failed| unlearnt(partition, failed))?;
+        if now.holder.as_deref() != Some(held.holder.as_str()) {
+            return Ok(false);
+        }
+        if (now.generation, now.epoch) != (held.seat.generation, held.seat.epoch) {
+            self.fence.seat_found_at(meridian_changes::token::Token {
+                generation: now.generation,
+                epoch: now.epoch,
+            });
+            self.watch.unsettled();
+            return Err(StoreError::Unavailable(meridian_changes::seat::held_since(
+                partition, &seat, &now,
+            )));
+        }
+        Ok(true)
     }
 
     /// `partition` moved into this writer's group, opened here by this
@@ -1081,23 +1182,77 @@ impl PostgresStore {
     /// finishes step 5 from the record; DL 2026-12-20, ruling A). The mover
     /// never opens at another group's partition. The record names the
     /// target only after the mover's copy was compared with the source's
-    /// close (steps 3-4), so the head is opened at the last entry this
-    /// database holds, its own chain compared with that entry's digest, no
-    /// other database asked: a silent one holds no open. A head open here
-    /// already under the row's token is answered as it is. Anything else
-    /// holds the item unserved, named. Answers the epoch.
-    pub(crate) fn open_moved_in(&self, partition: &str, row: &Assigned) -> Result<u64> {
+    /// close (steps 3-4), and says the sequence it closed at: the head is
+    /// opened there, and only where it is let go here exactly there, as the
+    /// copy's last commit left it, its own chain compared with its last
+    /// entry's digest, no other database asked: a silent one holds no open.
+    /// Any other head let go -- its row keeping no close, or let go past it
+    /// -- is refused, to be asked again, and nothing is written: whether it
+    /// is a move undone (4.2, Abort) or one the record lost is the mover's
+    /// to find, which reads the other databases.
+    /// It is opened only where its own digest is its last entry's
+    /// ([`Self::open_under`]): the partition back at a close it left this
+    /// database at, its copy lost, stands let go there with its entries and
+    /// none of its accounts. A head open here already under the row's token is answered as it is.
+    /// Anything else holds the item unserved, named. Answers the epoch.
+    /// `read` is that row and the seat it is opened by, asked again at the head.
+    pub(crate) fn open_moved_in(
+        &self,
+        partition: &str,
+        row: &Assigned,
+        read: Option<&AsRead>,
+    ) -> Result<u64> {
         let here = self.database_number();
         let mine = self.groups.mine();
-        let tip = self.tip(partition)?.ok_or_else(|| {
-            StoreError::Held(format!(
-                "partition {partition} is moving between databases: ask again in a moment"
-            ))
-        })?;
-        if !tip.let_go {
+        let found = self.tip(partition)?;
+        let tip = match (found.clone(), row.closed_sequence) {
+            (Some(tip), _) => tip,
+            // The head the copy made here, lost with the rest of it.
+            (None, Some(_)) => Tip::default(),
+            (None, None) => {
+                return Err(StoreError::Held(format!(
+                    "partition {partition} is moving between databases: ask again in a moment"
+                )))
+            }
+        };
+        if row.short_of_close(partition, "", tip.head).is_none()
+            && !whole::known_whole(row.closed_sequence, tip.head, tip.whole)
+        {
+            let words = whole::not_whole_words(partition, &self.named_here());
+            return Err(self.hold_as_found(partition, read, found.as_ref(), words));
+        }
+        if !tip.let_go && row.short_of_close(partition, "", tip.head).is_none() {
             // Opened already: the open below finds it so, never opened
-            // twice.
-            return self.open_under(partition, tip.head, mine, &tip.head_digest, Some(row.token));
+            // twice. Or its let-go alone lost, its head open under an older
+            // token: opened only exactly at the close.
+            let closing = row.closed_sequence.unwrap_or(tip.head);
+            return self.open_under(
+                partition,
+                closing,
+                mine,
+                &tip.head_digest,
+                Some(row.token),
+                read,
+            );
+        }
+        let closing = match row.closed_sequence {
+            Some(closed) if tip.head <= closed => closed,
+            closed => return Err(self.left_to_the_mover(partition, tip.head, closed)),
+        };
+        // By the head, the copy's last commit here: the entries alone may be
+        // whole, and the accounts copied after them lost.
+        let holds = match tip.head == closing {
+            true => tip.held,
+            false => tip.held.min(tip.head),
+        };
+        if holds != closing {
+            let words = meridian_changes::assignment::not_the_close(
+                partition,
+                &self.named_here(),
+                closing,
+                holds,
+            );
+            return Err(self.hold_as_found(partition, read, found.as_ref(), words));
         }
         let chained = tip.held >= tip.head
             && self.chain_of(partition, 0, &[], tip.held)?.ok().as_ref() == Some(&tip.held_digest);
@@ -1111,12 +1266,17 @@ impl PostgresStore {
                     tip.held
                 ),
             );
-            self.hold_one(partition, words.clone());
-            return Err(StoreError::Unavailable(words));
+            return Err(self.hold_as_found(partition, read, found.as_ref(), words));
         }
+        let epoch = self.open_under(
+            partition,
+            tip.held,
+            mine,
+            &tip.held_digest,
+            Some(row.token),
+            read,
+        )?;
         self.groups.assign(partition, Some(mine));
-        let epoch =
-            self.open_under(partition, tip.held, mine, &tip.held_digest, Some(row.token))?;
         tracing::info!(
             partition,
             group = mine,
@@ -1126,6 +1286,56 @@ impl PostgresStore {
             "a partition moved into this writer group is opened by its writer from the record"
         );
         Ok(epoch)
+    }
+
+    /// Why `partition`, let go here at `sequence`, is not its writer's to
+    /// open: it is not the copy of the last move, which `closed` there.
+    fn left_to_the_mover(&self, partition: &str, sequence: u64, closed: Option<u64>) -> StoreError {
+        let close = closed.map_or_else(
+            || "the record keeps no close of a move of it".to_string(),
+            |closed| format!("its last move closed at {closed}"),
+        );
+        StoreError::Unavailable(meridian_changes::not_served(
+            partition,
+            &format!(
+                "its head in {} is let go at sequence {sequence}, and {close}: opened by its \
+                 mover's next sweep, once the other databases are read; ask again",
+                self.named_here()
+            ),
+        ))
+    }
+
+    /// This database, as this store's messages name it.
+    pub(crate) fn named_here(&self) -> String {
+        format!("book database {}", self.database_number())
+    }
+
+    /// What this writer's open of `partition` goes by: `row`, as read, and
+    /// its own seat as it holds it now. None where no record is wired.
+    pub(super) fn writers_reading(
+        &self,
+        partition: &str,
+        row: &Assigned,
+    ) -> Result<Option<AsRead>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let actor = (placing.seated)()
+            .ok_or_else(|| unlearnt(partition, "this member holds no seat of its group".into()))?;
+        Ok(Some(AsRead::new(
+            Arc::clone(&placing.open),
+            meridian_changes::assignment::Item {
+                store: "bor".into(),
+                item: partition.into(),
+            },
+            row.clone(),
+            meridian_changes::seat::Seat {
+                store: "bor".into(),
+                writer_group: self.groups.mine(),
+                writer_groups: self.groups.count(),
+            },
+            actor,
+        )))
     }
 
     /// `partition` opened by this writer from the record's row for it --
@@ -1141,9 +1351,8 @@ impl PostgresStore {
         if !self.mine_to_learn(partition, &row)? {
             return Ok(None);
         }
-        self.fence.learn(partition, row.token, row.database);
-        self.groups.assign(partition, Some(row.writer_group));
-        match self.open_moved_in(partition, &row) {
+        let read = self.writers_reading(partition, &row)?;
+        match self.open_moved_in(partition, &row, read.as_ref()) {
             // Refused at the head as fenced (M2 3.3, lower): a later take
             // of this writer's seat raised the head past the token just
             // learnt, between the seat's read and the open. The token
@@ -1153,7 +1362,13 @@ impl PostgresStore {
                 self.fence.unlearn_fenced(partition);
                 Err(StoreError::Fenced(fenced))
             }
-            opened => opened.map(Some),
+            Err(failed) => Err(failed),
+            // Learnt from what the open answered, never before it.
+            Ok(epoch) => {
+                self.fence.learn(partition, row.token, row.database);
+                self.groups.assign(partition, Some(row.writer_group));
+                Ok(Some(epoch))
+            }
         }
     }
 
@@ -1173,14 +1388,18 @@ impl PostgresStore {
         other: &PostgresStore,
         named: u32,
         generation: u32,
+        read: Option<&AsRead>,
     ) -> Result<()> {
         let d = other.database_number();
-        let why = match other.fence_head(partition, generation, named) {
+        let why = match other.fence_head(partition, generation, named, read) {
             Ok(None) | Ok(Some(false)) => return Ok(()),
             Ok(Some(true)) => format!(
                 "its head in book database {d} is open beside its move's, opened from a change \
                  the record lost: fenced there, and opened nowhere until it is reconciled"
             ),
+            // Refused by the record, not by the other side: held as the move
+            // holds it, which ends where another mover opened it first.
+            Err(failed) if read.is_some_and(|read| read.still().is_err()) => return Err(failed),
             Err(failed) => format!(
                 "book database {d} did not answer the fence of its head there, which its open \
                  waits for: {failed}"
@@ -1191,6 +1410,35 @@ impl PostgresStore {
         tracing::warn!(partition, database = d, %words, "a move's open waits on its other side");
         Err(StoreError::Unavailable(words))
     }
+}
+
+/// What a head let go here holds in its digest's place once this database
+/// has let the partition's accounts go ([`PostgresStore::forget_partition`];
+/// M2 4.2 step 5): neither copied from nor opened. Never an entry's digest,
+/// nor an empty chain's: a partition closed at 0 can place accounts.
+pub(crate) const ACCOUNTS_LET_GO: &[u8] = b"accounts let go";
+
+/// The words `partition` is held unserved with where its head in `place`
+/// is at the sequence it is opened at, `sequence`, and the head's digest,
+/// `digest`, is not its last entry's.
+pub(super) fn not_its_last_entrys(
+    partition: &str,
+    place: &str,
+    sequence: u64,
+    digest: &[u8],
+) -> String {
+    let why = if digest == ACCOUNTS_LET_GO {
+        "its accounts were let go there once it was open in another"
+    } else {
+        "its digest there is not its last entry's"
+    };
+    meridian_changes::not_served(
+        partition,
+        &format!(
+            "its head in {place} is at sequence {sequence}, and {why}: unserved until it is copied \
+             again"
+        ),
+    )
 }
 
 /// `partition`'s token not learnt, its row or its seat in the record not
@@ -1216,4 +1464,25 @@ pub(super) fn unopened(account_id: &str, held: &meridian_changes::account::Recor
          yet: ask again in a moment",
         held.partition
     ))
+}
+
+/// What the record says of the open heads this writer's group owns in a
+/// database and its take did not answer
+/// ([`PostgresStore::placed_away`]).
+#[derive(Default)]
+pub(super) struct Unanswered {
+    /// Placed in another group or database: not raised.
+    pub(super) away: std::collections::BTreeSet<String>,
+    /// Each whose row names a writer group past the count, with that row.
+    past: Vec<meridian_changes::assignment::ItemToken>,
+}
+
+impl Unanswered {
+    /// `by` with these rows among its items: what each last closed at, as
+    /// the take's own items say it. Never what a head is raised to.
+    pub(super) fn with(&self, by: &meridian_changes::TookOver) -> meridian_changes::TookOver {
+        let mut read = by.clone();
+        read.items.extend(self.past.iter().cloned());
+        read
+    }
 }

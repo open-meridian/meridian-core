@@ -40,6 +40,7 @@ use prost::Message;
 
 use crate::decide::{Context, Made};
 use crate::order_decide as orders;
+use crate::prior_reads::factors_to_accept;
 use crate::service::{command_store, context_of, decode, references, scope_of, Clock, Deciding};
 use crate::store::{
     mark_of, page_limit, watermark_of, Decided, HistoryRead, InstructionsRead, LocatesRead,
@@ -480,7 +481,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             ctx.reference_unavailable = found.unavailable;
             // Contract v24: the escape hatch's setting (W11.36), and a
             // block's members read from their own accounts (W11.1).
-            ctx.local_record_orders = crate::booking_service::local_record_orders(store.as_ref());
+            ctx.local_record_orders = crate::booking_service::local_record_orders(store.as_ref())
+                .map_err(|failed| failed.on_the_bus())?;
             if !request.block_member_order_ids.is_empty() {
                 ctx.members = crate::booking_service::member_views(
                     store.as_ref(),
@@ -509,7 +511,9 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 .as_ref()
                 .filter(|link| !link.parent_order_id.is_empty())
             {
-                if let Ok(Some(parent_account)) = store.owner(Record::Order, &link.parent_order_id)
+                if let Some(parent_account) = store
+                    .owner(Record::Order, &link.parent_order_id)
+                    .map_err(|failed| failed.on_the_bus())?
                 {
                     if parent_account != request.account_id {
                         return Err(StoreError::Malformed {
@@ -790,7 +794,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             let mut ctx = context_of(&envelope, clock.as_ref());
             // Contract v26 (W11.8, W11.38): the agents' guard in force.
             ctx.agent_orders_demo_only =
-                crate::booking_service::agent_orders_demo_only(store.as_ref());
+                crate::booking_service::agent_orders_demo_only(store.as_ref())
+                    .map_err(|failed| failed.on_the_bus())?;
             ctx.control = crate::kill_gate::read_control(store.as_ref());
             let account = owner_of(store.as_ref(), Record::Order, &request.order_id)
                 .map_err(|f| f.on_the_bus())?;
@@ -922,42 +927,34 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 &request.idempotency_key,
                 &request.venue_execution_id,
             );
-            // Contract v28 (559): the filled instrument's record, for its
-            // series' multiplier -- named, or its placement's order's.
-            let filled = if !request.instrument_id.is_empty() {
-                request.instrument_id.clone()
-            } else if request.account_id.is_empty() {
-                String::new()
-            } else {
-                store
+            // Contract v28 (559): the record that prices the fill, read
+            // before the lock -- its order's, as the book holds it, whatever
+            // instrument the fill names; the named one's where the book
+            // holds no order of it. A book or a record not read is never
+            // "none": the fill is refused to be sent again (M2 section 5
+            // rule 8; review-pr257 1), and one priced under the lock as
+            // another instrument than was read here is too.
+            let mut filled = request.instrument_id.clone();
+            if !request.account_id.is_empty() {
+                let book = store
                     .book(&request.account_id)
-                    .ok()
-                    .and_then(|book| {
-                        let placed = book.ledger.placements.get(&request.placement_id)?;
-                        let order = book.ledger.orders.get(&placed.placement.order_id)?;
-                        Some(order.order.instrument_id.clone())
-                    })
-                    .or_else(|| {
-                        let book = store.book(&request.account_id).ok()?;
-                        Some(
-                            book.ledger
-                                .orders
-                                .get(&request.order_id)?
-                                .order
-                                .instrument_id
-                                .clone(),
-                        )
-                    })
-                    .unwrap_or_default()
-            };
+                    .map_err(|failed| failed.on_the_bus())?;
+                let held = orders::instrument_filled(&book, &ctx.instance_id, &request);
+                if !held.is_empty() {
+                    filled = held;
+                }
+            }
             if !filled.is_empty() {
-                ctx.records =
-                    references(&bus2, std::slice::from_ref(&filled), ctx.received_at_ns).records;
+                let found = references(&bus2, std::slice::from_ref(&filled), ctx.received_at_ns);
+                ctx.records = found.records;
+                ctx.reference_unavailable = found.unavailable;
             }
             // Contract v29 (W11.11; ruling 986, amended at core stage C): a
             // pool's or a tranche's fill stating no factor takes the latest
             // Factor row for its settlement month, read before the lock.
-            if request.factor_used.is_none() && request.quantity.is_some() && ctx.is_pooled(&filled)
+            if request.factor_used.is_none()
+                && request.quantity.is_some()
+                && ctx.is_pooled(&filled).unwrap_or(false)
             {
                 let month = crate::service::settlement_month(&[
                     &request.settlement_date,
@@ -1181,7 +1178,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
                 decode(&envelope, "meridian.v1.PickPlacementQuoteRequest")?;
             let mut ctx = context_of(&envelope, clock.as_ref());
             ctx.agent_orders_demo_only =
-                crate::booking_service::agent_orders_demo_only(store.as_ref());
+                crate::booking_service::agent_orders_demo_only(store.as_ref())
+                    .map_err(|failed| failed.on_the_bus())?;
             ctx.control = crate::kill_gate::read_control(store.as_ref());
             let account = owner_of(store.as_ref(), Record::Placement, &request.placement_id)
                 .map_err(|f| f.on_the_bus())?;
@@ -1357,37 +1355,36 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             // Where each execution named is, read before the account's lock
             // is taken: an execution in another account is never in this
             // account's book.
-            let owners: std::collections::BTreeMap<String, String> = request
-                .execution_ids
-                .iter()
-                .filter_map(|id| {
-                    store
-                        .owner(Record::Execution, id)
-                        .ok()
-                        .flatten()
-                        .map(|account| (id.clone(), account))
-                })
-                .collect();
+            let owners = execution_owners(store.as_ref(), &request.execution_ids)
+                .map_err(|failed| failed.on_the_bus())?;
             let elsewhere = |id: &str| owners.get(id).cloned();
             // Contract v24 (row e3): the fills' instrument's record, read for
             // whether it is a local record, and the escape hatch's setting.
-            let instrument = execution_instrument(
-                store.as_ref(),
-                &account,
-                request
-                    .execution_ids
-                    .first()
-                    .map(String::as_str)
-                    .unwrap_or_default(),
-            );
-            if let Some(instrument) = instrument {
-                let found = references(&bus2, &[instrument], ctx.received_at_ns);
+            let instruments =
+                execution_instruments(store.as_ref(), &account, &request.execution_ids)
+                    .map_err(|failed| failed.on_the_bus())?;
+            // Its record prices each fill's lines (559, 986, 987) and says
+            // whether it is local: unread, the accept is sent again.
+            if !instruments.is_empty() {
+                let found = references(&bus2, &instruments, ctx.received_at_ns);
                 ctx.records = found.records;
+                ctx.reference_unavailable = found.unavailable;
+                ctx.references_answered()
+                    .map_err(|failed| failed.on_the_bus())?;
+                factors_to_accept(
+                    &bus2,
+                    store.as_ref(),
+                    &account,
+                    &request.execution_ids,
+                    &mut ctx,
+                )?;
             }
-            ctx.local_record_orders = crate::booking_service::local_record_orders(store.as_ref());
+            ctx.local_record_orders = crate::booking_service::local_record_orders(store.as_ref())
+                .map_err(|failed| failed.on_the_bus())?;
             // Contract v26 (W11.23, W11.38): the agents' guard in force.
             ctx.agent_orders_demo_only =
-                crate::booking_service::agent_orders_demo_only(store.as_ref());
+                crate::booking_service::agent_orders_demo_only(store.as_ref())
+                    .map_err(|failed| failed.on_the_bus())?;
             act(
                 &bus2,
                 store.as_ref(),
@@ -1424,17 +1421,8 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
             // Where each execution named is, read before the account's lock
             // is taken: an execution in another account is never in this
             // account's book.
-            let owners: std::collections::BTreeMap<String, String> = request
-                .execution_ids
-                .iter()
-                .filter_map(|id| {
-                    store
-                        .owner(Record::Execution, id)
-                        .ok()
-                        .flatten()
-                        .map(|account| (id.clone(), account))
-                })
-                .collect();
+            let owners = execution_owners(store.as_ref(), &request.execution_ids)
+                .map_err(|failed| failed.on_the_bus())?;
             let elsewhere = |id: &str| owners.get(id).cloned();
             act(
                 &bus2,
@@ -1582,14 +1570,39 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
     });
 }
 
-/// The instrument an execution is of, read from its account's journal
-/// before the lock (contract v24, row e3).
-fn execution_instrument(store: &dyn Store, account: &str, execution_id: &str) -> Option<String> {
-    let book = store.book(account).ok()?;
-    book.ledger
-        .executions
-        .get(execution_id)
+/// The instrument of each execution named, as its account's book holds
+/// it, read before the lock (contract v24, row e3): each one's own, which
+/// its lines are priced by -- two IDs of one instrument are two records.
+/// A book not read is never "no execution" (M2 section 5 rule 8).
+fn execution_instruments(
+    store: &dyn Store,
+    account: &str,
+    execution_ids: &[String],
+) -> crate::store::Result<Vec<String>> {
+    let book = store.book(account)?;
+    let mut instruments: Vec<String> = execution_ids
+        .iter()
+        .filter_map(|id| book.ledger.executions.get(id))
         .map(|held| held.execution.instrument_id.clone())
+        .collect();
+    instruments.sort();
+    instruments.dedup();
+    Ok(instruments)
+}
+
+/// The account each execution named is in, read before the lock; one the
+/// book holds nowhere is left out. A read not answered is never that.
+fn execution_owners(
+    store: &dyn Store,
+    ids: &[String],
+) -> crate::store::Result<std::collections::BTreeMap<String, String>> {
+    let mut owners = std::collections::BTreeMap::new();
+    for id in ids {
+        if let Some(account) = store.owner(Record::Execution, id)? {
+            owners.insert(id.clone(), account);
+        }
+    }
+    Ok(owners)
 }
 
 /// The book's own expiry (W11.13, row i4): every order whose time in force
@@ -1605,10 +1618,10 @@ pub fn expire_due(bus: &Bus, store: &Arc<dyn Store>) -> Result<usize, String> {
             event_time_ns: now,
             received_at_ns: now,
             committed_at_ns: now,
+            // Never recorded as none because its read failed.
             control_sequence: store
-                .heads()
-                .ok()
-                .and_then(|heads| heads.get(CONTROL_PARTITION).copied())
+                .control_head()
+                .map_err(|failed| failed.to_string())?
                 .unwrap_or(0),
             ..Default::default()
         };

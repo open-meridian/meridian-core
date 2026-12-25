@@ -16,6 +16,27 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
+/// A request's deadline on the runtime's timer (M5 5.4: the whole rule
+/// inside the caller's deadline, the time left travelling with each
+/// attempt): taken once when the request is first asked, and what is left
+/// of it read as it is spent. Never a time of day; here so
+/// the one clock stays the one place a component reads time.
+#[derive(Debug, Clone, Copy)]
+pub struct Deadline(tokio::time::Instant);
+
+impl Deadline {
+    /// The deadline `wait` from now.
+    pub fn after(wait: std::time::Duration) -> Self {
+        Self(tokio::time::Instant::now() + wait)
+    }
+
+    /// What is left of it: zero once it has passed.
+    pub fn left(&self) -> std::time::Duration {
+        self.0
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+}
+
 /// Where the time comes from: nanoseconds since the Unix epoch.
 pub trait Clock: Send + Sync {
     fn now_ns(&self) -> i64;

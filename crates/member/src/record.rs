@@ -232,11 +232,25 @@ impl Seats {
     /// of its databases, and one lags the record once another's re-take
     /// raised it, or once a re-take landed whose store transaction did
     /// not. `held` answers only where this `Seats` took nothing yet.
-    pub fn take_again(&self, holder: &str, why: &str, held: u64) -> Result<Token, NotTaken> {
+    pub fn take_again(
+        &self,
+        holder: &str,
+        why: &str,
+        held: u64,
+    ) -> Result<meridian_changes::seat::Taken, NotTaken> {
         let last = *self.taken.lock().unwrap_or_else(|held| held.into_inner());
         let held = last.map_or(held, |token| token.epoch);
         meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why, held)
-            .map(|token| self.took(token))
+            .inspect(|taken| {
+                self.took(taken.token);
+            })
+            .inspect_err(|not| {
+                // Deposed, or as good as: this member steps down (M2 4.1
+                // step 4; 4.6).
+                if not.steps_down() {
+                    meridian_changes::seat_taken_seen();
+                }
+            })
             .map_err(|failed| self.named(failed))
     }
 }
@@ -273,7 +287,10 @@ pub fn raises(component: &str, floor: bool) -> Result<bool, String> {
 /// each writer group's greatest head epoch its migrate found, at
 /// `writer_groups` (M2 2.5; `ownership_seed_seat`): what a store's `migrate`
 /// does last, after its own schema and grants, as the component's own
-/// login. Nothing where the URL is unset, said once. A seed refused -- a
+/// login. A seat a take has set is left at the epoch its last holder took
+/// it at, whatever is found ([`meridian_changes::seat::seed`]): its line
+/// here then says a `seat_epoch` below its `from`. Nothing where the URL is
+/// unset, said once. A seed refused -- a
 /// group past the count, an epoch at the ceiling, a session holding no
 /// seat because the component's own login is not made ([`named`]) --
 /// stops the migration, by name; and so does a pointer head with no open
@@ -352,8 +369,32 @@ fn seed_store_from_env(
         );
         return Ok(None);
     };
+    // Waited for and made again as the migration and its grant are
+    // ([`crate::seed_once_it_answers`]): the record's database restarts
+    // beside this Job in an upgrade that rolls it. Its caller read no
+    // store for it: `epochs` and `found` are as they were given.
+    crate::seed_once_it_answers(
+        "the ownership record's database",
+        &[("the ownership record's database", url.as_str())],
+        || seed_store_once(component, &url, writer_groups, epochs, found, last),
+    )
+    .map(Some)
+}
+
+/// [`seed_store_from_env`]'s one attempt, on a session of its own on the
+/// record at `url`: every call of it takes the greatest again and keeps
+/// what the record holds (M2 2.5, "Re-runnable"), so an attempt cut off
+/// part-way is made again from its first call.
+fn seed_store_once(
+    component: &str,
+    url: &str,
+    writer_groups: u32,
+    epochs: &[(u32, i64)],
+    found: &Found,
+    last: Last,
+) -> Result<u32, String> {
     crate::serve_database_as(component);
-    let config = meridian_changes::database_config(&url)
+    let config = meridian_changes::database_config(url)
         .map_err(|failed| format!("the record's database URL: {failed}"))?;
     let tls = meridian_changes::tls::database_tls()
         .map_err(|failed| format!("the record's database TLS: {failed}"))?;
@@ -472,7 +513,7 @@ fn seed_store_from_env(
         },
     )?
     .generation;
-    Ok(Some(generation))
+    Ok(generation)
 }
 
 /// How many databases the chart gives `component`'s store
@@ -502,13 +543,27 @@ pub const SEED_DATABASE_VAR: &str = "MERIDIAN_SEED_DATABASE";
 /// unset). Each of the store's databases seeds what it holds; the record
 /// keeps the greatest. Nothing read where the URL is unset. Answers the
 /// record's generation, as [`seed_from_env`] does.
-pub fn seed_groups<F>(component: &str, read: F) -> Result<Option<u32>, String>
-where
-    F: FnOnce(u32, u32, u32) -> Result<Found, String>,
-{
-    if crate::var(URL_VAR).is_none() {
+///
+/// `open` reads the store's URL at `store_url` once, before the seed: this
+/// process serves as the component from its seed on ([`seed_store_once`]),
+/// and sessions made of what was read before are the migration's own,
+/// never ones bounded as the component's serving sessions are. `read`
+/// reads the store on a session it makes for the attempt,
+/// and the read and the seed are waited for and made again together
+/// ([`crate::seed_once_it_answers`]): every attempt seeds what it read
+/// itself. A database handed on cuts the seed and lets a writer of the
+/// release before raise its heads in the same moment, and a seed made
+/// again from the read before it would stand below them (M2 2.5, "The
+/// seed", "Re-runnable").
+pub fn seed_groups<S>(
+    component: &str,
+    store_url: &str,
+    open: impl Fn(&str) -> Result<S, String>,
+    mut read: impl FnMut(&S, u32, u32, u32) -> Result<Found, String>,
+) -> Result<Option<u32>, String> {
+    let Some(record_url) = crate::var(URL_VAR) else {
         return seed_from_env(component, 1, &[]);
-    }
+    };
     let count = meridian_changes::groups::Groups::from_env()?.count();
     let databases = databases_of(component);
     let database = match crate::var(SEED_DATABASE_VAR) {
@@ -525,12 +580,34 @@ where
                 )
             })?,
     };
-    let mut found = read(count, database, databases).map_err(|failed| {
+    let unread = |failed: String| {
         format!("{component}'s heads could not be read for the ownership record's seed: {failed}")
-    })?;
-    found.database = database;
-    let epochs = std::mem::take(&mut found.epochs);
-    seed_store_from_env(component, count, &epochs, &found, Last::ChecksWhereTold)
+    };
+    let stores = format!("{component}'s database");
+    let store =
+        crate::seed_once_it_answers(&stores, &[(stores.as_str(), store_url)], || open(store_url))
+            .map_err(unread)?;
+    crate::seed_once_it_answers(
+        &format!("the databases of {component}'s seed"),
+        &[
+            (stores.as_str(), store_url),
+            ("the ownership record's database", record_url.as_str()),
+        ],
+        || {
+            let mut found = read(&store, count, database, databases).map_err(unread)?;
+            found.database = database;
+            let epochs = std::mem::take(&mut found.epochs);
+            seed_store_once(
+                component,
+                &record_url,
+                count,
+                &epochs,
+                &found,
+                Last::ChecksWhereTold,
+            )
+        },
+    )
+    .map(Some)
 }
 
 /// Seed a captured store's one seat (writer group 0 of 1) from the greatest
@@ -542,33 +619,55 @@ pub fn seed_captured(
     spec: &meridian_changes::captured::Spec,
     store_url: &str,
 ) -> Result<(), String> {
-    if crate::var(URL_VAR).is_none() {
+    let Some(record_url) = crate::var(URL_VAR) else {
         return seed_from_env(spec.component, 1, &[]).map(|_| ());
-    }
+    };
+    // The store's sessions as the migration's, read before this process
+    // serves as the component for its seed ([`seed_store_once`]).
     let config = meridian_changes::database_config(store_url)
         .map_err(|failed| format!("the store's database URL: {failed}"))?;
     let tls = meridian_changes::tls::database_tls()
         .map_err(|failed| format!("the store's database TLS: {failed}"))?;
-    let mut store = crate::floor::opened(&config, tls)?;
-    let epoch = spec.seed_epoch(&mut store).map_err(|failed| {
-        format!(
-            "{}'s head epochs could not be read for its seat's seed: {}",
-            spec.component,
-            meridian_changes::serving::described(&failed)
-        )
-    })?;
-    let Some(generation) = seed_from_env(spec.component, 1, &[(0, epoch)])? else {
-        return Ok(());
-    };
-    let stamped = spec
-        .stamp_generation(&mut store, generation)
-        .map_err(|failed| {
-            format!(
-                "{}'s heads could not be stamped with the record's generation {generation}: {}",
+    // Its read, the seed and the stamp waited for and made again together
+    // ([`crate::seed_once_it_answers`]): each connects, and the database
+    // restarts beside this Job in an upgrade that rolls it. The read is
+    // one statement, so made again it reads the heads afresh.
+    let (generation, stamped) = crate::seed_once_it_answers(
+        &format!("the database of {}'s seed", spec.component),
+        &[
+            (format!("{}'s database", spec.component).as_str(), store_url),
+            ("the ownership record's database", record_url.as_str()),
+        ],
+        || {
+            let mut store = crate::floor::session("the store's database", &config, tls.clone())?;
+            let epoch = spec.seed_epoch(&mut store).map_err(|failed| {
+                format!(
+                    "{}'s head epochs could not be read for its seat's seed: {}",
+                    spec.component,
+                    meridian_changes::serving::described(&failed)
+                )
+            })?;
+            let generation = seed_store_once(
                 spec.component,
-                meridian_changes::serving::described(&failed)
-            )
-        })?;
+                &record_url,
+                1,
+                &[(0, epoch)],
+                &Found::default(),
+                Last::Passes,
+            )?;
+            let stamped = spec
+                .stamp_generation(&mut store, generation)
+                .map_err(|failed| {
+                    format!(
+                        "{}'s heads could not be stamped with the record's generation \
+                         {generation}: {}",
+                        spec.component,
+                        meridian_changes::serving::described(&failed)
+                    )
+                })?;
+            Ok((generation, stamped))
+        },
+    )?;
     tracing::info!(
         component = spec.component,
         generation,

@@ -23,6 +23,9 @@ description = "Simulation models of the failover protocols, for the architecture
 # (src/seeding.rs holds the rule and its probes). The barriers suspend a
 # model at a named point for the directed cases.
 turmoil = { version = "0.7.2", features = ["unstable-barriers"] }
+# The exhaustive `ownership` model (M2 7.3; roadmap v32 item 1): every
+# interleaving of its actions within the model's bounds, breadth first.
+stateright = "0.31"
 tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 
 # The seeding probe reads whether the build set `--cfg tokio_unstable`.

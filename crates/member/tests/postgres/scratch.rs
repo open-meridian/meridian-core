@@ -24,7 +24,7 @@ fn unique(tag: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("scratch_{tag}_{nanos}_{seq}")
+    format!("scratch_{tag}_{nanos}_{}_{seq}", std::process::id())
 }
 
 /// Whether schema `schema` is in the test database, and database `database`

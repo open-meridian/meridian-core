@@ -11,7 +11,12 @@
 --   shape and the seat's epoch -- marked backfilled (M2 2.4), as 0041's
 --   seeds mark theirs. Its valid time is a gap: a seat's seed is told no
 --   takeover's time. Rows written before this stay as written (the feed is
---   append-only).
+--   append-only). And it raises the epoch only of a seat that names no
+--   holder: a seat that names one keeps the epoch its holder's take minted
+--   (M2 3.2; DL 2026-12-22, "the seat seed and a held seat"), where 0039's
+--   raised it under the holder. The sequence is still moved past the epoch
+--   given on every run, which is what keeps a take from minting at or
+--   below a head (M2 2.5).
 -- - `ownership_seed_shard(instance, shard, epoch, valid_from_ns)`: a shard
 --   fence a store's database keeps (`book_shard_fence`, `lake_shard_fence`)
 --   seeded in the record's `shard` row (M2 2.4, 2.5 "the per-group epoch
@@ -126,7 +131,8 @@ BEGIN
                 writer_groups || '@' || (numbered + 1), session_user, 'seed', true);
     END IF;
 
-    -- The seat: its holder kept, its epoch the greater.
+    -- The seat: its holder kept; its epoch the greater where it names no
+    -- holder, and kept where it names one.
     INSERT INTO ownership_seat (store, writer_group) VALUES (store, writer_group)
         ON CONFLICT DO NOTHING;
     SELECT s.holder, s.epoch INTO STRICT held_by, held_at
@@ -139,7 +145,19 @@ BEGIN
     IF epoch = -1 THEN
         RETURN held_at;
     END IF;
-    raised := greatest(held_at, epoch);
+    -- Raised only where the seat names no holder. A held seat keeps its
+    -- epoch: its holder's take minted it (M2 3.2), and a migrate runs
+    -- beside the members on every upgrade. The epoch given can be above a
+    -- held seat's -- an item moved into the group stands at its switch's
+    -- token (0043) -- and a seat raised under its holder is one its holder
+    -- no longer finds its own: it learns no moved-in item's token and every
+    -- compare-and-set it makes is refused (PR CI 51223450425, ha part 2,
+    -- rebalance; DL 2026-12-22). Nothing is minted at or below the epoch
+    -- given either way: the sequence below is moved past it on every run.
+    raised := held_at;
+    IF held_by IS NULL THEN
+        raised := greatest(held_at, epoch);
+    END IF;
     IF raised > held_at THEN
         UPDATE ownership_seat s SET epoch = raised
          WHERE s.store = store AND s.writer_group = writer_group;

@@ -37,7 +37,7 @@ fn scratch_schema(tag: &str) -> Scratch {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let schema = format!("waiting_{tag}_{nanos}_{seq}");
+    let schema = format!("waiting_{tag}_{nanos}_{}_{seq}", std::process::id());
     Scratch::schema(&base_url(), &schema)
 }
 
@@ -94,6 +94,119 @@ fn forward(port: u16, upstream: String) {
                     let _ = to.shutdown(Shutdown::Write);
                 });
             }
+        }
+    });
+}
+
+/// [`forward`], but a session whose start `refuse` says yes to is answered
+/// as a Postgres stopping answers one -- FATAL 57P03, "the database system
+/// is shutting down" -- and closed, carried nowhere.
+fn forward_unless(port: u16, upstream: String, refuse: impl Fn() -> bool + Send + 'static) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("the forwarder's port");
+    std::thread::spawn(move || {
+        for mut client in listener.incoming().flatten() {
+            // The startup message: its length, itself included, then the
+            // rest. A request for TLS before it is answered no.
+            let mut startup = Vec::new();
+            loop {
+                let mut length = [0u8; 4];
+                if client.read_exact(&mut length).is_err() {
+                    break;
+                }
+                let mut rest = vec![0u8; (u32::from_be_bytes(length) as usize).saturating_sub(4)];
+                if client.read_exact(&mut rest).is_err() {
+                    break;
+                }
+                if rest.len() == 4 && rest[..2] == [0x04, 0xd2] {
+                    if client.write_all(b"N").is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                startup.extend_from_slice(&length);
+                startup.extend_from_slice(&rest);
+                break;
+            }
+            if startup.is_empty() {
+                continue;
+            }
+            if refuse() {
+                let fields = b"SFATAL\0VFATAL\0C57P03\0Mthe database system is shutting down\0\0";
+                let mut said = vec![b'E'];
+                said.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+                said.extend_from_slice(fields);
+                std::thread::spawn(move || {
+                    // Heard to its end, so the close does not reset what
+                    // was just said.
+                    if client.write_all(&said).is_ok() {
+                        let mut heard = [0u8; 512];
+                        while matches!(client.read(&mut heard), Ok(1..)) {}
+                    }
+                });
+                continue;
+            }
+            let Ok(mut server) = TcpStream::connect(&upstream) else {
+                continue;
+            };
+            if server.write_all(&startup).is_err() {
+                continue;
+            }
+            for (mut from, mut to) in [
+                (client.try_clone().unwrap(), server.try_clone().unwrap()),
+                (server, client),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut to);
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+}
+
+/// A forwarder to `upstream` on `port` that ends the first session to send
+/// `needle`, before the server hears it, having run `first`: a session cut
+/// at a call it names, as a primary handed on under it is.
+fn forward_cut_at(
+    port: u16,
+    upstream: String,
+    needle: &'static str,
+    first: impl FnOnce() + Send + 'static,
+) {
+    let listener = TcpListener::bind(("127.0.0.1", port)).expect("the forwarder's port");
+    let first = Arc::new(Mutex::new(Some(first)));
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let Ok(server) = TcpStream::connect(&upstream) else {
+                continue;
+            };
+            let (mut back, mut to_client) =
+                (server.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut back, &mut to_client);
+                let _ = to_client.shutdown(Shutdown::Write);
+            });
+            let first = Arc::clone(&first);
+            let (mut from, mut to) = (client, server);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 8192];
+                while let Ok(read @ 1..) = from.read(&mut chunk) {
+                    let sent = &chunk[..read];
+                    let named = sent
+                        .windows(needle.len())
+                        .any(|window| window == needle.as_bytes());
+                    if let Some(first) = named.then(|| first.lock().unwrap().take()).flatten() {
+                        first();
+                        let _ = from.shutdown(Shutdown::Both);
+                        let _ = to.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    if to.write_all(sent).is_err() {
+                        break;
+                    }
+                }
+                let _ = to.shutdown(Shutdown::Write);
+            });
         }
     });
 }
@@ -464,6 +577,193 @@ fn a_migration_that_fails_once_connected_fails_at_once() {
         "it waited on a failed migration:\n{said}"
     );
     assert!(!said.contains("panicked"), "it panicked:\n{said}");
+}
+
+/// PR CI 51298530781's ha upgrade: the second upgrade's roll stopped the
+/// database's primary as the conductor's migrate container, its schema
+/// applied and its grant made, opened the session its seed of the ownership
+/// record reads its heads on. That connect had one attempt -- "the connect
+/// to the record: db error" -- and the Job, which runs with no retries,
+/// failed. The real binary's `migrate`, its store's database refusing the
+/// first session after its schema is applied and the third as one shutting
+/// down does (57P03): the seed is waited for and made again, as the
+/// migration and its grant are, the refusal said with the server's words
+/// and its SQLSTATE, and the seat is seeded and the heads stamped.
+#[test]
+fn a_migrations_seed_whose_database_is_shutting_down_waits_for_it_and_seeds() {
+    let schema = scratch_schema("seed_cut");
+    let direct = url_for(schema.name(), None);
+    let database = free_port();
+    let through = url_for(schema.name(), Some(&format!("127.0.0.1:{database}")));
+
+    // Whether the schema is applied, asked beside the migration, never
+    // through the forwarder.
+    let applied = meridian_config::PostgresStore::connect(&direct, 1).expect("connects");
+    let after = AtomicU64::new(0);
+    forward_unless(database, database_address(), move || {
+        if applied.verify().is_err() {
+            return false;
+        }
+        matches!(after.fetch_add(1, Ordering::SeqCst), 0 | 2)
+    });
+
+    let mut migration = Running::start_with(
+        &crate::binary("meridian-conductor"),
+        &["migrate"],
+        &[
+            ("MERIDIAN_CONFIG_DATABASE_URL", through),
+            (meridian_member::record::URL_VAR, direct.clone()),
+        ],
+    );
+    let exited = migration.exited(Duration::from_secs(90));
+    let said = migration.said();
+    assert!(
+        exited.success(),
+        "a seed whose database was shutting down failed the migration ({exited}):\n{said}"
+    );
+    assert!(!said.contains("panicked"), "it panicked:\n{said}");
+    assert!(
+        said.contains("the database system is shutting down") && said.contains("[sqlstate 57P03]"),
+        "it did not say why it waited, in the server's words and its SQLSTATE:\n{said}"
+    );
+    assert!(
+        said.contains("the ownership record's seed was cut off by its database restarting"),
+        "a session refused after the wait's answer was not made again:\n{said}"
+    );
+    let mut record = postgres::Client::connect(&direct, postgres::NoTls).unwrap();
+    let passed: bool = record
+        .query_one(
+            "SELECT count(*) = 1 FROM ownership_change WHERE what = 'seed:conductor'",
+            &[],
+        )
+        .map(|row| row.get(0))
+        .unwrap_or(false);
+    let (holder, _, generation) = seat_held(&mut record, "conductor");
+    assert!(
+        passed && holder.is_none(),
+        "the conductor's seed has not passed once, its seat seeded and untaken:\n{said}"
+    );
+    let head = meridian_config::postgres::CHANGES
+        .head_token(&mut record)
+        .unwrap();
+    assert!(
+        head.generation == generation
+            && said.contains("the heads at no generation are stamped with the record's"),
+        "its heads are not stamped with the record's generation {generation}:\n{said}"
+    );
+}
+
+/// A seed of the book cut after its read of the heads reads them again.
+/// The real binary's `migrate`, its heads at epoch 5: the record's session
+/// is ended at the seed's first call, and the heads are raised to 6
+/// meanwhile, as a writer of the release before raises itself when the
+/// primary is handed on -- the handover that cuts the seed. Made again
+/// from what it had read, the seed left the seat and the record's sequence
+/// at 5, an epoch below a live head's, and its pass stood on that.
+#[test]
+fn a_book_seed_cut_after_its_read_reads_the_heads_again() {
+    let record = scratch_schema("seed_again_record");
+    let record_direct = url_for(record.name(), None);
+    meridian_config::PostgresStore::connect(&record_direct, 1)
+        .and_then(|store| store.migrate(&meridian_clock::SystemClock))
+        .expect("could not migrate the record");
+    let schema = scratch_schema("seed_again_bor");
+    let url = url_for(schema.name(), None);
+    let binary = crate::binary("meridian-bor");
+    let store_var = meridian_changes::databases::url_var("bor", 0);
+    let mut applied = Running::start_with(&binary, &["migrate"], &[(&store_var, url.clone())]);
+    let exited = applied.exited(Duration::from_secs(120));
+    assert!(
+        exited.success(),
+        "the book's schema was not applied ({exited}):\n{}",
+        applied.said()
+    );
+    postgres::Client::connect(&url, postgres::NoTls)
+        .unwrap()
+        .batch_execute("UPDATE book_partition_head SET epoch = 5")
+        .unwrap();
+
+    let through = free_port();
+    let raised = url.clone();
+    forward_cut_at(
+        through,
+        database_address(),
+        "ownership_seed_seat",
+        move || {
+            postgres::Client::connect(&raised, postgres::NoTls)
+                .unwrap()
+                .batch_execute("UPDATE book_partition_head SET epoch = 6")
+                .unwrap();
+        },
+    );
+    let mut migration = Running::start_with(
+        &binary,
+        &["migrate"],
+        &[
+            (&store_var, url.clone()),
+            (
+                meridian_member::record::URL_VAR,
+                url_for(record.name(), Some(&format!("127.0.0.1:{through}"))),
+            ),
+        ],
+    );
+    let exited = migration.exited(Duration::from_secs(120));
+    let said = migration.said();
+    assert!(
+        exited.success(),
+        "a seed cut after its read failed the migration ({exited}):\n{said}"
+    );
+    assert!(
+        said.contains("the ownership record's seed was cut off by its database restarting"),
+        "the seed was not cut and made again:\n{said}"
+    );
+    let mut record = postgres::Client::connect(&record_direct, postgres::NoTls).unwrap();
+    let (_, seat, _) = seat_held(&mut record, "bor");
+    let sequence: i64 = record
+        .query_one("SELECT last_value FROM ownership_epoch", &[])
+        .unwrap()
+        .get(0);
+    assert!(
+        seat == 6 && sequence >= 6,
+        "the seat is at {seat} and the sequence at {sequence}, below the heads' 6: the seed \
+         made again was made from the read before the cut:\n{said}"
+    );
+}
+
+/// A seed's wait covers its store's database and the record's, and a login
+/// one of them refuses names which, with its SQLSTATE: where one role
+/// serves both, "the server refused the login" told nobody which URL to
+/// correct. The store's database here answers; the record's refuses.
+#[test]
+fn a_seeds_wait_names_the_database_that_refused_its_login() {
+    let schema = scratch_schema("seed_refused");
+    let answers = url_for(schema.name(), None);
+    let port = meridian_member::reach::fakes::refusing(
+        "28P01",
+        "password authentication failed for user \"meridian_app\"",
+    );
+    let refuses = format!("postgres://meridian_app:wrong@127.0.0.1:{port}/m?sslmode=disable");
+    let began = Instant::now();
+    let done: Result<(), String> = meridian_member::seed_once_it_answers(
+        "the databases of bor's seed",
+        &[
+            ("bor's database", answers.as_str()),
+            ("the ownership record's database", refuses.as_str()),
+        ],
+        || panic!("a seed was made on a login the server refuses"),
+    );
+    let failed = done.expect_err("a login refused was seeded");
+    assert!(
+        failed.starts_with("the ownership record's database refused the login: ")
+            && failed.contains("password authentication failed")
+            && failed.ends_with("[sqlstate 28P01]"),
+        "it does not name the record's database and the SQLSTATE: {failed}"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(30),
+        "a login refused was waited on for {:?}",
+        began.elapsed()
+    );
 }
 
 /// DL 2026-12-21, condition 4 (the CTO's reds 1, 2 and 8): a store with no

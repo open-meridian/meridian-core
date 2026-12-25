@@ -125,4 +125,19 @@ impl PostgresStore {
             Ok(Some(gone))
         })
     }
+
+    /// The ranges whose row this database holds let go by a move (M2 3.3),
+    /// read at once.
+    pub fn let_go_ranges(&self) -> Result<std::collections::BTreeSet<String>> {
+        Ok(self
+            .conn()?
+            .query(
+                "SELECT dataset FROM lake_partition WHERE state = 'let-go'",
+                &[],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .map(|row| row.get(0))
+            .collect())
+    }
 }

@@ -535,6 +535,10 @@ impl Store for Writer {
         self.inner.heads()
     }
 
+    fn control_head(&self) -> Result<Option<u64>> {
+        self.inner.control_head()
+    }
+
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>> {
         self.inner.accounts_holding(instrument_id)
     }

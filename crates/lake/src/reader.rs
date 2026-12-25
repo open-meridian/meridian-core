@@ -203,6 +203,11 @@ impl Store for ReaderStore {
         Ok(())
     }
 
+    /// A reader brings no stream to its bounds, and knows of no point.
+    fn least_point(&self, _: &str) -> Result<crate::store::LeastPoint> {
+        Err(written())
+    }
+
     fn record(&self, _: &str, _: Vec<Observation>, _: i64) -> Result<Recorded> {
         Err(written())
     }

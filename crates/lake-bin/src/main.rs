@@ -98,28 +98,54 @@ fn run() -> Result<(), String> {
             // migrate, which made the record's functions, ran before.
             // Then its heads still at generation 0 stamped with the
             // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
-            let generation =
-                meridian_member::record::seed_groups("lake", |count, database, databases| {
-                    // One read of this database: its heads and epochs as one
-                    // snapshot (review-b1-rows-1-2 F2).
-                    let held = PostgresStore::connect(&url, 1)
-                        .and_then(|store| store.seed_held(count, database, databases))
-                        .map_err(|failed| failed.to_string())?;
+            let generation = meridian_member::record::seed_groups(
+                "lake",
+                &url,
+                // Read before the seed: every session made of it is the
+                // migration's own, and each attempt makes one.
+                |url| {
+                    let config = meridian_changes::database_config(url)
+                        .map_err(|failed| format!("the store's database URL: {failed}"))?;
+                    let tls = meridian_changes::tls::database_tls()
+                        .map_err(|failed| format!("the store's database TLS: {failed}"))?;
+                    Ok((config, tls))
+                },
+                |(config, tls), count, database, databases| {
+                    // One read of this database, made again with the seed
+                    // on a session of its own: one snapshot
+                    // (review-b1-rows-1-2 F2).
+                    let mut session = config.connect(tls.clone()).map_err(|failed| {
+                        format!(
+                            "the connect to the store's database: {}",
+                            meridian_changes::serving::described(&failed)
+                        )
+                    })?;
+                    let held =
+                        PostgresStore::seed_held_on(&mut session, count, database, databases)
+                            .map_err(|failed| failed.to_string())?;
                     Ok(meridian_member::record::Found {
                         epochs: held.epochs,
                         heads: held.heads,
                         shards: held.shards,
                         ..Default::default()
                     })
-                })?;
+                },
+            )?;
             if let Some(generation) = generation {
-                PostgresStore::connect(&url, 1)
-                    .and_then(|store| store.stamp_generation(generation))
-                    .map_err(|failed| {
-                        format!(
-                            "the heads could not be stamped with generation {generation}: {failed}"
-                        )
-                    })?;
+                // Waited for and made again as the seed is: the stamp
+                // writes only heads still at generation 0.
+                meridian_member::seed_once_it_answers(
+                    "the lake's database",
+                    &[("the lake's database", url.as_str())],
+                    || {
+                        PostgresStore::connect(&url, 1)
+                            .and_then(|store| store.stamp_generation(generation))
+                            .map_err(|failed| failed.to_string())
+                    },
+                )
+                .map_err(|failed| {
+                    format!("the heads could not be stamped with generation {generation}: {failed}")
+                })?;
             }
             return Ok(());
         }
@@ -434,20 +460,52 @@ fn run() -> Result<(), String> {
             tracing::info!("stopping");
             return Ok(());
         };
+        // What the record says of a range is asked there, at any count of
+        // writer groups: by each raise, of an open range the take did not
+        // name, and by a write to one held, or held above this writer's
+        // token for it. With several groups, each new dataset this writer is
+        // asked to write is also placed there first, under its own seat,
+        // where it took one: only its own group's, over the record's count
+        // (M2 10.7; DL 2026-12-20, L9). Wired before the ranges are named:
+        // an unnamed one is named by the record's row.
+        PostgresStore::all_through_record(&every_database, holding.mover());
         // Each range's writer group (step 3d; `writer_group` ruled
         // 2026-11-14): the control partition's group names every one not
-        // named yet, by its dataset's owner at the count now, so a later
-        // change of the count moves nothing until a move moves it; every
-        // member reads them at start and every few seconds, and again
-        // wherever a write found them changed. Read before the epoch is
-        // adopted, which goes by them.
+        // named yet, by the ownership record's row for it where one is
+        // wired, else by its dataset's owner at the count now (CTO
+        // 2026-12-22; M2 4.3 steps 4 and 5), so a later change of the count
+        // moves nothing until a move moves it; every member reads them at
+        // start and every few seconds, and again wherever a write found
+        // them changed. Read before the epoch is adopted, which goes by
+        // them, and before this writer's seat is taken: the pin reads the
+        // record's rows, which no seat take changes. The record silent,
+        // nothing is pinned and the start waits as for its seat: in place
+        // where it holds no lease, heard if told to stop; ended, keeping
+        // its lease, where it holds one.
         if groups.several() {
-            tokio::task::block_in_place(|| -> Result<(), String> {
-                for store in &every_database {
-                    if groups.holds_control() {
-                        let pinned = store.pin_owners().map_err(|failed| failed.to_string())?;
-                        if pinned > 0 {
-                            tracing::info!(pinned, "each range named its writer group");
+            let named = tokio::task::block_in_place(|| -> Result<Option<()>, String> {
+                if groups.holds_control() {
+                    let pin = || -> Result<u64, String> {
+                        let mut pinned = 0;
+                        for store in &every_database {
+                            pinned += store.pin_owners().map_err(|failed| failed.to_string())?;
+                        }
+                        Ok(pinned)
+                    };
+                    let pinned = if member.leased() {
+                        Some(pin()?)
+                    } else {
+                        meridian_member::wait_until_unless(
+                            "the lake's ranges to be named their writer groups",
+                            &told,
+                            || pin().map_err(Wait::NotYet),
+                        )?
+                    };
+                    match pinned {
+                        None => return Ok(None),
+                        Some(0) => {}
+                        Some(pinned) => {
+                            tracing::info!(pinned, "each range named its writer group")
                         }
                     }
                 }
@@ -456,19 +514,15 @@ fn run() -> Result<(), String> {
                 record
                     .read_owners_again()
                     .map_err(|failed| failed.to_string())?;
-                Ok(())
+                Ok(Some(()))
             })?;
-        }
-        // Where this writer takes a seat in the ownership record: each new
-        // dataset it is asked to write is placed there first, under its own
-        // seat, only its own group's, over the record's count (M2 10.7; DL
-        // 2026-12-20, L9), and a range it splits is split there, with one
-        // writer group too (DL 2026-12-22).
-        if let Some((open, seated)) = holding.mover() {
-            for store in &every_database {
-                store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+            if named.is_none() {
+                tracing::info!("stopping");
+                return Ok(());
             }
-            // And what it holds in a database this member does not run, its
+        }
+        if holding.mover().is_some() {
+            // What it holds in a database this member does not run, its
             // count lowered or its release rolled back: refused by name, so
             // looked for before it serves and every few seconds after.
             let looking = every_database.clone();
@@ -675,7 +729,7 @@ fn run() -> Result<(), String> {
             // at each ask.
             let mover = Arc::new(match holding.mover() {
                 Some((open, seated)) => mover.through_record(open, seated),
-                None => mover,
+                None => mover.with_no_record(),
             });
             meridian_lake::partition_moves::serve(&bus, &mover);
             // At start and each minute after, whatever the count of groups:

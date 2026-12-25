@@ -19,6 +19,8 @@ target/
 
 # Written by `make test-store` when it fails.
 .test-store.log
+.test-store-1.log
+.test-store-2.log
 # What the test database held before a store run's (test-database: test-store's,
 # the fast gate's store stage's).
 .test-store-before

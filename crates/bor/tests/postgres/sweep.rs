@@ -67,7 +67,7 @@ async fn a_deposed_movers_sweep_leaves_what_a_new_movers_finished_move_placed() 
     let ran = Arc::new(AtomicBool::new(false));
     let (inner, then) = (Arc::downgrade(&h), ran.clone());
     points::arm(
-        "book.copies.let-go",
+        "book.forget.listed",
         &partition,
         Arc::new(move |partition: &str| {
             if !then.swap(true, Ordering::SeqCst) {
@@ -79,7 +79,7 @@ async fn a_deposed_movers_sweep_leaves_what_a_new_movers_finished_move_placed() 
         }),
     );
     blocking(|| swept(&h));
-    points::disarm("book.copies.let-go", &partition);
+    points::disarm("book.forget.listed", &partition);
     assert!(ran.load(Ordering::SeqCst), "moved within the sweep");
     blocking(|| whole_where_the_record_names_it(&h, &partition, &account, 1, &held));
     blocking(move || drop(h));
@@ -97,7 +97,7 @@ async fn a_deposed_movers_sweep_leaves_what_a_new_mover_copied_and_has_not_switc
     let (done, is_done) = mpsc::channel::<()>();
     let waits = Mutex::new((read, may_go));
     points::arm(
-        "book.copies.let-go",
+        "book.forget.listed",
         &partition,
         Arc::new(move |_: &str| {
             let waits = waits.lock().unwrap();
@@ -133,7 +133,7 @@ async fn a_deposed_movers_sweep_leaves_what_a_new_mover_copied_and_has_not_switc
     );
     let moved = blocking(|| next.run(&partition, 1, &Asked::default()));
     points::disarm("book.switch.copied", &partition);
-    points::disarm("book.copies.let-go", &partition);
+    points::disarm("book.forget.listed", &partition);
     blocking(|| sweep.join()).expect("swept");
     assert!(matches!(moved, Ok(Ended::Moved(_))), "{moved:?}");
     blocking(|| whole_where_the_record_names_it(&h, &partition, &account, 1, &held));
@@ -191,7 +191,7 @@ async fn an_account_moved_into_another_partition_here_since_it_was_listed_keeps_
     let (runtime, moved) = (tokio::runtime::Handle::current(), account.clone());
     let target = to.clone();
     points::arm(
-        "book.let-go.listed",
+        "book.forget.listed",
         &left,
         Arc::new(move |_: &str| {
             if !then.swap(true, Ordering::SeqCst) {
@@ -204,7 +204,7 @@ async fn an_account_moved_into_another_partition_here_since_it_was_listed_keeps_
         }),
     );
     blocking(|| swept(&h));
-    points::disarm("book.let-go.listed", &left);
+    points::disarm("book.forget.listed", &left);
     assert!(ran.load(Ordering::SeqCst), "moved within the let-go");
     let held = blocking(|| held_whole(&h, 0, &account));
     assert_eq!(held.0.as_deref(), Some(to.as_str()), "its row, in {to}");
@@ -253,7 +253,7 @@ fn a_move_begun_while_an_aborted_moves_copies_are_let_go_keeps_what_it_places() 
     };
     let ran = AtomicBool::new(false);
     points::arm(
-        "book.let-go.listed",
+        "book.forget.listed",
         &partition,
         Arc::new(move |partition: &str| {
             // The second move lets its own source go here too.
@@ -273,7 +273,7 @@ fn a_move_begun_while_an_aborted_moves_copies_are_let_go_keeps_what_it_places() 
         }),
     );
     stopped_at(&first, "book.switch.copied", &partition);
-    points::disarm("book.let-go.listed", &partition);
+    points::disarm("book.forget.listed", &partition);
     let moved = begun.lock().unwrap().take().expect("begun").join().unwrap();
     assert!(matches!(moved, Ok(Ended::Moved(_))), "{moved:?}");
     let row = now(&record, &partition);
@@ -308,7 +308,7 @@ fn a_let_go_that_cannot_read_the_record_again_lets_nothing_go() {
     );
     let then = silent.clone();
     points::arm(
-        "book.copies.let-go",
+        "book.forget.listed",
         &partition,
         Arc::new(move |_: &str| {
             then.store(true, Ordering::SeqCst);
@@ -316,7 +316,7 @@ fn a_let_go_that_cannot_read_the_record_again_lets_nothing_go() {
         }),
     );
     stopped_at(&mover, "book.switch.copied", &partition);
-    points::disarm("book.copies.let-go", &partition);
+    points::disarm("book.forget.listed", &partition);
     assert!(silent.load(Ordering::SeqCst), "silent within the let-go");
     let held = |d: usize| stores[d].accounts_in(&partition).unwrap();
     assert_eq!((held(0), held(1)), (vec![account.clone()], vec![account]));

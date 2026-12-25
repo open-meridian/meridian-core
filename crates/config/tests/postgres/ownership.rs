@@ -1100,10 +1100,14 @@ fn a_take_at_another_count_than_the_records_is_refused_by_name() {
     assert!(take(&mut client, "lake", 0, 2, (None, 0), "lake-a_1").is_ok());
 }
 
-/// M2 2.5: the seed only ever raises. It keeps a seat's holder, takes the
-/// greater of the seat's epoch and the one given, moves the sequence past
-/// the one given, and writes a change row only where it changed something;
-/// a count seeded again at another value numbers the shape again.
+/// M2 2.5: the seed only ever raises, and only a seat that names no
+/// holder: that seat takes the greater of its epoch and the one given. A
+/// seat that names a holder keeps its holder and the epoch its holder's
+/// take minted (3.2), whatever is given. Either way the sequence moves past
+/// the one given, and a change row is written only where something
+/// changed; a count seeded again at another value numbers the shape again.
+/// Before (DL 2026-12-22), this test held the seed to raising a held
+/// seat's epoch: the fault of PR CI 51223450425's ha part 2, rebalance.
 #[test]
 fn the_seed_only_raises_keeps_holders_and_moves_the_sequence_past_every_head() {
     let (url, _store) = store_at("own_seed");
@@ -1142,13 +1146,31 @@ fn the_seed_only_raises_keeps_holders_and_moves_the_sequence_past_every_head() {
         vec![],
         "a seed that changed nothing writes nothing"
     );
-    assert_eq!(seed(&mut client, "bor", 1, 0, 100), Ok(100));
     assert_eq!(
-        seat_now(&mut client, "bor", 0).0.as_deref(),
-        Some("bor-a_1"),
-        "the holder kept"
+        seed(&mut client, "bor", 1, 0, 100),
+        Ok(taken),
+        "a held seat keeps the epoch its holder's take minted"
     );
-    let (_, after) = take(&mut client, "bor", 0, 1, (Some("bor-a_1"), 100), "bor-b_2").unwrap();
+    let held = seat_now(&mut client, "bor", 0);
+    assert_eq!(
+        (held.0.as_deref(), held.1),
+        (Some("bor-a_1"), taken),
+        "the holder and its epoch kept"
+    );
+    assert_eq!(
+        changes_after(&mut client, before),
+        vec![],
+        "a seed over a held seat writes no change row of it"
+    );
+    let (_, after) = take(
+        &mut client,
+        "bor",
+        0,
+        1,
+        (Some("bor-a_1"), taken),
+        "bor-b_2",
+    )
+    .unwrap();
     assert!(
         after > 100,
         "a re-run seed moves the sequence again: {after}"
@@ -1253,7 +1275,8 @@ fn a_members_take_answers_the_records_token_and_a_take_again_is_its_holders_only
         "the writer's database is on a new timeline",
         won.epoch,
     )
-    .expect("its own seat, taken again");
+    .expect("its own seat, taken again")
+    .token;
     assert!(again > won, "{again:?} after {won:?}");
     assert_eq!(
         now(&mut client(&url), &bor(0)).unwrap().holder.as_deref(),
@@ -1353,7 +1376,9 @@ fn a_captured_takeover_raises_to_the_records_token_and_mints_none() {
             .get(0)
     };
     assert_eq!(recorded(&url), 1);
-    let refused = standby
+    // Another process's store holds nothing of it: the database compares.
+    let another = PostgresStore::connect(&url, 1).unwrap();
+    let refused = another
         .take_over(&by(30))
         .expect_err("a head above the token");
     assert!(
@@ -1361,6 +1386,7 @@ fn a_captured_takeover_raises_to_the_records_token_and_mints_none() {
         "{refused}"
     );
     assert_eq!(head_epochs(&url), vec![40, 40], "nothing written");
+    assert_eq!(another.take_over(&by(40)).unwrap(), 40);
     assert_eq!(standby.take_over(&by(40)).unwrap(), 40);
     assert_eq!(recorded(&url), 1, "equal: raised already, recorded once");
 }
@@ -1417,16 +1443,8 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
     use meridian_changes::token::Token;
     let (url, store) = store_at("own_retake");
     let epoch = store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
-    let moved = |identity: &str| {
-        client(&url)
-            .execute(
-                "UPDATE config_change_head SET database_identity = $1 WHERE partition = 'control'",
-                &[&identity],
-            )
-            .unwrap();
-    };
-    moved("another/00000001");
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+    store.known_by("another/00000001");
     retake_through(
         "conductor",
         std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
@@ -1460,7 +1478,8 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
             Ok(Token {
                 generation: 1,
                 epoch: 77,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(77));

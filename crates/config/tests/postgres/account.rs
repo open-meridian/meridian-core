@@ -469,7 +469,7 @@ fn an_accounts_move_is_refused_by_name_for_each_row_or_seat_not_as_read() {
     let (generation, epoch) = zero.seat.stored().unwrap();
     let switched = record.query_one(
         "SELECT generation, epoch
-           FROM ownership_move_switch('bor', 'P0', 0, 0, 4, 1, 1, 'AccountMoved', 'bor-0', $1, $2)",
+           FROM ownership_move_switch('bor', 'P0', 0, 0, 4, 1, 1, 'AccountMoved', 'bor-0', $1, $2, 7)",
         &[&generation, &epoch],
     );
     let words = switched

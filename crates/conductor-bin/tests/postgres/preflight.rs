@@ -33,7 +33,7 @@ fn migrated(tag: &str) -> Scratch {
         .as_nanos();
     // A database of its own (B12): the test database's other schemas hold
     // other tests' books and lakes, which the preflight blocks on.
-    let schema = format!("preflight_{tag}_{nanos}_{seq}");
+    let schema = format!("preflight_{tag}_{nanos}_{}_{seq}", std::process::id());
     let url = Scratch::database(&base_url(), &schema);
     meridian_config::PostgresStore::connect(&url, 1)
         .unwrap()

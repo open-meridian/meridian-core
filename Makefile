@@ -16,7 +16,7 @@ COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
 .PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
-        gate-mark-tests gate-mark-stores ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
+        gate-mark-tests gate-mark-stores-1 gate-mark-stores-2 ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
         build test test-store test-database store-suites check-store-leftovers check-image-version chart-check check-crate-boundaries check-one-clock check-test-targets check-local-storage \
@@ -120,8 +120,8 @@ help:
 GATE := $(PY) tools/gate.py
 #                    stage=GB: the most each stage may hold above where the gate started
 #                    (after the compile: above where the compile left the disk)
-GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores=13 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
-GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores=15 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
+GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores-1=13 stores-2=13 sim-1=4 sim-2=4 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
+GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores-1=15 stores-2=15 sim-1=7 sim-2=7 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
 # CI's compile budget is 12.5 (the product owner, 2026-11-10): contract 30
 # adds about 0.1 GB to a compile measured at 12.1 on ubuntu-24.04, past the
 # 12.0 it had.
@@ -152,7 +152,7 @@ endif
 # are pushed, each pulling what it runs (.github/workflows/ci.yaml); the
 # harness stage's suites are the e2e-harness jobs. ci-mirror-check holds
 # that to this list: every stage in exactly one CI job.
-ci-local: gate-start stage-checks stage-images stage-compile stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
+ci-local: gate-start stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
 	@$(GATE) finish
 	@echo
 	@echo "ci-local: GREEN"
@@ -166,7 +166,7 @@ ci-stage: gate-start $(addprefix stage-,$(STAGE))
 # and build none again, a submake included (IMAGES, above). Only within
 # ci-local: a stage run alone, or by CI, says where its images come from.
 ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
-stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
+stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
 stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
@@ -181,14 +181,29 @@ stage-images:     gate-begin-images
 	@$(GATE) end images
 stage-compile:    gate-begin-compile test-images build
 	@$(GATE) end compile
-# The stores' Postgres suites (test-store), a stage of their own beside the
-# tests stage and before it, so the test binaries' image it runs is still
-# there: the tests stage drops that image as it ends. Its budget is the tests
-# stage's, which held test-store before: the most a stage may hold does not
-# grow.
-stage-stores:     gate-begin-stores gate-mark-stores test-store
-	@$(GATE) release stores
-	@$(GATE) end stores
+# The ownership model's heavy searches (test-sim-ownership), from the tests
+# image, in two stages, SIM_LEG_1's and SIM_LEG_2's: CI's sim-1 and sim-2
+# legs, side by side, each on a runner of its own. By a submake each, since
+# one make runs a target once.
+stage-sim-1:      gate-begin-sim-1
+	@$(MAKE) --no-print-directory test-sim-ownership SIM_LEG=1
+	@$(GATE) end sim-1
+stage-sim-2:      gate-begin-sim-2
+	@$(MAKE) --no-print-directory test-sim-ownership SIM_LEG=2
+	@$(GATE) end sim-2
+# The stores' Postgres suites (test-store), beside the tests stage and before
+# it, so the test binaries' image they run is still there: the tests stage
+# drops that image as it ends. Two stages, STORE_LEG_1's and STORE_LEG_2's, as
+# the searches above. The budget of each is the tests stage's, which held
+# test-store before: the most a stage may hold does not grow.
+stage-stores-1:   gate-begin-stores-1 gate-mark-stores-1
+	@$(MAKE) --no-print-directory test-store STORE_LEG=1
+	@$(GATE) release stores-1
+	@$(GATE) end stores-1
+stage-stores-2:   gate-begin-stores-2 gate-mark-stores-2
+	@$(MAKE) --no-print-directory test-store STORE_LEG=2
+	@$(GATE) release stores-2
+	@$(GATE) end stores-2
 stage-tests:      gate-begin-tests gate-mark-tests test test-broker test-jetstream test-directory
 	@$(GATE) release tests
 	@$(GATE) end tests --drop $(GATE_DROP_tests)
@@ -297,6 +312,7 @@ PRE_PUSH_MAP := \
 	crates/analytics-engine/reference_cases/*=contract \
 	deploy/chart/*=chart \
 	tools/check_kubernetes_rights.py=chart \
+	tools/chart_no_surge.py=chart \
 	Dockerfile=image \
 	tools/notices/*=image \
 	tools/notices-check.sh=image \
@@ -350,6 +366,8 @@ pre-push-run: gate-start $(addprefix pre-push-,$(PRE_PUSH_STAGES))
 pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage claims-check e2e-harness-check advisories
 	@$(GATE) end checks
 pre-push-rust:     gate-begin-rust fast-rust
+	@case '$(PRE_PUSH_TESTS)' in *'package(meridian-sim)'*) \
+		$(MAKE) --no-print-directory test-sim-ownership SIM_FROM=fast ;; esac
 	@$(GATE) end rust
 pre-push-store:    gate-begin-store gate-mark-store store-suites
 	@$(GATE) release store
@@ -434,8 +452,8 @@ gate-begin-%:
 # cargo caches the gate keeps, not from the whole set.
 gate-mark-tests:
 	@$(GATE) mark tests postgres nats jetstream-a jetstream-b jetstream-c ldap ldap-tls
-gate-mark-stores:
-	@$(GATE) mark stores postgres
+gate-mark-stores-1 gate-mark-stores-2: gate-mark-%:
+	@$(GATE) mark $* postgres
 gate-mark-store:
 	@$(GATE) mark store postgres
 
@@ -762,6 +780,75 @@ test: tests-image
 		rm -f $$log; exit 1; \
 	fi
 
+# The ownership model's heavy searches (crates/sim/src/ownership/tests.rs,
+# each `#[ignore]` naming this target; decisions log 2026-12-19, "RULING (A):
+# the ownership model's heavy PR searches get their own named target"): at
+# their PR budgets each takes every thread it is given, so they run here, one
+# at a time, under nextest's sim-ownership profile (.config/nextest.toml),
+# within that profile's limit a test. The sim-1 and sim-2 stages run them
+# from the tests image, a leg each; the fast gate's rust stage, where a
+# change reaches meridian-sim, every one from its own build (SIM_FROM=fast:
+# Dockerfile.rust's sim-tests). Each search's states, depth and time are in
+# the log.
+#
+# `make test-sim-ownership` runs every search; SIM_LEG=1 or SIM_LEG=2, that
+# leg's alone. Each search is in exactly one leg (ci-tier-check fails on one
+# in neither or in both), and a leg that ran another number of tests than it
+# names fails. One after another they took up to 26.1 minutes of the CI job's
+# 28, and more than 28 once (run 51527790962). The legs are balanced by each
+# search's time in the build VM on 2026-12-23, CI's log giving only their
+# sum: 567 s and 566 s of 1133 (and 407 and 423 of 2026-12-19's 830). A
+# search added joins the shorter leg.
+SIM_LEG_1 := \
+	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red \
+	ownership::tests::record_control \
+	ownership::tests::record_control_one_group \
+	ownership::tests::record_control_twice \
+	ownership::tests::record_control_twice_one_group \
+	ownership::tests::record_lost_move_one_db \
+	ownership::tests::record_restore \
+	ownership::tests::record_restore_twice \
+	ownership::tests::record_restore_twice_one_group
+SIM_LEG_2 := \
+	ownership::tests::record_lost_move \
+	ownership::tests::review2::record_control_twice_shared \
+	ownership::tests::review2::record_lost_move_one_db_shared \
+	ownership::tests::review2::record_lost_move_shared \
+	ownership::tests::review2::record_restore_shared \
+	ownership::tests::review2::the_fence_finds_the_other_head_let_go_and_open \
+	ownership::tests::review2::the_undo_side_fence_alone_is_red
+SIM_LEG ?=
+SIM_LEG_SEARCHES = $(SIM_LEG_$(SIM_LEG))
+SIM_LOG = .test-sim-ownership$(SIM_LEG:%=-%).log
+SIM_FROM ?= tests
+SIM_TESTS_IMAGE := meridian-core-sim-tests:local
+# Under --exact, `ownership::` is no test's whole name and selects none.
+test-sim-ownership: $(if $(filter fast,$(SIM_FROM)),sim-tests-image,tests-image)
+	@[ -z "$(SIM_LEG)" ] || [ $(words $(SIM_LEG_SEARCHES)) -gt 0 ] \
+		|| { echo "test-sim-ownership FAILED: SIM_LEG=$(SIM_LEG) is no leg; they are 1 and 2, and none runs every search" >&2; exit 1; }
+	@mkdir -p .junit
+	@began=$$(date +%s); \
+	if docker run --rm -e NEXTEST_PROFILE=sim-ownership -e MERIDIAN_JUNIT_DIR=/junit -e MERIDIAN_JUNIT_RUN=$(SIM_LEG) -v "$(CURDIR)/.junit:/junit" \
+	    $(if $(filter fast,$(SIM_FROM)),$(SIM_TESTS_IMAGE),$(TESTS_IMAGE)) \
+	    run-tests -p meridian-sim --lib -- --ignored ownership:: $(if $(SIM_LEG),--exact $(SIM_LEG_SEARCHES)) >$(SIM_LOG) 2>&1; then \
+		echo "test-sim-ownership OK: the ownership model's heavy searches$(SIM_LEG:%=, leg %,) pass, each alone, in $$(( $$(date +%s) - began ))s"; \
+	else \
+		echo "test-sim-ownership FAILED after $$(( $$(date +%s) - began ))s; what failed, and the whole of it in $(SIM_LOG):" >&2; \
+		grep -E -A12 -e ' (FAIL|TIMEOUT) \[' -e 'panicked at' -e 'run-tests:' -e 'error:' $(SIM_LOG) \
+			| cut -c1-400 | head -200 >&2; \
+		echo "-- the last 30 lines:" >&2; tail -n 30 $(SIM_LOG) | cut -c1-400 >&2; exit 1; \
+	fi
+	@[ -z "$(SIM_LEG)" ] || grep -qE "Summary .* $(words $(SIM_LEG_SEARCHES)) tests? run: $(words $(SIM_LEG_SEARCHES)) passed" $(SIM_LOG) \
+		|| { echo "test-sim-ownership FAILED: leg $(SIM_LEG) names $(words $(SIM_LEG_SEARCHES)) searches, and the run was:" >&2; grep Summary $(SIM_LOG) >&2; exit 1; }
+
+# meridian-sim's lib test binary from the fast gate's build (Dockerfile.rust's
+# sim-tests), for test-sim-ownership in the rust stage.
+sim-tests-image:
+	@$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target sim-tests --progress=plain -t $(SIM_TESTS_IMAGE) . >.sim-tests-image.log 2>&1 \
+		|| { echo "sim-tests-image FAILED: meridian-sim's tests did not compile. What cargo said, and the whole of it in .sim-tests-image.log:" >&2; \
+		     grep -E -A12 -e 'error(\[E[0-9]+\])?:' .sim-tests-image.log | cut -c1-400 | head -160 >&2; \
+		     echo "-- the last 30 lines:" >&2; tail -n 30 .sim-tests-image.log | cut -c1-400 >&2; exit 1; }
+
 # The store's tests need a database. A build stage has none, and a lightweight
 # in-process substitute is exactly what must not exist: a store that behaves
 # differently in development is a store nobody has tested.
@@ -784,20 +871,35 @@ test: tests-image
 # fast gate's store stage runs too (decisions log 2026-12-08): one after
 # another, on the one test database, under the default test groups, every
 # test; here every suite, from the tests image.
+#
+# `make test-store` runs every suite; STORE_LEG=1 or STORE_LEG=2, that leg's
+# alone, which CI runs side by side. Each suite is in exactly one leg
+# (ci-tier-check fails on one in neither or in both). One after another they
+# took up to 23.7 minutes of the CI job's 30 (run 51584223733), and more than
+# 30 once a hundred tests each had joined the book's and the lake's (run
+# 51691676917). A suite added joins the shorter leg.
+STORE_LEG_1 := meridian-instrument meridian-street meridian-bor
+STORE_LEG_2 := meridian-lake meridian-config meridian-dashboard-bin meridian-member meridian-conductor-bin
+STORE_LEG ?=
+STORE_LEG_SUITES = $(STORE_LEG_$(STORE_LEG))
+STORE_LOG = .test-store$(STORE_LEG:%=-%).log
 test-store: network tests-image test-database
+	@[ -z "$(STORE_LEG)" ] || [ $(words $(STORE_LEG_SUITES)) -gt 0 ] \
+		|| { echo "test-store FAILED: STORE_LEG=$(STORE_LEG) is no leg; they are 1 and 2, and none runs every suite" >&2; exit 1; }
 	@mkdir -p .junit
 	@status=0; \
-	$(COMPOSE_TEST) run --rm -T tests store-suites >.test-store.log 2>&1 || status=$$?; \
-	grep -h '^store-suites: ' .test-store.log || true; \
+	$(COMPOSE_TEST) run --rm -T tests store-suites $(STORE_LEG_SUITES) >$(STORE_LOG) 2>&1 || status=$$?; \
+	grep -h '^store-suites: ' $(STORE_LOG) || true; \
 	if [ $$status != 0 ]; then \
-		echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
-		tail -40 .test-store.log >&2; \
+		echo "test-store FAILED. The last 40 lines, and the whole of it in $(STORE_LOG):" >&2; \
+		tail -40 $(STORE_LOG) >&2; \
 	fi; \
 	$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before || status=1; \
 	$(COMPOSE_TEST) down >/dev/null 2>&1 \
 		|| { echo "test-store FAILED: its test database could not be taken down after the run" >&2; status=1; }; \
 	exit $$status
-	@echo "test-store OK: the five stores and the dashboard's tables pass against Postgres, the migration grants the serving role what it made, a component started before its database or its migration waits for it, the upgrade preflight reads every store as ready and a newer one as blocked, a failed test's schemas and databases are dropped as it unwinds, and the tests left no schema or database behind"
+	@[ -z "$(STORE_LEG)" ] || echo "test-store OK, leg $(STORE_LEG): $(STORE_LEG_SUITES) pass against Postgres, and the tests left no schema or database behind"
+	@[ -n "$(STORE_LEG)" ] || echo "test-store OK: the five stores and the dashboard's tables pass against Postgres, the migration grants the serving role what it made, a component started before its database or its migration waits for it, the upgrade preflight reads every store as ready and a newer one as blocked, a failed test's schemas and databases are dropped as it unwinds, and the tests left no schema or database behind"
 
 # A fresh test database, and what it held before the run in
 # .test-store-before: test-store's, and the fast gate's store stage's.
@@ -2195,6 +2297,11 @@ test-jetstream: network runtime-image tests-image
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
 	@grep -q 'a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-owed-open tests \
+		run-tests -p meridian-lake --test postgres -- --ignored --exact moves::closes::age_bound::a_lower_age_bound_drops_no_write_an_open_still_owed_takes_again \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_lower_age_bound_drops_no_write_an_open_still_owed_takes_again' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_lower_age_bound_drops_no_write_an_open_still_owed_takes_again did not run (.test-jetstream.log)" >&2; exit 1; }
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-byte-bound-ages tests \
 		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out \
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
@@ -3742,6 +3849,37 @@ chart-check:
 	@$(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check 2>/dev/null \
 		| awk '/^---/{d=0;c=0;next} /^kind: Deployment$$/{d=1} d&&$$0=="  name: check-meridian-runtime-bor"{c=1} c&&/^      maxSurge: 0$$/{f=1} END{exit !f}' \
 		|| { echo "chart-check FAILED: the book's Deployment surges, so two of it would write one partition's journal" >&2; exit 1; }
+	@# A seat holder with no Lease never surges (tools/chart_no_surge.py). A
+	@# writer holding no Lease takes its seat at every start, and one that sees
+	@# a later take exits: where its Deployment surged, an upgrade's new pod
+	@# took the seat, the old pod restarted and took it back, and the new pod
+	@# restarted in turn (CI run 51298530781: the instrument and street stores,
+	@# once each). So each of the five seat holders' writers,
+	@# each writer group's copy too, told no Lease is Recreate or maxSurge 0:
+	@# on both sets of values this target starts from, in each profile, with
+	@# each value that shapes a member's Deployment (a standby, writer groups,
+	@# readers, the key's source) and on the restricted check's renders. Red
+	@# with a surge planted in the defaults' render.
+	@$(PY) tools/chart_no_surge.py --self-test >/dev/null || { $(PY) tools/chart_no_surge.py --self-test; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	secret="--set key.existingSecret=k --set key.generate=false"; \
+	render() { made="$$($(HELM_TEMPLATE) check deploy/chart "$$@" 2>&1)" \
+		|| { echo "chart-check FAILED: the no-surge check's render ($$*) did not render: $$made" >&2; return 1; }; \
+		printf '%s\n---\n# chart-check: a render ends\n' "$$made"; }; \
+	plain="$$(render $$base)" || exit 1; \
+	all="$$(echo "$$plain" && render $(CHART_VALUES) && render $$base $$secret --set resilience.profile=ha \
+			--set lake.readers=1 --set bor.readers=1 --set instrument.readers=1 --set bor.writerGroups=2 --set lake.writerGroups=2 \
+		&& render $$base --set bor.writerGroups=2 --set lake.writerGroups=2 --set lake.readers=1 --set bor.readers=1 --set instrument.readers=1 \
+		&& render $$base $$secret --set street.standby=1 --set conductor.standby=1 \
+		&& render $$base $$secret --set bor.standby=1 --set lake.standby=1 --set instrument.standby=1 \
+		&& render $$base --set sidecars[0].instanceId=edge-1 --set sidecars[0].roles={custody} --set sidecars[0].plugin.image=x/edge:1 \
+		&& render $$base --set sidecars[0].instanceId=feed-1 --set sidecars[0].roles={data} --set sidecars[0].plugin.image=example/plugin:1 \
+			--set sidecars[0].shards=2 --set sidecars[0].standby=true --set pluginStorage.enabled=false \
+		&& render $$base --set backup.recipient=age1check --set backup.path=/b --set backup.walArchive.enabled=true \
+		&& render $$base --set backup.recipient=age1check --set backup.existingClaim=c --set backup.walArchive.enabled=true)" || exit 1; \
+	echo "$$all" | $(PY) tools/chart_no_surge.py --group-copy || { echo "chart-check FAILED: a seat holder with no Lease surges" >&2; exit 1; }; \
+	echo "$$plain" | sed 's/^      maxSurge: 0$$/      maxSurge: 1/' | $(PY) tools/chart_no_surge.py 2>/dev/null \
+		&& { echo "chart-check FAILED: the no-surge check passed the defaults' render with a surge planted, so it proves nothing" >&2; exit 1; }; true
 	@# The Ingress (spec/live-plugin-development, ruling 1): none unless asked
 	@# for; asked for, two names to the dashboard's one port, the plugins' a
 	@# wildcard below the host; TLS for both; the address offered to the

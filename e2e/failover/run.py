@@ -160,6 +160,7 @@ FIGURES = os.environ.get("E2E_FAILOVER_FIGURES", ".e2e-failover-figures.jsonl")
 # so the run and CI's claims-check judge a line by one rule.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import claims as claims_tool  # noqa: E402
+import second_database  # noqa: E402
 import shard_accounts  # noqa: E402
 import chart_restricted  # noqa: E402
 # Whether a release's workloads rolled out, judged as the CLI judges it: the
@@ -2346,17 +2347,26 @@ def driver_acked():
 
 
 # What the stores hold of the driver, by kind: the store, and its read --
-# each key, and whether this database is its partition's or range's home:
-# 'left' where its head here is one a move let go (LET_GO), so the
-# key is a copy the move left behind, never read (the review's M1: a lake
-# move keeps the source's rows).
+# each key, and whether this database is its home: 'left' where the key is
+# a copy a move left behind, never read (the review's M1: a lake move keeps
+# the source's rows).
+#
+# The book's (kept_book.sql, which says why): by where the key's account is
+# placed in that database, never by the partition its row was written
+# under, which a move between databases copies as it was (PR 257, run
+# 51527790962). The lake's: by its row's range, whose head here a move let
+# go (LET_GO).
+def kept_book_sql(table, key):
+    """kept_book.sql's read of `table`, each row named by `key`: one
+    statement on one line."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kept_book.sql"), encoding="utf-8") as held:
+        said = " ".join(line.strip() for line in held if not line.startswith("--"))
+    return " ".join(said.split()).replace("{table}", table).replace("{key}", key)
+
+
 KEPT_SQL = {
-    "order": ("book", "select o.order_id || '|' || case when exists (select 1 from book_partition_head h "
-                      "where h.partition = o.partition and h.state = 'let-go') then 'left' else 'home' end "
-                      "from book_order o where o.account_id like 'ACC-DRIVE-%'"),
-    "placement": ("book", "select p.placement_id || '|' || case when exists (select 1 from book_partition_head h "
-                          "where h.partition = p.partition and h.state = 'let-go') then 'left' else 'home' end "
-                          "from book_placement p where p.account_id like 'ACC-DRIVE-%'"),
+    "order": ("book", kept_book_sql("book_order", "order_id")),
+    "placement": ("book", kept_book_sql("book_placement", "placement_id")),
     # A row's range: its `partition`, or its dataset's whole range where
     # it names none (kept before 3d).
     "price": ("lake", "select r.row_key || '|' || case when exists (select 1 from lake_partition p "
@@ -2413,6 +2423,29 @@ def where_kept(ids, each):
     return {(kind, i): tuple(d for d, held in enumerate(each[kind]) if i in held) for kind, i in ids}
 
 
+# How many times a loss is read again before it fails a run, and how long
+# between two reads.
+LOSS_READ_AGAIN = 3
+LOSS_READ_EVERY_S = 2
+
+
+def kept_read_again(ids, each, pod=None):
+    """`each` (driver_kept_each), read again while one of `ids` ((kind, id)
+    pairs) is at home in none of its store's databases: a loss is read
+    again before it fails the run. Each database is read on its own, so an
+    account between its close in one and its open in another, or opened
+    between the two reads, is at home in neither for that read (the review
+    of PR 257's hand-on). A key found at home in a later read is counted
+    where that read found it; what an earlier read found stays."""
+    for _ in range(LOSS_READ_AGAIN):
+        if all(where_kept(ids, each).values()):
+            break
+        time.sleep(LOSS_READ_EVERY_S)
+        again = driver_kept_each(pod)
+        each = {kind: [held | more for held, more in zip(each[kind], again[kind])] for kind in each}
+    return each
+
+
 def kept_by_database(acked, each):
     """Per store, how many of the acknowledged writes each of its databases
     holds, and how many none holds: counts only."""
@@ -2443,7 +2476,7 @@ def moved_and_kept(s, what, sampled):
     left behind in a database it left counts for nothing (the review's M2)
     -- and some are in database 1: the run shows writes moving, none
     vanishing (CI 43788516279 read the first database alone)."""
-    now = where_kept(set(sampled), driver_kept_each())
+    now = where_kept(set(sampled), kept_read_again({key for key, was in sampled.items() if was}, driver_kept_each()))
     for store, kinds in KEPT_KINDS.items():
         mine = [key for key in sampled if key[0] in kinds]
         shifts = {}
@@ -2474,9 +2507,12 @@ def store_rpo(since_ms=0, pod=None, each=None):
     for in the book's and the lake's own rows, in every database of each
     (read after what was acknowledged, so nothing acknowledged after is
     counted). Says the acknowledgements since `since_ms`, what is newly
-    lost (in none of them), and how many each database holds."""
+    lost (in none of them, read again before it is counted:
+    kept_read_again), and how many each database holds."""
     acked = driver_acked()
     each = each if each is not None else driver_kept_each(pod)
+    each = kept_read_again({(kind, i) for kind in KEPT_SQL for i in acked.get(kind, {})
+                            if i not in DRIVER_LOST[kind]}, each, pod)
     kept = driver_kept(each=each)
     said = {}
     for name, kinds in (("book", ("order", "placement")), ("lake", ("price",))):
@@ -4387,18 +4423,35 @@ def made_again_since(s, began, what):
             f"({', '.join(said) or 'no lake pod said so'})")
 
 
+TAKES_BACK = " takes back "
+
+
+def least_kept(kept):
+    """The least sequence `lake_write_ahead` holds under each stream
+    identity, of the rows whose key and sequence are `kept`."""
+    least = {}
+    for line in psql("select stream, sequence from lake_write_ahead "
+                     f"where stream like '{WRITE_AHEAD_STREAM}.%'", quiet=True).splitlines():
+        key, _, sequence = line.rpartition("|")
+        identity = key.partition(TAKES_BACK)[0].split(".")[1]
+        if identity.isdigit() and kept(key, int(sequence)):
+            least[identity] = min(least.get(identity, int(sequence)), int(sequence))
+    return least
+
+
 def write_ahead_places():
     """The lake's committed places in its write-ahead streams, by stream
     identity (item 191: kept under `LAKE_WRITE_AHEAD.<identity>`, and
     `.group-<g>` past group 0): each identity's slowest group's sequence."""
-    places = {}
-    for line in psql("select stream, sequence from lake_write_ahead "
-                     f"where stream like '{WRITE_AHEAD_STREAM}.%'", quiet=True).splitlines():
-        key, _, sequence = line.partition("|")
-        identity = key.split(".")[1]
-        if identity.isdigit():
-            places[identity] = min(places.get(identity, int(sequence)), int(sequence))
-    return places
+    return least_kept(lambda key, sequence: TAKES_BACK not in key)
+
+
+def write_ahead_points():
+    """The take-back points kept beside those places, by stream identity:
+    `<a group's key> takes back <range>`, where a move between databases
+    takes its target back to at an open it still owes. The least of each
+    identity's; -1 takes nothing back, and is none."""
+    return least_kept(lambda key, sequence: TAKES_BACK in key and sequence >= 0)
 
 
 # The generation floor a raise wrote, held over every upgrade the move makes
@@ -4560,11 +4613,14 @@ def reconfigure(s):
                 # retry already sent again, is in it too (the review of item
                 # 191's finding 10).
                 places = write_ahead_places()
-                place = places[max(places, key=int)] if places else 0
-                past = max(0, max(reached) - place)
+                newest = max(places, key=int) if places else None
+                place = places.get(newest, 0)
+                # A range's open still owed takes again from its point.
+                point = write_ahead_points().get(newest)
+                past = max(0, max(reached) - (place if point is None else min(place, point)))
                 figure("reconfigure: writes the write-ahead stream held past the lake's slowest group's "
                        "place leaving ha (at most this many stranded)",
-                       stranded_at_most=past, reached=max(reached), place=place)
+                       stranded_at_most=past, reached=max(reached), place=place, takes_back_to=point)
                 extra["stranded_at_most"] = past
                 identities_before = set(places)
                 left_ha_ns = time.time_ns()
@@ -5594,7 +5650,7 @@ def moved_between():
         store, _, item = what.removeprefix("assignment:").partition("/")
         here = re.match(r"\d+/(\d+)@", became)
         homes[store, item] = int(here[1]) if here else None
-        left, to = re.match(r"\d+/(\d+)@", was), re.fullmatch(r"\d+/(\d+)@(\d+)", became)
+        left, to = re.match(r"\d+/(\d+)@", was), re.fullmatch(r"\d+/(\d+)@(\d+)(?: closed at \d+)?", became)
         if cause != "PartitionMoved" or not left or not to or left[1] == to[1]:
             continue
         again = any(left[1] in re.findall(r"(?:^| to )\d+/(\d+)", said) for later in rows[at + 1:] if later[0] == what
@@ -5721,7 +5777,8 @@ def properties(s, after):
     for said in gone:
         print(f"      properties after {after}: not judged: the moves' closes: {said}", flush=True)
     closes = {**let_go_closes(moved, {RECORD_STORE.get(store, store): pods for store, pods in several.items()}), **closes}
-    broken += [f"{'book' if store == 'bor' else store}: {said}" for store, said in opened_below(closes, opens)]
+    broken += [f"{'book' if store == 'bor' else store}: {said}" for store, said in
+               (*closes_differ(MOVES_SAID), *opened_below(closes, opens))]
     moves = {(store, item, token) for token, items in given.items() for store, item in items}
     if moves and not moves & set(closes):
         # Not one close known: said of each below, and a fault where a mover
@@ -5757,15 +5814,20 @@ def properties(s, after):
                   f"this run corrupted that table on purpose (bit-rot); held to their stamps' order, as the book's are",
                   flush=True)
     seats = seat_changes(feed)
+    # The record's clock at each take, read after the takeovers and the
+    # feed: it holds every take they hold (`seat_takes_at`).
+    taken_at = {} if feed is None else seat_takes_at()
     for store, its in took.items():
         broken += [f"{store}: {said}" for said in
-                   takeover_faults(its, None if seats is None else seats.get(RECORD_STORE.get(store, store), []))]
+                   takeover_faults(its, None if seats is None else seats.get(RECORD_STORE.get(store, store), []),
+                                   taken_at=taken_at.get(RECORD_STORE.get(store, store), {}))]
     broken += [f"the ownership record: {said}" for said in mint_faults(feed)]
+    broken += [f"the ownership record: {said}" for said in ([] if feed is None else seed_faults())]
     if broken:
         properties_broken(after)
     s.check(not broken, f"properties after {after}: each change log whole and in epoch order, "
             f"each token one recorded takeover, each takeover a seat taken in the ownership record, "
-            f"each seat taken above every epoch a seat held before it"
+            f"no held seat raised by a seed, each seat taken above every epoch a seat held before it"
             f"{': ' + '; '.join(broken[:12]) if broken else ''}")
 
 
@@ -5792,7 +5854,7 @@ def items_moved():
     given = {}
     for row in filter(None, said.splitlines()):
         what, became = row.rsplit("|", 1)
-        opened = re.fullmatch(r"\d+/\d+@(\d+)", became)
+        opened = re.fullmatch(r"\d+/\d+@(\d+)(?: closed at \d+)?", became)
         if opened:
             store, _, item = what.removeprefix("assignment:").partition("/")
             given.setdefault(int(opened[1]), []).append((store, item))
@@ -5824,9 +5886,10 @@ def closes_said():
     run (MOVES_SAID): no row keeps a
     close once the item is open again. The mover's line alone is the close:
     a target that lost the source's last says a lower one, and would be
-    judged by it (the review of 2026-12-22, B). The least said at a token is
-    its move's: a later move that was undone lets the item go again, further
-    on, and leaves its token.
+    judged by it (the review of 2026-12-22, B). The least open said at a
+    token is its move's: a later move that was undone opens the item again,
+    further on, at that token. A token has one close: another said at it is
+    a fault (`closes_differ`).
 
     `unread` names each pod that runs, ready and not going, whose log was
     not answered, nor when asked again for as long as a call for one may
@@ -5849,7 +5912,7 @@ def closes_said():
                 for previous in ((), ("--previous",)) if container.get("restartCount") else ((),):
                     said = kubectl("logs", name, "-c", container["name"], "--tail=-1", *previous,
                                    check=False, quiet=True)
-                    closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID["closes"], MOVES_SAID["opens"])
+                    closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID)
                     if said.returncode == 0 and not said.stdout.strip() and not previous:
                         gone.append(f"{name}'s log: read, and empty")
                     if said.returncode != 0:
@@ -5871,7 +5934,7 @@ def closes_said():
                 continue
             said = kubectl("logs", name, "-c", container, "--tail=-1", check=False, quiet=True)
             if said.returncode == 0:
-                closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID["closes"], MOVES_SAID["opens"])
+                closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID)
                 missed.remove(each)
         return not missed
     if missed:
@@ -5890,7 +5953,7 @@ def movers_running(moves):
     below the token the switch minted; its container began before the
     switch, by the record's `at`."""
     at = {}
-    for row in psql("select substring(became from '@([0-9]+)$') || '|' || extract(epoch from at) || '|' || substr(what, 12) "
+    for row in psql("select substring(became from '@([0-9]+)') || '|' || extract(epoch from at) || '|' || substr(what, 12) "
                     "from ownership_change where cause = 'PartitionMoved' and what like 'assignment:%'").splitlines():
         token, when, what = row.split("|", 2)
         store, _, item = what.partition("/")
@@ -5915,14 +5978,27 @@ def movers_running(moves):
     return running, unnamed
 
 
-def closes_in(store, said, closes, opens):
+def closes_in(store, said, kept):
     """What `said`, a log of `store`'s member, says of its moves, added to
-    `closes` and `opens` (`closes_said`)."""
+    `kept`: its `closes` and `opens` (`closes_said`), the least at each
+    token, and every close said, `each` (`closes_differ`)."""
+    closes, opens, each = kept["closes"], kept["opens"], kept.setdefault("each", {})
     for line in re.sub(r"\x1b\[[0-9;]*m", "", said).splitlines():
         of = opens if OPENED_WORDS in line else closes if any(words in line for words in CLOSED_WORDS) else None
         for item, sequence, epoch in CLOSE_SAID.findall(line) if of is not None else ():
             key = (store, item, int(epoch))
+            if of is closes:
+                each.setdefault(key, set()).add(int(sequence))
             of[key] = min(of.get(key, int(sequence)), int(sequence))
+
+
+def closes_differ(kept):
+    """Each move whose movers said more than one close at its token, `(store,
+    what)`: a switch gives one token at one close (M2 4.2 step 4), so the
+    source committed past the one it was switched at, or its end was lost."""
+    return [(store, f"{item}'s move at epoch {epoch} closed at {' and at '.join(map(str, sorted(said)))}, as its movers "
+                    f"said it: a token has one close")
+            for (store, item, epoch), said in sorted(kept.get("each", {}).items()) if len(said) > 1]
 
 
 def opened_below(closes, opens):
@@ -6109,6 +6185,67 @@ def takeovers_then_seats():
     return took, seat_feed()
 
 
+# The record's generation when it made the change `c` of its feed
+# (`seat_feed` says how it is read).
+SEAT_GENERATION = ("coalesce("
+                   "(select g.became from ownership_change g where g.what = 'generation' and g.sequence < c.sequence "
+                   "order by g.sequence desc limit 1), "
+                   "(select g.was from ownership_change g where g.what = 'generation' order by g.sequence limit 1), "
+                   "(select generation::text from ownership_generation))")
+
+
+def seat_takes_at_sql():
+    """The read `seat_takes_at` makes: one line, each take as
+    `store/group|generation|epoch|at_us`, the record's own clock at the
+    change in whole microseconds, as Postgres keeps it."""
+    return ("select coalesce(string_agg(substr(c.what, 6) || '|' || " + SEAT_GENERATION + " || '|' || "
+            "substring(c.became from '@([0-9]+)$') || '|' || (extract(epoch from c.at) * 1000000)::bigint, "
+            "';' order by c.sequence), '') from ownership_change c where c.what like 'seat:%' and c.cause <> 'seed'")
+
+
+def seeds_over_held_seats_sql():
+    """The read `seed_faults` makes: one line, each seat a migrate's seed
+    raised under a holder as `store/group was to became`, in the record's
+    order. A seed's own rows only, as this release writes them (0042 marks
+    every row its seed writes backfilled; a published release's did not)."""
+    return ("select coalesce(string_agg(substr(c.what, 6) || ' ' || c.was || ' to ' || c.became, "
+            "'; ' order by c.sequence), '') from ownership_change c where c.what like 'seat:%' "
+            "and c.cause = 'seed' and c.backfilled and c.was not like 'none@%'")
+
+
+def seed_faults():
+    """Each seat a migrate's seed raised while it named a holder, nothing
+    where none did; asked only of a database that holds a record. A held
+    seat keeps the epoch its holder's take minted (ownership-is-one-record
+    3.2; decisions log 2026-12-22): every upgrade runs a migrate beside
+    the members, and a seat raised under its holder is one its holder no
+    longer finds its own.
+
+    PR CI 51223450425, ha part 2, rebalance: an upgrade's seed raised the
+    lake's group 1 seat from 14 to the 16 of a range moved into the group,
+    and the book's group 0 to 25; the lake's writer learnt no token of the
+    next range moved in, was refused as fenced and started again."""
+    return [f"a migrate's seed raised the held seat {raised}"
+            for raised in filter(None, psql(seeds_over_held_seats_sql()).split("; "))]
+
+
+def seat_takes_at():
+    """When the ownership record made each seat take, by store:
+    `{store: {(generation, epoch): at_ns}}`, the control database's own
+    clock inside the take's transaction (`ownership_change.at`, written
+    `clock_timestamp()` beside the compare-and-set: M2 2.2, "taken at (the
+    database's clock)"), as the last nanosecond of the microsecond it
+    keeps. A seed is no take and holds none. Read after the stores'
+    takeovers, as the feed is (`takeovers_then_seats`), so it holds the
+    take of every takeover that read found. Empty where no member took a
+    seat; asked only of a database that holds a record."""
+    at = {}
+    for row in filter(None, psql(seat_takes_at_sql()).split(";")):
+        seat, generation, epoch, at_us = row.split("|")
+        at.setdefault(seat.rpartition("/")[0], {})[int(generation), int(epoch)] = int(at_us) * 1000 + 999
+    return at
+
+
 def seat_feed():
     """Every change of a seat the ownership record holds, in the record's
     order, all stores': `(store, writer group, generation, epoch, seeded)`,
@@ -6121,12 +6258,8 @@ def seat_feed():
     if psql("select to_regclass('ownership_change') is not null") != "t":
         return None
     said = psql("select coalesce(string_agg(substr(c.what, 6) || '|' || substring(c.became from '@([0-9]+)$') || '|' || "
-                "case when c.cause = 'seed' then 'seed' else 'take' end || '|' || coalesce("
-                "(select g.became from ownership_change g where g.what = 'generation' and g.sequence < c.sequence "
-                "order by g.sequence desc limit 1), "
-                "(select g.was from ownership_change g where g.what = 'generation' order by g.sequence limit 1), "
-                "(select generation::text from ownership_generation)), ';' order by c.sequence), '') "
-                "from ownership_change c where c.what like 'seat:%'")
+                f"case when c.cause = 'seed' then 'seed' else 'take' end || '|' || {SEAT_GENERATION}, "
+                "';' order by c.sequence), '') from ownership_change c where c.what like 'seat:%'")
     feed = []
     for row in filter(None, said.split(";")):
         seat, epoch, how, generation = row.split("|")
@@ -6254,13 +6387,15 @@ def token_said(generation, epoch):
     return f"epoch {epoch}" + (f" of generation {generation}" if generation else "")
 
 
-def takeover_faults(took, seats, lone=held_no_lease):
+def takeover_faults(took, seats, lone=held_no_lease, taken_at=None):
     """What a store's takeovers break, nothing where they hold. `took` is
     each of its databases' takeovers, `(generation, epoch, at_ns, member)`
     and, where its store logs them, `recorded` (`takeovers_recorded`);
     `seats` its seats' changes in the ownership record (`seat_changes`),
     None where the database holds no record; `lone(at_ns)` whether its
-    members may have held no lease then (`held_no_lease`).
+    members may have held no lease then (`held_no_lease`); `taken_at` the
+    record's own clock at each of its seats' takes, by token
+    (`seat_takes_at`), none where it was not read.
 
     The record's one sequence mints every epoch, deployment-wide, and gaps
     are allowed (ownership-is-one-record 2.3): a store's epochs are not one
@@ -6306,7 +6441,27 @@ def takeover_faults(took, seats, lone=held_no_lease):
     named here; what still holds of it is asked above, one past the
     takeover before it with no lease held, and of its commits by the change
     log's own order (`properties`). Rows with a `recorded` and rows with
-    none are not ordered against each other."""
+    none are not ordered against each other.
+
+    Two takes of one seat ordered by their stamps are held to what a stamp
+    can show. A take is stamped once, where it began, and made in the
+    record after: at once, or tries later under the same stamp (a writer
+    with no lease asks again every two seconds while the record refuses
+    for what time settles). So a take stamped after a higher one's stamp
+    is a fault where the record had made the higher take before this one
+    began, by the record's own clock at that take (`taken_at`): it began
+    under a token the record had already passed. Where the higher take was
+    made at or after this one's stamp, the two were in flight together,
+    and the order they were made in is the record's, asked above (each
+    seat's tokens rising in it). Where the record holds no time for the
+    higher take, the stamps decide, as before. Until PR CI 51223450425
+    (reconfigure, tolerant to ha) the stamps decided alone: there a member
+    with no lease stamped at its start and took the book's seat at its
+    second try, two seconds on, at 113; between the two the seat's holder
+    met its database's new timeline, stamped, and took the seat again at
+    112. The record made 112 and then 113, and the book holds no commit at
+    112: "takeover at epoch 112 of generation 7 after one at epoch 113".
+    The member's clock and the record's are one host's here (k3d)."""
     broken = []
     every = sorted({(row[0], row[1]) for rows in took.values() for row in rows})
     epochs = sorted({epoch for _, epoch in every})
@@ -6340,23 +6495,36 @@ def takeover_faults(took, seats, lone=held_no_lease):
     for d, rows in sorted(took.items()):
         logged = sorted((row for row in rows if len(row) > 4 and row[4] is not None), key=lambda row: row[4])
         stamped = [row for row in rows if len(row) < 5 or row[4] is None]
-        last = {}
+        last, before = {}, {}
         for at, row in enumerate(logged + stamped):
-            generation, epoch, member = row[0], row[1], row[3]
+            generation, epoch, began, member = row[:4]
             token = (generation, epoch)
             if at < len(logged):
                 # In the order the store recorded them: every takeover of a
                 # writer group, a sole member's raise with the first's.
                 among = ("recorded", group_of.get(token, 0))
-            else:
-                # By stamp: a seat's take by its writer group; a sole
-                # member's raise apart, with the takeovers of a database
-                # that holds no record.
-                among = ("stamped", group_of.get(token, "sole"))
-            if token < last.get(among, (0, 0)):
+                if token < last.get(among, (0, 0)):
+                    broken.append(f"database {d} records {member}'s takeover at {token_said(*token)} "
+                                  f"after one at {token_said(*last[among])}")
+                last[among] = max(token, last.get(among, (0, 0)))
+                continue
+            # By stamp: a seat's take by its writer group; a sole member's
+            # raise apart, with the takeovers of a database that holds no
+            # record. Every higher one stamped before it is asked: the
+            # greatest may have been made last and a lesser one first.
+            among = ("stamped", group_of.get(token, "sole"))
+            above = [higher for higher in before.get(among, []) if higher > token]
+            # A sole member's raise is no take: the record timed none.
+            timed = (taken_at or {}) if among[1] != "sole" else {}
+            untimed = [higher for higher in above if higher not in timed]
+            made = [higher for higher in above if higher in timed and timed[higher] < began]
+            if untimed:
                 broken.append(f"database {d} records {member}'s takeover at {token_said(*token)} "
-                              f"after one at {token_said(*last[among])}")
-            last[among] = max(token, last.get(among, (0, 0)))
+                              f"after one at {token_said(*max(untimed))}")
+            elif made:
+                broken.append(f"database {d} records {member}'s takeover at {token_said(*token)} "
+                              f"after one at {token_said(*max(made))}, which the record had made before this one began")
+            before.setdefault(among, []).append(token)
     return broken
 
 
@@ -6386,6 +6554,16 @@ def properties_broken(after):
              f"select coalesce(string_agg(coalesce(to_jsonb(t)->>'generation', '0') || '/' || epoch || ' ' || "
              f"member || ' ' || why || ' ' || at_ns, '; ' order by epoch, at_ns), 'none') "
              f"from {store}_writer_took_over t")
+    # And when the record made each seat's take, by its own clock: what a
+    # takeover's stamp is held to (`takeover_faults`). PR CI 51223450425
+    # kept the stamps and not these.
+    try:
+        takes = psql("select coalesce(string_agg(substr(c.what, 6) || ' ' || c.became || ' ' || c.cause || ' ' || "
+                     "(extract(epoch from c.at) * 1000000)::bigint || '000', '; ' order by c.sequence), 'none') "
+                     "from ownership_change c where c.what like 'seat:%'")
+    except (Exception, SystemExit) as failed:
+        takes = f"not read: {failed}"
+    print(f"      properties after {after}: the record's seat changes (seat, holder@epoch, why, at_ns): {takes}", flush=True)
     for store, table, partition, first, last, _ in CHANGE_LOGS:
         if table not in CORRUPTED:
             said(f"{store}'s commits at each epoch", store.split()[0],
@@ -7918,9 +8096,20 @@ def keep_store_logs(when):
                        f"--tail={SAID_LINES}", bound, check=False)
         parts.append(f"== pod/{pod}, {container}, its run before (started again {count} time(s))")
         parts.append((said.stdout + said.stderr).decode(errors="replace"))
+    # And what every migrate Job still there said, its seed's lines among
+    # them (a Job is kept a day: migrate-job.yaml). PR CI 51223450425: the
+    # seat an upgrade's seed raised had to be inferred, the one migrate's
+    # log that said so in no artifact.
+    jobs = kubectl("get", "pods", "-l", f"app.kubernetes.io/instance={RELEASE},job-name", "-o",
+                   "jsonpath={.items[*].metadata.name}", bound, check=False)
+    for name in sorted(pod for pod in jobs.stdout.decode(errors="replace").split() if "-migrate-" in pod):
+        said = kubectl("logs", f"pod/{name}", "--all-containers", "--prefix", "--timestamps", f"--tail={SAID_LINES}",
+                       bound, check=False)
+        parts.append(f"== pod/{name}, a migrate Job's")
+        parts.append((said.stdout + said.stderr).decode(errors="replace"))
     with open(STORE_LOGS, "a", encoding="utf-8") as kept:
         kept.write("\n".join(parts) + "\n")
-    print(f"R: {when}: the lake's and the book's members' logs, kept in {STORE_LOGS}", flush=True)
+    print(f"R: {when}: the lake's and the book's members' logs, and the migrate Jobs', kept in {STORE_LOGS}", flush=True)
 
 
 def store_logs_at_first_refusal(failure, what):
@@ -8195,7 +8384,7 @@ def started_again(member, before, began, run):
     return None
 
 
-def none_restarted(s, what, before):
+def none_restarted(s, what, before, of="rebalance", under="its moves"):
     """No container of a lake or book writer started again while a phase's
     moves ran, against its counts `before` them (`writers_restarts`): a
     move is never a fence (section 6.8), so no writer steps down on one. A
@@ -8208,24 +8397,25 @@ def none_restarted(s, what, before):
     whose run before ended after the phase began, started again in it
     too (`started_again`). The class fails, each named, and every
     member's logs, the readers' too, are kept with each one's run before
-    -- also where the runs never settled, the last read named."""
+    -- also where the runs never settled, the last read named. `of`
+    is the class it is said for, `under` what the phase put them under."""
     if before is None:
-        s.check(False, f"rebalance: {what}: the stores' writers' restarts read before its moves")
+        s.check(False, f"{of}: {what}: the stores' writers' restarts read before {under}")
         return
     (before, began), (now, settled) = before, settled_restarts()
     if not settled:
-        keep_store_logs(f"rebalance: the stores' writers' restarts did not settle, {what}")
+        keep_store_logs(f"{of}: the stores' writers' restarts did not settle, {what}")
         last = "no listing answered" if now is None else ", ".join(
             f"{member} {count}{f' ({doing})' if doing else ''}" for member, (count, doing, _) in sorted(now.items()))
-        s.check(False, f"rebalance: {what}: the stores' writers' restarts read the same for "
-                       f"{RESTARTS_SETTLED_SECONDS} s within {RESTARTS_SETTLED_WITHIN} s after its moves "
+        s.check(False, f"{of}: {what}: the stores' writers' restarts read the same for "
+                       f"{RESTARTS_SETTLED_SECONDS} s within {RESTARTS_SETTLED_WITHIN} s after {under} "
                        f"(the last read: {last}; the members' logs in {STORE_LOGS})")
         return
     again = sorted(filter(None, (started_again(member, before.get(member, 0), began, run)
                                  for member, run in now.items())))
     if again:
-        keep_store_logs(f"rebalance: a store's container started again, {what}")
-    s.check(not again, f"rebalance: {what}: no container of a store's writer started again while its moves ran "
+        keep_store_logs(f"{of}: a store's container started again, {what}")
+    s.check(not again, f"{of}: {what}: no container of a store's writer started again under {under} "
                        f"({len(again)}: {again}; its run before in {STORE_LOGS})")
 
 
@@ -8563,8 +8753,47 @@ def rebalance(s):
         moves(s, dash)
     finally:
         dash.close()
+    lake_named_as_recorded(s)
     print("R: rebalance held", flush=True)
     figure("rebalance: the class, start to end", took_s=round(time.time() - began))
+
+
+def lake_groups_differ(recorded, rows):
+    """Each open lake range whose row names another writer group than the
+    ownership record's row for it, said by name: `recorded` the record's
+    `{item: writer group}`, `rows` each open row as `(database, range, the
+    group it names)`. A split's child, which the record holds no row of, is
+    held to its dataset's row. Left out: a row that names no group yet (named
+    at group 0's next start, by the record's row) and a range the record
+    holds no row of."""
+    differ = []
+    for database, name, group in rows:
+        held = recorded.get(name, recorded.get(name.split("/")[0]))
+        if group is not None and held is not None and group != held:
+            differ.append(f"{name} in database {database}: its row names writer group {group}, the record's {held}")
+    return differ
+
+
+def lake_named_as_recorded(s):
+    """At the rebalance class's end, every open lake range's `writer_group`
+    is its ownership record row's, in each of the lake's databases (PR CI
+    51017592445, ha-2: the lake named drive-data:drive group 1 by its
+    members' count while the record placed it at group 0, and a move to
+    group 0 then went by no intent)."""
+    if psql("select to_regclass('ownership_assignment') is not null") != "t":
+        return
+    recorded = {item: int(group) for item, group in (
+        line.rsplit("|", 1) for line in psql(
+            "select item || '|' || writer_group from ownership_assignment where store = 'lake'").splitlines() if line)}
+    rows = []
+    for d, pod in store_databases("lake"):
+        said = psql("select dataset || '|' || coalesce(writer_group::text, '') from lake_partition "
+                    f"where closed_at is null and state <> '{LET_GO}'", pod=pod)
+        rows += [(d, name, int(group) if group else None) for name, group in (
+            line.rsplit("|", 1) for line in said.splitlines() if line)]
+    differ = lake_groups_differ(recorded, rows)
+    s.check(not differ, "rebalance: each open lake range's row names the ownership record's writer group for it "
+            f"({'; '.join(differ) or f'{len(rows)} rows, {len(recorded)} in the record'})")
 
 
 def moves(s, dash):
@@ -10129,6 +10358,137 @@ def handed_on_counts():
     return counts
 
 
+# The lake's control group's sweep, as lake-bin runs it (main.rs, "At start
+# and each minute after"): the pause after each sweep ends; and the chart's
+# moves.switchSeconds (values.yaml; meridian_changes::moves::Settings: "the
+# gate's and the switch's bound each").
+SWEEP_EVERY_S = 60
+SWITCH_SECONDS = 30
+# The lake's own sweep, as its service runs it (meridian_bus::SWEEP_EVERY;
+# the lake's service.rs, `serve_grouped`): group 0's writer records each
+# range's writer group where it changed (`Lake::assign`) as it starts and at
+# each of these after.
+ASSIGN_EVERY_S = 15
+
+
+def sweep_moves_within(in_turn):
+    """How long the lake's sweep may take to have moved a range to its group
+    by a raised count, from both groups' writers ready, `in_turn` the open
+    ranges it takes up to and with that one. Derived from the product, not
+    measured (lake's partition_moves.rs):
+    - what it waits for: the sweep runs as group 0's writer starts and
+      SWEEP_EVERY_S after each sweep ends, and leaves a range whose target
+      group's writer has not taken over (`target_ready`) to its next. So the
+      sweep that moves it begins within one pause of that takeover;
+    - the move's own bounds: it takes the ranges one at a time, in name
+      order (`rebalance`), each move's gate and its switch bounded by
+      moves.switchSeconds apiece (`warm_and_switch`).
+    A move the sweep's first try aborted is not in it: its next try is a
+    pause later, and the class says so."""
+    return SWEEP_EVERY_S + 2 * SWITCH_SECONDS * max(1, in_turn)
+
+
+def lake_names_open(said, group):
+    """Whether a lake range's row, read as `writer_group|state`, names
+    `group` and is open. A row that names none is not its group's yet: the
+    rendezvous owner is never read into it here (`lake_owner` does)."""
+    named, _, state = said.partition("|")
+    return named == str(group) and state == "open"
+
+
+def lake_moved_by_the_count(s, dataset, group=1):
+    """The lake's sweep has `dataset` at writer group `group`, its own by
+    the count, before the class reads it (PR 253: the range is named by the
+    ownership record's row at the raise -- group 0 where an upgrade at one
+    group seeded it, as in ha-2 -- and group 0's sweep then moves it under a
+    minted token, M2 4.3 step 6). Where the record named `group` at the
+    raise, as in tolerant, nothing moves and this passes at its first read.
+    Its limit is `sweep_moves_within`'s, its own: no other wait is longer
+    for it."""
+    said = [""]
+
+    def moved():
+        said[0] = psql("select coalesce(writer_group::text, '') || '|' || state from lake_partition "
+                       f"where dataset = '{dataset}'")
+        return lake_names_open(said[0], group)
+    try:
+        in_turn = psql(f"select count(*) from lake_partition where closed_at is null and dataset <= '{dataset}'")
+    except SystemExit:
+        in_turn = ""
+    within = sweep_moves_within(int(in_turn) if in_turn.isdigit() else 1)
+    began = time.time()
+    there = happens(moved, within)
+    s.check(there, f"writer groups: the lake's sweep has {dataset} open at writer group {group}, its own by the "
+            f"count, before it is read (its row: {said[0] or 'none'}; {round(time.time() - began)} s of {within})")
+    return there
+
+
+def owner_record(partition, group):
+    """What a `PartitionOwner` naming `partition` at writer group `group`
+    holds, as the lake writes it in its `control` partition (prost, fields
+    in number order): `partition` (field 2), then `group` (field 3), side by
+    side. Group 0 is proto3's default and is not written, so only a group
+    past it is asked; the name and the group each fit one length byte."""
+    name = partition.encode()
+    assert 0 < group < 128 and len(name) < 128, (partition, group)
+    return bytes([0x12, len(name)]) + name + bytes([0x18, group])
+
+
+def lake_owner_recorded(s, partition, group=1):
+    """The lake's `control` partition holds `partition`'s `PartitionOwner`
+    at writer group `group` (the resilience spec's section 6.1 and its
+    names: "a partition's assignment to its group", kept in `control`),
+    waited for as the product writes it: by group 0's writer at its start
+    and at each of its sweeps after (`Lake::assign`), never in the move's
+    own transaction. A range the count's sweep moved after that writer
+    started is recorded at its next sweep, ASSIGN_EVERY_S on; one more is
+    allowed for a sweep that met a new timeline's raise and recorded none.
+    PR CI 51584223733 read once, 14.0 s after group 0's writer served, and
+    counted none; the two records were written 1.0 s later."""
+    within = 2 * ASSIGN_EVERY_S
+    held = owner_record(partition, group).hex()
+    count = [""]
+
+    def recorded():
+        count[0] = psql("select count(*) from lake_control_change where kind = 'meridian.v1.PartitionOwner' "
+                        f"and position(decode('{held}', 'hex') in body) > 0").strip()
+        return count[0].isdigit() and int(count[0]) > 0
+    began = time.time()
+    there = happens(recorded, within)
+    s.check(there, f"writer groups: the lake's {partition} recorded at writer group {group} in its control "
+            f"partition, by its writer's next sweep ({count[0] or 'no'} record(s); "
+            f"{round(time.time() - began)} s of {within})")
+    return there
+
+
+def lake_one_token(lake_one, recorded):
+    """The token group 1 holds a range under (M2 2.3: `greatest` of the
+    item's assignment epoch and its group's seat epoch): the greater of
+    group 1's own epoch and the epoch the record's assignment row holds for
+    the range where that row names group 1 (`recorded`, empty where it does
+    not, or the database holds no record). None where group 1 has none."""
+    if not lake_one.isdigit():
+        return None
+    return max(int(lake_one), int(recorded)) if recorded.isdigit() else int(lake_one)
+
+
+def lake_one_holds(said):
+    """Whether `lake_groups`' read shows group 1 holding the driver's
+    dataset: its row names writer group 1, at exactly `lake_one_token`'s
+    epoch -- group 1's own where nothing moved it and after a takeover past
+    a move, the move's minted token until then (M2 2.3: "a group's items may
+    carry different epochs") -- and control stands under another."""
+    lake_one, control, drive, _, _, named, recorded = said
+    token = lake_one_token(lake_one, recorded)
+    return token is not None and named == "1" and drive == str(token) and control != lake_one
+
+
+def lake_one_settled(said):
+    """`lake_one_holds`, and rows of the dataset committed since at that
+    same epoch, more than none."""
+    return lake_one_holds(said) and said[4].isdigit() and int(said[4]) > 0
+
+
 def writer_groups(s):
     """The lake and the book at two writer groups (step 3d, stage G; the
     resilience spec's sections 6.1, 6.3 and 6.7), last, under the driver's
@@ -10136,7 +10496,8 @@ def writer_groups(s):
     as `meridian upgrade-deployment --set` sets them; each group's writer
     serving; the driver's prices and orders acknowledged again and kept; the
     driver's dataset (`drive-data:drive`, group 1's) and its accounts' P0
-    (group 1's) written by group 1, under group 1's own epoch, the flood's
+    (group 1's) written by group 1, under its token for each (group 1's own
+    epoch, or a move's minted token above it), the flood's
     dataset (group 0's) and each store's `control` under group 0's; the
     lake's assignment recorded in its control partition; and writes handed
     to their owners on the internal topics, as the broker counts them."""
@@ -10156,6 +10517,9 @@ def writer_groups(s):
     groups_ok = happens(lambda: all(any(ready(p) for p in pods(c)) for c in
                                     ("lake", "lake-group-1", "bor", "bor-group-1")), 300)
     s.check(groups_ok, "writer groups: each store's group 0 and group 1 writer ready")
+    # The driver's dataset at group 1 before "since" begins: where the record
+    # named it group 0 at the raise, group 0's sweep moves it there.
+    lake_moved_by_the_count(s, "drive-data:drive")
     since_ms = int(time.time() * 1000)
     writing = happens(lambda: all(sum(1 for at in driver_acked().get(kind, {}).values() if at > since_ms) >= 20
                                   for kind in ("price", "order")), 300, every=3)
@@ -10169,6 +10533,16 @@ def writer_groups(s):
     # under, and three reads apart straddled that takeover's commit (PR CI
     # 43684440785: "group 1 19, the dataset 20, control 19", 0 rows under
     # 19, six seconds after the roll's third timeline).
+    # A range a move gave group 1 stands under the move's token, above group
+    # 1's own, until group 1 next takes over (M2 2.3): the record's row for
+    # it is read in the same statement -- the record's tables and the lake's
+    # first database's are one database's here, before the class that adds
+    # a second -- so no read of the three straddles a takeover or a move.
+    recorded = "null::bigint"
+    if psql("select to_regclass('ownership_assignment') is not null") == "t":
+        recorded = ("(select epoch from ownership_assignment where store = 'lake' "
+                    "and item = 'drive-data:drive' and writer_group = 1)")
+
     def lake_groups():
         own = "(select epoch from lake_writer_group where writer_group = 1)"
         said = psql(
@@ -10177,28 +10551,29 @@ def writer_groups(s):
             "coalesce((select epoch from lake_partition where dataset = 'drive-data:drive')::text, ''), "
             "coalesce((select epoch from lake_partition where dataset = 'drive-flood:drive')::text, ''), "
             "(select count(*) from lake_row where dataset = 'drive-data:drive' "
-            f"and recorded_at_ns >= {since_ns} and epoch = {own})")
-        return (said.strip().split("|") + [""] * 5)[:5]
-
-    def lake_settled(said):
-        lake_one, control, drive, _, by_one = said
-        return bool(lake_one) and drive == lake_one and control != lake_one and by_one.isdigit() and int(by_one) > 0
+            f"and recorded_at_ns >= {since_ns} and epoch = greatest({own}, {recorded})), "
+            "coalesce((select writer_group from lake_partition where dataset = 'drive-data:drive')::text, ''), "
+            f"coalesce({recorded}::text, '')")
+        return (said.strip().split("|") + [""] * 7)[:7]
 
     # The read that settled is the one checked, never a read after it: a
     # new timeline between the two raised every epoch again (PR CI
     # 43810170103: the book's P0 settled, then read under its next epoch,
     # 0 entries, after the database's timeline moved at 05:54:20).
-    lake_one, control, drive, flood, by_one = settled_read(lake_groups, lake_settled, 60)
-    s.check(lake_one and drive == lake_one and control != lake_one,
-            f"writer groups: the lake's group 1 owns drive-data:drive under its own epoch "
-            f"(group 1 {lake_one or 'none'}, the dataset {drive}, control {control})")
+    said = settled_read(lake_groups, lake_one_settled, 60)
+    lake_one, control, drive, flood, by_one, named, recorded_at = said
+    s.check(lake_one_holds(said),
+            f"writer groups: the lake's group 1 owns drive-data:drive under its token for it "
+            f"(group 1 {lake_one or 'none'}, the record's row for group 1 {recorded_at or 'none'}; the dataset "
+            f"{drive or 'none'}, named group {named or 'none'}; control {control})")
     s.check(flood == control, f"writer groups: the lake's group 0 keeps drive-flood:drive under control's epoch "
             f"({flood} and {control})")
     s.check(by_one.isdigit() and int(by_one) > 0,
-            f"writer groups: the driver's prices committed by the lake's group 1 since ({by_one} rows)")
-    owners = psql("select count(*) from lake_control_change where kind = 'meridian.v1.PartitionOwner'").strip()
-    s.check(owners.isdigit() and int(owners) > 0,
-            f"writer groups: the lake's datasets' groups recorded in its control partition ({owners} records)")
+            f"writer groups: the driver's prices committed by the lake's group 1 since, at that epoch "
+            f"({by_one} rows)")
+    # The driver's dataset's own record, at group 1, waited for: group 0's
+    # writer writes it at a sweep, not as the count's move commits.
+    lake_owner_recorded(s, "drive-data:drive")
     # The book: P0 group 1's, control group 0's, each its own epoch. Read
     # in one statement and once settled, as the lake's.
     def book_groups():
@@ -10391,6 +10766,13 @@ def main():
                     asked_after()
                 except SystemExit as stopped:
                     s.check(False, f"after rebalance: {stopped}")
+            # Each store's second database lost, once every move has
+            # settled: in ha, where a standby is there to be promoted.
+            if PROFILE == "ha":
+                try:
+                    second_database.lost_each(s, sys.modules[__name__])
+                except SystemExit as stopped:
+                    s.check(False, f"second database: {stopped}")
         try:
             driver_history(s)
         except SystemExit as stopped:

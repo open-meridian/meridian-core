@@ -131,13 +131,31 @@ fn let_go_and_reopened(a: &Across, partition: &str) {
         generation: generation as u32,
         epoch: epoch as u64,
     };
-    let refused = || Err("the record's switch was refused".to_string());
+    let record = record_of("lake_refused_record", partition, 2, (0, 0));
+    let read = meridian_changes::as_read::AsRead::new(
+        opener(&record),
+        super::moves::item(partition),
+        now(&record, partition),
+        meridian_changes::seat::Seat {
+            store: "lake".into(),
+            writer_group: 0,
+            writer_groups: 2,
+        },
+        mover_of(&record)().unwrap(),
+    );
+    let refused = |_: u64| Err("the record's switch was refused".to_string());
+    let refused = meridian_lake::postgres::Switching {
+        switch: &refused,
+        named: Some(token),
+        read: &read,
+        owed: None,
+    };
     let bound = std::time::Duration::from_secs(5);
     a.zeros[0]
         .switch_range_timed(&a.zeros[1], partition, 1, bound, false, 0, Some(&refused))
         .expect_err("let go, never switched");
     assert_eq!(range_row(&a.urls[0], partition).3, "let-go");
-    a.zeros[0].reopen_let_go(partition, 0, token).unwrap();
+    a.zeros[0].reopen_let_go(partition, 0, token, None).unwrap();
 }
 
 /// A key the range held, written after the undo, is the key it was: a

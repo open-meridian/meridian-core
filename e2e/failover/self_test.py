@@ -184,6 +184,57 @@ class RolledOut(unittest.TestCase):
         self.assertTrue(run.rolled_out(), "its standby pod is never ready, by design")
 
 
+class ALossIsReadAgain(unittest.TestCase):
+    """An acknowledged write read at home in no database is read again
+    before it is counted lost: an account between its close and its open,
+    or opened between the reads of two databases, is at home in none for a
+    moment (the review of PR 257's hand-on, kept_book.sql)."""
+
+    def setUp(self):
+        self.saved = (run.driver_acked, run.driver_kept_each, run.store_databases, run.time.sleep)
+        run.driver_acked = lambda: {"order": {"o1": 5, "o2": 6}, "placement": {}, "price": {}}
+        run.store_databases = lambda store: [(0, None), (1, None)]
+        run.time.sleep = lambda seconds: None
+        self.lost = {kind: set(held) for kind, held in run.DRIVER_LOST.items()}
+        for held in run.DRIVER_LOST.values():
+            held.clear()
+
+    def tearDown(self):
+        run.driver_acked, run.driver_kept_each, run.store_databases, run.time.sleep = self.saved
+        for kind, held in self.lost.items():
+            run.DRIVER_LOST[kind] = held
+
+    def reads(self, *orders):
+        """Each read of the stores in turn, the last from then on: the
+        orders at home in database 0 and in database 1."""
+        said = [{"order": [set(zero), set(one)], "placement": [set(), set()], "price": [set(), set()]}
+                for zero, one in orders]
+        made = []
+
+        def each(pod=None):
+            made.append(1)
+            return said[min(len(made), len(said)) - 1]
+        run.driver_kept_each = each
+        return made
+
+    def test_a_write_at_home_nowhere_in_one_read_and_in_the_next_is_not_lost(self):
+        made = self.reads(({"o1"}, set()), ({"o1"}, {"o2"}))
+        rpo = run.store_rpo()
+        self.assertEqual(rpo["book"]["lost"], [])
+        self.assertEqual(len(made), 2)
+        self.assertEqual(rpo["book"]["by_database"], {"each": [1, 1], "none": 0})
+
+    def test_a_write_at_home_nowhere_in_every_read_is_lost(self):
+        made = self.reads(({"o1"}, set()))
+        self.assertEqual(run.store_rpo()["book"]["lost"], ["o2"])
+        self.assertEqual(len(made), 1 + run.LOSS_READ_AGAIN)
+
+    def test_nothing_lost_is_read_once(self):
+        made = self.reads(({"o1"}, {"o2"}))
+        self.assertEqual(run.store_rpo()["book"]["lost"], [])
+        self.assertEqual(len(made), 1)
+
+
 class ForwardEnds(unittest.TestCase):
     def test_a_get_whose_forward_ends_is_forwarded_anew_and_answered(self):
         server = Server(first_closed(lambda method, path: (200, None, "answered")))
@@ -482,6 +533,9 @@ class Members:
 
     MEMBERS = ("pod/lake-0", "pod/lake-group-1-0", "pod/bor-0", "pod/bor-group-1-0")
     READERS = ("pod/lake-reader-0", "pod/bor-reader-0")
+    # The Jobs' pods, as a listing by `job-name` names them (no `pod/`).
+    JOBS = ("meridian-meridian-runtime-migrate-3-x7k2p", "meridian-meridian-runtime-preflight-q9wd4",
+            "meridian-meridian-runtime-migrate-2-b4n8c")
 
     def __init__(self, restarts=None, unread=False, later=None, clock=None, readers=False, down=None, ended=None,
                  climbing=None):
@@ -515,6 +569,8 @@ class Members:
     def selected(self, args):
         """The members the call's selector names."""
         named = args[args.index("-l") + 1]
+        if named.endswith(",job-name"):
+            return self.JOBS
         return self.MEMBERS + (self.READERS if self.readers and "lake-reader" in named else ())
 
     def __call__(self, *args, input=None, check=True, quiet=False):
@@ -568,6 +624,15 @@ class StoreLogsKept(unittest.TestCase):
         for call in calls:
             self.assertTrue(any(a.startswith("--request-timeout=") for a in call), call)
         self.assertTrue(run.STORE_LOGS.startswith(".e2e-"), "the job's failure upload keeps .e2e-*.log")
+
+    def test_every_migrate_job_s_logs_are_kept_with_them(self):
+        """PR CI 51223450425: the migrate whose seed raised a held seat
+        said so in its log, which no artifact kept."""
+        calls, said = self.kept(lambda: run.keep_store_logs("a moment"))
+        for job in ("migrate-2-b4n8c", "migrate-3-x7k2p"):
+            self.assertIn(f"pod/meridian-meridian-runtime-{job} said its lines", said)
+        self.assertNotIn("preflight-q9wd4 said", said)
+        self.assertLess(said.index("migrate-2-b4n8c said"), said.index("migrate-3-x7k2p said"))
 
     def test_a_class_s_first_refused_write_keeps_them_once(self):
         def refused_twice():
@@ -1034,6 +1099,9 @@ class Taking:
             (2, 16, 1797203143076907204, "lake-6d59658767-4kkvv", 5),
             (2, 17, 1797203164195632692, "lake-6d59658767-f6mrm", 6)]
     LANDS = (2, 21, 1797203191905658289, "lake-6d59658767-4kkvv", 7)
+    # The seats a seed raised under a holder, as the record's read says
+    # them (`seeds_over_held_seats_sql`): none.
+    SEEDED = ""
 
     def __init__(self, lands, seated=True):
         self.lands, self.seated, self.reads = lands, seated, 0
@@ -1054,13 +1122,46 @@ class Taking:
     def properties(self):
         """`properties` over it, the change logs whole: its checks."""
         said = Checks()
-        with mock.patch.object(run, "psql", lambda sql, **given: "log|0|0" if "'log|'" in sql else ""), \
+        psql = lambda sql, **given: ("log|0|0" if "'log|'" in sql else  # noqa: E731
+                                     self.SEEDED if sql == run.seeds_over_held_seats_sql() else "")
+        with mock.patch.object(run, "psql", psql), \
                 mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")]), \
                 mock.patch.object(run, "takeovers_recorded", self.takeovers_recorded), \
                 mock.patch.object(run, "seat_feed", self.seat_feed), \
                 mock.patch("builtins.print"):
             run.properties(said, "node")
         return said.said
+
+
+class ASeedOverAHeldSeatIsNamed(unittest.TestCase):
+    """PR CI 51223450425, ha part 2, rebalance: an upgrade's migrate seeded
+    the lake's group 1 seat from the epoch of a range moved into the group,
+    above the seat, under its holder; the holder's learn of the next range
+    moved in found a seat that was not the one it took, and its write was
+    refused as fenced. No check named the seed."""
+
+    def test_each_held_seat_a_seed_raised_is_named(self):
+        said = "lake/1 lake-wr8r9@14 to lake-wr8r9@16; bor/0 bor-x2@22 to bor-x2@25"
+        with mock.patch.object(run, "psql", lambda sql, **given: said):
+            self.assertEqual(run.seed_faults(),
+                             ["a migrate's seed raised the held seat lake/1 lake-wr8r9@14 to lake-wr8r9@16",
+                              "a migrate's seed raised the held seat bor/0 bor-x2@22 to bor-x2@25"])
+        with mock.patch.object(run, "psql", lambda sql, **given: ""):
+            self.assertEqual(run.seed_faults(), [])
+
+    def test_the_read_is_of_a_seeds_own_rows_over_a_holder(self):
+        sql = run.seeds_over_held_seats_sql()
+        for part in ("c.what like 'seat:%'", "c.cause = 'seed'", "c.backfilled", "c.was not like 'none@%'"):
+            self.assertIn(part, sql)
+
+    def test_the_properties_name_it(self):
+        class Seeded(Taking):
+            SEEDED = "lake/1 lake-wr8r9@14 to lake-wr8r9@16"
+        (ok, what), = Seeded(0).properties()
+        self.assertFalse(ok)
+        self.assertIn("the ownership record: a migrate's seed raised the held seat lake/1 lake-wr8r9@14 to "
+                      "lake-wr8r9@16", what)
+        self.assertEqual([ok for ok, _ in Taking(0).properties()], [True])
 
 
 class ATakeBetweenTheReadsIsASeatTaken(unittest.TestCase):
@@ -1362,11 +1463,21 @@ from self_test_cluster import (  # noqa: E402,F401
 from self_test_moves import (  # noqa: E402,F401
     AChildFollowsItsParentsClose,
     ACommitAtAMovesTokenIsItsItemsAlone,
+    ALakeRangeIsNamedTheRecordsGroup,
     ALogCorruptedOnPurposeIsLeftOutAlone,
     AMoveBetweenDatabasesIsReadInBoth,
     AMovesCloseIsWhatItsMembersSaid,
+    ATakeBackPointIsNoGroupsPlace,
     TakeoversAreOrderedByWhatTheirStampsShow,
+    TheLakesAssignmentIsRecordedAtItsWritersSweep,
+    TheLakesGroupOneHoldsARangeUnderItsToken,
     TheRebalanceClassMovesAHalfAndADatasetNeverSplit,
+)
+
+# Each store's second database lost, one planted fault for each assertion.
+from self_test_second_database import (  # noqa: E402,F401
+    TheClassAsksForItsArrangement,
+    TheSecondDatabaseIsHeldToEachOfTheTen,
 )
 
 

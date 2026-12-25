@@ -22,14 +22,8 @@ fn a_write_while_the_seat_is_re_taken_waits_and_commits_under_the_re_take() {
     use meridian_changes::token::Token;
     let (url, store) = store_at("own_window");
     store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
-    client(&url)
-        .execute(
-            "UPDATE config_change_head SET database_identity = 'another/00000001'
-              WHERE partition = 'control'",
-            &[],
-        )
-        .unwrap();
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+    store.known_by("another/00000001");
     let (entered, in_retake) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let (entered, released) = (
@@ -44,7 +38,8 @@ fn a_write_while_the_seat_is_re_taken_waits_and_commits_under_the_re_take() {
             Ok(Token {
                 generation: 1,
                 epoch: 88,
-            })
+            }
+            .into())
         }),
     );
     store.timeline_watch().opened("another/00000002");
@@ -138,7 +133,11 @@ fn an_equal_token_from_another_writer_is_refused_as_fenced() {
         41,
         "its own, again: raised already"
     );
-    let refused = store
+    // Another process's store holds nothing of it: the database compares.
+    let other = PostgresStore::connect(&url, 1).unwrap();
+    assert_eq!(other.take_over(&by("writer-a")).unwrap(), 41);
+    let refused = PostgresStore::connect(&url, 1)
+        .unwrap()
         .take_over(&by("writer-b"))
         .expect_err("another writer's token at the epoch held");
     assert!(
@@ -237,7 +236,7 @@ fn account(id: &str) -> AccountRecord {
 }
 
 /// A takeover handed the record's answer `(generation, epoch)` for `member`.
-fn handed(member: &str, token: (i32, i64)) -> meridian_changes::TookOver {
+pub(super) fn handed(member: &str, token: (i32, i64)) -> meridian_changes::TookOver {
     meridian_changes::TookOver {
         member: member.to_string(),
         token: Some(meridian_changes::token::Token {
@@ -424,7 +423,8 @@ fn a_re_take_of_a_seat_the_generations_raise_emptied_takes_it_afresh() {
         meridian_changes::timeline::DATABASE_TIMELINE,
         taken.epoch,
     )
-    .expect("a seat nobody holds is taken afresh");
+    .expect("a seat nobody holds is taken afresh")
+    .token;
     assert_eq!(again.generation, taken.generation + 1);
     assert!(again.epoch > taken.epoch, "{again:?} after {taken:?}");
     assert_eq!(
@@ -499,7 +499,8 @@ fn a_member_deposed_before_the_raise_does_not_retake_the_cleared_seat() {
         meridian_changes::timeline::DATABASE_TIMELINE,
         b.epoch,
     )
-    .expect("its last holder re-takes it");
+    .expect("its last holder re-takes it")
+    .token;
     assert_eq!(again.generation, b.generation + 1);
 }
 
@@ -580,11 +581,76 @@ fn a_seed_below_the_sequence_still_writes_the_sequences_value() {
     let (_, after) = take(&mut client, "conductor", 0, 1, (None, 5), "conductor-a_1").unwrap();
     assert_eq!(after, taken + 1, "and the next mint is the next number");
 
-    assert_eq!(seed(&mut client, "bor", 1, 0, after), Ok(after));
+    assert_eq!(
+        seed(&mut client, "bor", 1, 0, after),
+        Ok(taken),
+        "bor's seat names a holder: it keeps its epoch (DL 2026-12-22)"
+    );
     assert_eq!(
         sequence_row(&mut client),
         (after, 0),
         "a seed at the sequence's value sets it again too"
+    );
+}
+
+/// M2 2.3, 3.2 (DL 2026-12-22, the seat seed and a held seat): a taker
+/// that read a dead holder's seat wins its compare-and-set though a
+/// migrate's seed ran between its read and its take, with an epoch above
+/// the seat's: the seed left the held seat as the taker read it. The take
+/// mints above the epoch the seed was given. Before, the seed raised the
+/// seat's epoch under its holder and the take was refused: "another took
+/// it".
+#[test]
+fn a_taker_that_read_a_dead_holders_seat_wins_across_a_seed_given_a_greater_epoch() {
+    let (url, _store) = store_at("own_seed_taker");
+    let mut client = client(&url);
+    assert_eq!(seed(&mut client, "lake", 2, 1, 3), Ok(3));
+    let (_, dead) = take(&mut client, "lake", 1, 2, (None, 3), "lake-a_1").unwrap();
+    let read = seat_now(&mut client, "lake", 1);
+    assert_eq!((read.0.as_deref(), read.1), (Some("lake-a_1"), dead));
+    let given = dead + 40;
+    seed(&mut client, "lake", 2, 1, given).expect("the seed runs");
+    let (_, taken) = take(
+        &mut client,
+        "lake",
+        1,
+        2,
+        (read.0.as_deref(), read.1),
+        "lake-b_2",
+    )
+    .expect("the taker's compare-and-set against the seat it read");
+    assert!(
+        taken > given,
+        "minted above the epoch the seed was given: {taken}"
+    );
+    let now = seat_now(&mut client, "lake", 1);
+    assert_eq!((now.0.as_deref(), now.1), (Some("lake-b_2"), taken));
+}
+
+/// M2 2.5 (DL 2026-12-23, F2): a seat no take has ever set follows its
+/// store's heads, raised by every seed given a greater epoch; one a take
+/// set, cleared by a raise of the generation since, keeps its epoch.
+#[test]
+fn a_seat_only_ever_seeded_is_raised_again_and_one_a_take_set_never_is() {
+    let (url, _store) = store_at("own_seed_cleared");
+    let mut client = client(&url);
+    for given in [3, 9] {
+        assert_eq!(seed(&mut client, "lake", 2, 0, given), Ok(given));
+    }
+    assert_eq!(seed(&mut client, "lake", 2, 1, 3), Ok(3));
+    let (_, taken) = take(&mut client, "lake", 1, 2, (None, 3), "lake-a_1").unwrap();
+    raise(&mut client, "control-timeline", None, 2).unwrap();
+    assert_eq!(
+        seed(&mut client, "lake", 2, 1, taken + 4),
+        Ok(taken),
+        "the epoch its last holder took it at"
+    );
+    let now = seat_now(&mut client, "lake", 1);
+    assert_eq!((now.0, now.1), (None, taken));
+    assert_eq!(
+        seed(&mut client, "lake", 2, 0, taken + 4),
+        Ok(taken + 4),
+        "never taken: raised"
     );
 }
 

@@ -35,9 +35,27 @@ impl PostgresStore {
     /// read-only transaction: one snapshot of the database, so a writer
     /// committing meanwhile is read wholly or not at all (review-b1-rows-1-2
     /// F2). Read on a connection as the pool gives it: a look that raises
-    /// nothing.
+    /// nothing. Refused on a server in recovery, asked in the same snapshot
+    /// ([`meridian_changes::timeline::read_on_the_primary`]).
     pub fn seed_held(&self, count: u32, database: u32, databases: u32) -> Result<SeedHeld> {
-        self.snapshot(|tx| {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        Self::seed_held_on(&mut conn, count, database, databases)
+    }
+
+    /// [`Self::seed_held`] on `session`, a session of the caller's own: a
+    /// migrate's seed makes one for every attempt and ends it with the
+    /// read. Made again after it was cut off or refused on a standby, a
+    /// read on a session a pool kept from the attempt before -- alive, on
+    /// a primary since demoted -- would be refused for as long as it lived.
+    pub fn seed_held_on(
+        session: &mut postgres::Client,
+        count: u32,
+        database: u32,
+        databases: u32,
+    ) -> Result<SeedHeld> {
+        transaction::read(session, unavailable, |tx| {
+            let tx: &mut postgres::Transaction<'_> = tx;
+            meridian_changes::timeline::read_on_the_primary(tx).map_err(StoreError::Unavailable)?;
             let epochs = epochs_in(tx, count)?;
             meridian_changes::moves::points::reached("book.seed.read", "seed")
                 .map_err(StoreError::Invalid)?;
@@ -115,7 +133,10 @@ impl PostgresStore {
     /// here, since the store's last migrate container decides across its
     /// databases (`ownership_check_seed`). A group holding nothing here is
     /// left out: another of the book's databases seeds it, and the record
-    /// keeps the greatest.
+    /// keeps the greatest. The record raises a seat to it only where no
+    /// take has ever set the seat, and moves its sequence past it either
+    /// way: a partition moved into a group stands above that group's seat,
+    /// which stays as its last holder took it.
     pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
         self.snapshot(|tx| epochs_in(tx, count))
     }

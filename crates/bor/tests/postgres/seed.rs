@@ -19,7 +19,7 @@ fn record_client(record: &Scratch) -> postgres::Client {
 /// What one book database's migrate seeds, as `meridian_member::record`
 /// seeds it: its groups' seats, then its items in `database`, then its
 /// accounts.
-fn seed_database(
+pub(super) fn seed_database(
     record: &mut postgres::Client,
     store: &PostgresStore,
     count: u32,

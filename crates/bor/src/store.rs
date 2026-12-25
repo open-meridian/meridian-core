@@ -1143,6 +1143,14 @@ pub trait Store: Send + Sync {
     /// The head of every partition, as one read sees them.
     fn heads(&self) -> Result<Mark>;
 
+    /// The `control` partition's head, none where the store holds none:
+    /// read where that partition is kept and nowhere else, database 0 of
+    /// several, so an act on an item in one database never waits for
+    /// another that is silent (M2 6.2; PR 257, run 51484592394).
+    fn control_head(&self) -> Result<Option<u64>> {
+        Ok(self.heads()?.get(CONTROL_PARTITION).copied())
+    }
+
     /// Accounts holding a position, tombstones aside, under an instrument.
     fn accounts_holding(&self, instrument_id: &str) -> Result<Vec<String>>;
 

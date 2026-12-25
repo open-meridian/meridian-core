@@ -87,6 +87,9 @@ COPY crates/ crates/
 # (decisions/020), and what the tests assert against: the one the deployment
 # actually runs, rather than a copy of it that drifts in silence.
 COPY deploy/ deploy/
+# The failover harness's read of the book, which the book's own test compiles
+# in (crates/bor/tests/postgres/kept.rs).
+COPY e2e/failover/kept_book.sql e2e/failover/
 
 # The gate's one compile of the workspace. Every debug binary and every test
 # binary the gates run is compiled here, once, and the stages and images that
@@ -232,6 +235,26 @@ RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registr
     if [ -n "$FAST_TESTS" ]; then \
       fresh-sources cargo nextest run --workspace --locked --lib --no-tests=pass -E "$FAST_TESTS"; \
     fi
+
+# The ownership model's heavy searches in the fast gate (make
+# test-sim-ownership SIM_FROM=fast; decisions log 2026-12-19, "RULING (A):
+# the ownership model's heavy PR searches get their own named target"):
+# meridian-sim's lib test binary from the rust stage's own build, kept in an
+# image as the compile stage keeps every test binary, which the target runs
+# as it runs the tests image's on CI.
+FROM fast-build AS sim-tests
+COPY tools/run-tests.sh /usr/local/bin/run-tests
+RUN --mount=type=cache,id=meridian-core-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=meridian-core-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=meridian-core-target,target=/w/target \
+    fresh-sources cargo test -p meridian-sim --locked --no-run --lib \
+      --message-format=json-render-diagnostics >/tmp/compiled.json \
+ && run-tests collect </tmp/compiled.json \
+ && rm /tmp/compiled.json \
+ && cargo nextest list -p meridian-sim --locked --lib --list-type binaries-only \
+      --message-format json >/tests/binaries.json \
+ && cargo metadata --format-version 1 --locked \
+      --filter-platform "$(rustc -vV | sed -n 's/^host: //p')" >/tests/cargo-metadata.json
 
 # The fast gate's store stage (make pre-push-store; v31b item 7, stage 5b):
 # the Postgres suites of the stores a change reaches, by the script and the

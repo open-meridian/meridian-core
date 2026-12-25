@@ -20,7 +20,12 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn unique(tag: &str) -> String {
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    format!("{tag}-{}-{seq}", SystemClock.now_ns())
+    // The process too: two read one nanosecond, each at its counter's start.
+    format!(
+        "{tag}-{}-{}-{seq}",
+        SystemClock.now_ns(),
+        std::process::id()
+    )
 }
 
 fn test_database() -> String {
@@ -4372,7 +4377,7 @@ fn a_held_answer_is_counted_at_what_it_holds() {
 fn isolated(tag: &str) -> (Scratch, PostgresStore) {
     clocked();
     let schema = unique(tag).replace(['-', ':'], "_").to_lowercase();
-    let url = own_schema(&schema);
+    let url = moves::raised::made(0, own_schema(&schema));
     let store = PostgresStore::connect(&url, 2).expect("could not reach the test database");
     store
         .migrate(&SystemClock)
@@ -6104,10 +6109,12 @@ fn a_new_database_timeline_raises_the_epoch_and_the_next_batch_commits_under_it(
             10,
         )
         .unwrap();
-    assert_eq!(writer.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::Same);
     assert_eq!(writer.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    // As a failover or a restore leaves the record: another database's.
+    // As a failover or a restore leaves the writer and the record: its token
+    // made good on another database.
+    writer.known_by("another/00000001");
     admin
         .execute(
             "UPDATE lake_change_head SET database_identity = 'another/00000001'
@@ -6143,6 +6150,7 @@ fn a_new_database_timeline_raises_the_epoch_and_the_next_batch_commits_under_it(
             .unwrap(),
         3
     );
+    writer.known_by("yet another/00000001");
     admin
         .execute(
             "UPDATE lake_change_head SET database_identity = 'yet another/00000001'
@@ -6193,19 +6201,14 @@ fn a_record_read_says_the_heads_of_the_snapshot_it_answered_from() {
     assert!(meridian_lake::postgres::snapshot_heads().is_none());
 }
 
-/// A new database timeline at two writer groups (contract v30, stage C;
-/// step 3d; PR CI 43684440785, ha, the writer groups phase: "the lake's
-/// group 1 owns drive-data:drive under its own epoch (group 1 19, the
-/// dataset 20, control 19)" and 0 rows under 19). Group 0's writer raises
-/// every group's epoch to one -- the control partition's, each dataset's
-/// and group 1's row alike -- and group 1's writer is fenced: nothing is
-/// ever committed under that epoch for group 1. Its takeover then raises
-/// its row and its datasets together, in one transaction, past it, and it
-/// commits under that. So the three epochs read in one statement are never
-/// apart, and what the failover run read -- apart, each side of that
-/// takeover's commit -- was two states, not one.
+/// A new database timeline at two writer groups (M2 4.6; step 3d; PR CI
+/// 43684440785, ha, the writer groups phase). Each group's own writer takes
+/// its seat again and raises its own row and ranges in one transaction:
+/// group 0's raise leaves group 1's as they were, and until group 1's own,
+/// group 1's writer commits nothing there -- refused to be asked again,
+/// never fenced. So a group's row and its datasets are never read apart.
 #[test]
-fn a_new_database_timeline_at_two_writer_groups_fences_the_second_until_it_takes_over_again() {
+fn a_new_database_timeline_at_two_writer_groups_is_raised_by_each_for_itself() {
     use meridian_changes::groups::Groups;
     use meridian_changes::timeline::Timeline;
     use meridian_lake::store::StoreError;
@@ -6254,56 +6257,48 @@ fn a_new_database_timeline_at_two_writer_groups_fences_the_second_until_it_takes
         (one_epoch as i64, one_epoch as i64, 1)
     );
     assert_ne!(control, own, "each group its own epoch");
-    assert_eq!(zero.follow_timeline().unwrap(), Timeline::First);
-    // A failover or a restore: group 0's writer, which holds the control
-    // partition, raises every group's. Group 1's own look raises nothing.
-    postgres::Client::connect(&url, postgres::NoTls)
-        .unwrap()
-        .execute(
-            "UPDATE lake_change_head SET database_identity = 'another/00000001'
-              WHERE partition = 'control'",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(one.follow_timeline().unwrap(), Timeline::Same);
+    assert_eq!(zero.follow_timeline().unwrap(), Timeline::Same);
+    // A failover or a restore, for both writers.
+    for writer in [&zero, &one] {
+        writer.known_by("another/00000001");
+    }
     let Timeline::Moved(raised) = zero.follow_timeline().unwrap() else {
         panic!("the epoch raised on the new timeline");
     };
     let raised = raised as i64;
+    assert!(raised > one_epoch as i64);
     assert_eq!(
         read(),
-        (raised, raised, raised, raised, 0),
-        "one epoch for every group, and nothing of group 1's under it"
+        (own, raised, own, raised, 1),
+        "group 0's raise is its own row's and its own datasets'"
     );
-    // Group 1's writer is fenced, so nothing ever is.
-    assert!(matches!(
-        one.record(&ones, row(&ones, "b"), 20),
-        Err(StoreError::Fenced(_))
-    ));
-    assert_eq!(read().4, 0);
-    // It takes over again: its row and its dataset together, past it.
-    let standby = member(1);
-    let again = standby
-        .take_over(&meridian_changes::TookOver::unnamed("a test"))
-        .unwrap() as i64;
+    // Group 1's writer commits nothing before its own look, and is not
+    // fenced.
+    let refused = one.record(&ones, row(&ones, "b"), 20);
+    assert!(
+        matches!(refused, Err(StoreError::Unavailable(_))),
+        "{refused:?}"
+    );
+    assert_eq!(read(), (own, raised, own, raised, 1));
+    // The refusal brought its look forward: its row and its dataset raised
+    // together, past every epoch, and the batch asked again commits.
+    one.record(&ones, row(&ones, "b"), 30).unwrap();
+    let again = one.epoch() as i64;
     assert!(again > raised);
-    assert_eq!(read(), (again, raised, again, raised, 0));
-    standby.record(&ones, row(&ones, "b"), 30).unwrap();
     zero.record(&zeros, row(&zeros, "b"), 30)
         .expect("group 0 writes on");
     assert_eq!(read(), (again, raised, again, raised, 1));
-    // Once per timeline (CI 43804841979: in tolerant, the fenced writer
-    // steps down and its pod starts it again): group 0's next looks raise
-    // nothing more, and group 1's writer, taken over again, is never fenced
-    // again until the database moves once more -- no step-down loop.
+    // Once per timeline (CI 43804841979): neither raises again until the
+    // database moves once more.
     for _ in 0..3 {
         assert_eq!(zero.follow_timeline().unwrap(), Timeline::Same);
+        assert_eq!(one.follow_timeline().unwrap(), Timeline::Same);
     }
-    assert_eq!(standby.head_epoch().unwrap(), again as u64);
-    standby
-        .record(&ones, row(&ones, "c"), 40)
-        .expect("group 1's writer, taken over again, writes on");
+    assert_eq!(one.head_epoch().unwrap(), again as u64);
+    one.record(&ones, row(&ones, "c"), 40)
+        .expect("group 1's writer writes on");
     assert_eq!(read(), (again, raised, again, raised, 2));
+    assert!(!meridian_changes::fenced_seen());
 }
 
 /// Two writer groups of one lake (step 3d; the resilience spec's sections
@@ -6824,7 +6819,7 @@ fn databases(count: usize) -> Vec<Scratch> {
                 .unwrap()
                 .migrate(&SystemClock)
                 .unwrap();
-            made
+            moves::raised::made(d, made)
         })
         .collect()
 }
@@ -7824,7 +7819,8 @@ fn an_aliased_key_restated_after_a_merge_is_routed_to_its_anchors_range() {
                 member.as_ref(),
                 &dataset,
                 &rows
-            ),
+            )
+            .unwrap(),
             vec![1],
             "routed to the anchor's range's group"
         );
@@ -8770,17 +8766,34 @@ fn ha_lake_over(
     instance: &str,
     dataset: &str,
 ) -> Arc<meridian_lake::service::Lake> {
-    use meridian_domain::v1::{
-        DatasetEntitlement, DatasetRef, EntitlementsChangedEvent, InstrumentRecord,
-        ResolveIdentifierReply, ResolveInstrumentReply,
-    };
+    ha_lake_and_bus(store, groups, instance, dataset).1
+}
+
+/// [`ha_lake_over`], with the bus it is served on.
+fn ha_lake_and_bus(
+    store: Arc<dyn Store>,
+    groups: meridian_changes::groups::Groups,
+    instance: &str,
+    dataset: &str,
+) -> (Arc<meridian_bus::Bus>, Arc<meridian_lake::service::Lake>) {
+    let backend = Arc::new(meridian_bus::MemoryBackend::new());
+    ha_lake_on(backend, store, groups, instance, dataset)
+}
+
+/// [`ha_lake_and_bus`], its bus over `backend`.
+fn ha_lake_on(
+    backend: Arc<dyn meridian_bus::Backend>,
+    store: Arc<dyn Store>,
+    groups: meridian_changes::groups::Groups,
+    instance: &str,
+    dataset: &str,
+) -> (Arc<meridian_bus::Bus>, Arc<meridian_lake::service::Lake>) {
+    use meridian_domain::v1::{InstrumentRecord, ResolveIdentifierReply, ResolveInstrumentReply};
     use meridian_lake::service;
-    use meridian_pb::v1::{DatasetDeclaration, ObservationMode};
     use prost::Message;
-    let dataset = dataset.to_string();
     let bus = Arc::new(meridian_bus::Bus::single(
         instance,
-        Arc::new(meridian_bus::MemoryBackend::new()),
+        backend,
         Arc::new(SystemClock),
     ));
     bus.serve(service::RESOLVE_INSTRUMENT, |envelope| {
@@ -8825,34 +8838,54 @@ fn ha_lake_over(
             .encode_to_vec(),
         ))
     });
-    let lake = meridian_lake::service::serve_grouped(bus, store, Arc::new(SystemClock), groups);
-    let (instance, key) = dataset.split_once(':').unwrap();
-    lake.configured(&EntitlementsChangedEvent {
-        datasets: vec![DatasetRef {
-            dataset: dataset.clone(),
-            instance_id: instance.into(),
-            vendor: "Coinbase".into(),
-            declaration: Some(DatasetDeclaration {
-                key: key.into(),
-                vendor: "Coinbase".into(),
-                data_types: vec!["meridian.v1.Trade".into()],
-                modes: vec![ObservationMode::Pull as i32],
-                history: 3650,
-                day_time_zone: "Etc/UTC".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }],
+    let lake = meridian_lake::service::serve_grouped(
+        Arc::clone(&bus),
+        store,
+        Arc::new(SystemClock),
+        groups,
+    );
+    lake.configured(&kept(&[dataset]));
+    (bus, lake)
+}
+
+/// `datasets` kept, their trades pulled, and read by one instance.
+fn kept(datasets: &[&str]) -> meridian_domain::v1::EntitlementsChangedEvent {
+    use meridian_domain::v1::{DatasetEntitlement, DatasetRef, EntitlementsChangedEvent};
+    use meridian_pb::v1::{DatasetDeclaration, ObservationMode};
+    EntitlementsChangedEvent {
+        datasets: datasets
+            .iter()
+            .map(|dataset| {
+                let (instance, key) = dataset.split_once(':').unwrap();
+                DatasetRef {
+                    dataset: dataset.to_string(),
+                    instance_id: instance.into(),
+                    vendor: "Coinbase".into(),
+                    declaration: Some(DatasetDeclaration {
+                        key: key.into(),
+                        vendor: "Coinbase".into(),
+                        data_types: vec!["meridian.v1.Trade".into()],
+                        modes: vec![ObservationMode::Pull as i32],
+                        history: 3650,
+                        day_time_zone: "Etc/UTC".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+            })
+            .collect(),
         licences: vec![],
-        entitlements: vec![DatasetEntitlement {
-            dataset: dataset.clone(),
-            instance_id: "reporting-1".into(),
-            allowed: true,
-            ..Default::default()
-        }],
+        entitlements: datasets
+            .iter()
+            .map(|dataset| DatasetEntitlement {
+                dataset: dataset.to_string(),
+                instance_id: "reporting-1".into(),
+                allowed: true,
+                ..Default::default()
+            })
+            .collect(),
         changed_at_ns: SystemClock.now_ns(),
-    });
-    lake
+    }
 }
 
 /// A lake range moved between writer groups in ha, under load (step 3d;
@@ -11275,7 +11308,7 @@ async fn a_target_taken_back_from_its_first_write_counts_no_run_before_the_strea
 /// The review of item 191's finding 4: a range's switch between databases
 /// stopped between its two rows keeps, beside the source's pointer, the
 /// place its target takes the range's rows from -- the source's -- under
-/// the target's key: group 0's place, with group 1 never committed.
+/// the range's own key: group 0's place, with group 1 never committed.
 fn a_switch_stopped_beside_a_pointer(tag: &str) -> Across {
     use meridian_changes::moves::points;
     use meridian_lake::partition_moves::Asked;
@@ -11309,14 +11342,16 @@ fn a_switch_stopped_beside_a_pointer(tag: &str) -> Across {
     assert!(mover.begin(&lower));
     let _ = mover.run(&lower, 1, &Asked::default());
     points::disarm("lake.switch.between", &lower);
-    // The point kept beside the source's pointer, in database 0.
+    // The point kept beside the source's pointer, in database 0: the
+    // range's own row, and nothing where the target's place would be.
+    let place = |key: &str| a.zeros[0].write_ahead_position(key).unwrap();
+    let key = group_key(STREAM, 1);
     assert_eq!(
-        a.zeros[0]
-            .write_ahead_position(&group_key(STREAM, 1))
-            .unwrap(),
+        place(&format!("{key} takes back {lower}")),
         Some(source),
         "the point kept beside the pointer"
     );
+    assert_eq!(place(&key), None, "the point kept as the group's place");
     a
 }
 
@@ -13540,10 +13575,13 @@ fn an_epoch_an_earlier_range_move_made_with_no_takeover_is_recorded_before_anyth
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let made: i64 = admin
         .query_one(
-            "INSERT INTO lake_writer_group (writer_group, epoch, origin)
-             SELECT 1, greatest((SELECT max(epoch) FROM lake_partition),
-                                (SELECT max(epoch) FROM lake_change_head)) + 1, ''
-             RETURNING epoch",
+            &format!(
+                "INSERT INTO lake_writer_group (writer_group, epoch, origin, database_identity)
+                 SELECT 1, greatest((SELECT max(epoch) FROM lake_partition),
+                                    (SELECT max(epoch) FROM lake_change_head)) + 1, '', {}
+                 RETURNING epoch",
+                meridian_changes::timeline::IDENTITY
+            ),
             &[],
         )
         .unwrap()
@@ -14944,7 +14982,7 @@ fn a_raise_on_a_new_timeline_is_the_writers_epoch_before_its_commit_can_be_read(
             10,
         )
         .unwrap();
-    assert_eq!(writer.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let hold = 0x6335_7232_i64;
     // A raise's commit waits on `hold`; a commit that changes no epoch does
@@ -14967,6 +15005,7 @@ fn a_raise_on_a_new_timeline_is_the_writers_epoch_before_its_commit_can_be_read(
         ))
         .unwrap();
     let moved = |admin: &mut postgres::Client, to: &str| {
+        writer.known_by(to);
         admin
             .execute(
                 "UPDATE lake_change_head SET database_identity = $1 WHERE partition = 'control'",
@@ -15036,7 +15075,8 @@ fn a_raise_on_a_new_timeline_is_the_writers_epoch_before_its_commit_can_be_read(
         .collect();
     assert_eq!(epochs, vec![1, 2]);
     // Another new timeline, its raise's commit failing: the writer keeps
-    // the epoch it had, and its next batch commits under it.
+    // the epoch it had, good on the timeline before, so it commits nothing
+    // here until a raise of its own does.
     admin
         .execute("UPDATE raise_fails SET fails = true", &[])
         .unwrap();
@@ -15049,16 +15089,19 @@ fn a_raise_on_a_new_timeline_is_the_writers_epoch_before_its_commit_can_be_read(
     admin
         .execute("UPDATE raise_fails SET fails = false", &[])
         .unwrap();
-    admin
-        .execute("UPDATE lake_change_head SET database_identity = 'another/00000002' WHERE partition = 'control'", &[])
-        .unwrap();
-    writer
-        .record(
-            &dataset,
-            vec![close(&dataset, "c", &subject, "2026-10-03", 3)],
-            30,
-        )
-        .unwrap();
+    let third = || vec![close(&dataset, "c", &subject, "2026-10-03", 3)];
+    let refused = writer
+        .record(&dataset, third(), 30)
+        .expect_err("the raise did not commit");
+    assert!(
+        refused
+            .to_string()
+            .contains(meridian_changes::timeline::NOT_GOOD_HERE),
+        "{refused}"
+    );
+    assert_eq!(writer.epoch(), 2);
+    writer.record(&dataset, third(), 30).unwrap();
+    assert_eq!(writer.epoch(), 3);
 }
 
 /// A dataset a group past the first begins while its group's takeover is
@@ -15182,7 +15225,7 @@ fn a_dataset_begun_behind_a_raise_whose_commit_fails_never_steps_the_writer_down
             10,
         )
         .unwrap();
-    assert_eq!(writer.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(writer.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let hold = 0x6335_7234_i64;
     // A raise's commit waits on `hold`, then fails.
@@ -15209,6 +15252,8 @@ fn a_dataset_begun_behind_a_raise_whose_commit_fails_never_steps_the_writer_down
             .get(0)
     };
     // A failover's new timeline, the raise held at its commit.
+    let here = meridian_changes::timeline::database_identity(&mut admin).unwrap();
+    writer.known_by("another/00000002");
     admin
         .execute(
             "UPDATE lake_change_head SET database_identity = 'another/00000002'
@@ -15258,11 +15303,15 @@ fn a_dataset_begun_behind_a_raise_whose_commit_fails_never_steps_the_writer_down
         !meridian_changes::fenced_seen(),
         "the writer was told it was fenced by its own raise, which failed: {first:?}"
     );
-    // Refused at most while the epoch was being put back: taken again, it
-    // is begun under the epoch kept.
-    if first.is_err() {
-        begin(&writer, &begun, &subject).unwrap();
-    }
+    // Refused, the raise lost: the epoch kept is good on the timeline
+    // before alone. On that timeline it is begun under the epoch kept.
+    assert!(
+        matches!(first, Err(meridian_lake::store::StoreError::Unavailable(_)))
+            || matches!(first, Err(meridian_lake::store::StoreError::Fenced(_))),
+        "{first:?}"
+    );
+    writer.known_by(&here);
+    begin(&writer, &begun, &subject).unwrap();
     assert_eq!(writer.range_tip(&begun).unwrap().unwrap().epoch, 1);
 }
 
@@ -16784,6 +16833,9 @@ mod going;
 #[path = "postgres/held_split.rs"]
 mod held_split;
 
+#[path = "postgres/identity.rs"]
+mod identity;
+
 #[path = "postgres/let_go.rs"]
 mod let_go;
 
@@ -16825,3 +16877,6 @@ mod seed;
 
 #[path = "postgres/split.rs"]
 mod split;
+
+#[path = "postgres/silent.rs"]
+mod silent;

@@ -299,11 +299,27 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0044_ownership_answered_identity.sql"),
         then: None,
     },
-    // A seat's cause between two epochs (M2 I5; rows PR 1b).
+    // The sequence an item's last move closed at, on its row, written by
+    // the record's switch (M2 2.2, 4.2 step 4).
     Migration {
         version: 45,
+        name: "ownership_closed_sequence",
+        sql: include_str!("../migrations/0045_ownership_closed_sequence.sql"),
+        then: None,
+    },
+    // An item's own epoch, answered beside its token (M2 2.3, 4.2 step 5).
+    Migration {
+        version: 46,
+        name: "ownership_item_epoch",
+        sql: include_str!("../migrations/0046_ownership_item_epoch.sql"),
+        then: None,
+    },
+    // A range its store split, split in the record too (M2 2.2, `parent`;
+    // rows PR 1b).
+    Migration {
+        version: 47,
         name: "ownership_split",
-        sql: include_str!("../migrations/0045_ownership_split.sql"),
+        sql: include_str!("../migrations/0047_ownership_split.sql"),
         then: None,
     },
 ];

@@ -1,4 +1,4 @@
-//! Rows PR 1b: the ownership record's migration 0045. A range its store
+//! Rows PR 1b: the ownership record's migration 0047. A range its store
 //! split, split in the record (`ownership_split_item`; DL 2026-12-22, "a
 //! split range in the ownership record"; reports there, tests 1 to 3 and 8).
 
@@ -27,12 +27,10 @@ fn functions(url: &Scratch) -> Vec<(String, String)> {
         .collect()
 }
 
-/// A store left at migration 44 by the release that made it, 44's
-/// `ownership_seat_cause` asked by a seat's holder and epoch, ends at the
-/// newest migration as a store made new does: 45 puts its own in that one's
-/// place and leaves none of it. 44 is never edited (DL 2026-12-22): a store
-/// that ran it would keep the old function, and every seat's holder that
-/// asks the new one be answered that there is none.
+/// A store left at migration 44 by the release that made it ends at the
+/// newest migration as a store made new does, 44's `ownership_seat_cause`
+/// kept as it was released: a member of the version before still asks it
+/// (0045). 44 is never edited (DL 2026-12-22).
 #[test]
 fn a_store_at_migration_44_and_a_new_one_end_the_same() {
     let nanos = std::time::SystemTime::now()
@@ -71,8 +69,8 @@ fn a_store_at_migration_44_and_a_new_one_end_the_same() {
         .expect("migrates");
     assert_eq!(
         causes(&url),
-        ["ownership_seat_cause(text,integer,bigint,bigint)"],
-        "45's alone"
+        ["ownership_seat_cause(text,integer,text,bigint)"],
+        "44's, and no other"
     );
     let (new, _kept) = store_at("own_split_new");
     assert_eq!(functions(&url), functions(&new));

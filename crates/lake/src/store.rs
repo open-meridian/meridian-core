@@ -22,6 +22,15 @@ pub enum StoreError {
     #[error("the lake's store is unavailable: {0}")]
     Unavailable(String),
 
+    /// A write to a range this store holds and does not serve, for a reason
+    /// read that may last until a person acts: placed in another writer group
+    /// by the ownership record, short of its last move's close, open in two
+    /// databases, or its place in the stream lost
+    /// ([`meridian_changes::Fence::hold_stated`]). Said as
+    /// [`StoreError::Unavailable`] is; never a store that did not answer.
+    #[error("the lake's store is unavailable: {0}")]
+    Unserved(String),
+
     #[error("{0}")]
     SchemaAhead(String),
 
@@ -84,7 +93,22 @@ pub enum StoreError {
     FailedPrecondition { field: &'static str, words: String },
 }
 
+/// What a write is refused with where its rows' ranges could not be read
+/// ([`crate::service::ranges_of_rows`]).
+const RANGE_UNREAD: &str = "the ranges its rows go to could not be read";
+
 impl StoreError {
+    /// A write of `dataset` whose rows' ranges were not read, to be asked
+    /// again. Why is said in the log, not here: the bus reads a cancelled
+    /// query's words as a write refused for load.
+    pub(crate) fn range_unread(dataset: &str, failed: &StoreError) -> StoreError {
+        tracing::warn!(dataset, %failed, "{RANGE_UNREAD}");
+        StoreError::Unavailable(format!(
+            "dataset {dataset}: {RANGE_UNREAD}, so nothing says which writer group records them: \
+             ask again"
+        ))
+    }
+
     /// As the bus carries it to the writer's caller: held past the hold,
     /// OVERLOADED with its retry-after (section 6.8), UNAVAILABLE naming
     /// it where it needs an item its move has not opened; a plugin shard's
@@ -107,6 +131,15 @@ impl StoreError {
                 meridian_bus::refusal(meridian_pb::v1::RefusalReason::ShardFenced as i32, fenced)
             }
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
+            // A row's range not read: refused naming the dataset, to be
+            // asked again (M2 section 5 rule 8).
+            StoreError::Unavailable(words) if words.contains(RANGE_UNREAD) => {
+                meridian_bus::refusal_with_status(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    &[],
+                    words,
+                )
+            }
             StoreError::FailedPrecondition { field, words } => meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::FailedPrecondition,
                 &[field.to_string()],
@@ -467,6 +500,14 @@ impl Recorded {
             .iter()
             .find(|(range, _)| range == partition)
             .map(|(_, epoch)| *epoch)
+    }
+
+    /// Where this commit left `dataset`, written in its own whole range:
+    /// its one item, so its place in the change log entire. None where a
+    /// range split from it was written, whose siblings stand elsewhere.
+    pub fn left_at(&self, dataset: &str) -> Option<u64> {
+        let whole = self.epochs.iter().all(|(range, _)| range == dataset);
+        (whole && !self.epochs.is_empty() && self.head > 0).then_some(self.head)
     }
 
     /// `partition`'s rows of this batch were committed under `epoch`.
@@ -854,6 +895,18 @@ pub struct Listed {
     pub listed_type: meridian_domain::v1::InstrumentType,
 }
 
+/// What the ranges' moves between databases say of the write-ahead stream,
+/// as one read finds it ([`Store::least_point`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeastPoint {
+    /// The least point, or place of a group past the count that a range's
+    /// row still names; none where there is neither.
+    pub at: Option<u64>,
+    /// Every range's group, state and token in each database: another where
+    /// a range was let go or opened since.
+    pub ranges: Vec<String>,
+}
+
 pub trait Store: Send + Sync {
     /// Record a batch of one dataset whole (W10.4, W10.5): each row a new
     /// row key, a restatement, or unchanged; recorded at `now_ns`.
@@ -1235,6 +1288,14 @@ pub trait Store: Send + Sync {
         let _ = group;
         self.write_ahead_position(key)
     }
+
+    /// The least place a take-back point holds in the write-ahead stream
+    /// kept as `stream`, and how the ranges stand as it is read, over every range, writer group and database: where
+    /// a move between databases takes its target back to at an open it may
+    /// still owe (spec 6.1). None where none is kept; an error where a
+    /// database does not answer, never less than all of them. Every store
+    /// says its own, as [`Store::read_owners_again`].
+    fn least_point(&self, stream: &str) -> Result<LeastPoint>;
 
     /// Whether a range of `dataset` is between two databases (step 3d;
     /// sections 6.4 and 6.8): a move's switch has let it go where it was,

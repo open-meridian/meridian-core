@@ -14,6 +14,27 @@ from stand_ins import Checks  # noqa: E402  (first: it puts the harness on the p
 import run  # noqa: E402
 
 
+class ATakeBackPointIsNoGroupsPlace(unittest.TestCase):
+    """`lake_write_ahead` holds two kinds of row in one table: a writer
+    group's place, and the point a move between databases left for its
+    target's open (the lake's `take_back.rs`)."""
+
+    KEY = "LAKE_WRITE_AHEAD.1798084038345680000"
+    SAID = (f"{KEY}|40\n"
+            f"{KEY}.group-1|38\n"
+            f"{KEY} takes back coinbase-1:trades|7\n"
+            f"{KEY}.group-1 takes back coinbase-1:trades.v1|12\n"
+            f"{KEY}.group-1 takes back kraken-1:trades|-1\n")
+
+    def test_the_places_are_the_groups_alone(self):
+        with mock.patch.object(run, "psql", lambda sql, **given: self.SAID):
+            self.assertEqual(run.write_ahead_places(), {"1798084038345680000": 38})
+
+    def test_the_points_are_named_apart_and_one_that_takes_nothing_back_is_none(self):
+        with mock.patch.object(run, "psql", lambda sql, **given: self.SAID):
+            self.assertEqual(run.write_ahead_points(), {"1798084038345680000": 7})
+
+
 class TakeoversAreOrderedByWhatTheirStampsShow(unittest.TestCase):
     """PR CI 49168594006, reconfigure, the second move to ha: the ha
     member won its lease while the database was still switching, and its
@@ -112,6 +133,106 @@ class TakeoversAreOrderedByWhatTheirStampsShow(unittest.TestCase):
                       run.takeover_faults(took, seats, lone=lambda at_ns: True))
 
 
+class ATakeBegunBeforeAnotherAndMadeAfterIt(unittest.TestCase):
+    """PR CI 51223450425, reconfigure, tolerant to ha: "book: database 0
+    records fo-meridian-runtime-bor-68c8974668-2qgtv's takeover at epoch 112
+    of generation 7 after one at epoch 113 of generation 7". Two members
+    with no lease, one seat. f4k8r started and stamped its takeover
+    (02:21:13.001); the record refused its take until the generation was
+    raised on the control database's new timeline (02:21:13.9), and a
+    writer with no lease asks again two seconds later, under the stamp it
+    began with. 2qgtv, the seat's holder, met the store database's new
+    timeline, stamped (02:21:14.989) and took the seat again at once, at
+    112; f4k8r's second try then took it at 113. The record made 112 and
+    then 113, the book holds no commit at 112, and by their stamps the two
+    read the other way round. A stamp is when a take began, never when it
+    was made; the record's own clock at each take says what a stamp can."""
+
+    BEFORE = (6, 102, 1797992409125696223, "fo-meridian-runtime-bor-68c8974668-2qgtv")
+    WAITED = (7, 113, 1797992473001166108, "fo-meridian-runtime-bor-68c8974668-f4k8r")
+    RETOOK = (7, 112, 1797992474989175298, "fo-meridian-runtime-bor-68c8974668-2qgtv")
+    FEED = [("bor", 0, 6, 102, False), ("bor", 0, 7, 112, False), ("bor", 0, 7, 113, False)]
+    # The record's clock at each take, in microseconds. That run kept none:
+    # these are where its stamps and the two-second wait put them.
+    AT = {102: 1797992409130000, 112: 1797992474995000, 113: 1797992475004000}
+    NAMED = ("book: database 0 records fo-meridian-runtime-bor-68c8974668-2qgtv's takeover at epoch 112 of generation 7 "
+             "after one at epoch 113 of generation 7")
+
+    def fault(self, rows, at=None):
+        """`properties` over the book's `rows` and the record's takes made
+        at `at`: its fault, "" where it holds."""
+        at, said = self.AT if at is None else at, Checks()
+
+        def psql(sql, **_):
+            if "'log|'" in sql:
+                return "log|0|0"
+            if "extract(epoch from c.at)" in sql:
+                return ";".join(f"{store}/{group}|{generation}|{epoch}|{at[epoch]}"
+                                for store, group, generation, epoch, _ in self.FEED if epoch in at)
+            if "from book_writer_took_over t" in sql and "string_agg(g ||" in sql:
+                return ";".join(f"{generation}|{epoch}|{at_ns}||{member}"
+                                for generation, epoch, at_ns, member in sorted(rows, key=lambda row: row[2]))
+            return ""
+        with mock.patch.object(run, "psql", psql), mock.patch.object(run, "store_databases", lambda store: [(0, "db-0")]), \
+                mock.patch.object(run, "seat_feed", lambda: self.FEED), \
+                mock.patch.object(run, "held_no_lease", lambda at_ns: False), \
+                mock.patch.object(run, "properties_broken", lambda _: None), mock.patch("builtins.print"):
+            run.properties(said, "reconfigure to ha")
+        (ok, what), = said.said
+        return "" if ok else what.partition("held before it: ")[2]
+
+    def test_that_runs_pair_is_no_fault(self):
+        self.assertEqual(self.fault([self.BEFORE, self.WAITED, self.RETOOK]), "")
+
+    def test_a_take_begun_after_the_record_made_a_higher_one_is_named(self):
+        """Nothing a stamp can show is let through: the lower take stamped
+        after the record had made the higher one began under a token the
+        record had already passed."""
+        late = (*self.RETOOK[:2], self.AT[113] * 1000 + 1000, self.RETOOK[3])
+        self.assertEqual(self.fault([self.BEFORE, self.WAITED, late]),
+                         self.NAMED + ", which the record had made before this one began")
+        within = (*self.RETOOK[:2], self.AT[113] * 1000 + 999, self.RETOOK[3])
+        self.assertEqual(self.fault([self.BEFORE, self.WAITED, within]), "", "in the record's own microsecond")
+
+    def test_where_the_record_holds_no_time_for_the_higher_take_the_stamps_decide(self):
+        self.assertEqual(self.fault([self.BEFORE, self.WAITED, self.RETOOK], at={102: self.AT[102], 112: self.AT[112]}),
+                         self.NAMED)
+        self.assertEqual(self.fault([self.BEFORE, self.WAITED, self.RETOOK], at={}), self.NAMED)
+
+    def test_every_higher_take_stamped_before_it_is_asked_not_the_greatest_alone(self):
+        """115 began first and was made last; 113 was made before 112
+        began. The greatest stamped before it excuses nothing of 113."""
+        seats = [(0, 7, 112, False), (0, 7, 113, False), (0, 7, 115, False)]
+        took = {0: [(7, 115, 100, "b-c", None), (7, 113, 200, "b-b", None), (7, 112, 300, "b-a", None)]}
+        self.assertEqual(run.takeover_faults(took, seats, taken_at={(7, 112): 310, (7, 113): 250, (7, 115): 400}),
+                         ["database 0 records b-a's takeover at epoch 112 of generation 7 after one at epoch 113 of "
+                          "generation 7, which the record had made before this one began"])
+        self.assertEqual(run.takeover_faults(took, seats, taken_at={(7, 112): 310, (7, 113): 320, (7, 115): 400}), [])
+
+    def test_a_store_that_logs_its_takeovers_is_held_to_its_log_whatever_the_record_timed(self):
+        seats = [(0, 7, 112, False), (0, 7, 113, False)]
+        took = {0: [(7, 113, 100, "c-b", 7), (7, 112, 200, "c-a", 8)]}
+        self.assertEqual(run.takeover_faults(took, seats, taken_at={(7, 112): 210, (7, 113): 220}),
+                         ["database 0 records c-a's takeover at epoch 112 of generation 7 after one at epoch 113 of "
+                          "generation 7"])
+
+    def test_sole_raises_hold_no_take_and_keep_the_stamp_order(self):
+        seats = [(0, 3, 14, True)]
+        took = {0: [(3, 16, 100, "c-b"), (3, 15, 200, "c-a")]}
+        self.assertIn("database 0 records c-a's takeover at epoch 15 of generation 3 after one at epoch 16 of generation 3",
+                      run.takeover_faults(took, seats, lone=lambda at_ns: True, taken_at={(3, 16): 500}))
+
+    def test_the_records_clock_is_read_per_take_and_a_seed_holds_none(self):
+        sql = run.seat_takes_at_sql()
+        self.assertIn("(extract(epoch from c.at) * 1000000)::bigint", sql)
+        self.assertIn("from ownership_change c where c.what like 'seat:%' and c.cause <> 'seed'", sql)
+        self.assertIn(run.SEAT_GENERATION, sql)
+        with mock.patch.object(run, "psql", lambda sql, **_: "bor/0|7|112|1797992474995000;lake/1|7|114|5"):
+            self.assertEqual(run.seat_takes_at(), {"bor": {(7, 112): 1797992474995000999}, "lake": {(7, 114): 5999}})
+        with mock.patch.object(run, "psql", lambda sql, **_: ""):
+            self.assertEqual(run.seat_takes_at(), {})
+
+
 def no_split(after):
     """What `properties` prints where the lake holds no range split from another."""
     return (f"      properties after {after}: not judged: the lake's splits: no range split from another was read "
@@ -162,9 +283,10 @@ class Recorded:
 
     def moved(self, item, was, to, epoch):
         """`item`'s move as the record keeps it: its intent, which mints
-        nothing, and its switch at `epoch` (0043)."""
+        nothing, and its switch at `epoch`, with the sequence its source
+        closed at (0043, 0045)."""
         self.changed(item, was, f"{was} moving to {to}", "count-changed")
-        self.changed(item, f"{was} moving to {to}", f"{to}@{epoch}", "PartitionMoved")
+        self.changed(item, f"{was} moving to {to}", f"{to}@{epoch} closed at 7", "PartitionMoved")
 
     def wrote(self, partition, epoch, many):
         """`many` entries of the book's `partition`, on from its last."""
@@ -286,6 +408,15 @@ class ACommitAtAMovesTokenIsItsItemsAlone(unittest.TestCase):
         self.assertEqual(self.kept.printed, [no_split("two groups rolled"),
                                              "      properties after two groups rolled: book's commits at a move's token: "
                                              "12 on P0 at epoch 96, given to bor's P0"])
+
+    def test_two_closes_said_at_its_token_are_a_fault(self):
+        """The lower one said replaced the other, unseen."""
+        self.kept.wrote("P0", 96, 12)
+        line = 'a partition moved to another writer group partition="P0" from=0 target=1 closing={} epoch=96'
+        with mock.patch.object(run, "MOVES_SAID", {"closes": {}, "opens": {}}):
+            run.closes_in("bor", "\n".join(map(line.format, (5, 3))), run.MOVES_SAID)
+            self.assertEqual(self.kept.broken(), "book: P0's move at epoch 96 closed at 3 and at 5, as its movers said "
+                                                 "it: a token has one close")
 
     def test_a_commit_at_it_at_or_below_the_moves_close_is_a_fault(self):
         """P0 closed at 5: the source's last entry, its place taken at the
@@ -718,6 +849,20 @@ class AMovesCloseIsWhatItsMembersSaid(unittest.TestCase):
         self.assertEqual(self.said({("bor", False): [self.OPENED.format(13000)], ("bor-group-1", False): [
             self.OPENED.format(12102)]}), ({}, {("bor", "P0", 58): 12102}))
 
+    def test_two_closes_at_one_token_are_a_fault(self):
+        """One switch gives one token, at one close: a second said at it, by
+        this log or another's, is a fault and never replaces the first."""
+        other = self.MOVED.replace("12102", "12090")
+        for logs in ({("bor", False): [self.MOVED, other]}, {("bor", False): [other], ("bor-group-1", False): [self.MOVED]}):
+            kept = {"closes": {}, "opens": {}}
+            self.read(logs, kept=kept)
+            self.assertEqual(run.closes_differ(kept), [("bor", "P0's move at epoch 58 closed at 12090 and at 12102, "
+                                                               "as its movers said it: a token has one close")])
+        kept = {"closes": {}, "opens": {}}
+        self.read({("bor", False): [self.MOVED, self.MOVED, self.OPENED.format(13000), self.OPENED.format(12102)],
+                   ("bor-group-1", False): [self.MOVED]}, kept=kept)
+        self.assertEqual(run.closes_differ(kept), [], "one close said again, and opens, are none")
+
     def test_the_words_are_the_products_own(self):
         source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates")
         text = ""
@@ -1036,6 +1181,156 @@ class Moved:
         for db in self.dbs.values():
             db.close()
         return [what for ok, what in self.said.said if not ok]
+
+
+class ALakeRangeIsNamedTheRecordsGroup(unittest.TestCase):
+    """PR CI 51017592445, ha-2: the lake's row named drive-data:drive group
+    1, by its members' count, while the ownership record placed it at group
+    0; nothing read the two against each other."""
+
+    RECORDED = {"drive-data:drive": 0, "drive-flood:drive": 0, "coinbase-1:trades": 1}
+
+    def test_rows_that_name_the_records_groups_differ_nowhere(self):
+        rows = [(0, "drive-data:drive", 0), (0, "drive-flood:drive", 0), (1, "coinbase-1:trades", 1)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows), [])
+
+    def test_a_row_naming_another_group_than_the_records_is_said_by_name(self):
+        rows = [(0, "drive-data:drive", 1), (0, "drive-flood:drive", 0)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows),
+                         ["drive-data:drive in database 0: its row names writer group 1, the record's 0"])
+
+    def test_a_splits_child_is_held_to_its_datasets_row(self):
+        rows = [(1, "drive-data:drive/8000-ffff", 1), (0, "drive-data:drive/0000-7fff", 0)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows),
+                         ["drive-data:drive/8000-ffff in database 1: its row names writer group 1, the record's 0"])
+
+    def test_a_row_not_named_yet_and_a_range_the_record_holds_no_row_of_are_left_out(self):
+        rows = [(0, "drive-data:drive", None), (0, "kraken-1:trades", 1)]
+        self.assertEqual(run.lake_groups_differ(self.RECORDED, rows), [])
+
+
+def owner_body(partition, group, epoch):
+    """A `PartitionOwner` as the lake writes it (prost: fields in number
+    order, a default left out): component "lake", the partition, its group,
+    no writer, its epoch."""
+    name = partition.encode()
+    return (b"\x0a\x04lake" + bytes([0x12, len(name)]) + name
+            + (bytes([0x18, group]) if group else b"") + bytes([0x28, epoch]))
+
+
+class TheLakesAssignmentIsRecordedAtItsWritersSweep(unittest.TestCase):
+    """PR CI 51584223733, ha-2: group 0's writer served at 12:51:59.63 and
+    recorded nothing as it started -- the record named both ranges group 0
+    at the raise -- the count's sweep moved drive-data:drive and
+    drive-flood:unkept to group 1 by 12:52:00.10, and the writer's next
+    sweep, 15 s after its first, recorded both at 12:52:14.63. The class
+    counted the control partition's `PartitionOwner`s once, at 12:52:13.63:
+    "0 records". Three runs before it read 2.0 s, 2.1 s and 3.9 s after the
+    record."""
+
+    def recorded(self, bodies, at=14):
+        """The class's check with the cluster stood in for: `bodies` are in
+        the control partition from `at` seconds after its first read."""
+        clock, asked = [0.0], []
+
+        def psql(sql):
+            asked.append(sql)
+            held = bytes.fromhex(re.search(r"decode\('([0-9a-f]+)', 'hex'\) in body", sql).group(1))
+            return str(sum(1 for body in bodies if held in body) if clock[0] >= at else 0)
+
+        def sleep(seconds):
+            clock[0] += seconds
+        said = Checks()
+        with mock.patch.object(run, "psql", psql), \
+                mock.patch.object(run.time, "time", lambda: clock[0]), \
+                mock.patch.object(run.time, "sleep", sleep):
+            there = run.lake_owner_recorded(said, "drive-data:drive")
+        self.assertEqual([ok for ok, _ in said.said], [there])
+        self.assertTrue(all("kind = 'meridian.v1.PartitionOwner'" in sql for sql in asked))
+        return there, said.said[0][1], clock[0]
+
+    BOTH = [owner_body("drive-data:drive", 1, 17), owner_body("drive-flood:unkept", 1, 18)]
+
+    def test_a_record_written_at_the_writers_next_sweep_is_waited_for(self):
+        there, what, waited = self.recorded(self.BOTH, at=14)
+        self.assertTrue(there, what)
+        self.assertIn("1 record(s)", what)
+        self.assertLessEqual(waited, 16)
+
+    def test_the_wait_is_two_of_the_writers_sweeps_and_no_longer(self):
+        self.assertEqual(run.ASSIGN_EVERY_S, 15)
+        there, what, waited = self.recorded(self.BOTH, at=31)
+        self.assertFalse(there)
+        self.assertIn("(0 record(s); 30 s of 30)", what)
+        self.assertLessEqual(waited, 32)
+
+    def test_another_ranges_record_is_not_the_drivers_datasets(self):
+        """The count alone passed on any range's record: the flood's unkept
+        range's, a range's whose name only begins or ends with the
+        driver's, or the driver's own back at group 0."""
+        for body in (owner_body("drive-flood:unkept", 1, 18), owner_body("drive-data:drive/0000-7fff", 1, 17),
+                     owner_body("x-drive-data:drive", 1, 17), owner_body("drive-data:drive", 0, 19),
+                     owner_body("drive-data:drive", 2, 19)):
+            self.assertFalse(self.recorded([body], at=0)[0], body)
+
+    def test_the_record_asked_for_is_the_one_the_lake_writes(self):
+        self.assertIn(run.owner_record("drive-data:drive", 1), owner_body("drive-data:drive", 1, 17))
+        self.assertEqual(run.owner_record("P", 1), b"\x12\x01P\x18\x01")
+
+
+class TheLakesGroupOneHoldsARangeUnderItsToken(unittest.TestCase):
+    """PR 253, ha-2: the record names drive-data:drive group 0 at the raise
+    to two groups, group 0's sweep moves it to group 1 under a minted token
+    (15, above the seats: group 1's 13, group 0's 14 in PR CI 51017592445),
+    and the class still asked that its row stand at group 1's own epoch.
+    Each read is `lake_groups`': group 1's own, control, the dataset's
+    epoch, the flood's, the rows since at the token, the group the row
+    names, the record's epoch for it where its row names group 1."""
+
+    def test_a_range_a_move_gave_group_one_stands_at_the_moves_token(self):
+        self.assertTrue(run.lake_one_settled(("13", "14", "15", "14", "26", "1", "15")))
+
+    def test_and_never_at_any_other_epoch(self):
+        for drive in ("13", "14", "16"):
+            self.assertFalse(run.lake_one_holds(("13", "14", drive, "14", "26", "1", "15")), drive)
+
+    def test_a_range_nothing_moved_stands_at_group_ones_own(self):
+        """Tolerant's, the same run: the record's row is the seed's, below
+        the seat."""
+        self.assertTrue(run.lake_one_settled(("43", "44", "43", "44", "9", "1", "40")))
+        self.assertTrue(run.lake_one_settled(("43", "44", "43", "44", "9", "1", "")))
+        self.assertFalse(run.lake_one_holds(("43", "44", "40", "44", "9", "1", "40")))
+
+    def test_a_takeover_after_the_move_puts_it_at_group_ones_own_again(self):
+        self.assertTrue(run.lake_one_settled(("17", "14", "17", "14", "3", "1", "15")))
+        self.assertFalse(run.lake_one_holds(("17", "14", "15", "14", "3", "1", "15")))
+
+    def test_a_row_that_names_another_group_or_none_is_not_group_ones(self):
+        """Before the sweep's move: group 0's, at control's epoch; the record
+        holds no row naming group 1."""
+        self.assertFalse(run.lake_one_holds(("13", "14", "14", "14", "0", "0", "")))
+        self.assertFalse(run.lake_one_holds(("13", "14", "13", "14", "5", "", "")))
+        self.assertFalse(run.lake_one_holds(("", "14", "15", "14", "5", "1", "15")))
+
+    def test_no_row_since_at_the_token_is_not_settled(self):
+        self.assertFalse(run.lake_one_settled(("13", "14", "15", "14", "0", "1", "15")))
+
+    def test_the_wait_for_the_sweep_is_one_pause_and_each_moves_two_bounds(self):
+        self.assertEqual(run.sweep_moves_within(1), 60 + 2 * 30)
+        self.assertEqual(run.sweep_moves_within(3), 60 + 3 * 2 * 30)
+        self.assertEqual(run.sweep_moves_within(0), 120)
+
+    def test_the_wait_ends_only_on_a_row_that_names_the_group_and_is_open(self):
+        self.assertTrue(run.lake_names_open("1|open", 1))
+        for said in ("0|open", "1|let-go", "|open", ""):
+            self.assertFalse(run.lake_names_open(said, 1), said)
+
+    def test_where_nothing_moves_the_wait_passes_at_its_first_read(self):
+        said, slept = Checks(), []
+        with mock.patch.object(run, "psql", side_effect=lambda sql, **_: "1" if "count(*)" in sql else "1|open"), \
+                mock.patch.object(run.time, "sleep", side_effect=slept.append):
+            self.assertTrue(run.lake_moved_by_the_count(said, "drive-data:drive"))
+        self.assertEqual((slept, [ok for ok, _ in said.said]), ([], [True]))
 
 
 class TheRebalanceClassMovesAHalfAndADatasetNeverSplit(unittest.TestCase):

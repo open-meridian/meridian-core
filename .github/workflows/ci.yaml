@@ -682,10 +682,26 @@ jobs:
             artifacts: images test-images
             images: runtime tests interop
             timeout: 20
-          - stage: stores
+          # The stores' Postgres suites, some to a leg (the Makefile's
+          # STORE_LEG_1 and STORE_LEG_2).
+          - stage: stores-1
             artifacts: test-images
             images: tests
             timeout: 30
+          - stage: stores-2
+            artifacts: test-images
+            images: tests
+            timeout: 30
+          # The ownership model's heavy searches, half to a leg (the
+          # Makefile's SIM_LEG_1 and SIM_LEG_2).
+          - stage: sim-1
+            artifacts: test-images
+            images: tests
+            timeout: 28
+          - stage: sim-2
+            artifacts: test-images
+            images: tests
+            timeout: 28
           - stage: sdk first-run image
             artifacts: images cluster-images
             images: runtime interop version-check analytics
@@ -753,6 +769,15 @@ jobs:
         # crates whose unit tests a pull request runs (the plan's, from the
         # workspace graph); every crate's on the merge queue.
         run: make -k ci-stage STAGE="$STAGE" IMAGES=pulled MERIDIAN_VERSION="$MERIDIAN_VERSION" NEXTEST_PROFILE=ci SHOTS=.e2e-shots UNIT_TESTS="$UNIT_TESTS"
+
+      # A suite's own log is printed by make as it ends: a leg stopped at its
+      # limit never gets there, and run 51691676917 said nothing of which test
+      # it was on.
+      - name: The end of each suite's log, where the leg was stopped
+        if: steps.tier.outputs.run == 'true' && cancelled()
+        timeout-minutes: 2
+        working-directory: workspace/meridian-core
+        run: tail -n 60 .test-*.log || true
 
       # A test that failed and then passed on its retry (nextest's ci
       # profile) named on the run and in its summary (tools/ci-flaky.py):

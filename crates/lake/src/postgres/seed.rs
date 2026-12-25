@@ -30,9 +30,28 @@ impl PostgresStore {
     /// `REPEATABLE READ`, read-only transaction, one snapshot of the
     /// database, so a writer committing meanwhile is read wholly or not at
     /// all (review-b1-rows-1-2 F2). Read on a connection as the pool gives
-    /// it: a look that raises nothing.
+    /// it: a look that raises nothing. Refused on a server in recovery,
+    /// asked in the same snapshot
+    /// ([`meridian_changes::timeline::read_on_the_primary`]).
     pub fn seed_held(&self, count: u32, database: u32, databases: u32) -> Result<SeedHeld> {
-        self.snapshot(|tx| {
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        Self::seed_held_on(&mut conn, count, database, databases)
+    }
+
+    /// [`Self::seed_held`] on `session`, a session of the caller's own: a
+    /// migrate's seed makes one for every attempt and ends it with the
+    /// read. Made again after it was cut off or refused on a standby, a
+    /// read on a session a pool kept from the attempt before -- alive, on
+    /// a primary since demoted -- would be refused for as long as it lived.
+    pub fn seed_held_on(
+        session: &mut postgres::Client,
+        count: u32,
+        database: u32,
+        databases: u32,
+    ) -> Result<SeedHeld> {
+        transaction::read(session, unavailable, |tx| {
+            let tx: &mut postgres::Transaction<'_> = tx;
+            meridian_changes::timeline::read_on_the_primary(tx).map_err(StoreError::Unavailable)?;
             let epochs = epochs_in(tx, count)?;
             meridian_changes::moves::points::reached("lake.seed.read", "seed")
                 .map_err(StoreError::Unavailable)?;
@@ -57,11 +76,18 @@ impl PostgresStore {
     /// (M2 2.5; `ownership_seed_seat`): the greatest of the open ranges the
     /// group owns in this database (`owned_in_row`), its own row
     /// (`lake_writer_group`; at one group, every row) and, for group 0, the
-    /// control head. -1 for a group that holds only pointer ranges here and
+    /// control head. Group 0's own row is that head in database 0, and
+    /// `lake_writer_group` row 0 in a database past the first
+    /// (`look::own_row`), where the group leading the database raises the
+    /// control head too: both are counted, the greater taken. -1 for a group that holds only pointer ranges here and
     /// no row: reported, not refused here, since the store's last migrate
     /// container decides across its databases (`ownership_check_seed`). A
     /// group holding nothing here is left out: another of the lake's
-    /// databases seeds it, and the record keeps the greatest.
+    /// databases seeds it, and the record keeps the greatest. The record
+    /// raises a seat to it only where no take has ever set the seat, and
+    /// moves its sequence past it either way: a range moved into a group
+    /// stands above that group's seat, which stays as its last holder took
+    /// it.
     pub fn seed_epochs(&self, count: u32) -> Result<Vec<(u32, i64)>> {
         self.snapshot(|tx| epochs_in(tx, count))
     }
@@ -181,6 +207,9 @@ fn heads_in(
     Ok(heads)
 }
 
+/// [`PostgresStore::seed_epochs`], in the snapshot `conn` reads. Every row
+/// of `lake_writer_group` is its group's own, row 0 group 0's
+/// (`look::own_row`).
 fn epochs_in(conn: &mut impl GenericClient, count: u32) -> Result<Vec<(u32, i64)>> {
     let control: Option<i64> = conn
         .query_opt(
@@ -218,7 +247,7 @@ fn epochs_in(conn: &mut impl GenericClient, count: u32) -> Result<Vec<(u32, i64)
         let own = if count == 1 {
             rows.values().copied().max()
         } else {
-            rows.get(&group).copied().filter(|_| group > 0)
+            rows.get(&group).copied()
         };
         let control = control.filter(|_| group == 0);
         match (open.max(own).max(control), owned.is_empty()) {

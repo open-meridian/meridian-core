@@ -8,13 +8,16 @@
 //! transaction: a crash between the two is finished by the next write,
 //! which finds the row naming its group. No lake transaction is held
 //! across the record's calls (pooler-safe). With one writer group it is
-//! placed the same way (2.1, 6.1; DL 2026-12-22, ruling 1(b)).
+//! placed the same way (2.1, 6.1; DL 2026-12-22, ruling 1(b)). The record
+//! is asked too where a raise, or a write to a range held or held above its
+//! writer's token, goes by what it says.
 
 use std::sync::Arc;
 
+use meridian_changes::as_read::in_time;
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::reach::{out_of_reach, Reach};
-use meridian_changes::seat::{silent, silent_where_cancelled, Seat};
+use meridian_changes::seat::{silent, silent_where_cancelled, Now, Seat};
 use meridian_changes::token::Token;
 
 use super::*;
@@ -27,21 +30,50 @@ pub(super) struct Placing {
     pub(super) seated: Arc<Seated>,
     /// What this member does not reach.
     reach: Reach,
+    /// The record's row of each held range as it last answered before a
+    /// write ([`PostgresStore::ask_held`]): what that write is compared
+    /// with under the dataset's lock, the record not read there.
+    answered: std::sync::Mutex<BTreeMap<String, Option<Assigned>>>,
 }
+
+/// The open ranges here naming a writer's group that its raise passes by,
+/// each with the words it is held unserved with: placed by the record in
+/// another group (`Ok`), as one past the count short of its last move's close
+/// is, or to be asked of again (`Err`), placed in another
+/// of this group's databases or a split's child the record did not answer
+/// for.
+pub(super) type Away = BTreeMap<String, std::result::Result<String, String>>;
 
 /// The record's store name for the lake's items.
 pub(super) const LAKE: &str = "lake";
 
 impl PostgresStore {
+    /// Each of a writer's `stores` given the ownership record its member
+    /// moves items through ([`Self::places_through_record`]), whatever the
+    /// count of its groups; none where no record is named to it.
+    pub fn all_through_record(
+        stores: &[Arc<PostgresStore>],
+        record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+    ) {
+        let Some((open, seated)) = record else {
+            return;
+        };
+        for store in stores {
+            store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+        }
+    }
+
     /// Each new dataset this writer is asked to write placed first in the
     /// ownership record `open` makes sessions on, under this writer's seat
     /// as `seated` answers it at each ask (M2 10.7; L9), and each range it
-    /// splits split there ([`super::split`]). Set once.
+    /// splits split there ([`super::split`]). Set once. Its raises ask the
+    /// record of what the take did not name ([`Self::placed_away`]).
     pub fn places_through_record(&self, open: Arc<OpenRecord>, seated: Arc<Seated>) {
         let _ = self.placing.set(Placing {
             open,
             seated,
             reach: Reach::new(LAKE),
+            answered: Default::default(),
         });
     }
 
@@ -102,6 +134,30 @@ impl PostgresStore {
     /// new datasets are placed through.
     pub(crate) fn record_open(&self) -> Option<Arc<OpenRecord>> {
         self.placing.get().map(|placing| Arc::clone(&placing.open))
+    }
+
+    /// The writer group the record's row names for each of the lake's
+    /// items -- under a move, its source's, which owns it until the switch
+    /// (M2 4.2) -- in one statement; none where no record is wired. Where
+    /// the record does not answer, refused naming the control database's
+    /// silence, and nothing is named by it.
+    pub(super) fn named_by_record(&self) -> Result<Option<BTreeMap<String, u32>>> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let unread = |words: String| {
+            StoreError::Unavailable(format!(
+                "the lake's unnamed ranges are not named their writer groups: the ownership \
+                 record's rows of them cannot be read ({words}): nothing is pinned"
+            ))
+        };
+        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
+        let rows = rows_of_all(&mut client).map_err(unread)?;
+        Ok(Some(
+            rows.into_iter()
+                .map(|(item, row)| (item, row.writer_group))
+                .collect(),
+        ))
     }
 
     /// Each of `datasets` not yet begun in this database placed in the
@@ -168,6 +224,17 @@ impl PostgresStore {
         }
     }
 
+    /// Whether the ownership record's own answer places `partition` in this
+    /// database under this writer: in the take it holds, or as it placed the
+    /// dataset since.
+    pub fn recorded_here(&self, partition: &str) -> bool {
+        self.fence.placed_in(partition) == Some(self.database)
+            || matches!(
+                self.placed.lock().expect("placed poisoned").get(partition),
+                Some(Some(_))
+            )
+    }
+
     /// `dataset` placed again at its next write: its head was not made
     /// under the token it was placed under (M2 3.3 N1), which the record
     /// answers no more.
@@ -182,11 +249,123 @@ impl PostgresStore {
         self.fence.placed_in(item)
     }
 
+    /// Each open range here naming this writer's group that the take `by`
+    /// did not answer and the record places in another group or database,
+    /// naming where: as the book's (`placed_away`). One the record holds no
+    /// row of is raised with the rest, and one it places in a group past the
+    /// count, but where it is short of its last move's close. Where the record does not answer,
+    /// refused, nothing raised -- but for a split's child, which no take
+    /// names where it was split after the seed: that child alone is passed
+    /// by, and the rest raised and served (M2 6.2, E3; DL 2026-12-23). It is
+    /// asked of before its next write ([`Self::ask_held`]), never raised
+    /// unasked: a child the seed gave a row moves on its own, and a failover
+    /// brings its old row back.
+    // INTERIM(v32): a lake with one writer group whose ownership record is in a separate database can't bring up or fail over its writer while that database is silent; where the record is in the lake's only database nothing changes; until M2 4.1 states it as the design's limit
+    // INTERIM(v32): a split's child passed by here while the ownership record is silent is raised at its next write alone, so one not written again keeps the token before this take on the database's new timeline; until each child has a row of its own in the record, which a take answers
+    pub(super) fn placed_away(
+        &self,
+        client: &mut impl GenericClient,
+        by: &meridian_changes::TookOver,
+    ) -> Result<Away> {
+        let mut away = Away::new();
+        let Some(placing) = self.placing.get().filter(|_| by.token.is_some()) else {
+            return Ok(away);
+        };
+        let unanswered: Vec<(String, u64)> = client
+            .query(
+                // One a split closed is no item and admits no write (M2
+                // 2.2; `heads_in`): the seed gave it no row.
+                "SELECT dataset, writer_group, head FROM lake_partition
+                  WHERE state = 'open' AND closed_at IS NULL ORDER BY dataset",
+                &[],
+            )
+            .map_err(unavailable)?
+            .iter()
+            .filter(|head| owned_in_row(self.groups, head))
+            .map(|head| {
+                (
+                    head.get::<_, String>(0),
+                    head.get::<_, i64>(2).max(0) as u64,
+                )
+            })
+            .filter(|(range, _)| !by.answers(range))
+            .collect();
+        if unanswered.is_empty() {
+            return Ok(away);
+        }
+        let unread = |words: String| {
+            StoreError::Unavailable(format!(
+                "the ownership record's rows of the ranges this writer's take did not answer \
+                 cannot be read ({words}): nothing is raised"
+            ))
+        };
+        // Asked no more once it has not answered: each ask waits as long.
+        let mut record = (placing.open)().map_err(|failed| silent(&failed));
+        // One group's take names no dataset begun since the seed, which may
+        // be every one: their rows are read together.
+        let all = match &mut record {
+            Ok(client) if !self.groups.several() => Some(rows_of_all(client)),
+            _ => None,
+        };
+        let (mine, count) = (self.groups.mine(), self.groups.count());
+        for (range, head) in unanswered {
+            let item = Item {
+                store: LAKE.into(),
+                item: range,
+            };
+            let row = match (&all, &mut record) {
+                (Some(Ok(rows)), _) => Ok(rows.get(&item.item).cloned()),
+                (Some(Err(words)), _) => Err(words.clone()),
+                (None, Ok(client)) => {
+                    assignment::now(client, &item).map_err(silent_where_cancelled)
+                }
+                (None, Err(words)) => Err(words.clone()),
+            };
+            match row {
+                Ok(Some(row)) if row.placed_away(mine, count, self.database) => {
+                    let words = elsewhere(&item.item, &row);
+                    let held = match row.names_another(mine, count) {
+                        true => Ok(words),
+                        false => Err(words),
+                    };
+                    away.insert(item.item, held);
+                }
+                // Past the count, short of its last move's close: served by
+                // no group, as one the take answered (`raise`).
+                Ok(Some(row)) if row.writer_group >= count => {
+                    let short = row.short_of_close(&item.item, &self.named_here(), head);
+                    away.extend(short.map(|words| (item.item, Ok(words))));
+                }
+                Ok(_) => {}
+                Err(words) if crate::range::dataset_of(&item.item) != item.item => {
+                    let held = not_asked(&item.item, &words);
+                    away.insert(item.item, Err(held));
+                    record = Err(words);
+                }
+                Err(words) => return Err(unread(words)),
+            }
+        }
+        Ok(away)
+    }
+
+    /// Each range of `away` held unserved by this writer: its row here is
+    /// below the token this writer took, and a commit would raise it (M2
+    /// 3.3, higher). Until it is opened here again, a write finds it placed
+    /// here ([`Self::ask_held`]), or this writer's next raise.
+    pub(super) fn hold_away(&self, away: &Away) {
+        for (range, held) in away {
+            let (Ok(words) | Err(words)) = held;
+            tracing::warn!(range, %words, "a range open here is not raised");
+            self.fence
+                .hold_as_recorded(range, words.clone(), held.is_ok());
+        }
+    }
+
     /// `item`'s token learnt from the record's row for it, where this
     /// writer finds its head held above the token it holds for it (M2 2.3:
     /// a token per item, from the record; 4.2 step 5; 7.1: the refreshed
     /// map is the learn; DL 2026-12-20, ruling A): a range moved into this
-    /// writer's group, its head opened under the switch's token. Three
+    /// writer's group, its head opened under the switch's token. Four
     /// ways:
     ///
     /// - **Learnt** where the row names this writer's group and this
@@ -200,7 +379,11 @@ impl PostgresStore {
     ///   never learns its successor's token.
     /// - **Refused** -- nothing learnt, and the head decides as before --
     ///   where the record is not wired, holds no row of it, or its row
-    ///   names another group or database, or a seat taken since.
+    ///   names another group or database, or a seat another holds.
+    /// - **Asked again** where the seat is this same member's at another
+    ///   token than the one it holds: its own later take, made for another
+    ///   of its databases, deposes nobody (4.1 step 4). Never compared, and
+    ///   the look comes forward and takes the seat again (4.6).
     /// - **Not read** where the record does not answer: that item's write
     ///   alone is refused, to be asked again, naming the control database
     ///   and the item -- never compared, so never fenced, and its writer
@@ -223,19 +406,8 @@ impl PostgresStore {
                  ({words}): ask again"
             ))
         };
-        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
         let mine = self.groups.mine();
-        let mut row = None;
-        for item in crate::range::lineage(item) {
-            let held = Item {
-                store: LAKE.into(),
-                item,
-            };
-            row = assignment::now(&mut client, &held).map_err(unread)?;
-            if row.is_some() {
-                break;
-            }
-        }
+        let (row, seat) = self.placed_now(placing, &lakes(item)).map_err(unread)?;
         let Some(row) = row else {
             return Ok(());
         };
@@ -245,18 +417,56 @@ impl PostgresStore {
         let Some(seated) = (placing.seated)() else {
             return Ok(());
         };
-        let seat = Seat {
-            store: LAKE.into(),
-            writer_group: mine,
-            writer_groups: self.groups.count(),
-        };
-        let now = meridian_changes::seat::now(&mut client, &seat)
-            .map_err(|failed| unread(silent_where_cancelled(failed)))?;
-        if now.holder.as_deref() == Some(seated.holder.as_str())
-            && (now.generation, now.epoch) == (seated.seat.generation, seated.seat.epoch)
-        {
-            self.fence.learn(item, row.token, row.database);
-            self.groups.assign(item, Some(mine));
+        if !self.still_seated(&seat.map_err(unread)?, item, &seated)? {
+            return Ok(());
+        }
+        self.fence.learn(item, row.token, row.database);
+        self.groups.assign(item, Some(mine));
+        Ok(())
+    }
+
+    /// Whether this member still holds its group's seat at the token it took
+    /// it under, as `seated` says it. Refused, to be asked again, where the
+    /// record holds it as this same member's at another: its own later take,
+    /// its answer lost. The next look takes the seat again (M2 4.6).
+    fn still_seated(&self, now: &Now, item: &str, seated: &assignment::Mover) -> Result<bool> {
+        if now.holder.as_deref() != Some(seated.holder.as_str()) {
+            return Ok(false);
+        }
+        if (now.generation, now.epoch) != (seated.seat.generation, seated.seat.epoch) {
+            self.fence.seat_found_at(Token {
+                generation: now.generation,
+                epoch: now.epoch,
+            });
+            self.watch.unsettled();
+            return Err(StoreError::Unavailable(meridian_changes::seat::held_since(
+                item,
+                &self.its_seat(),
+                now,
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Before the transaction of a write to `dataset` of rows with `anchors`:
+    /// each range they go to that this writer holds as the record had it at
+    /// its raise, asked of the record again ([`Self::ask_held`]). Nothing is
+    /// read, `anchors` included, where nothing is held.
+    pub(super) fn asked_first(
+        &self,
+        dataset: &str,
+        anchors: impl FnOnce() -> Result<std::collections::BTreeSet<u16>>,
+    ) -> Result<()> {
+        let held = self.held_ranges(dataset);
+        if held.is_empty() {
+            return Ok(());
+        }
+        let anchors = anchors()?;
+        for range in held {
+            let (_, lo, hi) = crate::range::parse(&range);
+            if anchors.range(lo..=hi).next().is_some() {
+                self.ask_held(&range)?;
+            }
         }
         Ok(())
     }
@@ -284,6 +494,226 @@ impl PostgresStore {
         }
     }
 
+    /// The anchors a transaction recording `rows` of `dataset` places them
+    /// by, for [`Self::asked_first`]: each key's as it is held, by the look
+    /// that transaction makes, whichever subject the row names. Its own look,
+    /// not [`crate::service::anchors_of_rows`], as it guards the transaction:
+    /// a key not held goes by each subject it is sent under, where the
+    /// transaction goes by the first, so it asks of more ranges, never fewer.
+    pub(super) fn recorded_by<'a>(
+        &self,
+        dataset: &str,
+        rows: impl Iterator<Item = &'a Observation> + Clone,
+    ) -> Result<std::collections::BTreeSet<u16>> {
+        let mut conn = self.conn()?;
+        let from_latest = self.latest_all(&mut *conn)?;
+        let latest = latest_of_each(&mut *conn, dataset, rows.clone(), from_latest)?;
+        Ok(rows
+            .map(|row| {
+                latest
+                    .get(&key_of(row))
+                    .map_or_else(|| crate::range::hash(row.subject()), |held| held.anchor)
+            })
+            .collect())
+    }
+
+    /// The ranges of `dataset` this writer holds as the record had them.
+    pub(super) fn held_ranges(&self, dataset: &str) -> Vec<String> {
+        let mut held = self.fence.held_as_recorded();
+        held.retain(|range| crate::range::is_of(range, dataset));
+        held
+    }
+
+    /// `item`, where it is held as the record had it at this writer's raise,
+    /// asked of the record again, with no lock, no transaction and no
+    /// connection to this database held meanwhile (M2 2.3; 3.3): its mover,
+    /// in another process, may have copied it again or moved it back since.
+    /// Refused where the record does not answer. Else its write goes on, and
+    /// is answered by the range's row where that names another writer, or by
+    /// [`Self::served_now`]. Another group's by the record and by its row
+    /// here, it is not this writer's to hold: the hold ends.
+    pub(super) fn ask_held(&self, item: &str) -> Result<()> {
+        if self.placing.get().is_none() || !self.fence.is_held_as_recorded(item) {
+            return Ok(());
+        }
+        let row = self.recorded_row(item).map_err(|unread| {
+            self.fence.ask_again(item, unread.clone());
+            StoreError::Unavailable(unread)
+        })?;
+        let (mine, count) = (self.groups.mine(), self.groups.count());
+        if let Some(placing) = self.placing.get() {
+            let mut answered = placing.answered.lock().expect("answers poisoned");
+            answered.insert(item.to_string(), row.clone());
+        }
+        let away = row.filter(|row| row.placed_away(mine, count, self.database));
+        let given = away
+            .as_ref()
+            .filter(|row| row.moving_to.is_none() && row.writer_group != mine)
+            .map(|row| row.writer_group);
+        if let (Some(group), Err(words)) = (given, self.fence.serves(item)) {
+            if self
+                .range_tip(item)?
+                .is_some_and(|tip| tip.writer_group == Some(group))
+            {
+                self.fence
+                    .serve_held_for(&BTreeMap::from([(item.to_string(), words)]));
+                return Ok(());
+            }
+        }
+        match away {
+            None => self.fence.record_answered(item, Ok(())),
+            Some(row) if row.names_another(mine, count) => {
+                self.fence.record_answered(item, Err(elsewhere(item, &row)))
+            }
+            Some(row) => self.fence.ask_again(item, elsewhere(item, &row)),
+        }
+        Ok(())
+    }
+
+    /// Refused where this writer holds `item` and does not serve it (M2
+    /// 4.1, the new owner's side, per item; E3). One held as the record had
+    /// it, which the record has answered since ([`Self::ask_held`]), is
+    /// compared with its row in `tx`: served from here where neither holds
+    /// it any more. Any other is refused from memory: nothing is waited for
+    /// under the locks `tx` holds.
+    pub(super) fn served_now(&self, tx: &mut Transaction<'_>, item: &str) -> Result<()> {
+        let Err(words) = self.fence.serves(item) else {
+            return Ok(());
+        };
+        if !self.fence.is_record_answered(item) {
+            return Err(self.held_unserved(item, words));
+        }
+        // The answer read before the lock: the record places the range
+        // elsewhere only after its row here is let go, which `tx` sees.
+        let answered = self.placing.get().and_then(|placing| {
+            let answered = placing.answered.lock().expect("answers poisoned");
+            answered.get(item).cloned()
+        });
+        match answered {
+            Some(row) => self.admitted_as(tx, item, row)?,
+            None => return Err(StoreError::Unavailable(words)),
+        }
+        self.fence
+            .serve_held_for(&BTreeMap::from([(item.to_string(), words)]));
+        self.fence
+            .serves(item)
+            .map_err(|words| self.held_unserved(item, words))
+    }
+
+    /// What refuses a write to `item`, held unserved with `words`: told
+    /// apart by its hold, never by them. One held since with others is not
+    /// known, so to be asked again.
+    fn held_unserved(&self, item: &str, words: String) -> StoreError {
+        if self.fence.is_stated(item, &words) {
+            StoreError::Unserved(words)
+        } else {
+            StoreError::Unavailable(words)
+        }
+    }
+
+    /// The record's row for `item`; none where it holds none, or no record
+    /// is wired. An error in the words to refuse with where it does not
+    /// answer.
+    fn recorded_row(&self, item: &str) -> std::result::Result<Option<Assigned>, String> {
+        let Some(placing) = self.placing.get() else {
+            return Ok(None);
+        };
+        let unread = |words: String| {
+            format!(
+                "{item}'s row in the control database cannot be read ({words}): not raised, ask \
+                 again"
+            )
+        };
+        let (open, named) = (Arc::clone(&placing.open), lakes(item));
+        in_time(move || {
+            let mut record = open().map_err(|failed| silent(&failed))?;
+            assignment::now(&mut record, &named).map_err(silent_where_cancelled)
+        })
+        .map_err(unread)
+    }
+
+    /// This writer's group's seat.
+    fn its_seat(&self) -> Seat {
+        Seat {
+            store: LAKE.into(),
+            writer_group: self.groups.mine(),
+            writer_groups: self.groups.count(),
+        }
+    }
+
+    /// The record's row for `item`, else for the nearest range it was split
+    /// from ([`crate::range::lineage`]), and this group's seat read after it,
+    /// all in one deadline ([`in_time`]). The seat's own failure is its
+    /// own: a row that decides alone needs no seat.
+    fn placed_now(&self, placing: &Placing, item: &Item) -> std::result::Result<Read, String> {
+        let (open, seat, item) = (Arc::clone(&placing.open), self.its_seat(), item.clone());
+        in_time(move || {
+            let mut client = open().map_err(|failed| silent(&failed))?;
+            let mut row = None;
+            for named in crate::range::lineage(&item.item) {
+                row =
+                    assignment::now(&mut client, &lakes(&named)).map_err(silent_where_cancelled)?;
+                if row.is_some() {
+                    break;
+                }
+            }
+            let seat = meridian_changes::seat::now(&mut client, &seat);
+            Ok((row, seat.map_err(silent_where_cancelled)))
+        })
+    }
+
+    /// Refused, with nothing raised, where the record places the open range
+    /// `item`, its head below this writer's token for it, elsewhere, or where
+    /// it is behind the sequence its last move closed at: this writer's
+    /// raise passed it by, or a failover brought it back (M2 2.2; 4.2 step
+    /// 5; 4.6). A record that does not answer refuses that write alone, to
+    /// be asked again. One the record holds no row of is raised, as a take
+    /// raises it. Read under the row's lock in `tx`, at the first write to a
+    /// head below its writer's token alone -- a dataset's first, made below
+    /// it (3.3 N1), and one its writer's raise did not reach: every write
+    /// after finds it at the token.
+    pub(super) fn admitted_below(&self, tx: &mut Transaction<'_>, item: &str) -> Result<()> {
+        let row = self.recorded_row(item).map_err(StoreError::Unavailable)?;
+        self.admitted_as(tx, item, row)
+    }
+
+    /// [`Self::admitted_below`], by the record's `row` for `item`.
+    fn admitted_as(
+        &self,
+        tx: &mut Transaction<'_>,
+        item: &str,
+        row: Option<Assigned>,
+    ) -> Result<()> {
+        let Some(row) = row else {
+            return Ok(());
+        };
+        let (mine, count) = (self.groups.mine(), self.groups.count());
+        if row.placed_away(mine, count, self.database) {
+            // In this writer's own other database, it is nobody else's to
+            // record: asked again, never passed over by the stream.
+            // INTERIM(v32): where a failover left a range short of its last move's close in the database the ownership record places it in, and another failover reopened its old row, further on, in another database of the same writer group, each write to it goes to the further one and is refused here, UNAVAILABLE naming the range and the record's database, and that group's stream stops behind it, until the range's mover has copied it again from the one other database holding it whole at that close, or, where not exactly one does or a database holds it past that close, until a person restores it
+            let words = elsewhere(item, &row);
+            return Err(match row.names_another(mine, count) {
+                true => StoreError::Unserved(words),
+                false => StoreError::Unavailable(words),
+            });
+        }
+        if row.closed_sequence.is_none() {
+            return Ok(());
+        }
+        let head: i64 = tx
+            .query_one(
+                "SELECT head FROM lake_partition WHERE dataset = $1",
+                &[&item],
+            )
+            .map_err(unavailable)?
+            .get(0);
+        match row.short_of_close(item, &self.named_here(), head.max(0) as u64) {
+            Some(words) => Err(StoreError::Unserved(words)),
+            None => Ok(()),
+        }
+    }
+
     /// `dataset` placed: its row as the record holds it where there is one,
     /// else inserted for this group where the record's count makes it this
     /// group's; within the write's deadline, the record's calls each
@@ -301,31 +731,17 @@ impl PostgresStore {
                     .into(),
             ));
         }
-        let item = Item {
-            store: LAKE.into(),
-            item: dataset.to_string(),
-        };
+        let item = lakes(dataset);
         let mine = self.groups.mine();
-        let mut client = (placing.open)().map_err(|failed| begun_not(silent(&failed)))?;
-        let held = assignment::now(&mut client, &item)
-            .map_err(|failed| begun_not(silent_where_cancelled(failed)))?;
+        let (held, seat) = self.placed_now(placing, &item).map_err(begun_not)?;
         let assigned = match held {
             Some(assigned) => assigned,
             None => {
                 // The owner over the record's count, never this member's
                 // configured one (4.3 step 5).
-                let seat = Seat {
-                    store: LAKE.into(),
-                    writer_group: mine,
-                    writer_groups: self.groups.count(),
-                };
-                let count = meridian_changes::seat::now(&mut client, &seat)
-                    .map_err(|failed| begun_not(silent_where_cancelled(failed)))?
-                    .writer_groups
-                    .ok_or_else(|| {
-                        begun_not("the ownership record holds no count for the lake yet".into())
-                    })?;
-                drop(client);
+                let count = seat.map_err(begun_not)?.writer_groups.ok_or_else(|| {
+                    begun_not("the ownership record holds no count for the lake yet".into())
+                })?;
                 let owner = meridian_changes::groups::owner(dataset, count);
                 if owner != mine {
                     meridian_bus::owners::hand_to(owner);
@@ -367,20 +783,22 @@ impl PostgresStore {
                     database: Some(self.database),
                     moving_to: None,
                     token,
+                    closed_sequence: None,
+                    // Its insert answers the token alone.
+                    item_epoch: None,
                 })
             }
             Err(NotSet::Failed(words)) => Err(begun_not(words)),
             Err(NotSet::Refused(words)) => {
-                let mut client = (placing.open)().map_err(|failed| begun_not(silent(&failed)))?;
-                let held = assignment::now(&mut client, item)
-                    .map_err(|failed| begun_not(silent_where_cancelled(failed)))?;
+                let (held, seat) = self.placed_now(placing, item).map_err(&begun_not)?;
                 if let Some(held) = held {
                     return Ok(held);
                 }
+                self.still_seated(&seat.map_err(&begun_not)?, dataset, &by)?;
                 // Refused and still not there: split, its ranges held where
                 // this member has not read them (DL 2026-12-22, follow-up 1).
                 // Read now, so the write asked again goes to them.
-                self.read_ranges_from_record(&mut client, dataset);
+                self.read_ranges_from_record(placing, dataset);
                 Err(begun_not(format!("{words}: ask again")))
             }
         }
@@ -389,13 +807,17 @@ impl PostgresStore {
     /// The writer group of each range of `dataset`, as the record names it,
     /// read into this member's view. Not read, the view is read again on its
     /// own timer.
-    fn read_ranges_from_record(&self, client: &mut postgres::Client, dataset: &str) {
-        match assignment::list(client, LAKE, None) {
-            Ok(listed) => {
-                for held in listed.items {
-                    if held.item != dataset && crate::range::dataset_of(&held.item) == dataset {
-                        self.groups
-                            .assign(&held.item, Some(held.assigned.writer_group));
+    fn read_ranges_from_record(&self, placing: &Placing, dataset: &str) {
+        let open = Arc::clone(&placing.open);
+        let rows = in_time(move || {
+            let mut client = open().map_err(|failed| silent(&failed))?;
+            rows_of_all(&mut client)
+        });
+        match rows {
+            Ok(rows) => {
+                for (item, row) in rows {
+                    if item != dataset && crate::range::dataset_of(&item) == dataset {
+                        self.groups.assign(&item, Some(row.writer_group));
                     }
                 }
             }
@@ -408,7 +830,9 @@ impl PostgresStore {
     /// The row the record holds of `dataset`, answered for this writer: its
     /// token where it names this group in this database; another group's,
     /// "not the owner" naming it; another database's, or one under a move,
-    /// refused naming where.
+    /// refused naming where. One a move closed was held here and its row is
+    /// lost: held unserved and named, copied again and never begun again at
+    /// 1 over the rows it had (M2 4.2 step 5).
     fn placed_here(&self, dataset: &str, assigned: &Assigned) -> Result<Token> {
         let mine = self.groups.mine();
         // Before its group, which the count may have left behind too.
@@ -445,6 +869,69 @@ impl PostgresStore {
             )));
         }
         self.groups.assign(dataset, Some(mine));
+        if let Some(closed) = assigned.closed_sequence {
+            return Err(self.not_at_the_close(dataset, closed, 0));
+        }
         Ok(assigned.token)
     }
+}
+
+/// A row of the record, and a seat read after it.
+type Read = (Option<Assigned>, std::result::Result<Now, String>);
+
+/// The record's row of each of the lake's items, in one statement. An error
+/// in the words of its silence.
+fn rows_of_all(
+    record: &mut impl GenericClient,
+) -> std::result::Result<BTreeMap<String, Assigned>, String> {
+    let listed = assignment::list(record, LAKE, None).map_err(silent_where_cancelled)?;
+    Ok(listed
+        .items
+        .into_iter()
+        .map(|held| (held.item, held.assigned))
+        .collect())
+}
+
+/// `item` of the lake, as the record names it.
+fn lakes(item: &str) -> Item {
+    Item {
+        store: LAKE.into(),
+        item: item.to_string(),
+    }
+}
+
+/// Refused, to be asked again: `partition` is written in no database that
+/// answered, and `database`, which may hold it, did not.
+pub(crate) fn whereabouts_unread(
+    partition: &str,
+    database: u32,
+    failed: &StoreError,
+) -> StoreError {
+    StoreError::Unavailable(format!(
+        "where {partition} is written is not known: lake database {database}, which may hold it, \
+         could not be read ({failed}): ask again"
+    ))
+}
+
+/// Why `range`, a split's child open here that its writer's take did not
+/// name, is not served yet: the record did not answer where it is.
+fn not_asked(range: &str, words: &str) -> String {
+    meridian_changes::not_served(
+        range,
+        &format!("where the ownership record places it cannot be read ({words}): ask again"),
+    )
+}
+
+/// Why `range`, open here, is not served by this writer: `row` places it
+/// elsewhere.
+fn elsewhere(range: &str, row: &Assigned) -> String {
+    meridian_changes::not_served(
+        range,
+        &format!(
+            "the ownership record places it in writer group {}, database {}, not with this writer",
+            row.writer_group,
+            row.database
+                .map_or_else(|| "none".to_string(), |d| d.to_string()),
+        ),
+    )
 }

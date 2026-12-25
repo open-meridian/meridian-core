@@ -139,16 +139,12 @@ fn a_partitions_move_is_switched_in_the_record_and_opened_under_its_new_token() 
     let (url, stores, record) = seated_book("bor_move_record");
     let partition = group_zeros(&record, 0);
     let before = now(&record, &partition);
-    let mover = Mover::new(
+    let mover = mover_over(
         vec![Arc::clone(&stores[0])],
         stores[0].groups(),
-        Settings {
-            switch: std::time::Duration::from_secs(2),
-            ..Default::default()
-        },
-        Arc::new(meridian_clock::SystemClock),
-    )
-    .through_record(opener(&record), fixed(mover_of(&record)));
+        &record,
+        mover_of(&record),
+    );
     let ended = mover
         .run(&partition, 1, &Asked::default())
         .expect("the move ran");
@@ -283,9 +279,15 @@ async fn a_move_asked_of_the_running_book_is_intended_and_switched_in_the_record
     let again = blocking(|| {
         meridian_changes::seat::take_again(&*open, &seat, "bor-0", "a new timeline", taken.epoch)
             .unwrap()
+            .token
     });
     assert!(again > taken, "{again:?} {taken:?}");
     *held.lock().unwrap() = Some(again);
+    let seat_now = assignment::Mover {
+        holder: "bor-0".into(),
+        seat: again,
+    };
+    blocking(|| movers::take_raised(&stores[..1], &record, &seat_now));
     let changed = blocking(|| causes(&record, &partition));
     let reason = "spread the book over both writer groups";
     send(
@@ -343,16 +345,8 @@ fn a_move_its_mover_stopped_in_before_the_switch_is_undone_or_finished_from_the_
     let (url, stores, record) = seated_book("bor_move_crash");
     let (undone, finished) = (group_zeros(&record, 0), group_zeros(&record, 1));
     let mover = |seat: assignment::Mover| {
-        Mover::new(
-            vec![Arc::clone(&stores[0])],
-            stores[0].groups(),
-            Settings {
-                switch: std::time::Duration::from_secs(2),
-                ..Default::default()
-            },
-            Arc::new(meridian_clock::SystemClock),
-        )
-        .through_record(opener(&record), fixed(seat))
+        let stores = vec![Arc::clone(&stores[0])];
+        mover_over(stores.clone(), stores[0].groups(), &record, seat)
     };
     let first = mover(mover_of(&record));
     let stops = |point: &str, partition: &str| {
@@ -423,25 +417,6 @@ fn a_move_its_mover_stopped_in_before_the_switch_is_undone_or_finished_from_the_
 }
 
 // ---- Rows part 4c-iv ------------------------------------------------------
-
-/// A mover over `stores` through `record`, at `seat`, its groups `groups`.
-pub(super) fn mover_over(
-    stores: Vec<Arc<PostgresStore>>,
-    groups: Groups,
-    record: &Scratch,
-    seat: assignment::Mover,
-) -> Mover {
-    Mover::new(
-        stores,
-        groups,
-        Settings {
-            switch: std::time::Duration::from_secs(2),
-            ..Default::default()
-        },
-        Arc::new(meridian_clock::SystemClock),
-    )
-    .through_record(opener(record), fixed(seat))
-}
 
 /// `mover` run on `partition` to group 1, stopped at `point`.
 pub(super) fn stopped_at(mover: &Mover, point: &str, partition: &str) {
@@ -600,7 +575,7 @@ fn a_move_finished_at_a_later_generation_fences_the_sources_head_before_the_targ
     // source let go in database 0 and the copy in database 1.
     let deposing = record.to_string();
     points::arm(
-        "book.switch.copied",
+        "book.switch.committed",
         &partition,
         Arc::new(move |_: &str| -> Result<(), String> {
             let url = deposing.clone();
@@ -619,7 +594,7 @@ fn a_move_finished_at_a_later_generation_fences_the_sources_head_before_the_targ
         }),
     );
     let ran = first.run(&partition, 1, &Asked::default());
-    points::disarm("book.switch.copied", &partition);
+    points::disarm("book.switch.committed", &partition);
     assert!(ran.is_err(), "its switch refused: {ran:?}");
     assert_eq!(now(&record, &partition).moving_to, Some((1, 1)));
     let (_, epoch, generation, state) = head(&urls[0], &partition);
@@ -661,15 +636,15 @@ fn a_move_finished_at_a_later_generation_fences_the_sources_head_before_the_targ
     );
     super::moved_in::opened_by_its_writer(&[&urls[0], &urls[1]], &record, &partition);
     // The straggler: the source's member reopens it under its old token.
-    let reopened = stores[0].reopen_let_go(&partition, 0, straggler);
+    let reopened = stores[0].reopen_let_go(&partition, 0, straggler, None);
     let open: Vec<usize> = (0..2)
         .filter(|d| head(&urls[*d], &partition).3 == "open")
         .collect();
     assert_eq!(open, [1], "one head open, the target's: {reopened:?}");
-    let (_, epoch, generation, state) = head(&urls[0], &partition);
+    let (_, _, generation, state) = head(&urls[0], &partition);
     assert_eq!(
-        (generation as u32, epoch, state.as_str()),
-        (g + 1, 0, "let-go"),
+        (generation as u32, state.as_str()),
+        (g + 1, "let-go"),
         "the source fenced at the later generation, its state unchanged"
     );
 }
@@ -1212,15 +1187,11 @@ fn deposed_across(
     by: &str,
 ) -> meridian_bor::postgres::Tip {
     use meridian_changes::moves::points;
-    let first = mover_over(
-        stores.to_vec(),
-        stores[0].groups(),
-        record,
-        mover_of(record),
-    );
+    let groups = stores[0].groups();
+    let first = mover_over(stores.to_vec(), groups, record, mover_of(record));
     let (deposing, by) = (record.to_string(), by.to_string());
     points::arm(
-        "book.switch.copied",
+        "book.switch.committed",
         partition,
         Arc::new(move |_: &str| -> Result<(), String> {
             let url = deposing.clone();
@@ -1239,7 +1210,7 @@ fn deposed_across(
         }),
     );
     let ran = first.run(partition, 1, &Asked::default());
-    points::disarm("book.switch.copied", partition);
+    points::disarm("book.switch.committed", partition);
     assert!(ran.is_err(), "its switch refused: {ran:?}");
     assert_eq!(now(record, partition).moving_to, Some((1, 1)));
     let source = stores[0].tip(partition).unwrap().expect("a head");
@@ -1302,6 +1273,8 @@ fn a_move_between_databases_stopped_before_its_switch_is_finished_by_the_next_ho
         "the source stays let go"
     );
     assert_eq!(stores[1].serves(&partition), Ok(()), "served once opened");
+    let there = stores[1].accounts_in(&partition).unwrap();
+    assert_eq!(there, [account], "opened with its accounts");
 }
 
 /// Rows part 4c-v, item 3 (DL 2026-12-19, M2 batch 1219b item 1, the undo's
@@ -1335,10 +1308,10 @@ fn a_move_between_databases_undone_at_a_later_generation_fences_the_copy_before_
         (0, Some(0), None),
         "undone"
     );
-    let (_, epoch, generation, state) = head(&urls[1], &partition);
+    let (_, _, generation, state) = head(&urls[1], &partition);
     assert_eq!(
-        (generation as u32, epoch, state.as_str()),
-        (g, 0, "let-go"),
+        (generation as u32, state.as_str()),
+        (g, "let-go"),
         "the copy fenced at the later generation, still let go"
     );
     assert_eq!(open_in(&urls, &partition), [0], "the source open again");
@@ -1354,6 +1327,7 @@ fn a_move_between_databases_undone_at_a_later_generation_fences_the_copy_before_
         1,
         &source.head_digest,
         Some(straggler),
+        None,
     );
     assert_eq!(
         open_in(&urls, &partition),
@@ -1365,7 +1339,7 @@ fn a_move_between_databases_undone_at_a_later_generation_fences_the_copy_before_
 /// Rows part 4c-v, item 4 (M2 4.2, Crashes, after step 4: "the target ...
 /// finishes step 5 from the record"): a move between databases switched in
 /// the record whose target's open then failed (`Switched::LetGo`) leaves
-/// the target's head let go at sequence 0 beside its copy; the target
+/// the target's head let go at the close, its copy's last commit; the target
 /// group's writer opens it from the record at the source's close under the
 /// record's token, and it is served. The mover's sweep opens nothing at
 /// another group's partition (DL 2026-12-20, ruling A). Before 4c-v, no
@@ -1405,7 +1379,10 @@ fn a_target_left_let_go_after_its_switch_is_opened_by_the_sweep_at_the_sources_c
     let source = stores[0].tip(&partition).unwrap().expect("a head");
     assert!(source.let_go, "{source:?}");
     let pointer = stores[1].tip(&partition).unwrap().expect("a head");
-    assert!(pointer.let_go && pointer.head == 0, "{pointer:?}");
+    assert!(
+        pointer.let_go && pointer.head == source.head,
+        "let go at the source's close by the copy's last commit: {pointer:?}"
+    );
     let next = mover_over(
         stores.clone(),
         stores[0].groups(),
@@ -1458,7 +1435,7 @@ fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written
     assert_eq!(now(&record, &partition).moving_to, None);
     assert_eq!(open_in(&urls, &partition), [0]);
     let copy = stores[1].tip(&partition).unwrap().expect("the copy's head");
-    assert!(copy.let_go && copy.held > copy.head, "{copy:?}");
+    assert!(copy.let_go && copy.held == copy.head, "{copy:?}");
     // The target group's writer in its own database.
     let one = Arc::new(
         PostgresStore::connect(&urls[1], 4)
@@ -1486,3 +1463,16 @@ fn a_copy_left_in_the_other_database_after_an_undo_is_neither_served_nor_written
         "no entry twice: {journal:?}"
     );
 }
+
+#[path = "moves/closes.rs"]
+mod closes;
+#[path = "moves/movers.rs"]
+pub(super) mod movers;
+pub(super) use movers::mover_over;
+use movers::{mover_unraised, take_raised};
+
+#[path = "moves/raises.rs"]
+mod raises;
+
+#[path = "moves/seeded.rs"]
+mod seeded;

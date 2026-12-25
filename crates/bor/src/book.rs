@@ -989,17 +989,17 @@ impl Book {
                 )),
                 Act::Accepted { execution_ids, .. } => {
                     for id in execution_ids {
-                        if let Some(held) = self
-                            .ledger
-                            .executions
-                            .get(id)
-                            .filter(|held| !held.factor_row.awaited.is_empty())
-                        {
+                        let Some(held) = self.ledger.executions.get(id) else {
+                            continue;
+                        };
+                        // The factor this accept takes, or its report took.
+                        let row = crate::factors::taken_in(body, id).unwrap_or(&held.factor_row);
+                        if !row.awaited.is_empty() {
                             marks.push((
                                 0,
                                 all,
                                 held.execution.instrument_id.clone(),
-                                held.factor_row.awaited.clone(),
+                                row.awaited.clone(),
                             ));
                         }
                     }

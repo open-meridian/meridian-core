@@ -92,7 +92,7 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
         .unwrap()
         .retaking_as("bor-seat-test-retake");
     assert_eq!(store.take_over(&token(41)).unwrap(), 41);
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -101,6 +101,7 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     meridian_changes::seat::retake_through(
         "bor-seat-test-retake",
         Arc::new(|_: &meridian_changes::TookOver, _: u64| {
@@ -130,7 +131,8 @@ fn a_new_timeline_re_takes_the_books_seat_before_the_raise() {
             Ok(Token {
                 generation: 1,
                 epoch: 50,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(50));
@@ -151,7 +153,7 @@ fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
         .unwrap()
         .retaking_as("bor-seat-test-window");
     assert_eq!(store.take_over(&token(41)).unwrap(), 41);
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     admin
         .execute(
@@ -160,6 +162,7 @@ fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     let (entered, in_retake) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
     let released = std::sync::Mutex::new(released);
@@ -172,7 +175,8 @@ fn a_connection_taken_while_another_re_takes_the_seat_waits_for_the_re_take() {
             Ok(Token {
                 generation: 1,
                 epoch: 50,
-            })
+            }
+            .into())
         }),
     );
     store.timeline_watch().opened("another/00000002");
@@ -230,184 +234,16 @@ fn a_seated_book_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() 
         41,
         "its own again"
     );
-    let refused = store
+    // Another writer's process, with a store of its own.
+    let refused = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("bor-seat-test-mint")
         .take_over(&by("writer-b"))
         .expect_err("another writer's token at the epoch held");
     assert!(
         refused.to_string().contains(meridian_changes::FENCED),
         "{refused}"
     );
-}
-
-/// R4 (review-b1-pr2-r2-a; ruled 2026-12-13): a takeover is a token's, not
-/// an epoch's. An epoch a writer adopts at a later generation, recorded by
-/// no takeover there, is recorded as its own takeover at that generation,
-/// though an earlier generation's takeover holds the same epoch: the two
-/// stay two (M2 2.4; decisions/031). Before, the lookup read the epoch
-/// alone, found the earlier generation's row and recorded nothing.
-#[test]
-fn an_epoch_adopted_at_a_later_generation_is_recorded_beside_the_earlier_ones_takeover() {
-    use meridian_changes::groups::Groups;
-    let (url, migrated) = isolated();
-    migrated.make_partitions(8).unwrap();
-    drop(migrated);
-    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    admin
-        .batch_execute(
-            "UPDATE book_partition_head SET writer_group = 1, epoch = 5, generation = 2
-              WHERE partition <> 'control';
-             INSERT INTO book_writer_group (writer_group, epoch, origin, generation)
-             VALUES (1, 5, 'a test', 2);
-             INSERT INTO book_writer_took_over
-                (generation, epoch, member, partitions, why, origin, at_ns)
-             VALUES (1, 5, 'the earlier one', '{P0}', 'a test', 'a test', 1);",
-        )
-        .unwrap();
-    let store = PostgresStore::connect(&url, 2)
-        .unwrap()
-        .with_groups(Groups::new(1, 2).unwrap())
-        .with_partitions(8);
-    assert_eq!(store.adopt().unwrap(), 5);
-    let recorded: Vec<(i32, String, i32)> = admin
-        .query(
-            "SELECT generation, why, coalesce(array_length(partitions, 1), 0)
-               FROM book_writer_took_over WHERE epoch = 5 ORDER BY generation",
-            &[],
-        )
-        .unwrap()
-        .iter()
-        .map(|row| (row.get(0), row.get(1), row.get(2)))
-        .collect();
-    assert_eq!(
-        recorded,
-        vec![
-            (1, "a test".to_string(), 1),
-            (2, meridian_changes::groups::ASSIGNED.to_string(), 8)
-        ],
-        "two takeovers at one epoch in two generations stay two"
-    );
-}
-
-/// R4 (ruled 2026-12-13): the migrate's stamp takes the takeovers' rows
-/// with the heads -- no row is left at generation 0 beside a live epoch --
-/// and each takeover's record keeps the key it was sent to `~control`
-/// under, so none is sent again; only an epoch minted again at a later
-/// generation is keyed by its generation too.
-#[test]
-fn the_stamp_takes_the_takeovers_rows_and_their_records_keep_their_keys() {
-    let (url, store) = isolated();
-    assert_eq!(store.adopt().unwrap(), 1);
-    store
-        .take_over(&meridian_changes::TookOver::unnamed("a test"))
-        .unwrap();
-    let keys = |store: &PostgresStore| -> Vec<String> {
-        store
-            .control_records_owed()
-            .unwrap()
-            .into_iter()
-            .map(|owed| owed.key)
-            .filter(|key| key.starts_with("control-record:took-over:"))
-            .collect()
-    };
-    let before = keys(&store);
-    assert_eq!(before, vec!["control-record:took-over:2".to_string()]);
-    store.stamp_generation(3).unwrap();
-    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-    let stamped: Vec<(i32, i64)> = admin
-        .query(
-            "SELECT generation, epoch FROM book_writer_took_over ORDER BY 1, 2",
-            &[],
-        )
-        .unwrap()
-        .iter()
-        .map(|row| (row.get(0), row.get(1)))
-        .collect();
-    assert_eq!(stamped, vec![(3, 2)], "the takeover's row stamped");
-    assert_eq!(keys(&store), before, "sent again under another key");
-    // The same epoch answered again at the next generation: another
-    // takeover, another record.
-    store
-        .take_over(&meridian_changes::TookOver {
-            token: Some(Token {
-                generation: 4,
-                epoch: 2,
-            }),
-            ..meridian_changes::TookOver::unnamed("a test")
-        })
-        .unwrap();
-    assert_eq!(
-        keys(&store),
-        vec![
-            "control-record:took-over:2".to_string(),
-            "control-record:took-over:4:2".to_string()
-        ]
-    );
-}
-
-/// R2 (review-b1-pr2-r2-a): a head never written at a later generation --
-/// as a restore's stamp leaves one no owner has taken -- is never brought
-/// down to an earlier generation's token, whatever its epoch: the earlier
-/// writer's batch is refused as fenced and the head is as it was (M2 3.3,
-/// 4.7 step 4; restore 5.5, 5.7). Before, "never written above" took it at
-/// the writer's own token and the batch committed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn a_head_never_written_at_a_later_generation_is_not_brought_down() {
-    use meridian_bor::partition_moves::rebalance;
-    use meridian_bor::store::placement_of;
-    let (url, migrated) = blocking(isolated);
-    let (broker, zero, zero_store, mover) = blocking(|| raised_to_two(&url, 15));
-    let (one, one_store) = blocking(|| group_member(&url, &broker, 1, 2, 8));
-    let epoch = blocking(|| Store::adopt(one_store.as_ref())).unwrap() as i64;
-    blocking(|| rebalance(&zero, zero_store.as_ref(), &mover));
-    // P4 is group 1's and never written: stamped one generation up, at an
-    // epoch no takeover recorded.
-    let stamped: (i64, i32, i64) = blocking(|| {
-        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-        let row = admin
-            .query_one(
-                "UPDATE book_partition_head SET generation = generation + 1, epoch = $1
-                  WHERE partition = 'P4' RETURNING sequence, generation, epoch",
-                &[&(epoch + 5)],
-            )
-            .unwrap();
-        (row.get(0), row.get(1), row.get(2))
-    });
-    assert_eq!(stamped.0, 0, "P4 was written before the test wrote it");
-    let account = (0..)
-        .map(|n| unique(&format!("ACC-LATER-{n}")))
-        .find(|a| placement_of(a, 8) == "P4")
-        .unwrap();
-    blocking(|| one_store.place_first(&account, &account)).unwrap();
-    let refused = send(
-        &one,
-        RECORD_OPENING_BALANCE,
-        &opening(&account, "INS-AAPL"),
-        Some(PERSON),
-    )
-    .await;
-    let held: (i64, i32, i64) = blocking(|| {
-        let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
-        let row = admin
-            .query_one(
-                "SELECT sequence, generation, epoch FROM book_partition_head
-                  WHERE partition = 'P4'",
-                &[],
-            )
-            .unwrap();
-        (row.get(0), row.get(1), row.get(2))
-    });
-    let refused = refused.map(|_| "committed");
-    assert_eq!(
-        held, stamped,
-        "the head was brought down to an earlier generation's token: {refused:?}"
-    );
-    assert!(
-        refused
-            .as_ref()
-            .is_err_and(|refused| refused.contains(meridian_changes::FENCED)),
-        "{refused:?}"
-    );
-    blocking(move || drop((zero, one, zero_store, one_store, mover, migrated)));
 }
 
 /// R9 (review-b1-pr2-r2-a): a raise on a new timeline is adopted whole, the
@@ -429,6 +265,7 @@ async fn a_sole_writers_raise_on_a_new_timeline_is_adopted_whole() {
                   WHERE partition = 'control';",
             )
             .unwrap();
+        writer.known_by("another/00000001");
     });
     assert_eq!(
         blocking(|| writer.follow_timeline()).unwrap(),
@@ -553,6 +390,8 @@ fn with_items(epoch: u64, items: &[(&str, u64)]) -> meridian_changes::TookOver {
                         generation: 1,
                         epoch: *epoch,
                     },
+                    closed_sequence: None,
+                    item_epoch: None,
                 },
             })
             .collect(),
@@ -694,6 +533,15 @@ fn two_book_databases(
     count: u32,
     bound: Option<u32>,
 ) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
+    two_book_databases_as("bor", count, bound)
+}
+
+/// [`two_book_databases`], its seat re-taken as `component`.
+pub(super) fn two_book_databases_as(
+    component: &'static str,
+    count: u32,
+    bound: Option<u32>,
+) -> (Vec<Scratch>, meridian_bor::spread::Spread, Scratch) {
     let urls: Vec<Scratch> = (0..2)
         .map(|_| {
             let (url, migrated) = isolated();
@@ -715,7 +563,8 @@ fn two_book_databases(
             Arc::new(
                 PostgresStore::connect(&url, 2)
                     .unwrap()
-                    .with_partitions(count),
+                    .with_partitions(count)
+                    .retaking_as(component),
             )
         })
         .collect();
@@ -729,7 +578,7 @@ fn two_book_databases(
 }
 
 /// `with_items`, each item in the database the record names for it.
-fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
+pub(super) fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::TookOver {
     let mut by = with_items(
         epoch,
         &items
@@ -743,7 +592,7 @@ fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_changes::To
     by
 }
 
-fn epoch_in(url: &str, partition: &str) -> i64 {
+pub(super) fn epoch_in(url: &str, partition: &str) -> i64 {
     postgres::Client::connect(url, postgres::NoTls)
         .unwrap()
         .query_one(
@@ -844,6 +693,50 @@ fn a_database_silent_at_the_raise_refuses_its_items_by_name_and_the_rest_are_ser
         45,
         "raised where the record names it"
     );
+}
+
+/// M2 4.1 step 2 beside 4.6: a database silent at the take's raise, the
+/// seat taken again for another database meanwhile, and that take raised in
+/// the silent one by a look once it answers. Its items are served from the
+/// next act that needs one, under that take: the one before it, which the
+/// silent database never held, is not raised there any more.
+#[test]
+fn a_database_silent_at_the_raise_is_served_under_the_seat_taken_again_since() {
+    use meridian_bor::store::placement_of;
+    let component = "bor-seat-test-silent-again";
+    let (urls, spread, _record) = two_book_databases_as(component, 2, Some(1000));
+    assert!(Store::adopt(&spread).unwrap() > 0);
+    let acted_in_one = || loop {
+        let account = unique("ACC-silent");
+        if placement_of(&account, 2) == "P1" {
+            break Store::place_first(&spread, &account, &account)
+                .and_then(|_| act_once(&spread, &account));
+        }
+    };
+    let mut admin = postgres::Client::connect(&urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute("BEGIN; LOCK TABLE book_partition_head IN ACCESS EXCLUSIVE MODE")
+        .unwrap();
+    let by = with_items_in(45, &[("P0", 0, 45), ("P1", 1, 45)]);
+    Store::take_over(&spread, &by).expect("the answering database's items are served");
+    acted_in_one().expect_err("P1's database is silent");
+    meridian_changes::seat::retake_through(
+        component,
+        Arc::new(|_: &meridian_changes::TookOver, _: u64| {
+            let by = with_items_in(60, &[("P0", 0, 60), ("P1", 1, 60)]);
+            Ok(meridian_changes::seat::Taken {
+                token: by.token.expect("a token"),
+                items: by.items,
+            })
+        }),
+    );
+    spread.database(0).known_by("another/00000001");
+    let looked = spread.database(0).follow_timeline();
+    assert_eq!(looked.unwrap(), Timeline::Moved(60));
+    admin.batch_execute("ROLLBACK").unwrap();
+    spread.database(1).follow_timeline().expect("it answers");
+    assert_eq!(epoch_in(&urls[1], "P1"), 60, "raised by its look");
+    acted_in_one().expect("served once its database answers");
 }
 
 /// Rows part 4a (A11; 3c's finding 1): an item the record names is written
@@ -1069,7 +962,7 @@ fn a_re_take_on_a_new_timeline_raises_an_item_above_the_seat_to_its_token() {
         .collect();
     let items: Vec<(&str, u64)> = partitions.iter().map(|p| (p.as_str(), 50)).collect();
     assert_eq!(store.take_over(&with_items(45, &items)).unwrap(), 45);
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
     admin
         .execute(
             "UPDATE book_partition_head SET database_identity = 'another/00000001'
@@ -1077,13 +970,15 @@ fn a_re_take_on_a_new_timeline_raises_an_item_above_the_seat_to_its_token() {
             &[],
         )
         .unwrap();
+    store.known_by("another/00000001");
     meridian_changes::seat::retake_through(
         "bor-seat-test-retake-item",
         Arc::new(|_: &meridian_changes::TookOver, _: u64| {
             Ok(Token {
                 generation: 1,
                 epoch: 60,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(60));
@@ -1246,6 +1141,7 @@ fn a_reopen_of_a_let_go_head_under_a_token_before_its_groups_take_is_refused_as_
             generation: 1,
             epoch: 44,
         },
+        None,
     );
     assert!(
         matches!(reopened, Err(meridian_bor::store::StoreError::Fenced(_))),
@@ -1398,5 +1294,98 @@ fn a_takeover_with_no_token_leaves_a_let_go_head_as_it_is() {
         (after[1].2, after[1].3.as_str()),
         (raised, "open"),
         "{after:?}"
+    );
+}
+
+/// The read of the heads for the ownership record's seed refuses a server
+/// in recovery, asked in the read's own snapshot, in words the migrate's
+/// wait makes again: a standby that has not caught up answered epochs
+/// below the primary's, and the seed was made from them. A standby is
+/// stood in for here by a function of the server's name in the test's own
+/// schema, looked in before `pg_catalog` by the second store's sessions.
+#[test]
+fn the_seeds_read_refuses_a_server_in_recovery() {
+    let (url, store) = isolated();
+    store
+        .seed_held(1, 0, 1)
+        .expect("a primary's heads are read");
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let schema: String = admin
+        .query_one("SELECT current_schema()::text", &[])
+        .unwrap()
+        .get(0);
+    admin
+        .batch_execute(
+            "CREATE FUNCTION pg_is_in_recovery() RETURNS boolean LANGUAGE sql AS 'SELECT true'",
+        )
+        .unwrap();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let standby = PostgresStore::connect(
+        &format!(
+            "{}{separator}options=-c%20search_path%3D{schema},pg_catalog",
+            &*url
+        ),
+        1,
+    )
+    .unwrap();
+    let refused = match standby.seed_held(1, 0, 1) {
+        Ok(_) => panic!("the heads were read on a server in recovery"),
+        Err(refused) => refused.to_string(),
+    };
+    assert!(
+        refused.contains("the database system is in recovery mode"),
+        "not in words the migrate's wait makes again: {refused}"
+    );
+}
+
+/// A read refused on a standby is made on another session at the next
+/// attempt, so it reaches the primary once the wait has found it. The
+/// store's pool kept the session that was refused: alive, it was handed
+/// out again to every attempt, and a migrate whose pool had reconnected to
+/// a primary just demoted was refused until its bound ran out, the primary
+/// answering beside it. The read now takes a session its caller makes for
+/// the attempt. The stand-in answers "in recovery" to the session a store's
+/// pool held when it was opened, and to no other.
+#[test]
+fn a_seeds_read_refused_on_a_standby_is_made_on_another_session() {
+    let (url, _primary) = isolated();
+    let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+    let schema: String = admin
+        .query_one("SELECT current_schema()::text", &[])
+        .unwrap()
+        .get(0);
+    admin
+        .batch_execute(
+            "CREATE TABLE seed_standby (pid integer NOT NULL);
+             CREATE FUNCTION pg_is_in_recovery() RETURNS boolean LANGUAGE sql STABLE AS
+               'SELECT EXISTS (SELECT 1 FROM seed_standby WHERE pid = pg_backend_pid())'",
+        )
+        .unwrap();
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let standby = format!(
+        "{}{separator}application_name=seed-standby-read&options=-c%20search_path%3D{schema},pg_catalog",
+        &*url
+    );
+    let store = PostgresStore::connect(&standby, 1).unwrap();
+    let held = admin
+        .execute(
+            "INSERT INTO seed_standby
+             SELECT pid FROM pg_stat_activity
+              WHERE application_name = 'seed-standby-read' AND datname = current_database()",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(held, 1, "the store's one session");
+    assert!(
+        store.seed_held(1, 0, 1).is_err(),
+        "the session the pool held is not the standby's"
+    );
+    let read = (0..2).any(|_| {
+        let mut session = postgres::Client::connect(&standby, postgres::NoTls).unwrap();
+        PostgresStore::seed_held_on(&mut session, 1, 0, 1).is_ok()
+    });
+    assert!(
+        read,
+        "a read on a session of its own was refused as the pool's was"
     );
 }

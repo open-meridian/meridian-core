@@ -171,8 +171,9 @@ fn an_account_is_read_once_after_an_aborted_move_copied_it_and_it_moved_on() {
     let (urls, stores, record, _, account) = aborted_move("bor_copies_read", 3);
     let on = group_zeros(&record, 1);
     held_in(&urls[0], &urls[2], &account, &on);
+    let left = stores[0].placement_held(&account).expect("its row's");
     stores[0]
-        .forget_moved_out(&account)
+        .forget_moved_out(&account, &left)
         .expect("let go at its source");
     let read = Spread::new(stores.clone(), stores[0].groups())
         .attributes(&meridian_bor::store::AttributesRead {
