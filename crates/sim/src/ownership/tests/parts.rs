@@ -42,8 +42,8 @@ fn by_first_taker() -> Vec<Scope> {
 }
 
 /// Every state `scope` reaches, by a walk of its own: `edge` is shown each
-/// step. Once no take is left a seat is not read again: the read could only
-/// be refused, and multiplies the states by what each member last read.
+/// step. A seat is read only where its reader could take it: any other read
+/// is refused at most, and multiplies the states by what each member read.
 fn reached(scope: Scope, mut edge: impl FnMut(&World, Action, &World)) -> HashSet<World> {
     let start = Instant::now();
     let model = Ownership {
@@ -57,7 +57,8 @@ fn reached(scope: Scope, mut edge: impl FnMut(&World, Action, &World)) -> HashSe
         let mut actions = Vec::new();
         model.actions(&w, &mut actions);
         for action in actions {
-            if w.left.takes == 0 && matches!(action, Action::ReadSeat(..)) {
+            if matches!(action, Action::ReadSeat(m, g) if w.left.takes == 0 || !model.fits(&w, m, g))
+            {
                 continue;
             }
             let Some(to) = model.next_state(&w, action) else {
