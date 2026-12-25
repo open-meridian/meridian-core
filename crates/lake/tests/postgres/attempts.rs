@@ -136,3 +136,50 @@ fn a_raise_that_failed_at_home_holds_up_no_later_lake_attempt_on_a_new_timeline(
         );
     }
 }
+
+/// The forgetting beside a look in flight (DL 2026-12-25, the sync of PR
+/// 1b, point 5): database 1's look has asked the record for the seat again
+/// as the attempt is given up. Every store's looks are waited for before
+/// any forgets, so the seat it took again is in none after. Before, each
+/// store forgot by itself, database 0's first, and the look then put its
+/// take into that one, with no attempt to raise it.
+#[test]
+fn a_look_in_flight_puts_no_take_back_into_a_lake_store_that_forgot() {
+    use meridian_lake::Store;
+    let component = "lake-attempt-look-in-flight";
+    let (_urls, stores, spread) = two_lake_databases_as(component, None);
+    let (here, there) = (unique("coinbase-1:daily"), unique("coinbase-2:daily"));
+    let items = |epoch| with_items_in(epoch, &[(&here, 0, epoch), (&there, 1, epoch)]);
+    assert_eq!(Store::take_over(&spread, &items(45)).unwrap(), 45);
+    let (asked, is_asked) = std::sync::mpsc::channel();
+    let (answer, answered) = std::sync::mpsc::channel::<()>();
+    let answered = std::sync::Mutex::new(answered);
+    let taken = items(46);
+    meridian_changes::seat::retake_through(
+        component,
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            asked.send(()).unwrap();
+            answered.lock().unwrap().recv().unwrap();
+            Ok(meridian_changes::seat::Taken {
+                token: taken.token.unwrap(),
+                items: taken.items.clone(),
+            })
+        }),
+    );
+    stores[1].known_by("another/00000001");
+    let token = |d: usize| Store::token(stores[d].as_ref()).epoch;
+    std::thread::scope(|on| {
+        let look = on.spawn(|| Store::follow_timeline(stores[1].as_ref()));
+        is_asked.recv().unwrap();
+        let forgets = on.spawn(|| Store::forget_taken(&spread));
+        // Time for one that waits for no look to forget database 0's.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while token(0) != 0 && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        answer.send(()).unwrap();
+        look.join().unwrap().expect("the look ends");
+        forgets.join().unwrap();
+    });
+    assert_eq!((token(0), token(1)), (0, 0), "what each store holds");
+}

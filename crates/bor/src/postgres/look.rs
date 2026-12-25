@@ -106,11 +106,15 @@ impl PostgresStore {
 
     /// Hold no token and no identity of a take from here, in any of
     /// `stores`, a member's ([`meridian_changes::Fence::forget_taken`]).
-    /// Under each watch's own exclusion, so no look at the timeline reads a
-    /// fence half dropped, and none in flight there re-takes after it.
+    /// Every store's looks excluded first and all held out until the last
+    /// has forgotten: a look puts the seat it took again into the member's
+    /// other stores ([`Self::follow_on`]) under its own store's exclusion
+    /// alone, so one still in flight as each forgot by itself left its take
+    /// in a store that had forgotten already. No look waits for another
+    /// store's exclusion under its own.
     pub(crate) fn forget_taken_in(stores: &[&Self]) {
+        let _alone: Vec<_> = stores.iter().map(|store| store.watch.alone()).collect();
         for store in stores {
-            let _alone = store.watch.alone();
             store.fence.forget_taken();
         }
     }
