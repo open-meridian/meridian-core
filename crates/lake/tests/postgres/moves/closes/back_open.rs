@@ -346,6 +346,26 @@ fn swept_with_the_third_silent(made: &Beside) {
     swept_with_silent(made, 1);
 }
 
+/// Its last move left a database the store does not reach, as the record says
+/// it: not opened on what the others answer.
+#[test]
+fn not_opened_where_its_last_move_left_a_database_not_reached() {
+    let made = beside("lake-beside-5-unreached");
+    session(&made.record)
+        .batch_execute(
+            "ALTER FUNCTION ownership_item_last_switch(text, text) RENAME TO as_it_was;
+             CREATE FUNCTION ownership_item_last_switch(store text, item text)
+                RETURNS TABLE (was text, became text) LANGUAGE sql AS
+                $$ SELECT replace(w.was, '/2@', '/7@'), w.became FROM as_it_was($1, $2) w $$;",
+        )
+        .unwrap();
+    let before = made.rows();
+    made.mover("lake-0-next").finish_or_undo();
+    assert_eq!(made.rows(), before, "opened");
+    let words = made.said();
+    assert!(words.contains("lake database 7"), "{words}");
+}
+
 /// 7: a third database that holds it past the close and answers late, within
 /// the time it has, once the others have: not opened, whether the source is
 /// back open or not.

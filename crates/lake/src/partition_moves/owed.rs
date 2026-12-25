@@ -604,6 +604,13 @@ impl Mover {
         let group = row.writer_group;
         let mut rows = self.rows_held(partition, by);
         if tip.writer_group == Some(group) && row.closed_sequence == Some(tip.head) {
+            let unreached = |d: &u32| *d as usize >= self.stores.len();
+            let from = match from {
+                Ok(Some(d)) if unreached(d) => Err(format!(
+                    "it is lake database {d}, which this lake does not reach"
+                )),
+                from => from.clone(),
+            };
             match from {
                 Ok(source) => {
                     let (at, source) = (self.number_of(here), source.map(|d| d as usize));

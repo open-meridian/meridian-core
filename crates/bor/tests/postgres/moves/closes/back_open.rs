@@ -368,6 +368,26 @@ fn swept_with_silent(moved: &MovedAcross, d: usize) -> std::time::Instant {
     since
 }
 
+/// Its last move left a database the store does not reach, as the record says
+/// it: not opened on what the others answer.
+#[test]
+fn not_opened_where_its_last_move_left_a_database_not_reached() {
+    let moved = beside(moved_across("bor_beside_5_unreached", 3));
+    losing(&moved.record)
+        .batch_execute(
+            "ALTER FUNCTION ownership_item_last_switch(text, text) RENAME TO as_it_was;
+             CREATE FUNCTION ownership_item_last_switch(store text, item text)
+                RETURNS TABLE (was text, became text) LANGUAGE sql AS
+                $$ SELECT replace(w.was, '/0@', '/7@'), w.became FROM as_it_was($1, $2) w $$;",
+        )
+        .unwrap();
+    let before = moved.heads();
+    moved.sweep("bor-0-next");
+    assert_eq!(moved.heads(), before, "opened");
+    let words = moved.said(1);
+    assert!(words.contains("book database 7"), "{words}");
+}
+
 /// 7: a third database that holds it past the close and answers late, within
 /// the time it has, once the others have: not opened, whether the source is
 /// back open or not.
