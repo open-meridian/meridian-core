@@ -228,12 +228,18 @@ fn accounts_from(mut accounts: Vec<String>, from: Option<&str>) -> Vec<String> {
     accounts
 }
 
+/// The accounts a replayed read answers for: the one it names, which its own
+/// read holds to this member's reach, and no other listed for it (DL
+/// 2026-12-25 03:47, 3); else each of its scope's.
 fn replayed_accounts(
     store: &dyn Store,
     scope: &crate::store::Scope,
     named: &str,
 ) -> Result<Vec<String>> {
     scope.admit(named)?;
+    if !named.is_empty() {
+        return Ok(vec![named.to_string()]);
+    }
     Ok(store
         .accounts()?
         .into_iter()
