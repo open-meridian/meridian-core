@@ -619,44 +619,22 @@ impl PostgresStore {
     /// What this database projected of `account_id` let go, its entries
     /// kept (step 3d; section 6.4): the account moved to another database,
     /// which holds it whole, as its row here said when it was read, naming
-    /// `partition`. Only while it still does, under that row's lock: an
-    /// account moved back here since is open under the partition its row
-    /// names now, and keeps all of it. Its row goes too, so no read of every
+    /// `partition`. Only while it still does, under that row's lock, and
+    /// only where the account's last move in that partition, by the entries
+    /// here, is not its open there: one that is came back since, by itself
+    /// or with its partition, and its row is the open one (DL 2026-12-25
+    /// 05:02, 3). Entries are committed with the row or before it, so none
+    /// is missed under its lock. Its row goes too, so no read of every
     /// account here finds it; an act sent here finds its close and goes on
     /// there. Says how many rows went.
     pub fn forget_moved_out(&self, account_id: &str, partition: &str) -> Result<u64> {
-        self.forget_left(account_id, partition, None)
-    }
-
-    /// [`Self::forget_moved_out`] for an account open in `partition` itself,
-    /// in another database by the record as read before, its open there
-    /// kept under `open`. Kept where this one holds that open: `partition`
-    /// came here with it since, so the row is that copy's, and goes with
-    /// the partition's own let-go ([`Self::forget_partition`]).
-    pub(crate) fn forget_settled(
-        &self,
-        account_id: &str,
-        partition: &str,
-        open: &str,
-    ) -> Result<u64> {
-        self.forget_left(account_id, partition, Some(open))
-    }
-
-    fn forget_left(&self, account_id: &str, partition: &str, open: Option<&str>) -> Result<u64> {
         meridian_changes::moves::points::reached("book.account.left", account_id)
             .map_err(StoreError::Unavailable)?;
         let mut conn = self.conn()?;
         let gone = transaction::write(&mut conn, unavailable, |tx| {
             bounded(tx)?;
-            if !named_by(tx, account_id, partition)? {
+            if !named_by(tx, account_id, partition)? || opened_last(tx, account_id, partition)? {
                 return Ok(None);
-            }
-            // Its row locked: a partition's copy brings the entries no later
-            // than the accounts, and waits for this row.
-            if let Some(open) = open {
-                if placing::entry_held(&mut **tx, account_id, open)? {
-                    return Ok(None);
-                }
             }
             Self::forget_account(tx, account_id).map(Some)
         })?;
@@ -761,7 +739,7 @@ fn bounded(tx: &mut Transaction<'_>) -> Result<()> {
 }
 
 /// Whether `account`'s row here, locked in `tx`, names `partition`.
-fn named_by(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<bool> {
+pub(super) fn named_by(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<bool> {
     Ok(tx
         .query_opt(
             "SELECT partition FROM book_account WHERE account_id = $1 FOR UPDATE",
@@ -769,6 +747,23 @@ fn named_by(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<
         )
         .map_err(unavailable)?
         .is_some_and(|row| row.get::<_, &str>(0) == partition))
+}
+
+/// Whether the last move of `account` in `partition`, by the entries in
+/// `tx`'s database, opened it there.
+fn opened_last(tx: &mut Transaction<'_>, account: &str, partition: &str) -> Result<bool> {
+    tx.query_opt(
+        &format!(
+            "SELECT {ENTRY_COLUMNS} FROM book_entry
+              WHERE account_id = $1 AND partition = $2 AND kind = $3
+              ORDER BY first_sequence DESC LIMIT 1"
+        ),
+        &[&account, &partition, &crate::journal::ACCOUNT_MOVED],
+    )
+    .map_err(unavailable)?
+    .map_or(Ok(false), |last| {
+        Ok(crate::journal::opens(&entry_of(&last)?))
+    })
 }
 
 /// `partition`'s head here locked in `tx`, none where it holds none. `tx`

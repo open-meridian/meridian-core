@@ -428,9 +428,9 @@ impl PostgresStore {
     /// database whose row names the partition: copied from one the account
     /// left before, the move back then never opened (the second review of
     /// #149, F1; M2 4.2, Abort; T9). What this database kept of the account
-    /// from before it left is let go first, its entries kept: the copy adds
-    /// rows by their own keys, and would leave what was projected here then
-    /// in place of what its own database projected since.
+    /// from before it left is let go within the copy, its entries kept: the
+    /// copy adds rows by their own keys, and would leave what was projected
+    /// here then in place of what its own database projected since.
     pub(crate) fn brought_from(
         &self,
         source: &PostgresStore,
@@ -444,10 +444,9 @@ impl PostgresStore {
             return Ok(());
         };
         let toward = source.close_at(account_id, from, closing)?;
-        let closed = |row: Option<String>| row.is_some() && row == toward;
-        let kept = self.account_row(account_id)?;
+        let closed = |row: Option<String>| toward.is_some() && row == toward;
         if std::ptr::eq(self, source) || !closed(source.account_row(account_id)?) {
-            if closed(kept) {
+            if closed(self.account_row(account_id)?) {
                 return Ok(());
             }
             return Err(StoreError::Unavailable(format!(
@@ -455,17 +454,10 @@ impl PostgresStore {
                  of it as it closed there: ask again"
             )));
         }
-        if let Some(kept) = kept.filter(|kept| Some(kept) != toward.as_ref()) {
-            let gone = self.forget_moved_out(account_id, &kept)?;
-            tracing::info!(
-                account_id,
-                gone,
-                "an account moved back to a database that had not let it go: what it kept is let go"
-            );
-        }
         meridian_changes::moves::points::reached("book.account.copying", account_id)
             .map_err(StoreError::Unavailable)?;
-        let added = self.copy_account_for(source, account_id, Some(key))?;
+        let added =
+            self.copy_account_for(source, account_id, toward.as_deref().map(|to| (key, to)))?;
         tracing::info!(
             account_id,
             from = source.database_number(),

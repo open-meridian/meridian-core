@@ -138,3 +138,81 @@ async fn an_account_not_opened_where_the_record_names_it_is_let_go_nowhere() {
     assert_eq!(m.rows(), [m.there(), None], "kept until it is open");
     blocking(move || drop(m));
 }
+
+/// The account moves back into the database it left, after the settle read
+/// the record and before it reads the row there: that row is its open one by
+/// then, and is kept and written. Before, it named another partition than
+/// the record had, and was deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_settle_keeps_the_row_its_account_came_back_to_meanwhile() {
+    let m = Moving::begun("ACC-SETTLE-CAME-BACK").await;
+    let (account, home) = (m.asked.account_id.clone(), partition_of(0, 1));
+    let (h, to) = (Arc::clone(&m.h), home.clone());
+    let runtime = tokio::runtime::Handle::current();
+    let point = "book.account.settling";
+    let back = move |account: &str| -> Result<(), String> {
+        points::disarm(point, account);
+        let moved = super::super::placing::moved_by_request(&h, 1, account, &to);
+        runtime.block_on(moved)
+    };
+    points::arm(point, &account, Arc::new(back));
+    m.ask().await.expect("moved there and opened");
+    points::disarm(point, &account);
+    assert_eq!(m.rows(), [Some(home), None], "open in database 0 again");
+    let (bus, _member) = member_of(&m.h, 0);
+    let wrote = write_once(&bus, &account, 1).await;
+    wrote.expect("written where it is open");
+    blocking(move || drop(m));
+}
+
+/// Brought back over a row never let go, another member opening it first,
+/// and the account moved on from there to the partition that old row named,
+/// which is in this database by now: the row is its open one, and is kept.
+/// Before, the first to bring it back deleted it by what it had read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_row_opened_since_an_old_one_was_read_is_kept_by_the_open_that_read_it() {
+    let m = Moving::begun("ACC-BROUGHT-ON").await;
+    let account = m.asked.account_id.clone();
+    let (named, home) = (m.asked.target_partition.clone(), partition_of(0, 1));
+    m.ask_not_let_go().await;
+    let left = "book.account.left";
+    let silent = Arc::new(|_: &str| -> Result<(), String> { Err("still silent".into()) });
+    points::arm(left, &account, silent);
+    let moved = |group, to: String| {
+        let (h, account) = (Arc::clone(&m.h), account.clone());
+        async move { super::super::placing::moved_by_request(&h, group, &account, &to).await }
+    };
+    moved(1, partition_of(1, 0)).await.expect("moved on");
+    points::disarm(left, &account);
+    assert_eq!(m.rows()[0], Some(named.clone()), "never let go");
+    let runtime = tokio::runtime::Handle::current();
+    let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (once, again, on) = (
+        ran.clone(),
+        std::sync::Mutex::new(Some(moved(1, home.clone()))),
+        std::sync::Mutex::new(Some(moved(0, named.clone()))),
+    );
+    let (h, into) = (Arc::clone(&m.h), named.clone());
+    let meanwhile = Arc::new(move |_: &str| -> Result<(), String> {
+        if !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let (again, on) = (again.lock().unwrap().take(), on.lock().unwrap().take());
+            runtime.block_on(again.expect("asked once"))?;
+            let moved = || super::super::moved_in::moved_counting_opens(&h, &into, 0);
+            let (ended, _) = std::thread::scope(|scope| scope.spawn(moved).join().unwrap());
+            assert!(matches!(ended, Ended::Moved(..)), "{ended:?}");
+            runtime.block_on(on.expect("asked once"))?;
+        }
+        Ok(())
+    });
+    points::arm(left, &account, meanwhile.clone());
+    points::arm("book.account.copying", &account, meanwhile);
+    let first = moved(1, home.clone()).await;
+    points::disarm(left, &account);
+    points::disarm("book.account.copying", &account);
+    assert!(ran.load(std::sync::atomic::Ordering::SeqCst), "{first:?}");
+    assert_eq!(m.rows()[0], Some(named), "open there: {first:?}");
+    let (bus, _member) = member_of(&m.h, 0);
+    let wrote = write_once(&bus, &account, 1).await;
+    wrote.expect("written where it is open");
+    blocking(move || drop(m));
+}

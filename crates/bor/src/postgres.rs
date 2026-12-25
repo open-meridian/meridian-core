@@ -7405,20 +7405,27 @@ impl PostgresStore {
         self.copy_account_for(from, account_id, None)
     }
 
-    /// [`Self::copy_account_from`], for the open kept under `open` where
-    /// given: nothing where this database holds it by the time the account's
-    /// row here is locked, another having opened it meanwhile.
+    /// [`Self::copy_account_from`], for the open kept under the key given
+    /// with the partition it opens: what this database kept from before the
+    /// account left it, its row naming another, is let go first, and all of
+    /// it is undone where this database holds that open by the time the
+    /// account's row here is locked, another having opened it meanwhile.
     fn copy_account_for(
         &self,
         from: &PostgresStore,
         account_id: &str,
-        open: Option<&str>,
+        opening: Option<(&str, &str)>,
     ) -> Result<u64> {
         use std::io::{Read, Write};
         let quoted = format!("'{}'", account_id.replace('\'', "''"));
         let mut source = from.conn()?;
         let mut conn = self.conn()?;
         let added = transaction::write(&mut conn, unavailable, |tx| {
+            if let Some((_, toward)) = opening {
+                if !heads::named_by(tx, account_id, toward)? {
+                    Self::forget_account(tx, account_id)?;
+                }
+            }
             let mut added = 0;
             for table in ACCOUNT_TABLES {
                 let mut rows = Vec::new();
@@ -7452,7 +7459,7 @@ impl PostgresStore {
                     )
                     .map_err(unavailable)?;
                 // The first table is the account's row, locked from here on.
-                if let Some(open) = open.filter(|_| *table == "book_account") {
+                if let Some((open, _)) = opening.filter(|_| *table == "book_account") {
                     if placing::entry_held(&mut **tx, account_id, open)? {
                         tx.undo();
                         return Ok(None);
