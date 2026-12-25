@@ -1409,6 +1409,46 @@ def a_held_stores_copy_that_turns_not_ready_beside_nobody_is_held_to_its_words(h
           f"a store not named is not asked this: nobody holding it is the first look's fault, as it was ({s.failed()})")
 
 
+def a_held_stores_time_from_first_ready_to_its_take_and_the_longest_refused_spell_are_printed(holds):
+    """Printed, not bounded yet (the decisions log, 2026-12-25, "Part 3a's
+    harness after its second red round", 4, and "the third session's
+    points", 1): how long a store nobody held stayed free once a copy of it
+    said it was ready (the review's finding 5), and the longest a copy said
+    it was refused on one connection before it made another, which
+    MOVES_WITHIN is not held to: 7.41 s in PR CI's second run of PR 259."""
+    READY, REFUSED = "ready, it could take the lease", "not ready, the broker refused its ask on this connection"
+    FIRST = "not ready, nothing asked yet on this connection"
+    stood = [pod("conductor-new-a", ready=False), pod("conductor-new-b", ready=False)]
+    looks = [([*stood, *upgraded(3 if n else 0)], {"conductor": ""}) for n in range(4)]
+    looks += [([pod("conductor-new-a"), pod("conductor-new-b")] + upgraded(3), {"conductor": "conductor-new-b"})]
+
+    def again(*said):
+        lines = [(at, word(at, why, connection)) for at, why, connection in said]
+        s = driven(looks, said={"conductor-new-a": lines, "conductor-new-b": lines[:5]}, leased=("conductor",),
+                   stepping=("conductor",), upgrade=True, nobody=("conductor",))[0]
+        return (next(what for _, what in s.checked if "allowed no holder at its start" in what),
+                next((what for what in s.noted if "refused on one connection" in what), ""))
+    took, spell = again((-37.1, REFUSED, 2), (-29.7, FIRST, 3), (-29.6, REFUSED, 3), (-22.19, FIRST, 4),
+                        (-22.1, REFUSED, 4), (1.4, FIRST, 5), (1.5, READY, 5))
+    holds("conductor: conductor-new-b took its Lease +4s, seen 2.5s after a copy of it first said it was ready "
+          "(conductor-new-a, +1.5s)" in took, True, f"the time from a held store's first ready copy to its take is said ({took})")
+    holds("23.50s (conductor-new-a, from -22.1s), of 5 such spell(s)" in spell and "7s only from when every server" in spell,
+          True, f"the longest refused spell on one connection is said, with how many ended ({spell})")
+    took, spell = again((-37.1, REFUSED, 2))
+    holds("took its Lease +4s, and no copy of it was read saying it was ready since the first look" in took
+          and "no such spell ended in the lines read" in spell, True,
+          f"and where no copy said it was ready, or no refused spell ended, that is said ({took}; {spell})")
+    longest = rolls.longest_refused({"standby": {"bor-old-1": [word(1, REFUSED, 1), word(9, FIRST, 2)], "conductor-new-a": [
+        word(1, REFUSED, 1), word(3, READY, 1), word(20, FIRST, 2)]}, "pods": {
+            "bor-old-1": {"component": "bor", "images": [THEIRS]}, "conductor-new-a": {"component": "conductor", "images": [OURS]}}},
+        ("bor", "conductor"), OURS)
+    holds(longest == (None, 0), True, f"a published copy's spell, and one that ended ready on its connection, are not counted ({longest})")
+    code = (pathlib.Path(__file__).resolve().parent / "rolls.py").read_text()
+    holds("RefusedSince" in code.split("MOVES_WITHIN = 6 + 1")[0][-1400:] and "RefusedSince" in (
+        pathlib.Path(__file__).resolve().parents[2] / "crates/member/src/member/refused.rs").read_text(), True,
+        "MOVES_WITHIN's comment says where a refused spell's own time comes from in the product, and what the bound is counted from")
+
+
 def self_test(holds):
     the_words_a_standby_says_are_the_list(holds)
     the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds)
@@ -1426,3 +1466,4 @@ def self_test(holds):
     a_standing_copys_wait_starts_at_its_last_stretch_not_ready_before_the_first_look(holds)
     a_look_at_a_held_stores_lease_that_was_not_answered_is_no_answer(holds)
     a_held_stores_copy_that_turns_not_ready_beside_nobody_is_held_to_its_words(holds)
+    a_held_stores_time_from_first_ready_to_its_take_and_the_longest_refused_spell_are_printed(holds)

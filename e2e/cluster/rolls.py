@@ -182,6 +182,18 @@ SETTLES_WITHIN = 4 + 2 + FIRST_WORD_WITHIN + 1
 # A standby its server refuses makes its connection again after a lease
 # duration (member.rs, MERIDIAN_LEASE_DURATION_SECONDS: 6 s), at a look, one
 # a second: once every server is rolled, none refuses it after that.
+# A refused spell itself can last longer than this sum: the product counts
+# the lease duration from its first look after the refusal, a second at
+# most (crates/member/src/member/refused.rs, RefusedSince), and ends it at a
+# look: up to 7.41 s in PR CI's second run of PR 259. No spell is held to
+# this bound by its own length. The bound is counted only from when every
+# server of the broker is there, ready, not going and on the roll's image
+# (`brokers_rolled_at`, in `held_up`): no server of the other release is
+# left then, and a refusal ends with its server's connection, so a copy
+# refused for longer after that is refused by a rolled server, a fault. So
+# it stays 7 (the decisions log, 2026-12-25, "Part 3a's harness: the third
+# session's points", 1), and each roll prints its longest refused spell
+# (`longest_refused`).
 MOVES_WITHIN = 6 + 1
 # A standby at a writer-group count the ownership record does not answer
 # yet waits for the roll's migrate Job to write it: the Job has no deadline
@@ -667,6 +679,29 @@ def of_readiness(said):
             for at, word in said if word.startswith(("ready", "not ready"))]
 
 
+def longest_refused(roll, leased, ours):
+    """`(longest, spells)`, a figure and no rule: the longest a copy of a
+    leased store on this checkout's image (`ours`) said it was refused on
+    one connection before it made another -- `(seconds, pod, when)`, from
+    its first word of a refusal on a connection to its first word on the
+    next -- and how many such spells ended in the lines the watch kept.
+    None where none did. A spell that ended on its own connection, or that
+    no later word ends, is not one."""
+    spells = []
+    for who, lines in sorted(roll["standby"].items()):
+        pod, since = roll["pods"].get(who, {}), None
+        if pod.get("component") not in leased or ours not in pod.get("images", []):
+            continue
+        for at, kind, _, on in of_readiness(words(lines)):
+            if since and on != since[1]:
+                spells.append((at - since[0], who, since[0]))
+            if since is None and kind == REFUSED:
+                since = (at, on)
+            elif since and (on != since[1] or kind != REFUSED):
+                since = (at, on) if kind == REFUSED else None
+    return max(spells, default=None), len(spells)
+
+
 def unknown_words(roll, ours):
     """Each word a standby on this checkout's image (`ours`) said of itself
     that WORDS does not know: its release says something of its seat this
@@ -846,6 +881,7 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
                                          how, "deleted not ready") + f" +{round(end - began)}s, "
                     f"{held or 'nobody'}, of the published release, holding the {pod['component']}'s Lease before")
             if not said:
+                # INTERIM(v33): a copy of the upgraded release standing not ready at a roll's first look, or made in it, whose log gives no word of it as a standby is a fault only where it turns ready or the roll ends: where a member of its release takes the Lease first its time ends there and it passes unjudged (the review of the harness, 2026-12-25, finding 7); until the published chart is on the six-token grammar, when no copy stands refused at an upgrade's first look
                 if how in ("ready", "end"):
                     faults.append(f"{when}: its log gives no word of it as a standby")
                 continue
@@ -938,7 +974,14 @@ def held_again(roll, stores, ours, full):
     (`stores`: ruled to serve nothing while rolled back, moved.py) has no
     holder as ruled at the roll's last look, and when each took its Lease, a
     line each. Its Lease is held by a pod of it there, not going, on this
-    checkout's image (`ours`) and ready."""
+    checkout's image (`ours`) and ready.
+
+    Each line says too how long the Lease stayed free once a copy of the
+    store said it was ready, a figure and no rule yet: from the first
+    "ready" a copy on this checkout's image said since the first look, by
+    its log's time, to the first look that saw a holder (the review of the
+    harness, 2026-12-25, finding 5: a bound is proposed from two runs'
+    figures)."""
     faults, measured = [], []
     for component in stores:
         lease, last = f"{full}-{component}", roll["last"]
@@ -953,9 +996,15 @@ def held_again(roll, stores, ours, full):
         elif not pod["ready"]:
             faults.append(f"{component}: {held} holds its Lease and is not ready")
         took = [e["at"] for e in roll["events"] if e["what"] == "holder" and e["who"] == lease and e["held"] == held]
+        first, at = [e["at"] for e in roll["events"] if e["what"] == "holder" and e["who"] == lease and e["held"]][:1], roll["first"]["at"]
+        ready = min(((when, who) for who, copy in roll["pods"].items() if copy["component"] == component
+                     and ours in copy["images"] for when, kind, _, _ in of_readiness(words(roll["standby"].get(who, [])))
+                     if kind == READY and when >= at), default=None)
         measured.append(f"{component}: held at the first look by {began}" if began else f"{component}: "
-                        + (f"{held} took its Lease +{round(took[-1] - roll['first']['at'])}s" if held and took
-                           else "no take seen"))
+                        + (f"{held} took its Lease +{round(took[-1] - at)}s" if held and took else "no take seen")
+                        + ("" if not first else f", seen {first[0] - ready[0]:.1f}s after a copy of it first said it was "
+                           f"ready ({ready[1]}, +{ready[0] - at:.1f}s)" if ready else
+                           ", and no copy of it was read saying it was ready since the first look"))
     return faults, measured
 
 
@@ -1276,6 +1325,11 @@ class Rolls:
             unknown = unknown_words(roll, self.ours)
             s.check(not unknown, f"{what}: each word a standby of the upgraded release said of itself is one this "
                     f"harness knows (rolls.py, WORDS)" + (f"; not known: {'; '.join(unknown)}" if unknown else ""))
+            spell, spells = longest_refused(roll, self.leased, self.ours)
+            s.note(f"{what}: the longest a copy of the upgraded release said it was refused on one connection before "
+                   f"it made another: " + (f"{spell[0]:.2f}s ({spell[1]}, from {spell[2] - roll['first']['at']:+.1f}s), "
+                                           f"of {spells} such spell(s)" if spell else "no such spell ended in the lines read")
+                   + f"; a refusal is held to {MOVES_WITHIN}s only from when every server of the broker was rolled")
         if upgrade:
             unready, refused = unready_beside_a_published_holder(roll, self.leased, self.ours, self.full, self.nobody)
             s.check(not unready, f"{what}: no standby of the upgraded release turned not ready while a pod of the "
