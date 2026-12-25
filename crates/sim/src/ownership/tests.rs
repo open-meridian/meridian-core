@@ -11,6 +11,7 @@ use stateright::{Checker, HasDiscoveries, Model};
 
 use super::*;
 
+mod parts;
 mod review2;
 
 const NONE: Budget = Budget {
