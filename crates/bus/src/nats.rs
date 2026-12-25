@@ -890,9 +890,8 @@ const OTHER_SERVER_WITHIN: Duration = Duration::from_secs(2);
 /// a drain (M5 5.5). An `unsubscribe` drops the subscription here at once, and
 /// what the broker sends before it hears so is lost, its asker unanswered. The
 /// client keeps a drained one until its next turn, so nothing here asks a
-/// turn of it: no flush. That turn may still come before the broker has heard
-/// (async-nats 0.47), and what it sends between the two is lost as before: far
-/// fewer, "not known" to their askers at their deadlines, and never run.
+/// turn of it: no flush.
+// INTERIM(v33): the client ends a drained subscription at its next turn and not when the broker has answered, so what the broker sends between the two is lost, its asker told nothing until its deadline and answered when it asks again, and a connection made again in that turn leaves a subscription nobody reads until the process ends; until the client keeps it to the broker's answer (nats.rs issues 1675 and 1710, open; async-nats 0.53.0 has both)
 async fn leave(subscription: &mut async_nats::Subscriber, what: &str) {
     if let Err(failed) = subscription.drain().await {
         tracing::warn!(topic = what, %failed, "could not leave a subscription at the broker");
