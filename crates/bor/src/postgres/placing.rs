@@ -81,7 +81,7 @@ pub(super) struct Placing {
     /// The asks of the record made for an account or a partition, none of
     /// them under a lock: counted apart from [`in_time`]'s, which many
     /// first reads at once would refuse the acts made under one.
-    // INTERIM(v32): an ask given up on counts until it ends, and one whose server keeps its end and answers nothing may never end: past 32 of them each first placement, and each first look for an account, is refused unasked by this member though the record answers again (by reading; no test), until PR 1c ends an ask it gives up on
+    /// One given up on is ended, its session with it.
     asks: Asks,
 }
 
@@ -394,6 +394,7 @@ impl PostgresStore {
                 "this member holds no seat of {from}'s writer group in it"
             ))
         })?;
+        // INTERIM(v32): the sweep's list of the moves to finish, and the writes of an account's switch, an item's assignment and a take, have no bound: a record that takes the connection and answers nothing holds each as long as it does (by reading; no test), until PR 1c bounds each as the asks for an account are
         match meridian_changes::account::move_to(&*placing.open, account_id, from, to, &holder) {
             Ok(_) => Ok(()),
             Err(meridian_changes::assignment::NotSet::Refused(words)) => {
@@ -865,26 +866,23 @@ impl PostgresStore {
                 "the book's writer groups cannot be read from the record: {words}: ask again"
             ))
         };
-        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
-        let mut feed = placing.feed.lock().expect("the feed poisoned");
+        // The feed is not held while the record is asked, and is followed to
+        // its end within the bound a listing has.
+        let held = || placing.feed.lock().expect("the feed poisoned");
+        let followed = held().clone();
+        let now = placing
+            .asks
+            .list_in_time(&placing.open, move |client| {
+                meridian_changes::feed::Follower::now(followed, client, BOOK)
+            })
+            .map_err(unread)?;
+        let mut feed = held();
         let before: std::collections::BTreeMap<String, _> = feed
             .iter()
             .flat_map(|follower| follower.items())
             .map(|held| (held.item.clone(), held.assigned.token))
             .collect();
-        match feed.as_mut() {
-            Some(follower) => {
-                follower
-                    .follow(&mut client)
-                    .map_err(|failed| unread(silent_where_cancelled(failed)))?;
-            }
-            None => {
-                *feed = Some(
-                    meridian_changes::feed::Follower::list(&mut client, "bor", None)
-                        .map_err(|failed| unread(silent_where_cancelled(failed)))?,
-                );
-            }
-        }
+        now.kept(&mut feed);
         Ok(feed.as_ref().map(|follower| {
             follower
                 .items()

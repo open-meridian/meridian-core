@@ -20,18 +20,17 @@ fn named_silent(failed: String) -> String {
 
 impl PostgresStore {
     /// The record followed for the partitions this member does not reach
-    /// ([`meridian_changes::reach`]): as it starts and every few seconds.
+    /// ([`meridian_changes::reach`]): as it starts and every few seconds,
+    /// within the bound a listing of the record has.
     /// Nothing where no record is wired.
     pub fn look_out_of_reach(&self) -> std::result::Result<(), String> {
-        // INTERIM(v32): this ask of the record, as a member starts and on its timer, has no bound, nor have the owners an act or a read finds there, the sweep's list of moves to finish, and the writes of an account's switch, an item's assignment and a take: a record that takes the connection and answers nothing holds each as long as it does (by reading; no test), until PR 1c bounds each as the asks for an account are
         let Some(placing) = self.placing.get() else {
             return Ok(());
         };
-        let mut client = (placing.open)()?;
-        placing
-            .reach
-            .look(&mut client, self.databases_run())
-            .map(|_| ())
+        let (reach, databases) = (Arc::clone(&placing.reach), self.databases_run());
+        placing.asks.list_in_time(&placing.open, move |client| {
+            reach.look(client, databases).map(|_| ())
+        })
     }
 
     /// The partitions in a database this member does not run, by the record

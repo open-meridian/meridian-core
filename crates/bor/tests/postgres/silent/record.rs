@@ -83,6 +83,16 @@ fn what_asks_a_record_that_never_answers_is_refused_in_time() {
     refused_in(READ_WITHIN, "the accounts in reach", &member, |member| {
         member.database(0).accounts_in_reach()
     });
+    // As a member starts and on its timer: these may list a store's items.
+    refused_in(READ_WITHIN, "the partitions out of reach", &member, |m| {
+        m.database(0)
+            .look_out_of_reach()
+            .map_err(meridian_bor::store::StoreError::Unavailable)
+    });
+    refused_in(READ_WITHIN, "the partitions' owners", &member, |m| {
+        let stores = [m.database(0).clone(), m.database(1).clone()];
+        meridian_bor::postgres::PostgresStore::read_owners_from(&stores)
+    });
     let mover = Mover::new(
         vec![member.database(0).clone(), member.database(1).clone()],
         Groups::new(0, 2).unwrap(),
@@ -164,4 +174,21 @@ fn many_first_placements_at_once_are_each_answered() {
         let heard = asked.join().unwrap();
         assert!(heard.contains("no route to host"), "{heard}");
     }
+}
+
+/// A member more changes behind than one read of the feed gives follows it
+/// to its end in one look. Before, it stood a thousand on until the next.
+#[test]
+fn a_feed_is_followed_to_its_end() {
+    use meridian_changes::feed::{Follower, MOST};
+    let h = two_databases();
+    let mut client = postgres::Client::connect(&h.record, postgres::NoTls).unwrap();
+    let behind = Follower::list(&mut client, "bor", None).unwrap();
+    for n in 0..=MOST {
+        let account = format!("ACC-BEHIND-{n}");
+        meridian_changes::account::place(&mut client, &account, &partition_of(0, 0)).unwrap();
+    }
+    let end = Follower::list(&mut client, "bor", None).unwrap();
+    let now = Follower::now(Some(behind), &mut client, "bor").unwrap();
+    assert_eq!(now.watermark(), end.watermark());
 }

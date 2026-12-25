@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use meridian_clock::Deadline;
 
+use crate::answering;
 use crate::assignment::{self, Assigned, Item, Mover};
 use crate::seat::{self, silent, silent_where_cancelled, Seat};
 use crate::token::Token;
@@ -43,7 +44,8 @@ static ASKING: AtomicUsize = AtomicUsize::new(0);
 static LOOKING: AtomicUsize = AtomicUsize::new(0);
 
 /// `ask`'s answer, waited for no longer than [`ANSWERS_WITHIN`]: past it the
-/// record is silent. The ask itself ends when its connection does.
+/// record is silent, and the ask is ended with its session
+/// just after ([`answering::given_up_at`]).
 pub fn in_time<T: Send + 'static>(
     ask: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -105,12 +107,14 @@ impl Asks {
         std::thread::Builder::new()
             .name("record-list".into())
             .spawn(move || {
+                answering::given_up_at(answered_by);
                 let answered = open().map_err(|failed| silent(&failed));
                 let read = answered.and_then(|mut client| {
                     client
                         .simple_query("SELECT 1")
                         .map_err(|failed| silent(&failed.to_string()))?;
                     ask.waited_for_until(listed_by);
+                    answering::given_up_at(listed_by);
                     let _ = say.send(None);
                     read(&mut client).map_err(silent_where_cancelled)
                 });
@@ -198,6 +202,7 @@ fn each_within<'a, T: Send + 'static, L: FnOnce() -> T + Send + 'static>(
                 .name("database-read".into())
                 .spawn(move || {
                     let _ask = ask;
+                    answering::given_up_at(until);
                     let _ = answer.send(Ok(look()));
                 })
                 .map_err(|failed| failed.to_string())
@@ -230,14 +235,16 @@ fn answered<T: Send + 'static>(
         return Err(silent(&format!("{before} reads are not answered")));
     }
     let (answer, answered) = mpsc::channel();
+    let until = Deadline::after(ANSWERS_WITHIN);
     std::thread::Builder::new()
         .name("record-read".into())
         .spawn(move || {
             let _asking = asking;
+            answering::given_up_at(until);
             let _ = answer.send(ask());
         })
         .map_err(|failed| silent(&failed.to_string()))?;
-    answered.recv_timeout(ANSWERS_WITHIN).unwrap_or_else(|_| {
+    answered.recv_timeout(until.left()).unwrap_or_else(|_| {
         Err(silent(&format!(
             "not answered within {} ms",
             ANSWERS_WITHIN.as_millis()

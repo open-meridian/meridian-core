@@ -22,13 +22,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use meridian_changes::answering::{Answers, Session as Connection, Sessions};
 use meridian_changes::as_read::AsRead;
 use meridian_changes::back_open::Owed;
 use meridian_changes::groups::Groups;
 use meridian_changes::transaction;
 use postgres::{GenericClient, Row, Transaction};
 use prost::Message;
-use r2d2_postgres::PostgresConnectionManager;
 
 use meridian_domain::v1::{
     AccountAttributes, AccountFigures, BookPosition, Break, BreakState, ChangeCause, EntryMeta,
@@ -106,10 +106,6 @@ fn note_snapshot(tx: &mut Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-type Pool = r2d2::Pool<PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
-type Connection =
-    r2d2::PooledConnection<PostgresConnectionManager<meridian_changes::tls::DatabaseTls>>;
-
 /// Names the schema lock: distinct from every other store's.
 const SCHEMA_LOCK: i64 = 0x626f_6f6b_0000_0001_u64 as i64;
 
@@ -118,7 +114,8 @@ const SCHEMA_LOCK: i64 = 0x626f_6f6b_0000_0001_u64 as i64;
 const PARTITION_LOCKS: i64 = 0x626f_6f6b_0000_0000_u64 as i64;
 
 pub struct PostgresStore {
-    pool: Pool,
+    /// Its sessions, and whether its database answers.
+    pool: Sessions,
     /// How many entries an account's journal grows by between snapshots
     /// (contract v25, W9.10; the chart's `bor.snapshotInterval`).
     snapshot_interval: u64,
@@ -211,16 +208,12 @@ impl PostgresStore {
     pub fn connect(url: &str, pool_size: u32) -> Result<Self> {
         // INTERIM(v32): no notice handler is installed, so a COMMIT whose wait for the standby was cancelled warns unseen and the entry committed here alone is acknowledged (the record-store spec's section 13, row 5), until v32 item 2's own connection driver reads it
         let config = meridian_changes::database_config(url).map_err(unavailable)?;
-        let manager = PostgresConnectionManager::new(
-            config,
-            meridian_changes::tls::database_tls().map_err(unavailable)?,
-        );
+        let tls = meridian_changes::tls::database_tls().map_err(unavailable)?;
         let watch = std::sync::Arc::new(meridian_changes::timeline::Watch::default());
-        let pool = meridian_changes::pool(pool_size)
-            .connection_customizer(Box::new(meridian_changes::timeline::Watching(
-                std::sync::Arc::clone(&watch),
-            )))
-            .build(manager)
+        let pool = meridian_changes::pool(pool_size).connection_customizer(Box::new(
+            meridian_changes::timeline::Watching(std::sync::Arc::clone(&watch)),
+        ));
+        let pool = Sessions::new(pool, config, tls, Answers::of("the book's database"))
             .map_err(unavailable)?;
         Ok(Self {
             pool,
@@ -463,7 +456,8 @@ impl PostgresStore {
     }
 
     fn conn(&self) -> Result<Connection> {
-        // INTERIM(v32): an act on an item of a database gone silent, not held at its take, waits here as long as the pool does, and far longer on a session already open to a server that keeps its end and answers nothing, which nothing gives up on (over three minutes seen); it is refused, if at all, naming no database, so its caller's deadline answers first. A fill naming a placement and no account is such an act where `~unplaced` is in the silent database. Until rows PR 1c refuses it by name within the bound another database's read has (M2 6.2; the review of PR 257's hand-on, finding 5)
+        // One gone silent refuses by its name (M2 6.2), and holds its caller
+        // no longer than the bound another database's read has.
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A new database timeline met, or a commit refused on one: looked at
         // before this connection is used (M2 4.6). What holds a commit to
@@ -2319,9 +2313,10 @@ impl PostgresStore {
                 },
             )
         };
-        self.asks
-            .in_time(look)
-            .unwrap_or_else(|silent| Err(refused(&silent)))
+        self.asks.in_time(look).unwrap_or_else(|silent| {
+            let named = self.pool.answers().refusal();
+            Err(refused(&named.unwrap_or(silent)))
+        })
     }
 
     /// [`Self::account_row`], asked for another database's act.
@@ -7175,6 +7170,9 @@ impl PostgresStore {
         let _ = self
             .databases
             .set(stores.iter().map(Arc::downgrade).collect());
+        self.pool
+            .answers()
+            .named(format!("the book's database {}", self.database_number()));
     }
 
     /// Serve each of `items` still held for the words beside it

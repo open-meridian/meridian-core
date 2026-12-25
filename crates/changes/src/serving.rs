@@ -332,7 +332,9 @@ pub fn described(failed: &(dyn std::error::Error + 'static)) -> String {
 /// serving login: its transaction's statements run without the serving
 /// session's `statement_timeout`.
 pub fn unbounded(transaction: &mut postgres::Transaction<'_>) -> Result<(), postgres::Error> {
-    transaction.batch_execute("SET LOCAL statement_timeout = 0")
+    transaction.batch_execute("SET LOCAL statement_timeout = 0")?;
+    crate::answering::runs_unbounded();
+    Ok(())
 }
 
 /// Make or keep every component's login on a database this deployment

@@ -35,6 +35,16 @@ impl Deadline {
         self.0
             .saturating_duration_since(tokio::time::Instant::now())
     }
+
+    /// Over once it has passed: the end of a wait, on the runtime polling it.
+    pub fn passed(&self) -> tokio::time::Sleep {
+        tokio::time::sleep_until(self.0)
+    }
+
+    /// `answer`, or none once it has passed.
+    pub async fn ends<T>(&self, answer: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::time::timeout_at(self.0, answer).await.ok()
+    }
 }
 
 /// Where the time comes from: nanoseconds since the Unix epoch.

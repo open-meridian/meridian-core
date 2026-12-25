@@ -13,8 +13,12 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+#[path = "silent/answering.rs"]
+mod answering;
 #[path = "silent/expiry.rs"]
 mod expiry;
+#[path = "silent/handlers.rs"]
+mod handlers;
 #[path = "silent/owners.rs"]
 mod owners;
 #[path = "silent/places.rs"]
@@ -865,7 +869,7 @@ fn an_act_on_an_account_moved_out_of_the_silent_database_is_handed_to_its_owner(
 /// And for an account the record places in the silent database itself, its
 /// group's own: never answered as done, never handed to the other group,
 /// and no row of it made in database 0 (M2 6.2: only items the record names
-/// there are affected).
+/// there are affected): refused, naming database 1, within the bound.
 #[test]
 fn an_act_on_an_account_in_the_silent_database_is_not_handed_on() {
     handed_on(Landed::InTheSilent);
@@ -981,7 +985,10 @@ async fn handed_on_beside_a_silent_database(landed: Landed) -> Result<(), String
             (Landed::InTheSilent, Ok(())) => faults.push(format!(
                 "a {act} in the silent database was answered as done in {took:?}"
             )),
-            (Landed::InTheSilent, Err(_)) => {}
+            // Refused by name within the bound, to be asked again (M2 6.2).
+            (Landed::InTheSilent, Err(why))
+                if why.contains("database 1 does not answer")
+                    && took < 3 * meridian_changes::as_read::ANSWERS_WITHIN => {}
             (_, Ok(())) if took < SERVED_WITHIN => done += 1,
             _ => faults.push(format!(
                 "a {act} through the silent database's group took {took:?}: {answered:?}"
