@@ -236,7 +236,8 @@ pub struct MarkedBefore<'a> {
     store: &'a dyn Store,
     asked: std::collections::BTreeSet<String>,
     heads: Mark,
-    /// The partitions of the books read, each at its head.
+    /// The partitions of the books read, and of each lifecycle event in
+    /// them, each at its head.
     pub mark: Mark,
 }
 
@@ -269,6 +270,23 @@ impl<'a> MarkedBefore<'a> {
         }
         if let Some(head) = self.heads.get(&book.partition) {
             self.mark.insert(book.partition.clone(), *head);
+        }
+        // An event stays numbered in the partition it was written in, its
+        // account moved on since. A listing of every account read that one's
+        // head too. One naming this account did not, and does not ask now:
+        // its database may be silent, and the account's own last event there
+        // is as far as its book goes.
+        for event in book.lifecycle_events.values() {
+            let Some(change) = &event.last_change else {
+                continue;
+            };
+            let read = match self.heads.get(&change.partition) {
+                Some(head) => *head,
+                None if self.asked.contains(&change.partition) => continue,
+                None => change.sequence,
+            };
+            let marked = self.mark.entry(change.partition.clone()).or_insert(read);
+            *marked = read.max(*marked);
         }
         Ok(book)
     }

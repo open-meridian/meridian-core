@@ -974,6 +974,10 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
                     request.account_id
                 ));
             }
+            // Before the accounts are listed: one placed since is past them.
+            let mut marked =
+                crate::reads::MarkedBefore::reading(reading.as_ref(), &request.account_id)
+                    .map_err(|failed| failed.on_the_bus())?;
             // Contract v29 (ruling 740; W9.19): no account names every
             // account in the reader's scope, as ListPositions does, each
             // event naming its account; in account order, each account's
@@ -988,7 +992,7 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             } else {
                 vec![request.account_id.clone()]
             };
-            let since_mark = crate::store::mark_of(request.since.as_ref());
+            let since = crate::store::mark_of(request.since.as_ref()).unwrap_or_default();
             let limit = crate::store::page_limit(
                 request.page_size as i32,
                 bounds::LIST_LIFECYCLE_EVENTS_REQUEST_PAGE_SIZE_RANGE,
@@ -999,22 +1003,15 @@ fn serve_lifecycle(bus: &Arc<Bus>, store: &Arc<dyn Store>, clock: &Arc<dyn Clock
             // 2026-11-09, item 7): never every account's events held.
             let mut page: Vec<LifecycleEvent> = Vec::new();
             let mut counted = 0usize;
-            let mut marked =
-                crate::reads::MarkedBefore::reading(reading.as_ref(), &request.account_id)
-                    .map_err(|failed| failed.on_the_bus())?;
             for account in &accounts {
                 let book = marked.book(account).map_err(|failed| failed.on_the_bus())?;
-                let since = since_mark
-                    .as_ref()
-                    .and_then(|mark| mark.get(&book.partition).copied())
-                    .unwrap_or(0);
                 for event in crate::lifecycle::listed(
                     &book,
                     &request.instrument_id,
                     &request.kinds,
                     &request.from_date,
                     &request.to_date,
-                    since,
+                    &since,
                 ) {
                     if counted >= offset && page.len() < limit {
                         page.push(event);
