@@ -621,29 +621,34 @@ def refused_twice(said):
 
 
 def ended_ahead(roll, event, pod, ahead):
-    """How a published pod's restart in a second upgrade is shown to be its
-    store's crash loop on a schema ahead of it, going on from the rollback;
-    nothing where it is not. All of: its store one of `ahead` (the moved
-    stores' workloads the rollback held, by name) or that store's reader;
-    the pod there at the roll's first look, not made in it, and restarted at
-    least once by then; one exit in the event, with 1, as the pod's status
-    says; and its words saying SCHEMA_AHEAD, one of two ways. "last": the
-    ended container's last words, read at the restart. "kept": where the
-    kubelet answered those with UNRETRIEVABLE and nothing else, the words
-    the watch itself read of this pod (its uid) at the restart count just
-    before -- the ended container's own, read as it waited in back-off --
-    the last of them saying it. Words of another count or pod, or last words
-    that were read and say something else, show nothing."""
-    first = roll["first"]["pods"].get(event["who"])
-    if not (pod.get("component", "").removesuffix("-reader") in ahead and first and first["uid"] == pod.get("uid")
-            and first["runs"].get(event["container"], (0, None))[0] >= 1 and event["by"] == 1 and event["exit"] == 1):
-        return ""
+    """`(way, unshown)`: how a published pod's restart in a second upgrade is
+    shown to be its store's crash loop on a schema ahead of it, going on from
+    the rollback; or "" and the first condition not shown, to end its fault.
+    All of: its store one of `ahead` (the moved stores' workloads the rollback
+    held, by name) or that store's reader; the pod there at the roll's first
+    look, not made in it, and restarted at least once by then; one exit in the
+    event, with 1, as the pod's status says; and its words saying SCHEMA_AHEAD,
+    one of two ways. "last": the ended container's last words, read at the
+    restart. "kept": where the kubelet answered those with UNRETRIEVABLE and
+    nothing else, the words the watch itself read of this pod (its uid) at the
+    restart count just before, the last of them saying it. Words of another
+    count or pod, or last words read that say something else, show nothing."""
+    first, before = roll["first"]["pods"].get(event["who"]), event.get("count", 0) - 1
     said = [line for line in event["said"] if line.strip()]
-    if any(SCHEMA_AHEAD in line for line in said):
-        return "last"
-    kept = [line for uid, count, lines in roll.get("words", {}).get(event["who"], ())
-            if uid == pod.get("uid") and count == event.get("count", 0) - 1 for line in lines if line.strip()]
-    return "kept" if said and all(UNRETRIEVABLE in line for line in said) and SCHEMA_AHEAD in (kept or [""])[-1] else ""
+    read = [(count, [line for line in lines if line.strip()])
+            for uid, count, lines in roll.get("words", {}).get(event["who"], ()) if uid == pod.get("uid")]
+    kept, last = [w for count, lines in read if count == before for w in lines], any(SCHEMA_AHEAD in line for line in said)
+    unshown = next((why for shown, why in (
+        (pod.get("component", "").removesuffix("-reader") in ahead, "its store is not one the rollback held as moved"),
+        (first and first["uid"] == pod.get("uid"), "the pod was not there at the roll's first look"),
+        (first and first["runs"].get(event["container"], (0, None))[0] >= 1, "it had not restarted by the roll's first look"),
+        (event["by"] == 1 and event["exit"] == 1, "one exit with 1 is wanted"),
+        (last or said and all(UNRETRIEVABLE in w for w in said), f"its last words {'say something else' if said else 'were not read'}"),
+        (last or SCHEMA_AHEAD in (kept or [""])[-1], "the kubelet no longer had its last words, and those the watch read "
+         f"of this pod at restart count {before} " + (f"end \"{kept[-1][-160:]}\"" if kept else "are none (it read at count: "
+         f"{', '.join(str(count) for count, lines in read if lines) or 'none'})"))) if not shown), "")
+    return (("" if unshown else "last" if last else "kept"),
+            unshown and f"; nor shown to be its store's crash loop on a schema ahead of it since the rollback: {unshown}")
 
 
 def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), published=None, ahead=()):
@@ -687,7 +692,7 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
             continue
         ended = f"{who}/{event['container']} restarted {event['by']} time(s), ended with exit {event['exit']}"
         # INTERIM(v33): in the second upgrade after a rollback across a moved store's migration, that store's published copy, crash-looping on the schema since the rollback, may end with exit 1 naming the schema again before the upgrade deletes it (PR CI 51739735267: seven times while rolled back, gone 56 s into the second upgrade), each counted and said; until v33 item 2, when the release before no longer meets a schema ahead of it
-        way = ended_ahead(roll, event, pod, ahead) if ahead and ours not in pod.get("images", []) else ""
+        way, unshown = ended_ahead(roll, event, pod, ahead) if ahead and ours not in pod.get("images", []) else ("", "")
         if way:
             shown = stepped.setdefault(who, {"last": 0, "kept": 0})
             shown[way] += 1
@@ -698,7 +703,7 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
             continue
         if published and ours not in pod.get("images", []):
             why = published.restart(component, event)
-            faults += [f"{ended}: {why}"] if why else []
+            faults += [f"{ended}: {why}{unshown}"] if why else []
             continue
         lease, since = f"{full}-{component}", last.get(who)
         # Who held its Lease since its exit before: the holder at the look
@@ -733,7 +738,7 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
         elif stepped.get(component, 0) >= servers:
             why = f"{stepped.get(component, 0)} step-down(s) of the {component} already, and the broker has {servers} server(s)"
         if why:
-            faults.append(f"{ended}: {why}")
+            faults.append(f"{ended}: {why}{unshown}")
             continue
         stepped[component], last[who] = stepped.get(component, 0) + 1, event["at"]
         spent[who] = took[0] if who not in held and took else max(spent.get(who, 0), event.get("after", event["at"]))
@@ -1211,11 +1216,12 @@ class Watch:
                     at - self.read.get(name, 0) >= PROBE_EVERY or self.counts.get(name) != (pod["uid"], pod["runs"])):
                 # Not ready: its words so far, a probe apart, and once at
                 # each new restart count; kept with the count they were read
-                # at, the newest of each (`ended_ahead`).
+                # at, the newest of each that gave any (`ended_ahead`).
                 self.read[name], self.counts[name] = at, (pod["uid"], pod["runs"])
                 lines, kept = self.said(name, "--all-containers", "--tail=400"), roll["words"].setdefault(name, [])
                 count = sum(pod["runs"][c][0] for c in pod["runtime"] if c in pod["runs"])
-                kept[:] = [w for w in kept if w[:2] != (pod["uid"], count)] + [(pod["uid"], count, lines)]
+                new = [(pod["uid"], count, lines)] if any(map(str.strip, lines)) else []  # a read that gave nothing replaces none
+                kept[:] = [w for w in kept if not new or w[:2] != new[0][:2]] + new
         roll["last"] = now
         return True
 
