@@ -168,6 +168,7 @@ v32	crates/member/src/floor.rs	said in the member's log alone, while `meridian s
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/lib.rs	this Job write waits unbounded on a strict quorum with both standbys down
 v32	crates/member/src/provision.rs	this Job write waits unbounded on a strict quorum with both standbys down
+v32	crates/member/src/record.rs	the process's fenced flag set here outlives an attempt at the seat that is given up: where a look re-takes the seat inside an attempt, another member is found to have taken it, and the raise then fails, this member stands by with the flag set, so its next rightful grant steps down once at its first renewal: one restart and one more passing of the Lease, nothing written (by reading; no test shows it); ended by the proposal owed for M2 4.1.1(d) (DL 2026-12-25 12:07, C)
 v32	crates/member/tests/postgres/database_rights.rs	F14, each login's connection limit from its connections row lands at v32.8"]
 v32	crates/member/tests/postgres/database_rights.rs	F14, per-login database rights in place of the serving role's land at v32.8"]
 v32	crates/member/tests/postgres/database_rights.rs	the ownership record's tables, sequence and functions are narrowed to its functions for the seat holders (B1 PR 2), which the contract's table does not say yet; compared again once contract 32's rights row is vendored

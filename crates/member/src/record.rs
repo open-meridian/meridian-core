@@ -327,6 +327,7 @@ impl Seats {
                 // Deposed, or as good as: this member steps down (M2 4.1
                 // step 4; 4.6).
                 if not.steps_down() {
+                    // INTERIM(v32): the process's fenced flag set here outlives an attempt at the seat that is given up: where a look re-takes the seat inside an attempt, another member is found to have taken it, and the raise then fails, this member stands by with the flag set, so its next rightful grant steps down once at its first renewal: one restart and one more passing of the Lease, nothing written (by reading; no test shows it); ended by the proposal owed for M2 4.1.1(d) (DL 2026-12-25 12:07, C)
                     meridian_changes::seat_taken_seen();
                 }
             })
