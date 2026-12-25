@@ -9871,11 +9871,11 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     # (`free`; moved.py): waited for inside the rollout's one bound (rolls.py).
     waited, free, recorded = time.time(), rollout.ruled_moved.held_to_nobody(leases, ROLLS.stepping, across), {}
     if across:
-        passed = happens(lambda: not ROLLS.seats(held) and not any(map(holder, free)), 600, every=5)
+        passed = happens(lambda: not ROLLS.seats(held) and not ROLLS.held(free), 600, every=5)
         s.check(passed, "rolled back, across the bus's grammar change: within the rollout's bound each leased "
                 "store's kept writer left its seat, a pod of the published release holding its Lease, ready, and "
                 f"nobody a moved store's ({', '.join(free) or 'none moved'})" + ("" if passed else " ("
-                + "; ".join(ROLLS.seats(held) + [f"{w}: {holder(w)} still holds its Lease" for w in free if holder(w)]) + ")"))
+                + "; ".join(ROLLS.seats(held) + ROLLS.held(free)) + ")"))
     rolled_back_as_ruled(s, "the rollback", moved, seconds=max(5, 600 - round(time.time() - waited)),
                          excused=[broker_set()] if one_way else (), across=across)
     for workload, (was, at) in sorted(leases.items()):
@@ -9884,7 +9884,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         # 49038635563). Across the grammar change no copy answers a probe's
         # request: the epoch is the newest the store recorded a takeover at.
         raised = recorded.setdefault(workload, took_over_records(workload, at, 2 ** 62)) if across else None
-        now = (holder(workload), max([at, *raised]) if across else epoch_now(workload))
+        now = (ROLLS.holder(workload) if workload in free else holder(workload), max([at, *raised]) if across else epoch_now(workload))
         raised = took_over_records(workload, at, now[1]) if raised is None else raised
         lost = (rollout.ruled_moved.lease_free(workload, was, now[0], raised, ROLLS.watch.roll, IMAGE, FULL)
                 if workload in free else rollout.lease_kept((was, at), now, raised))
@@ -9892,7 +9892,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
             "held by nobody, no take seen but a kept copy's before the broker's last server was rolled back, each raise "
             "such a take's or its first writer's on a new database timeline" if workload in free else "held by the same upgraded copy, its epoch raised "
             "only by it on a new database timeline, the copy made on the rolled-back release refused")
-                + f" ({was or 'no holder'} at {at} before; {now[0] or 'no holder'} at {now[1]} now"
+                + f" ({was or 'no holder'} at {at} before; {'no answered look' if now[0] is None else now[0] or 'no holder'} at {now[1]} now"
                 f"{', as its store recorded it' if across else ''}"
                 + (f", {len(raised)} raise(s) on a new timeline" if raised and not lost else "")
                 + (f"; {'; '.join(lost[:3])}" if lost else "") + ")")

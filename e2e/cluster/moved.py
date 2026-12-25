@@ -102,8 +102,10 @@ def held_to_nobody(leases, stepping, across):
 def lease_free(component, was, holder, raised, roll, ours, full):
     """Why the Lease of a moved store's `component`, rolled back across the
     grammar change, is not nobody's as ruled; nothing where it is. `was`
-    held it before the rollback and `holder` holds it now, once the bound
-    the rollout has is spent or it was seen free; `raised` is every takeover
+    held it before the rollback and `holder` holds it now, by the watch's
+    last answered look (`rolls.Rolls.holder`: None where none was answered,
+    which is no answer and a fault, never nobody), once the bound the
+    rollout has is spent or it was seen free; `raised` is every takeover
     the store recorded since, `{epoch: "member|why"}`; `roll` is the
     rollback as watched (rolls.py).
 
@@ -118,7 +120,10 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     if not was:
         return ["no holder before the rollback"]
     lease, left, began = f"{full}-{component}", [], (roll.get("first") or {}).get("at", 0)
-    if holder:
+    if holder is None:
+        left.append("no look of the watch's at its Lease was answered: who holds it is not known, and that is "
+                    "never nobody")
+    elif holder:
         pod = (roll.get("pods") or {}).get(holder)
         left.append(f"{holder}, " + ("a pod the watch never saw, is named by its Lease" if pod is None
                                      else "on the upgraded release, still holds its Lease past the rollout's bound"

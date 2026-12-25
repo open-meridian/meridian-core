@@ -1154,6 +1154,21 @@ class Rolls:
         return seats_passed(now["holders"], now["pods"], [c for c in self.leased if c not in but], self.ours,
                             self.full)
 
+    def holder(self, component):
+        """Who holds a leased store's Lease, by the watch's last answered
+        look: its pod's name, "" for nobody. None where no look of this
+        roll was answered, or none is watched: no answer, never "nobody"."""
+        last = self.watch.roll["last"] if self.watch else None
+        return None if last is None else last["holders"].get(f"{self.full}-{component}", "")
+
+    def held(self, stores):
+        """Why, by the watch's last answered look, each of `stores` (held
+        to nobody while rolled back, moved.py) is not seen to be nobody's:
+        its holder, or that no look was answered."""
+        return [f"{component}: " + ("no look of the watch's was answered, so who holds its Lease is not known"
+                                    if who is None else f"{who} still holds its Lease")
+                for component in stores for who in [self.holder(component)] if who != ""]
+
     def jobs(self):
         """The release's Jobs now (`listed`), asked for once a second for
         FIRST_LOOK_WITHIN until the cluster answers."""

@@ -204,6 +204,9 @@ def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
     judged(False, "the other upgraded copy holding it", holder=other, watched=roll("", other))
     judged(False, "a published copy holding it", holder=old, watched=roll("", old))
     judged(False, "a holder the watch never saw", holder="conductor-new-z")
+    # The review's finding 6: a look at the Lease that was not answered is no
+    # answer, never "nobody" (None, from `rolls.Rolls.holder`).
+    judged(False, "who holds it not known, no look at it answered", holder=None)
     judged(False, "a take seen and given up again, no server of the broker seen rolled back", watched=roll("", other, ""))
     judged(False, "the writer taking it back, then free, the same", watched=roll("", was, ""))
     judged(False, "a take-over recorded by another member, no take of its seen",

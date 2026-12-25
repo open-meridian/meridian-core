@@ -1327,6 +1327,48 @@ def a_standing_copys_wait_starts_at_its_last_stretch_not_ready_before_the_first_
           f"planted: a connection settling 30 s before the first look, inside its last stretch, fails ({line})")
 
 
+def a_look_at_a_held_stores_lease_that_was_not_answered_is_no_answer(holds):
+    """The review's finding 6: the run asked `kubectl get lease` for a store
+    held to nobody and read a call that failed as "held by nobody". It asks
+    the watch's last answered look instead (`Rolls.holder`, `Rolls.held`):
+    a look not answered changes nothing, and with none answered nothing is
+    known, which is never nobody."""
+    now = {"held": "conductor-new-a", "answered": True, "at": 100.0}
+    time_of = {"clock": lambda: now["at"], "wait": lambda seconds: now.update(at=now["at"] + seconds)}
+
+    def kubectl(args, **_):
+        if not now["answered"]:
+            return SimpleNamespace(returncode=1, stdout="")
+        items = [pod("conductor-new-a", ready=False)] if "pods" in args else [
+            {"metadata": {"name": f"{FULL}-conductor"}, "spec": {"holderIdentity": now["held"] and f"{now['held']}_17"}}]
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"items": items}))
+    run = rolls.Rolls("ns", "fo", FULL, OURS, ("conductor",), ("conductor",), run=kubectl, say=lambda line: None,
+                      threaded=False, kept_at=None, **time_of)
+    holds(run.holder("conductor") is None and len(run.held(["conductor"])) == 1, True,
+          "before any watch, who holds a store's Lease is not known: no answer, and not nobody")
+    run.begin(Checks(), "the rollback")
+    holds((run.holder("conductor"), run.held(["conductor"]))
+          == ("conductor-new-a", ["conductor: conductor-new-a still holds its Lease"]), True,
+          "a holder the last look saw is named")
+    now.update(answered=False)
+    holds(run.watch.look() is False and run.holder("conductor") == "conductor-new-a" and bool(run.held(["conductor"])),
+          True, "planted: the cluster not answering leaves the holder the last answered look saw, never nobody")
+    now.update(answered=True, held="")
+    run.watch.look()
+    holds((run.holder("conductor"), run.held(["conductor"])) == ("", []), True,
+          "the Lease seen free by an answered look is nobody's")
+    now.update(answered=False)
+    silent = rolls.Rolls("ns", "fo", FULL, OURS, ("conductor",), ("conductor",), run=kubectl, say=lambda line: None,
+                         threaded=False, kept_at=None, **time_of)
+    silent.begin(Checks(), "the rollback")
+    holds(silent.holder("conductor") is None and "no look of the watch's was answered" in silent.held(["conductor"])[0],
+          True, f"planted: a watch with no look answered knows no holder, and says so ({silent.held(['conductor'])})")
+    failover = (pathlib.Path(__file__).resolve().parents[1] / "failover/run.py").read_text()
+    holds("map(holder, free)" not in failover and "if holder(w)" not in failover
+          and failover.count("ROLLS.held(free)") == 2 and "ROLLS.holder(workload) if workload in free" in failover, True,
+          "the run asks the watch, not `kubectl get lease`, at both places it asks who holds a held store's Lease")
+
+
 def self_test(holds):
     the_words_a_standby_says_are_the_list(holds)
     the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds)
@@ -1342,3 +1384,4 @@ def self_test(holds):
     the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds)
     the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_no_other(holds)
     a_standing_copys_wait_starts_at_its_last_stretch_not_ready_before_the_first_look(holds)
+    a_look_at_a_held_stores_lease_that_was_not_answered_is_no_answer(holds)
