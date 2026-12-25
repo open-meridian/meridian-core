@@ -3,7 +3,10 @@
 //! 2026-12-25 01:49).
 
 use super::super::crossed::one::reads_of_one;
+use super::super::placing::moved_by_request;
 use super::*;
+use meridian_bor::store::StoreError;
+use meridian_changes::moves::points;
 
 /// A partition of group 1's the record places in database 0, database 1 --
 /// its owner's home -- silent: each read naming its account is answered
@@ -70,4 +73,69 @@ pub(super) async fn beside_a_silent_database(
         .unwrap();
     silence.falls();
     (h, swept, account)
+}
+
+/// An account moved, between a read's look and the read, to a database that
+/// falls silent then, its sessions open and never answering: the read made
+/// again there is refused within the bound, naming the account, the
+/// partition and the database, and never waits for it.
+#[test]
+fn a_read_made_again_in_a_database_fallen_silent_is_refused_by_name_within_the_bound() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (read, looks) = runtime.block_on(async {
+        let silence = Arc::new(Silence::before(&url()));
+        let h = Arc::new(std::mem::ManuallyDrop::new(blocking({
+            let silence = Arc::clone(&silence);
+            move || {
+                databases_reached(2, None, &[], &|d, url| match d {
+                    1 => silence.through(url),
+                    _ => url.to_string(),
+                })
+            }
+        })));
+        let _swept = Swept::after(&h);
+        let (from, to) = (partition_of(0, 3), partition_of(1, 1));
+        let account = accounts_in("ACC-SILENT-MOVED", &from, 1, &h.zero.0, h.zero.1.as_ref())
+            .await
+            .remove(0);
+        write_once(&h.zero.0, &account, 1).await.unwrap();
+        let looks = Arc::new(AtomicU64::new(0));
+        points::arm("book.read.held", &account, {
+            let (h, looks, runtime) = (h.clone(), looks.clone(), tokio::runtime::Handle::current());
+            let (account, to) = (account.clone(), to.clone());
+            Arc::new(move |_: &str| {
+                if looks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    runtime
+                        .block_on(moved_by_request(&h, 0, &account, &to))
+                        .expect("moved");
+                    silence.falls();
+                }
+                Ok(())
+            })
+        });
+        let (spread, named) = (Arc::clone(&h.zero.1), account.clone());
+        let read = tokio::time::timeout(
+            SERVED_WITHIN,
+            tokio::task::spawn_blocking(move || spread.book(&named).map(|b| b.entries.len())),
+        )
+        .await;
+        points::disarm("book.read.held", &account);
+        let named = |why: &str| {
+            [&account, &to, "database 1"]
+                .iter()
+                .all(|w| why.contains(*w))
+        };
+        let refused = matches!(&read, Ok(Ok(Err(StoreError::Unavailable(why)))) if named(why));
+        (
+            (!refused).then(|| format!("{read:?}")),
+            looks.load(Ordering::SeqCst),
+        )
+    });
+    runtime.shutdown_background();
+    assert_eq!(read, None, "refused by name within the bound");
+    assert_eq!(looks, 2, "made again once, where the account went");
 }

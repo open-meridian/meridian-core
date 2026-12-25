@@ -348,10 +348,7 @@ impl Spread {
     ///   review, finding 3). A reader's replicas share it with its own
     ///   stores, and one behind a move would write the owner before it.
     ///
-    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer,
-    /// for reads naming an account alone; gone when v32 holds that a read
-    /// with `read_after` is never answered from a copy a move let go, and a
-    /// move during a read is refused or read again.
+    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, with two callers left: an account's `journal`, with a record wired, until PR 1c reads it where the record names it; and a crossed read's second look (`found_again`), only where no record is wired, until every member is wired one
     fn follow_owner(&self, partition: &str) -> Result<u32> {
         if self.stores.len() == 1 || partition == crate::store::CONTROL_PARTITION {
             return Ok(self.of(partition));

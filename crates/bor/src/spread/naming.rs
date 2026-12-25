@@ -96,10 +96,10 @@ impl Spread {
                 routed: [(partition.clone(), self.routed(&partition, &found))].into(),
             };
             let asked = self.sent(&partition, &found);
-            // Made again in another database: its head asked first, on the
-            // short wait a head in a database the read was not sent to is
-            // asked within, so one out of reach refuses the read by name
-            // within the bound and never holds it for its pool's 30 s.
+            // Made again in another database: its head asked first, within
+            // the bound of a head in a database the read was not sent to, so
+            // one out of reach, or silent, refuses the read by name and never
+            // holds it for its pool's 30 s, or for good.
             if last.is_some_and(|last| last != asked) {
                 self.database(asked)
                     .head_at(&partition, false)

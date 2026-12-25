@@ -2314,9 +2314,20 @@ impl PostgresStore {
             + Send
             + 'static,
     ) -> Result<T> {
-        let (pool, account) = (self.pool.clone(), account_id.to_string());
+        let account = account_id.to_string();
+        self.asked_or(move |why| unread(&account, why), read)
+    }
+
+    /// [`Self::asked`], a failure refused in the words `refused` makes of it.
+    fn asked_or<T: Send + 'static>(
+        &self,
+        refused: impl Fn(&dyn std::fmt::Display) -> StoreError + Clone + Send + 'static,
+        read: impl FnOnce(&mut Transaction<'_>) -> std::result::Result<T, postgres::Error>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        let (pool, failed) = (self.pool.clone(), refused.clone());
         let look = move || {
-            let failed = |failed: &dyn std::fmt::Display| unread(&account, failed);
             let mut conn = pool
                 .get_timeout(HEAD_CHECKOUT)
                 .map_err(|refused| failed(&refused))?;
@@ -2335,7 +2346,7 @@ impl PostgresStore {
         };
         self.asks
             .in_time(look)
-            .unwrap_or_else(|silent| Err(unread(account_id, silent)))
+            .unwrap_or_else(|silent| Err(refused(&silent)))
     }
 
     /// [`Self::account_row`], asked for another database's act.
@@ -5542,29 +5553,29 @@ impl PostgresStore {
     /// timeline first. Asked on a connection waited for as any read's is
     /// where the read is `sent` here -- it reads here next, and a pool busy
     /// for a moment refuses nothing (the review of 2026-11-23 of this
-    /// routing, finding 2) -- and for [`HEAD_CHECKOUT`] at most in any
-    /// other database.
+    /// routing, finding 2) -- and in any other database bounded whole
+    /// ([`Self::asked_or`]): one whose sessions are open and never answer
+    /// refuses the read, as one that takes no session does.
     ///
-    /// INTERIM(v32): asked before every read naming an account only because
-    /// a member's view of the writer groups is read on a timer; gone when
-    /// v32 holds that a read with `read_after` is never answered from a
-    /// copy a move let go.
+    /// Asked by [`crate::spread::Spread`]'s `follow_owner`, an interim whose
+    /// register line says what ends it, and before a read naming an account
+    /// is made again in another database.
     pub fn head_at(&self, partition: &str, sent: bool) -> Result<Option<(u64, bool)>> {
         self.head_asks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let conn = if sent {
-            self.pool.get()
+        const HEAD: &str =
+            "SELECT sequence, state = 'open' FROM book_partition_head WHERE partition = $1";
+        let row = if sent {
+            let mut conn = self.pool.get().map_err(unavailable)?;
+            conn.query_opt(HEAD, &[&partition]).map_err(unavailable)?
         } else {
-            self.pool.get_timeout(HEAD_CHECKOUT)
+            let partition = partition.to_string();
+            self.asked_or(
+                |why| StoreError::Unavailable(why.to_string()),
+                move |tx| tx.query_opt(HEAD, &[&partition]),
+            )?
         };
-        Ok(conn
-            .map_err(unavailable)?
-            .query_opt(
-                "SELECT sequence, state = 'open' FROM book_partition_head WHERE partition = $1",
-                &[&partition],
-            )
-            .map_err(unavailable)?
-            .map(|row| (row.get::<_, i64>(0).max(0) as u64, row.get(1))))
+        Ok(row.map(|row| (row.get::<_, i64>(0).max(0) as u64, row.get(1))))
     }
 
     /// What bounds a read of this database made for another's act.
