@@ -501,8 +501,10 @@ impl Address {
 
 /// The address of a one-item request for `item` of `row`'s store: its
 /// owner from the map and its token, an account's its partition's; `any`
-/// where the map holds none.
-// INTERIM(v32): an item the map holds no entry for, an account among them where the record places it nowhere or its lookup fails or runs out, is addressed `any`, served with the hand-on, until part 3 deletes the hand-on (M5 5.1)
+/// where the map does not place it: no entry, an account the record has not
+/// placed, or a lookup not answered in its bound. A standing rule (5.2): the
+/// member that takes it places it, or answers "not the owner" naming who
+/// does.
 pub fn address(map: &OwnerMap, row: &Row, item: &str, account: bool) -> Address {
     if row.answerer == Answerer::Any {
         return Address::any();
