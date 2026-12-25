@@ -5,7 +5,7 @@
 
 use super::*;
 use meridian_changes::answering::NOT_ANSWERING;
-use meridian_changes::as_read::ANSWERS_WITHIN;
+use meridian_changes::as_read::{ANSWERS_WITHIN, LISTS_WITHIN};
 use meridian_changes::scratch::silence::Silence;
 use std::time::Instant;
 
@@ -171,5 +171,102 @@ fn an_act_or_a_read_of_a_silent_database_is_refused_by_its_name_and_served_once_
     }
     for (what, said) in reads(&f.member, &dataset, &subject) {
         assert_eq!(said, "rows", "{what}");
+    }
+}
+
+/// The tables a mover reads where its ranges stand by, locked in the second
+/// database of `lake`, reached past its listener: each read of them waits.
+fn locked(lake: &Lake) -> postgres::Client {
+    let mut admin = postgres::Client::connect(&lake.urls[1], postgres::NoTls).unwrap();
+    admin
+        .batch_execute(
+            "BEGIN; LOCK TABLE lake_partition, lake_writer_group, lake_write_ahead \
+             IN ACCESS EXCLUSIVE MODE",
+        )
+        .unwrap();
+    admin
+}
+
+/// Returns once `reads` sessions wait for what `admin` holds.
+fn waiting(admin: &mut postgres::Client, reads: i64) {
+    let until = Instant::now() + AT_MOST;
+    let sql = "SELECT count(*) FROM pg_locks WHERE NOT granted AND database =
+               (SELECT oid FROM pg_database WHERE datname = current_database())";
+    while admin.query_one(sql, &[]).unwrap().get::<_, i64>(0) < reads {
+        assert!(Instant::now() < until, "{reads} reads never waited");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A database that falls silent under a sweep's list of its rows, the
+/// session given and its statement sent: the list is given up on as long
+/// after as a listing is waited for, naming the database, and the sweep ends
+/// and lets go of the lock every move takes.
+#[test]
+fn a_sweep_whose_database_falls_silent_under_its_list_ends_in_time_naming_it() {
+    use super::super::moves::{mover_of, opener};
+    use meridian_lake::partition_moves::{Mover, Settings};
+    let mut lake = Lake::new();
+    let silence = Silence::before(&lake.urls[1]);
+    lake.reached[1] = silence.through(&lake.urls[1]);
+    let (dataset, _) = lake.standing_in(0, "swept-frozen");
+    let record = super::super::split::seeded("lake_frozen_sweep", 2, &[&dataset]);
+    let (stores, member) = lake.fresh();
+    std::mem::forget((stores.clone(), member));
+    let mover = Mover::new(
+        stores,
+        Groups::new(0, 2).unwrap(),
+        Settings::default(),
+        Arc::new(SystemClock),
+    )
+    .through_record(opener(&record), mover_of(&record));
+    let mut admin = locked(&lake);
+    let heard = Heard(Arc::default());
+    let (said, answer) = std::sync::mpsc::channel();
+    let listens = tracing::Dispatch::new(Heard(heard.0.clone()));
+    std::thread::spawn(move || {
+        let ended = tracing::dispatcher::with_default(&listens, || mover.sweep());
+        let _ = said.send(ended.len());
+    });
+    waiting(&mut admin, 1);
+    silence.falls();
+    let ended = answer.recv_timeout(LISTS_WITHIN + REFUSED_WITHIN);
+    assert_eq!(ended, Ok(0), "the sweep ends in time");
+    let heard = heard.0.lock().unwrap();
+    let named = |line: &&String| line.contains("the lake's database 1");
+    assert!(heard.iter().any(|line| named(&line)), "{heard:?}");
+}
+
+/// The other reads a sweep makes of a database under that lock: each ends
+/// in time where the database falls silent under it, and names it.
+#[test]
+fn a_movers_reads_end_in_time_where_their_database_falls_silent_under_them() {
+    let mut lake = Lake::new();
+    let silence = Silence::before(&lake.urls[1]);
+    lake.reached[1] = silence.through(&lake.urls[1]);
+    type Read = fn(&PostgresStore) -> Result<(), StoreError>;
+    let reads: [(&str, Read); 3] = [
+        ("a range's tip", |store| store.range_tip("d").map(drop)),
+        ("its lineage", |store| {
+            store.lineage_of("d/0000-7fff").map(drop)
+        }),
+        ("a group's raise", |store| store.group_ready(1).map(drop)),
+    ];
+    for (what, read) in reads {
+        // The sessions held before stay held: a member of its own to each.
+        let (stores, member) = lake.fresh();
+        std::mem::forget((stores.clone(), member));
+        let mut admin = locked(&lake);
+        let store = stores[1].clone();
+        let (said, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || said.send(read(&store)));
+        waiting(&mut admin, 1);
+        silence.falls();
+        let ended = answer.recv_timeout(LISTS_WITHIN + REFUSED_WITHIN);
+        let ended = ended.unwrap_or_else(|_| panic!("{what}: held by a silent database"));
+        let why = ended.expect_err(what).to_string();
+        assert!(why.contains("the lake's database 1"), "{what}: {why}");
+        drop(admin);
+        silence.ends();
     }
 }

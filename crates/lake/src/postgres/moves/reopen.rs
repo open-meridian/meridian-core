@@ -161,18 +161,19 @@ impl PostgresStore {
         &self,
         partition: &str,
     ) -> Result<Option<meridian_changes::token::Token>> {
-        token_of(&mut *self.conn()?, partition)
+        self.listed(|conn| token_of(&mut **conn, partition))
     }
 
     /// How this database holds each range's row, read at once.
     pub fn heads_held(&self) -> Result<std::collections::BTreeMap<String, Head>> {
-        Ok(self
-            .conn()?
-            .query(
+        let held = self.listed(|conn| {
+            conn.query(
                 "SELECT dataset, state, head, generation, epoch, writer_group FROM lake_partition",
                 &[],
             )
-            .map_err(unavailable)?
+            .map_err(unavailable)
+        })?;
+        Ok(held
             .iter()
             .map(|row| (row.get(0), Head::of(row, 1)))
             .collect())

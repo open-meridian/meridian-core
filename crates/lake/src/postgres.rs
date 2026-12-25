@@ -26,6 +26,7 @@ use meridian_domain::v1::{
 
 mod counted;
 mod heads;
+mod listed;
 mod look;
 mod moves;
 mod pinned;

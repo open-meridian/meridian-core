@@ -266,14 +266,13 @@ impl PostgresStore {
     /// to it is written under an epoch a takeover recorded. Group 0's is
     /// the control partition's, always there.
     pub fn group_ready(&self, group: u32) -> Result<bool> {
-        Ok(own_epoch(&mut *self.conn()?, group)?.is_some())
+        self.listed(|conn| Ok(own_epoch(&mut **conn, group)?.is_some()))
     }
 
     /// `partition` (a dataset's full range or one split from it) as this
     /// database holds it; none where it has no row.
     pub fn range_tip(&self, partition: &str) -> Result<Option<RangeTip>> {
-        let mut conn = self.conn()?;
-        range_tip_of(&mut *conn, partition)
+        self.listed(|conn| range_tip_of(&mut **conn, partition))
     }
 
     /// The last row of `partition`'s own this database holds: its sequence
@@ -1055,7 +1054,7 @@ impl PostgresStore {
     /// whose last move was by a changed count is not named.
     /// `partition` and every range it was split from, itself first.
     pub fn lineage_of(&self, partition: &str) -> Result<Vec<String>> {
-        lineage(&mut *self.conn()?, partition)
+        self.listed(|conn| lineage(&mut **conn, partition))
     }
 
     /// [`taken_from_of`], in this database, in the stream its writer takes

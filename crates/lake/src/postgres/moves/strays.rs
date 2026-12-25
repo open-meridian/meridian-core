@@ -55,14 +55,14 @@ impl PostgresStore {
     /// The first sequence of `partition`'s own rows here, none where it
     /// keeps none: past 1 once retention removed what came before.
     pub(crate) fn first_kept(&self, partition: &str) -> Result<Option<u64>> {
-        let first: Option<i64> = self
-            .conn()?
-            .query_one(
+        let first: Option<i64> = self.listed(|conn| {
+            conn.query_one(
                 "SELECT min(sequence) FROM lake_row WHERE partition = $1 AND dataset = $2",
                 &[&partition, &crate::range::dataset_of(partition)],
             )
-            .map_err(unavailable)?
-            .get(0);
+            .map(|row| row.get(0))
+            .map_err(unavailable)
+        })?;
         Ok(first.map(|first| first.max(0) as u64))
     }
 
