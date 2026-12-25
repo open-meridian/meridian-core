@@ -696,3 +696,22 @@ fn a_range_let_go_past_its_close_with_a_row_missing_opens_nothing() {
     assert_eq!(range_row(&url, &dataset).3, "let-go");
     assert!(zero.item_served(&dataset).is_err(), "held unserved");
 }
+
+/// A mark dropped before its move began leaves the dataset free, and one a
+/// move takes over is freed as it ends, a later one's mark left alone.
+#[test]
+fn a_mark_is_free_dropped_before_its_move_and_as_its_move_ends() {
+    let (_url, zero, dataset, record) = seated_lake("lake-mark");
+    zero.record(&dataset, vec![trade(&dataset, "r1", "BTC-USD", 11)], 2_000)
+        .unwrap();
+    let mover =
+        mover(&zero, Settings::default()).through_record(opener(&record), mover_of(&record));
+    let marked = mover.mark(&dataset).expect("free");
+    assert!(mover.mark(&dataset).is_none(), "a move is under way in it");
+    drop(marked);
+    let marked = mover.mark(&dataset).expect("free: its move never began");
+    let ran = mover.run_marked(&dataset, 1, &Asked::default(), marked);
+    assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    let _later = mover.mark(&dataset).expect("free: its move ended");
+    assert!(mover.mark(&dataset).is_none(), "the later one's stands");
+}

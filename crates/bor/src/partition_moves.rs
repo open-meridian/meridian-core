@@ -27,13 +27,14 @@
 //! The record -- `PartitionMoved` or `PartitionMoveAborted` -- is the
 //! book's own act on `~control`, keyed by the move.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
 use meridian_changes::back_open;
 use meridian_changes::groups::Groups;
+use meridian_changes::under_way::{Marked, UnderWay};
 use meridian_domain::v1::{
     IntegrityFinding, MoveAbortCause, MoveBookPartitionReply, MoveBookPartitionRequest,
     PartitionMoveAborted, PartitionMoved,
@@ -88,7 +89,7 @@ pub struct Mover {
     /// How many partitions were last said to stand open past the count.
     standing: Mutex<usize>,
     /// The partitions a move is under way of.
-    under_way: Mutex<BTreeSet<String>>,
+    under_way: UnderWay,
     /// One move at a time (section 6.8).
     one: Mutex<()>,
     /// The deployment's clock, its records' times.
@@ -143,7 +144,7 @@ impl Mover {
             stores,
             groups,
             settings,
-            under_way: Mutex::default(),
+            under_way: UnderWay::default(),
             standing: Mutex::default(),
             one: Mutex::new(()),
             clock,
@@ -1057,12 +1058,7 @@ impl Mover {
                 format!("writer group {from} owns {partition} already"),
             ));
         }
-        if self
-            .under_way
-            .lock()
-            .expect("moves poisoned")
-            .contains(partition)
-        {
+        if self.under_way.contains(partition) {
             return Err(StoreError::Precondition {
                 field: "partition",
                 words: format!("a move of {partition} is under way: ask again once it ends"),
@@ -1079,17 +1075,32 @@ impl Mover {
     /// `partition` marked as under way: refused another move until
     /// [`Mover::run`] ends.
     pub fn begin(&self, partition: &str) -> bool {
-        self.under_way
-            .lock()
-            .expect("moves poisoned")
-            .insert(partition.to_string())
+        self.under_way.mark_kept(partition)
+    }
+
+    /// `partition` marked as [`Self::begin`] marks it, held by what is
+    /// answered: free once that is dropped, before its move or by
+    /// [`Self::run_marked`]. None where a move is under way in it.
+    pub fn mark(&self, partition: &str) -> Option<Marked> {
+        self.under_way.mark(partition)
     }
 
     /// The move, start to end, after [`Mover::check`] and [`Mover::begin`]:
     /// how it ended, its record made, not yet journalled. However it ends,
     /// `partition` is under way no more.
     pub fn run(&self, partition: &str, target: u32, asked: &Asked) -> Result<Ended> {
-        let _freed = self.freed_after(partition);
+        let marked = self.under_way.taken_over(partition);
+        self.run_marked(partition, target, asked, marked)
+    }
+
+    /// [`Self::run`], after [`Self::mark`], whose mark it takes over.
+    pub fn run_marked(
+        &self,
+        partition: &str,
+        target: u32,
+        asked: &Asked,
+        _marked: Marked,
+    ) -> Result<Ended> {
         // To another database than the one it is written in, the record's
         // where its row names one: once every member reads both.
         if self.rollout.is_some() && self.stores.len() > 1 {

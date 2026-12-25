@@ -48,6 +48,7 @@ use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated}
 use meridian_changes::groups::Groups;
 pub use meridian_changes::moves::{Asked, Settings};
 use meridian_changes::seat::Seat;
+use meridian_changes::under_way::{Marked, UnderWay};
 use meridian_domain::v1::{
     IntegrityFinding, MoveAbortCause, MoveLakePartitionReply, MoveLakePartitionRequest,
     PartitionMoveAborted, PartitionMoved,
@@ -138,7 +139,7 @@ pub struct Mover {
     groups: Groups,
     settings: Settings,
     /// The datasets a move is under way in.
-    under_way: Mutex<BTreeSet<String>>,
+    under_way: UnderWay,
     /// One move at a time (section 6.8).
     one: Mutex<()>,
     /// The deployment's clock, its records' times.
@@ -209,7 +210,7 @@ impl Mover {
             stores,
             groups,
             settings,
-            under_way: Mutex::default(),
+            under_way: UnderWay::default(),
             one: Mutex::new(()),
             clock,
             logs: false,
@@ -1103,16 +1104,34 @@ impl Mover {
     /// until [`Mover::run`] ends.
     pub fn begin(&self, partition: &str) -> bool {
         self.under_way
-            .lock()
-            .expect("moves poisoned")
-            .insert(crate::range::dataset_of(partition).to_string())
+            .mark_kept(crate::range::dataset_of(partition))
+    }
+
+    /// `partition`'s dataset marked as [`Self::begin`] marks it, held by what is
+    /// answered: free once that is dropped, before its move or by
+    /// [`Self::run_marked`]. None where a move is under way in it.
+    pub fn mark(&self, partition: &str) -> Option<Marked> {
+        self.under_way.mark(crate::range::dataset_of(partition))
     }
 
     /// The move, start to end, after [`Mover::check`] and [`Mover::begin`]:
     /// how it ended, its record made, not yet logged.
     /// However it ends, at its first look alike, its dataset is free after.
     pub fn run(&self, partition: &str, target: u32, asked: &Asked) -> Result<Ended> {
-        let _under_way = serving::UnderWay::until_dropped(self, partition);
+        let marked = self
+            .under_way
+            .taken_over(crate::range::dataset_of(partition));
+        self.run_marked(partition, target, asked, marked)
+    }
+
+    /// [`Self::run`], after [`Self::mark`], whose mark it takes over.
+    pub fn run_marked(
+        &self,
+        partition: &str,
+        target: u32,
+        asked: &Asked,
+        _marked: Marked,
+    ) -> Result<Ended> {
         // To another database than the one it is written in: once every
         // member reads both.
         if self.rollout.is_some() && self.stores.len() > 1 {

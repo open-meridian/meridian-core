@@ -69,6 +69,7 @@ pub mod timeline;
 pub mod tls;
 pub mod token;
 pub mod transaction;
+pub mod under_way;
 #[cfg(feature = "scratch")]
 pub mod unheard;
 mod unserved;
