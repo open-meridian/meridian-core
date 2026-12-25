@@ -7173,8 +7173,8 @@ impl PostgresStore {
         // record holds it, no database's head read.
         if let Some(named) = stores[0].owners_in_record()? {
             for store in stores {
-                for (partition, group, token, reassigned) in &named {
-                    store.groups.assign(partition, Some(*group));
+                for (partition, group, database, token, reassigned) in &named {
+                    store.groups.place(partition, *group, *database);
                     store.groups.hold_token(partition, Some(*token));
                     if *reassigned {
                         store.groups.reassigned(partition);

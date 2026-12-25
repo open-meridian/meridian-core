@@ -8704,7 +8704,8 @@ async fn a_raised_database_count_writes_where_each_head_is_and_moves_each_partit
                 Arc::new(store)
             })
             .collect();
-        let spread = Arc::new(placing::recorded_book(&record, stores, groups));
+        let spread = Arc::new(placing::recorded_book(&record, stores.clone(), groups));
+        PostgresStore::read_owners_from(&stores).unwrap();
         let bus = Arc::new(Bus::single(
             "bor-raised-databases-test",
             Arc::clone(&broker) as Arc<dyn meridian_bus::Backend>,
@@ -9009,6 +9010,7 @@ fn databases_reached(
         for store in &stores {
             store.places_through_record(Arc::clone(&looked_up), Arc::clone(seated));
         }
+        PostgresStore::read_owners_from(&stores).unwrap();
         let spread = Arc::new(meridian_bor::spread::Spread::new(stores, groups));
         Store::take_over(spread.as_ref(), by).expect("its seat's items taken over");
         let bus = Arc::new(Bus::single(

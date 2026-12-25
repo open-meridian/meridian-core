@@ -223,7 +223,9 @@ impl Spread {
     }
 
     /// The database holding `partition`'s head (`control` is database
-    /// 0's; step 3d, ruled 2026-11-14): among the databases whose head of it
+    /// 0's; step 3d, ruled 2026-11-14): the one the record names for it, as
+    /// this member last read it, or its owner's home where the record names
+    /// none. With no record wired, among the databases whose head of it
     /// names its owner, the one furthest on, its owner's home where two
     /// stand level -- a move home switched -- or none has begun it. Once
     /// there, it is read there until its owner changes.
@@ -231,9 +233,12 @@ impl Spread {
         if partition == crate::store::CONTROL_PARTITION {
             return 0;
         }
-        // An item of this group's the record names: the database it names
-        // (A11; rows part 4a), no head read in any database. Never one that
-        // moved to another group since (R5 F4).
+        // Where the record is wired, the database it names, for any group's
+        // partition: no head read, so no database waited on (M2 2.2, 6.2).
+        if self.own().looks_up_in_record() {
+            return self.own().database_of_partition(partition, None);
+        }
+        // Not wired: the one this member took its own group's item in.
         if let Some(named) = self
             .own()
             .placed_in(partition)
@@ -860,7 +865,6 @@ impl Store for Spread {
         // Its item not served (E3): its database raised again, once, and
         // placed there if it answers; else refused by name, never waited on
         // -- an item a move holds too, its words naming it (M2 4.2 step 5).
-        // INTERIM(v32): the database of another group's partition this member has not settled is looked for by its head in every database, so a first placement in a healthy one waits the pool's 30 s for an unrelated silent one, until rows PR 1b takes the database the record names for the partition (M2 6.2; the second review of PR 257's hand-on, finding 3)
         let served = |partition: &str| -> Result<()> {
             let store = self.database(self.of(partition));
             if let Err(why) = store.serves(partition) {

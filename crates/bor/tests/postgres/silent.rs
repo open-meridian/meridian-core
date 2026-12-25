@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 #[path = "silent/owners.rs"]
 mod owners;
+#[path = "silent/places.rs"]
+mod places;
 
 /// A listener that carries each session on to a database until it
 /// [`Silence::falls`]: from then on every session, open or new, is held

@@ -439,6 +439,20 @@ async fn work_of_each_account_alone_goes_on_over_those_in_reach_and_the_rest_wai
         "out of reach too",
     );
     // Raised again: the account left is done, the other not again.
+    // Group 1's seat taken at the count raised, its items' heads with it.
+    blocking(|| {
+        postgres::Client::connect(&h.record, postgres::NoTls)
+            .unwrap()
+            .batch_execute(
+                "SELECT ownership_seed_seat('bor', 2, 0, 1);
+                 SELECT ownership_seed_seat('bor', 2, 1, 1)",
+            )
+            .unwrap();
+        let (_, by) = placing::seat_taken(&h.record, 1, 2);
+        Store::take_over(h.one.1.as_ref(), &by).expect("raised again");
+        let stores: Vec<_> = (0..2).map(|d| h.one.1.database(d).clone()).collect();
+        PostgresStore::read_owners_from(&stores).unwrap();
+    });
     assert_eq!(
         blocking(|| backfill_waits(&h.one.0, h.one.1.as_ref())),
         Ok(1)

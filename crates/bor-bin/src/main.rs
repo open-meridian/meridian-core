@@ -445,14 +445,27 @@ fn run() -> Result<(), String> {
             tracing::info!("stopping");
             return Ok(());
         };
+        // Each first placement made in the ownership record, and each
+        // account a member has not seen looked up there, where this writer
+        // took its seat there (M2 4.5): the record is the index.
+        // Before the first read of the writer groups, which the record
+        // answers, each partition's database with it.
+        let through = holding.mover();
+        if let Some((open, seated)) = &through {
+            for store in &every_database {
+                store.places_through_record(Arc::clone(open), Arc::clone(seated));
+            }
+        }
         // Each partition's writer group as its head names it (step 3d;
         // ruled 2026-11-14): the control partition's group names every
         // one not named yet, by the count now, so a later change of the
         // count moves nothing until a move moves it; every member reads
         // them at start and every few seconds, and again on each write
         // handed back to it.
-        // Read before the epoch is adopted, which goes by them.
-        tokio::task::block_in_place(|| -> Result<(), String> {
+        // Read before the epoch is adopted, which goes by them. A record
+        // that does not answer yet is waited for by the take, not here:
+        // read once the seat is taken.
+        let known = tokio::task::block_in_place(|| -> Result<bool, String> {
             for store in &every_database {
                 if groups.holds_control() {
                     let pinned = store.pin_owners().map_err(|failed| failed.to_string())?;
@@ -462,17 +475,16 @@ fn run() -> Result<(), String> {
                 }
             }
             // By the furthest head over every database (CI 43626539705).
-            PostgresStore::read_owners_from(&every_database)
-                .map_err(|failed| failed.to_string())?;
-            Ok(())
-        })?;
-        // Each first placement made in the ownership record, and each
-        // account a member has not seen looked up there, where this writer
-        // took its seat there (M2 4.5): the record is the index.
-        if let Some((open, seated)) = holding.mover() {
-            for store in &every_database {
-                store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
+            match PostgresStore::read_owners_from(&every_database) {
+                Ok(_) => Ok(true),
+                Err(failed) if through.is_some() => {
+                    tracing::info!(%failed, "the writer groups are read once the seat is taken");
+                    Ok(false)
+                }
+                Err(failed) => Err(failed.to_string()),
             }
+        })?;
+        if through.is_some() {
             // And what it holds in a database this member does not run, its
             // count lowered or its release rolled back: refused by name, so
             // looked for before it serves and every few seconds after.
@@ -525,6 +537,19 @@ fn run() -> Result<(), String> {
             return Ok(());
         };
         tracing::info!(epoch, "the book writes under its epoch");
+        // Read again under the tokens the take answered. Never served with
+        // none read: its partitions' databases would not be known.
+        if through.is_some() {
+            let again =
+                tokio::task::block_in_place(|| PostgresStore::read_owners_from(&every_database));
+            match again {
+                Err(failed) if !known => {
+                    return Err(format!("the writer groups could not be read: {failed}"))
+                }
+                Err(failed) => tracing::warn!(%failed, "the writer groups were not read again"),
+                Ok(_) => {}
+            }
+        }
         let watched = record.clone();
         let writing = record.clone();
         holding.keep(
