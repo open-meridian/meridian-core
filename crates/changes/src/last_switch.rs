@@ -14,7 +14,7 @@ use crate::generation::said;
 /// every database may be the source: the feed holds no switch of the item
 /// (seeded, placed first, or a split's child), or none that left it as `row`
 /// is (an epoch a seed raised since). A read that is not answered is refused.
-// INTERIM(v32): a member can be started before the conductor's migrate has made the function, and then no source is known and every database is asked before an open, so one that is silent and has nothing to do with the item holds it unopened; ended by the release after this one, whose record always has it
+// INTERIM(v32): a member can be started before the conductor's migrate has made the function, and then no source is known and every database is asked before an open, so one that is silent and has nothing to do with the item holds it unopened, and a lost copy is made again from the one database whole at the close, though an earlier move left it there; ended by the release after this one, whose record always has it
 pub fn source_of(
     client: &mut postgres::Client,
     item: &Item,
@@ -41,6 +41,43 @@ pub fn source_of(
     Ok(left_as(row, &became.unwrap_or_default())
         .then(|| was.as_deref().and_then(database_in))
         .flatten())
+}
+
+/// The database `from` names ([`source_of`]) among the `count` the `store`
+/// (`book`, `lake`) reaches: none where no switch says it, and why not where
+/// the record did not answer or names one past them.
+pub fn reached(
+    from: &Result<Option<u32>, String>,
+    count: usize,
+    store: &str,
+) -> Result<Option<usize>, String> {
+    let source = from.clone()?.map(|source| source as usize);
+    match source.filter(|source| *source >= count) {
+        Some(source) => Err(format!(
+            "its last move left {store} database {source}, which this {store} does not reach"
+        )),
+        None => Ok(source),
+    }
+}
+
+/// Why an item whose copy in its last move's target is lost is not copied
+/// again, where that move's `source` no longer holds it whole at the close,
+/// and `others` that the record does not name do.
+pub fn source_not_whole(source: &str, others: usize) -> String {
+    let none = match others {
+        0 => "no database holds the close",
+        _ => "it is copied from no other database",
+    };
+    format!("{none}: its last move came from {source}, which no longer holds it whole there")
+}
+
+/// What ends that hold: a restore of the `source`, or of the target, `here`.
+pub fn next_restore(source: &str, here: &str, closed: u64) -> String {
+    let either = match source == here {
+        true => here.to_string(),
+        false => format!("{source} or {here}"),
+    };
+    format!(" Next: restore {either} to where it holds it whole through sequence {closed}.")
 }
 
 /// Whether `became` is what the switch that left the item as `row` wrote.
@@ -89,5 +126,24 @@ mod tests {
         }
         assert_eq!(database_in("0/3@4 moving to 1/2"), Some(3));
         assert_eq!(database_in("0/none@4"), None);
+    }
+
+    #[test]
+    fn a_source_past_the_databases_reached_is_not_none() {
+        assert_eq!(reached(&Ok(None), 2, "book"), Ok(None));
+        assert_eq!(reached(&Ok(Some(1)), 2, "book"), Ok(Some(1)));
+        let past = reached(&Ok(Some(2)), 2, "book").expect_err("not reached");
+        assert!(past.contains("book database 2"), "{past}");
+        assert_eq!(
+            reached(&Err("silent".into()), 2, "book"),
+            Err("silent".into())
+        );
+    }
+
+    #[test]
+    fn a_source_that_is_the_target_is_named_once_to_be_restored() {
+        let next = next_restore("book database 1", "book database 1", 7);
+        assert_eq!(next.matches("book database 1").count(), 1, "{next}");
+        assert!(next_restore("a", "b", 7).contains("a or b"));
     }
 }

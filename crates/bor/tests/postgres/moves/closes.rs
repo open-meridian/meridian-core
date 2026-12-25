@@ -11,6 +11,8 @@ mod absent;
 mod as_read;
 #[path = "closes/back_open.rs"]
 mod back_open;
+#[path = "closes/copy_source.rs"]
+mod copy_source;
 #[path = "closes/counts.rs"]
 mod counts;
 #[path = "closes/elsewhere.rs"]
@@ -564,11 +566,15 @@ fn a_copy_is_made_again_from_a_source_whose_let_go_was_lost_too() {
     assert_eq!(head(&moved.urls[0], &moved.partition).3, "let-go");
 }
 
-/// Two databases hold it let go at the close: which is the source is not
-/// known, so nothing is copied and both are named.
+/// Two databases hold it let go at the close, and the record can't be asked
+/// yet which its last move came from: that is not known, so nothing is copied
+/// and both are named.
 #[test]
 fn a_copy_with_two_databases_at_its_close_is_not_made_again_and_both_are_named() {
     let moved = moved_across("bor_close_two_sources", 3);
+    losing(&moved.record)
+        .batch_execute("DROP FUNCTION ownership_item_last_switch(text, text)")
+        .unwrap();
     moved.also_let_go_in(2);
     moved.accounts_lost();
     moved.sweep("bor-0-next");

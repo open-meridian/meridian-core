@@ -7,6 +7,7 @@
 
 use meridian_changes::as_read::AsRead;
 use meridian_changes::back_open::Held;
+use meridian_changes::last_switch;
 use meridian_changes::token::Token;
 
 use super::strays::Listed;
@@ -373,13 +374,8 @@ impl Mover {
     ) -> std::result::Result<(Vec<usize>, Option<usize>), String> {
         let every = || (0..self.stores.len()).collect();
         if of_the_copy(row, tip) {
-            let source = from.clone()?.map(|source| source as usize);
-            return match source.filter(|source| *source >= self.stores.len()) {
-                Some(source) => Err(format!(
-                    "its last move left book database {source}, which this book does not reach"
-                )),
-                None => Ok((every(), source)),
-            };
+            let source = last_switch::reached(from, self.stores.len(), "book")?;
+            return Ok((every(), source));
         }
         let named = tip.writer_group.filter(|to| *to < self.groups.count());
         let count = self.stores.len() as u32;
@@ -666,33 +662,40 @@ impl Mover {
     /// `partition` copied again into database `here`, which its open `row`
     /// names and which lost the end of the copy its move made there: step 3
     /// run again from the record's row (M2 4.2 step 5; DL 2026-12-23), from
-    /// the one other database that holds it whole at `closed`, its last
-    /// move's close, its accounts not let go there since
+    /// the database that move came from, as the record names it
+    /// ([`AsRead::moved_from`]; 6.2), where it holds it whole at `closed`, its
+    /// last move's close, its accounts not let go there since
     /// ([`PostgresStore::forget_partition`]) -- its head let go there, or
     /// back open there under an older token, its let-go lost too, and let
     /// go again. A database that never held it is none, though it reads the
     /// same as a close at 0. The copy is compared as a move's is, the record is not
     /// written, and the row's group opens it: this mover its own, another
     /// group's writer its own.
-    /// None such, or more than one: named with each database read, nothing
-    /// copied. A database not read copies nothing this time.
+    /// Not whole there: named with each database read, nothing copied, though
+    /// another is whole, which an earlier move left. Where no switch names
+    /// the source, from the one database that is whole; none such, or more
+    /// than one, is named so. A database not read, or the record, copies
+    /// nothing this time.
     fn copy_again(&self, partition: &str, row: &Assigned, here: usize, closed: u64) -> Result<()> {
         let to = self.named(partition, here)?;
         let reading = self.reading(partition, row)?.expect("through the record");
         meridian_changes::moves::points::reached("book.again.asked", partition)
             .map_err(StoreError::Unavailable)?;
+        let from = reading.moved_from();
         let again = to.under_its_lock(
             "book.look.copy-again",
             partition,
             &reading,
             |tip| {
-                Ok(match self.whole_at(partition, row, here, closed, tip)? {
-                    Again::From(..) if row.writer_group >= self.groups.count() => {
-                        let why = "its copy there is not all that is owed";
-                        Again::Waits(past_the_count(partition, row, why))
-                    }
-                    again => again,
-                })
+                Ok(
+                    match self.whole_at(partition, row, here, closed, tip, &from)? {
+                        Again::From(..) if row.writer_group >= self.groups.count() => {
+                            let why = "its copy there is not all that is owed";
+                            Again::Waits(past_the_count(partition, row, why))
+                        }
+                        again => again,
+                    },
+                )
             },
             |again| {
                 self.settled(partition);
@@ -795,7 +798,8 @@ impl Mover {
     }
 
     /// The one database `partition` is copied again from into `here`, whose
-    /// head of it, under its lock, is as `tip` ([`Self::copy_again`]).
+    /// head of it, under its lock, is as `tip`, the record naming `from` as
+    /// its last move's source ([`Self::copy_again`]).
     fn whole_at(
         &self,
         partition: &str,
@@ -803,6 +807,7 @@ impl Mover {
         here: usize,
         closed: u64,
         tip: Option<Tip>,
+        from: &From,
     ) -> Result<Again> {
         if tip.is_some_and(|tip| {
             tip.head >= closed
@@ -811,6 +816,15 @@ impl Mover {
         }) {
             return Ok(Again::Whole);
         }
+        let waits = |silent: String| {
+            let why = format!("it is not copied again at its last move's close {closed}: ");
+            let words = meridian_changes::not_served(partition, &(why + &silent));
+            Ok(Again::Waits(words))
+        };
+        let source = match last_switch::reached(from, self.stores.len(), "book") {
+            Ok(source) => source,
+            Err(unsaid) => return waits(unsaid),
+        };
         let (of, under) = (partition.to_string(), row.token);
         // A head let go, or open under an older token: every database is made
         // with one of each partition. At 0 an entry can't tell them apart, and
@@ -826,18 +840,14 @@ impl Mover {
         let each: std::result::Result<Vec<_>, String> = each.into_iter().flatten().collect();
         let each = match each {
             Ok(each) => each,
-            Err(silent) => {
-                let why = format!("it is not copied again at its last move's close {closed}: ");
-                let words = meridian_changes::not_served(partition, &(why + &silent));
-                return Ok(Again::Waits(words));
-            }
+            Err(silent) => return waits(silent),
         };
         let held: Vec<Option<Held>> = each
             .iter()
             .map(|read| read.as_ref().and_then(|(held, ..)| held.clone()))
             .collect();
         let mut why = back_open::none_past(closed, &held).err();
-        let (mut whole, mut read) = (Vec::new(), Vec::new());
+        let (mut whole, mut others, mut read) = (Vec::new(), 0, Vec::new());
         for (d, (_, head, left, tip)) in each.into_iter().flatten().enumerate() {
             let place = self.stores[d].named_here();
             if d != here
@@ -845,11 +855,15 @@ impl Mover {
                 && (tip.head, tip.held) == (closed, closed)
                 && tip.head_digest == tip.held_digest
             {
-                if !head.let_go {
-                    let of = back_open::of_this_generation(row, &place, head.token);
-                    why = why.or(of.err());
+                if source.is_some_and(|source| source != d) {
+                    others += 1;
+                } else {
+                    if !head.let_go {
+                        let of = back_open::of_this_generation(row, &place, head.token);
+                        why = why.or(of.err());
+                    }
+                    whole.push((d, tip.writer_group));
                 }
-                whole.push((d, tip.writer_group));
             }
             read.push((
                 match head.accounts_let_go {
@@ -859,17 +873,19 @@ impl Mover {
                 tip.head.min(tip.held),
             ));
         }
+        let mut next = String::new();
+        if let (Some(source), [], None) = (source, &whole[..], &why) {
+            let of = |d: usize| self.stores[d].named_here();
+            why = Some(last_switch::source_not_whole(&of(source), others));
+            next = last_switch::next_restore(&of(source), &of(here), closed);
+        }
         Ok(match whole[..] {
             [(source, from)] if why.is_none() => {
                 Again::From(source, from.unwrap_or(row.writer_group))
             }
-            _ => Again::Held(assignment::close_held_by(
-                partition,
-                closed,
-                whole.len(),
-                &read,
-                why,
-            )),
+            _ => Again::Held(
+                assignment::close_held_by(partition, closed, whole.len(), &read, why) + &next,
+            ),
         })
     }
 }
