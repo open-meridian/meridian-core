@@ -597,7 +597,9 @@ fn a_copy_with_two_databases_at_its_close_is_not_made_again_and_both_are_named()
     points::disarm("lake.switch.between", &dataset);
     assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
     let source = zeros[2].range_tip(&dataset).unwrap().expect("a row");
-    zeros[1].copy_range_from(&zeros[2], &dataset, 0).unwrap();
+    zeros[1]
+        .copy_range_from(&zeros[2], &dataset, 0, None)
+        .unwrap();
     zeros[1]
         .point_moved_in(&zeros[2], &dataset, source.head, 0, None)
         .unwrap();

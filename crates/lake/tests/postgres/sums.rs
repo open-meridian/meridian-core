@@ -208,7 +208,7 @@ fn a_copy_made_between_a_sums_heads_and_its_rows_is_not_counted() {
         let (sum, before) = one_sum(&zero, &dataset, n);
         let (from, to, copied) = (zeros[0].clone(), zeros[1].clone(), dataset.clone());
         let made = at_a_point("lake.sum.heads", "1", 1, move |_| {
-            to.copy_range_from(&from, &copied, 0).unwrap();
+            to.copy_range_from(&from, &copied, 0, None).unwrap();
         });
         let (_, counted) = one_sum(&zero, &dataset, n);
         points::disarm("lake.sum.heads", "1");

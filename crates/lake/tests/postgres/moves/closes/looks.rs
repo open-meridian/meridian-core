@@ -75,10 +75,13 @@ struct Line {
     ends: [&'static [(usize, i32)]; 2],
 }
 
-/// The looks of an open owed between two databases, in their order.
-const OWED: [&str; 8] = [
+/// The looks of an open owed between two databases, in their order: the
+/// range copied, and its tail again under its source's lock.
+const OWED: [&str; 10] = [
     "lake.look.owed",
     "lake.look.begin-copy",
+    "lake.look.copy",
+    "lake.look.copy",
     "lake.look.point",
     "lake.look.let-go",
     "lake.look.fence",
@@ -88,8 +91,10 @@ const OWED: [&str; 8] = [
 ];
 
 /// Those of a move asked for, between two databases.
-const ASKED: [&str; 3] = [
+const ASKED: [&str; 5] = [
     "lake.look.begin-copy",
+    "lake.look.copy",
+    "lake.look.copy",
     "lake.look.point",
     "lake.look.let-go",
 ];
@@ -104,7 +109,7 @@ const fn owed(upto: usize) -> Line {
     }
 }
 
-const LINES: [Line; 14] = [
+const LINES: [Line; 15] = [
     owed(1),
     // The same act where what it decides is a hold.
     Line {
@@ -114,6 +119,7 @@ const LINES: [Line; 14] = [
     },
     owed(2),
     owed(3),
+    owed(5),
     // Refused, it asks for its pointer to name the source again.
     Line {
         stands: Stands::Asked,
@@ -132,18 +138,18 @@ const LINES: [Line; 14] = [
         stands: Stands::SourceOpen,
         after: &["lake.look.point"],
         ends: [&[(0, 0)], &[(1, 1)]],
-        ..owed(4)
+        ..owed(6)
     },
     Line {
         stands: Stands::LetGoLost,
         looks: &["lake.look.owed", "lake.look.let-go"],
         ends: [&[(0, 0)], &[(0, 1)]],
-        ..owed(4)
+        ..owed(6)
     },
-    owed(5),
-    // The open's own look would refuse what this one lets by.
-    owed(6),
     owed(7),
+    // The open's own look would refuse what this one lets by.
+    owed(8),
+    owed(9),
     // Opened by now: the record moves it on, and that move is undone.
     Line {
         row: Elsewhere {
@@ -151,7 +157,7 @@ const LINES: [Line; 14] = [
             ..BACK
         },
         ends: [&[(1, 1)], &[(1, 1)]],
-        ..owed(8)
+        ..owed(10)
     },
     Line {
         stands: Stands::Undone,

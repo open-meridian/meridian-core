@@ -290,7 +290,7 @@ fn a_copy_beside_its_source_counts_for_nothing(tag: &str, as_kept: fn(Across) ->
     let a = as_kept(a);
     assert_eq!(counts(&a), (1, 1, 1), "no copy yet");
     a.zeros[1]
-        .copy_range_from(&a.zeros[0], &a.dataset, 0)
+        .copy_range_from(&a.zeros[0], &a.dataset, 0, None)
         .unwrap();
     assert_eq!(counts(&a), (1, 1, 1), "a copy beside its source");
 }
@@ -490,7 +490,7 @@ fn a_copy_not_yet_opened_hides_no_key_its_database_serves() {
         ..rates(&a, true, When::Latest { at_ns: 0 })
     };
     a.zeros[1]
-        .copy_range_from(&a.zeros[0], &a.lower(), 0)
+        .copy_range_from(&a.zeros[0], &a.lower(), 0, None)
         .unwrap();
     let invalid = at("ka", &high, 200, 30, QualityState::Invalid);
     a.zero.record(&dataset, vec![invalid], 5_000).unwrap();

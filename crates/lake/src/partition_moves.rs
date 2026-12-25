@@ -1310,8 +1310,9 @@ impl Mover {
         if let Some(switching) = switching.filter(|_| across) {
             to.begin_copy(partition, switching.read)?;
         }
+        let read = switching.map(|switching| switching.read);
         let mut copied = if across {
-            to.copy_range_from(source, partition, 0)?
+            to.copy_range_from(source, partition, 0, read)?
         } else {
             0
         };
@@ -1319,7 +1320,7 @@ impl Mover {
         // wait: a move that can no longer switch copies no more (M2 4.2,
         // Crashes).
         let not_changed = || {
-            let asked = switching.map_or(Ok(()), |switching| switching.read.not_changed());
+            let asked = read.map_or(Ok(()), |read| read.not_changed());
             asked.map_err(|why| StoreError::Unavailable(format!("{partition} is not moved: {why}")))
         };
         if across {
@@ -1376,7 +1377,7 @@ impl Mover {
                 return Ok(aborted(MoveAbortCause::Lag, None));
             }
             if across {
-                copied = to.copy_range_from(source, partition, copied)?;
+                copied = to.copy_range_from(source, partition, copied, read)?;
             }
             std::thread::sleep(Duration::from_millis(100));
             not_changed()?;

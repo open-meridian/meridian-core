@@ -286,7 +286,7 @@ fn a_split_datasets_log_is_read_whole_where_its_halves_are_in_several_databases(
         .expect("split");
     for (d, half) in halves(&dataset).iter().enumerate() {
         two_in(&urls[d], d as u32)
-            .copy_range_from(&two, half, 0)
+            .copy_range_from(&two, half, 0, None)
             .expect("copied");
     }
     halves_recorded(&record, &dataset, [(0, 0), (2, 2)]);

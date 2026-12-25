@@ -71,7 +71,7 @@ impl Beside {
     fn also_in_the_third(&self) {
         let source = &self.zeros[2];
         self.zeros[1]
-            .copy_range_from(source, &self.range, 0)
+            .copy_range_from(source, &self.range, 0, None)
             .unwrap();
         self.zeros[1]
             .point_moved_in(source, &self.range, self.closed as u64, 1, None)

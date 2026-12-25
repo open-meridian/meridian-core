@@ -100,7 +100,7 @@ fn a_moved_dataset_is_answered_as_one_never_moved() {
 fn a_dataset_copied_and_not_switched_is_answered_as_one_never_moved() {
     let a = written("lake-whole-copied");
     a.zeros[1]
-        .copy_range_from(&a.zeros[0], &a.dataset, 0)
+        .copy_range_from(&a.zeros[0], &a.dataset, 0, None)
         .unwrap();
     as_never_moved(&a, &a.zero);
 }
@@ -157,7 +157,9 @@ fn several_datasets_moved_copied_and_undone_are_each_counted_once() {
     let a = written("lake-whole-several");
     let [copied, undone, alone] = ["copied", "undone", "alone"].map(|tag| beside(&a, tag));
     moved(&a, &a.dataset, 1);
-    a.zeros[1].copy_range_from(&a.zeros[0], &copied, 0).unwrap();
+    a.zeros[1]
+        .copy_range_from(&a.zeros[0], &copied, 0, None)
+        .unwrap();
     let differ = std::env::temp_dir().join(unique("lake-whole-several"));
     std::fs::write(&differ, "differ").unwrap();
     let settings = Settings {

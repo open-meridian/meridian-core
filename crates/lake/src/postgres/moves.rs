@@ -759,7 +759,7 @@ impl PostgresStore {
         // The target at N: the range's rows copied up to N while the source
         // is held, both sides' digests taken again from what was compared.
         let part = std::time::Instant::now();
-        to.copy_range_from(self, partition, warmed)?;
+        to.copy_range_from(self, partition, warmed, switching.map(|s| s.read))?;
         times.tail = part.elapsed();
         let part = std::time::Instant::now();
         let theirs = range_digest(&mut tx, partition, verified, closing)?;
@@ -1116,13 +1116,16 @@ impl PostgresStore {
     /// theirs its anchors place in it, so each subject's previous sequence
     /// is found here, and its keys' latest versions; after, the change log
     /// -- its own rows past `after`, and the latest versions they made.
-    /// Each row by its keys, so a copy made again adds nothing. Answers the
-    /// last sequence of the range's own copied.
+    /// Each row by its keys, so a copy made again adds nothing. `read` is what
+    /// the move goes by, asked of the record again before the copy commits;
+    /// none only where no record is wired. Answers the last sequence of the
+    /// range's own copied.
     pub fn copy_range_from(
         &self,
         from: &PostgresStore,
         partition: &str,
         after: u64,
+        read: Option<&AsRead>,
     ) -> Result<u64> {
         use std::io::{Read, Write};
         let dataset = crate::range::dataset_of(partition);
@@ -1259,6 +1262,7 @@ impl PostgresStore {
         // the copy's (v31a.17).
         crate::leaves::make_months(&mut conn, &needed, false).map_err(unavailable)?;
         transaction::write(&mut conn, unavailable, |tx| {
+            super::at_look("lake.look.copy", partition).map_err(StoreError::Unavailable)?;
             tx.batch_execute(
                 "INSERT INTO lake_partition SELECT * FROM moving_ranges
                  ON CONFLICT (dataset) DO NOTHING;
@@ -1269,6 +1273,13 @@ impl PostgresStore {
             // before this places any; after the rows, which no let-go
             // takes, as a takeover waits for every range's row.
             let held = latest::hold_row(tx, partition)?;
+            // Under it, a mover overtaken since places nothing: the next one
+            // does not look again where it let them go.
+            if let Some(read) = read {
+                let refused = |why| format!("{partition} is not copied: {why}");
+                read.still()
+                    .map_err(|why| StoreError::Unavailable(refused(why)))?;
+            }
             tx.batch_execute(
                 "INSERT INTO lake_latest SELECT * FROM moving_latest
              ON CONFLICT (dataset, data_type, row_key) DO UPDATE SET

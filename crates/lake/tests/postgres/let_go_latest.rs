@@ -796,6 +796,57 @@ fn a_copy_begun_while_an_aborted_moves_is_let_go_keeps_its_latest_versions() {
     }
 }
 
+/// The other way about: a mover stops as it copies, and by the time it goes
+/// on another has moved the range in, moved it home and let its latest
+/// versions there go, never to look there again. The late copy, whose mover
+/// ends before it lets go of what it left, places none: they would hide
+/// what the range holds since, and bring back what retention removed.
+#[test]
+fn a_deposed_movers_late_copy_places_nothing_where_the_next_let_go() {
+    let a = written_on("lake-copied-late");
+    let partition = a.dataset.clone();
+    let record = record_of("lake_copied_late", &partition, 2, (0, 0));
+    let held = latest_rows(&a.urls[0], &partition);
+    let next = Arc::new(std::sync::Mutex::new(None));
+    let (first, seated) = (a.mover(), mover_of(&record));
+    let first = first.through_record(opener(&record), seated);
+    let (kept, stores, taken) = (next.clone(), a.zeros.clone(), record.clone());
+    let there = a.urls[1].clone();
+    let once = AtomicBool::new(false);
+    let overtakes = move |partition: &str| {
+        if once.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let settings = Settings {
+            switch: std::time::Duration::from_secs(10),
+            ..Default::default()
+        };
+        let groups = stores[0].groups();
+        let next = Mover::new(stores.clone(), groups, settings, Arc::new(SystemClock))
+            .through_record(opener(&taken), taken_by(&taken, "lake-0-overtakes"));
+        next.finish_or_undo();
+        for target in [1, 0] {
+            let ended = next.run(partition, target, &Asked::default());
+            assert!(matches!(ended, Ok(Ended::Moved(_))), "{ended:?}");
+        }
+        next.finish_or_undo();
+        assert_eq!(latest_rows(&there, partition), [""; 0], "let go");
+        *kept.lock().unwrap() = Some(next);
+        let ends = Arc::new(|_: &str| Err("the mover ended".to_string()));
+        points::arm("lake.copies.let-go", partition, ends);
+        Ok(())
+    };
+    points::arm("lake.copy.read", &partition, Arc::new(overtakes));
+    let late = first.run(&partition, 1, &Asked::default());
+    points::disarm("lake.copy.read", &partition);
+    points::disarm("lake.copies.let-go", &partition);
+    let refused = late.expect_err("deposed").to_string();
+    let next = next.lock().unwrap().take().expect("the next mover");
+    next.finish_or_undo();
+    assert_eq!(latest_rows(&a.urls[1], &partition), [""; 0], "{refused}");
+    assert_eq!(latest_rows(&a.urls[0], &partition), held, "whole at home");
+}
+
 /// A copy made again takes the source's word at an equal version: the
 /// version in force moves with none of the key's versions changing where
 /// retention removed the one it was. Before, the older copy's stayed.
@@ -804,7 +855,7 @@ fn a_copy_made_again_takes_the_version_in_force_at_an_equal_version() {
     let a = written_on("lake-copied-equal");
     let copy = || {
         a.zeros[1]
-            .copy_range_from(&a.zeros[0], &a.dataset, 0)
+            .copy_range_from(&a.zeros[0], &a.dataset, 0, None)
             .unwrap()
     };
     copy();

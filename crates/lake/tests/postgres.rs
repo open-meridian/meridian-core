@@ -12843,7 +12843,7 @@ fn review_c2_rows_committed_during_a_warm_round_leave_no_hole() {
     let a = across("review-c2", true);
     let lower = a.lower();
     let (source, target) = (a.zeros[0].clone(), a.zeros[1].clone());
-    let warmed = target.copy_range_from(&source, &lower, 0).unwrap();
+    let warmed = target.copy_range_from(&source, &lower, 0, None).unwrap();
     let (zero, dataset, low) = (a.zero.clone(), a.dataset.clone(), a.low.clone());
     let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     points::arm(
@@ -12864,7 +12864,9 @@ fn review_c2_rows_committed_during_a_warm_round_leave_no_hole() {
             Ok(())
         }),
     );
-    let warmed = target.copy_range_from(&source, &lower, warmed).unwrap();
+    let warmed = target
+        .copy_range_from(&source, &lower, warmed, None)
+        .unwrap();
     points::disarm("lake.copy.read", &lower);
     a.zero
         .record(
@@ -12873,7 +12875,9 @@ fn review_c2_rows_committed_during_a_warm_round_leave_no_hole() {
             3_100,
         )
         .unwrap();
-    let warmed = target.copy_range_from(&source, &lower, warmed).unwrap();
+    let warmed = target
+        .copy_range_from(&source, &lower, warmed, None)
+        .unwrap();
     let switched = source
         .switch_range(
             &target,
@@ -12910,7 +12914,7 @@ fn review_c9_a_range_copy_changed_after_it_was_made_is_found_at_the_switch() {
         )
         .unwrap();
     let (source, target) = (a.zeros[0].clone(), a.zeros[1].clone());
-    let warmed = target.copy_range_from(&source, &lower, 0).unwrap();
+    let warmed = target.copy_range_from(&source, &lower, 0, None).unwrap();
     let changed = postgres::Client::connect(&a.urls[1], postgres::NoTls)
         .unwrap()
         .execute(
