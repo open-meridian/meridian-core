@@ -314,6 +314,17 @@ impl PostgresStore {
         self
     }
 
+    /// Hold no token and no identity of a take from here
+    /// ([`meridian_changes::Fence::forget_taken`]): what this store does
+    /// where its member's attempt at a seat did not come through (the
+    /// take-over's rule A). Under the watch's own exclusion, so no look at
+    /// the timeline reads a fence half dropped, and none in flight re-takes
+    /// after it.
+    pub(crate) fn forget_taken(&self) {
+        let _alone = self.watch.alone();
+        self.fence.forget_taken();
+    }
+
     /// The store's watch on its database's identity: what a test marks
     /// moved, as a connection reaching a new timeline does.
     #[doc(hidden)]
@@ -513,6 +524,15 @@ impl PostgresStore {
         let mut conn = self.pool.get().map_err(unavailable)?;
         // A connection opened on a new database timeline: the epoch raised
         // before this one commits anything there (contract v30, stage C).
+        // Following it can take the seat again through the ownership
+        // record (M2 4.6), but only for a store that writes under an
+        // epoch: `follow_on` answers at once while this store's fence is
+        // still zero, and it is zero until its member's raise answers: one
+        // that fails drops what a store took (`forget_taken`). So the
+        // `reach` and the naming of owners of an attempt at a seat, which
+        // come here, send the record no take, and its Lease may be let go
+        // of under them (`meridian_member`'s taking.rs, `let_go_reaching`).
+        // After it the same calls can re-take: no attempt follows it.
         if self.watch.moved() {
             match self.follow_on(&mut conn) {
                 Err(failed) => {
@@ -7276,6 +7296,7 @@ impl PostgresStore {
         // sequence: never two groups at once (the review's C3).
         let mut furthest: std::collections::BTreeMap<String, ((i64, bool), u32)> =
             std::collections::BTreeMap::new();
+        // INTERIM(v33): with several databases, one that is not its member's home and does not answer stops every member's naming of owners, here and at the pin before it, so nobody takes over and the other databases' items are not served until it answers; the store's Lease passes about every 7 s where the reach fails at once, and each member's log alone says which database; left out, a partition furthest on there would be named by an older head and its entries numbered twice; ended by the build that names a silent database's owners from the ownership record, its proposal owed with M2 4.1.1(d)'s (the CTO, 2026-12-24, on the take-over's second review, finding 4)
         for store in stores {
             for row in store
                 .conn()?

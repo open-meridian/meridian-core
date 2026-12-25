@@ -3388,6 +3388,9 @@ fn cluster_as(user: &str) -> String {
     a.replacen("://", &format!("://{user}:{user}-dev-only@"), 1)
 }
 
+#[path = "nats/refused_publish.rs"]
+mod refused_publish;
+
 /// The server of the test cluster whose grants are behind the others'.
 const REFUSES: &str = "core-test-nats-a";
 

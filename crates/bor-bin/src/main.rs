@@ -109,13 +109,31 @@ fn run() -> Result<(), String> {
             // migrate, which made the record's functions, ran before.
             // Then its heads still at generation 0 stamped with the
             // record's (M2 2.5, 3.1): no head sits at 0 with a live epoch.
-            let generation =
-                meridian_member::record::seed_groups("bor", |count, database, databases| {
-                    // One read of this database: its heads, epochs and
-                    // journals as one snapshot (review-b1-rows-1-2 F2).
-                    let held = PostgresStore::connect(&url, 1)
-                        .and_then(|store| store.seed_held(count, database, databases))
-                        .map_err(|failed| failed.to_string())?;
+            let generation = meridian_member::record::seed_groups(
+                "bor",
+                &url,
+                // Read before the seed: every session made of it is the
+                // migration's own, and each attempt makes one.
+                |url| {
+                    let config = meridian_changes::database_config(url)
+                        .map_err(|failed| format!("the store's database URL: {failed}"))?;
+                    let tls = meridian_changes::tls::database_tls()
+                        .map_err(|failed| format!("the store's database TLS: {failed}"))?;
+                    Ok((config, tls))
+                },
+                |(config, tls), count, database, databases| {
+                    // One read of this database, made again with the seed
+                    // on a session of its own: one snapshot
+                    // (review-b1-rows-1-2 F2).
+                    let mut session = config.connect(tls.clone()).map_err(|failed| {
+                        format!(
+                            "the connect to the store's database: {}",
+                            meridian_changes::serving::described(&failed)
+                        )
+                    })?;
+                    let held =
+                        PostgresStore::seed_held_on(&mut session, count, database, databases)
+                            .map_err(|failed| failed.to_string())?;
                     Ok(meridian_member::record::Found {
                         epochs: held.epochs,
                         heads: held.heads,
@@ -123,15 +141,23 @@ fn run() -> Result<(), String> {
                         shards: held.shards,
                         ..Default::default()
                     })
-                })?;
+                },
+            )?;
             if let Some(generation) = generation {
-                PostgresStore::connect(&url, 1)
-                    .and_then(|store| store.stamp_generation(generation))
-                    .map_err(|failed| {
-                        format!(
-                            "the heads could not be stamped with generation {generation}: {failed}"
-                        )
-                    })?;
+                // Waited for and made again as the seed is: the stamp
+                // writes only heads still at generation 0.
+                meridian_member::seed_once_it_answers(
+                    "the book's database",
+                    &[("the book's database", url.as_str())],
+                    || {
+                        PostgresStore::connect(&url, 1)
+                            .and_then(|store| store.stamp_generation(generation))
+                            .map_err(|failed| failed.to_string())
+                    },
+                )
+                .map_err(|failed| {
+                    format!("the heads could not be stamped with generation {generation}: {failed}")
+                })?;
             }
             return Ok(());
         }
@@ -341,8 +367,9 @@ fn run() -> Result<(), String> {
         // the coordinator's ruling of 2026-12-13): a member at the record's
         // count takes it, never one whose take at another count is refused
         // and who would hold the lease taking nothing. It never falls
-        // through to a take while the record answers another count; only a
-        // look that fails falls through, after one lease duration.
+        // through to a take while the record answers another count, nor
+        // after it has until it answers this member's own; else a look
+        // that fails falls through, after one lease duration.
         let member = match member.seats().cloned() {
             Some(seats) => member.deferring_to_newer(move || seats.newer()),
             None => member,
@@ -430,8 +457,10 @@ fn run() -> Result<(), String> {
         // count moves nothing until a move moves it; every member reads
         // them at start and every few seconds, and again on each write
         // handed back to it.
-        // Read before the epoch is adopted, which goes by them.
-        tokio::task::block_in_place(|| -> Result<(), String> {
+        // Read before the epoch is adopted, which goes by them. Both are
+        // the book's own databases': neither sends the ownership record
+        // anything.
+        let name_owners = || -> Result<(), String> {
             for store in &every_database {
                 if groups.holds_control() {
                     let pinned = store.pin_owners().map_err(|failed| failed.to_string())?;
@@ -444,7 +473,15 @@ fn run() -> Result<(), String> {
             PostgresStore::read_owners_from(&every_database)
                 .map_err(|failed| failed.to_string())?;
             Ok(())
-        })?;
+        };
+        // A writer with no lease names them here, once, as it always has.
+        // One that took a lease names them in every attempt at its seat,
+        // its Lease renewed and read first (`epoch_naming`): here, between
+        // its Lease and its seat, a database that did not answer ended the
+        // process holding the Lease (the take-over review's finding 1).
+        if !holding.took_over() {
+            tokio::task::block_in_place(name_owners)?;
+        }
         // Each first placement made in the ownership record, and each
         // account a member has not seen looked up there, where this writer
         // took its seat there (M2 4.5): the record is the index.
@@ -459,7 +496,7 @@ fn run() -> Result<(), String> {
         // generation (DL 2026-12-21). Told to stop meanwhile, it takes and
         // adopts nothing and stops (review-245-r6 F1).
         let adopted = tokio::task::block_in_place(|| {
-            holding.epoch(
+            holding.epoch_naming(
                 &told,
                 // Whether any database it adopts in -- its own, and each
                 // its partitions' heads are ahead in (step 3d) -- carries a
@@ -484,6 +521,7 @@ fn run() -> Result<(), String> {
                         .map(|_| ())
                         .map_err(|failed| format!("the book's database: {failed}"))
                 },
+                || name_owners().map_err(|failed| format!("the book's writer groups: {failed}")),
                 |by| {
                     meridian_bor::Store::take_over(record.as_ref(), by)
                         .map_err(|failed| format!("the book could not take over: {failed}"))

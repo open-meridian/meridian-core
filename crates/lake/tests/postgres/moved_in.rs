@@ -745,6 +745,42 @@ fn a_silent_record_pins_nothing_and_the_refusal_names_its_silence() {
     assert_eq!(named_rows(&url, &dataset), (1, vec![]), "nothing named");
 }
 
+/// The take-over's rule B as re-ruled, condition 2 (CTO 2026-12-24): a
+/// session on the record refused for a right its login lacks (SQLSTATE
+/// 42501, told by its type) pins nothing, as a silent record does, and is
+/// never worded as the control database's silence: the words keep the
+/// server's code and name the right, so `waiting` tells an operator a
+/// grant has not landed, not to look at a database that answers. Before,
+/// every session not opened was worded as that silence.
+#[test]
+fn a_right_not_granted_at_the_pins_read_pins_nothing_and_is_never_called_silence() {
+    let (url, zero, one) = two_groups("lake-pin-no-right");
+    let dataset = written_by(&one, 1, "pinnoright");
+    zero.places_through_record(
+        Arc::new(|| -> Result<postgres::Client, String> { Err("not used".to_string()) }),
+        Arc::new(|| None),
+    );
+    zero.names_through_record(Arc::new(|| {
+        Err(meridian_changes::generation::Unread::NoRight(
+            "the read of the record's generation: db error: ERROR: permission denied for \
+             function ownership_generation_now [sqlstate 42501]"
+                .to_string(),
+        ))
+    }));
+    match zero.pin_owners() {
+        Err(StoreError::Unavailable(words)) => assert!(
+            words.contains("[sqlstate 42501]")
+                && words.contains("permission denied for function ownership_generation_now")
+                && words.contains("nothing is pinned")
+                && !words.contains(meridian_changes::seat::CONTROL_SILENT)
+                && !words.contains("silen"),
+            "{words}"
+        ),
+        other => panic!("refused naming the right: {other:?}"),
+    }
+    assert_eq!(named_rows(&url, &dataset), (1, vec![]), "nothing named");
+}
+
 /// Whether `ended` is a move refused as a failed precondition whose words
 /// name `partition`, both groups and both tokens: never as fenced.
 fn refused_by_name(

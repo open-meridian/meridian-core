@@ -9,8 +9,8 @@
 //! always has, and recovers by restart. With one (`<store>.standby` above 0)
 //! each member starts as a **standby**: it connects, verifies its schema,
 //! holds no lease, serves nothing, and follows its writer's change log --
-//! ready only while its lag is under `<store>.readyLagMs` -- until it takes
-//! the lease. Then it raises the epoch on its partitions (the store's
+//! ready while it could take the Lease, its lag reported and not judged
+//! (`member/asked.rs`) -- until it takes the lease. Then it raises the epoch on its partitions (the store's
 //! `take_over`, which fences the old writer's next commit), records that it
 //! took over, and serves as the writer. A writer restarted comes back as the
 //! standby.
@@ -30,7 +30,9 @@
 //! as it learns it may no longer: another member holds the lease, it could
 //! not renew within its deadline (before the lease ends, so no standby
 //! overlaps it), its store's epoch moved past its own, or a commit of its own
-//! was refused by a newer epoch. Its pod restarts it, and it comes back as
+//! was refused by a newer epoch, or the broker refused its change log's
+//! subscription on one connection for a lease duration (M2 4.1.2;
+//! `member/refused.rs`). Its pod restarts it, and it comes back as
 //! the standby. Whatever it believed in between, the epoch refused its
 //! commits: the lease is liveness, the epoch the fence.
 
@@ -45,9 +47,21 @@ use prost::Message as _;
 use crate::lease::{Elector, KubeLeases, Leases, Settings, Standing};
 use crate::{now_ns, var};
 
+pub(crate) mod asked;
+mod kept;
+mod minding;
+mod refused;
 mod standing;
+mod taking;
 
+use asked::Asked;
+use minding::minding;
+#[cfg(test)]
+use minding::MINDED;
 use standing::StandingBy;
+#[cfg(test)]
+use taking::given_back_where_refused;
+use taking::NotSeated;
 
 /// The exit a member steps down with: its pod's restart brings it back as
 /// the standby.
@@ -101,7 +115,8 @@ impl Said {
         self.waiting.lock().expect("said poisoned").clone()
     }
     /// It waits on `why` (step 3d): reported degraded until it is
-    /// [`Said::done_waiting`].
+    /// [`Said::done_waiting`] -- while it reports: none goes out between a
+    /// Lease taken and the first serve (registered in taking.rs).
     pub fn set_waiting(&self, why: impl Into<String>) {
         *self.waiting.lock().expect("said poisoned") = why.into();
     }
@@ -582,11 +597,39 @@ pub struct Member {
     holder: String,
 }
 
-/// A standby's look at the ownership record: whether its writer-group count
-/// is not the record's ([`crate::record::Seats::newer`]), so a member at the
-/// record's count is the one to take the lease. Blocking: the record is
-/// read.
-pub type NewerLook = dyn Fn() -> Result<bool, String> + Send + Sync;
+/// A standby's look at the ownership record: what it answers of its
+/// store's writer-group count ([`crate::record::Seats::newer`]). Blocking:
+/// the record is read.
+pub type NewerLook = dyn Fn() -> Result<Count, String> + Send + Sync;
+
+/// What the ownership record answers of a store's writer-group count, to a
+/// member that runs at one (DL 2026-12-24, "PR 254: what the third review
+/// found, ruled", 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    /// This member's: the lease is its to take.
+    Own,
+    /// Another: a member at the record's count is the one to take the
+    /// lease, and this one never takes it while the record answers so.
+    Another,
+    /// None yet: the store's migrate has not seeded it. Nobody takes its
+    /// seat until it has, and no member at another count is there to defer
+    /// to: a standby is ready as it waits, or the roll that brings the
+    /// seed's members never ends (M2 2.5, 10.13).
+    NoneYet,
+}
+
+impl Count {
+    /// What `record`, the record's count for a store, is to a member that
+    /// runs at `own`.
+    pub fn of(record: Option<u32>, own: u32) -> Self {
+        match record {
+            None => Self::NoneYet,
+            Some(count) if count == own => Self::Own,
+            Some(_) => Self::Another,
+        }
+    }
+}
 
 /// The most a writer stepping down spends giving its lease up before it
 /// ends (ruled 2026-11-16): past it, the lease lapses on its own.
@@ -597,15 +640,16 @@ pub const STEP_DOWN_RELEASE: Duration = Duration::from_secs(1);
 /// connection reset) is asked again, rather than leaving the lease to lapse.
 pub const RELEASE_TRIED_EVERY: Duration = Duration::from_millis(200);
 
-/// What a standby's lag is held under by default where the chart says
-/// nothing: five seconds, a tail far behind any healthy writer's.
+/// What a reader's lag is held under by default where the chart says
+/// nothing: five seconds, a tail far behind any healthy writer's. A standby
+/// reports its lag and is not judged by it.
 pub const READY_LAG_DEFAULT_MS: u64 = 5_000;
 
 impl Member {
     /// `MERIDIAN_LEASE_NAME` names the lease (unset: no lease, one member);
     /// `MERIDIAN_POD_NAME` this member; `MERIDIAN_LEASE_RENEW_SECONDS` and
     /// `MERIDIAN_LEASE_DURATION_SECONDS` (2 and 6) its timing;
-    /// `MERIDIAN_READY_LAG_MS` the lag a standby is ready under.
+    /// `MERIDIAN_READY_LAG_MS` the lag a reader is ready under.
     pub fn from_env(component: &'static str, domain: Option<&'static str>) -> Result<Self, String> {
         let whole = |name: &str, default: u64| -> Result<u64, String> {
             match var(name) {
@@ -687,12 +731,16 @@ impl Member {
     /// 3d; ruled 2026-11-16): while `look` finds its count not the record's
     /// (the coordinator's ruling, 2026-12-13), or cannot tell, it takes no
     /// free lease, leaving it to a member at the record's count. Where it
-    /// cannot tell, it takes one nobody took within one lease duration;
-    /// where the record answers another count, never: its take would be
-    /// refused (PR CI 49106160552).
+    /// cannot tell, it takes none until one lease duration after the
+    /// record's last answer; where the record answers another count, never
+    /// until it answers this member's own: its take would be refused (PR CI
+    /// 49106160552; DL 2026-12-24, "what the third review found, ruled", 2,
+    /// and "what the fourth review found, ruled", 3). Where the record
+    /// holds no count yet it takes none either, and is ready
+    /// ([`Count::NoneYet`]).
     pub fn deferring_to_newer<F>(mut self, look: F) -> Self
     where
-        F: Fn() -> Result<bool, String> + Send + Sync + 'static,
+        F: Fn() -> Result<Count, String> + Send + Sync + 'static,
     {
         self.newer = Some(Arc::new(look));
         self
@@ -788,8 +836,8 @@ impl Member {
     /// Wait until this member may write.
     ///
     /// With no lease, at once: the one member writes, as it always has. With
-    /// one, as a standby: following its writer's change log, ready while its
-    /// lag is under its bound, looking at the lease twice a renew, until it
+    /// one, as a standby: following its writer's change log, ready while it
+    /// could take the lease, looking at the lease twice a renew, until it
     /// takes it. The member reports as a standby meanwhile.
     pub async fn wait_to_write(&self, bus: &Arc<Bus>) -> Result<Holding, String> {
         // Never told: the sender is kept for as long as the wait.
@@ -825,10 +873,9 @@ impl Member {
             return Ok(Some(Holding {
                 elector: None,
                 component: self.component,
-                serving_on: ServingOn::default(),
                 seats: self.seats.clone(),
                 holder: self.holder.clone(),
-                standing_by: None,
+                ..Holding::sole_of(self.component)
             }));
         };
         let api = KubeLeases::in_cluster(settings.renew)?;
@@ -845,14 +892,20 @@ impl Member {
             return Ok(None);
         }
         let holder = elector.settings().holder.clone();
-        Ok(Some(Holding {
-            elector: Some(Arc::new(tokio::sync::Mutex::new(elector))),
+        let elector = Arc::new(tokio::sync::Mutex::new(elector));
+        let holding = Holding {
+            elector: Some(Arc::clone(&elector)),
             component: self.component,
-            serving_on: ServingOn::default(),
             seats: self.seats.clone(),
             holder,
             standing_by: Some(standing_by),
-        }))
+            ..Holding::sole_of(self.component)
+        };
+        // Renewed from here, where the Lease is taken (M2 4.1 step 1):
+        // whatever its binary does before it asks for its epoch, its Lease
+        // does not lapse under it (the take-over review's finding 1).
+        holding.renewals.begin(&elector);
+        Ok(Some(holding))
     }
 }
 
@@ -864,15 +917,9 @@ pub(crate) fn store_elector<L: Leases>(api: L, settings: Settings) -> Elector<L>
     Elector::new(api, settings).seen_as_answered(Instant::now)
 }
 
-/// Stand by on a lease until this member holds it, or is told to stop:
-/// whether it holds it.
-///
-/// A look that is out is always finished, never dropped where it stands:
-/// the write that takes the lease may have landed before its answer is
-/// read, and a member that stopped there would end holding a lease nobody
-/// renews, its store unwritten until the lapse (step 3d, ruled 2026-11-15).
-/// Told to stop, it is heard between looks; where the look just finished
-/// took the lease, the lease is given up before this returns.
+/// [`standing::stand_by_seeing`], seen by nobody: what a test stands by
+/// with.
+#[cfg(test)]
 pub(crate) async fn stand_by<L: Leases>(
     elector: &mut Elector<L>,
     look_every: Duration,
@@ -880,114 +927,7 @@ pub(crate) async fn stand_by<L: Leases>(
     told: &mut tokio::sync::watch::Receiver<bool>,
     newer: Option<Arc<NewerLook>>,
 ) -> bool {
-    let mut said_waiting = false;
-    let mut said_deferring = false;
-    // When a newer member of its group was last found there, and since
-    // when the lease has been free while this member deferred, each by its
-    // own clock (ruled 2026-11-16).
-    let mut newer_seen: Option<tokio::time::Instant> = None;
-    let mut free_since: Option<tokio::time::Instant> = None;
-    let duration = elector.settings().duration;
-    // A look that failed may have taken the lease: its write landed and
-    // its answer was lost (the review's L2).
-    let mut may_hold = false;
-    loop {
-        if *told.borrow() {
-            if may_hold {
-                give_up_if_mine(elector, component).await;
-            }
-            return false;
-        }
-        // Whether the record answered a count other than this member's at
-        // this look: the deferral never falls through to a take then (the
-        // coordinator's ruling, 2026-12-13; PR CI 49106160552).
-        let mut another_count = false;
-        if let Some(look) = &newer {
-            let look = Arc::clone(look);
-            // A look that fails or does not come back defers, as one that
-            // finds a newer member does (the coordinator's ruling,
-            // 2026-12-13): fails closed. A take at a count not the
-            // record's is refused, and its taker would hold the lease
-            // taking nothing.
-            let found =
-                tokio::time::timeout(look_every, tokio::task::spawn_blocking(move || look())).await;
-            if !matches!(found, Ok(Ok(Ok(false)))) {
-                newer_seen = Some(tokio::time::Instant::now());
-            }
-            another_count = matches!(found, Ok(Ok(Ok(true))));
-        }
-        let deferring = newer_seen.is_some_and(|at| at.elapsed() < duration);
-        if !deferring {
-            free_since = None;
-        } else {
-            // Watched, never taken, while the newer member may take it.
-            match elector.watch(Instant::now()).await {
-                Ok(Some(_)) => free_since = None,
-                Ok(None) => {
-                    let since = *free_since.get_or_insert_with(tokio::time::Instant::now);
-                    if !said_deferring {
-                        tracing::info!(
-                            component,
-                            "a standby: its writer-group count is not the ownership record's, or the record was not read; the free lease is left to a member at the record's count"
-                        );
-                        said_deferring = true;
-                    }
-                    if since.elapsed() >= duration && !another_count {
-                        tracing::warn!(
-                            component,
-                            "a standby: the ownership record was not read within the free lease's duration; taking it at this member's count"
-                        );
-                        newer_seen = None;
-                    }
-                }
-                Err(_) => {}
-            }
-            if newer_seen.is_some() {
-                tokio::select! {
-                    _ = tokio::time::sleep(look_every) => {}
-                    heard = told.changed() => {
-                        if heard.is_err() {
-                            tokio::time::sleep(look_every).await;
-                        }
-                    }
-                }
-                continue;
-            }
-        }
-        match elector.look(Instant::now(), now_ns()).await {
-            Ok(Standing::Held) => {
-                if *told.borrow() {
-                    tracing::info!(component, "told to stop as it took the lease: giving it up");
-                    give_up_if_mine(elector, component).await;
-                    return false;
-                }
-                return true;
-            }
-            Ok(Standing::HeldBy(holder)) => {
-                if !said_waiting {
-                    tracing::info!(
-                        component,
-                        writer = %holder,
-                        "a standby: following the writer until its lease lapses"
-                    );
-                    said_waiting = true;
-                }
-            }
-            Err(failed) => {
-                may_hold = true;
-                tracing::warn!(component, %failed, "the lease could not be read; looking again");
-            }
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(look_every) => {}
-            heard = told.changed() => {
-                // Nobody left to tell it: it waits its look out as before.
-                if heard.is_err() {
-                    tokio::time::sleep(look_every).await;
-                }
-            }
-        }
-    }
+    standing::stand_by_seeing(elector, look_every, component, told, newer, None).await
 }
 
 /// A writer's hold on its lease, from taking it to stopping.
@@ -1004,6 +944,8 @@ pub struct Holding {
     /// How it stood by on its lease, where it holds one: how it stands by
     /// again where its seat take is refused for what time settles.
     standing_by: Option<StandingBy>,
+    /// Its renewals of its lease, from its take (`taking.rs`).
+    renewals: Arc<taking::Renewals>,
 }
 
 /// The member a lease's holder names: its pod's name, before the process's
@@ -1049,10 +991,18 @@ impl Holding {
     /// no lease and no record named: what a test starts a writer with.
     #[cfg(any(test, feature = "fakes"))]
     pub fn sole(component: &'static str) -> Self {
+        Self::sole_of(component)
+    }
+
+    /// A hold with no lease, no record named and nothing renewed yet: what
+    /// every hold is made from.
+    fn sole_of(component: &'static str) -> Self {
+        let serving_on = ServingOn::default();
         Self {
             elector: None,
             component,
-            serving_on: ServingOn::default(),
+            renewals: Arc::new(taking::Renewals::of(component, &serving_on)),
+            serving_on,
             seats: None,
             holder: String::new(),
             standing_by: None,
@@ -1124,8 +1074,11 @@ impl Holding {
     /// to raise to, and is not called where the take was refused or is not
     /// settled. The seat is taken only once `reach` proves a live
     /// connection to the store's database (4.1 step 1, 4.1.1(a)). A writer
-    /// that took a lease and whose take failed takes nothing and gives the
-    /// lease up. One with no lease takes its seat at its start (DL
+    /// that took a lease renews it from its take, reads it before every
+    /// seat take, tries a take or a raise that reached nothing again in
+    /// place, and gives it back after one lease duration, or while
+    /// `reach` waits past it, to stand by again ([`taking`]); only a
+    /// refusal ends it. One with no lease takes its seat at its start (DL
     /// 2026-12-21, condition 4; M2 I5): where the take is refused or not
     /// settled -- the record names no raise for its control database's
     /// identity yet, its seat not seeded, the control database silent --
@@ -1147,14 +1100,46 @@ impl Holding {
         told: &tokio::sync::watch::Receiver<bool>,
         stamped: S,
         adopt: A,
-        mut reach: R,
+        reach: R,
         take_over: T,
     ) -> Result<Option<u64>, String>
     where
         S: FnOnce() -> Result<bool, String>,
         A: FnOnce() -> Result<u64, String>,
         R: FnMut() -> Result<(), String>,
-        T: FnOnce(&meridian_changes::TookOver) -> Result<u64, String>,
+        T: FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+    {
+        self.epoch_naming(told, stamped, adopt, reach, || Ok(()), take_over)
+    }
+
+    /// [`Self::epoch`], for a store whose partitions or ranges are each
+    /// named a writer group (the book, the lake): `named` names those no
+    /// row names and reads them all, which its raise goes by. For a
+    /// writer that took a lease it is part of every attempt, with `reach`
+    /// and after it, at every attempt and every new grant: its Lease is
+    /// read first, a failure is an attempt that got nothing through --
+    /// tried again in place, never the end of its process -- and its Lease
+    /// is let go of while it is out past one lease duration, as under
+    /// `reach` ([`taking`]; the take-over review's finding 1: before, it
+    /// ran once between the Lease and this call, unrenewed, and a failure
+    /// ended the process holding its Lease). A writer with no lease does
+    /// not run it: it names its owners before it calls this, as it always
+    /// has.
+    pub fn epoch_naming<S, A, R, N, T>(
+        &self,
+        told: &tokio::sync::watch::Receiver<bool>,
+        stamped: S,
+        adopt: A,
+        mut reach: R,
+        named: N,
+        mut take_over: T,
+    ) -> Result<Option<u64>, String>
+    where
+        S: FnOnce() -> Result<bool, String>,
+        A: FnOnce() -> Result<u64, String>,
+        R: FnMut() -> Result<(), String>,
+        N: FnMut() -> Result<(), String>,
+        T: FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
     {
         if !self.took_over() {
             let Some(by) = (match &self.seats {
@@ -1180,13 +1165,44 @@ impl Holding {
                 self.component
             ));
         };
-        let seated = seated_holding_its_lease(elector, standing_by, told, |by| {
-            self.seated_once_reached(by, &mut reach)
-        })?;
-        let Some(by) = seated else {
+        self.epoch_by_its_lease((elector, standing_by), told, reach, named, take_over)
+    }
+
+    /// [`Self::epoch_naming`] for a writer that took `elector`'s lease,
+    /// over any Leases.
+    fn epoch_by_its_lease<L, R, N, T>(
+        &self,
+        (elector, standing_by): (&Arc<tokio::sync::Mutex<Elector<L>>>, &StandingBy),
+        told: &tokio::sync::watch::Receiver<bool>,
+        mut reach: R,
+        mut named: N,
+        mut take_over: T,
+    ) -> Result<Option<u64>, String>
+    where
+        L: Leases + 'static,
+        R: FnMut() -> Result<(), String>,
+        N: FnMut() -> Result<(), String>,
+        T: FnMut(&meridian_changes::TookOver) -> Result<u64, String>,
+    {
+        let seated = taking::seated_and_raised(
+            elector,
+            (standing_by, &self.renewals),
+            told,
+            || {
+                if let Some(seats) = &self.seats {
+                    seats.granted_anew();
+                }
+            },
+            || {
+                reach().map_err(|failed| self.unreached(&failed))?;
+                named()
+            },
+            |by| self.seated(by),
+            &mut take_over,
+        )?;
+        let Some((by, epoch)) = seated else {
             return Ok(None);
         };
-        let epoch = take_over(&by)?;
         tracing::info!(
             component = self.component,
             epoch,
@@ -1287,14 +1303,14 @@ impl Holding {
     where
         R: FnOnce() -> Result<(), String>,
     {
-        reach().map_err(|failed| {
-            NotSeated::unsettled(format!(
-                "{} took nothing: its store's database is not reached, and a seat is taken only \
-                 while it is: {failed}",
-                self.component
-            ))
-        })?;
+        reach().map_err(|failed| NotSeated::unsettled(self.unreached(&failed)))?;
         self.seated(by)
+    }
+
+    /// What a member whose `reach` failed says: the record is not called.
+    fn unreached(&self, failed: &str) -> String {
+        let component = self.component;
+        format!("{component} took nothing: its store's database did not answer in a way it can go on, and a seat is taken only once it does: {failed}")
     }
 
     /// `by` with its seat's token, for a writer that took its lease: its
@@ -1310,7 +1326,7 @@ impl Holding {
         match &self.seats {
             Some(seats) => self.take_seat(seats, by),
             None if meridian_changes::serving::SEAT_HOLDERS.contains(&self.component) => {
-                Err(NotSeated::unsettled(format!(
+                Err(NotSeated::no_right(format!(
                     "{} took nothing: it holds a lease but no seat in the ownership record \
                      ({} unset); a writer that takes over raises only to the record's token",
                     self.component,
@@ -1338,6 +1354,7 @@ impl Holding {
             refused: not.refused(),
             another: not.another_took(),
             not_yet: not.not_yet(),
+            no_right: not.no_right(),
         })?;
         let token = taken.token;
         tracing::info!(
@@ -1507,22 +1524,19 @@ impl Holding {
             });
             return;
         };
-        let down = Arc::new(down);
-        let downing = Arc::clone(&down);
-        tokio::spawn(watch_the_epoch(
-            Arc::clone(&elector),
-            component,
-            serving_on.clone(),
+        let refused_by = self
+            .standing_by
+            .as_ref()
+            .and_then(|by| Some((Arc::clone(&by.bus), by.domain?)));
+        kept::leased(
+            elector,
+            self.renewals.running(),
+            refused_by,
+            (component, serving_on),
             mine,
             epoch_now,
-            move |component, why| downing(component, why),
-        ));
-        tokio::spawn(renew_while_writing(
-            elector,
-            component,
-            serving_on,
-            move |component, why| down(component, why),
-        ));
+            down,
+        );
     }
 
     /// What a task of this writer's own steps down with, giving the lease
@@ -1618,59 +1632,6 @@ impl Holding {
     }
 }
 
-/// Why a writer that took its lease was not seated: its words, and whether
-/// the record refused its seat
-/// ([`meridian_changes::seat::NotTaken::Refused`]) -- typed where the take
-/// came back, never read out of the words (review-b1-pr2-r2-b L1).
-#[derive(Debug)]
-pub(crate) struct NotSeated {
-    pub(crate) words: String,
-    pub(crate) refused: bool,
-    /// Another member took the seat since this take read it
-    /// ([`meridian_changes::seat::NotTaken::AnotherTook`]).
-    pub(crate) another: bool,
-    /// The record refused it for what time settles
-    /// ([`meridian_changes::seat::NotTaken::NotYet`]).
-    pub(crate) not_yet: bool,
-}
-
-impl NotSeated {
-    /// Not seated, and no refusal of the seat by the record.
-    fn unsettled(words: String) -> Self {
-        Self {
-            words,
-            refused: false,
-            another: false,
-            not_yet: false,
-        }
-    }
-}
-
-/// A taker whose seat take the record refused gives its lease back before
-/// it ends (the coordinator's ruling, 2026-12-13).
-/// Only a refusal ([`NotSeated::refused`]: the record answered, and the
-/// seat is not this member's to take -- its count is not the record's, or
-/// another took it): holding the lease on, it would take nothing while its
-/// standby waited the lease out (PR CI 49106160552, reconfigure "ha groups
-/// raised": the lake's group 1 taken as lapsed 7 s later). A take that did
-/// not reach its store's database or the record keeps its lease: a
-/// database down for everyone moves none (M2 4.1.1(a)). So does one whose
-/// login may not call the take: every member of the store has that login,
-/// and none would take what this one gave back.
-pub(crate) async fn given_back_where_refused<L: Leases>(
-    elector: Option<&tokio::sync::Mutex<Elector<L>>>,
-    component: &str,
-    not: &NotSeated,
-) {
-    if let (Some(elector), true) = (elector, not.refused) {
-        tracing::warn!(
-            component,
-            "its seat take was refused: giving its lease back before it ends"
-        );
-        release_on_stop(elector, component).await;
-    }
-}
-
 /// The takeover this member makes now, for `why`, from `previous`: its seat
 /// not taken yet.
 fn taking_over(why: &str, previous: String) -> meridian_changes::TookOver {
@@ -1694,79 +1655,6 @@ fn taking_over_by_its_lease<L: Leases>(elector: &Elector<L>) -> meridian_changes
         holder_member(&from)
     };
     taking_over(why, previous)
-}
-
-/// A writer that took its lease, seated through the record by `seat` (M2
-/// 4.1 step 1). Where the record refuses the take for what time settles --
-/// the store's seed not passed, its shape not seeded, no raise named for
-/// the control database's identity (M2 2.5: "v32 members come up and stand
-/// by") -- it gives its lease back and, at the earliest
-/// [`crate::WAIT_AGAIN_AFTER`] later, stands by again as it did the first
-/// time ([`StandingBy::until_held`]: following its writer, ready while its
-/// lag is under its bound) until it takes the lease again; then it tries
-/// again. Each try is handed the takeover of the lease as it holds it then:
-/// why it last took it, and from whom, which the store records (M2 2.4).
-/// It never ends its process for that (review rows PR 1 R4 F4). Every other
-/// refusal ends it as before, its lease given back
-/// ([`given_back_where_refused`]); a take that did not reach its store's
-/// database or the record ends it keeping its lease. None where `told` --
-/// to stop -- says so before it is seated: it holds no lease then, one it
-/// still held given up as on any planned stop ([`release_on_stop`]; ruled
-/// 2026-11-15). Blocking: for a caller off the runtime's threads
-/// (`block_in_place`).
-pub(crate) fn seated_holding_its_lease<L: Leases>(
-    elector: &tokio::sync::Mutex<Elector<L>>,
-    standing_by: &StandingBy,
-    told: &tokio::sync::watch::Receiver<bool>,
-    mut seat: impl FnMut(meridian_changes::TookOver) -> Result<meridian_changes::TookOver, NotSeated>,
-) -> Result<Option<meridian_changes::TookOver>, String> {
-    let component = standing_by.component;
-    // Blocking, as the take is: the caller is off the runtime's threads
-    // (`block_in_place`).
-    let runtime = tokio::runtime::Handle::current();
-    let mut given_back = false;
-    let seated = crate::wait_within_unless(
-        &format!("{component}'s seat in the ownership record"),
-        None,
-        crate::WAIT_AGAIN_AFTER,
-        Some(told),
-        || {
-            if given_back {
-                let held = runtime.block_on(async {
-                    let mut held = elector.lock().await;
-                    held.stand_by_again();
-                    standing_by.until_held(&mut held, &mut told.clone()).await
-                });
-                if !held {
-                    return Err(crate::Wait::NotYet(format!(
-                        "{component} stood by and holds no lease"
-                    )));
-                }
-                given_back = false;
-            }
-            let by = runtime.block_on(async { taking_over_by_its_lease(&*elector.lock().await) });
-            let not = match seat(by) {
-                Ok(by) => return Ok(by),
-                Err(not) => not,
-            };
-            runtime.block_on(given_back_where_refused(Some(elector), component, &not));
-            if !not.not_yet {
-                return Err(crate::Wait::Refused(not.words));
-            }
-            tracing::warn!(
-                component,
-                why = %not.words,
-                "a standby again: its seat take waits on what time settles; it takes the lease again later"
-            );
-            said().set_mode(Mode::Standby);
-            given_back = true;
-            Err(crate::Wait::NotYet(not.words))
-        },
-    )?;
-    if seated.is_none() && !given_back {
-        runtime.block_on(release_on_stop(elector, component));
-    }
-    Ok(seated)
 }
 
 /// A writer's lease given up on a planned stop ([`Holding::release`]): read
@@ -2013,13 +1901,13 @@ pub async fn let_go_stepping_down<L: Leases>(
 }
 
 /// A writer's step-down for a task of its own ([`Holding::stepping_down`]).
-pub struct SteppingDown {
-    elector: Option<Arc<tokio::sync::Mutex<Elector<KubeLeases>>>>,
+pub struct SteppingDown<L: Leases = KubeLeases> {
+    elector: Option<Arc<tokio::sync::Mutex<Elector<L>>>>,
     component: &'static str,
     serving_on: ServingOn,
 }
 
-impl SteppingDown {
+impl<L: Leases> SteppingDown<L> {
     /// The lease given up where it still names this member (within
     /// [`STEP_DOWN_RELEASE`]), then [`step_down`]; where this is a fence,
     /// its serve-on waited out first ([`Self::before_stepping_down`]).
@@ -2381,10 +2269,11 @@ async fn one_look_at_a_time<T: Send + 'static>(
 /// tail (ruling 1062).
 const ASK_EVERY: Duration = Duration::from_secs(1);
 
-/// A standby following its writer's change log: each page heard on the
-/// tail applied where it follows the last, a page missed read from the
-/// writer, and the writer asked every second -- for its liveness, and so it
-/// keeps publishing the tail. Ready while its lag is under `bound`.
+/// A member following its writer's change log: each page heard on the
+/// tail taken where it follows the last, a page missed read from the
+/// writer, and the writer asked every second -- for its epoch, and so it
+/// keeps publishing the tail. A reader is ready while its lag is under
+/// `bound`; a standby only reports its lag ([`follow_tail`]).
 ///
 /// A reader's following applies each change too, from the heads it started
 /// at: a page that follows on, a gap read from the writer, and a partition
@@ -2395,7 +2284,25 @@ async fn follow(
     bound: Duration,
     following: Option<Following>,
 ) {
-    let mut tail = bus.subscribe_every(&meridian_changes::every_changes_topic(domain));
+    let tail = bus.subscribe_every(&meridian_changes::every_changes_topic(domain));
+    follow_tail(bus, domain, bound, following, true, tail).await
+}
+
+/// [`follow`], of `tail`, the change log's tail subscribed to already.
+/// Where its lag is not `judged` -- a standby's (`member/standing.rs`) --
+/// it says its lag and nothing of its readiness: a standby is ready while
+/// it could take the Lease (M2 2.5), which the task that makes that
+/// verdict alone says (`member/asked.rs`). It asks its writer all the
+/// same, for the epoch and the tail's interest; what became of that ask
+/// is no part of the verdict.
+async fn follow_tail(
+    bus: Arc<Bus>,
+    domain: &'static str,
+    bound: Duration,
+    following: Option<Following>,
+    judged: bool,
+    mut tail: meridian_bus::Subscription,
+) {
     let mut at: HashMap<String, u64> = following
         .as_ref()
         .map(|following| following.followed.heads())
@@ -2466,6 +2373,7 @@ async fn follow(
                     minding(
                         since,
                         bound,
+                        judged,
                         check.read_back(&mut unchecked, &mut at, &mut applied, &mut chains, &mut gaps),
                     )
                     .await;
@@ -2527,6 +2435,7 @@ async fn follow(
                         minding(
                             since,
                             bound,
+                            judged,
                             read_gap(
                                 &bus,
                                 domain,
@@ -2554,7 +2463,7 @@ async fn follow(
             }
             _ = ask.tick() => {
                 let ticked = Instant::now();
-                match ask_writer(&bus, domain).await {
+                match ask_writer(&bus, domain).await.map_err(|failed| failed.to_string()) {
                     Ok(epoch) => {
                         // The writer's epoch rose -- a takeover, or a new
                         // database timeline (contract v30, stage C): every
@@ -2577,6 +2486,7 @@ async fn follow(
                             minding(
                                 since,
                                 bound,
+                                judged,
                                 check.read_back(&mut unchecked, &mut at, &mut applied, &mut chains, &mut gaps),
                             )
                             .await;
@@ -2621,6 +2531,7 @@ async fn follow(
                                 let reconciled = minding(
                                     since.or(Some(proved)),
                                     bound,
+                                    judged,
                                     reconcile(
                                         &bus,
                                         domain,
@@ -2681,6 +2592,7 @@ async fn follow(
                                 minding(
                                     since,
                                     bound,
+                                    judged,
                                     read_again(
                                         &bus,
                                         domain,
@@ -2717,7 +2629,9 @@ async fn follow(
                 let lag = behind_since(&gaps, &at, [unanswered_since, unchecked_since])
                     .map_or(0, |since| since.elapsed().as_millis() as u64);
                 said().set_lag_ms(lag);
-                crate::mark_ready(Duration::from_millis(lag) < bound);
+                if judged {
+                    crate::mark_ready(Duration::from_millis(lag) < bound);
+                }
                 // Held past the next tick by a read: the next a second from
                 // now. Fired at once, it began another read before a page
                 // heard meanwhile was taken from the tail, and held the loop a
@@ -2829,44 +2743,6 @@ fn behind_since(
         .map(|(_, gap)| gap.since)
         .chain(also.into_iter().flatten())
         .min()
-}
-
-/// A read awaited within the follow loop, the member's readiness kept to its
-/// lag meanwhile: behind since `since`, it says it is unready once that
-/// passes its `bound`, and its lag each second after, not once the read ends
-/// -- a read timing out held the loop, and the member said it was ready, as
-/// the last tick left it, for seconds past its bound (review-c5i M2).
-async fn minding<T>(
-    since: Option<Instant>,
-    bound: Duration,
-    read: impl std::future::Future<Output = T>,
-) -> T {
-    let Some(since) = since else {
-        return read.await;
-    };
-    tokio::pin!(read);
-    let mut every = tokio::time::interval_at((since + bound).into(), ASK_EVERY);
-    // Once a tick from now, never every tick missed since the bound passed:
-    // a gap open long is read each second, and each tick missed was said at
-    // once, the readiness file written each time (review-c5m2 1).
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            done = &mut read => return done,
-            _ = every.tick() => {
-                #[cfg(test)]
-                MINDED.with(|minded| minded.set(minded.get() + 1));
-                said().set_lag_ms(since.elapsed().as_millis() as u64);
-                crate::mark_ready(false);
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many times [`minding`] said its lag, on this thread (tests only).
-    static MINDED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// What a follower holds and is behind on, each partition's: where it
@@ -3190,7 +3066,8 @@ fn held_on_purpose() -> bool {
 
 /// Ask the writer's change log, for its control partition from its head:
 /// cheap, and it is the interest that keeps the tail published.
-async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, String> {
+// INTERIM(v33): the ask is addressed to any owner, so with several writer groups a reader of one group may be answered by another group's writer and count that as its own writer's answer (the review of ebbdb1e5..13e80b34, F6); a standby's readiness no longer rests on it
+async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, meridian_bus::BusError> {
     let asked = meridian_changes::ReadChangesRequest {
         partition: meridian_changes::CONTROL.to_string(),
         after_sequence: i64::MAX as u64,
@@ -3204,11 +3081,13 @@ async fn ask_writer(bus: &Bus, domain: &str) -> Result<u64, String> {
             None,
             Some(ASK_EVERY),
         )
-        .await
-        .map_err(|failed| failed.to_string())?;
+        .await?;
     meridian_changes::ReadChangesReply::decode(body.as_slice())
         .map(|reply| reply.epoch)
-        .map_err(|failed| failed.to_string())
+        .map_err(|failed| meridian_bus::BusError::HandlerFailed {
+            topic: meridian_changes::read_changes_topic(domain),
+            detail: failed.to_string(),
+        })
 }
 
 /// What a follower last applied of a partition: the change's sequence, its
@@ -3260,6 +3139,7 @@ struct Lineage<'a> {
 }
 
 impl Lineage<'_> {
+    // INTERIM(v33): a reader whose read-back of a partition failed once can read ready without that partition's last changes: it stays unchecked, a page on the tail can empty the unchecked set between two asks, a kept change opens no gap, and no reconcile is owed at the next ask; older than PR 254, by reading, and ended by the partition's next page or a read left behind (the review of c2c7e322..b925dfdd, finding 1; DL 2026-12-23, "PR 254, a standby's verdict on a task of its own", 6)
     async fn read_back(
         &self,
         unchecked: &mut std::collections::BTreeSet<String>,

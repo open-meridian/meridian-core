@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use meridian_changes::generation::Unread;
 use meridian_changes::seat::{NotTaken, Seat};
 use meridian_changes::token::Token;
 
@@ -25,6 +26,11 @@ pub const FLOOR_VAR: &str = "MERIDIAN_GENERATION_FLOOR_CONFIG_MAP";
 /// How a member opens a session on the record.
 pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 
+/// [`Open`], a session refused for a right its login lacks told by its
+/// type: how a [`Seats`] opens its own, and what the lake's pin reads the
+/// record's rows on ([`Seats::session_by_type`]).
+pub type Opening = dyn Fn() -> Result<postgres::Client, Unread> + Send + Sync;
+
 /// A member's seat, and the record it takes it through. Every session its
 /// take path opens is looked at first ([`crate::floor::Look`], M2 6.4):
 /// no `Seats` is made without the look -- [`Self::from_env`] makes the
@@ -32,15 +38,16 @@ pub type Open = dyn Fn() -> Result<postgres::Client, String> + Send + Sync;
 #[derive(Clone)]
 pub struct Seats {
     seat: Seat,
-    open: Arc<Open>,
+    open: Arc<Opening>,
     look: Arc<crate::floor::Look>,
     /// The token this member last took the seat at, through this `Seats`
     /// or a clone of it: what a re-take answers for (verify-b1-pr2-r3 N1).
     taken: Arc<std::sync::Mutex<Option<Token>>>,
     /// The seat as a take of this process's read it, where that take was
     /// refused or lost and the seat could not be read after: until its next
+    /// Lease grant ([`Self::granted_anew`]), or with no lease its next
     /// start, no other holder is taken from (review rows PR 1 R4 F6 b;
-    /// [`meridian_changes::seat::take_items_since`]).
+    /// [`meridian_changes::seat::take_items_since_on`]).
     first: Arc<std::sync::Mutex<Option<meridian_changes::seat::Now>>>,
 }
 
@@ -120,7 +127,7 @@ impl Seats {
     {
         Self {
             seat,
-            open: Arc::new(open),
+            open: Arc::new(move || open().map_err(Unread::Failed)),
             look: Arc::new(look),
             taken: Arc::default(),
             first: Arc::default(),
@@ -128,12 +135,17 @@ impl Seats {
     }
 
     /// A session on the record, looked at before anything it answers is
-    /// used (M2 6.4): the take's, and the read-back's.
-    fn looked(&self) -> Result<postgres::Client, String> {
+    /// used (M2 6.4): the take's, and the read-back's. One not opened, or
+    /// not passed by its look, for a right its login lacks says so by its
+    /// type ([`Unread::NoRight`]; SQLSTATE 42501, never the words).
+    fn looked(&self) -> Result<postgres::Client, Unread> {
         // A session not opened is the control database not answering: the
         // take is refused naming it (M2 6.1, T12), and the writer keeps
         // what it holds.
-        let mut client = (self.open)().map_err(|failed| meridian_changes::seat::silent(&failed))?;
+        let mut client = (self.open)().map_err(|failed| match failed {
+            Unread::Failed(words) => Unread::Failed(meridian_changes::seat::silent(&words)),
+            no_right => no_right,
+        })?;
         self.look.on(&mut client)?;
         Ok(client)
     }
@@ -147,6 +159,15 @@ impl Seats {
     /// are: what its store's mover makes each compare-and-set of a move on
     /// (4.2).
     pub fn session(&self) -> Result<postgres::Client, String> {
+        self.looked().map_err(String::from)
+    }
+
+    /// [`Self::session`], one not opened or not passed by its look for a
+    /// right its login lacks told by its type ([`Unread::NoRight`]): what
+    /// the lake's pin reads the record's rows on, so a right not granted
+    /// yet is never worded as the control database's silence (the
+    /// take-over's rule B as re-ruled, condition 2; CTO 2026-12-24).
+    pub fn session_by_type(&self) -> Result<postgres::Client, Unread> {
         self.looked()
     }
 
@@ -160,7 +181,7 @@ impl Seats {
     /// Take the seat for `holder`, saying `why` (4.1 step 1). Blocking.
     pub fn take(&self, holder: &str, why: &str) -> Result<meridian_changes::seat::Taken, NotTaken> {
         let mut first = self.first.lock().unwrap_or_else(|held| held.into_inner());
-        meridian_changes::seat::take_items_since(
+        meridian_changes::seat::take_items_since_on(
             &|| self.looked(),
             &self.seat,
             holder,
@@ -173,6 +194,34 @@ impl Seats {
         .map_err(|failed| self.named(failed))
     }
 
+    /// A new Lease grant forgets the seat as a take under the last one
+    /// read it ([`Self::first`]): M2 4.1 step 4 bars a member deposed by
+    /// another's compare-and-set from that seat "under the same Lease
+    /// grant" only. Kept across grants, a member that gave its Lease back
+    /// after a take of unknown outcome -- the database's primary changing
+    /// under it -- was answered "another took it" at its next rightful
+    /// take, perhaps hours later, and ended its process (DL 2026-12-24,
+    /// "PR 254, a take-over while the database changes its primary", R4).
+    pub fn granted_anew(&self) {
+        *self.first.lock().unwrap_or_else(|held| held.into_inner()) = None;
+    }
+
+    /// Whether a take under this grant left the seat as it read it.
+    #[cfg(test)]
+    pub(crate) fn keeps_a_read(&self) -> bool {
+        self.first
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .is_some()
+    }
+
+    /// `read` kept as a refused or lost take of this process read it:
+    /// what a test plants one with.
+    #[cfg(test)]
+    pub(crate) fn kept_a_read(&self, read: meridian_changes::seat::Now) {
+        *self.first.lock().unwrap_or_else(|held| held.into_inner()) = Some(read);
+    }
+
     /// `token`, kept as the one this member last took the seat at.
     fn took(&self, token: Token) -> Token {
         *self.taken.lock().unwrap_or_else(|held| held.into_inner()) = Some(token);
@@ -180,37 +229,41 @@ impl Seats {
     }
 
     /// `failed`, named where this member's sessions hold no seat
-    /// ([`named`]), asked on a session of its own -- and only of a failure
-    /// that says its login lacks the right, which is never a refusal of
-    /// the seat and stays [`NotTaken::Failed`]: any other take that fails
-    /// (a refusal, an answer lost across a failover) opens no session more
-    /// than its own, the take's and the read-back's, and is as it was.
+    /// ([`named`]), asked on a session of its own -- and only of a take
+    /// its login lacks the right to make ([`NotTaken::NoRight`], told by
+    /// its type, never its words, wherever the take's session was opened,
+    /// looked at or first read), which is never a refusal of the seat:
+    /// any other take that fails (a refusal, an answer lost across a
+    /// failover) opens no session more than its own, the take's and the
+    /// read-back's, and is as it was.
     fn named(&self, failed: NotTaken) -> NotTaken {
         match failed {
-            NotTaken::Failed(words) if words.contains(meridian_changes::serving::NO_EXECUTE) => {
-                NotTaken::Failed(match (self.open)() {
-                    Ok(mut client) => named(&mut client, &self.seat.store, words),
-                    Err(_) => words,
-                })
-            }
+            NotTaken::NoRight(words) => NotTaken::NoRight(match (self.open)() {
+                Ok(mut client) => named(&mut client, &self.seat.store, words),
+                Err(_) => words,
+            }),
             other => other,
         }
     }
 
-    /// Whether this member's writer-group count is not the record's for its
-    /// store (`ownership_seat_now`; the coordinator's ruling, 2026-12-13): a
-    /// standby whose count is not the record's leaves a free lease to one
+    /// What the record answers of its store's writer-group count, to this
+    /// member's (`ownership_seat_now`; the coordinator's ruling, 2026-12-13):
+    /// a standby whose count is not the record's leaves a free lease to one
     /// at the record's count ([`crate::member::Member::deferring_to_newer`]),
     /// since its own take would be refused ("not the owner") and it would
     /// hold the lease taking nothing. A store the record holds no count for
-    /// yet -- its migrate has not seeded it -- is not this member's count
-    /// either. Blocking: the record is read, and only read: no look, so a
-    /// standby raises nothing before it holds the lease.
-    pub fn newer(&self) -> Result<bool, String> {
-        let mut client = (self.open)()?;
+    /// yet -- its migrate has not seeded it -- answers none, which is not
+    /// another count ([`crate::member::Count`]). Blocking: the record is
+    /// read, and only read: no look, so a standby raises nothing before it
+    /// holds the lease.
+    pub fn newer(&self) -> Result<crate::member::Count, String> {
+        let mut client = (self.open)().map_err(String::from)?;
         let now = meridian_changes::seat::now(&mut client, &self.seat)
             .map_err(|failed| named(&mut client, &self.seat.store, failed))?;
-        Ok(now.writer_groups != Some(self.seat.writer_groups))
+        Ok(crate::member::Count::of(
+            now.writer_groups,
+            self.seat.writer_groups,
+        ))
     }
 
     /// Take it again for `holder`, its holder now (4.6). Blocking.
@@ -225,7 +278,7 @@ impl Seats {
     pub fn take_again(&self, holder: &str, why: &str, held: u64) -> Result<Token, NotTaken> {
         let last = *self.taken.lock().unwrap_or_else(|held| held.into_inner());
         let held = last.map_or(held, |token| token.epoch);
-        meridian_changes::seat::take_again(&|| self.looked(), &self.seat, holder, why, held)
+        meridian_changes::seat::take_again_on(&|| self.looked(), &self.seat, holder, why, held)
             .map(|token| self.took(token))
             .map_err(|failed| self.named(failed))
     }
@@ -345,8 +398,32 @@ fn seed_store_from_env(
         );
         return Ok(None);
     };
+    // Waited for and made again as the migration and its grant are
+    // ([`crate::seed_once_it_answers`]): the record's database restarts
+    // beside this Job in an upgrade that rolls it. Its caller read no
+    // store for it: `epochs` and `found` are as they were given.
+    crate::seed_once_it_answers(
+        "the ownership record's database",
+        &[("the ownership record's database", url.as_str())],
+        || seed_store_once(component, &url, writer_groups, epochs, found, last),
+    )
+    .map(Some)
+}
+
+/// [`seed_store_from_env`]'s one attempt, on a session of its own on the
+/// record at `url`: every call of it takes the greatest again and keeps
+/// what the record holds (M2 2.5, "Re-runnable"), so an attempt cut off
+/// part-way is made again from its first call.
+fn seed_store_once(
+    component: &str,
+    url: &str,
+    writer_groups: u32,
+    epochs: &[(u32, i64)],
+    found: &Found,
+    last: Last,
+) -> Result<u32, String> {
     crate::serve_database_as(component);
-    let config = meridian_changes::database_config(&url)
+    let config = meridian_changes::database_config(url)
         .map_err(|failed| format!("the record's database URL: {failed}"))?;
     let tls = meridian_changes::tls::database_tls()
         .map_err(|failed| format!("the record's database TLS: {failed}"))?;
@@ -465,7 +542,7 @@ fn seed_store_from_env(
         },
     )?
     .generation;
-    Ok(Some(generation))
+    Ok(generation)
 }
 
 /// How many databases the chart gives `component`'s store
@@ -495,13 +572,27 @@ pub const SEED_DATABASE_VAR: &str = "MERIDIAN_SEED_DATABASE";
 /// unset). Each of the store's databases seeds what it holds; the record
 /// keeps the greatest. Nothing read where the URL is unset. Answers the
 /// record's generation, as [`seed_from_env`] does.
-pub fn seed_groups<F>(component: &str, read: F) -> Result<Option<u32>, String>
-where
-    F: FnOnce(u32, u32, u32) -> Result<Found, String>,
-{
-    if crate::var(URL_VAR).is_none() {
+///
+/// `open` reads the store's URL at `store_url` once, before the seed: this
+/// process serves as the component from its seed on ([`seed_store_once`]),
+/// and sessions made of what was read before are the migration's own,
+/// never ones bounded as the component's serving sessions are. `read`
+/// reads the store on a session it makes for the attempt,
+/// and the read and the seed are waited for and made again together
+/// ([`crate::seed_once_it_answers`]): every attempt seeds what it read
+/// itself. A database handed on cuts the seed and lets a writer of the
+/// release before raise its heads in the same moment, and a seed made
+/// again from the read before it would stand below them (M2 2.5, "The
+/// seed", "Re-runnable").
+pub fn seed_groups<S>(
+    component: &str,
+    store_url: &str,
+    open: impl Fn(&str) -> Result<S, String>,
+    mut read: impl FnMut(&S, u32, u32, u32) -> Result<Found, String>,
+) -> Result<Option<u32>, String> {
+    let Some(record_url) = crate::var(URL_VAR) else {
         return seed_from_env(component, 1, &[]);
-    }
+    };
     let count = meridian_changes::groups::Groups::from_env()?.count();
     let databases = databases_of(component);
     let database = match crate::var(SEED_DATABASE_VAR) {
@@ -518,12 +609,34 @@ where
                 )
             })?,
     };
-    let mut found = read(count, database, databases).map_err(|failed| {
+    let unread = |failed: String| {
         format!("{component}'s heads could not be read for the ownership record's seed: {failed}")
-    })?;
-    found.database = database;
-    let epochs = std::mem::take(&mut found.epochs);
-    seed_store_from_env(component, count, &epochs, &found, Last::ChecksWhereTold)
+    };
+    let stores = format!("{component}'s database");
+    let store =
+        crate::seed_once_it_answers(&stores, &[(stores.as_str(), store_url)], || open(store_url))
+            .map_err(unread)?;
+    crate::seed_once_it_answers(
+        &format!("the databases of {component}'s seed"),
+        &[
+            (stores.as_str(), store_url),
+            ("the ownership record's database", record_url.as_str()),
+        ],
+        || {
+            let mut found = read(&store, count, database, databases).map_err(unread)?;
+            found.database = database;
+            let epochs = std::mem::take(&mut found.epochs);
+            seed_store_once(
+                component,
+                &record_url,
+                count,
+                &epochs,
+                &found,
+                Last::ChecksWhereTold,
+            )
+        },
+    )
+    .map(Some)
 }
 
 /// Seed a captured store's one seat (writer group 0 of 1) from the greatest
@@ -535,33 +648,55 @@ pub fn seed_captured(
     spec: &meridian_changes::captured::Spec,
     store_url: &str,
 ) -> Result<(), String> {
-    if crate::var(URL_VAR).is_none() {
+    let Some(record_url) = crate::var(URL_VAR) else {
         return seed_from_env(spec.component, 1, &[]).map(|_| ());
-    }
+    };
+    // The store's sessions as the migration's, read before this process
+    // serves as the component for its seed ([`seed_store_once`]).
     let config = meridian_changes::database_config(store_url)
         .map_err(|failed| format!("the store's database URL: {failed}"))?;
     let tls = meridian_changes::tls::database_tls()
         .map_err(|failed| format!("the store's database TLS: {failed}"))?;
-    let mut store = crate::floor::opened(&config, tls)?;
-    let epoch = spec.seed_epoch(&mut store).map_err(|failed| {
-        format!(
-            "{}'s head epochs could not be read for its seat's seed: {}",
-            spec.component,
-            meridian_changes::serving::described(&failed)
-        )
-    })?;
-    let Some(generation) = seed_from_env(spec.component, 1, &[(0, epoch)])? else {
-        return Ok(());
-    };
-    let stamped = spec
-        .stamp_generation(&mut store, generation)
-        .map_err(|failed| {
-            format!(
-                "{}'s heads could not be stamped with the record's generation {generation}: {}",
+    // Its read, the seed and the stamp waited for and made again together
+    // ([`crate::seed_once_it_answers`]): each connects, and the database
+    // restarts beside this Job in an upgrade that rolls it. The read is
+    // one statement, so made again it reads the heads afresh.
+    let (generation, stamped) = crate::seed_once_it_answers(
+        &format!("the database of {}'s seed", spec.component),
+        &[
+            (format!("{}'s database", spec.component).as_str(), store_url),
+            ("the ownership record's database", record_url.as_str()),
+        ],
+        || {
+            let mut store = crate::floor::session("the store's database", &config, tls.clone())?;
+            let epoch = spec.seed_epoch(&mut store).map_err(|failed| {
+                format!(
+                    "{}'s head epochs could not be read for its seat's seed: {}",
+                    spec.component,
+                    meridian_changes::serving::described(&failed)
+                )
+            })?;
+            let generation = seed_store_once(
                 spec.component,
-                meridian_changes::serving::described(&failed)
-            )
-        })?;
+                &record_url,
+                1,
+                &[(0, epoch)],
+                &Found::default(),
+                Last::Passes,
+            )?;
+            let stamped = spec
+                .stamp_generation(&mut store, generation)
+                .map_err(|failed| {
+                    format!(
+                        "{}'s heads could not be stamped with the record's generation \
+                         {generation}: {}",
+                        spec.component,
+                        meridian_changes::serving::described(&failed)
+                    )
+                })?;
+            Ok((generation, stamped))
+        },
+    )?;
     tracing::info!(
         component = spec.component,
         generation,

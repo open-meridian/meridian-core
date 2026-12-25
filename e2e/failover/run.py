@@ -166,6 +166,7 @@ import chart_restricted  # noqa: E402
 # cluster harness's, shared. Appended: e2e/cluster holds a run.py of its own.
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "cluster"))
 import rollout  # noqa: E402
+import rolls  # noqa: E402
 CLUSTER = os.environ.get("E2E_K3D_CLUSTER", "meridian-e2e")
 ADMIN = "local|alice"
 ZONES = ["zone-a", "zone-b", "zone-c"]
@@ -9251,7 +9252,7 @@ def rolled_back_as_ruled(s, what, moved, seconds=600, excused=(), across=False):
                 f"({'; '.join(left[:2])}; {'; '.join(rollout.refusal_said(said)[:2])})")
     else:
         s.check(state == "rolled out", f"{what}: every workload of the release rolled out after the upgrade{but}"
-                + (f" ({'; '.join(left[:4])})" if left else ""))
+                + (f" ({'; '.join(left)})" if left else ""))
     return state
 
 
@@ -9275,6 +9276,13 @@ def went_forward(began):
     for line in lines:
         print(f"    forward: {line}", flush=True)
     figure("the ha upgrade, forward: seconds from its start", **measured)
+
+
+# The ha upgrade run's three rolls, each watched and held to its rules
+# (rolls.py): the leased stores, of which the launcher's writer is never
+# stepped down by the broker's refusal (crates/member/src/member/refused.rs).
+ROLLS = rolls.Rolls(NAMESPACE, RELEASE, FULL, IMAGE, STORES, [c for c in STORES if c != "launcher"],
+                    published=lambda: next(iter(PUBLISHED[2:]), ""))
 
 
 def upgraded_from_published(s):
@@ -9353,6 +9361,7 @@ def upgraded_from_published(s):
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the upgrade")
+    ROLLS.begin(s, "the upgrade")
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")
@@ -9369,8 +9378,10 @@ def upgraded_from_published(s):
     went_forward(began)
     if not settled:
         not_settled(s, "the upgrade")
+        ROLLS.end(s, "the upgrade", upgrade=True)
         raise SystemExit("the deployment did not settle after the upgrade")
     upgrade_rolled_out(s, "the upgrade")
+    ROLLS.end(s, "the upgrade", upgrade=True)
     # A rollout is finished by its workloads' counts while a pod it replaced
     # is still going, and the API server judges every pod in the namespace,
     # that one too: the published chart's, from before the upgrade (PR CI
@@ -9836,6 +9847,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     images_on_every_node(s, "before the rollback")
     rolled = time.time()
     shape_marked("published")
+    ROLLS.begin(s, "the rollback")
     back = rollback(installed)
     s.check(back.returncode == 0, f"rolled back to the published chart's revision {installed}"
             + ("" if back.returncode == 0 else f": {back.stderr.decode(errors='replace')[-400:]}"))
@@ -9843,7 +9855,8 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         raise SystemExit("the rollback did not apply")
     if across:
         s.note("== the rollback crosses the bus's grammar change: while rolled back no store is asked to serve; "
-               "each pod not ready is held to its reason by what it said, and nothing is restarted")
+               "each pod not ready is held to its reason by what it said, and nothing is restarted but a store's "
+               "writer the rolled-back broker refuses, each step-down judged by itself (M2 4.1.2; rolls.py)")
     settled = happens(lambda: settled_everywhere(broker=not one_way, held=held, members=not across), 900, every=5)
     s.check(settled, "rolled back: " + ("every database member ready, " if across else "every member ready, ") + (
         "but the broker's JetStream servers, not waited for across NATS's one-way step" if one_way
@@ -9851,8 +9864,20 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
         + ("; the members judged pod by pod" if across else ""))
     if not settled:
         not_settled(s, "the rollback")
+        ROLLS.end(s, "the rollback", across=across, but=held, broker=not one_way)
         raise SystemExit("the deployment did not settle after the rollback")
-    rolled_back_as_ruled(s, "the rollback", moved, excused=[broker_set()] if one_way else (), across=across)
+    # Across the grammar change each store's kept writer is refused by the
+    # rolled-back broker and steps down, and a published standby takes its
+    # Lease: waited for inside the bound the rollout has, never past it
+    # (rolls.py; the decisions log, 2026-12-23).
+    waited = time.time()
+    if across:
+        passed = happens(lambda: not ROLLS.seats(held), 600, every=5)
+        s.check(passed, "rolled back, across the bus's grammar change: within the rollout's bound each leased "
+                "store's kept writer left its seat, a pod of the published release holding its Lease, ready"
+                + ("" if passed else f" ({'; '.join(ROLLS.seats(held))})"))
+    rolled_back_as_ruled(s, "the rollback", moved, seconds=max(5, 600 - round(time.time() - waited)),
+                         excused=[broker_set()] if one_way else (), across=across)
     for workload, (was, at) in sorted(leases.items()):
         # The rollback rolls the database's set too: the holder raises its
         # epoch on each new timeline, and that is no takeover
@@ -9875,6 +9900,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     if dash and not across:
         session_read(s, dash, "rolled back")
     happens(lambda: not going_pods(), 300, every=5)
+    ROLLS.end(s, "the rollback", across=across, but=held, broker=not one_way)
     # Across the grammar change the conductor's rollout may stand stalled, a
     # copy of each release running: its users are read after the second
     # upgrade, as a held workload's are.
@@ -9965,6 +9991,7 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     began = time.time()
     repository, _, tag = IMAGE.rpartition(":")
     images_on_every_node(s, "before the second upgrade")
+    ROLLS.begin(s, "the second upgrade")
     with HookLog("preflight") as preflight:
         upgraded = upgrade(f"image.repository={repository}", f"image.tag={tag}",
                            f"database.brought.patroniImage={POSTGRES_IMAGE}")
@@ -9979,8 +10006,10 @@ def rolled_back_and_upgraded_again(s, installed, servers, base_users, schemas, b
     s.check(settled, "upgraded again: every member ready")
     if not settled:
         not_settled(s, "the second upgrade")
+        ROLLS.end(s, "the second upgrade", upgrade=True)
         raise SystemExit("the deployment did not settle after the second upgrade")
     upgrade_rolled_out(s, "the second upgrade")
+    ROLLS.end(s, "the second upgrade", upgrade=True)
     floor_held(s, "upgraded again, the floor adopted")
     if happens(lambda: not going_pods(), 300, every=5):
         shape_marked("ha")

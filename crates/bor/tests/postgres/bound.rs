@@ -229,7 +229,9 @@ async fn a_book_read_from_another_database_is_held_to_that_databases_bound() {
 
 /// M2 4.1 step 2: a takeover raises its databases in parallel, so one
 /// refused at its own database may have raised another. It is refused all
-/// the same, its own database's head as it was: nothing is served under it.
+/// the same, its own database's head as it was, and no store of the member is
+/// left holding a token, the one it held before included (4.1.1 (e)): nothing
+/// is served under it.
 /// What a deposed writer holds from the database raised is held to that
 /// database's bound (the test above), whatever the order
 /// (verify-b2-part1-fixes V1). A takeover above both raises both.
@@ -238,15 +240,16 @@ async fn a_takeover_refused_at_its_own_database_is_refused_whatever_it_raised_el
     let away = away().await;
     let before = away.epoch_in(0);
     let generation = blocking(|| Store::token(away.one.own().as_ref()).generation);
-    let held = blocking(|| Store::token(away.one.as_ref()));
     blocking(|| away.raise_alone(1, before + 100)).unwrap();
     let refused = blocking(|| Store::take_over(away.one.as_ref(), &took(generation, before + 50)));
     assert!(refused.is_err(), "{refused:?}");
-    assert_eq!(
-        blocking(|| Store::token(away.one.as_ref())),
-        held,
-        "the seat's token is not taken where its own database refused it"
-    );
+    for database in 0..2 {
+        assert_eq!(
+            blocking(|| Store::token(away.one.database(database).as_ref())),
+            Default::default(),
+            "no store holds a token where the seat's own database refused it: {database}"
+        );
+    }
     assert_eq!(away.epoch_in(0), before + 50, "the other raised beside it");
     blocking(|| Store::take_over(away.one.as_ref(), &took(generation, before + 150))).unwrap();
     assert_eq!(away.epoch_in(0), before + 150, "both raised");

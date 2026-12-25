@@ -18,6 +18,7 @@ use meridian_member::floor::{
     raise_for_new_timeline, ControlRecord, Floor, Floors, Look, Raised, Reconnecting, IN_RECOVERY,
 };
 use meridian_member::lease::Wrote;
+use meridian_member::member::Count;
 use meridian_member::record::Seats;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -181,7 +182,7 @@ fn never_looked() -> Look {
 
 /// The store's count seeded in the record at `writer_groups`, as its migrate
 /// does.
-fn seeded(url: &str, store: &str, writer_groups: u32) {
+pub(super) fn seeded(url: &str, store: &str, writer_groups: u32) {
     let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
     let seat = Seat {
         store: store.into(),
@@ -200,39 +201,40 @@ fn seeded(url: &str, store: &str, writer_groups: u32) {
 /// look, there or not when the new members came (the old hole 1), whichever
 /// group's member is at the raised count (hole 3); after a lowering, the
 /// member at the higher count defers. A store the record has no count for
-/// yet is no member's count.
+/// yet answers none, which is not another count (DL 2026-12-24, "PR 254:
+/// what the third review found, ruled", 1).
 #[test]
 fn a_member_at_a_count_not_the_records_defers_and_one_at_it_does_not() {
     let url = record_at("newer");
     let (one, two) = (seats_at(&url, "bor", 0, 1), seats_at(&url, "bor", 0, 2));
     let group_one = seats_at(&url, "bor", 1, 2);
-    assert_eq!(one.newer(), Ok(true), "no count seeded yet");
+    assert_eq!(one.newer(), Ok(Count::NoneYet), "no count seeded yet");
     seeded(&url, "bor", 1);
-    assert_eq!(one.newer(), Ok(false), "at the record's count");
+    assert_eq!(one.newer(), Ok(Count::Own), "at the record's count");
     assert_eq!(
         two.newer(),
-        Ok(true),
+        Ok(Count::Another),
         "at a count the record has not got to"
     );
     // The raise.
     seeded(&url, "bor", 2);
     assert_eq!(
         one.newer(),
-        Ok(true),
+        Ok(Count::Another),
         "a member at the count before the raise took a free lease from one at the record's"
     );
-    assert_eq!(two.newer(), Ok(false));
-    assert_eq!(group_one.newer(), Ok(false));
-    // Another store's count is not this one's.
-    assert_eq!(seats_at(&url, "lake", 0, 1).newer(), Ok(true));
+    assert_eq!(two.newer(), Ok(Count::Own));
+    assert_eq!(group_one.newer(), Ok(Count::Own));
+    // Another store's count is not this one's: it has none yet.
+    assert_eq!(seats_at(&url, "lake", 0, 1).newer(), Ok(Count::NoneYet));
     // The lowering: the rows read alike, the record does not.
     seeded(&url, "bor", 1);
     assert_eq!(
         two.newer(),
-        Ok(true),
+        Ok(Count::Another),
         "after a lowering, the higher count defers"
     );
-    assert_eq!(one.newer(), Ok(false));
+    assert_eq!(one.newer(), Ok(Count::Own));
 }
 
 /// ... and a read of the record that fails is an error, never "not newer":
@@ -484,7 +486,7 @@ fn an_identity_in_recovery_raises_nothing_and_takes_nothing() {
 /// A schema a test made beside its scratch one, dropped when the test ends,
 /// passing or not: the store tests leave nothing behind (PO 65,
 /// check-store-leftovers).
-struct DroppedAfter(String, String);
+pub(super) struct DroppedAfter(pub(super) String, pub(super) String);
 
 impl Drop for DroppedAfter {
     fn drop(&mut self) {
@@ -782,32 +784,35 @@ impl Drop for Seatless {
 fn a_take_on_a_session_holding_no_seat_names_the_login_not_made() {
     let url = record_at("seatless");
     let seatless = Seatless::on(&url);
-    let at = seatless.url.clone();
-    let seats = Seats::through(
-        Seat {
-            store: "bor".into(),
-            writer_group: 0,
-            writer_groups: 1,
-        },
-        move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
-        Look::planted(
-            |_| Ok(Raised::Won(1)),
-            |_| Ok("7350000000000000001/00000001".into()),
-        ),
-    );
-    let refused = seats
-        .take("bor-0", "a test's take")
-        .map(|taken| taken.token)
-        .expect_err("a session holding no seat takes none");
-    assert!(!refused.refused(), "no refusal of the seat: {refused:?}");
-    let refused = refused.to_string();
-    assert!(
-        refused.contains("meridian_bor")
-            && refused.contains(&seatless.name)
-            && refused.contains("CREATE ROLE meridian_bor LOGIN")
-            && refused.contains(&format!("IN ROLE {}", seatless.name)),
-        "the take names the bor's own login, the session's role and the SQL: {refused}"
-    );
+    // Whatever looks first, passing, waiting or raising (the take-over
+    // review's finding 2): told by SQLSTATE 42501, typed, and named.
+    let planted = |_: &str| Ok(Raised::Won(1));
+    let passed = Look::planted(planted, |_| Ok("7350000000000000001/00000001".into()));
+    let raising = Look::at(&seatless.url, empty_floor(), "conductor-a".into()).unwrap();
+    for looked in [passed, Look::waiting(), raising] {
+        let at = seatless.url.clone();
+        let seats = Seats::through(
+            Seat {
+                store: "bor".into(),
+                writer_group: 0,
+                writer_groups: 1,
+            },
+            move || postgres::Client::connect(&at, postgres::NoTls).map_err(|e| e.to_string()),
+            looked,
+        );
+        let refused = as_a_member(|| seats.take("bor-0", "a test's take"))
+            .map(|taken| taken.token)
+            .expect_err("a session holding no seat takes none");
+        assert!(refused.no_right() && !refused.refused(), "{refused:?}");
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("meridian_bor")
+                && refused.contains(&seatless.name)
+                && refused.contains("CREATE ROLE meridian_bor LOGIN")
+                && refused.contains(&format!("IN ROLE {}", seatless.name)),
+            "the take names the bor's own login, the session's role and the SQL: {refused}"
+        );
+    }
 }
 
 /// T12 (M2 6.1): while the control database does not answer, a take of a

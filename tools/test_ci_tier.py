@@ -827,7 +827,7 @@ def self_test() -> int:
         planted = workflow.replace(proof, proof.replace(needle, put, 1))
         assert planted != workflow and check_text(planted, stages), needle
     read = step_of(tier, "inputs")
-    planted = workflow.replace(read, read.replace("timeout 40 helm", "timeout 100 helm", 1))
+    planted = workflow.replace(read, read.replace("timeout 45 tools/", "timeout 100 tools/", 1))
     assert planted != workflow and any("do not fit inside their steps' limits" in m
                                        for m in check_text(planted, stages))
     # ci-local's reading again: without the files' check, or with one that

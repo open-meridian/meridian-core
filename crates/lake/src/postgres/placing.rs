@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
+use meridian_changes::generation::Unread;
 use meridian_changes::seat::{silent, silent_where_cancelled, Seat};
 use meridian_changes::token::Token;
 
@@ -26,6 +27,11 @@ pub(super) struct Placing {
     seated: Arc<Seated>,
 }
 
+/// How the pin opens the session it reads the record's rows on
+/// ([`PostgresStore::names_through_record`]): one refused for a right its
+/// login lacks told by its type.
+pub type OpenByType = dyn Fn() -> std::result::Result<postgres::Client, Unread> + Send + Sync;
+
 /// The record's store name for the lake's items.
 const LAKE: &str = "lake";
 
@@ -38,11 +44,24 @@ impl PostgresStore {
         let _ = self.placing.set(Placing { open, seated });
     }
 
+    /// The pin's read of the record ([`Self::named_by_record`]) made on
+    /// sessions `open` makes, in place of the placing's: the same sessions
+    /// in a binary, one refused for a right its login lacks told by its
+    /// type. Set once.
+    pub fn names_through_record(&self, open: Arc<OpenByType>) {
+        let _ = self.naming.set(open);
+    }
+
     /// The writer group the record's row names for each of the lake's
     /// items -- under a move, its source's, which owns it until the switch
-    /// (M2 4.2) -- in one statement; none where no record is wired. Where
-    /// the record does not answer, refused naming the control database's
-    /// silence, and nothing is named by it.
+    /// (M2 4.2) -- in one statement; none where no record is wired. Nothing
+    /// is named by a record not read. A session not opened, or
+    /// not passed by its look, is refused naming the control database's
+    /// silence, and so is a read that ran past its timeout; one refused for a right its login lacks (SQLSTATE
+    /// 42501, by its type where [`Self::names_through_record`] is wired) is
+    /// never called silence: its words are the server's, its code kept,
+    /// naming the right (the take-over's rule B as re-ruled, condition 2;
+    /// CTO 2026-12-24). A read refused so keeps the server's words too.
     pub(super) fn named_by_record(&self) -> Result<Option<BTreeMap<String, u32>>> {
         let Some(placing) = self.placing.get() else {
             return Ok(None);
@@ -53,7 +72,16 @@ impl PostgresStore {
                  record's rows of them cannot be read ({words}): nothing is pinned"
             ))
         };
-        let mut client = (placing.open)().map_err(|failed| unread(silent(&failed)))?;
+        let opened = match self.naming.get() {
+            Some(open) => open(),
+            None => (placing.open)().map_err(Unread::Failed),
+        };
+        let mut client = opened.map_err(|failed| match failed {
+            Unread::NoRight(words) => unread(format!(
+                "this login lacks a right the read needs, which its grant gives: {words}"
+            )),
+            Unread::Failed(words) => unread(silent(&words)),
+        })?;
         let listed = assignment::list(&mut client, LAKE, None)
             .map_err(|failed| unread(silent_where_cancelled(failed)))?;
         Ok(Some(

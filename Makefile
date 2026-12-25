@@ -291,6 +291,8 @@ PRE_PUSH_MAP := \
 	crates/analytics-engine/reference_cases/*=contract \
 	deploy/chart/*=chart \
 	tools/check_kubernetes_rights.py=chart \
+	tools/chart_no_surge.py=chart \
+	tools/chart_job_grants.py=chart \
 	Dockerfile=image \
 	tools/notices/*=image \
 	tools/notices-check.sh=image \
@@ -1692,6 +1694,8 @@ e2e-harness-check:
 	@said="$$($(PY) e2e/failover/self_test.py 2>&1)" \
 		|| { echo "$$said" >&2; echo "e2e-harness-check FAILED" >&2; exit 1; }
 	@echo "failover harness: self-test OK"
+	@$(PY) e2e/first-run/self_test.py || { echo "e2e-harness-check FAILED" >&2; exit 1; }
+	@echo "first run's stand-in for Kubernetes: self-test OK"
 	@said="$$($(PY) tools/test_ci_scripts.py 2>&1)" \
 		|| { echo "$$said" >&2; echo "e2e-harness-check FAILED: the cluster jobs' scripts" >&2; exit 1; }
 	@echo "cluster jobs' scripts (tools/test_ci_scripts.py): self-test OK"
@@ -2035,6 +2039,37 @@ test-broker: network runtime-image tests-image
 		     tail -40 .test-broker-reads.log >&2; exit 1; }
 	@grep -q 'the_book_and_the_conductor_read_other_stores_change_logs_as_themselves' .test-broker-reads.log \
 		|| { echo "test-broker FAILED: the change-log reads' test did not run (.test-broker-reads.log)" >&2; exit 1; }
+	@# The seat's one property on the three-server cluster (DL 2026-12-23,
+	@# the roll across the grammar, third round): a writer one server
+	@# refuses and the next holds keeps its Lease, one every server refuses
+	@# gives it up once, standbys a server refuses take nothing, a
+	@# connection made again is counted afresh, and a standby whose tail one
+	@# server refuses takes the Lease only where it is held. Each makes
+	@# members until the client library has picked the server it needs, so
+	@# they take a minute or two; what each saw is printed (--nocapture).
+	@# The last is at the one-server broker, through a relay it stops: a
+	@# standby with no connection takes no free Lease until it is back and
+	@# heard.
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=broker-seat tests \
+		run-tests -p meridian-member --lib -- --ignored --exact --nocapture \
+		member::tests::at_a_broker::a_writer_refused_at_one_server_and_held_at_the_next_keeps_its_lease \
+		member::tests::at_a_broker::a_writer_every_server_refuses_gives_its_lease_up_once \
+		member::tests::at_a_broker::standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_reads_as_taken \
+		member::tests::at_a_broker::a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it \
+		member::tests::at_a_broker::a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held \
+		member::tests::at_a_broker::a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked \
+		>.test-broker-seat.log 2>&1 \
+		|| { echo "test-broker FAILED: the seat at a real broker. The last 60 lines, and the whole of it in .test-broker-seat.log:" >&2; \
+		     tail -60 .test-broker-seat.log >&2; exit 1; }
+	@for ran in a_writer_refused_at_one_server_and_held_at_the_next_keeps_its_lease \
+			a_writer_every_server_refuses_gives_its_lease_up_once \
+			standbys_one_server_refuses_take_no_free_lease_and_no_ask_of_theirs_reads_as_taken \
+			a_connection_made_again_has_its_number_within_the_wait_and_a_refusal_is_counted_on_it \
+			a_standby_whose_tail_one_server_refuses_takes_the_lease_only_where_its_tail_is_held \
+			a_standby_that_loses_its_connection_takes_no_free_lease_until_it_is_back_and_asked; do \
+		grep -q "$$ran" .test-broker-seat.log \
+			|| { echo "test-broker FAILED: $$ran did not run (.test-broker-seat.log)" >&2; exit 1; }; \
+	done
 	@# Answers in flight across a configuration reload (v31a, item 2): the
 	@# test, alone, puts its requests in flight and says RELOAD-NOW; the
 	@# broker is then given the configuration a launch would give it -- one
@@ -3623,7 +3658,7 @@ chart-check:
 	[ -n "$$role" ] || { echo "chart-check FAILED: found no Role for the dashboard's key Job, so the checks below would prove nothing" >&2; exit 1; }; \
 	echo "$$role" | grep -q '"create"' \
 		&& { echo "chart-check FAILED: the dashboard's key Job may create a resource; RBAC cannot narrow create to a name" >&2; exit 1; }; \
-	[ "$$(echo "$$role" | grep -c 'resourceNames:')" = 3 ] \
+	[ "$$(echo "$$role" | grep -c 'resourceNames:')" = 4 ] \
 		|| { echo "chart-check FAILED: a rule of the dashboard's key Job names no resource" >&2; exit 1; }; \
 	[ "$$(echo "$$rendered" | grep -c 'secretName: check-meridian-runtime-dashboard-signing')" = 1 ] \
 		|| { echo "chart-check FAILED: the dashboard's private key is mounted somewhere besides the dashboard" >&2; exit 1; }; \
@@ -3718,9 +3753,10 @@ chart-check:
 	@# A binding a Job deletes when it gives its rights up (decisions/016) is a
 	@# hook, never a resource of the release: `helm upgrade --wait` waits for
 	@# every resource the release names to exist, and failed on one of these
-	@# being gone (task kernel/upgrading-a-deployment-in-place, fault 2).
+	@# being gone (task kernel/upgrading-a-deployment-in-place, fault 2). The
+	@# former name (-grant) is rendered nowhere: tools/chart_job_grants.py.
 	@rendered="$$($(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check 2>/dev/null)"; \
-	given_up="$$(echo "$$rendered" | grep -A1 'resources: \["rolebindings"\]' | grep resourceNames | tr -d '[]",' | sed 's/.*resourceNames://')"; \
+	given_up="$$(echo "$$rendered" | grep -A1 'resources: \["rolebindings"\]' | grep resourceNames | tr -d '[]",' | sed 's/.*resourceNames://' | grep -v -- '-grant$$')"; \
 	[ "$$(echo $$given_up | wc -w | tr -d ' ')" -ge 3 ] \
 		|| { echo "chart-check FAILED: found fewer bindings given up than the three Jobs that give theirs up, so the check below would prove little" >&2; exit 1; }; \
 	for binding in $$given_up; do \
@@ -3745,6 +3781,37 @@ chart-check:
 	@$(HELM_TEMPLATE) check deploy/chart --set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check 2>/dev/null \
 		| awk '/^---/{d=0;c=0;next} /^kind: Deployment$$/{d=1} d&&$$0=="  name: check-meridian-runtime-bor"{c=1} c&&/^      maxSurge: 0$$/{f=1} END{exit !f}' \
 		|| { echo "chart-check FAILED: the book's Deployment surges, so two of it would write one partition's journal" >&2; exit 1; }
+	@# A seat holder with no Lease never surges (tools/chart_no_surge.py). A
+	@# writer holding no Lease takes its seat at every start, and one that sees
+	@# a later take exits: where its Deployment surged, an upgrade's new pod
+	@# took the seat, the old pod restarted and took it back, and the new pod
+	@# restarted in turn (CI run 51298530781: the instrument and street stores,
+	@# once each). So each of the five seat holders' writers,
+	@# each writer group's copy too, told no Lease is Recreate or maxSurge 0:
+	@# on both sets of values this target starts from, in each profile, with
+	@# each value that shapes a member's Deployment (a standby, writer groups,
+	@# readers, the key's source) and on the restricted check's renders. Red
+	@# with a surge planted in the defaults' render.
+	@$(PY) tools/chart_no_surge.py --self-test >/dev/null || { $(PY) tools/chart_no_surge.py --self-test; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	secret="--set key.existingSecret=k --set key.generate=false"; \
+	render() { made="$$($(HELM_TEMPLATE) check deploy/chart "$$@" 2>&1)" \
+		|| { echo "chart-check FAILED: the no-surge check's render ($$*) did not render: $$made" >&2; return 1; }; \
+		printf '%s\n---\n# chart-check: a render ends\n' "$$made"; }; \
+	plain="$$(render $$base)" || exit 1; \
+	all="$$(echo "$$plain" && render $(CHART_VALUES) && render $$base $$secret --set resilience.profile=ha \
+			--set lake.readers=1 --set bor.readers=1 --set instrument.readers=1 --set bor.writerGroups=2 --set lake.writerGroups=2 \
+		&& render $$base --set bor.writerGroups=2 --set lake.writerGroups=2 --set lake.readers=1 --set bor.readers=1 --set instrument.readers=1 \
+		&& render $$base $$secret --set street.standby=1 --set conductor.standby=1 \
+		&& render $$base $$secret --set bor.standby=1 --set lake.standby=1 --set instrument.standby=1 \
+		&& render $$base --set sidecars[0].instanceId=edge-1 --set sidecars[0].roles={custody} --set sidecars[0].plugin.image=x/edge:1 \
+		&& render $$base --set sidecars[0].instanceId=feed-1 --set sidecars[0].roles={data} --set sidecars[0].plugin.image=example/plugin:1 \
+			--set sidecars[0].shards=2 --set sidecars[0].standby=true --set pluginStorage.enabled=false \
+		&& render $$base --set backup.recipient=age1check --set backup.path=/b --set backup.walArchive.enabled=true \
+		&& render $$base --set backup.recipient=age1check --set backup.existingClaim=c --set backup.walArchive.enabled=true)" || exit 1; \
+	echo "$$all" | $(PY) tools/chart_no_surge.py --group-copy || { echo "chart-check FAILED: a seat holder with no Lease surges" >&2; exit 1; }; \
+	echo "$$plain" | sed 's/^      maxSurge: 0$$/      maxSurge: 1/' | $(PY) tools/chart_no_surge.py 2>/dev/null \
+		&& { echo "chart-check FAILED: the no-surge check passed the defaults' render with a surge planted, so it proves nothing" >&2; exit 1; }; true
 	@# The Ingress (spec/live-plugin-development, ruling 1): none unless asked
 	@# for; asked for, two names to the dashboard's one port, the plugins' a
 	@# wildcard below the host; TLS for both; the address offered to the
@@ -3963,6 +4030,23 @@ chart-check:
 		echo "$$plain" | sed "$$plant" | $(PY) tools/check_kubernetes_rights.py default 2>/dev/null \
 			&& { echo "chart-check FAILED: T-K passed the defaults' render with a verb planted ($$plant), so it proves nothing" >&2; exit 1; }; \
 	done; true
+	@# A start-up Job's rights are there whenever its Job is
+	@# (tools/chart_job_grants.py): made at an install, an upgrade and a
+	@# rollback, after the preflight, carrying the release's revision, under a
+	@# name chart 0.1.988's Jobs do not delete (CI run 51541545223). At the
+	@# defaults and in the ha profile; red with the rollback's hook taken out of
+	@# the defaults' render.
+	@$(PY) tools/chart_job_grants.py --self-test >/dev/null || { $(PY) tools/chart_job_grants.py --self-test; exit 1; }
+	@base="--set deployment.id=DEP-check --set deployment.enrolmentCode=ENR-check"; \
+	render() { made="$$($(HELM_TEMPLATE) check deploy/chart "$$@" 2>&1)" \
+		|| { echo "chart-check FAILED: the grants check's render ($$*) did not render: $$made" >&2; return 1; }; \
+		printf '%s\n---\n# chart-check: a render ends\n' "$$made"; }; \
+	plain="$$(render $$base)" || exit 1; \
+	ha="$$(render $$base --set resilience.profile=ha --set key.existingSecret=k --set key.generate=false)" || exit 1; \
+	printf '%s\n%s\n' "$$plain" "$$ha" | $(PY) tools/chart_job_grants.py \
+		|| { echo "chart-check FAILED: a start-up Job can run without its rights" >&2; exit 1; }; \
+	echo "$$plain" | sed 's/,pre-rollback$$//' | $(PY) tools/chart_job_grants.py 2>/dev/null \
+		&& { echo "chart-check FAILED: the grants check passed the defaults' render with no rollback hook, so it proves nothing" >&2; exit 1; }; true
 	@# The generation floor (the restore orchestrator 5.2; M2 6.4): the chart
 	@# makes the ConfigMap, kept, and renders no `data`, so an upgrade's
 	@# merge -- or Argo CD's -- leaves a floor already written as it stands

@@ -22,7 +22,9 @@
 //! identity answered there raises nothing. A floor that does not read as
 //! one is never taken as 0.
 
-use meridian_changes::generation::{Raise, Session, CONTROL_FIRST_IDENTITY, CONTROL_TIMELINE};
+use meridian_changes::generation::{
+    Raise, Session, Unread, CONTROL_FIRST_IDENTITY, CONTROL_TIMELINE,
+};
 use meridian_changes::token::next_generation;
 
 use crate::lease::{KubeLeases, Wrote};
@@ -80,7 +82,9 @@ pub trait Floors: Send + Sync {
 /// The control database's record, as a raise needs it.
 pub trait ControlRecord: Send {
     /// The record's generation now.
-    fn generation(&mut self) -> impl std::future::Future<Output = Result<u32, String>> + Send;
+    /// A login that may not read it is told by its type
+    /// ([`Unread::NoRight`]), here and in [`Self::names`].
+    fn generation(&mut self) -> impl std::future::Future<Output = Result<u32, Unread>> + Send;
     /// Call the one raise function, under `cause` (`control-timeline` or
     /// `control-first-identity`), floor g', from the generation this raise
     /// read (`expected`).
@@ -98,7 +102,7 @@ pub trait ControlRecord: Send {
     /// Whether the record names the identity this raise answers as the one
     /// its newest 6.4 raise answered, compared by the server (DL
     /// 2026-12-21, condition 2).
-    fn names(&mut self) -> impl std::future::Future<Output = Result<bool, String>> + Send;
+    fn names(&mut self) -> impl std::future::Future<Output = Result<bool, Unread>> + Send;
 }
 
 /// The record through a blocking client, each call on a session of its own
@@ -175,8 +179,8 @@ impl Reconnecting {
     /// there and the call says so.
     async fn off_runtime<T: Send + 'static>(
         &self,
-        op: impl FnOnce(&mut postgres::Client) -> Result<T, String> + Send + 'static,
-    ) -> Result<T, String> {
+        op: impl FnOnce(&mut postgres::Client) -> Result<T, Unread> + Send + 'static,
+    ) -> Result<T, Unread> {
         let (config, tls) = (self.config.clone(), self.tls.clone());
         let answering = self.answering.clone();
         tokio::task::spawn_blocking(move || {
@@ -184,10 +188,10 @@ impl Reconnecting {
             if let Some((identity, read)) = &answering {
                 let on = read(&mut client)?;
                 if on != *identity {
-                    return Err(format!(
+                    return Err(Unread::Failed(format!(
                         "the raise answers the control database's identity {identity}, and a \
                          session of its own reached {on:?}: nothing is read or raised there"
-                    ));
+                    )));
                 }
             }
             op(&mut client)
@@ -201,21 +205,46 @@ impl Reconnecting {
 pub(crate) fn opened(
     config: &postgres::Config,
     tls: meridian_changes::tls::DatabaseTls,
-) -> Result<postgres::Client, String> {
-    let mut client = config
-        .connect(tls)
-        .map_err(|failed| format!("the connect to the record: {failed}"))?;
+) -> Result<postgres::Client, Unread> {
+    session("the record", config, tls)
+}
+
+/// A session on `on`, its statements bounded. One not made says the
+/// server's own words and its SQLSTATE where it answered
+/// ([`meridian_changes::serving::described`]): the client's word for every
+/// refusal is "db error", and a server shutting down, one still starting
+/// and a login refused are told apart only underneath it. One refused for
+/// a right its login lacks (SQLSTATE 42501: no CONNECT on the database) is
+/// told by its type ([`Unread::NoRight`]).
+pub(crate) fn session(
+    on: &str,
+    config: &postgres::Config,
+    tls: meridian_changes::tls::DatabaseTls,
+) -> Result<postgres::Client, Unread> {
+    let mut client = config.connect(tls).map_err(|failed| {
+        let words = format!(
+            "the connect to {on}: {}",
+            meridian_changes::serving::described(&failed)
+        );
+        Unread::of(&failed, words)
+    })?;
     client
         .batch_execute(&format!(
             "SET statement_timeout = {}",
             meridian_changes::serving::STATEMENT_TIMEOUT.as_millis()
         ))
-        .map_err(|failed| format!("the session's SET statement_timeout: {failed}"))?;
+        .map_err(|failed| {
+            let words = format!(
+                "the session's SET statement_timeout: {}",
+                meridian_changes::serving::described(&failed)
+            );
+            Unread::of(&failed, words)
+        })?;
     Ok(client)
 }
 
 impl ControlRecord for Reconnecting {
-    async fn generation(&mut self) -> Result<u32, String> {
+    async fn generation(&mut self) -> Result<u32, Unread> {
         self.off_runtime(meridian_changes::generation::generation)
             .await
     }
@@ -233,8 +262,13 @@ impl ControlRecord for Reconnecting {
             })
             .await;
         // Not connected, or the call did not finish: not known, and read
-        // back like any other, on a session of its own.
-        raised.unwrap_or_else(Raise::NotKnown)
+        // back like any other, on a session of its own. Not connected for
+        // a right its login lacks: nothing sent, and told by its type.
+        match raised {
+            Ok(raised) => raised,
+            Err(Unread::NoRight(words)) => Raise::NoRight(words),
+            Err(Unread::Failed(words)) => Raise::NotKnown(words),
+        }
     }
 
     async fn landed(&mut self, generation: u32) -> Result<bool, String> {
@@ -244,11 +278,13 @@ impl ControlRecord for Reconnecting {
         };
         self.off_runtime(move |client| {
             meridian_changes::generation::landed(client, generation, lost.as_ref())
+                .map_err(Unread::Failed)
         })
         .await
+        .map_err(String::from)
     }
 
-    async fn names(&mut self) -> Result<bool, String> {
+    async fn names(&mut self) -> Result<bool, Unread> {
         self.off_runtime(meridian_changes::generation::identity_answered)
             .await
     }
@@ -277,7 +313,9 @@ pub enum Raised {
 /// timeline alone would not do: a database replaced under a new system
 /// identifier numbers its timelines from 1 again (review-b1-pr2-4a F2).
 /// An `Err` holds nothing and says why it waits: the API server
-/// ([`WAITING`]), the record, or a raise not settled.
+/// ([`WAITING`]), the record, or a raise not settled -- or, told by its
+/// type ([`Unread::NoRight`], SQLSTATE 42501, never the words), that this
+/// member's login lacks a right the look needs, which no wait settles.
 ///
 /// The record names the identity it answered too, written by the server in
 /// the raise's transaction (DL 2026-12-21): the floor's entry alone answers
@@ -297,9 +335,9 @@ pub async fn raise_for_new_timeline(
     identity: &str,
     by: &str,
     at: &str,
-) -> Result<Raised, String> {
+) -> Result<Raised, Unread> {
     if identity.is_empty() {
-        return Err(IN_RECOVERY.to_string());
+        return Err(IN_RECOVERY.to_string().into());
     }
     for _ in 0..RACES_AT_MOST {
         let Some(mut floor) = floors
@@ -309,7 +347,8 @@ pub async fn raise_for_new_timeline(
         else {
             return Err(format!(
                 "{WAITING}: the generation floor is not there (the chart makes it)"
-            ));
+            )
+            .into());
         };
         let row = record.generation().await?;
         // Answered only where the floor lists the identity and the record
@@ -359,20 +398,23 @@ pub async fn raise_for_new_timeline(
         return match record.raise(cause, row, raised).await {
             Raise::Won(written) => Ok(Raised::Won(written)),
             Raise::Refused(words) => Ok(Raised::Refused(words)),
+            Raise::NoRight(words) => Err(Unread::NoRight(words)),
             Raise::NotKnown(why) => match record.landed(raised).await {
                 Ok(true) => Ok(Raised::Won(raised)),
                 // The floor is ahead of the row: harmless, generations may
                 // skip (M2 2.3).
-                Ok(false) => Err(format!("the raise to generation {raised} did not land: {why}")),
+                Ok(false) => Err(format!("the raise to generation {raised} did not land: {why}").into()),
                 Err(failed) => Err(format!(
                     "the raise to generation {raised} is not known ({why}) and was not read back: {failed}"
-                )),
+                )
+                .into()),
             },
         };
     }
-    Err(format!(
-        "the generation floor was written by another raise {RACES_AT_MOST} times running"
-    ))
+    Err(
+        format!("the generation floor was written by another raise {RACES_AT_MOST} times running")
+            .into(),
+    )
 }
 
 /// The generation of a raise the floor lists for `identity` that the record
@@ -561,10 +603,21 @@ pub struct Look {
 
 /// A raise for an identity, its own sessions' identities read by the
 /// second; blocking.
-type RaiseFor = dyn Fn(&str, &std::sync::Arc<IdentityOf>) -> Result<Raised, String> + Send + Sync;
+type RaiseFor = dyn Fn(&str, &std::sync::Arc<IdentityOf>) -> Result<Raised, Unread> + Send + Sync;
 
 /// How a session's control-database identity is read.
-type IdentityOf = dyn Fn(&mut postgres::Client) -> Result<String, String> + Send + Sync;
+type IdentityOf = dyn Fn(&mut postgres::Client) -> Result<String, Unread> + Send + Sync;
+
+/// A session's own identity, as the server says it.
+fn own_identity(client: &mut postgres::Client) -> Result<String, Unread> {
+    meridian_changes::timeline::database_identity(client).map_err(|failed| {
+        let words = format!(
+            "the control database's identity was not read: {}",
+            meridian_changes::serving::described(&failed)
+        );
+        Unread::of(&failed, words)
+    })
+}
 
 impl std::fmt::Debug for Look {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -584,15 +637,7 @@ impl Look {
         let tls = meridian_changes::tls::database_tls()
             .map_err(|failed| format!("the record's database TLS: {failed}"))?;
         let floors = std::sync::Arc::new(floors);
-        let own: std::sync::Arc<IdentityOf> =
-            std::sync::Arc::new(|client: &mut postgres::Client| {
-                meridian_changes::timeline::database_identity(client).map_err(|failed| {
-                    format!(
-                        "the control database's identity was not read: {}",
-                        meridian_changes::serving::described(&failed)
-                    )
-                })
-            });
+        let own: std::sync::Arc<IdentityOf> = std::sync::Arc::new(own_identity);
         Ok(Self {
             raise: Some(Box::new(
                 move |identity: &str, read: &std::sync::Arc<IdentityOf>| {
@@ -616,15 +661,7 @@ impl Look {
     /// floor and holds no API client, and passes a session only where the
     /// record names its identity as answered (DL 2026-12-21, condition 4).
     pub fn waiting() -> Self {
-        let own: std::sync::Arc<IdentityOf> =
-            std::sync::Arc::new(|client: &mut postgres::Client| {
-                meridian_changes::timeline::database_identity(client).map_err(|failed| {
-                    format!(
-                        "the control database's identity was not read: {}",
-                        meridian_changes::serving::described(&failed)
-                    )
-                })
-            });
+        let own: std::sync::Arc<IdentityOf> = std::sync::Arc::new(own_identity);
         Self {
             raise: None,
             identity: std::sync::Arc::clone(&own),
@@ -646,7 +683,9 @@ impl Look {
     where
         I: Fn(&mut postgres::Client) -> Result<String, String> + Send + Sync + 'static,
     {
-        self.identity = std::sync::Arc::new(identity);
+        self.identity = std::sync::Arc::new(move |client: &mut postgres::Client| {
+            identity(client).map_err(Unread::Failed)
+        });
         self.raised_on = std::sync::Arc::clone(&self.identity);
         self
     }
@@ -659,7 +698,9 @@ impl Look {
     where
         I: Fn(&mut postgres::Client) -> Result<String, String> + Send + Sync + 'static,
     {
-        self.identity = std::sync::Arc::new(identity);
+        self.identity = std::sync::Arc::new(move |client: &mut postgres::Client| {
+            identity(client).map_err(Unread::Failed)
+        });
         self
     }
 
@@ -671,10 +712,15 @@ impl Look {
         R: Fn(&str) -> Result<Raised, String> + Send + Sync + 'static,
         I: Fn(&mut postgres::Client) -> Result<String, String> + Send + Sync + 'static,
     {
-        let identity: std::sync::Arc<IdentityOf> = std::sync::Arc::new(identity);
+        let identity: std::sync::Arc<IdentityOf> =
+            std::sync::Arc::new(move |client: &mut postgres::Client| {
+                identity(client).map_err(Unread::Failed)
+            });
         Self {
             raise: Some(Box::new(
-                move |identity: &str, _: &std::sync::Arc<IdentityOf>| raise(identity),
+                move |identity: &str, _: &std::sync::Arc<IdentityOf>| {
+                    raise(identity).map_err(Unread::Failed)
+                },
             )),
             identity: std::sync::Arc::clone(&identity),
             raised_on: identity,
@@ -683,9 +729,12 @@ impl Look {
     }
 
     /// Look at `client`'s control database before it is used: `Ok` only
-    /// where its identity was answered, by this member or another.
-    /// Blocking.
-    pub fn on(&self, client: &mut postgres::Client) -> Result<(), String> {
+    /// where its identity was answered, by this member or another. A
+    /// look refused for a right the session's login lacks (SQLSTATE
+    /// 42501) says so by its type ([`Unread::NoRight`]): the serving role
+    /// standing in for a login not made is refused the waiter's read
+    /// before any take is sent. Blocking.
+    pub fn on(&self, client: &mut postgres::Client) -> Result<(), Unread> {
         let identity = (self.identity)(client)?;
         if self.raise.is_none() {
             return waited(client, &identity);
@@ -695,14 +744,14 @@ impl Look {
 
     /// Answer `identity`: passed where this member found it answered, else
     /// raised for. Blocking.
-    pub fn answer(&self, identity: &str) -> Result<(), String> {
+    pub fn answer(&self, identity: &str) -> Result<(), Unread> {
         if identity.is_empty() {
-            return Err(IN_RECOVERY.to_string());
+            return Err(IN_RECOVERY.to_string().into());
         }
         let Some(raise) = &self.raise else {
-            return Err(format!(
-                "the control database is {identity}, and {WAITS_FOR_THE_RAISE}"
-            ));
+            return Err(
+                format!("the control database is {identity}, and {WAITS_FOR_THE_RAISE}").into(),
+            );
         };
         let mut answered = self
             .answered
@@ -732,28 +781,27 @@ impl Look {
             "the control database's identity {identity} is not answered: its generation raise was \
              refused twice ({}); no seat is taken on it",
             refused.unwrap_or_default()
-        ))
+        )
+        .into())
     }
 }
 
 /// A waiter's look at `client` on `identity`: passed where the record names
 /// it as answered, compared by the server; otherwise who raises, by name.
-fn waited(client: &mut postgres::Client, identity: &str) -> Result<(), String> {
+fn waited(client: &mut postgres::Client, identity: &str) -> Result<(), Unread> {
     if identity.is_empty() {
-        return Err(IN_RECOVERY.to_string());
+        return Err(IN_RECOVERY.to_string().into());
     }
     if meridian_changes::generation::identity_answered(client)? {
         return Ok(());
     }
-    Err(format!(
-        "the control database is {identity}, and {WAITS_FOR_THE_RAISE}"
-    ))
+    Err(format!("the control database is {identity}, and {WAITS_FOR_THE_RAISE}").into())
 }
 
 /// `future` to its end from a blocking caller: on the runtime the caller is
 /// within (a member's take is made off its threads, `block_in_place` or a
 /// blocking task), else on one of its own.
-fn blocking<T>(future: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+fn blocking<T>(future: impl std::future::Future<Output = Result<T, Unread>>) -> Result<T, Unread> {
     match tokio::runtime::Handle::try_current() {
         Ok(runtime) => runtime.block_on(future),
         Err(_) => tokio::runtime::Builder::new_current_thread()

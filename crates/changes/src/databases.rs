@@ -20,13 +20,14 @@ use std::collections::BTreeMap;
 
 use crate::groups::Groups;
 
-/// The words a takeover is refused with where one of its databases did not
-/// answer its raise (M2 4.1 step 2, E3, 6.2; T11): `store`'s database
-/// `database`, named, and why. Its items are not served by this member.
+/// The words a takeover is refused with where one of its databases was not
+/// raised (M2 4.1 step 2, E3, 6.2; T11): `store`'s database `database`,
+/// named, and why, never said to be silent -- it may have answered with a
+/// refusal. Its items are not served by this member.
 pub fn not_raised(store: &str, database: u32, why: &str) -> String {
     format!(
-        "{store} database {database} did not answer the takeover's raise, and nothing of \
-         it is served until it does: {why}"
+        "{store} database {database} was not raised by the takeover, and nothing of it is \
+         served until it is: {why}"
     )
 }
 

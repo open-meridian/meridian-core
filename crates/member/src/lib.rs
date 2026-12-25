@@ -22,6 +22,7 @@ pub mod record;
 pub mod resilience;
 pub mod scrub;
 pub mod shards;
+pub mod waited;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -210,6 +211,11 @@ pub const WAIT_AGAIN_AFTER: Duration = Duration::from_secs(2);
 /// enough that somebody reading the log during an upgrade sees it, rarely
 /// enough that a minute's migration is not a page of the same line.
 pub const WAIT_SAY_EVERY: Duration = Duration::from_secs(20);
+
+/// The pause between two tries of a wait in place ([`waited`]).
+pub(crate) async fn again_after() {
+    tokio::time::sleep(WAIT_AGAIN_AFTER).await;
+}
 
 /// Why something a component needs is not there to be used.
 #[derive(Debug)]
@@ -491,13 +497,40 @@ fn a_primary(in_recovery: bool) -> Result<(), Wait> {
 /// [`database_answers`], and on the database the chart brings, the server
 /// this release starts ([`as_released`]): one connection, made and closed.
 fn database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<(), Wait> {
+    as_released_or(url, brought, Wait::NotYet)
+}
+
+/// [`database_as_released`] for a migrate's seed, which is made last: the
+/// logins its URLs name were made before this release's schema was, so one
+/// the server refuses, for its name or its password (SQLSTATE 28000,
+/// 28P01), is the server's answer, said at once. Waited for, a wrong
+/// password spent what was left of the migration's bound first. Said with
+/// `named`, the database that refused: a seed's wait covers its store's
+/// and the record's, and one role may serve both.
+fn seeds_database_as_released(
+    named: &str,
+    url: &str,
+    brought: Option<&(String, u32)>,
+) -> Result<(), Wait> {
+    as_released_or(url, brought, |refused| {
+        Wait::Refused(format!("{named} refused the login: {refused}"))
+    })
+}
+
+/// [`database_as_released`], a login the server refused answered as
+/// `login_refused` says.
+fn as_released_or(
+    url: &str,
+    brought: Option<&(String, u32)>,
+    login_refused: impl FnOnce(String) -> Wait,
+) -> Result<(), Wait> {
     let attempt = attempt_at(url)?;
     let hosts = attempt.hosts();
     // Asked inside the attempt's bound, with the connection: a server that
     // connects and then answers nothing is given up on as one that never
     // connected is.
     let (in_recovery, allows) = attempt
-        .asked(async |client| {
+        .asked_or_refused(async |client| {
             let in_recovery: bool = client
                 .query_one("select pg_is_in_recovery()", &[])
                 .await
@@ -513,7 +546,10 @@ fn database_as_released(url: &str, brought: Option<&(String, u32)>) -> Result<()
                 .get(0);
             Ok((in_recovery, Some(allows)))
         })
-        .map_err(Wait::NotYet)?;
+        .map_err(|failed| match failed.login_refused {
+            Some(code) => login_refused(format!("{} [sqlstate {code}]", failed.said)),
+            None => Wait::NotYet(failed.said),
+        })?;
     a_primary(in_recovery)?;
     match allows {
         None => Ok(()),
@@ -651,20 +687,36 @@ fn grant_once_connected(
     since: std::time::Instant,
     at_most: Duration,
     every: Duration,
-    mut answers: impl FnMut() -> Result<(), Wait>,
-    mut grant: impl FnMut() -> Result<(), String>,
+    answers: impl FnMut() -> Result<(), Wait>,
+    grant: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
+    again_once_connected(what, "the grant", since, at_most, every, answers, grant)
+}
+
+/// `step`, `doing` in words, once `answers` says its database answers; cut
+/// off or its own connection not made ([`cut_off`], [`not_connected`]),
+/// waited for and made again, within what is left of `at_most` since
+/// `since`. Anything else it fails of fails at once.
+fn again_once_connected<T>(
+    what: &str,
+    doing: &str,
+    since: std::time::Instant,
+    at_most: Duration,
+    every: Duration,
+    mut answers: impl FnMut() -> Result<(), Wait>,
+    mut step: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
     loop {
         let left = at_most.saturating_sub(since.elapsed());
         wait_within(what, Some(left), every, &mut answers)?;
-        match grant() {
-            Ok(()) => return Ok(()),
+        match step() {
+            Ok(done) => return Ok(done),
             Err(failed)
                 if (cut_off(&failed) || not_connected(&failed)) && since.elapsed() < at_most =>
             {
                 tracing::warn!(
                     %failed,
-                    "{what}: the grant was cut off by its database restarting; made again once \
+                    "{what}: {doing} was cut off by its database restarting; made again once \
                      it answers"
                 );
                 std::thread::sleep(every);
@@ -672,6 +724,65 @@ fn grant_once_connected(
             Err(failed) => return Err(failed),
         }
     }
+}
+
+/// What a store's migrate container does last -- its seats, items and
+/// accounts seeded in the ownership record, its heads read for the seed and
+/// stamped after it ([`record`]) -- under the wait the migration and its
+/// grant have ([`grant_once_it_answers`]): each database at `urls`, named, waited
+/// for until it answers as a primary, and a seed cut off by its database
+/// restarting or handing its primary on, or whose own connection was not
+/// made while it does, made again once they answer, within what is left of
+/// the migration's own [`MIGRATION_WAITS_AT_MOST`]: one bound for the
+/// container. The seed takes the greatest again on every run and keeps
+/// what the record holds, so one made twice leaves what one made once
+/// does. Anything else it fails of -- a seed the record refuses, a login
+/// holding no seat -- fails at once, and so does its wait on a login the
+/// server refuses ([`seeds_database_as_released`]).
+///
+/// PR CI 51298530781's ha upgrade run: the second upgrade's roll stopped the
+/// database's primary as the conductor's container opened its seed's
+/// session, under a second after its grant. That connect had one attempt
+/// ("the connect to the record: db error"), and the Job, with no retries,
+/// failed a release whose members then waited on it.
+pub fn seed_once_it_answers<T>(
+    what: &str,
+    urls: &[(&str, &str)],
+    seed: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let brought = brought_database();
+    seed_once_connected(
+        what,
+        urls,
+        brought.as_ref(),
+        migration_began(),
+        MIGRATION_WAITS_AT_MOST,
+        WAIT_AGAIN_AFTER,
+        seed,
+    )
+}
+
+fn seed_once_connected<T>(
+    what: &str,
+    urls: &[(&str, &str)],
+    brought: Option<&(String, u32)>,
+    since: std::time::Instant,
+    at_most: Duration,
+    every: Duration,
+    seed: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    again_once_connected(
+        what,
+        "the ownership record's seed",
+        since,
+        at_most,
+        every,
+        || {
+            urls.iter()
+                .try_for_each(|(named, url)| seeds_database_as_released(named, url, brought))
+        },
+        seed,
+    )
 }
 
 /// Whether a grant's failure is its own connection not made -- refused,
@@ -682,10 +793,13 @@ fn grant_once_connected(
 /// logins. A login the server refused is its answer, a `db error`, and is
 /// not one of these.
 fn not_connected(failed: &str) -> bool {
-    const SAID: [&str; 3] = [
+    const SAID: [&str; 4] = [
         "error connecting to server",
         "no connection within",
         "not yet accepting connections",
+        // A store's pool that opened no connection within its own bound,
+        // whatever each attempt met: a seed's read of its store.
+        "timed out waiting for connection",
     ];
     SAID.iter().any(|said| failed.contains(said)) || handshake_cut(failed)
 }
@@ -1040,8 +1154,8 @@ impl Drop for Ready {
 }
 
 /// Say whether this member serves, by its readiness file, from anywhere in
-/// the process: a standby is ready while its lag is under its bound, and a
-/// member stepping down is not (step 3b). Nothing where the variable is
+/// the process: a standby is ready while it could take its Lease, a reader
+/// while its lag is under its bound, and a member stepping down is not. Nothing where the variable is
 /// unset. Beside it, `member.json` says the member's mode, lag and
 /// partitions, which `meridian status` reads in the pod (the probe shape).
 pub fn mark_ready(serving: bool) {
@@ -1132,15 +1246,7 @@ pub fn install_budget(component: &str, held: u64) -> Result<(), String> {
 async fn bus_from_env_budgeted(instance_id: &str, write_ahead: bool) -> Result<Arc<Bus>, String> {
     let backend: Arc<dyn Backend> = match var("MERIDIAN_BROKER_URL") {
         Some(url) => {
-            let mut waiting = Waiting::new("the broker");
-            let broker = loop {
-                match NatsBackend::connect(&url).await {
-                    Ok(broker) => break broker,
-                    Err(failed) => waiting.not_yet(&format!("it could not be reached: {failed}")),
-                }
-                tokio::time::sleep(WAIT_AGAIN_AFTER).await;
-            };
-            waiting.over();
+            let broker = waited::reached("the broker", || NatsBackend::connect(&url)).await;
             tracing::info!("connected to the broker");
             Arc::new(broker)
         }
@@ -1160,15 +1266,10 @@ async fn bus_from_env_budgeted(instance_id: &str, write_ahead: bool) -> Result<A
     let Some(url) = var("MERIDIAN_BROKER_URL").filter(|_| write_ahead) else {
         return Ok(Arc::new(bus));
     };
-    let mut waiting = Waiting::new("the lake's write-ahead stream");
-    let stream = loop {
-        match meridian_bus::write_ahead::WriteAhead::connect(&url, Arc::clone(&backend)).await {
-            Ok(stream) => break stream,
-            Err(failed) => waiting.not_yet(&format!("it could not be reached: {failed}")),
-        }
-        tokio::time::sleep(WAIT_AGAIN_AFTER).await;
-    };
-    waiting.over();
+    let stream = waited::reached("the lake's write-ahead stream", || {
+        meridian_bus::write_ahead::WriteAhead::connect(&url, Arc::clone(&backend))
+    })
+    .await;
     tracing::info!("the plugin's lake writes go by the lake's write-ahead stream");
     Ok(Arc::new(
         bus.with_backend(meridian_bus::write_ahead::BACKEND, Arc::new(stream))
@@ -1398,8 +1499,19 @@ pub fn serve_component_health(
 /// process wires up, so everything in it reads one clock. A component never
 /// constructs one: `make check-one-clock` refuses that outside this crate.
 pub fn clock() -> Arc<dyn Clock> {
+    #[cfg(test)]
+    if let Some(stepped) = STEPPED.with(|stepped| stepped.borrow().clone()) {
+        return stepped;
+    }
     static CLOCK: OnceLock<Arc<dyn Clock>> = OnceLock::new();
     Arc::clone(CLOCK.get_or_init(|| Arc::new(SystemClock)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own deployment clock for its thread, to step it.
+    pub(crate) static STEPPED: std::cell::RefCell<Option<Arc<dyn Clock>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The time now, by [`clock`].
@@ -1970,7 +2082,10 @@ mod tests {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
-    use super::{grant_once_connected, migrate_once_connected, provision_once_connected, Wait};
+    use super::{
+        again_once_connected, grant_once_connected, migrate_once_connected,
+        provision_once_connected, Wait,
+    };
 
     const EVERY: Duration = Duration::from_millis(1);
     const AT_MOST: Duration = Duration::from_secs(5);
@@ -2312,6 +2427,187 @@ mod tests {
             (asked.get(), granted.get()),
             (2, 2),
             "not asked again and granted again once the database answered"
+        );
+    }
+
+    /// PR CI 51298530781, the ha upgrade's second migration: the step after
+    /// the grant, the ownership record's seed, whose session's connect met
+    /// the primary stopping under the roll, is made again once the database
+    /// answers, and answers what the seed made again answered.
+    #[test]
+    fn a_seed_whose_connect_met_its_database_shutting_down_is_made_again_once_it_answers() {
+        for cut in [
+            "the connect to the record: db error: FATAL: the database system is shutting down \
+             [sqlstate 57P03]",
+            "the connect to the store's database: db error: FATAL: the database system is \
+             starting up [sqlstate 57P03]",
+            "the connect to the record: error connecting to server: Connection refused (os \
+             error 111)",
+            "the seed of conductor's writer group 0 (SELECT ownership_seed_seat): db error: \
+             FATAL: terminating connection due to administrator command",
+            "the seed of bor's writer group 1 (SELECT ownership_seed_seat): db error: ERROR: \
+             cannot execute INSERT in a read-only transaction",
+            "the book is unavailable: timed out waiting for connection: db error",
+        ] {
+            let (asked, seeded) = (Cell::new(0), Cell::new(0));
+            let done = again_once_connected(
+                "the ownership record's database",
+                "the ownership record's seed",
+                Instant::now(),
+                AT_MOST,
+                EVERY,
+                || {
+                    asked.set(asked.get() + 1);
+                    Ok(())
+                },
+                || {
+                    seeded.set(seeded.get() + 1);
+                    if seeded.get() == 1 {
+                        Err(cut.to_string())
+                    } else {
+                        Ok(7u32)
+                    }
+                },
+            );
+            assert_eq!(done, Ok(7), "a seed cut off failed the migration: {cut}");
+            assert_eq!(
+                (asked.get(), seeded.get()),
+                (2, 2),
+                "not asked again and seeded again once the database answered: {cut}"
+            );
+        }
+    }
+
+    /// And a seed the record refuses, or a login the server refuses, fails
+    /// at once: nothing is seeded again into a record that answered no. So
+    /// does a failure that says only the client's "db error": a session's
+    /// connect says the server's words under it
+    /// (floor::tests::a_session_refused_by_a_database_shutting_down_says_the_servers_words_and_sqlstate).
+    #[test]
+    fn a_seed_the_record_refuses_fails_at_once() {
+        for refused in [
+            "seat seed refused: writer group 3 is past bor's count of 2",
+            "the connect to the record: db error: FATAL: password authentication failed for \
+             user \"meridian_conductor\" [sqlstate 28P01]",
+            "the connect to the record: db error",
+        ] {
+            let seeded = Cell::new(0);
+            let done: Result<u32, String> = again_once_connected(
+                "the ownership record's database",
+                "the ownership record's seed",
+                Instant::now(),
+                AT_MOST,
+                EVERY,
+                || Ok(()),
+                || {
+                    seeded.set(seeded.get() + 1);
+                    Err(refused.into())
+                },
+            );
+            assert_eq!(done, Err(refused.to_string()));
+            assert_eq!(seeded.get(), 1, "it was tried again: {refused}");
+        }
+    }
+
+    /// A read of a store's heads refused on a standby
+    /// (`meridian_changes::timeline::read_on_the_primary`) is made again
+    /// with its seed, as one cut off is: the wait before the next attempt
+    /// is for the primary.
+    #[test]
+    fn a_seeds_read_refused_on_a_standby_is_made_again() {
+        let read = Cell::new(0);
+        let done: Result<u32, String> = again_once_connected(
+            "the databases of bor's seed",
+            "the ownership record's seed",
+            Instant::now(),
+            AT_MOST,
+            EVERY,
+            || Ok(()),
+            || {
+                read.set(read.get() + 1);
+                match read.get() {
+                    1 => Err(format!(
+                        "bor's heads could not be read for the ownership record's seed: {}",
+                        meridian_changes::timeline::READ_ON_A_STANDBY
+                    )),
+                    _ => Ok(7),
+                }
+            },
+        );
+        assert_eq!(done, Ok(7));
+        assert_eq!(read.get(), 2, "the read was not made again");
+    }
+
+    /// A login the server refuses -- its password (28P01) or its name
+    /// (28000) -- is the server's answer to the seed's wait too, and fails
+    /// at once: waited for as a database restarting is, a wrong password on
+    /// the record's URL spent what was left of the migration's bound before
+    /// it was said.
+    #[test]
+    fn a_seeds_wait_fails_at_once_on_a_login_the_server_refuses() {
+        for (code, said) in [
+            (
+                "28P01",
+                "password authentication failed for user \"meridian_app\"",
+            ),
+            ("28000", "role \"meridian_app\" is not permitted to log in"),
+        ] {
+            let port = crate::reach::fakes::refusing(code, said);
+            let url = format!("postgres://meridian_app:wrong@127.0.0.1:{port}/m?sslmode=disable");
+            let began = Instant::now();
+            let done: Result<(), String> = super::seed_once_connected(
+                "the databases of bor's seed",
+                &[("the ownership record's database", url.as_str())],
+                None,
+                began,
+                Duration::from_secs(8),
+                EVERY,
+                || panic!("a seed was made on a login the server refuses"),
+            );
+            let failed = done.expect_err("a login refused was seeded");
+            assert!(
+                failed.contains(said),
+                "it does not say the server's words: {failed}"
+            );
+            assert!(
+                failed.starts_with("the ownership record's database refused the login: ")
+                    && failed.ends_with(&format!("[sqlstate {code}]")),
+                "it does not name the database that refused, and the SQLSTATE: {failed}"
+            );
+            assert!(
+                began.elapsed() < Duration::from_secs(4),
+                "a login refused ({code}) was waited on for {:?}: {failed}",
+                began.elapsed()
+            );
+        }
+    }
+
+    /// And one cut off again and again is given up on within the
+    /// migration's one bound, counted from the container's start.
+    #[test]
+    fn a_seed_cut_off_again_and_again_is_given_up_on_within_the_migrations_bound() {
+        let at_most = Duration::from_millis(300);
+        let since = Instant::now();
+        let done: Result<u32, String> = again_once_connected(
+            "the ownership record's database",
+            "the ownership record's seed",
+            since,
+            at_most,
+            EVERY,
+            || Ok(()),
+            || {
+                Err(
+                    "the connect to the record: db error: FATAL: the database system is \
+                    shutting down [sqlstate 57P03]"
+                        .into(),
+                )
+            },
+        );
+        assert!(done.unwrap_err().contains("shutting down"));
+        assert!(
+            since.elapsed() < at_most + Duration::from_millis(500),
+            "the seed took {:?}, past the bound of {at_most:?}",
+            since.elapsed()
         );
     }
 

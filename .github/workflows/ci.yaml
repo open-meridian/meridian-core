@@ -162,7 +162,9 @@ jobs:
       # said, empty, and the jobs read its pin. The CLI is the release
       # tools/ci-cli.txt pins and the platform the commit tools/ci-platform.txt
       # pins, as the SDK is tools/ci-sdk.txt's, so a commit to either's main
-      # never changes what this run passes or fails.
+      # never changes what this run passes or fails. A stage branch may pin
+      # the upgrade runs' chart, and a wrong pin does fail the run
+      # (tools/ci-upgrade-chart.sh).
       - name: The run's outside inputs
         id: inputs
         working-directory: workspace/meridian-core
@@ -171,6 +173,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           OWNER: ${{ github.repository_owner }}
           SDK_REF: ${{ steps.sdk.outputs.ref }}
+          INTO: ${{ github.base_ref || (github.event_name == 'merge_group' && 'main') || github.ref_name }}
         run: |
           read_sha() { timeout 20 gh api "repos/$OWNER/$1/commits/$2" --jq .sha 2>/dev/null || true; }
           pinned() { sed -e 's/#.*//' -e 's/[[:space:]]//g' "tools/$1" | sed '/^$/d' | head -n 1; }
@@ -179,7 +182,7 @@ jobs:
           platform=$(pinned ci-platform.txt)
           sdk=$(read_sha meridian-python "$SDK_REF")
           published=$(sed -n 's/^E2E_PUBLISHED_CHART ?= *//p' Makefile)
-          chart=$(timeout 40 helm show chart "$published" 2>/dev/null | sed -n 's/^version: *//p' || true)
+          chart=$(timeout 45 tools/ci-upgrade-chart.sh "$INTO" "$published")
           python3 tools/ci_tier.py inputs --cli "$cli" --cli-ref "$cli_ref" --platform "$platform" --sdk "$sdk" \
             --sdk-ref "$SDK_REF" --chart "$chart" | tee -a "$GITHUB_OUTPUT"
 

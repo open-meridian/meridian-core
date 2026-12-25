@@ -908,6 +908,8 @@ services:
       MERIDIAN_FIRST_RUN_LDAP_SECRET: first-run-ldap-bind
       MERIDIAN_FIRST_RUN_ADDRESSES_SECRET: first-run-addresses
       MERIDIAN_FIRST_RUN_BINDING: first-run
+      MERIDIAN_FIRST_RUN_REVISION: "1"
+      MERIDIAN_FIRST_RUN_FORMER_BINDING: first-run-former
       MERIDIAN_FIRST_RUN_RESTART: first-run-conductor,first-run-dashboard
       # Whether there is one to set up. The names above are given whether or
       # not it was rendered, so they say nothing about it.

@@ -927,9 +927,12 @@ impl Store for Spread {
     fn reseat_shards(&self) -> Result<usize> {
         // Every database, each from database 0's rows (review c5a L1,
         // c5a3 H1): a database added later holds them before it serves.
+        // One try's time for them all (`RESEAT_TRY`): its bound is the
+        // same for any count of databases.
+        let by = meridian_clock::steady_moment() + crate::postgres::RESEAT_TRY;
         let mut raised = 0;
         for store in &self.stores {
-            raised += store.reseat_shards()?;
+            raised += store.reseat_shards_by(by)?;
         }
         Ok(raised)
     }
@@ -980,6 +983,7 @@ impl Store for Spread {
             self.own().read_owners()?;
             return Ok(());
         }
+        // INTERIM(v33): with several databases and several writer groups, one that is not its member's home and does not answer stops every member's naming of owners, here and at the pin before it, so nobody takes over and the other databases' items are not served until it answers; the store's Lease passes about every 7 s where the reach fails at once, and each member's log alone says which database; left out, a range furthest on there would be named by an older head; ended by the build that names a silent database's owners from the ownership record, its proposal owed with M2 4.1.1(d)'s (the CTO, 2026-12-24, on the take-over's second review, finding 4)
         // Each range's group as its furthest row names it, a written row
         // before a move's pointer at the same head -- never the last
         // database read (the review's C4).
@@ -1618,7 +1622,18 @@ impl Store for Spread {
     }
 
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
-        self.raise_all(by)
+        // An attempt that does not come through leaves no store of its
+        // member holding a token or an identity (the take-over's rule A,
+        // CTO 2026-12-24): `raise_all` answers an error only after every
+        // database's raise answered, and each that committed adopted. Left
+        // so, that store's next connection on a new timeline re-took the
+        // seat through the record from the next attempt's reach, no Lease
+        // read; or, the seat another's since, was never handed out again.
+        self.raise_all(by).inspect_err(|_| {
+            for store in &self.stores {
+                store.forget_taken();
+            }
+        })
     }
 
     fn head_epoch(&self) -> Result<u64> {

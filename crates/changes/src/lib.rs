@@ -129,6 +129,36 @@ pub fn pool<M: r2d2::ManageConnection>(size: u32) -> r2d2::Builder<M> {
         .min_idle(Some(IDLE_CONNECTIONS.min(size)))
 }
 
+/// Why a pool's last attempt to connect failed, by the database's own
+/// words and SQLSTATE ([`serving::described`]), until one is made: the pool
+/// itself keeps an error's first line, which for every refusal is "db
+/// error", and gives it to one waiter only. The pool's error handler, its
+/// log line kept, and its event handler.
+#[derive(Clone, Debug, Default)]
+pub struct NotConnected(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+impl r2d2::HandleError<postgres::Error> for NotConnected {
+    fn handle_error(&self, failed: postgres::Error) {
+        let why = serving::described(&failed);
+        tracing::error!(target: "r2d2", "{why}");
+        *self.0.lock().expect("not poisoned") = Some(why);
+    }
+}
+
+impl r2d2::HandleEvent for NotConnected {
+    fn handle_acquire(&self, _made: r2d2::event::AcquireEvent) {
+        *self.0.lock().expect("not poisoned") = None;
+    }
+}
+
+impl NotConnected {
+    /// The words, where no connection was made since; none where the last
+    /// attempt made one.
+    pub fn why(&self) -> Option<String> {
+        self.0.lock().expect("not poisoned").clone()
+    }
+}
+
 /// Where a store's members ask a partition's changes after a sequence.
 pub fn read_changes_topic(domain: &str) -> String {
     format!("platform.{domain}.internal.read-changes")
@@ -649,6 +679,26 @@ impl Fence {
     /// and no takeover recorded; this process is not told it was deposed.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    /// Hold no token and no identity from here: the seat's token, each
+    /// item's, where the take placed each and what it left unserved, all
+    /// dropped, as before any take. What each store of a member does where
+    /// its attempt at a seat did not come through though this store's raise
+    /// committed (the take-over's rule A, CTO 2026-12-24): until its next
+    /// raise it follows no timeline and re-takes nothing; its heads stay
+    /// where the raise left them, and the next seat's higher epoch raises
+    /// them again. Not [`Fence::stop`]: a fence told to stop stays so, and
+    /// this one commits again once a take is adopted.
+    pub fn forget_taken(&self) {
+        let mut items = self.items();
+        items.clear();
+        self.unserved().clear();
+        self.placed().clear();
+        *self.held() = token::Token {
+            generation: 0,
+            epoch: 0,
+        };
     }
 
     /// Whether [`Fence::stop`] was called.

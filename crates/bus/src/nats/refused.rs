@@ -23,6 +23,14 @@
 //! that names no subject the way a server says it is held against every
 //! subscription.
 //!
+//! **A refused publish** is counted the same way, on the connection it was
+//! said on ([`Refused::published`]; the review of PR 254's merge, F3): a
+//! member that may not ask a topic at this server is told apart from one
+//! whose writer is slow, by a count it already has and no round trip. A
+//! server says it each time the publish is made, so the count of one
+//! subject rises with every ask refused; our own line is said once a
+//! subject and connection.
+//!
 //! What is left, stated and not closed here:
 //!
 //! - a refusal the library dropped from that queue is not counted (as
@@ -38,6 +46,7 @@
 //!   asks for again on that connection is judged by what is said of it,
 //!   not of the one before (the third review of C1 part 3, F11).
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -58,6 +67,9 @@ pub(super) struct Refused {
 struct Counted {
     connection: u64,
     subjects: Vec<Option<String>>,
+    /// The publishes refused on it: the subject each named, or none, and
+    /// how many times it was said.
+    publishes: HashMap<Option<String>, u64>,
 }
 
 impl Refused {
@@ -81,10 +93,55 @@ impl Refused {
         if counted.connection != now {
             *counted = Counted {
                 connection: now,
-                subjects: Vec::new(),
+                ..Counted::default()
             };
         }
         counted.subjects.push(subject);
+    }
+
+    /// A server refused a publish to `subject`, where it named one: counted
+    /// on the connection now. Whether it is the first of that subject said
+    /// on this connection, which is when our own line says it.
+    // INTERIM(v33): a refusal the client library drops from its queue of 128 events is not counted, so a writer whose `read-changes` refusal was dropped keeps its Lease refused; not reached while a writer serves each topic's `any` form only (about 77 requests at the most); ends before owner forms are served, by asking the broker of that one subscription or reading a full queue as no verdict
+    pub(super) fn published(&self, subject: Option<String>) -> bool {
+        let now = self.connection();
+        let mut counted = self.counted();
+        if counted.connection != now {
+            *counted = Counted {
+                connection: now,
+                ..Counted::default()
+            };
+        }
+        let said = counted.publishes.entry(subject).or_default();
+        *said += 1;
+        *said == 1
+    }
+
+    /// What is counted on the connection now of `subject`: the refusals of
+    /// its subscription, as [`Self::judged`] finds them, and of a publish to
+    /// it -- to the subject itself, or to a request row's as it is asked,
+    /// with the sender and the owner after it (M5 4.1) -- each naming it or
+    /// naming none.
+    pub(super) fn now(&self, subject: &str) -> crate::backend::Refusals {
+        let connection = self.connection();
+        let subscriptions = self.of_on(connection, Some(subject));
+        let counted = self.counted();
+        let publishes = if counted.connection != connection {
+            0
+        } else {
+            counted
+                .publishes
+                .iter()
+                .filter(|(said, _)| said.as_deref().is_none_or(|said| asks(said, subject)))
+                .map(|(_, times)| times)
+                .sum()
+        };
+        crate::backend::Refusals {
+            connection,
+            subscriptions,
+            publishes,
+            lost: false,
+        }
     }
 
     /// The library said the connection was lost, or made: whatever was
@@ -92,7 +149,7 @@ impl Refused {
     pub(super) fn renewed(&self) {
         *self.counted() = Counted {
             connection: self.connection(),
-            subjects: Vec::new(),
+            ..Counted::default()
         };
     }
 
@@ -173,6 +230,16 @@ fn names(said: &str, topic: &str) -> bool {
         .is_some_and(|tail| tail.is_empty() || tail.starts_with(".*."))
 }
 
+/// Whether `said`, the subject a refusal of a publish names, is a publish
+/// to `topic`: its own subject, or a request row's as it is asked, with the
+/// sender and the owner after the topic (M5 4.1;
+/// [`crate::routing::request_subject`]), whoever asked and of whichever
+/// owner.
+fn asks(said: &str, topic: &str) -> bool {
+    said.strip_prefix(topic)
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with('.'))
+}
+
 /// A judgment of what was asked that is not a yes.
 pub(super) enum Judged {
     /// It cannot be told now: asked again, it may be.
@@ -199,6 +266,48 @@ pub(super) fn subject_refused(said: &str) -> Option<String> {
     let at = said.to_lowercase().find("subscription to \"")? + "subscription to \"".len();
     let rest = said.get(at..)?;
     Some(rest[..rest.find('"')?].to_string())
+}
+
+/// Whether the broker's server refused a publish, by what it said: its
+/// `-ERR 'Permissions Violation for Publish to ...'`.
+pub(super) fn refused_a_publish(error: &async_nats::ServerError) -> bool {
+    let said = error.to_string().to_lowercase();
+    said.contains("permissions violation") && said.contains("for publish")
+}
+
+/// The subject a server's refusal of a publish names: its `-ERR
+/// 'Permissions Violation for Publish to "<subject>"'`.
+pub(super) fn publish_refused(said: &str) -> Option<String> {
+    let at = said.to_lowercase().find("publish to \"")? + "publish to \"".len();
+    let rest = said.get(at..)?;
+    Some(rest[..rest.find('"')?].to_string())
+}
+
+impl Refused {
+    /// What the client's events say of `event`, counted: a subscription or
+    /// a publish a server refused, on the connection now; the connection
+    /// lost or made, whatever was counted before it let go.
+    pub(super) fn heard(&self, event: &async_nats::Event) {
+        match event {
+            async_nats::Event::ServerError(error) if refused_a_subscription(error) => {
+                self.said(subject_refused(&error.to_string()));
+                tracing::error!(%error, "the broker refused a subscription");
+            }
+            async_nats::Event::ServerError(error) if refused_a_publish(error) => {
+                let subject = publish_refused(&error.to_string());
+                if self.published(subject.clone()) {
+                    tracing::error!(
+                        subject = subject.as_deref().unwrap_or(""),
+                        connection = self.connection(),
+                        "the broker refused a publish: said once for this subject on this \
+                         connection, and counted each time"
+                    );
+                }
+            }
+            async_nats::Event::Connected | async_nats::Event::Disconnected => self.renewed(),
+            _ => {}
+        }
+    }
 }
 
 impl super::NatsBackend {
@@ -332,5 +441,70 @@ mod tests {
         refused.said(None);
         assert_eq!(refused.on(refused.connection()), 1);
         assert_eq!(refused.on(1), 0, "the connection before is not counted");
+    }
+
+    fn server_said(said: &str) -> async_nats::Event {
+        async_nats::Event::ServerError(async_nats::ServerError::Other(said.to_string()))
+    }
+
+    /// The review of PR 254's merge, F3: a publish the server refused is
+    /// counted on the connection it was said on, of the topic asked, each
+    /// time it is said; a connection made again begins the count again.
+    #[test]
+    fn a_refused_publish_is_counted_on_its_connection_and_a_reconnect_begins_again() {
+        let (refused, statistics) = watched();
+        let topic = "platform.book.internal.read-changes";
+        let said = format!(
+            "Permissions Violation for Publish to \"{}\"",
+            crate::routing::request_subject(topic, "bor", "any").expect("a request subject")
+        );
+        assert_eq!(refused.now(topic).publishes, 0);
+        refused.heard(&server_said(&said));
+        refused.heard(&server_said(&said));
+        let now = refused.now(topic);
+        assert_eq!(
+            (now.connection, now.publishes, now.subscriptions),
+            (1, 2, 0)
+        );
+        assert_eq!(
+            refused
+                .now("platform.book.internal.read-changes-more")
+                .publishes,
+            0,
+            "another topic's is not this one's"
+        );
+        assert_eq!(
+            refused.now("platform.lake.internal.read-changes").publishes,
+            0
+        );
+        // A refused publish is no refused subscription: the member's
+        // subscriptions are judged held as before.
+        assert!(refused.judged(1, None).is_ok());
+        // The connection made again, its events lost or read: none counted.
+        statistics.connects.fetch_add(1, Ordering::Relaxed);
+        let now = refused.now(topic);
+        assert_eq!((now.connection, now.publishes), (2, 0));
+        refused.heard(&server_said(&said));
+        refused.heard(&async_nats::Event::Disconnected);
+        assert_eq!(refused.now(topic).publishes, 0, "lost: let go");
+    }
+
+    /// Our own line is said once a subject and connection, however often
+    /// the server says it: a standby asks every second.
+    #[test]
+    fn a_refused_publish_is_said_once_for_its_subject_on_a_connection() {
+        let (refused, statistics) = watched();
+        let subject = || Some("platform.book.internal.read-changes.bor.any".to_string());
+        assert!(refused.published(subject()), "the first is said");
+        assert!(
+            !refused.published(subject()),
+            "the second is counted, not said"
+        );
+        assert!(refused.published(Some("platform.lake.internal.read-changes.bor.any".into())));
+        statistics.connects.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            refused.published(subject()),
+            "said again on the next connection"
+        );
     }
 }

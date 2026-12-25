@@ -67,8 +67,8 @@ crates/lake/src/write_ahead.rs	33
 crates/launcher-bin/src/launcher.rs	3
 crates/launcher-bin/src/launcher/turns.rs	1
 crates/member/src/lease.rs	2
-crates/member/src/lib.rs	15
-crates/member/src/member.rs	48
+crates/member/src/lib.rs	14
+crates/member/src/member.rs	38
 crates/member/src/probe.rs	4
 crates/member/src/reach.rs	4
 crates/member/src/scrub.rs	1
