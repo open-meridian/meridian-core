@@ -187,7 +187,9 @@ def a_moved_leased_stores_lease_is_nobodys_while_rolled_back(holds, judge=None):
 
     def roll(*held, pods=None):
         seen = {was: {"images": [OURS]}, other: {"images": [OURS]}, old: {"images": [THEIRS]}}
-        return {"first": {"at": 100, "holders": {f"{FULL}-conductor": was, f"{FULL}-bor": "bor-old-x"}},
+        return {"first": {"at": 100, "holders": {f"{FULL}-conductor": was, f"{FULL}-bor": "bor-old-x"},
+                          "rises": {f"{FULL}-conductor": 4}},
+                "last": {"rises": {f"{FULL}-conductor": 4 + len([who for who in held if who])}},  # the Lease's own count
                 "pods": seen if pods is None else pods,
                 "events": [{"at": 105, "what": "holder", "who": f"{FULL}-bor", "held": "bor-old-y"}]
                 + [{"at": 147 + 10 * n, "what": "holder", "who": f"{FULL}-conductor", "held": who}

@@ -638,7 +638,8 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
     change and nothing else, a leased store's writer (`leased`, by
     component) on this checkout's image (`ours`) may step down, and more
     than once: each of its exits is judged by itself. It is by one, ended
-    with STEPPED_DOWN, saying REFUSED_BY_THE_BROKER before it ended; the
+    with STEPPED_DOWN (two between two looks are a fault, its words giving
+    the looks' gap), saying REFUSED_BY_THE_BROKER before it ended; the
     roll saw that pod hold its store's Lease since its exit before; its
     last lines show the broker refusing it on both connections
     (`refused_twice`), or do not reach back that far, which is said; and a
@@ -703,7 +704,8 @@ def restarts_as_ruled(roll, leased, ours, full, across=False, refusing=(), publi
         elif component not in leased or ours not in pod.get("images", []):
             why = "only a leased store's writer on the upgraded release may step down"
         elif event["by"] != 1 or event["exit"] != STEPPED_DOWN:
-            why = f"one exit with {STEPPED_DOWN} wanted"
+            why = (f"one exit with {STEPPED_DOWN} wanted" + (f", {event['by']} seen between two looks "
+                   f"{event['at'] - event.get('after', event['at']):.1f}s apart" if event["by"] != 1 else ""))
         elif not any(REFUSED_BY_THE_BROKER in line for line in event["said"]):
             why = f"it did not say \"{REFUSED_BY_THE_BROKER}\" before it ended"
         elif how is None:

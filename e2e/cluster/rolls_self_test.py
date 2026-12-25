@@ -88,8 +88,11 @@ def watched(looks, before=(), last=()):
         if "pods" in args:
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": pods}))
         if "leases" in args:
+            # Its Lease's own count of its takes, as the product writes it: one for each new holder a look saw.
+            upto = [each[1] for each in looks[:min(now["at"], len(looks) - 1) + 1]]
             return SimpleNamespace(returncode=0, stdout=json.dumps({"items": [
-                {"metadata": {"name": f"{FULL}-{component}"}, "spec": {"holderIdentity": held and f"{held}_17"}}
+                {"metadata": {"name": f"{FULL}-{component}"}, "spec": {"holderIdentity": held and f"{held}_17", "leaseTransitions": sum(
+                    1 for was, now_ in zip(upto, upto[1:]) if now_.get(component) and now_.get(component) != was.get(component))}}
                 for component, held in holders.items()]}))
         said = dict(before if "--previous" in args else last).get(args[4], [])
         return SimpleNamespace(returncode=0 if said else 1, stdout="\n".join(said))

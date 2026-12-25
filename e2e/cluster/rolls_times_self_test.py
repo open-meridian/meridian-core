@@ -342,6 +342,41 @@ def a_step_down_whose_release_failed_leaves_its_lease_to_lapse(holds):
     holds(moved.holds(look, lease) == a, True, "planted: a Lease that gives no renew time is its holder's")
 
 
+def a_lease_gives_its_count_and_two_step_downs_in_one_gap_give_the_gap(holds):
+    """The decisions log, 2026-12-25, "Part 3a's harness, session 5's second
+    half", 4 and 1: a held store's Lease that gives no `leaseTransitions`
+    is a fault, the product always writing it; and two step-downs of one
+    pod between two looks stay a fault, its words giving the gap between
+    the looks, so a gap past the 22 s a pod is given is seen for what it is."""
+    import moved
+    from rolls_self_test import STEPPED
+    a, lease = "conductor-new-a", f"{FULL}-conductor"
+    timeline = f"{a}|{moved.ON_A_NEW_TIMELINE}|101000000000"
+
+    def judged(times, count, downs):
+        looks = [(at, [pod(a, ready=not [d for d in downs if d <= at], restarts=len([d for d in downs if d <= at]),
+                           ended=75 if [d for d in downs if d <= at] else None),
+                       *servers(*((THEIRS, since) if at >= since else (OURS, -50) for since in (30, 45, 58)))],
+                  {"conductor": (f"{a}_1766600000" if at < 39 else "", count)}) for at in times]
+        roll = watched(looks, before={a: STEPPED})
+        return (moved.lease_free("conductor", a, roll["last"]["holders"][lease], {119: timeline}, roll, OURS, FULL),
+                rolls.restarts_as_ruled(roll, ["conductor"], OURS, FULL, across=True)[0])
+    for times, said in (([0, 27, 37, 47, 56, 66], "looks 10 s apart"), (range(67), "looks a second apart")):
+        free, _ = judged(times, 4, [39])
+        holds(free, False, f"a Lease that gives its count of takes, none taken, {said} ({free})")
+        free, _ = judged(times, None, [39])
+        holds(any("gave no count of its takes (leaseTransitions)" in line for line in free), True,
+              f"planted: a held store's Lease that gives no count of its takes is a fault, {said} ({free})")
+    _, restarts = judged([0, 27, 37, 61, 66], 4, [39, 55])
+    holds(any("restarted 2 time(s)" in line and "one exit with 75 wanted, 2 seen between two looks 24.0s apart" in line
+              for line in restarts), True,
+          f"planted: two step-downs of one pod between two looks stay a fault, its words giving the looks' gap, 24 s "
+          f"({restarts})")
+    _, restarts = judged([0, 27, 37, 47, 56, 66], 4, [39, 46])
+    holds(any("one exit with 75 wanted, 2 seen between two looks 10.0s apart" in line for line in restarts), True,
+          f"planted: the same in a gap of 10 s ({restarts})")
+
+
 def a_held_stores_records_are_read_once_more_after_the_first_look(holds):
     """Point 5: a take between the read before the second upgrade and its
     first look, given up before that look, is in neither: the records are
@@ -415,5 +450,6 @@ def self_test(holds):
     the_broker_rolled_at_its_servers_latest_ready_transition(holds)
     a_held_stores_takes_are_judged_by_their_records_times(holds)
     a_step_down_whose_release_failed_leaves_its_lease_to_lapse(holds)
+    a_lease_gives_its_count_and_two_step_downs_in_one_gap_give_the_gap(holds)
     a_held_stores_records_are_read_once_more_after_the_first_look(holds)
     moves_withins_comment_gives_the_longest_spell_seen(holds)

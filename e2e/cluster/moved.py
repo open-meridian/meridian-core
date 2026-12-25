@@ -246,7 +246,8 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     The records are not shown complete: a Lease can be taken and given up
     before a raise. So the Lease's own count of its takes is read too
     (`rises`): one raise a take, so more records saying a take than the
-    count rose by is a fault; fewer is said (`notes`). A rise of the count,
+    count rose by is a fault; fewer is said (`notes`); a Lease that gives
+    no count is a fault, the product always writing it. A rise of the count,
     or a holder seen, between two looks both past the roll is a fault,
     recorded or not; so is a published holder seen at any look. What the
     records say of each take is kept for the watch (`took`:
@@ -312,7 +313,9 @@ def lease_free(component, was, holder, raised, roll, ours, full):
     roll.setdefault("took", {})[lease] = [one for one in took if one[0] is not None]
     rose = [((roll.get(look) or {}).get("rises") or {}).get(lease) for look in ("first", "last")]
     if None in rose or rose[1] < rose[0]:
-        told = "its Lease gave no count of its takes at the first look and the last: its raises are not held to one"
+        told = ""
+        left.append("its Lease gave no count of its takes (leaseTransitions) at the first look and the last, or one that "
+                    f"fell ({rose[0]}, {rose[1]}): the product always writes it, and without it no raise is held to one take")
     elif len(took) > rose[1] - rose[0]:
         told = ""
         left.append(f"{len(took)} raise(s) recorded saying a take of its Lease, and its Lease's own count of takes rose "
