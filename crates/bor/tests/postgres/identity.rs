@@ -55,11 +55,15 @@ const ENTRIES: &str = "SELECT count(*) FROM book_entry";
 
 /// One group's store over a database of its own, its seat taken at 41 and
 /// its look settled.
+///
+/// A pool of one: one that may grow opens a connection of its own as the
+/// first is taken, and one opened after a test's failover sights the new
+/// identity, so the store looks before the commit the test means to refuse.
 fn one_group(component: &'static str) -> (Scratch, Arc<PostgresStore>, postgres::Client) {
     let (url, migrated) = isolated();
     drop(migrated);
     let store = Arc::new(
-        PostgresStore::connect(&url, 4)
+        PostgresStore::connect(&url, 1)
             .unwrap()
             .retaking_as(component),
     );

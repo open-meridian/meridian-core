@@ -88,13 +88,17 @@ fn write(
 
 /// Writer group `group` of two over a database of its own, its seat taken
 /// at 41 and its look settled, a dataset of its own written there.
+///
+/// A pool of one: one that may grow opens a connection of its own as the
+/// first is taken, and one opened after a test's failover sights the new
+/// identity, so the store looks before the commit the test means to refuse.
 fn seated(
     component: &'static str,
     group: u32,
 ) -> (Scratch, PostgresStore, postgres::Client, String) {
     let (url, migrated) = isolated(component);
     drop(migrated);
-    let store = PostgresStore::connect(&url, 2)
+    let store = PostgresStore::connect(&url, 1)
         .unwrap()
         .with_groups(Groups::new(group, 2).unwrap())
         .retaking_as(component);
