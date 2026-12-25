@@ -253,6 +253,65 @@ fn a_move_finished_from_a_source_let_go_brings_the_latest_versions_its_target_lo
     assert_eq!(latest_rows(&a.urls[1], &partition), held, "each row whole");
 }
 
+/// The same once the target had opened and its source's latest versions
+/// were let go: a copy lost since is copied again from the source's rows,
+/// which bring no latest version. It is held by name and not opened, and a
+/// latest read is refused, never answered with those keys missing (M2 4.2
+/// step 5; DL 2026-12-24 22:37, 2).
+#[test]
+fn a_target_that_opened_and_lost_its_copy_is_held_without_its_latest_versions() {
+    let a = written_on("lake-lost-after-open");
+    let partition = a.dataset.clone();
+    let record = record_of("lake_lost_after_open", &partition, 2, (0, 0));
+    let read = latest_read(&a);
+    moved_through(&a, &record, &partition, 1);
+    super::moves::closes::no_stream(&a);
+    assert_eq!(own(&a, 0, &partition), 0, "the source's let go");
+    assert_eq!(latest_read(&a), read, "moved");
+    let mut target = postgres::Client::connect(&a.urls[1], postgres::NoTls).unwrap();
+    for table in ["lake_row", "lake_latest", "lake_partition"] {
+        let sql = format!("DELETE FROM {table} WHERE dataset = $1");
+        target.execute(&sql, &[&partition]).unwrap();
+    }
+    let next = a
+        .mover()
+        .through_record(opener(&record), taken_by(&record, "lake-0-third"));
+    // Read by the record's word, as a member of several databases reads.
+    for store in &a.zeros {
+        store.places_through_record(opener(&record), Arc::new(|| None));
+    }
+    let query = Query {
+        data_type: DataType::Trade,
+        ..latest_query(&a.dataset, &a.low, true)
+    };
+    for sweep in 0..2 {
+        next.finish_or_undo();
+        let open: i64 = target
+            .query_one(
+                "SELECT count(*) FROM lake_partition WHERE dataset = $1 AND state = 'open'",
+                &[&partition],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(open, 0, "opened by sweep {sweep}");
+        let held = a.zeros[1].item_served(&partition).expect_err("held");
+        for named in [partition.as_str(), "lake database 0", "lake database 1"] {
+            assert!(held.contains(named), "{named}: {held}");
+        }
+        let refused = a.zero.read(&query).expect_err("read with keys missing");
+        assert!(refused.to_string().contains(&partition), "{refused}");
+    }
+    let rows: i64 = postgres::Client::connect(&a.urls[0], postgres::NoTls)
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM lake_row WHERE dataset = $1",
+            &[&partition],
+        )
+        .unwrap()
+        .get(0);
+    assert!(rows > 0, "the source keeps its rows");
+}
+
 /// How many of `partition`'s latest versions database `d` of `a` holds
 /// whose version in force is in the range itself: what a let-go takes.
 fn own(a: &Across, d: usize, partition: &str) -> usize {

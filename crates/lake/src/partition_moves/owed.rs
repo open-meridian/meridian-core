@@ -821,6 +821,12 @@ impl Mover {
         let generation = read.generation();
         let token = row.token;
         let closed = row.closed_sequence;
+        let across = !Arc::ptr_eq(source, here);
+        // Of the copy before its open, and at each sweep after of the copy
+        // the first one made: not copied again.
+        if across {
+            Self::hold_without_latest(partition, source, here)?;
+        }
         let switch = move |closing: u64| -> std::result::Result<_, String> {
             if let Some(closed) = closed.filter(|closed| closing < *closed) {
                 return Err(assignment::not_the_close(
@@ -830,7 +836,9 @@ impl Mover {
                     closing,
                 ));
             }
-            if !Arc::ptr_eq(source, here) {
+            if across {
+                Self::hold_without_latest(partition, source, here)
+                    .map_err(|failed| failed.to_string())?;
                 self.fence_other(partition, source, from, here, generation, read)
                     .map_err(|failed| failed.to_string())?;
             }
@@ -875,5 +883,29 @@ impl Mover {
                 Err(StoreError::Unavailable(words))
             }
         }
+    }
+
+    /// Refused, and `partition` held unserved by name in `here`, where the
+    /// copy there has rows and none of their latest versions: `source` let
+    /// them go once `here` had opened the range, and `here` lost its copy
+    /// since (M2 4.2 step 5; DL 2026-12-24 22:37, 2). Opened, its latest
+    /// reads would miss those keys and say nothing.
+    fn hold_without_latest(
+        partition: &str,
+        source: &PostgresStore,
+        here: &PostgresStore,
+    ) -> Result<()> {
+        if here.rows_and_latest(partition)? != (true, false) {
+            return Ok(());
+        }
+        let why = format!(
+            "{} lost it after its move there had ended, and {}, which holds its rows, let their \
+             latest versions go when it had: not opened until the latest versions are restored",
+            here.named_here(),
+            source.named_here(),
+        );
+        let words = meridian_changes::not_served(partition, &why);
+        here.hold_owed(partition, words.clone(), true);
+        Err(StoreError::Unserved(words))
     }
 }

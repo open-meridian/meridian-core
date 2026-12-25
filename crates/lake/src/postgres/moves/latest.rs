@@ -77,6 +77,20 @@ impl PostgresStore {
             .get(0))
     }
 
+    /// Whether this database holds a row of `partition`'s, and whether it
+    /// holds a latest version of one: a range with rows has some wherever
+    /// it is whole, each commit keeping both.
+    pub(crate) fn rows_and_latest(&self, partition: &str) -> Result<(bool, bool)> {
+        self.conn()?
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM lake_row WHERE dataset = $1 AND partition = $2),
+                        EXISTS (SELECT 1 FROM lake_latest WHERE dataset = $1 AND partition = $2)",
+                &[&crate::range::dataset_of(partition), &partition],
+            )
+            .map(|row| (row.get(0), row.get(1)))
+            .map_err(unavailable)
+    }
+
     /// `partition`'s latest versions here let go where the version in force
     /// is in the range itself too, in one transaction: its row held, the
     /// lock a move's copy into this database takes before it places any;

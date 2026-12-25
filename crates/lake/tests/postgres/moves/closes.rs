@@ -388,7 +388,7 @@ fn across_recorded(tag: &str) -> (Across, Scratch, String) {
 /// Every member with no write-ahead stream, as `tolerant` has none. A test
 /// store is in one otherwise, where an open lost after its take-back point
 /// was used is not made again ([`taken_back`]).
-pub(super) fn no_stream(a: &Across) {
+pub(in super::super) fn no_stream(a: &Across) {
     for store in a.zeros.iter().chain(&a.ones) {
         meridian_lake::Store::in_stream(&**store, meridian_lake::postgres::NO_STREAM);
     }
