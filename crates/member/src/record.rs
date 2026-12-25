@@ -516,6 +516,20 @@ fn seed_store_once(
     Ok(generation)
 }
 
+/// Refuses a start of `component` whose own configured counts cannot be
+/// served ([`meridian_changes::databases::refuse_unserved`]): asked by each
+/// of a store's processes that serves its databases or seeds them, before
+/// any database is.
+pub fn refuse_unserved_counts(component: &str) -> Result<(), String> {
+    meridian_changes::databases::refuse_unserved(
+        component,
+        meridian_changes::databases::count_from_env(component)?,
+        meridian_changes::groups::Groups::from_env()?.count(),
+        URL_VAR,
+        crate::var(URL_VAR).is_some(),
+    )
+}
+
 /// How many databases the chart gives `component`'s store
 /// (`MERIDIAN_<STORE>_DATABASES`), 1 where it says none.
 fn databases_of(component: &str) -> u32 {

@@ -74,6 +74,7 @@ fn run() -> Result<(), String> {
 
     match std::env::args().nth(1).as_deref() {
         Some("migrate") => {
+            meridian_member::record::refuse_unserved_counts("bor")?;
             // A database past the first the chart brings (step 3d; section
             // 6.4): made, with its roles and each component's login, by its
             // superuser before its schema is applied.
@@ -204,6 +205,7 @@ fn run() -> Result<(), String> {
         None => {}
     }
 
+    meridian_member::record::refuse_unserved_counts("bor")?;
     let ready = Ready::from_env();
     // Its writer group and the book's count (step 3d; section 6.3): the
     // partitions it writes, and those it hands to their owners.
