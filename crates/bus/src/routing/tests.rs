@@ -416,13 +416,39 @@ fn a_lower_named_token_changes_nothing_and_the_maps_own_owner_is_asked_once() {
         false,
         &sent,
     );
-    assert_eq!(
-        next,
-        Next::Send(Address {
-            owner: "g2".into(),
-            routed: Some(Token::new(1, 9).routed("control")),
-        })
-    );
+    let held = || Address {
+        owner: "g2".into(),
+        routed: Some(Token::new(1, 9).routed("control")),
+    };
+    assert_eq!(next, Next::ReadFirst(held()), "a map never read");
+    // Read to 12 under generation 1: an answer from behind it is the one
+    // that needs no read. Another generation's position is not compared,
+    // and 0 is none said.
+    let read = |sequence, generation| ReadPosition {
+        sequence,
+        generation,
+    };
+    for (said, position, at, reads) in [
+        ((1, 5), 11, read(12, 1), false),
+        ((1, 5), 12, read(12, 1), true),
+        ((1, 5), 0, read(12, 1), true),
+        ((1, 5), 11, read(12, 2), true),
+        ((0, 0), 11, read(12, 1), true),
+    ] {
+        map.held.write().unwrap().read = Some(at);
+        let facts = OwnershipFacts {
+            map_position: position,
+            ..facts("g0", said.0, said.1)
+        };
+        let heard = Heard::Ownership(Some(facts));
+        let next = Retry::default().after(&heard, &map, &write, "control", false, &sent);
+        let expected = if reads {
+            Next::ReadFirst(held())
+        } else {
+            Next::Send(held())
+        };
+        assert_eq!(next, expected, "{said:?} at {position}, read to {at:?}");
+    }
     assert_eq!(map.item("lake", "control").unwrap().token, Token::new(1, 9));
     // An equal token naming another segment is followed: a reader naming
     // its writer.

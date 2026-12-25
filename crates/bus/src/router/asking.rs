@@ -332,6 +332,19 @@ impl Bus {
             match retry.after(&heard, map, row, item, account, &sent) {
                 Next::Return => return answered,
                 Next::Send(to) => sent = to,
+                // Read or not, sent once more, inside the deadline.
+                Next::ReadFirst(held) => {
+                    let ends = before_answering(deadline);
+                    let read = match by {
+                        RoutedBy::Reader(reader) => reader.read_first(&ends).await,
+                        RoutedBy::Map(_) => false,
+                    };
+                    sent = if read {
+                        by.address(asked, &ends).await
+                    } else {
+                        held
+                    };
+                }
                 // The second ownership refusal, as it came: "not the owner"
                 // and "fenced" each reach the plugin UNAVAILABLE, retry-after
                 // 1, with the reason and the facts (5.3; the sidecar's

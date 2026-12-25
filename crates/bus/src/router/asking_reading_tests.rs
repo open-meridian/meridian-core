@@ -265,3 +265,139 @@ async fn an_account_whose_partition_the_map_lost_is_looked_up_again() {
     asker.order().await.unwrap();
     assert_eq!(asker.asked(), ["look up ACC-1", "g2 P2@6"]);
 }
+
+/// An asker that reads P1 as g1's at 4 when it starts, and `then` from the
+/// position 5 it was read at; its account in P1 already.
+async fn having_read(
+    then: impl Fn(&ReadOwnerMapRequest) -> Option<ReadOwnerMapReply> + Send + Sync + 'static,
+    owners: impl Fn(&str) -> Option<Result<Envelope, BusError>> + Send + Sync + 'static,
+) -> Asker {
+    let first = |request: &ReadOwnerMapRequest| {
+        let mut reply = at(request, 5, 1, &[entry("bor", "P1", "g1", 4)])?;
+        reply.shapes = vec![meridian_domain::v1::StoreShape {
+            store: "bor".into(),
+            shape_number: 1,
+        }];
+        Some(reply)
+    };
+    let read = std::sync::atomic::AtomicUsize::new(0);
+    let asker = Asker::new(
+        move |request| match read.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 | 1 => first(request),
+            _ => then(request),
+        },
+        owners,
+    );
+    asker.reader.read().await.unwrap();
+    asker.map.seed_account("bor", "ACC-1", "P1");
+    assert_eq!(asker.asked(), ["read 0", "read 5"]);
+    asker
+}
+
+/// "Not the owner" of P1, its answer read at `position`, naming `segment`
+/// at `epoch`: none where it is empty.
+fn refused_at(position: u64, segment: &str, epoch: u64) -> Option<Result<Envelope, BusError>> {
+    let facts = RefusalFacts {
+        kind: Some(Kind::Ownership(OwnershipFacts {
+            item: "P1".into(),
+            owner_segment: segment.into(),
+            owner_generation: u32::from(!segment.is_empty()),
+            owner_epoch: epoch,
+            map_position: position,
+            ..Default::default()
+        })),
+    };
+    let reason = RefusalReason::NotTheOwner as i32;
+    Some(Err(BusError::HandlerFailed {
+        topic: String::new(),
+        detail: crate::refusal_with_facts(reason, &facts, "not the owner"),
+    }))
+}
+
+/// 5.4 row 4: a refusal that names no owner reads the map, and the request
+/// is sent once more, to what the map now names.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_naming_no_owner_reads_the_map_then_sends_once_to_what_it_names() {
+    let asker = having_read(
+        |request| at(request, 9, 1, &[entry("bor", "P1", "g2", 6)]),
+        |owner| match owner {
+            "g1" => refused_at(0, "", 0),
+            _ => Some(answered()),
+        },
+    )
+    .await;
+    asker.order().await.unwrap();
+    assert_eq!(asker.asked(), ["g1 P1@4", "read 5", "read 9", "g2 P1@6"]);
+}
+
+/// 5.4 row 3: a refusal naming a lower token reads the map first, but for
+/// one answered at a position the map is already past.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_naming_a_lower_token_reads_the_map_unless_its_answer_is_behind_it() {
+    for (position, reads) in [(5, true), (4, false)] {
+        let asker = having_read(
+            |request| at(request, 9, 1, &[entry("bor", "P1", "g2", 6)]),
+            move |owner| match owner {
+                "g1" => refused_at(position, "g0", 3),
+                _ => Some(answered()),
+            },
+        )
+        .await;
+        let ended = asker.order().await;
+        if reads {
+            ended.unwrap();
+            assert_eq!(asker.asked(), ["g1 P1@4", "read 5", "read 9", "g2 P1@6"]);
+        } else {
+            ended.expect_err("g1 refused it twice");
+            assert_eq!(asker.asked(), ["g1 P1@4", "g1 P1@4"]);
+        }
+    }
+}
+
+/// The read is inside the request's deadline, and one nobody answers leaves
+/// the one re-send, as it was, the time an answer needs to get back.
+#[tokio::test(start_paused = true)]
+async fn a_silent_read_first_leaves_one_re_send_inside_the_deadline() {
+    let asker = having_read(|_| None, |_| refused_at(0, "", 0)).await;
+    let start = meridian_clock::moment();
+    asker.order().await.expect_err("refused twice");
+    assert!(meridian_clock::moment() - start <= SECOND);
+    assert_eq!(asker.asked(), ["g1 P1@4", "read 5", "g1 P1@4"]);
+    let given = asker.broker.given.lock().unwrap().clone();
+    assert_eq!(given, [SECOND, SECOND / 4], "ANSWER_BACK");
+}
+
+/// A second refusal is the answer, whatever was read for the first: never a
+/// second read, never a third send; and the account's entry goes.
+#[tokio::test(start_paused = true)]
+async fn a_second_refusal_after_a_read_is_the_answer() {
+    let asker = having_read(
+        |request| at(request, 9, 1, &[entry("bor", "P1", "g2", 6)]),
+        |_| refused_at(0, "", 0),
+    )
+    .await;
+    let refused = asker.order().await.unwrap_err();
+    assert_eq!(asker.asked(), ["g1 P1@4", "read 5", "read 9", "g2 P1@6"]);
+    let BusError::HandlerFailed { detail, .. } = refused else {
+        panic!("{refused:?}")
+    };
+    assert!(routing::is_ownership_refusal(&detail), "{detail}");
+    assert_eq!(asker.map.account("bor", "ACC-1"), None);
+}
+
+/// A read under another generation takes the accounts with the rest: the
+/// re-send's is looked up as any miss is.
+#[tokio::test(start_paused = true)]
+async fn an_account_the_read_dropped_is_looked_up_before_the_re_send() {
+    let asker = having_read(
+        |request| at(request, 2, 2, &[entry("bor", "P1", "g2", 1)]),
+        |owner| match owner {
+            "g1" => refused_at(0, "", 0),
+            _ => Some(answered()),
+        },
+    )
+    .await;
+    asker.order().await.unwrap();
+    let expected = ["g1 P1@4", "read 5", "read 2", "look up ACC-1", "g2 P1@1"];
+    assert_eq!(asker.asked(), expected);
+}

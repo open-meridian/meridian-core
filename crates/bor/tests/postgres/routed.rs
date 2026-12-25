@@ -69,7 +69,7 @@ fn asked_by<R>(
             _ => Heard::Final,
         };
         match retry.after(&heard, map, &row, account, true, &sent) {
-            Next::Send(to) => sent = to,
+            Next::Send(to) | Next::ReadFirst(to) => sent = to,
             _ => return (owners, answered),
         }
     }

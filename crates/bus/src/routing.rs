@@ -587,6 +587,9 @@ pub enum Next {
     Return,
     /// Send again, to this address.
     Send(Address),
+    /// Read the map, then send again to what it now names: to this address
+    /// where it was not read.
+    ReadFirst(Address),
     /// Ask again at [`HOLD_EVERY`], or when the map changes.
     Hold,
     /// The second ownership refusal: `UNAVAILABLE`, retry-after 1, with
@@ -607,7 +610,6 @@ impl Retry {
     /// `item` is an account: the partition the facts name replaces the one
     /// the map holds it in, a second ownership refusal drops it, and tokens
     /// compare within one partition alone (5.1).
-    // INTERIM(v32): an ownership refusal is followed on what the map already holds, without first reading the map where the answer's map position is above the map's own (M5 5.4 rows 3 and 4), until part 3 serves the map
     pub fn after(
         &mut self,
         heard: &Heard,
@@ -649,6 +651,7 @@ impl Retry {
                     });
                 let routed = map.routed_item(row.store, item, account);
                 let mapped = map.owner(row.store, item, account);
+                let mut behind = false;
                 if let Some(((segment, token, position), routed)) = named.zip(routed) {
                     let lower = mapped.as_ref().is_some_and(|(_, held)| token < held.token);
                     if !lower {
@@ -662,16 +665,23 @@ impl Retry {
                             routed: Some(token.routed(&routed)),
                         });
                     }
+                    behind = map.is_past(position, token.generation);
                 }
                 // A lower token, or no owner named: the map unchanged, and
-                // the owner it names asked once.
-                Next::Send(match mapped {
+                // the owner it names asked once, the map read first unless
+                // the answer is from behind it.
+                let held = match mapped {
                     Some((routed, owner)) => Address {
                         owner: addressed(row.answerer, &owner),
                         routed: Some(owner.token.routed(&routed)),
                     },
                     None => sent.clone(),
-                })
+                };
+                if behind {
+                    Next::Send(held)
+                } else {
+                    Next::ReadFirst(held)
+                }
             }
         }
     }

@@ -139,6 +139,15 @@ impl OwnerMap {
         self.held.read().expect("owner map poisoned").read
     }
 
+    /// Whether the map was read past `position`, that of an answer under
+    /// `generation`: positions compare within one generation alone, and 0 is
+    /// none said.
+    pub(super) fn is_past(&self, position: u64, generation: u32) -> bool {
+        self.read_position().is_some_and(|read| {
+            position != 0 && generation == read.generation && position < read.sequence
+        })
+    }
+
     /// `store`'s shape number, as last listed.
     pub fn shape(&self, store: &str) -> Option<u64> {
         let held = self.held.read().expect("owner map poisoned");
