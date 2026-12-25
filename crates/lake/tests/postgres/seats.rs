@@ -281,7 +281,10 @@ fn a_seated_lake_writer_mints_nothing_and_an_equal_token_of_another_is_fenced() 
         41,
         "its own again"
     );
-    let refused = writer
+    // Another writer's process, with a store of its own.
+    let refused = PostgresStore::connect(&url, 2)
+        .unwrap()
+        .retaking_as("lake-seat-test-mint")
         .take_over(&by("writer-b"))
         .expect_err("another writer's token at the epoch held");
     assert!(
@@ -611,6 +614,7 @@ fn each_dataset_is_raised_to_its_own_token_and_a_batch_compares_with_it() {
                 epoch,
             },
             closed_sequence: None,
+            item_epoch: None,
         },
     };
     let by = meridian_changes::TookOver {
@@ -787,6 +791,7 @@ pub(super) fn with_items_in(epoch: u64, items: &[(&str, u32, u64)]) -> meridian_
                             epoch: *epoch,
                         },
                         closed_sequence: None,
+                        item_epoch: None,
                     },
                 },
             )

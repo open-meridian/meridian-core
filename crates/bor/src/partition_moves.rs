@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use meridian_changes::assignment::{self, Assigned, Change, Item, NotSet, Seated};
+use meridian_changes::back_open;
 use meridian_changes::groups::Groups;
 use meridian_domain::v1::{
     IntegrityFinding, MoveAbortCause, MoveBookPartitionReply, MoveBookPartitionRequest,
@@ -39,6 +40,7 @@ use meridian_domain::v1::{
 };
 use prost::Message;
 
+use crate::postgres::whole;
 use crate::postgres::{Head, PostgresStore, Switched, Switching, Tip};
 use crate::store::{Result, Store, StoreError};
 
@@ -53,8 +55,11 @@ pub use meridian_changes::moves::{
 pub const MOVED: &str = "meridian.v1.PartitionMoved";
 pub const ABORTED: &str = "meridian.v1.PartitionMoveAborted";
 
+mod as_read;
 mod opens;
+mod owed;
 mod serving;
+mod strays;
 pub use opens::{opens_handed_on, serve_opens};
 pub use serving::{journal, rebalance, serve, sweep_one_group};
 
@@ -79,6 +84,8 @@ pub struct Mover {
     stores: Vec<Arc<PostgresStore>>,
     groups: Groups,
     settings: Settings,
+    /// How many partitions were last said to stand open past the count.
+    standing: Mutex<usize>,
     /// The partitions a move is under way of.
     under_way: Mutex<BTreeSet<String>>,
     /// One move at a time (section 6.8).
@@ -100,6 +107,8 @@ pub struct Mover {
     /// and abort are the record's compare-and-sets, won only by the holder
     /// of the store's group-0 seat at its token.
     record: Option<(Arc<OpenRecord>, Arc<Seated>)>,
+    /// Its writer has no record named to it: no move is run.
+    refuses: bool,
     /// How a partition switched in the record to another writer group is
     /// handed to that group's member to open (M2 4.2 step 5; DL
     /// 2026-12-20, ruling A), where set.
@@ -132,12 +141,14 @@ impl Mover {
             groups,
             settings,
             under_way: Mutex::default(),
+            standing: Mutex::default(),
             one: Mutex::new(()),
             clock,
             journalling: None,
             rollout: None,
             switched: Mutex::default(),
             record: None,
+            refuses: false,
             handing: None,
         }
     }
@@ -193,6 +204,14 @@ impl Mover {
         self
     }
 
+    /// The mover of a writer no ownership record is named to: each move
+    /// asked of it is refused by name, before anything is let go. Only
+    /// tests run a move with neither this nor [`Self::through_record`].
+    pub fn with_no_record(mut self) -> Self {
+        self.refuses = true;
+        self
+    }
+
     /// The mover as `seated` answers it now: refused by name before its
     /// seat is taken.
     fn seated(seated: &Arc<Seated>) -> std::result::Result<assignment::Mover, String> {
@@ -217,6 +236,15 @@ impl Mover {
         asked: &Asked,
     ) -> Result<Option<Intended>> {
         let Some((open, seated)) = &self.record else {
+            if self.refuses {
+                return Err(StoreError::Precondition {
+                    field: "partition",
+                    words: format!(
+                        "{partition} is not moved: no ownership record is named to this writer \
+                         (MERIDIAN_CONTROL_DATABASE_URL unset), and a move goes by its word"
+                    ),
+                });
+            }
             return Ok(None);
         };
         let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
@@ -239,6 +267,7 @@ impl Mover {
         if let Some(refused) = self.short_of_close(partition, &read, source)? {
             return Err(refused);
         }
+        self.nothing_owed(partition, &read, source)?;
         let to = (target, to_database);
         let why = if asked.reason.trim().is_empty() {
             "moved by the changed count of writer groups".to_string()
@@ -262,19 +291,26 @@ impl Mover {
 
     /// Why `partition` is not moved from `source`, which holds it short of
     /// the close on its `row`: closed there, the record would say no more
-    /// that anything is missing (M2 4.2 step 5; I7). None where it holds
-    /// that much, or no switch wrote a close.
+    /// that anything is missing (M2 4.2 step 5; I7); or is not known to
+    /// hold what that move copied. None where it holds it all, or no switch
+    /// wrote a close.
     fn short_of_close(
         &self,
         partition: &str,
         row: &Assigned,
         source: &PostgresStore,
     ) -> Result<Option<StoreError>> {
-        let holds = source.tip(partition)?.map_or(0, |tip| tip.head);
-        Ok(row
-            .closed_sequence
-            .filter(|closed| holds < *closed)
-            .map(|closed| self.not_moved_short(partition, closed, source, holds)))
+        let tip = source.tip(partition)?.unwrap_or_default();
+        if let Some(closed) = row.closed_sequence.filter(|closed| tip.head < *closed) {
+            return Ok(Some(
+                self.not_moved_short(partition, closed, source, tip.head),
+            ));
+        }
+        let whole = whole::known_whole(row.closed_sequence, tip.head, tip.whole);
+        Ok((!whole).then(|| StoreError::Precondition {
+            field: "partition",
+            words: whole::not_whole_words(partition, &source.named_here()),
+        }))
     }
 
     /// The refusal of a move of `partition` from `source`, which holds it
@@ -323,7 +359,7 @@ impl Mover {
     }
 
     /// The record's abort of an intended move that did not let go (M2 4.2,
-    /// Abort): open under its group again, its token unchanged. Not made,
+    /// Abort): open under its group again, its token as the record holds it. Not made,
     /// the row stays `moving`, for the mover or the next holder of its seat
     /// to undo from the record (Crashes); said.
     fn abort_record(&self, intended: &Intended) {
@@ -332,9 +368,20 @@ impl Mover {
             read: intended.moving.clone(),
         };
         let aborted = Self::seated(seated).and_then(|mover| {
-            assignment::set(&**open, &intended.item, &abort, &mover)
-                .map(|_| ())
-                .map_err(|failed| failed.to_string())
+            let set = |change: &Change| assignment::set(&**open, &intended.item, change, &mover);
+            let refused = match set(&abort) {
+                Ok(_) => return Ok(()),
+                Err(refused) => refused.to_string(),
+            };
+            // Its source's seat taken since: the same move under a new
+            // token, undone as it is now.
+            match assignment::now(&mut open()?, &intended.item)? {
+                Some(read) if intended.moving.only_taken_since(&read) => {
+                    set(&Change::Abort { read }).map_err(|failed| failed.to_string())?;
+                    Ok(())
+                }
+                _ => Err(refused),
+            }
         });
         if let Err(failed) = aborted {
             tracing::warn!(
@@ -369,7 +416,9 @@ impl Mover {
     /// -- an abort found after its source let go -- has that head opened
     /// again from its own chain under the row's token; and one whose head
     /// there is behind the sequence its last move closed at is copied there
-    /// again ([`Self::copy_again`]).
+    /// again ([`Self::copy_again`]). A head open in another database beside
+    /// the open one the row names is let go there, or held
+    /// ([`Self::strays`]).
     ///
     /// Each finished move's `PartitionMoved` journalled where this mover
     /// journals; answers them. Nothing where the moves are not run through
@@ -394,20 +443,11 @@ impl Mover {
         // head where it names is let go -- an abort found after its source
         // let go, a stale mover's let-go under a row already undone -- is
         // opened again there, from that database's own chain (4.2, Abort);
-        // one behind its last move's close is copied again. A database not
-        // read opens nothing this time.
-        let heads: Vec<Option<BTreeMap<String, Head>>> = self
-            .stores
-            .iter()
-            .map(|store| match store.heads_held() {
-                Ok(heads) => Some(heads),
-                Err(failed) => {
-                    tracing::warn!(%failed, "a book database's heads were not read");
-                    None
-                }
-            })
-            .collect();
+        // one behind its last move's close is copied again. Nothing is done
+        // this time of a partition whose database is not read.
+        let heads = self.listed();
         let mut finished = Vec::new();
+        let mut standing = Vec::new();
         for held in listed.items {
             let partition = held.item;
             if !(0..count).any(|n| crate::store::partition_named(n) == partition) {
@@ -415,20 +455,38 @@ impl Mover {
             }
             let Some(to) = held.assigned.moving_to else {
                 let here = held.assigned.database.unwrap_or(0) as usize;
-                let Some(heads) = heads.get(here).and_then(Option::as_ref) else {
-                    continue;
-                };
-                if let Err(failed) = self.owed(&partition, &held.assigned, heads.get(&partition)) {
-                    tracing::warn!(
+                match self.owed(&partition, &held.assigned, &heads) {
+                    // Owed nothing now. What an act refused before left held
+                    // ends here where its open was committed after all, its
+                    // answer lost, or another made it.
+                    Ok(owed::Left::Nothing) => {
+                        self.stores[here].held_as_found(&partition);
+                        if self.past_the_count(&held.assigned) {
+                            standing.push(held.assigned.writer_group);
+                        }
+                    }
+                    // Owed to a writer group past the count.
+                    Ok(owed::Left::On) => match self.moved_on(&partition, &held.assigned) {
+                        Ok(ended) => {
+                            if let Some((bus, store)) = &self.journalling {
+                                journal(bus, store.as_ref(), &ended);
+                            }
+                            finished.push(ended);
+                        }
+                        Err(failed) => {
+                            tracing::warn!(partition, %failed, "a partition is not moved on yet")
+                        }
+                    },
+                    Err(failed) => tracing::warn!(
                         partition,
                         %failed,
                         "a head let go under a row the record holds open, or behind its last \
                          move's close, is not opened yet"
-                    );
+                    ),
                 }
                 continue;
             };
-            match self.finish_or_undo_one(&partition, &held.assigned, to) {
+            match self.finish_or_undo_one(&partition, &held.assigned, to, false) {
                 Ok(Some(ended)) => {
                     if let Ended::Moved(moved) = &ended {
                         self.hand_open(&partition, moved.to_group);
@@ -439,24 +497,75 @@ impl Mover {
                     finished.push(ended);
                 }
                 Ok(None) => {}
-                Err(failed) => tracing::warn!(
-                    partition,
-                    %failed,
-                    "a move the record holds moving was not finished or undone: it stays moving"
-                ),
+                Err(failed) => {
+                    let databases = [held.assigned.database, Some(to.1)];
+                    for database in databases.into_iter().flatten() {
+                        if let Some(store) = self.stores.get(database as usize) {
+                            store.held_as_found(&partition);
+                        }
+                    }
+                    tracing::warn!(
+                        partition,
+                        %failed,
+                        "a move the record holds moving was not finished or undone: it stays \
+                         moving"
+                    );
+                }
             }
         }
+        self.stand_past_the_count(standing);
         finished
+    }
+
+    /// Whether `row` names a writer group past the count of them.
+    fn past_the_count(&self, row: &Assigned) -> bool {
+        row.writer_group >= self.groups.count()
+    }
+
+    /// Says how many partitions stand open whose rows name the writer groups
+    /// `named`, past the count: once, and again where that changes.
+    fn stand_past_the_count(&self, named: Vec<u32>) {
+        let mut said = self.standing.lock().expect("moves poisoned");
+        if *said == named.len() {
+            return;
+        }
+        *said = named.len();
+        if let Some(most) = named.iter().max() {
+            tracing::warn!(
+                partitions = named.len(),
+                count = self.groups.count(),
+                "partitions the record names for writer groups past the count of them are \
+                 written by the groups the count places them in, and are not moved: raise the \
+                 count of writer groups to {} again",
+                most + 1
+            );
+        }
+    }
+
+    /// The heads each of the book's databases holds, none for one that does
+    /// not answer.
+    fn listed(&self) -> Vec<Option<BTreeMap<String, Head>>> {
+        let heads = |store: &Arc<PostgresStore>| match store.heads_held() {
+            Ok(heads) => Some(heads),
+            Err(failed) => {
+                tracing::warn!(%failed, "a book database's heads were not read");
+                None
+            }
+        };
+        self.stores.iter().map(heads).collect()
     }
 
     /// [`Self::finish_or_undo`] of `partition`, its row `read` as the
     /// record holds it, `moving` to `(target, to_database)`: its move's
-    /// ending where it is finished.
+    /// ending where it is finished. Never finished where `undo`. One let go
+    /// past its row's close for a writer group past the count since is held,
+    /// neither finished nor undone, until the count is raised again.
     fn finish_or_undo_one(
         &self,
         partition: &str,
         read: &Assigned,
         (target, to_database): (u32, u32),
+        undo: bool,
     ) -> Result<Option<Ended>> {
         let (open, seated) = self.record.as_ref().expect("moves through the record");
         let mover = Self::seated(seated).map_err(StoreError::Unavailable)?;
@@ -474,6 +583,7 @@ impl Mover {
         };
         let source = database(read.database)?;
         let to = database(Some(to_database))?;
+        let reading = self.reading(partition, read)?.expect("through the record");
         let across = !Arc::ptr_eq(source, to);
         let Some(tip) = source.tip(partition)? else {
             tracing::warn!(
@@ -486,7 +596,13 @@ impl Mover {
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
             if across {
-                self.let_go_aborted(source, to, partition, read.closed_sequence);
+                self.let_go_aborted(
+                    source,
+                    to,
+                    partition,
+                    read.closed_sequence,
+                    Some(&reading.aborted()),
+                );
             }
             tracing::info!(
                 partition,
@@ -496,10 +612,18 @@ impl Mover {
             );
             return Ok(None);
         }
+        let past = self.past_the_count(read);
+        if past && read.closed_sequence != Some(tip.head) {
+            let why = "a move of it was let go and not switched";
+            let words = crate::postgres::past_the_count(partition, read, why);
+            return Err(source.hold_as_found(partition, Some(&reading), Some(&tip), words));
+        }
         // Let go: unserved on either side until it opens again or there
         // (M2 4.2 step 5 and Abort).
         source.hold_moving(partition);
         to.hold_moving(partition);
+        meridian_changes::moves::points::reached("book.finish.held", partition)
+            .map_err(StoreError::Unavailable)?;
         let closing = tip.head;
         // Short of its last move's close: never finished there, and what
         // its target holds is not copied over (4.2 step 5; I7).
@@ -509,6 +633,7 @@ impl Mover {
         let at = if short {
             None
         } else if across {
+            to.begin_finish(partition, &reading)?;
             let copied = to.tip(partition)?.map_or(0, |held| held.held);
             to.copy_partition_from(source, partition, copied)?;
             // Its head let go at the close as the copy's last commit left
@@ -516,24 +641,44 @@ impl Mover {
             // an earlier copy's, let go since, keeps its close.
             to.heads_held()?
                 .get(partition)
-                .filter(|held| held.let_go && !held.accounts_let_go && held.sequence == closing)
+                .filter(|held| held.let_go && held.whole && held.sequence == closing)
                 .map(|_| to.chain_of(partition, 0, &[], closing))
                 .transpose()?
                 .and_then(std::result::Result::ok)
         } else {
             (tip.held == closing).then(|| tip.held_digest.clone())
         };
-        if target >= self.groups.count() || at.as_ref() != Some(&tip.head_digest) {
+        // Past the count, one a mover left below its row's token is undone,
+        // and moved on by a move that stamps it.
+        let below = past
+            && source
+                .heads_held()?
+                .get(partition)
+                .is_some_and(|head| head.token < read.token);
+        if undo || below || target >= self.groups.count() || at.as_ref() != Some(&tip.head_digest) {
             // Not to be finished: undone after its source let go (4.2,
             // Abort): the record's abort, then the source opened again
             // from its own chain under the row's token, never from the copy.
             if across {
-                self.fence_other(partition, to, target, source, mover.seat.generation)?;
+                self.fence_other(
+                    partition,
+                    (to, target),
+                    source,
+                    mover.seat.generation,
+                    &reading,
+                )?;
+                source.mark_source(partition, &reading, closing, whole::Before::Undo)?;
             }
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
             if across {
-                self.let_go_aborted(source, to, partition, read.closed_sequence);
+                self.let_go_aborted(
+                    source,
+                    to,
+                    partition,
+                    read.closed_sequence,
+                    Some(&reading.aborted()),
+                );
             }
             tracing::info!(
                 partition,
@@ -545,6 +690,13 @@ impl Mover {
                  target does not hold the partition at the source's close, its source is short of \
                  its last move's, or its group is past the count"
             );
+            // Let go before this move, for a group past the count: undone in
+            // the record alone, its open owed as it was, never made for a
+            // group nobody writes for. The next sweep moves it on.
+            if whole::left_owed(read, closing, self.groups.count()) {
+                to.serve([partition]);
+                return Ok(None);
+            }
             let undone = Assigned {
                 moving_to: None,
                 ..read.clone()
@@ -558,12 +710,18 @@ impl Mover {
         if across {
             self.fence_other(
                 partition,
-                source,
-                read.writer_group,
+                (source, read.writer_group),
                 to,
                 mover.seat.generation,
+                &reading,
             )?;
         }
+        source.mark_source(
+            partition,
+            &reading,
+            closing,
+            whole::Before::Switch { across },
+        )?;
         let switch = Change::Switch {
             read: read.clone(),
             kind: assignment::Moved::Partition,
@@ -575,7 +733,14 @@ impl Mover {
         // DL 2026-12-20, ruling A). The mover never opens at another group's
         // partition.
         let epoch = if target == self.groups.mine() {
-            to.open_under(partition, closing, target, &tip.head_digest, Some(token))?
+            to.open_under(
+                partition,
+                closing,
+                target,
+                &tip.head_digest,
+                Some(token),
+                Some(&reading.switched(token, closing)),
+            )?
         } else {
             token.epoch
         };
@@ -584,7 +749,7 @@ impl Mover {
         // Opened here by this mover; another group's is not open yet, and
         // the sweep lets the source's accounts go once it is (4.2 step 5).
         if across && target == self.groups.mine() {
-            if let Err(failed) = source.forget_partition(partition) {
+            if let Err(failed) = self.let_go_moved(source, to, partition) {
                 tracing::warn!(
                     partition,
                     %failed,
@@ -613,205 +778,6 @@ impl Mover {
         })))
     }
 
-    /// `partition`'s head let go in the database its `open` row names,
-    /// opened again there ([`Self::reopen`]) where no other database holds
-    /// its head open and written past sequence 0 (every database is made
-    /// with an unwritten head of each partition). One that does is a
-    /// mismatch the record does not settle
-    /// (M2 4.7 step 5, T22: a lost `moving` commit -- the record taken back
-    /// to the source while the target opened): the item is held unserved
-    /// on both sides, naming the two databases, never guessed. A database
-    /// not read reopens nothing this time.
-    fn open_let_go(&self, partition: &str, row: &Assigned) -> Result<()> {
-        let here = row.database.unwrap_or(0) as usize;
-        for (d, other) in self.stores.iter().enumerate() {
-            if d == here
-                || !other
-                    .tip(partition)?
-                    .is_some_and(|tip| !tip.let_go && tip.head > 0)
-            {
-                continue;
-            }
-            let words = meridian_changes::not_served(
-                partition,
-                &format!(
-                    "the record names book database {here}, where its head is let go, and its \
-                     head is open in book database {d}: unserved until it is reconciled"
-                ),
-            );
-            other.hold_one(partition, words.clone());
-            if let Some(named) = self.stores.get(here) {
-                named.hold_one(partition, words.clone());
-            }
-            return Err(StoreError::Unavailable(words));
-        }
-        let named = self.stores.get(here).ok_or_else(|| {
-            StoreError::Unavailable(format!(
-                "the record names database {here} for {partition}, which this book does not reach"
-            ))
-        })?;
-        match named.tip(partition)? {
-            // A copy's head, let go at the row's close naming its group:
-            // the target of a move the record switched whose open failed
-            // (`Switched::LetGo`).
-            Some(tip)
-                if tip.held != tip.head
-                    || (row.closed_sequence == Some(tip.head)
-                        && tip.writer_group == Some(row.writer_group)) =>
-            {
-                self.open_switched(partition, row, here)
-            }
-            _ => self.reopen(partition, row),
-        }
-    }
-
-    /// What `partition`, its `row` open, is owed where its `head` in the
-    /// database the row names is not open under it (M2 4.2 step 5): copied
-    /// again where the head is behind its last move's close, or gone, or one
-    /// no writer was admitted under, or at it from an earlier stay, its
-    /// accounts let go there since;
-    /// opened where it is let go, or open exactly at the close under an
-    /// older token naming another group, its let-go alone lost. Nothing
-    /// where it is open.
-    fn owed(&self, partition: &str, row: &Assigned, head: Option<&Head>) -> Result<()> {
-        meridian_changes::moves::points::reached("book.owed.listed", partition)
-            .map_err(StoreError::Unavailable)?;
-        let here = row.database.unwrap_or(0) as usize;
-        let Some(head) = head else {
-            return match row.closed_sequence {
-                Some(closed) => self.copy_again(partition, row, here, closed),
-                None => Ok(()),
-            };
-        };
-        match row.closed_sequence {
-            Some(closed)
-                if head.sequence < closed
-                    || (head.accounts_let_go && head.sequence == closed)
-                    || (!head.let_go && head.sequence == 0 && head.token.epoch == 0) =>
-            {
-                self.copy_again(partition, row, here, closed)
-            }
-            _ if head.let_go => self.open_let_go(partition, row),
-            Some(closed)
-                if head.sequence == closed
-                    && head.token < row.token
-                    && head
-                        .writer_group
-                        .is_some_and(|named| named != row.writer_group) =>
-            {
-                self.open_switched(partition, row, here)
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// `partition` copied again into database `here`, which its open `row`
-    /// names and which lost the end of the copy its move made there: step 3
-    /// run again from the record's row (M2 4.2 step 5; DL 2026-12-23), from
-    /// the one other database that holds it whole at `closed`, its last
-    /// move's close, its accounts not let go there since
-    /// ([`PostgresStore::forget_partition`]) -- its head let go there, or
-    /// back open there under an older token, its let-go lost too, and let
-    /// go again. A database that never held it is none, though it reads the
-    /// same as a close at 0. The copy is compared as a move's is, the record is not
-    /// written, and the row's group opens it: this mover its own, another
-    /// group's writer its own.
-    /// None such, or more than one: named with each database read, nothing
-    /// copied. A database not read copies nothing this time.
-    fn copy_again(&self, partition: &str, row: &Assigned, here: usize, closed: u64) -> Result<()> {
-        let to = self.stores.get(here).ok_or_else(|| {
-            StoreError::Unavailable(format!(
-                "the record names database {here} for {partition}, which this book does not reach"
-            ))
-        })?;
-        let mut whole = Vec::new();
-        let mut read = Vec::new();
-        for (d, store) in self.stores.iter().enumerate() {
-            let head = store.heads_held()?.remove(partition).unwrap_or_default();
-            let tip = store.tip(partition)?.unwrap_or_default();
-            read.push((
-                if head.accounts_let_go {
-                    format!("{}, its accounts let go,", store.named_here())
-                } else {
-                    store.named_here()
-                },
-                tip.head.min(tip.held),
-            ));
-            // A head let go, or open under an older token: every database is
-            // made with one of each partition. At 0 an entry can't tell them
-            // apart, and what the partition holds is its accounts: an open
-            // head there places one.
-            let left = head.let_go
-                || (head.token < row.token
-                    && (closed > 0
-                        || (head.token.epoch > 0 && !store.accounts_in(partition)?.is_empty())));
-            if d != here
-                && left
-                && (tip.head, tip.held) == (closed, closed)
-                && tip.head_digest == tip.held_digest
-            {
-                whole.push(store);
-            }
-        }
-        let [source] = whole[..] else {
-            let words = assignment::close_held_by(partition, closed, whole.len(), &read);
-            to.hold_one(partition, words.clone());
-            return Err(StoreError::Unavailable(words));
-        };
-        if row.writer_group >= self.groups.count() {
-            return Ok(());
-        }
-        let (_, seated) = self.record.as_ref().expect("moves through the record");
-        let generation = Self::seated(seated)
-            .map_err(StoreError::Unavailable)?
-            .seat
-            .generation;
-        let from = source
-            .tip(partition)?
-            .and_then(|tip| tip.writer_group)
-            .unwrap_or(row.writer_group);
-        let switch = |closing: u64| -> std::result::Result<_, String> {
-            if closing != closed {
-                return Err(assignment::not_the_close(
-                    partition,
-                    &source.named_here(),
-                    closed,
-                    closing,
-                ));
-            }
-            self.fence_other(partition, source, from, to, generation)
-                .map_err(|failed| failed.to_string())?;
-            Ok(row.token)
-        };
-        match self.warm_and_switch(
-            partition,
-            row.writer_group,
-            &Asked::default(),
-            from,
-            source,
-            to,
-            Some(&Switching {
-                switch: &switch,
-                closed: Some(closed),
-            }),
-        )? {
-            Ended::Moved(_) => {
-                tracing::warn!(
-                    partition,
-                    group = row.writer_group,
-                    database = here,
-                    closed,
-                    "a partition whose move's copy was lost after its switch is copied again"
-                );
-                Ok(())
-            }
-            Ended::Aborted(..) => Err(StoreError::Unavailable(format!(
-                "{partition} was not copied again into book database {here} at its last move's \
-                 close {closed}: tried again by the next sweep"
-            ))),
-        }
-    }
-
     /// `partition`'s target, in database `here` its `open` row names, let
     /// go as a copy's after the record's switch -- its open failed
     /// ([`Switched::LetGo`]) -- opened from the record (M2 4.2, Crashes,
@@ -824,7 +790,11 @@ impl Mover {
             self.hand_open(partition, row.writer_group);
             return Ok(());
         }
-        let epoch = self.stores[here].open_moved_in(partition, row)?;
+        let epoch = self.stores[here].open_moved_in(
+            partition,
+            row,
+            self.reading(partition, row)?.as_ref(),
+        )?;
         tracing::info!(
             partition,
             group = row.writer_group,
@@ -839,9 +809,10 @@ impl Mover {
     /// again there from that database's own chain under the row's token,
     /// named its group (4.2, Abort: the source's head reopened under A's
     /// unchanged token). One its writer opened since it was listed is left
-    /// as it is, and never held. Refused as fenced where the head is held at a
-    /// token above the row's.
-    // INTERIM(v32): in the book and the lake, a mover that lost its seat, or an open overtaken by a later move, can still open or let go a head on what it read of the ownership record before, and two writers can then hold one partition; ended by each such act reading the record again under the head's lock
+    /// as it is, and one the record says otherwise of by now is left let go;
+    /// neither is held by this. Refused as fenced where the head is held at a
+    /// token above the row's, and where it is open in another database, asked
+    /// under the head's lock ([`Self::open_nowhere_else`]).
     fn reopen(&self, partition: &str, row: &Assigned) -> Result<()> {
         let here = row.database.unwrap_or(0) as usize;
         let source = self.stores.get(here).ok_or_else(|| {
@@ -854,16 +825,29 @@ impl Mover {
         if open(&tip) {
             return Ok(());
         }
-        // Unserved until it opens again (M2 4.2, Abort).
-        source.hold_moving(partition);
-        let holds = tip.map_or(0, |tip| tip.head);
+        let holds = tip.as_ref().map_or(0, |tip| tip.head);
+        let read = self.reading(partition, row)?;
         if let Some(words) = row.short_of_close(partition, &source.named_here(), holds) {
-            source.hold_one(partition, words.clone());
-            return Err(StoreError::Unavailable(words));
+            return Err(source.hold_as_found(partition, read.as_ref(), tip.as_ref(), words));
         }
-        let epoch = match source.reopen_let_go(partition, row.writer_group, row.token) {
+        meridian_changes::moves::points::reached("book.reopen.asked", partition)
+            .map_err(StoreError::Unavailable)?;
+        let settled = || {
+            let tip = tip.as_ref().ok_or_else(|| {
+                StoreError::Unavailable(format!("{partition} has no head to reopen"))
+            })?;
+            self.open_nowhere_else(partition, row, here, tip)
+        };
+        let reopened = source.reopen_settled(
+            partition,
+            row.writer_group,
+            row.token,
+            read.as_ref(),
+            &settled,
+        );
+        let epoch = match reopened {
             Ok(epoch) => epoch,
-            // Opened by its writer between the read and the hold.
+            // Opened by its writer since the read.
             Err(_) if open(&source.tip(partition)?) => {
                 source.serve([partition]);
                 return Ok(());
@@ -887,12 +871,12 @@ impl Mover {
     fn fence_other(
         &self,
         partition: &str,
-        other: &PostgresStore,
-        named: u32,
+        (other, named): (&PostgresStore, u32),
         opener: &PostgresStore,
         generation: u32,
+        read: &meridian_changes::as_read::AsRead,
     ) -> Result<()> {
-        opener.fence_other_side(partition, other, named, generation)
+        opener.fence_other_side(partition, other, named, generation, Some(read))
     }
 
     /// Each move's record journalled through `bus` on `store`'s `~control`
@@ -989,6 +973,8 @@ impl Mover {
     /// databases let it go there and its target's open is owed (the
     /// review's C3) -- or home itself, where its head there is a move's
     /// pointer to its owner level with every other (step 3d; section 6.8).
+    /// Through the record, only ever the database it names: another's head
+    /// is what an earlier move left.
     fn misplaced(&self, partition: &str, owner: u32) -> Result<Option<usize>> {
         let home = meridian_changes::databases::of_group(owner, self.stores.len() as u32) as usize;
         let at_home = self.stores[home].tip(partition)?;
@@ -1004,7 +990,8 @@ impl Mover {
             let Some(tip) = store.tip(partition)? else {
                 continue;
             };
-            if named(&tip) == owner && tip.head > here {
+            // The record asked only of a partition found so.
+            if named(&tip) == owner && tip.head > here && self.in_record(partition, d)? {
                 return Ok(Some(d));
             }
         }
@@ -1013,55 +1000,11 @@ impl Mover {
             .map(|_| home))
     }
 
-    /// `partition`'s accounts let go in each database whose head of it is
-    /// a move's pointer, once its owner's home has opened it: what a move
-    /// copied there before an abort (the review's M4), or left behind
-    /// before its source forgot them (C5). Through the record, once that
-    /// home is open under the record's token for it (M2 4.2 step 5): one
-    /// open there under an older token is not known to be the one its last
-    /// move opened, and the copy let go may be the only whole one. Says how
-    /// many accounts.
-    pub fn let_go_copies(&self, partition: &str) -> Result<usize> {
-        let owner = self.owner_now(partition)?;
-        let home = meridian_changes::databases::of_group(owner, self.stores.len() as u32) as usize;
-        let opened = self.stores[home]
-            .heads_held()?
-            .remove(partition)
-            .filter(|head| !head.let_go);
-        let Some(opened) = opened else {
-            return Ok(0);
-        };
-        if let Some((open, _)) = &self.record {
-            let item = Item {
-                store: "bor".into(),
-                item: partition.to_string(),
-            };
-            let row = open()
-                .map_err(|failed| meridian_changes::seat::silent(&failed))
-                .and_then(|mut client| assignment::now(&mut client, &item))
-                .map_err(StoreError::Unavailable)?;
-            let its = row.is_some_and(|row| {
-                row.moving_to.is_none()
-                    && row.database == Some(home as u32)
-                    && row.token == opened.token
-            });
-            if !its {
-                return Ok(0);
-            }
-        }
-        let mut gone = 0;
-        for (d, store) in self.stores.iter().enumerate() {
-            if d == home {
-                continue;
-            }
-            let pointer = store
-                .tip(partition)?
-                .is_some_and(|tip| tip.let_go && tip.head <= opened.sequence);
-            if pointer {
-                gone += store.forget_partition(partition)?;
-            }
-        }
-        Ok(gone)
+    /// Whether the record's row of `partition` names database `d` now, or no
+    /// row or no record says.
+    fn in_record(&self, partition: &str, d: usize) -> Result<bool> {
+        let named = self.assigned_now(partition)?.and_then(|row| row.database);
+        Ok(named.is_none_or(|named| named as usize == d))
     }
 
     /// The group that owns `partition` now, as its source database's head
@@ -1120,6 +1063,11 @@ impl Mover {
                 field: "partition",
                 words: format!("a move of {partition} is under way: ask again once it ends"),
             });
+        }
+        if let Some(row) = self.assigned_now(partition)? {
+            if let Some(refused) = self.open_past_the_count(partition, &row)? {
+                return Err(refused);
+            }
         }
         Ok(from)
     }
@@ -1191,17 +1139,36 @@ impl Mover {
         meridian_changes::moves::points::reached("book.move.intended", partition)
             .map_err(StoreError::Unavailable)?;
         let switch_asked = std::cell::Cell::new(false);
+        let reading = match &intended {
+            Some(intended) => self.reading(partition, &intended.moving)?,
+            None => None,
+        };
+        let across = !Arc::ptr_eq(source, to);
         let switch = |intended: &Intended, closing: u64| {
+            // Let go by an earlier move, for a writer group past the count:
+            // looked at under its lock as the sweep's finish does.
+            if let Some(read) = reading
+                .as_ref()
+                .filter(|read| self.past_the_count(read.row()))
+            {
+                source
+                    .mark_source(partition, read, closing, whole::Before::Switch { across })
+                    .map_err(|failed| failed.to_string())?;
+            }
             switch_asked.set(true);
             self.switch_record(intended, closing)
         };
-        let closed = intended
-            .as_ref()
-            .and_then(|intended| intended.moving.closed_sequence);
         let switch = intended
             .as_ref()
             .map(|intended| move |closing: u64| switch(intended, closing));
-        let switching = switch.as_ref().map(|switch| Switching { switch, closed });
+        let switching = switch
+            .as_ref()
+            .zip(reading.as_ref())
+            .map(|(switch, read)| Switching {
+                switch,
+                read,
+                owed: None,
+            });
         let ended = self.warm_and_switch(
             partition,
             target,
@@ -1219,10 +1186,41 @@ impl Mover {
             match &ended {
                 Ok(Ended::Aborted(..)) => self.abort_record(intended),
                 Err(_) if !switch_asked.get() && open_here() => self.abort_record(intended),
+                // The seat of its source's group taken since it was let go:
+                // undone here, not at the next sweep (4.2, a take between
+                // the two).
+                Err(_)
+                    if reading
+                        .as_ref()
+                        .is_some_and(|read| read.not_changed().is_err()) =>
+                {
+                    self.undo_let_go(partition, intended)
+                }
                 _ => {}
             }
         }
         ended
+    }
+
+    /// A move of `partition` let go and not switched, its row changed since
+    /// by a take of its source's group: undone from the record, as the sweep
+    /// undoes one. Left to the next sweep where that is refused.
+    fn undo_let_go(&self, partition: &str, intended: &Intended) {
+        let (Some((open, _)), Some(target)) = (&self.record, intended.moving.moving_to) else {
+            return;
+        };
+        let ended = open()
+            .and_then(|mut record| assignment::now(&mut record, &intended.item))
+            .map_err(StoreError::Unavailable)
+            .and_then(|row| match row {
+                Some(row) if intended.moving.only_taken_since(&row) => {
+                    self.finish_or_undo_one(partition, &row, target, true)
+                }
+                _ => Ok(None),
+            });
+        if let Err(failed) = ended {
+            tracing::warn!(partition, %failed, "a move let go and not switched is left to the next sweep");
+        }
     }
 
     /// [`Self::run_alone`]'s warm, gate, hold and switch, `switching` the
@@ -1239,7 +1237,8 @@ impl Mover {
         switching: Option<&Switching<'_>>,
     ) -> Result<Ended> {
         let across = !Arc::ptr_eq(source, to);
-        let closed = switching.and_then(|switching| switching.closed);
+        let read = switching.map(|switching| switching.read);
+        let closed = read.and_then(|read| read.row().closed_sequence);
         let aborted = |cause: MoveAbortCause, finding: Option<IntegrityFinding>| {
             Ended::Aborted(
                 PartitionMoveAborted {
@@ -1254,8 +1253,18 @@ impl Mover {
                 finding,
             )
         };
+        // A finish's target is whole already: its mark and its accounts are
+        // kept, whatever stops the finish.
+        let finish = read.filter(|_| {
+            switching.is_some_and(|switching| switching.owed == Some(back_open::Owed::Finish))
+        });
+        let not_changed = || crate::postgres::not_changed(partition, read);
         // Warm: across databases, the partition copied, then its change log.
         let mut copied = if across {
+            match finish {
+                Some(read) => to.begin_finish(partition, read)?,
+                None => to.begin_copy(partition, read)?,
+            }
             to.copy_partition_from(source, partition, 0)?
         } else {
             0
@@ -1267,6 +1276,7 @@ impl Mover {
         let gate = Instant::now();
         let mut ready = false;
         loop {
+            not_changed()?;
             ready = ready || to.group_ready(target)?;
             if !ready {
                 if gate.elapsed() >= self.settings.switch {
@@ -1331,14 +1341,20 @@ impl Mover {
                 // Its source let go: not aborted, but finished or undone
                 // later, and the copy's accounts are what a finish opens
                 // (M2 4.2, Crashes).
-                if across && matches!(source.tip(partition), Ok(Some(tip)) if !tip.let_go) {
-                    self.let_go_aborted(source, to, partition, closed);
+                if across
+                    && finish.is_none()
+                    && matches!(source.tip(partition), Ok(Some(tip)) if !tip.let_go)
+                {
+                    self.let_go_aborted(source, to, partition, closed, read);
                 }
                 return Err(failed);
             }
         };
-        if across && !matches!(switched, Switched::Moved { .. } | Switched::LetGo { .. }) {
-            self.let_go_aborted(source, to, partition, closed);
+        if across
+            && finish.is_none()
+            && !matches!(switched, Switched::Moved { .. } | Switched::LetGo { .. })
+        {
+            self.let_go_aborted(source, to, partition, closed, read);
         }
         match switched {
             Switched::Moved { closing, epoch } | Switched::LetGo { closing, epoch } => {
@@ -1348,7 +1364,7 @@ impl Mover {
                 if across && opened && matches!(switched, Switched::Moved { .. }) {
                     // Moved, whatever comes of this: never an error that
                     // reads as the source still owning (the review's C8).
-                    match source.forget_partition(partition) {
+                    match self.let_go_moved(source, to, partition) {
                         Ok(gone) => tracing::info!(
                             partition,
                             accounts = gone,
@@ -1418,46 +1434,6 @@ impl Mover {
                 finding.check = meridian_domain::v1::IntegrityCheck::MemberDigest as i32;
                 Ok(aborted(MoveAbortCause::Digest, Some(finding)))
             }
-        }
-    }
-}
-
-impl Mover {
-    /// What an aborted move copied into `to` of `partition`'s accounts let
-    /// go there, where its head is let go (the review's M4, C5). Kept where
-    /// `source` is not known to hold the partition through its last move's
-    /// close, `closed`, or as far as `to` does: `to`'s may be the one whole
-    /// copy. Kept too where either head was not read.
-    fn let_go_aborted(
-        &self,
-        source: &PostgresStore,
-        to: &PostgresStore,
-        partition: &str,
-        closed: Option<u64>,
-    ) {
-        let holds = |store: &PostgresStore| match store.tip(partition) {
-            Ok(tip) => tip.map(|tip| tip.head),
-            Err(failed) => {
-                tracing::warn!(partition, %failed, "an aborted move's head was not read");
-                None
-            }
-        };
-        let (Some(holds), Some(there)) = (holds(source), holds(to)) else {
-            return;
-        };
-        if holds < closed.unwrap_or(0).max(there) {
-            tracing::warn!(
-                partition,
-                holds,
-                closed,
-                there,
-                "an aborted move's source holds less than its last move closed at, or than its \
-                 target: the target's accounts are kept"
-            );
-            return;
-        }
-        if let Err(failed) = to.forget_partition(partition) {
-            tracing::warn!(partition, %failed, "an aborted move's copies are let go on the sweep");
         }
     }
 }

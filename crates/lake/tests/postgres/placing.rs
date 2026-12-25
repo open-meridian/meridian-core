@@ -383,6 +383,154 @@ fn a_one_group_lake_begins_a_new_dataset_as_before_placing_nothing() {
     assert_eq!(held(&record, &dataset), None, "nothing placed");
 }
 
+/// A one-group lake given the record as its binary gives it, its dataset
+/// begun with no row there. With the record silent its raise is refused,
+/// at a take and at a look on a new timeline, saying so, and its writes are
+/// refused, never fenced; the next look after the record answers raises it,
+/// with no restart. Replaced by another member, it writes nothing: refused
+/// to be asked again while the record is silent, fenced once it answers.
+#[test]
+fn a_one_group_lake_raises_a_dataset_the_record_holds_no_row_of_once_it_answers() {
+    use meridian_changes::timeline::Timeline;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let component = "lake-place-test-one";
+    let (url, first) = isolated("place_one_silent");
+    let dataset = unique("coinbase-1:one");
+    write(&first, &dataset, "o0").expect("begun");
+    drop(first);
+    let record = Scratch::ownership_record(
+        &test_database(),
+        &unique("place_one_silent_record").replace(['-', ':'], "_"),
+    );
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    client
+        .execute("SELECT ownership_seed_seat('lake', 1, 0, 1)", &[])
+        .unwrap();
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
+    let seat = Seat {
+        store: "lake".into(),
+        writer_group: 0,
+        writer_groups: 1,
+    };
+    let answering = opener(&record);
+    let last = Arc::new(std::sync::Mutex::new(None));
+    let take = {
+        let (open, seat, last) = (Arc::clone(&answering), seat.clone(), Arc::clone(&last));
+        move || {
+            let taken =
+                meridian_changes::seat::take_items(&*open, &seat, "lake-0", "a test's writer")
+                    .unwrap();
+            *last.lock().unwrap() = Some(taken.token);
+            taken
+        }
+    };
+    let silent = Arc::new(AtomicBool::new(true));
+    let open: Arc<OpenRecord> = {
+        let silent = Arc::clone(&silent);
+        Arc::new(move || match silent.load(Ordering::SeqCst) {
+            true => Err("connection refused".to_string()),
+            false => answering(),
+        })
+    };
+    let store = Arc::new(
+        PostgresStore::connect(&url, 4)
+            .unwrap()
+            .retaking_as(component),
+    );
+    PostgresStore::all_through_record(
+        &[Arc::clone(&store)],
+        Some((
+            open,
+            Arc::new(move || {
+                last.lock().unwrap().map(|seat| assignment::Mover {
+                    holder: "lake-0".into(),
+                    seat,
+                })
+            }),
+        )),
+    );
+    let was = head_row(&url, &dataset);
+    let refused = |key: &str| match write(&store, &dataset, key) {
+        Err(StoreError::Unavailable(words)) => words,
+        other => panic!("refused, to be asked again: {other:?}"),
+    };
+
+    let taken = take();
+    let first = taken.token;
+    let by = meridian_changes::TookOver {
+        member: "lake-0".into(),
+        token: Some(taken.token),
+        items: taken.items,
+        ..meridian_changes::TookOver::unnamed("a test's takeover")
+    };
+    match Store::take_over(store.as_ref(), &by) {
+        Err(StoreError::Unavailable(words)) => assert!(words.contains(CONTROL_SILENT), "{words}"),
+        other => panic!("raised, the record not read: {other:?}"),
+    }
+    refused("early");
+    assert_eq!(head_row(&url, &dataset), was, "nothing raised or written");
+    silent.store(false, Ordering::SeqCst);
+    let look = store.follow_timeline().unwrap();
+    assert!(matches!(look, Timeline::First), "{look:?}");
+    let raised = |token: Token| {
+        let (_, epoch, generation, _) = head_row(&url, &dataset).unwrap();
+        assert_eq!(
+            (epoch as u64, generation as u32),
+            (token.epoch, token.generation)
+        );
+    };
+    raised(first);
+    write(&store, &dataset, "o1").expect("written with no restart");
+
+    let retaken = Arc::new(std::sync::Mutex::new(first));
+    meridian_changes::seat::retake_through(component, {
+        let retaken = Arc::clone(&retaken);
+        Arc::new(move |_: &meridian_changes::TookOver, _: u64| {
+            let taken = take();
+            *retaken.lock().unwrap() = taken.token;
+            Ok(taken)
+        })
+    });
+    silent.store(true, Ordering::SeqCst);
+    store.known_by("another/00000001");
+    match store.follow_timeline().unwrap() {
+        Timeline::NotRetaken(why) => assert!(why.contains(CONTROL_SILENT), "{why}"),
+        other => panic!("raised, the record not read: {other:?}"),
+    }
+    raised(first);
+    silent.store(false, Ordering::SeqCst);
+    store.follow_timeline().unwrap();
+    raised(*retaken.lock().unwrap());
+    write(&store, &dataset, "o2").expect("written on the new timeline");
+    assert_eq!(held(&record, &dataset), None, "nothing placed");
+
+    // Replaced: another member takes the seat and raises its take here.
+    let next = PostgresStore::connect(&url, 4).unwrap();
+    let taken =
+        meridian_changes::seat::take_items(&*opener(&record), &seat, "lake-1", "a test's writer")
+            .unwrap();
+    let by = meridian_changes::TookOver {
+        member: "lake-1".into(),
+        token: Some(taken.token),
+        items: taken.items,
+        ..meridian_changes::TookOver::unnamed("a test's takeover")
+    };
+    Store::take_over(&next, &by).expect("raised by the next");
+    raised(taken.token);
+    let holds = store.range_tip(&dataset).unwrap();
+    silent.store(true, Ordering::SeqCst);
+    let words = refused("above");
+    assert!(words.contains(CONTROL_SILENT), "{words}");
+    silent.store(false, Ordering::SeqCst);
+    let fenced = write(&store, &dataset, "above");
+    assert!(matches!(fenced, Err(StoreError::Fenced(_))), "{fenced:?}");
+    assert_eq!(store.range_tip(&dataset).unwrap(), holds, "nothing written");
+    write(&next, &dataset, "o3").expect("written by the next");
+    // The re-take is kept for as long as the process, and it holds the
+    // record: its last clone is never dropped.
+    record.drop_now();
+}
+
 /// R3 F3 (M2 3.3 N1, the token the record answered for that act; liveness):
 /// a dataset placed under a generation that its database's heads have
 /// passed before its head is made -- a restore's raise, and a take at the

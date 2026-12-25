@@ -24,12 +24,14 @@ use meridian_domain::v1::{
     EntitlementsChangedEvent, InstrumentType, ObservationsWantedEvent, SourcePriority,
 };
 
+mod heads;
 mod look;
 mod moves;
 mod pinned;
 mod placing;
 pub(crate) use placing::whereabouts_unread;
 mod seed;
+pub(crate) use heads::at_look;
 pub use moves::{Head, RangeTip, Standing, SwitchTimes, Switched, Switching};
 pub use seed::SeedHeld;
 
@@ -818,7 +820,6 @@ impl PostgresStore {
     ) -> Result<(i32, i64)> {
         // An item its member holds and does not serve (M2 4.1, the new owner's
         // side, per item; E3) is refused by name, never written without it.
-        // INTERIM(v32): a write to a head above or below its writer's token, and every write to a range held as short of its last move's close until its mover has copied it, though the ownership record was asked before the lock too, reads the record with the dataset's lock held, so the dataset's other writes wait too: up to 5 s to connect to each address and 5 s a statement, which the record's server enforces; a server process that stops answering on a host still up is waited for with no bound, there and by a write to a held range before it takes a lock, which its dataset's next writes in the same process wait behind; until the record's reads have a deadline of their own, and a held range is compared with the answer read before the lock
         self.served_now(tx, key)?;
         // This writer's token for this item (M2 2.3: a token per item), read
         // once with the identity it was made good on.
@@ -3861,6 +3862,13 @@ impl Store for PostgresStore {
             }))
     }
 
+    fn least_point(&self, stream: &str) -> Result<crate::store::LeastPoint> {
+        let homed = |group: u32| {
+            meridian_changes::databases::of_group(group, self.databases) == self.database
+        };
+        moves::least_point(&mut *self.conn()?, stream, (self.groups.count(), &homed))
+    }
+
     fn write_ahead_carried(&self, from: &str, to: &str, made_ns: i64) -> Result<bool> {
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
@@ -5064,7 +5072,12 @@ impl Store for PostgresStore {
         }
         self.epoch_now()?;
         for range in self.held_ranges(dataset) {
-            self.ask_held(&range)?;
+            // One its row here gives another group is not compared below.
+            let named = self.range_tip(&range)?.and_then(|tip| tip.writer_group);
+            let group = self.group_named(&range, named.map(|group| group as i32));
+            if !several || group == self.groups.mine() {
+                self.ask_held(&range)?;
+            }
         }
         let mut conn = self.conn()?;
         transaction::write(&mut conn, unavailable, |tx| {
@@ -5845,8 +5858,13 @@ impl Store for PostgresStore {
         self.fence.hold_taken(by);
         // Not looked at first (`conn`): this raise is what a look would do,
         // and only it ends the deposed writer's session it may wait for.
-        let mut conn = self.pool.get().map_err(unavailable)?;
-        self.take_over_on(&mut conn, by)
+        // Unless a look raised it here already: never twice (M2 4.6).
+        if !self.raise_held(by)? {
+            return Err(StoreError::Unavailable(
+                meridian_changes::timeline::NOT_RETAKEN.into(),
+            ));
+        }
+        Ok(self.fence.epoch())
     }
 
     fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {

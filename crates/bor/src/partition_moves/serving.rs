@@ -297,5 +297,11 @@ fn rebalance_one(mover: &Mover, partition: &str) -> Option<Result<Ended>> {
             return None;
         }
     }
-    Some(mover.run_alone(partition, target, &Asked::default(), away))
+    // Its row's writer group past the count: open, it stands as it is; let
+    // go, the sweep moved it on or held it.
+    match mover.assigned_now(partition) {
+        Ok(Some(row)) if mover.past_the_count(&row) => None,
+        Ok(_) => Some(mover.run_alone(partition, target, &Asked::default(), away)),
+        Err(failed) => Some(Err(failed)),
+    }
 }

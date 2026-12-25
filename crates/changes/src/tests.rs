@@ -554,6 +554,7 @@ fn an_item_whose_database_did_not_answer_is_refused_by_name_until_it_does() {
                 epoch: 45,
             },
             closed_sequence: None,
+            item_epoch: None,
         },
     };
     let seat = crate::token::Token {
@@ -649,6 +650,19 @@ fn an_item_held_for_a_reason_read_is_told_from_one_not_answered_for() {
     assert!(!fence.is_stated("P4", "no answer") && fence.is_held_as_recorded("P4"));
     fence.record_answered("P4", Err("elsewhere".into()));
     assert!(fence.is_stated("P4", "elsewhere"));
+}
+
+/// What a mover found of an item it owes is a reason read only where it is
+/// a mismatch: an open not made yet is waited for, never passed over.
+#[test]
+fn an_item_whose_open_is_owed_is_told_from_one_held_as_a_mismatch() {
+    let fence = Fence::new();
+    fence.hold_owed("P1", "why".into(), true);
+    fence.hold_owed("P2", "why".into(), false);
+    assert_eq!(
+        ["P1", "P2"].map(|item| fence.is_stated(item, "why")),
+        [true, false]
+    );
 }
 
 /// M2 3.3, 4.6: a writer's token and the identity it was made good on are

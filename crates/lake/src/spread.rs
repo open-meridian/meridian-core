@@ -520,6 +520,7 @@ impl Spread {
                 best = (tip.head, d as u32);
             }
         }
+        // INTERIM(v32): the home's row is taken to stand level where it is only let go, at the head another database holds the range open at (a move home undone after its copy, or one moved out and not written since, its count then lowered), so the range's writes go to the home, which refuses each as moving, and are written nowhere until a move home is made or the count is raised again; ended by rows PR 1b, which asks the ownership record
         if best.1 != home
             && self
                 .database(home)
@@ -1110,6 +1111,21 @@ impl Store for Spread {
             return Ok(Some(at));
         }
         self.furthest_position(key, group)
+    }
+
+    fn least_point(&self, stream: &str) -> Result<crate::store::LeastPoint> {
+        let mut least = crate::store::LeastPoint::default();
+        for store in &self.stores {
+            let point = store.least_point(stream)?;
+            least.at = least.at.into_iter().chain(point.at).min();
+            least.ranges.extend(point.ranges);
+            // A test makes an open here, between the databases' reads.
+            if cfg!(debug_assertions) {
+                meridian_changes::moves::points::reached("lake.lowest.database", stream)
+                    .map_err(crate::store::StoreError::Unavailable)?;
+            }
+        }
+        Ok(least)
     }
 
     fn range_between(&self, dataset: &str) -> Result<bool> {

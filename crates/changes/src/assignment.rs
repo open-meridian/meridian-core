@@ -86,6 +86,22 @@ pub struct Assigned {
     /// it (M2 2.2; 4.2 step 4): its database holds it whole only from there
     /// on. None where no switch wrote one.
     pub closed_sequence: Option<u64>,
+    /// Its own epoch, which its last switch minted: its token's is the
+    /// greater of this and its group's seat's, and rises with every take of
+    /// that seat. None where the record does not answer it (a record before
+    /// configuration migration 0046): what needs it is then not decided.
+    pub item_epoch: Option<u64>,
+}
+
+/// `row`'s `item_epoch`, by name: none where the record's function has no
+/// such column yet.
+fn item_epoch(row: &postgres::Row) -> Result<Option<u64>, postgres::Error> {
+    const COLUMN: &str = "item_epoch";
+    if !row.columns().iter().any(|column| column.name() == COLUMN) {
+        return Ok(None);
+    }
+    let epoch: Option<i64> = row.try_get(COLUMN)?;
+    Ok(epoch.and_then(|epoch| u64::try_from(epoch).ok()))
 }
 
 impl Assigned {
@@ -99,6 +115,18 @@ impl Assigned {
         self.closed_sequence
             .filter(|closed| holds < *closed)
             .map(|closed| not_the_close(item, place, closed, holds))
+    }
+
+    /// Whether `now`, the item's row read again, differs from this one in
+    /// its token alone: a take of its group's seat since, and no other move
+    /// (M2 4.2, Crashes).
+    pub fn only_taken_since(&self, now: &Self) -> bool {
+        let token = now.token;
+        self.token != token
+            && Self {
+                token,
+                ..self.clone()
+            } == *now
     }
 
     /// Whether the record places the item in another writer group than
@@ -162,14 +190,21 @@ pub fn not_moved_short(
 /// last move closed at `closed`, and it is not copied again: `whole` other
 /// databases hold it there, not one. Each database read is named with the
 /// sequence it holds the item through (M2 4.2 step 5; 10.16).
-pub fn close_held_by(item: &str, closed: u64, whole: usize, read: &[(String, u64)]) -> String {
+pub fn close_held_by(
+    item: &str,
+    closed: u64,
+    whole: usize,
+    read: &[(String, u64)],
+    kept: Option<String>,
+) -> String {
     let read: Vec<String> = read
         .iter()
         .map(|(place, holds)| format!("{place} holds it through {holds}"))
         .collect();
-    let why = match whole {
-        0 => "no database holds the close".to_string(),
-        several => format!(
+    let why = match (kept, whole) {
+        (Some(kept), _) => kept,
+        (None, 0) => "no database holds the close".to_string(),
+        (None, several) => format!(
             "{several} other databases hold the close, and which is its source is \
                             not known"
         ),
@@ -189,9 +224,8 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
     const READ: &str = "the read of the item (SELECT ownership_item_now)";
     let row = client
         .query_one(
-            "SELECT writer_group, database, state, target_group, target_database, generation, epoch,
-                    closed_sequence
-               FROM ownership_item_now($1, $2)",
+            // Every column it answers: `item_epoch` is absent before 0046.
+            "SELECT * FROM ownership_item_now($1, $2)",
             &[&item.store, &item.item],
         )
         .map_err(|failed| {
@@ -224,6 +258,7 @@ pub fn now(client: &mut postgres::Client, item: &Item) -> Result<Option<Assigned
                 epoch: u64::try_from(epoch).unwrap_or_default(),
             },
             closed_sequence: closed.map(|closed| u64::try_from(closed).unwrap_or_default()),
+            item_epoch: item_epoch(&row)?,
         }))
     };
     read().map_err(|failed| format!("{READ}: {}", said(&failed)))
@@ -355,9 +390,8 @@ pub fn list(
     let group = writer_group.map(|group| i32::try_from(group).unwrap_or(i32::MAX));
     let rows = client
         .query(
-            "SELECT watermark, seat_epoch, item, writer_group, database, state, target_group,
-                    target_database, generation, epoch, closed_sequence
-               FROM ownership_list_items($1, $2)",
+            // Every column it answers, as [`now`].
+            "SELECT * FROM ownership_list_items($1, $2)",
             &[&store, &group],
         )
         .map_err(|failed| format!("{READ}: {}", said(&failed)))?;
@@ -397,6 +431,7 @@ pub fn list(
                     closed_sequence: row
                         .try_get::<_, Option<i64>>(10)?
                         .map(|closed| u64::try_from(closed).unwrap_or_default()),
+                    item_epoch: item_epoch(row)?,
                 },
             });
         }

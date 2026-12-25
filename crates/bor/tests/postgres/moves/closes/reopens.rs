@@ -38,7 +38,7 @@ fn a_partition_opened_since_the_sweep_listed_it_is_not_held() {
         &partition,
         Arc::new(move |partition: &str| -> Result<(), String> {
             writer
-                .reopen_let_go(partition, row.writer_group, row.token)
+                .reopen_let_go(partition, row.writer_group, row.token, None)
                 .expect("opened by its writer");
             Ok(())
         }),
@@ -48,4 +48,35 @@ fn a_partition_opened_since_the_sweep_listed_it_is_not_held() {
     assert_eq!(head(&url, &partition).3, "open");
     store.serves(&partition).expect("served, its head open");
     super::super::super::seats::act_once(store.as_ref(), &account).expect("written");
+}
+
+/// A third database holds more than the head let go, let go there too: it
+/// was written to by a move the record does not hold. Neither an undone
+/// move's source nor a copy is opened behind it by the sweep.
+#[test]
+fn a_head_let_go_is_not_opened_behind_another_databases_rows() {
+    let undone = written_in_the_first("bor_reopen_behind", 3);
+    undone.set(0, "state = 'let-go', copy_whole = true");
+    let copied = moved_across("bor_open_behind", 3);
+    super::back_open::in_record(&copied, "writer_group = 0");
+    copied.set(1, "writer_group = 0");
+    for (moved, here) in [(undone, 0), (copied, 1)] {
+        moved.also_let_go_in(2);
+        moved.set(2, "sequence = sequence + 1");
+        let before = moved.heads();
+        moved.sweep("bor-0-next");
+        assert_eq!(moved.heads(), before, "opened in database {here}");
+        let words = moved.stores[here]
+            .serves(&moved.partition)
+            .expect_err("held")
+            .to_string();
+        assert!(
+            words.contains("book database 2 holds it through"),
+            "{words}"
+        );
+        // Settled by hand, the next sweep opens it.
+        moved.set(2, "sequence = sequence - 1");
+        moved.sweep("bor-0-later");
+        assert_eq!(head(&moved.urls[here], &moved.partition).3, "open");
+    }
 }

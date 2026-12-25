@@ -15,6 +15,9 @@ pub(crate) struct Unserved {
     /// One held so, whose row the record answered since, and placed here
     /// ([`Fence::record_answered`]).
     answered: bool,
+    /// What its mover found of an item it owes, and set: whether that is a
+    /// mismatch ([`Fence::hold_owed`]).
+    owed: Option<bool>,
     /// Held for a reason read, not for want of an answer
     /// ([`Fence::hold_stated`]).
     stated: bool,
@@ -26,6 +29,7 @@ impl Unserved {
             why,
             as_recorded,
             answered: false,
+            owed: None,
             stated,
         }
     }
@@ -88,6 +92,38 @@ impl Fence {
     pub fn hold_as_recorded(&self, item: &str, why: String, stated: bool) {
         self.unserved()
             .insert(item.to_string(), Unserved::new(why, true, stated));
+    }
+
+    /// [`Fence::hold_one`], for what the store's mover found of an item whose
+    /// last move is still owed: a `mismatch` of what the databases hold,
+    /// which no open ends and is a reason read ([`Fence::hold_stated`]), or
+    /// an open not made yet: a database that did not answer, or a count to
+    /// be raised. Either ends by what the mover finds next
+    /// ([`Fence::settled`]).
+    pub fn hold_owed(&self, item: &str, why: String, mismatch: bool) {
+        let mut held = Unserved::new(why, false, mismatch);
+        held.owed = Some(mismatch);
+        self.unserved().insert(item.to_string(), held);
+    }
+
+    /// The words `item` is held with as a mismatch, where it is.
+    pub fn mismatch(&self, item: &str) -> Option<String> {
+        let unserved = self.unserved();
+        let held = unserved.get(item).filter(|held| held.owed == Some(true));
+        held.map(|held| held.why.clone())
+    }
+
+    /// The mover found nothing more against `item`: its own hold of it
+    /// ends ([`Fence::hold_owed`]), and any other stays.
+    pub fn settled(&self, item: &str) {
+        self.unserved()
+            .retain(|held, why| held != item || why.owed.is_none());
+    }
+
+    /// `item` is open here: served, unless it was held as a mismatch since.
+    pub fn serve_opened(&self, item: &str) {
+        self.unserved()
+            .retain(|held, why| held != item || why.owed == Some(true));
     }
 
     /// Whether `item` is held so.

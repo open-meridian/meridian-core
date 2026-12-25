@@ -130,7 +130,7 @@ fn a_move_whose_source_let_go_short_of_the_close_is_not_finished() {
 }
 
 /// A partition open in database 1, its source let go whole in database 0.
-fn open_across(tag: &str) -> MovedAcross {
+pub(super) fn open_across(tag: &str) -> MovedAcross {
     let moved = moved_across(tag, 2);
     let (_, opened) = moved.open_asked();
     assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
@@ -138,7 +138,7 @@ fn open_across(tag: &str) -> MovedAcross {
 }
 
 /// `partition` in `url` back at the entry before its last, its head open.
-fn end_lost(url: &str, partition: &str) -> i64 {
+pub(super) fn end_lost(url: &str, partition: &str) -> i64 {
     let (left, digest) = tail_lost(url, partition);
     losing(url)
         .execute(
@@ -151,7 +151,7 @@ fn end_lost(url: &str, partition: &str) -> i64 {
 
 impl MovedAcross {
     /// Moved back to group 0, in database 0, by a mover of its own.
-    fn moved_back(&self) -> meridian_bor::store::Result<Ended> {
+    pub(super) fn moved_back(&self) -> meridian_bor::store::Result<Ended> {
         mover_over(
             self.stores.clone(),
             self.stores[0].groups(),

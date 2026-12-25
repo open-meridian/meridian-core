@@ -4422,18 +4422,35 @@ def made_again_since(s, began, what):
             f"({', '.join(said) or 'no lake pod said so'})")
 
 
+TAKES_BACK = " takes back "
+
+
+def least_kept(kept):
+    """The least sequence `lake_write_ahead` holds under each stream
+    identity, of the rows whose key and sequence are `kept`."""
+    least = {}
+    for line in psql("select stream, sequence from lake_write_ahead "
+                     f"where stream like '{WRITE_AHEAD_STREAM}.%'", quiet=True).splitlines():
+        key, _, sequence = line.rpartition("|")
+        identity = key.partition(TAKES_BACK)[0].split(".")[1]
+        if identity.isdigit() and kept(key, int(sequence)):
+            least[identity] = min(least.get(identity, int(sequence)), int(sequence))
+    return least
+
+
 def write_ahead_places():
     """The lake's committed places in its write-ahead streams, by stream
     identity (item 191: kept under `LAKE_WRITE_AHEAD.<identity>`, and
     `.group-<g>` past group 0): each identity's slowest group's sequence."""
-    places = {}
-    for line in psql("select stream, sequence from lake_write_ahead "
-                     f"where stream like '{WRITE_AHEAD_STREAM}.%'", quiet=True).splitlines():
-        key, _, sequence = line.partition("|")
-        identity = key.split(".")[1]
-        if identity.isdigit():
-            places[identity] = min(places.get(identity, int(sequence)), int(sequence))
-    return places
+    return least_kept(lambda key, sequence: TAKES_BACK not in key)
+
+
+def write_ahead_points():
+    """The take-back points kept beside those places, by stream identity:
+    `<a group's key> takes back <range>`, where a move between databases
+    takes its target back to at an open it still owes. The least of each
+    identity's; -1 takes nothing back, and is none."""
+    return least_kept(lambda key, sequence: TAKES_BACK in key and sequence >= 0)
 
 
 # The generation floor a raise wrote, held over every upgrade the move makes
@@ -4595,11 +4612,14 @@ def reconfigure(s):
                 # retry already sent again, is in it too (the review of item
                 # 191's finding 10).
                 places = write_ahead_places()
-                place = places[max(places, key=int)] if places else 0
-                past = max(0, max(reached) - place)
+                newest = max(places, key=int) if places else None
+                place = places.get(newest, 0)
+                # A range's open still owed takes again from its point.
+                point = write_ahead_points().get(newest)
+                past = max(0, max(reached) - (place if point is None else min(place, point)))
                 figure("reconfigure: writes the write-ahead stream held past the lake's slowest group's "
                        "place leaving ha (at most this many stranded)",
-                       stranded_at_most=past, reached=max(reached), place=place)
+                       stranded_at_most=past, reached=max(reached), place=place, takes_back_to=point)
                 extra["stranded_at_most"] = past
                 identities_before = set(places)
                 left_ha_ns = time.time_ns()

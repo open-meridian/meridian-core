@@ -183,33 +183,76 @@ pub fn group_key(stream: &str, group: u32) -> String {
     }
 }
 
+/// How often [`lowest_place`] reads the places, at most: a move is several
+/// commits, so one made meanwhile can spoil two readings running, seldom
+/// three.
+const READ_AT_MOST: usize = 4;
+
 /// The lowest place any writer group takes the stream kept as `base` from
 /// next, this group's being `mine` (the review of 4c, fix B item 2): what
 /// the stream's age bound is held to, since a write is dropped unrecorded
 /// where any group whose rows it carries has not passed it. Each group's
 /// position as its database keeps it -- a group with none takes the stream
-/// from its first -- and any place kept under a group's key beside a
-/// move's pointer in another's: where a switch between databases takes its
-/// target back to, at its open. One group, `mine`. Read through
-/// [`Lake::group_position`], as an answer spanning groups reads them.
+/// from its first -- and any place kept under a group's key in another's
+/// database. And each range's take-back point: where a switch between
+/// databases takes its target back to, at an open it still owes
+/// ([`Lake::least_point`]), and the place of a group past the count that a
+/// range's row let go still names. Read through [`Lake::group_position`], as an
+/// answer spanning groups reads them. A database that does not answer gives
+/// no lowest place, never one without it.
+///
+/// The points and the ranges' rows are read before the places and after
+/// them, and the answer stands only where no range's row changed between:
+/// an open deletes its point as it takes its target's place back, and a
+/// let-go keeps one as its source may go on past it, so with either made
+/// meanwhile both could be missed. Read again then, [`READ_AT_MOST`] times
+/// in all; past them no place is answered, as where a database is silent.
 pub fn lowest_place(lake: &Lake, base: &str, mine: u64) -> Result<u64, StoreError> {
     let groups = lake.groups();
-    let mut lowest = mine;
-    for group in 0..groups.count() {
-        let key = group_key(base, group);
-        for kept_by in 0..groups.count() {
-            if (group, kept_by) == (groups.mine(), groups.mine()) {
-                continue;
-            }
-            let place = match lake.group_position(&key, kept_by)? {
-                Some(at) => at.sequence + 1,
-                None if kept_by == group => 1,
-                None => continue,
-            };
-            lowest = lowest.min(place);
+    let between = |read: &str| {
+        // A test moves a range here, between the reads.
+        if cfg!(debug_assertions) {
+            meridian_changes::moves::points::reached(read, base)
+                .map_err(StoreError::Unavailable)?;
         }
+        Ok::<_, StoreError>(())
+    };
+    let places = || -> Result<u64, StoreError> {
+        let mut lowest = mine;
+        for group in 0..groups.count() {
+            let key = group_key(base, group);
+            for kept_by in 0..groups.count() {
+                let place = match lake.group_position(&key, kept_by)? {
+                    Some(at) => at.sequence + 1,
+                    None if kept_by == group && group != groups.mine() => 1,
+                    None => continue,
+                };
+                lowest = lowest.min(place);
+            }
+            between("lake.lowest.group")?;
+        }
+        Ok(lowest)
+    };
+    let mut read = lake.least_point(base)?;
+    // Every point read counts, one since deleted too: the databases are read
+    // one after another, so an open made between two of them can delete its
+    // point before it is read again and change no row read after.
+    let mut least = read.at;
+    for _ in 0..READ_AT_MOST {
+        let lowest = places()?;
+        between("lake.lowest.places")?;
+        let after = lake.least_point(base)?;
+        between("lake.lowest.points")?;
+        least = least.into_iter().chain(after.at).min();
+        if after.ranges == read.ranges {
+            return Ok(least.map_or(lowest, |at| lowest.min(at + 1)));
+        }
+        read = after;
     }
-    Ok(lowest)
+    Err(StoreError::Unavailable(format!(
+        "the lake's ranges changed at each of {READ_AT_MOST} readings of its writer groups' places: \
+         no lowest one is answered"
+    )))
 }
 
 /// An answer this group gives once other groups have committed their own

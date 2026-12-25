@@ -143,6 +143,18 @@ fn a_sweep_between_a_looks_take_and_its_raise_leaves_the_raise_sound() {
     }
 }
 
+/// Another member's store of group 1 in database 1: its own process's, which
+/// holds what it took and nothing of the first one's.
+fn another_members(a: &Across, record: &Scratch) -> PostgresStore {
+    let store = PostgresStore::connect(&a.urls[1], 2)
+        .unwrap()
+        .with_groups(Groups::new(1, 2).unwrap())
+        .with_databases(2)
+        .in_database(1);
+    store.places_through_record(opener(record), Arc::new(|| None));
+    store
+}
+
 /// One token minted twice (review-b1-pr2 A-F1, B-3): the group's own row at
 /// it under another member's takeover is that member's, whatever a range's
 /// row holds.
@@ -155,7 +167,7 @@ fn a_token_another_member_raised_is_refused_with_a_range_open_at_it() {
     one.take_over(&by).expect("raised");
     sweep(&a, &record);
     assert_eq!(range_row(&a.urls[1], &partition).3, "open");
-    let refused = one
+    let refused = another_members(&a, &record)
         .take_over(&meridian_changes::TookOver {
             member: "lake-1-other".into(),
             ..by.clone()
@@ -176,11 +188,12 @@ fn the_first_raise_at_a_token_wins_over_an_open_at_it() {
     assert_eq!(range_row(&a.urls[1], &partition).3, "open");
     let one = &a.ones[1];
     one.places_through_record(opener(&record), Arc::new(|| None));
-    one.take_over(&meridian_changes::TookOver {
-        member: "lake-1-other".into(),
-        ..by.clone()
-    })
-    .expect("the first raise at it");
+    another_members(&a, &record)
+        .take_over(&meridian_changes::TookOver {
+            member: "lake-1-other".into(),
+            ..by.clone()
+        })
+        .expect("the first raise at it");
     let refused = one
         .take_over(&by)
         .expect_err("raised by another")
@@ -431,15 +444,19 @@ fn a_range_short_of_its_close_stays_held_once_its_silent_database_is_raised() {
 fn opened_above(tag: &str) -> (Across, String, meridian_changes::TookOver, Scratch) {
     let (a, record, partition, _) = moved_across_then(tag, |_, _, _| {});
     sweep(&a, &record);
-    let by = take_items_of(&record, 1, "lake-1");
     let mover = a
         .mover()
         .through_record(opener(&record), taken_by(&record, "lake-0-later"));
-    for group in [0, 1] {
+    let moved = |group: u32| {
         assert!(mover.begin(&partition));
         let ran = mover.run(&partition, group, &Asked::default());
         assert!(matches!(ran, Ok(Ended::Moved(_))), "to {group}: {ran:?}");
-    }
+    };
+    // Away before the take: no move lets go of a source its take has not
+    // raised.
+    moved(0);
+    let by = take_items_of(&record, 1, "lake-1");
+    moved(1);
     let (group, epoch, generation, state) = range_row(&a.urls[1], &partition);
     assert_eq!((group, state.as_str()), (1, "open"));
     assert!((generation, epoch) > stored(&by), "opened above the take");

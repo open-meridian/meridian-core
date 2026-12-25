@@ -708,7 +708,7 @@ fn run() -> Result<(), String> {
                 Some((open, seated)) => mover
                     .through_record(open, seated)
                     .handing_opens(meridian_bor::partition_moves::opens_handed_on(bus.clone())),
-                None => mover,
+                None => mover.with_no_record(),
             });
             meridian_bor::partition_moves::serve(&bus, &store, &mover);
             // A changed count of writer groups (section 6.8, Triggers): each

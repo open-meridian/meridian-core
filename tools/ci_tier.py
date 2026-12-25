@@ -92,7 +92,8 @@ harness groups, the cluster runs -- and decides, for a run, which of them run:
       and the release candidate's version and publish name the commit by
       the same COMMIT_ABBREV characters; and each of the ownership model's
       heavy searches is in exactly one of the Makefile's SIM_LEG_<n>, each
-      run by its own stage; and every job declares the binaries
+      run by its own stage, and each store's Postgres suite in exactly one
+      STORE_LEG_<n> likewise; and every job declares the binaries
       it is for, each a binary of the workspace, and every crate a binary
       links maps to a job declaring one (tools/job_map.py); P-5's signatures
       read where their steps are, the ready line the Makefile prints and the
@@ -154,7 +155,12 @@ STAGE_LEGS = [
      "binaries": ["meridian-dashboard"]},
     {"stage": "tests dashboards", "artifacts": "images test-images", "images": "runtime tests interop", "timeout": 20,
      "binaries": EVERY_BINARY},
-    {"stage": "stores", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
+    # The stores' suites (make test-store), each in one leg (the Makefile's
+    # STORE_LEG_1 and STORE_LEG_2; store_check below). Each has the one leg's
+    # limit, unchanged: its slowest green run took 25.0 of it (51584223733, on
+    # 2026-12-24), and the next, 200 tests longer, was stopped at 30.
+    {"stage": "stores-1", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
+    {"stage": "stores-2", "artifacts": "test-images", "images": "tests", "timeout": 30, "binaries": STORES_BINARIES},
     # The ownership model's heavy searches (make test-sim-ownership), each in
     # one leg (the Makefile's SIM_LEG_1 and SIM_LEG_2; sim_check below):
     # linked into no binary, so a pull request runs them by the rule for
@@ -304,7 +310,7 @@ FIRST = ["e2e-cluster-k3d (e2e-cluster-reconfigure)", "e2e-cluster-k3d (e2e-clus
 # unit and integration tests, the stores' and the dashboards' suites, and one
 # base install.
 FAST = {
-    "stages": ["tests dashboards", "stores"],
+    "stages": ["tests dashboards", "stores-1", "stores-2"],
     "harness": [],
     "clusters": ["e2e-cluster-k3d (e2e-cluster)"],
 }
@@ -1106,27 +1112,45 @@ def sim_searches(root: pathlib.Path) -> list[str]:
     return sorted(found)
 
 
-def sim_check(makefile: str, searches: list[str], local_stages: list[str]) -> list[str]:
-    """Each heavy search is in exactly one of the Makefile's SIM_LEG_<n>, so
-    one added to the model is never one no CI job runs; each name there is a
-    search; and each leg is run by ci-local's stage of its number, which the
-    checks above hold to CI's legs."""
+def halves_check(makefile: str, local_stages: list[str], prefix: str, stage: str, target: str,
+                 wanted: list[str], one: str, what: str) -> list[str]:
+    """Each of `wanted` is in exactly one of the Makefile's <prefix>_<n>, so
+    one added is never one no CI job runs; each name there is one of them; and
+    each leg is run by ci-local's stage of its number, which the checks above
+    hold to CI's legs."""
     legs = {n: names.split() for n, names in
-            re.findall(r"^SIM_LEG_(\w+) := (.*)$", makefile.replace("\\\n", " "), re.M)}
+            re.findall(rf"^{prefix}_(\d+) := (.*)$", makefile.replace("\\\n", " "), re.M)}
     missed = []
-    for search in searches:
-        held = [f"SIM_LEG_{n}" for n, names in legs.items() for name in names if name == search]
+    for name in wanted:
+        held = [f"{prefix}_{n}" for n, names in legs.items() for other in names if other == name]
         if len(held) != 1:
-            missed.append(f"the heavy search {search} is in {' and '.join(held) or 'no leg'}, and is in exactly one "
-                          "of the Makefile's SIM_LEG_<n> (one added joins the shorter)")
+            missed.append(f"the {one} {name} is in {' and '.join(held) or 'no leg'}, and is in exactly one "
+                          f"of the Makefile's {prefix}_<n> (one added joins the shorter)")
     for n, names in legs.items():
-        missed += [f"SIM_LEG_{n} names {name}, which is no heavy search of crates/sim (#[ignore]d, under ownership::)"
-                   for name in names if name not in searches]
-        if (f"\nstage-sim-{n}:" not in makefile or f"sim-{n}" not in local_stages
-                or re.findall(rf"^stage-sim-{n}:.*\n(?:\t.*\n)*?\t.* test-sim-ownership SIM_LEG=(\w+)$",
+        missed += [f"{prefix}_{n} names {name}, which is no {one} {what}" for name in names if name not in wanted]
+        if (f"\nstage-{stage}-{n}:" not in makefile or f"{stage}-{n}" not in local_stages
+                or re.findall(rf"^stage-{stage}-{n}:.*\n(?:\t.*\n)*?\t.* {target} {prefix}=(\w+)$",
                               makefile, re.M) != [n]):
-            missed.append(f"SIM_LEG_{n} is not run by a stage-sim-{n} of ci-local's making test-sim-ownership SIM_LEG={n}")
+            missed.append(f"{prefix}_{n} is not run by a stage-{stage}-{n} of ci-local's making {target} {prefix}={n}")
     return missed
+
+
+def sim_check(makefile: str, searches: list[str], local_stages: list[str]) -> list[str]:
+    """The ownership model's heavy searches, by leg."""
+    return halves_check(makefile, local_stages, "SIM_LEG", "sim", "test-sim-ownership", searches,
+                        "heavy search", "of crates/sim (#[ignore]d, under ownership::)")
+
+
+def store_suites(root: pathlib.Path) -> list[str]:
+    """Every store suite's package, as tools/store-suites.sh lists them."""
+    return subprocess.run(["bash", str(root / "tools/store-suites.sh"), "list"], check=True, capture_output=True,
+                          text=True).stdout.split()
+
+
+def store_check(makefile: str, suites: list[str], local_stages: list[str]) -> list[str]:
+    """The stores' Postgres suites, by leg."""
+    return halves_check(makefile, local_stages, "STORE_LEG", "stores", "test-store", suites,
+                        "store suite", "of tools/store-suites.sh's")
 
 
 def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
@@ -1136,6 +1160,7 @@ def check(workflow: pathlib.Path, makefile: pathlib.Path) -> list[str]:
     return (check_text(workflow.read_text(encoding="utf-8"), makefile_stages(makefile)) + job_map.check(root, declared())
             + legs_check(workflow.read_text(encoding="utf-8"), stage_images(makefile.read_text(encoding="utf-8")))
             + sim_check(makefile.read_text(encoding="utf-8"), sim_searches(root), makefile_stages(makefile))
+            + store_check(makefile.read_text(encoding="utf-8"), store_suites(root), makefile_stages(makefile))
             + abbrev_check((root / "tools/release-candidate.sh").read_text(encoding="utf-8"),
                            (root / ".github/workflows/publish.yaml").read_text(encoding="utf-8"))
             + second_attempt_check(workflow.read_text(encoding="utf-8"), makefile.read_text(encoding="utf-8"),
