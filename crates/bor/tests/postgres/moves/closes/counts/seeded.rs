@@ -169,8 +169,11 @@ fn a_partition_past_a_lowered_count_seeded_waits_for_a_new_writers_raise() {
 fn a_read_of_every_account_past_a_lowered_count_is_answered_after_the_seed() {
     let book = three_lowered("bor_seeded_every", 2, 2, 1);
     let (_, by) = super::super::super::super::placing::seat_taken(&book.record, 1, 2);
-    let stores = stores_of(&book.members[1], 2);
-    stores[0].take_over(&by).expect("raised");
+    // In both databases: a partition of its group left below the token its
+    // take was given is refused for that, seeded or not.
+    for store in stores_of(&book.members[1], 2) {
+        store.take_over(&by).expect("raised");
+    }
     book.written_by(&book.members[1]);
     assert!(book.head_against_row().is_gt(), "raised above its row");
     for member in &book.members {
