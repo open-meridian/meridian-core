@@ -668,7 +668,7 @@ impl Store for Spread {
             if d == at as usize {
                 continue;
             }
-            // INTERIM(v32): a move whose let-go failed is let go by the same request sent again or the account's next move, and no sweep does it: the row stays until then, read as live by nothing, until PR 1c gives it a sweep
+            // INTERIM(v32): a move whose let-go failed is let go by the same request sent again or the account's next move, and no sweep does it; nor do those where a later move toward that database copied the account there and was given up, since the copy brings the open the row names: the row then stays until the account or that partition is opened there again, given by no read of every account (by reading; no test), until PR 1c gives it a sweep
             if let Some(partition) = store.account_row_asked(account_id)? {
                 let gone = store.forget_moved_out(account_id, &partition)?;
                 tracing::info!(

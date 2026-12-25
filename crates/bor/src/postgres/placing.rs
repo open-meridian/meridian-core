@@ -81,6 +81,7 @@ pub(super) struct Placing {
     /// The asks of the record made for an account or a partition, none of
     /// them under a lock: counted apart from [`in_time`]'s, which many
     /// first reads at once would refuse the acts made under one.
+    // INTERIM(v32): an ask given up on counts until it ends, and one whose server keeps its end and answers nothing may never end: past 32 of them each first placement, and each first look for an account, is refused unasked by this member though the record answers again (by reading; no test), until PR 1c ends an ask it gives up on
     asks: Asks,
 }
 
