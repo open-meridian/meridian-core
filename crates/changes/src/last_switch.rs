@@ -14,7 +14,7 @@ use crate::generation::said;
 /// every database may be the source: the feed holds no switch of the item
 /// (seeded, placed first, or a split's child), or none that left it as `row`
 /// is (an epoch a seed raised since). A read that is not answered is refused.
-// INTERIM(v32): a member can be started before the conductor's migrate has made the function, and then no source is known and every database is asked before an open, so one that is silent and has nothing to do with the item holds it unopened, and a lost copy is made again from the one database whole at the close, though an earlier move left it there; ended by the release after this one, whose record always has it
+// INTERIM(v32): a member can be started before the conductor's migrate has made the function, and then no source is known and every database is asked before an open, so one that is silent and has nothing to do with the item holds it unopened, and a lost copy is made again from the one database whole at the close, though an earlier move left it there; an item whose epoch a seed raised since its last move is left so too; ended by the release after this one, whose record always has it
 pub fn source_of(
     client: &mut postgres::Client,
     item: &Item,

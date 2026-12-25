@@ -16,6 +16,8 @@ mod back_open;
 mod begun;
 #[path = "closes/changed_counts.rs"]
 mod changed_counts;
+#[path = "closes/copy_source.rs"]
+mod copy_source;
 #[path = "closes/deposed.rs"]
 mod deposed;
 #[path = "closes/elsewhere.rs"]
@@ -571,11 +573,15 @@ fn a_close_the_one_database_lost_is_named() {
     assert_eq!(range_row(&url, &dataset).3, "open", "nothing written");
 }
 
-/// Two databases hold it whole and let go at the close: nothing is copied,
-/// and both are named.
+/// Two databases hold it whole and let go at the close, and the record can't
+/// be asked yet which its last move came from: that is not known, so nothing
+/// is copied and both are named.
 #[test]
 fn a_copy_with_two_databases_at_its_close_is_not_made_again_and_both_are_named() {
     let (urls, zeros, dataset, record) = three_databases("lake-two-sources");
+    session(&record)
+        .batch_execute("DROP FUNCTION ownership_item_last_switch(text, text)")
+        .unwrap();
     let mover = |holder: &str| {
         Mover::new(
             zeros.clone(),

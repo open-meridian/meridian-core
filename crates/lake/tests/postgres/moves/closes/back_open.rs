@@ -68,7 +68,7 @@ impl Beside {
     }
 
     /// Whole in database 1 too, let go there.
-    fn also_in_the_third(&self) {
+    pub(super) fn also_in_the_third(&self) {
         let source = &self.zeros[2];
         self.zeros[1]
             .copy_range_from(source, &self.range, 0, None)
@@ -93,7 +93,7 @@ impl Beside {
     }
 
     /// One sweep changes no row; and what it says of the range is answered.
-    fn not_finished(&self) -> String {
+    pub(super) fn not_finished(&self) -> String {
         let before = self.rows();
         self.mover("lake-0-next").finish_or_undo();
         assert_eq!(self.rows(), before, "a row changed");
@@ -329,7 +329,7 @@ fn not_finished_where_the_record_does_not_answer_the_items_own_epoch() {
 
 /// `made`'s database `d` silent from the sweep's listing of the ranges on,
 /// for one sweep.
-fn swept_with_silent(made: &Beside, d: usize) {
+pub(super) fn swept_with_silent(made: &Beside, d: usize) {
     let url = made.urls[d].to_string();
     once_at("lake.owed.asked", &made.range, move || {
         session(&url)

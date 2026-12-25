@@ -5,6 +5,7 @@
 //! is read after that: never on rows read before.
 
 use meridian_changes::back_open::{self, Held};
+use meridian_changes::last_switch;
 use meridian_changes::token::Token;
 use meridian_clock::Deadline;
 
@@ -148,8 +149,8 @@ impl Mover {
     /// the range held unserved there and here, named.
     ///
     /// Behind the sequence its last move closed at, or gone: a failover
-    /// lost the end of its copy, and it is copied again from the one other
-    /// database that holds it whole there ([`Self::whole_at`]; 4.2 step 5).
+    /// lost the end of its copy, and it is copied again from the database
+    /// that move left, whole there ([`Self::whole_at`]; 4.2 step 5).
     /// Open exactly at that close under an older token, its let-go alone
     /// lost: let go again and opened, as its move would have.
     ///
@@ -583,7 +584,7 @@ impl Mover {
             .closed_sequence
             .filter(|closed| tip.is_none() || holds < *closed)
         {
-            return self.whole_at(partition, row, here, closed, by);
+            return self.whole_at(partition, row, here, closed, by, from);
         }
         let Some(tip) = tip else {
             return Ok(Owed::Nothing);
@@ -604,16 +605,9 @@ impl Mover {
         let group = row.writer_group;
         let mut rows = self.rows_held(partition, by);
         if tip.writer_group == Some(group) && row.closed_sequence == Some(tip.head) {
-            let unreached = |d: &u32| *d as usize >= self.stores.len();
-            let from = match from {
-                Ok(Some(d)) if unreached(d) => Err(format!(
-                    "it is lake database {d}, which this lake does not reach"
-                )),
-                from => from.clone(),
-            };
-            match from {
+            match last_switch::reached(from, self.stores.len(), "lake") {
                 Ok(source) => {
-                    let (at, source) = (self.number_of(here), source.map(|d| d as usize));
+                    let at = self.number_of(here);
                     let held = self.as_held(&rows);
                     for (d, held) in held.iter().enumerate() {
                         let (closed, held) = (tip.head, held.as_ref());
@@ -798,13 +792,17 @@ impl Mover {
             .collect()
     }
 
-    /// The copy of `partition` again, owed from the one database other than
-    /// `here` that holds it whole at `closed`, its last move's close, and
-    /// the group its row there names: its row let go there, or back open
-    /// there under a token below the `row`'s of its generation, its let-go
-    /// lost too. None such, or more than one, or a database that holds it
-    /// past that close: the range held unserved, named with each database
-    /// read (M2 4.2 step 5; 10.16); so too with one that does not answer.
+    /// The copy of `partition` again, owed from the database its last move
+    /// came from, as the record names it, `from` (6.2), where it holds it
+    /// whole at `closed`, that move's close, and the group its row there
+    /// names: its row let go there, or back open there under a token below
+    /// the `row`'s of its generation, its let-go lost too. Not whole there,
+    /// though another is, which an earlier move left, or a database that
+    /// holds it past that close: the range held unserved, named with each
+    /// database read (M2 4.2 step 5; 10.16). Where no switch names the
+    /// source, the one database whole; none such, or more than one, is held
+    /// so. A database that does not answer, or the record: held, and asked
+    /// again.
     fn whole_at(
         &self,
         partition: &str,
@@ -812,25 +810,34 @@ impl Mover {
         here: &Arc<PostgresStore>,
         closed: u64,
         by: Deadline,
+        from: &From,
     ) -> Result<Owed<'_>> {
-        let mut whole = Vec::new();
-        let mut read = Vec::new();
+        let hold = |words, found| Ok(Owed::Hold(words, self.beside(here, Vec::new()), found));
+        let named = match last_switch::reached(from, self.stores.len(), "lake") {
+            Ok(named) => named,
+            Err(unsaid) => {
+                let why = format!("it is not copied again at its last move's close {closed}: ");
+                let words = meridian_changes::not_served(partition, &(why + &unsaid));
+                return hold(words, Found::Waits);
+            }
+        };
+        let (mut whole, mut others, mut read) = (Vec::new(), 0, Vec::new());
         let rows = self.rows_held(partition, by);
         if let Some(words) = self.silent(partition, here, &rows, |_| true) {
-            return Ok(Owed::Hold(
-                words,
-                self.beside(here, Vec::new()),
-                Found::Waits,
-            ));
+            return hold(words, Found::Waits);
         }
         let mut why = back_open::none_past(closed, &self.as_held(&rows)).err();
-        for (store, row_there) in self.stores.iter().zip(rows) {
+        for (d, (store, row_there)) in self.stores.iter().zip(rows).enumerate() {
             let held = row_there.token();
             let tip = row_there.tip().cloned().unwrap_or_default();
             read.push((store.named_here(), tip.head));
             // No row, no copy: absent, it reads the same as a close at 0.
             let left = tip.let_go || held.is_some_and(|held| held < row.token);
             if !Arc::ptr_eq(store, here) && left && (tip.head, tip.held) == (closed, closed) {
+                if named.is_some_and(|named| named != d) {
+                    others += 1;
+                    continue;
+                }
                 if let Some(held) = held.filter(|_| !tip.let_go) {
                     let of = back_open::of_this_generation(row, &store.named_here(), held);
                     why = why.or(of.err());
@@ -841,12 +848,14 @@ impl Mover {
         if let ([(source, from)], None) = (&whole[..], &why) {
             return Ok(Owed::From(back_open::Owed::CopyAgain, source, *from));
         }
+        let mut next = String::new();
+        if let (Some(named), [], None) = (named, &whole[..], &why) {
+            let source = self.stores[named].named_here();
+            why = Some(last_switch::source_not_whole(&source, others));
+            next = last_switch::next_restore(&source, &here.named_here(), closed);
+        }
         let words = assignment::close_held_by(partition, closed, whole.len(), &read, why);
-        Ok(Owed::Hold(
-            words,
-            self.beside(here, Vec::new()),
-            Found::Mismatch,
-        ))
+        hold(words + &next, Found::Mismatch)
     }
 
     /// `partition`'s row in each of the lake's databases, asked of all at
