@@ -33,6 +33,12 @@ impl Bus {
         self.backend_for(topic).refused(topic)
     }
 
+    /// The bytes one message on `topic` may be at most
+    /// ([`crate::backend::Backend::payload_most`]).
+    pub fn payload_most(&self, topic: &str) -> usize {
+        self.backend_for(topic).payload_most()
+    }
+
     /// Give up the connection `topic` is routed on and make it again
     /// ([`crate::backend::Backend::reconnect`]).
     pub async fn reconnect(&self, topic: &str) -> crate::Result<()> {

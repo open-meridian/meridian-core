@@ -591,12 +591,6 @@ impl Bus {
         self.backend_for(topic).subscribed_to(topic).await
     }
 
-    /// The bytes one message on `topic` may be at most
-    /// ([`Backend::payload_most`]).
-    pub fn payload_most(&self, topic: &str) -> usize {
-        self.backend_for(topic).payload_most()
-    }
-
     fn backend_for(&self, topic: &str) -> &Arc<dyn Backend> {
         for rule in &self.rules {
             if topic::matches(&rule.pattern, topic) {

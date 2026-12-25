@@ -183,7 +183,7 @@ pub struct Deadline(Option<Instant>);
 
 impl Deadline {
     pub fn within(bound: Duration) -> Self {
-        Self(Some(Instant::now() + bound))
+        Self(Some(meridian_clock::steady_moment() + bound))
     }
 
     /// Give `tx`'s next statement what is left, and refuse where nothing is.
@@ -191,7 +191,9 @@ impl Deadline {
         let Some(by) = self.0 else {
             return Ok(());
         };
-        let left = by.saturating_duration_since(Instant::now()).as_millis();
+        let left = by
+            .saturating_duration_since(meridian_clock::steady_moment())
+            .as_millis();
         if left == 0 {
             return Err(NotRead::Silent(crate::seat::silent(
                 "its answer took longer than its asker waits",
@@ -502,7 +504,7 @@ impl Tail {
                         clippy::disallowed_methods,
                         reason = "the tail's thread, before it starts again: its connection is closed"
                     )]
-                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    meridian_clock::wait_on_own_thread(Duration::from_secs(1));
                 }
             })
             .expect("a thread for the owner map's tail")

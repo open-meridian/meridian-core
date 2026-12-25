@@ -7,6 +7,7 @@
 # manifest, so it binds meridian-changes alone.
 disallowed-methods = [
   { path = "std::thread::sleep", reason = "a held connection waits on nothing but its own statements (rule 1)" },
+  { path = "meridian_clock::wait_on_own_thread", reason = "a held connection waits on nothing but its own statements (rule 1)" },
   { path = "tokio::time::sleep", reason = "a held connection waits on nothing but its own statements (rule 1)" },
   { path = "tokio::time::sleep_until", reason = "a held connection waits on nothing but its own statements (rule 1)" },
   { path = "meridian_bus::Bus::call", reason = "a transaction never awaits the bus (rule 1)" },
