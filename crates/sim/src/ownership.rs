@@ -262,6 +262,21 @@ pub enum Design {
     CleanCommitOnly,
 }
 
+/// Which of a scope's paths a run walks: all, or those of one part, split by
+/// an act a path makes once, so that every path is in a part and the parts
+/// reach together what the whole reaches (tests/parts.rs). Read from the
+/// action and the budget left, so the parts' states are the whole's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Whole,
+    /// The move, where there is one, takes this item (a scope with one move
+    /// at most: a part an item).
+    Moves(u8),
+    /// The first seat take, where there is one, is this member's; any
+    /// member's after it (a part a member).
+    FirstTake(u8),
+}
+
 /// The bounds of one exhaustive run.
 #[derive(Clone, Copy, Debug)]
 pub struct Scope {
@@ -279,6 +294,7 @@ pub struct Scope {
     pub budget: Budget,
     /// The sequence's ceiling for the run.
     pub epochs: u8,
+    pub part: Part,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -965,6 +981,10 @@ impl Ownership {
                 if w.left.takes == 0 {
                     return false;
                 }
+                let first = w.left.takes == self.scope.budget.takes;
+                if first && matches!(self.scope.part, Part::FirstTake(only) if only != m) {
+                    return false;
+                }
                 w.left.takes -= 1;
                 let before = w.record.clone();
                 let Some(epoch) = w.mint(cap) else {
@@ -1023,6 +1043,9 @@ impl Ownership {
             Action::Intent(m, item, outcome, cross) => {
                 let ii = item as usize;
                 if !self.mover(w, m) || w.left.moves == 0 {
+                    return false;
+                }
+                if matches!(self.scope.part, Part::Moves(only) if only != item) {
                     return false;
                 }
                 if w.record.items.iter().any(|a| a.row != Row::Open)

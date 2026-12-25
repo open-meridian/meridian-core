@@ -120,3 +120,90 @@ fn an_act_spends_its_budget_and_nothing_gives_it_back() {
         );
     }
 }
+
+/// `s` split by the item its move takes.
+pub(super) fn item(i: u8, s: Scope) -> Scope {
+    assert!(s.budget.moves <= 1, "{}: a path moves twice", s.name);
+    Scope {
+        name: Box::leak(format!("{}, item {i} moved", s.name).into_boxed_str()),
+        part: Part::Moves(i),
+        ..s
+    }
+}
+
+/// `s` split by the member that takes a seat first.
+pub(super) fn first_take(m: u8, s: Scope) -> Scope {
+    Scope {
+        name: Box::leak(format!("{}, member {m} takes first", s.name).into_boxed_str()),
+        part: Part::FirstTake(m),
+        ..s
+    }
+}
+
+/// The parts of a scope: one an item, or one a member.
+type Parts = fn(Scope) -> Vec<Scope>;
+
+fn items(s: Scope) -> Vec<Scope> {
+    (0..ITEMS as u8).map(|i| item(i, s)).collect()
+}
+
+fn first_takers(s: Scope) -> Vec<Scope> {
+    (0..MEMBERS as u8).map(|m| first_take(m, s)).collect()
+}
+
+/// The parts reach every state the whole reaches and no other, and none of
+/// them all of it.
+#[test]
+fn the_parts_reach_what_the_whole_reaches() {
+    let split = |scopes: Vec<Scope>, parts: Parts| scopes.into_iter().map(move |s| (s, parts(s)));
+    for (scope, parts) in split(by_item(), items).chain(split(by_first_taker(), first_takers)) {
+        let whole = reached(scope, |_, _, _| ());
+        let mut union = HashSet::new();
+        for part in parts {
+            let part_reached = reached(part, |_, _, _| ());
+            assert!(
+                part_reached.len() < whole.len(),
+                "{} is the whole",
+                part.name
+            );
+            union.extend(part_reached);
+        }
+        let missed = whole.difference(&union).count();
+        let added = union.difference(&whole).count();
+        assert_eq!((missed, added), (0, 0), "{}: missed, added", scope.name);
+    }
+}
+
+/// A fault planted in the whole is found in each part, by a path making that
+/// part's own act: a switch before the source lets go, whichever item moves;
+/// and a restore's generation from the restored record alone, whichever
+/// member takes a seat first.
+#[test]
+fn each_part_finds_a_planted_fault_by_its_own_act() {
+    let red = |design, scope: Scope, invariant| {
+        let checker = run(design, scope, Amend::all(), Some(invariant));
+        let path = checker
+            .discovery(invariant)
+            .unwrap_or_else(|| panic!("{design:?} not red on {invariant} in {}", scope.name));
+        path.into_actions()
+    };
+    let eight = "I8 every move ends";
+    red(Design::TargetFirst, moving(), eight);
+    for i in 0..ITEMS as u8 {
+        let actions = red(Design::TargetFirst, item(i, moving()), eight);
+        let moved = |a: &Action| matches!(a, Action::Intent(_, moved, ..) if *moved == i);
+        assert!(actions.iter().any(moved), "item {i}: {}", trace(&actions));
+    }
+    let three = "I3 no token twice";
+    let scope = one_group(restore_twice());
+    red(Design::FloorIgnored, scope, three);
+    for m in 0..MEMBERS as u8 {
+        let actions = red(Design::FloorIgnored, first_take(m, scope), three);
+        let first = actions.iter().find(|a| matches!(a, Action::TakeSeat(..)));
+        assert!(
+            matches!(first, Some(Action::TakeSeat(taker, ..)) if *taker == m),
+            "member {m}: {}",
+            trace(&actions)
+        );
+    }
+}

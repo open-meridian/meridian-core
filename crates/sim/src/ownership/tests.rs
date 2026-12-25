@@ -48,6 +48,7 @@ fn scope(name: &'static str, shape_world: bool, pr: Budget, wide_budget: Budget)
         shared_db: false,
         epochs: 15,
         budget: if wide() { wide_budget } else { pr },
+        part: Part::Whole,
     }
 }
 
