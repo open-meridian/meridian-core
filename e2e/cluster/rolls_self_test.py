@@ -322,7 +322,7 @@ class Checks:
 
 
 def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unanswered=0, published="", kept=None,
-           podless=(), jobs_read=True, **how):
+           podless=(), jobs_read=True, nobody=(), **how):
     """`Rolls` driven over `looks` as e2e/failover/run.py drives it, a look
     a second: `(checks, asked, printed, seats)`. `said` is each pod's log,
     `(at, line)` in order, read as far as the look's time; `before` what a
@@ -366,7 +366,7 @@ def driven(looks, said=None, before=(), leased=("bor",), stepping=("bor",), unan
                       published=lambda: published, kept_at=kept,
                       clock=lambda: 100.0 + now["at"] + now["waited"],
                       wait=lambda seconds: now.update(waited=now["waited"] + seconds))
-    run.begin(s, "the roll")
+    run.begin(s, "the roll", **({"nobody": nobody} if nobody else {}))
     now["waited"], seats = 0, []
     for at in range(1, len(looks)):
         now["at"] = at
@@ -1140,6 +1140,55 @@ def the_published_lakes_end_on_its_streams_broker_is_allowed_by_name(holds):
               f"published, planted: the lake's stream's broker, {what}, fails ({s.failed()})")
 
 
+def the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds):
+    """After a rollback across the grammar change nobody holds a moved
+    leased store's Lease (moved.py; the decisions log, 2026-12-25): the
+    second upgrade's first look allows that for the stores named, and no
+    other; and each has a holder again by the roll's end, a pod of the
+    upgraded release, ready. PR CI 51739735267: "held by nobody:
+    conductor", then cd5dd took it 56 s in."""
+    def again(taken="conductor-new-a", ready=True, nobody=("conductor",), bor="bor-old-1", first="", image=OURS):
+        stood = [pod("conductor-new-a", image, ready=False), pod("conductor-new-b", ready=False),
+                 pod("conductor-old-x", THEIRS, ready=False)]
+        back = [pod("conductor-new-a", image, ready=ready), pod("conductor-new-b")]
+        return driven([([pod("bor-old-1", THEIRS), *stood, *upgraded(0)], {"bor": bor, "conductor": first}),
+                       ([pod("bor-old-1", THEIRS), *stood, *upgraded(3)], {"bor": bor, "conductor": first}),
+                       ([pod("bor-old-1", THEIRS), *back, *upgraded(3)], {"bor": bor, "conductor": taken})],
+                      leased=("bor", "conductor"), stepping=("bor", "conductor"), upgrade=True, nobody=nobody)[0]
+
+    def only(s, *words):
+        # The standbys' own wait beside no upgraded holder is another check's.
+        mine = [what for what in s.failed() if "allowed no holder at its start" in what]
+        return len(mine) == 1 and all(word in mine[0] for word in words)
+    s = again()
+    holds(s.failed() == [] and any("allowed nobody: conductor" in what for _, what in s.checked)
+          and any("conductor: conductor-new-a took its Lease +2s" in what for _, what in s.checked), True,
+          f"nobody holding a store named, and a ready upgraded holder of it by the roll's end, passes ({s.checked})")
+    s = again(nobody=())
+    holds(any("held by nobody: conductor" in what for what in s.failed()), True,
+          f"planted: the same first look with no store named fails as it did ({s.failed()})")
+    s = again(bor="")
+    holds(any("held by nobody: bor" in what for what in s.failed()), True,
+          f"planted: nobody holding a store that was not named fails, by name ({s.failed()})")
+    s = again(nobody=("conductor", "street"))
+    holds(s.failed() == [], True, f"a name that is no leased store of this run allows nothing more ({s.failed()})")
+    s = again(taken="")
+    holds(only(s, "conductor: nobody holds its Lease"), True,
+          f"planted: a store named that nobody holds at the roll's end fails ({s.failed()})")
+    s = again(ready=False)
+    holds(only(s, "conductor: conductor-new-a holds its Lease and is not ready"), True,
+          f"planted: its holder not ready at the roll's end fails ({s.failed()})")
+    s = again(image=THEIRS)
+    holds(only(s, "conductor: conductor-new-a, of the published release, holds its Lease"), True,
+          f"planted: a published holder of it fails ({s.failed()})")
+    s = again(taken="conductor-new-z")
+    holds(only(s, "conductor: its Lease names conductor-new-z, no pod of it now there"), True,
+          f"planted: a holder that is no pod there fails ({s.failed()})")
+    s = again(first="conductor-new-a")
+    holds(s.failed() == [] and any("conductor: held at the first look by conductor-new-a" in what for _, what in s.checked),
+          True, f"a store named that is held at the first look is said, and held to the same end ({s.checked})")
+
+
 def self_test(holds):
     the_words_a_standby_says_are_the_list(holds)
     the_ha_upgrade_runs_rolls_are_each_steered_watched_and_judged(holds)
@@ -1152,3 +1201,4 @@ def self_test(holds):
     a_roll_keeps_its_restarted_containers_logs_and_says_the_database_pods_replaced(holds)
     the_published_releases_restarts_are_allowed_by_name_and_no_others(holds)
     the_published_lakes_end_on_its_streams_broker_is_allowed_by_name(holds)
+    the_second_upgrades_first_look_allows_nobody_for_the_stores_named(holds)

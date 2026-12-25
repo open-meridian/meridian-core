@@ -854,6 +854,32 @@ def seats_passed(holders, pods, leased, ours, full):
     return left
 
 
+def held_again(roll, stores, ours, full):
+    """`(faults, measured)`: why a store nobody held when an upgrade began
+    (`stores`: ruled to serve nothing while rolled back, moved.py) has no
+    holder as ruled at the roll's last look, and when each took its Lease, a
+    line each. Its Lease is held by a pod of it there, not going, on this
+    checkout's image (`ours`) and ready."""
+    faults, measured = [], []
+    for component in stores:
+        lease, last = f"{full}-{component}", roll["last"]
+        held, began = last["holders"].get(lease, ""), roll["first"]["holders"].get(lease, "")
+        pod = last["pods"].get(held)
+        if not held:
+            faults.append(f"{component}: nobody holds its Lease")
+        elif pod is None or pod["going"] or pod["component"] != component:
+            faults.append(f"{component}: its Lease names {held}, no pod of it now there")
+        elif ours not in pod["images"]:
+            faults.append(f"{component}: {held}, of the published release, holds its Lease")
+        elif not pod["ready"]:
+            faults.append(f"{component}: {held} holds its Lease and is not ready")
+        took = [e["at"] for e in roll["events"] if e["what"] == "holder" and e["who"] == lease and e["held"] == held]
+        measured.append(f"{component}: held at the first look by {began}" if began else f"{component}: "
+                        + (f"{held} took its Lease +{round(took[-1] - roll['first']['at'])}s" if held and took
+                           else "no take seen"))
+    return faults, measured
+
+
 def told(roll, last=12):
     """A watched roll for the job's log, a line each in the order seen,
     each time in seconds from its first look: every Ready transition, every
@@ -999,16 +1025,20 @@ class Rolls:
         self.leased, self.stepping, self.run, self.say, self.threaded = list(leased), stepping, run, say, threaded
         self.clock, self.wait = clock, wait
         self.published, self.kept_at, self.wrote = published, kept_at, False
-        self.watch, self.kept = None, {}
+        self.watch, self.kept, self.nobody = None, {}, []
 
-    def begin(self, s, what):
+    def begin(self, s, what, nobody=()):
         """Before a roll is applied: the watch started, and each leased
         store's writer steered to be the pod its Deployment keeps. A first
         look the cluster does not answer is tried again, once a second for
         FIRST_LOOK_WITHIN, and is then a fault; so is each leased store
         whose Lease nobody holds at it, by name: with neither, nothing of
         the roll was judged and every check passed (the review of
-        ebbdb1e5..c2c7e322, F3)."""
+        ebbdb1e5..c2c7e322, F3). The stores named in `nobody` alone are
+        allowed no holder: each a moved store rolled back across the grammar
+        change, ruled to serve nothing until this upgrade (moved.py), and
+        held by `end` to a holder again."""
+        self.nobody = [c for c in self.leased if c in nobody]
         self.watch = Watch(self.namespace, self.release, self.run, clock=self.clock)
         began = self.clock()
         while not self.watch.look() and self.clock() - began < FIRST_LOOK_WITHIN:
@@ -1017,9 +1047,11 @@ class Rolls:
         if self.threaded:
             self.watch.thread.start()
         first = self.watch.roll["first"] or {"holders": {}, "pods": {}}
-        nobody = [c for c in self.leased if not first["holders"].get(f"{self.full}-{c}")]
+        nobody = [c for c in self.leased if not first["holders"].get(f"{self.full}-{c}") and c not in self.nobody]
         s.check(answered and not nobody, f"{what}: the watch's first look was answered, and found a holder of each "
-                f"leased store's Lease" + ("" if answered else f" (not answered within {FIRST_LOOK_WITHIN}s: no "
+                f"leased store's Lease" + (f" but those ruled to serve nothing while rolled back (allowed nobody: "
+                                           f"{', '.join(self.nobody)})" if self.nobody else "")
+                + ("" if answered else f" (not answered within {FIRST_LOOK_WITHIN}s: no "
                                            f"store's first holder is known)")
                 + (f" (held by nobody: {', '.join(nobody)})" if answered and nobody else ""))
         self.kept = steered(first["holders"], first["pods"], self.leased, self.full)
@@ -1145,6 +1177,11 @@ class Rolls:
                     f"writer-group count {COUNT_WITHIN}s past the migrate Job, ready said "
                     f"{TURNS_WITHIN}s, and {RECOVERS_WITHIN}s in all past the broker's roll), as measured: "
                     f"{'; '.join(slow + waited) or 'none waited'}")
+            if self.nobody:
+                back, took = held_again(roll, self.nobody, self.ours, self.full)
+                s.check(not back, f"{what}: each store allowed no holder at its start is held again at the roll's "
+                        f"end, inside the bound the run waits for it to settle, by a pod of the upgraded release, "
+                        f"ready ({'; '.join(back + took)})")
             uncounted = uncounted_once_written(roll, self.leased, self.ours, self.full)
             s.check(not uncounted, f"{what}: no standby made once the roll's migrate Job was done said the ownership "
                     f"record holds no writer-group count for its store"
