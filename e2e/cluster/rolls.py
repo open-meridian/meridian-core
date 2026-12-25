@@ -187,7 +187,7 @@ SETTLES_WITHIN = 4 + 2 + FIRST_WORD_WITHIN + 1
 # A refused spell itself can last longer than this sum: the product counts
 # the lease duration from its first look after the refusal, a second at
 # most (crates/member/src/member/refused.rs, RefusedSince), and ends it at a
-# look: up to 7.41 s in PR CI's second run of PR 259. No spell is held to
+# look: up to 8.41 s in PR 259's kept run ci-259 (the book). No spell is held to
 # this bound by its own length. The bound is counted only from when every
 # server of the broker is there, ready, not going and on the roll's image
 # (`brokers_rolled_at`, in `held_up`): no server of the other release is

@@ -278,8 +278,17 @@ def a_held_stores_records_are_read_once_more_after_the_first_look(holds):
           "the ha upgrade run's second upgrade begins with the read after its first look")
 
 
+def moves_withins_comment_gives_the_longest_spell_seen(holds):
+    """MOVES_WITHIN stays 7; its comment names the longest refused spell a
+    kept run showed, 8.41 s, the book's in PR CI's first run of PR 259."""
+    code = (__import__("pathlib").Path(rolls.__file__)).read_text().split("MOVES_WITHIN = 6 + 1")[0][-1400:]
+    holds(rolls.MOVES_WITHIN == 7 and "8.41 s" in code and "7.41" not in code, True,
+          "MOVES_WITHIN is 7, and its comment gives the longest refused spell seen as 8.41 s")
+
+
 def self_test(holds):
     a_pod_is_ready_from_its_ready_conditions_time(holds)
     the_broker_rolled_at_its_servers_latest_ready_transition(holds)
     a_held_stores_takes_are_judged_by_their_records_times(holds)
     a_held_stores_records_are_read_once_more_after_the_first_look(holds)
+    moves_withins_comment_gives_the_longest_spell_seen(holds)
