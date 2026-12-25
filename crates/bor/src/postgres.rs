@@ -57,7 +57,7 @@ pub(crate) mod whole;
 pub use conservation::{conservation_is_on, conservation_once};
 pub(crate) use heads::{not_changed, past_the_count, raised_again};
 pub use seed::SeedHeld;
-pub(crate) use shares::{answering_for, Answered, Routed, Share};
+pub(crate) use shares::{answering_for, answering_naming, Answered, Routed, Share};
 use shares::{sharing, text_array, written_here};
 
 thread_local! {
@@ -1161,25 +1161,6 @@ fn book_from(
     Ok((book, replayed))
 }
 
-/// A read's snapshot (v26's core; W9.10's note "when a snapshot is taken",
-/// decided 2026-10-18): a book a read built by replaying past the interval
-/// is kept as at its latest entry, so a quiet account -- one no command
-/// writes to -- is not replayed whole on every read. A failure to keep it is
-/// logged and the read answered: a snapshot is derived, never the record.
-fn keep_read_snapshot(
-    client: &mut impl GenericClient,
-    book: &Book,
-    replayed: Replayed,
-    interval: u64,
-) {
-    if (replayed.entries as u64) < interval {
-        return;
-    }
-    if let Err(failed) = keep_snapshot(client, book, replayed.last_committed_at_ns) {
-        tracing::warn!(account = book.account_id, %failed, "a read's snapshot was not kept");
-    }
-}
-
 /// The bodies of the named entries of an account's journal (contract v26,
 /// W9.10), each with its entry: what a decision asked for that the book
 /// does not hold.
@@ -1261,6 +1242,20 @@ fn accounts_of(client: &mut impl GenericClient) -> Result<Vec<String>> {
         .collect())
 }
 
+/// An account's book now, in the partition its row here names, with how much
+/// of its journal was replayed for it.
+fn book_now_in(client: &mut impl GenericClient, account_id: &str) -> Result<(Book, Replayed)> {
+    let partition: String = client
+        .query_opt(
+            "SELECT partition FROM book_account WHERE account_id = $1",
+            &[&account_id],
+        )
+        .map_err(unavailable)?
+        .map(|row| row.get(0))
+        .unwrap_or_else(|| first_partition_of(account_id).to_string());
+    book_from(client, account_id, &partition)
+}
+
 /// An account's book as of `at` (and `until`), from its latest snapshot
 /// holding nothing later, with the entries replayed and the sequence it was
 /// held to in its partition.
@@ -1296,6 +1291,19 @@ fn book_as_of_in(
 fn heads_of(client: &mut impl GenericClient) -> Result<Mark> {
     Ok(client
         .query("SELECT partition, sequence FROM book_partition_head", &[])
+        .map_err(unavailable)?
+        .into_iter()
+        .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1).max(0) as u64))
+        .collect())
+}
+
+/// [`heads_of`], of `partitions` alone.
+fn heads_among(client: &mut impl GenericClient, partitions: &[String]) -> Result<Mark> {
+    Ok(client
+        .query(
+            "SELECT partition, sequence FROM book_partition_head WHERE partition = ANY($1)",
+            &[&partitions],
+        )
         .map_err(unavailable)?
         .into_iter()
         .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1).max(0) as u64))
@@ -2319,9 +2327,20 @@ impl PostgresStore {
             + Send
             + 'static,
     ) -> Result<T> {
-        let (pool, account) = (self.pool.clone(), account_id.to_string());
+        let account = account_id.to_string();
+        self.asked_or(move |why| unread(&account, why), read)
+    }
+
+    /// [`Self::asked`], a failure refused in the words `refused` makes of it.
+    fn asked_or<T: Send + 'static>(
+        &self,
+        refused: impl Fn(&dyn std::fmt::Display) -> StoreError + Clone + Send + 'static,
+        read: impl FnOnce(&mut Transaction<'_>) -> std::result::Result<T, postgres::Error>
+            + Send
+            + 'static,
+    ) -> Result<T> {
+        let (pool, failed) = (self.pool.clone(), refused.clone());
         let look = move || {
-            let failed = |failed: &dyn std::fmt::Display| unread(&account, failed);
             let mut conn = pool
                 .get_timeout(HEAD_CHECKOUT)
                 .map_err(|refused| failed(&refused))?;
@@ -2340,7 +2359,7 @@ impl PostgresStore {
         };
         self.asks
             .in_time(look)
-            .unwrap_or_else(|silent| Err(unread(account_id, silent)))
+            .unwrap_or_else(|silent| Err(refused(&silent)))
     }
 
     /// [`Self::account_row`], asked for another database's act.
@@ -3831,7 +3850,7 @@ impl Store for PostgresStore {
 
     fn bodies(&self, account_id: &str, entry_ids: &[String]) -> Result<Vec<(String, Body)>> {
         self.reaches(account_id)?;
-        if stamping() {
+        if stamping() || sharing() {
             return self.reading(|tx| bodies_of(tx, account_id, entry_ids));
         }
         bodies_of(&mut *self.conn()?, account_id, entry_ids)
@@ -3884,41 +3903,29 @@ impl Store for PostgresStore {
 
     fn book(&self, account_id: &str) -> Result<Book> {
         self.reaches(account_id)?;
-        let mut conn = self.conn()?;
-        let partition: String = conn
-            .query_opt(
-                "SELECT partition FROM book_account WHERE account_id = $1",
-                &[&account_id],
-            )
-            .map_err(unavailable)?
-            .map(|row| row.get(0))
-            .unwrap_or_else(|| first_partition_of(account_id).to_string());
-        let (book, replayed) = book_from(&mut *conn, account_id, &partition)?;
-        keep_read_snapshot(&mut *conn, &book, replayed, self.snapshot_interval);
+        let (book, replayed) = if stamping() || sharing() {
+            // In one snapshot, its partition's head beside.
+            self.reading(|tx| book_now_in(tx, account_id))?
+        } else {
+            book_now_in(&mut *self.conn()?, account_id)?
+        };
+        self.keep_read(&book, replayed);
         Ok(book)
     }
 
     fn book_as_of(&self, account_id: &str, at: &Mark, until: Option<&str>) -> Result<Book> {
         self.reaches(account_id)?;
-        if stamping() || sharing() {
-            // A read replica's: replayed in one snapshot, its heads beside,
-            // and no read's snapshot kept -- a replica writes nothing. Or
-            // one account's of a read of every account's.
-            return self
-                .reading(|tx| book_as_of_in(tx, account_id, at, until).map(|(book, _)| book));
-        }
-        let mut conn = self.conn()?;
-        let (book, (entries, at)) = book_as_of_in(&mut *conn, account_id, at, until)?;
+        let (book, (entries, at)) = if stamping() || sharing() {
+            // In one snapshot, its partition's head beside.
+            self.reading(|tx| book_as_of_in(tx, account_id, at, until))?
+        } else {
+            book_as_of_in(&mut *self.conn()?, account_id, at, until)?
+        };
         // A read that reached the journal's end with no date is the book
         // now, kept as a read's snapshot where it replayed past the interval
         // (v26's core).
         if until.is_none() && entries.last().is_none_or(|last| last.first_sequence <= at) {
-            keep_read_snapshot(
-                &mut *conn,
-                &book,
-                Replayed::of(&entries),
-                self.snapshot_interval,
-            );
+            self.keep_read(&book, Replayed::of(&entries));
         }
         Ok(book)
     }
@@ -3928,6 +3935,14 @@ impl Store for PostgresStore {
             return self.reading(|tx| heads_of(tx));
         }
         heads_of(&mut *self.conn()?)
+    }
+
+    fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
+        // Held to a share, in one snapshot with the look at how they stand.
+        if stamping() || sharing() {
+            return self.reading(|tx| heads_among(tx, partitions));
+        }
+        heads_among(&mut *self.conn()?, partitions)
     }
 
     fn accounts(&self) -> Result<Vec<String>> {
@@ -5563,29 +5578,29 @@ impl PostgresStore {
     /// timeline first. Asked on a connection waited for as any read's is
     /// where the read is `sent` here -- it reads here next, and a pool busy
     /// for a moment refuses nothing (the review of 2026-11-23 of this
-    /// routing, finding 2) -- and for [`HEAD_CHECKOUT`] at most in any
-    /// other database.
+    /// routing, finding 2) -- and in any other database bounded whole
+    /// ([`Self::asked_or`]): one whose sessions are open and never answer
+    /// refuses the read, as one that takes no session does.
     ///
-    /// INTERIM(v32): asked before every read naming an account only because
-    /// a member's view of the writer groups is read on a timer; gone when
-    /// v32 holds that a read with `read_after` is never answered from a
-    /// copy a move let go.
+    /// Asked by [`crate::spread::Spread`]'s `follow_owner`, an interim whose
+    /// register line says what ends it, and before a read naming an account
+    /// is made again in another database.
     pub fn head_at(&self, partition: &str, sent: bool) -> Result<Option<(u64, bool)>> {
         self.head_asks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let conn = if sent {
-            self.pool.get()
+        const HEAD: &str =
+            "SELECT sequence, state = 'open' FROM book_partition_head WHERE partition = $1";
+        let row = if sent {
+            let mut conn = self.pool.get().map_err(unavailable)?;
+            conn.query_opt(HEAD, &[&partition]).map_err(unavailable)?
         } else {
-            self.pool.get_timeout(HEAD_CHECKOUT)
+            let partition = partition.to_string();
+            self.asked_or(
+                |why| StoreError::Unavailable(why.to_string()),
+                move |tx| tx.query_opt(HEAD, &[&partition]),
+            )?
         };
-        Ok(conn
-            .map_err(unavailable)?
-            .query_opt(
-                "SELECT sequence, state = 'open' FROM book_partition_head WHERE partition = $1",
-                &[&partition],
-            )
-            .map_err(unavailable)?
-            .map(|row| (row.get::<_, i64>(0).max(0) as u64, row.get(1))))
+        Ok(row.map(|row| (row.get::<_, i64>(0).max(0) as u64, row.get(1))))
     }
 
     /// What bounds a read of this database made for another's act.
@@ -7381,8 +7396,8 @@ impl PostgresStore {
                 .map(verified_entry)
                 .collect()
         }
-        if stamping() {
-            // A read replica's: one snapshot, its heads beside (stage C2).
+        if stamping() || sharing() {
+            // One snapshot, its heads beside (stage C2).
             return self.reading(|tx| read(tx, account_id, partitions));
         }
         read(&mut *self.conn()?, account_id, partitions)

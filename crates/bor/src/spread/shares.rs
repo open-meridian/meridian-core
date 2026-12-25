@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::{split_cursor, Filled, Spread};
 use crate::postgres::{answering_for, Answered, PostgresStore, Routed, Share};
-use crate::store::{Expiring, Result, Store, StoreError};
+use crate::store::{Expiring, Mark, Result, Store, StoreError};
 
 /// Partitions a read found by the heads after its map sent it wrong, each
 /// with the database it was found in.
@@ -42,10 +42,7 @@ impl Spread {
             .map(crate::store::partition_named)
             .chain([crate::store::CONTROL_PARTITION.to_string()]);
         for partition in partitions {
-            let d = found
-                .get(&partition)
-                .copied()
-                .unwrap_or_else(|| self.of(&partition));
+            let d = self.sent(&partition, found);
             written[d as usize].push(partition);
         }
         written
@@ -115,14 +112,82 @@ impl Spread {
             .collect()
     }
 
+    /// The database this member's map, or `found`, sends a read of
+    /// `partition` to.
+    pub(super) fn sent(&self, partition: &str, found: &Found) -> u32 {
+        found
+            .get(partition)
+            .copied()
+            .unwrap_or_else(|| self.of(partition))
+    }
+
     /// What `partition`'s head must stand at where this member's map, or
     /// `found`, sends a read of it (M2 section 5, rule 2).
-    fn routed(&self, partition: &str, found: &Found) -> Routed {
+    pub(super) fn routed(&self, partition: &str, found: &Found) -> Routed {
         match self.groups.token(partition) {
             Some(token) if found.contains_key(partition) => Routed::From(token),
             Some(token) => Routed::At(token),
             None => Routed::Open,
         }
+    }
+
+    /// The head of each of `partitions`, asked of the database the record
+    /// places it in and of no other, so one silent holds only the reads of
+    /// what it keeps (M2 6.2; DL 2026-12-23 22:20, point 2). One not open there under the
+    /// token it was routed by has moved, or was taken over: the map is read
+    /// again for it, once, and its head asked where it is now. One not open
+    /// there either stands as it was read, a sequence the book did commit:
+    /// a wait for more goes on, and a read that waits for no more is held to
+    /// its own look. So it does where the record gives no answer.
+    ///
+    /// With no record wired, every database's: nothing names one.
+    pub(super) fn heads_where_placed(&self, partitions: &[String]) -> Result<Mark> {
+        if self.count() == 1 {
+            return self.home().heads_of(partitions);
+        }
+        if !self.own().looks_up_in_record() {
+            let mut heads = Store::heads(self)?;
+            heads.retain(|partition, _| partitions.contains(partition));
+            return Ok(heads);
+        }
+        let mut heads = Mark::new();
+        let crossed = self.heads_routed(partitions, &mut heads)?;
+        if !crossed.is_empty() {
+            match self.found_again(&crossed) {
+                Ok(_) => {
+                    self.heads_routed(&crossed, &mut heads)?;
+                }
+                Err(failed) => {
+                    tracing::debug!(%failed, "where partitions are was not read again for their heads")
+                }
+            }
+        }
+        Ok(heads)
+    }
+
+    /// `partitions`' heads where this member's map sends a read of each,
+    /// raised into `heads`; those not open there as routed, answered.
+    fn heads_routed(&self, partitions: &[String], heads: &mut Mark) -> Result<Vec<String>> {
+        let mut shares: BTreeMap<u32, Share> = BTreeMap::new();
+        for partition in partitions {
+            let share = shares.entry(self.of(partition)).or_default();
+            share.partitions.push(partition.clone());
+            let routed = self.routed(partition, &Found::new());
+            share.routed.insert(partition.clone(), routed);
+        }
+        let mut moved = Vec::new();
+        for (database, share) in &shares {
+            let mut read = Mark::new();
+            let answered = answering_for(share, || {
+                read = self.database(*database).heads_of(&share.partitions)?;
+                Ok(())
+            })?;
+            super::merge_mark(heads, read);
+            if let Answered::Crossed(crossed) = answered {
+                moved.extend(crossed);
+            }
+        }
+        Ok(moved)
     }
 
     /// `read` of each database in turn, each answering only its share of
@@ -233,10 +298,7 @@ impl Spread {
                 return Ok(found);
             }
             for partition in crossed {
-                let d = found
-                    .get(partition)
-                    .copied()
-                    .unwrap_or_else(|| self.of(partition));
+                let d = self.sent(partition, &found);
                 let routed = self.routed(partition, &found);
                 if !self.database(d).stands(partition, routed)? {
                     return Err(StoreError::Held(partition.clone()));
@@ -282,7 +344,7 @@ impl Spread {
     /// is found by the heads, for this read alone: the view is never written
     /// from them here -- a reader's replicas share it with its own stores
     /// ([`Self::follow_owner`]).
-    fn found_again(&self, crossed: &[String]) -> Result<Found> {
+    pub(super) fn found_again(&self, crossed: &[String]) -> Result<Found> {
         for partition in crossed {
             self.route_again(partition);
         }

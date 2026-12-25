@@ -430,15 +430,11 @@ fn run() -> Result<(), String> {
                 Arc::new(move || applied.heads().into_iter().collect()),
             ));
             meridian_bor::service::serve(bus.clone(), reading.clone(), clock());
-            let primary = record.clone();
             member.read(
                 &bus,
                 followed,
                 Arc::new(BookFollows(reading)),
-                Arc::new(meridian_bus::read_after::AllHeads(move || {
-                    meridian_bor::Store::heads(primary.as_ref())
-                        .map_err(|failed| failed.to_string())
-                })),
+                meridian_bor::writer::position(record.clone()),
             )?;
             let reporting = bus.clone();
             let schema = meridian_bor::migrations::latest();

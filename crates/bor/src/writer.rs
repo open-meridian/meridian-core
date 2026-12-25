@@ -47,6 +47,20 @@ pub fn is_command(topic: &str) -> bool {
         .is_some_and(|rest| rest.starts_with("command."))
 }
 
+/// `store`'s position, as a read's `read_after` waits on it: the heads of
+/// the partitions the read names, each where the store keeps it (M2 6.2).
+pub fn position(store: Arc<dyn Store>) -> Arc<dyn meridian_bus::read_after::Position> {
+    let every = Arc::clone(&store);
+    Arc::new(meridian_bus::read_after::HeadsOf {
+        of: move |partitions: &[String]| {
+            store
+                .heads_of(partitions)
+                .map_err(|failed| failed.to_string())
+        },
+        all: move || every.heads().map_err(|failed| failed.to_string()),
+    })
+}
+
 /// The default bound: 128 MiB of books, within the book's 512 MiB.
 pub const DEFAULT_BOOKS_BYTES: usize = 128 * 1024 * 1024;
 
@@ -533,6 +547,10 @@ impl Store for Writer {
 
     fn heads(&self) -> Result<Mark> {
         self.inner.heads()
+    }
+
+    fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
+        self.inner.heads_of(partitions)
     }
 
     fn control_head(&self) -> Result<Option<u64>> {

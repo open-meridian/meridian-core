@@ -1154,6 +1154,15 @@ pub trait Store: Send + Sync {
     /// The head of every partition, as one read sees them.
     fn heads(&self) -> Result<Mark>;
 
+    /// The head of each of `partitions`, one the store does not hold absent:
+    /// what a read's `read_after` waits on. A store of several databases
+    /// asks each partition's own and no other.
+    fn heads_of(&self, partitions: &[String]) -> Result<Mark> {
+        let mut heads = self.heads()?;
+        heads.retain(|partition, _| partitions.contains(partition));
+        Ok(heads)
+    }
+
     /// The `control` partition's head, none where the store holds none:
     /// read where that partition is kept and nowhere else, database 0 of
     /// several, so an act on an item in one database never waits for
