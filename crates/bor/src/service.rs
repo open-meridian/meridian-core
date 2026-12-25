@@ -1091,17 +1091,9 @@ pub fn serve(bus: Arc<Bus>, store: Arc<dyn Store>, clock: Arc<dyn Clock>) {
     );
     // Its reads held to their `read_after` by the heads of the partitions it
     // names, each where the store keeps it (contract v30, stage B; M2 6.2).
-    let (heads, every) = (Arc::clone(&store), Arc::clone(&store));
     bus.reads_after().keep(
         crate::writer::DOMAIN,
-        Arc::new(meridian_bus::read_after::HeadsOf {
-            of: move |partitions: &[String]| {
-                heads
-                    .heads_of(partitions)
-                    .map_err(|failed| failed.to_string())
-            },
-            all: move || every.heads().map_err(|failed| failed.to_string()),
-        }),
+        crate::writer::position(Arc::clone(&store)),
     );
     {
         let (bus2, store, clock) = (bus.clone(), store.clone(), clock.clone());
