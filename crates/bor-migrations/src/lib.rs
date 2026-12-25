@@ -135,4 +135,18 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "head_let_go",
         sql: include_str!("../migrations/0020_head_let_go.sql"),
     },
+    // The identity each writer group's token was made good on, kept on its
+    // own row (M2 3.3, 4.6).
+    Migration {
+        version: 21,
+        name: "writer_group_identity",
+        sql: include_str!("../migrations/0021_writer_group_identity.sql"),
+    },
+    // Whether a head says its database holds the partition whole: what a
+    // head at its last move's close is opened by (M2 3.3, 4.2 step 5).
+    Migration {
+        version: 22,
+        name: "head_copy_whole",
+        sql: include_str!("../migrations/0022_head_copy_whole.sql"),
+    },
 ];

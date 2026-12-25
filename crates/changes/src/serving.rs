@@ -452,58 +452,102 @@ pub fn grant_all_but_the_record(
 /// run and the preflight refuse, and its seed or take stops by name). Run
 /// by the record's owner,
 /// the migrating role; `serving_role` is an identifier the caller quoted.
-/// Idempotent, and a no-op where the schema holds no record.
+/// Idempotent, and a no-op where the schema holds no record. A function
+/// whose ACL is already the narrowed one, whole, is not written again; the
+/// record's tables and sequence are revoked every time.
 pub fn narrow_the_record(client: &mut postgres::Client, serving_role: &str) -> Result<(), String> {
-    let read = |client: &mut postgres::Client, query: &str| -> Result<Vec<String>, String> {
-        client
-            .query(query, &[])
-            .map(|rows| rows.iter().map(|row| row.get(0)).collect())
-            .map_err(|failed| {
-                format!(
-                    "the ownership record's objects could not be read: {}",
-                    described(&failed)
-                )
-            })
-    };
-    let relations = read(
-        client,
-        "SELECT CASE c.relkind WHEN 'S' THEN 'SEQUENCE ' ELSE 'TABLE ' END
-                || format('%I.%I', n.nspname, c.relname)
-           FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-          WHERE n.nspname = current_schema() AND c.relname LIKE 'ownership\\_%'
-            AND c.relkind IN ('r', 'p', 'S')
-          ORDER BY 1",
-    )?;
-    let functions = read(
-        client,
-        "SELECT format('%I.%I(%s)', n.nspname, p.proname, pg_get_function_identity_arguments(p.oid))
-           FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-          WHERE n.nspname = current_schema() AND p.proname LIKE 'ownership\\_%'
-          ORDER BY 1",
-    )?;
     let holders: Vec<String> = SEAT_HOLDERS.iter().map(|c| login_of(c)).collect();
-    let held: Vec<String> = client
+    narrow_the_record_among(client, serving_role, &holders)
+}
+
+/// [`narrow_the_record`] with the seat holders' logins named: `logins`,
+/// of which those the database holds are granted.
+pub fn narrow_the_record_among(
+    client: &mut postgres::Client,
+    serving_role: &str,
+    logins: &[String],
+) -> Result<(), String> {
+    let unread = |failed: postgres::Error| {
+        format!(
+            "the ownership record's objects could not be read: {}",
+            described(&failed)
+        )
+    };
+    let relations: Vec<String> = client
         .query(
-            "SELECT rolname::text FROM pg_roles WHERE rolname = ANY($1) ORDER BY 1",
-            &[&holders],
+            "SELECT CASE c.relkind WHEN 'S' THEN 'SEQUENCE ' ELSE 'TABLE ' END
+                    || format('%I.%I', n.nspname, c.relname)
+               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema() AND c.relname LIKE 'ownership\\_%'
+                AND c.relkind IN ('r', 'p', 'S')
+              ORDER BY 1",
+            &[],
         )
         .map(|rows| rows.iter().map(|row| row.get(0)).collect())
+        .map_err(unread)?;
+    let held: Vec<(postgres::types::Oid, String)> = client
+        .query(
+            "SELECT oid, quote_ident(rolname) FROM pg_roles WHERE rolname = ANY($1) ORDER BY 2",
+            &[&logins],
+        )
+        .map(|rows| rows.iter().map(|row| (row.get(0), row.get(1))).collect())
         .map_err(|failed| {
             format!(
                 "the seat holders' logins could not be looked for: {}",
                 described(&failed)
             )
         })?;
+    let held_ids: Vec<postgres::types::Oid> = held.iter().map(|(id, _)| *id).collect();
+    // A function whose own ACL is already the narrowed one is left as it
+    // is: a GRANT or a REVOKE writes the function's catalog row again
+    // whether or not it changes a right, its body with it, and six migrates
+    // of a first install each wrote every function's 6 times. "Already"
+    // is the whole ACL and nothing less: its owner's EXECUTE and each held
+    // login's, each granted by the owner without the grant option, and no
+    // other entry -- none for the serving role, none for PUBLIC (which
+    // every migration that makes one revokes), none for anyone else. A
+    // null ACL is Postgres's default, which gives PUBLIC, and is never
+    // that. Any other ACL is narrowed in full, as before.
+    let functions: Vec<String> = client
+        .query(
+            "SELECT format('%I.%I(%s)', n.nspname, p.proname,
+                           pg_get_function_identity_arguments(p.oid))
+               FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = current_schema() AND p.proname LIKE 'ownership\\_%'
+                AND NOT (p.proacl IS NOT NULL
+                         AND (SELECT coalesce(
+                                         count(*) = 1 + cardinality($1::oid[])
+                                         AND bool_and(a.privilege_type = 'EXECUTE'
+                                                      AND a.grantor = p.proowner
+                                                      AND NOT a.is_grantable
+                                                      AND (a.grantee = p.proowner
+                                                           OR a.grantee = ANY($1::oid[]))),
+                                         false)
+                                FROM aclexplode(p.proacl) a))
+              ORDER BY 1",
+            &[&held_ids],
+        )
+        .map(|rows| rows.iter().map(|row| row.get(0)).collect())
+        .map_err(unread)?;
     let mut statements: Vec<String> = relations
         .iter()
         .map(|relation| format!("REVOKE ALL ON {relation} FROM {serving_role}"))
         .collect();
-    for function in &functions {
+    // One statement for every function, and one for every login: each
+    // writes a function's row once, where one a function and a login wrote
+    // it once for each.
+    if !functions.is_empty() {
+        let named = functions.join(", ");
         statements.push(format!(
-            "REVOKE ALL ON FUNCTION {function} FROM {serving_role}"
+            "REVOKE ALL ON FUNCTION {named} FROM {serving_role}"
         ));
-        for login in &held {
-            statements.push(format!("GRANT EXECUTE ON FUNCTION {function} TO {login}"));
+        if !held.is_empty() {
+            let to = held
+                .iter()
+                .map(|(_, login)| login.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            statements.push(format!("GRANT EXECUTE ON FUNCTION {named} TO {to}"));
         }
     }
     for statement in statements {

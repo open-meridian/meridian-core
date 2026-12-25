@@ -399,6 +399,8 @@ pub(super) fn member_of_three_on(
                         database: Some(group),
                         moving_to: None,
                         token,
+                        closed_sequence: None,
+                        item_epoch: None,
                     },
                 })
                 .collect(),
@@ -1016,7 +1018,7 @@ fn a_miss_with_the_record_silent_is_refused_naming_the_control_database() {
     book.spread.database(0).learn_placement(&account, &to);
     match decided_in(&book, &account, "silent-miss") {
         Err(refused) => assert!(
-            refused.starts_with("Unavailable(") && refused.contains(CONTROL_SILENT),
+            refused.starts_with("RecordUnread(") && refused.contains(CONTROL_SILENT),
             "refused, naming the control database: {refused}"
         ),
         Ok(partition) => panic!("decided in {partition} with the record silent"),
@@ -1033,7 +1035,7 @@ fn a_miss_with_the_record_silent_is_refused_naming_the_control_database() {
         )
         .unwrap();
     match Store::placement_needed(book.spread.as_ref(), &unseen) {
-        Err(meridian_bor::store::StoreError::Unavailable(words)) => assert!(
+        Err(meridian_bor::store::StoreError::RecordUnread(words)) => assert!(
             words.contains(CONTROL_SILENT),
             "refused, naming the control database: {words}"
         ),
@@ -1116,8 +1118,11 @@ fn a_handed_on_act_with_a_warm_view_reads_no_owner_from_the_record_and_asks_no_h
     let account = account_for(&one);
     let mut client = postgres::Client::connect(&book.record, postgres::NoTls).unwrap();
     meridian_changes::account::place(&mut client, &account, &one).unwrap();
-    // The view warm: the owners read at the member's start, and the
-    // account found once, on its miss.
+    // The view warm: the owners read at the member's start, what is out of
+    // its reach looked for then too, and the account found once, on its miss.
+    for d in 0..2 {
+        book.spread.database(d).look_out_of_reach().unwrap();
+    }
     assert_eq!(
         Store::partition_of(book.spread.as_ref(), &account).as_deref(),
         Some(one.as_str()),
@@ -1198,7 +1203,7 @@ fn an_account_whose_row_names_another_databases_partition_is_the_records_and_no_
     let account = left(&silent);
     match decided_in(&silent, &account, "f3-silent") {
         Err(refused) => assert!(
-            refused.starts_with("Unavailable(") && refused.contains(CONTROL_SILENT),
+            refused.starts_with("RecordUnread(") && refused.contains(CONTROL_SILENT),
             "refused, naming the control database: {refused}"
         ),
         Ok(partition) => panic!("decided in {partition} with the record silent"),
@@ -1420,3 +1425,67 @@ async fn a_write_between_a_close_and_its_switch_into_another_of_the_groups_datab
     );
     blocking(move || drop(h));
 }
+
+/// Rows part 5 item 3 (M2 2.3, "the feed": the owner map every member
+/// holds is the record's, listed then watched; section 9, bor `spread.rs`'s
+/// view of the owners read on a timer): with the record wired, the
+/// member's view of the writer groups, read on its timer, is the record's
+/// feed -- a partition the record holds in another group than its heads
+/// name is that group's in the view, and no head is asked. Before, the
+/// view was read from every database's heads.
+#[test]
+fn with_the_record_wired_the_owners_read_on_the_timer_are_the_records() {
+    let record =
+        Scratch::ownership_record(&super::url(), &unique("bor_feed_view").replace('-', "_"));
+    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
+    for group in 0..2 {
+        client
+            .execute("SELECT ownership_seed_seat('bor', 2, $1, 1)", &[&group])
+            .unwrap();
+    }
+    // One partition of group 0's by its heads held in group 1's by the
+    // record; every other at its owner.
+    let moved = group_zeros();
+    for n in 0..8 {
+        let partition = meridian_bor::store::partition_named(n);
+        let owner = if partition == moved {
+            1
+        } else {
+            meridian_changes::groups::owner(&partition, 2)
+        };
+        let item = Item {
+            store: "bor".into(),
+            item: partition,
+        };
+        assignment::seed(&mut client, &item, owner, owner, 1).unwrap();
+    }
+    let open = opener(&record);
+    let book = placing_through(record, open);
+    assert_eq!(
+        Store::group_of_partition(book.spread.as_ref(), &moved),
+        0,
+        "its heads name group 0, read at the member's start"
+    );
+    let stores: Vec<Arc<PostgresStore>> = (0..2)
+        .map(|d| Arc::clone(book.spread.database(d)))
+        .collect();
+    PostgresStore::read_owners_from(&stores).unwrap();
+    assert_eq!(
+        Store::group_of_partition(book.spread.as_ref(), &moved),
+        1,
+        "the record's group, read on the member's timer"
+    );
+    for n in 0..8 {
+        let partition = meridian_bor::store::partition_named(n);
+        if partition != moved {
+            assert_eq!(
+                Store::group_of_partition(book.spread.as_ref(), &partition),
+                meridian_changes::groups::owner(&partition, 2),
+                "{partition} at its owner"
+            );
+        }
+    }
+}
+
+#[path = "placing/hand_on.rs"]
+mod hand_on;

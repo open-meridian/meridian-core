@@ -65,6 +65,7 @@ fn run() -> Result<(), String> {
 
     match std::env::args().nth(1).as_deref() {
         Some("migrate") => {
+            meridian_member::record::refuse_unserved_counts("lake")?;
             // A database past the first the chart brings (step 3d; section
             // 6.4): made, with its roles and each component's login, by its
             // superuser before its schema is applied.
@@ -173,6 +174,7 @@ fn run() -> Result<(), String> {
         None => {}
     }
 
+    meridian_member::record::refuse_unserved_counts("lake")?;
     let ready = Ready::from_env();
     // Its writer group and the lake's count (step 3d; section 6.1): the
     // datasets it writes, and those it hands to their owners.
@@ -315,7 +317,7 @@ fn run() -> Result<(), String> {
     // a reader made it inside the runtime from stage C2, connecting in
     // block_in_place after PR CI 43014977978's "Cannot start a runtime from
     // within a runtime").
-    let replica: Option<Arc<dyn meridian_lake::Store>> = if member.is_reader() {
+    let replica = if member.is_reader() {
         lake_replica(&databases, groups)?
     } else {
         None
@@ -417,11 +419,33 @@ fn run() -> Result<(), String> {
             // every few seconds: a range is read where it is written (step
             // 3d; a reader that never read them took each range for its
             // dataset's rendezvous owner's once the count of databases was
-            // raised).
-            if groups.several() {
-                tokio::task::block_in_place(|| record.read_owners_again()).map_err(|failed| {
+            // raised). Read from the ownership record, by its replicas too,
+            // which take no seat; a record that does not answer, or names no
+            // raise yet, is waited for.
+            let through = meridian_member::record::reading_from_env()?;
+            let (replica, replicas) = replica.clone().unzip();
+            let mut reads = every_database.clone();
+            reads.extend(replicas.into_iter().flatten());
+            let unseated: Arc<meridian_changes::assignment::Seated> = Arc::new(|| None);
+            PostgresStore::all_through_record(&reads, through.clone().map(|open| (open, unseated)));
+            let where_read = || {
+                tokio::task::block_in_place(|| -> Result<(), String> {
+                    if groups.several() {
+                        record
+                            .read_owners_again()
+                            .map_err(|failed| failed.to_string())?;
+                    }
+                    reads.iter().try_for_each(|store| store.look_out_of_reach())
+                })
+            };
+            if through.is_some() {
+                meridian_member::record::waited_for(where_read).await;
+            } else {
+                where_read().map_err(|failed| {
                     format!("the ranges' writer groups could not be read: {failed}")
                 })?;
+            }
+            if groups.several() {
                 let reading = Arc::clone(&record);
                 meridian_member::background(async move {
                     loop {
@@ -436,11 +460,14 @@ fn run() -> Result<(), String> {
                     }
                 });
             }
-            // Made before the runtime and held outside it (stage D): its
-            // connections close after the runtime has stopped.
-            let replica = replica.clone();
+            // What is in a database it does not run is refused by name, as a
+            // writer's is.
+            meridian_member::look_every_few_seconds(move || {
+                reads.iter().try_for_each(|store| store.look_out_of_reach())
+            });
             // Where it starts following from: the primary's heads before its
             // hot layer holds anything.
+            // INTERIM(v32): a reader that starts while one of several lake databases does not answer ends, and is started again, until it does, so it serves no read of the datasets in those that answer either; one already started goes on; ended by rows PR 1c, a start from the databases that answer, whose follower takes up the silent one's partitions, refused retryably by name until then, once it answers
             let start = tokio::task::block_in_place(|| record.heads())
                 .map_err(|failed| format!("the lake's heads could not be read: {failed}"))?;
             let followed = meridian_member::member::Followed::from_heads(start);
@@ -455,14 +482,19 @@ fn run() -> Result<(), String> {
             );
             let lake = meridian_lake::service::serve(bus.clone(), reading, clock());
             lake.build_at_most(answers_at_once);
-            let primary = Arc::clone(&record);
+            let (primary, whole) = (Arc::clone(&record), Arc::clone(&record));
             member.read(
                 &bus,
                 followed,
                 Arc::new(LakeFollows(Arc::clone(&hot))),
-                Arc::new(meridian_bus::read_after::AllHeads(move || {
-                    primary.heads().map_err(|failed| failed.to_string())
-                })),
+                Arc::new(meridian_bus::read_after::HeadsOf {
+                    of: move |partitions: &[String]| {
+                        primary
+                            .heads_of(&meridian_lake::range::datasets_of(partitions))
+                            .map_err(|failed| failed.to_string())
+                    },
+                    all: move || whole.heads().map_err(|failed| failed.to_string()),
+                }),
             )?;
             let reporting = bus.clone();
             let schema = meridian_lake::migrations::latest();
@@ -518,23 +550,20 @@ fn run() -> Result<(), String> {
             tracing::info!("stopping");
             return Ok(());
         };
-        // With several groups, each new dataset this writer is asked to
-        // write is placed first in the ownership record, under its own seat
-        // there, where it took one: only its own group's, over the record's
-        // count (M2 10.7; DL 2026-12-20, L9). Wired before the ranges are
-        // named: an unnamed one is named by the record's row.
-        if groups.several() {
-            if let Some((open, seated)) = holding.mover() {
-                for store in &every_database {
-                    store.places_through_record(Arc::clone(&open), Arc::clone(&seated));
-                }
-            }
-            // The pin's read of the record, a right not granted yet told
-            // by its type and never worded as the record's silence.
-            if let Some(open) = holding.sessions_by_type() {
-                for store in &every_database {
-                    store.names_through_record(Arc::clone(&open));
-                }
+        // What the record says of a range is asked there, at any count of
+        // writer groups: by each raise, of an open range the take did not
+        // name, and by a write to one held, or held above this writer's
+        // token for it. With several groups, each new dataset this writer is
+        // asked to write is also placed there first, under its own seat,
+        // where it took one: only its own group's, over the record's count
+        // (M2 10.7; DL 2026-12-20, L9). Wired before the ranges are named:
+        // an unnamed one is named by the record's row.
+        PostgresStore::all_through_record(&every_database, holding.mover());
+        // The pin's read of the record, a right not granted yet told by its
+        // type and never worded as the record's silence.
+        if let Some(open) = holding.sessions_by_type() {
+            for store in &every_database {
+                store.names_through_record(Arc::clone(&open));
             }
         }
         // Each range's writer group (step 3d; `writer_group` ruled
@@ -561,8 +590,9 @@ fn run() -> Result<(), String> {
             }
             Ok(pinned)
         };
-        // By the furthest row over every database, a written row before a
-        // move's pointer (the review's C4).
+        // By the record's rows where one is wired, so by every group and not
+        // control's alone; else by the furthest row over every database, a
+        // written row before a move's pointer (the review's C4).
         let read_owners = || {
             record
                 .read_owners_again()
@@ -584,13 +614,27 @@ fn run() -> Result<(), String> {
                         }
                     }
                 }
-                read_owners()?;
-                Ok(Some(()))
+                meridian_member::wait_until_unless(
+                    "where the lake's ranges are to be read",
+                    &told,
+                    || read_owners().map_err(Wait::NotYet),
+                )
             })?;
             if named.is_none() {
                 tracing::info!("stopping");
                 return Ok(());
             }
+        }
+        if holding.mover().is_some() {
+            // What it holds in a database this member does not run, its
+            // count lowered or its release rolled back: refused by name, so
+            // looked for before it serves and every few seconds after.
+            let looking = every_database.clone();
+            meridian_member::look_every_few_seconds(move || {
+                looking
+                    .iter()
+                    .try_for_each(|store| store.look_out_of_reach())
+            });
         }
         // A writer with no lease a record is named to takes its seat here
         // at its start, waiting in place while it is not taken; one no
@@ -638,11 +682,14 @@ fn run() -> Result<(), String> {
                     }
                     read_owners().map_err(|failed| format!("the lake's writer groups: {failed}"))
                 },
-                |by| {
-                    store
-                        .take_over(by)
-                        .map_err(|failed| format!("the lake could not take over: {failed}"))
-                },
+                (
+                    |by| {
+                        store
+                            .take_over(by)
+                            .map_err(|failed| format!("the lake could not take over: {failed}"))
+                    },
+                    || store.forget_taken(),
+                ),
             )
         })?;
         let Some(epoch) = adopted else {
@@ -802,7 +849,7 @@ fn run() -> Result<(), String> {
             // at each ask.
             let mover = Arc::new(match holding.mover() {
                 Some((open, seated)) => mover.through_record(open, seated),
-                None => mover,
+                None => mover.with_no_record(),
             });
             meridian_lake::partition_moves::serve(&bus, &mover);
             // At start and each minute after, whatever the count of groups:
@@ -1053,6 +1100,9 @@ fn write_ahead_bounds(max_payload: u64) -> Result<meridian_lake::write_ahead::Bo
 /// their own records (step 3d; section 6.4).
 const SWEEP_SECONDS: u64 = 30;
 
+/// The lake over a reader's replicas, and each one's store.
+type Replicas = (Arc<dyn meridian_lake::Store>, Vec<Arc<PostgresStore>>);
+
 /// A reader's record-read replicas (contract v30, stage B; step 3d): one
 /// database's where the lake has one, else every database's, each read from
 /// its own replica where the chart names one -- database 0's from
@@ -1062,7 +1112,7 @@ const SWEEP_SECONDS: u64 = 30;
 fn lake_replica(
     databases: &meridian_changes::databases::Databases,
     groups: meridian_changes::groups::Groups,
-) -> Result<Option<Arc<dyn meridian_lake::Store>>, String> {
+) -> Result<Option<Replicas>, String> {
     let verify = |store: &PostgresStore| {
         store
             .verify()
@@ -1080,7 +1130,13 @@ fn lake_replica(
         verify,
     )?;
     if !databases.several() {
-        return Ok(first.map(|store| Arc::new(store) as Arc<dyn meridian_lake::Store>));
+        return Ok(first.map(|store| {
+            let store = Arc::new(store);
+            (
+                Arc::clone(&store) as Arc<dyn meridian_lake::Store>,
+                vec![store],
+            )
+        }));
     }
     let Some(first) = first else {
         return Ok(None);
@@ -1100,9 +1156,8 @@ fn lake_replica(
             .in_database(d as u32),
         ));
     }
-    Ok(Some(Arc::new(meridian_lake::spread::Spread::new(
-        stores, groups,
-    ))))
+    let lake = meridian_lake::spread::Spread::new(stores.clone(), groups);
+    Ok(Some((Arc::new(lake), stores)))
 }
 
 /// The book's count of writer groups, as the chart gives the lake

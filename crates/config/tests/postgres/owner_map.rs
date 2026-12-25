@@ -209,6 +209,7 @@ fn changes_after_a_position_are_the_items_a_take_a_move_and_a_raise_touched() {
     let switch = Change::Switch {
         read: assignment::now(&mut record, &p1).unwrap().unwrap(),
         kind: Moved::Partition,
+        closed_sequence: 0,
     };
     assignment::set(&open, &p1, &switch, &mover).unwrap();
     let moved = read(&mut record, Some(moving.position), &all()).unwrap();
@@ -224,6 +225,95 @@ fn changes_after_a_position_are_the_items_a_take_a_move_and_a_raise_touched() {
         .entries
         .iter()
         .all(|e| e.generation == generation as u32));
+}
+
+/// Over configuration migration 0046, which counts an item's own epoch
+/// apart from its token: an item switched into a group stands above that
+/// group's seat until the seat is taken again, and the map answers it at its
+/// own epoch, the one the record's item read answers; then at the seat's.
+#[test]
+fn an_item_above_its_groups_seat_is_answered_at_its_own_epoch() {
+    let (url, _store, mut record) = mapped("map_item_epoch");
+    let mover = mover(&mut record, "bor-0", (None, 4));
+    let open = || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+    let p1 = item("bor", "P1");
+    let intended = intent(&mut record, "P1", (1, 1));
+    assignment::set(&open, &p1, &intended, &mover).unwrap();
+    let from = read(&mut record, None, &all()).unwrap().position;
+    let switch = Change::Switch {
+        read: assignment::now(&mut record, &p1).unwrap().unwrap(),
+        kind: Moved::Partition,
+        closed_sequence: 0,
+    };
+    let switched = assignment::set(&open, &p1, &switch, &mover).unwrap();
+    let recorded = assignment::now(&mut record, &p1).unwrap().unwrap();
+    assert_eq!(recorded.item_epoch, Some(switched.epoch));
+    let answered = |record: &mut postgres::Client, from| {
+        let page = read(record, from, &all()).unwrap();
+        let of = |name: &str| {
+            page.entries
+                .iter()
+                .find(|e| e.item == name)
+                .map(|e| e.epoch)
+        };
+        (of("P1"), of("P2"))
+    };
+    assert!(switched.epoch > 9, "above group 1's seat, at 9");
+    for from in [None, Some(from)] {
+        let (own, beside) = answered(&mut record, from);
+        assert_eq!(own, Some(recorded.token.epoch), "at its own, from {from:?}");
+        assert_eq!(beside, from.is_none().then_some(9), "its group's other");
+    }
+    let (_, epoch) = take(&mut record, "bor", 1, 2, (None, 9), "bor-1").unwrap();
+    assert!(epoch as u64 > switched.epoch);
+    let raised = Some(epoch as u64);
+    assert_eq!(answered(&mut record, None), (raised, raised), "the seat's");
+}
+
+/// Over configuration migration 0047, the record's split: a read after a
+/// position answers the two children at the token their parent had, by the
+/// dataset asked too, and a whole read names the parent no more. That a
+/// follower drops the parent is the follower's rule: a held range that
+/// strictly contains an entry goes.
+#[test]
+fn a_split_items_children_are_answered_after_a_position() {
+    let (url, _store, mut record) = mapped("map_split");
+    let (generation, epoch) = take(&mut record, "lake", 0, 1, (None, 2), "lake-0").unwrap();
+    let mover = Mover {
+        holder: "lake-0".into(),
+        seat: Token {
+            generation: generation as u32,
+            epoch: epoch as u64,
+        },
+    };
+    let open = || postgres::Client::connect(&url, postgres::NoTls).map_err(|e| e.to_string());
+    let parent = item("lake", "feed-1:minute");
+    let from = read(&mut record, None, &all()).unwrap().position;
+    let halves = ["feed-1:minute/0000-7fff", "feed-1:minute/8000-ffff"];
+    let split = Change::Split {
+        read: assignment::now(&mut record, &parent).unwrap().unwrap(),
+        children: halves.map(str::to_string),
+    };
+    let token = assignment::set(&open, &parent, &split, &mover).unwrap();
+    let of_the_dataset = Asked {
+        datasets: Some(vec!["feed-1:minute".into()]),
+        ..all()
+    };
+    for asked in [all(), of_the_dataset.clone()] {
+        let after = read(&mut record, Some(from), &asked).unwrap();
+        assert_eq!(items(&after), halves, "asked {:?}", asked.datasets);
+        for entry in &after.entries {
+            assert_eq!(
+                (entry.generation, entry.epoch),
+                (token.generation, token.epoch)
+            );
+            assert_eq!(entry.state, OwnerMapEntryState::Open as i32);
+            assert_eq!(entry.owner_segment, "g0");
+        }
+    }
+    let whole = read(&mut record, None, &all()).unwrap();
+    assert_eq!(whole.entries.len(), 8, "seven, one now two");
+    assert!(!items(&whole).contains(&"feed-1:minute"), "the parent");
 }
 
 /// A page is cut between two changes and never inside one, and the next

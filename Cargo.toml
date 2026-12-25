@@ -205,5 +205,14 @@ opt-level = 3
 [profile.test.package.turmoil]
 opt-level = 3
 
+# The exhaustive `ownership` model's checker and the model it checks:
+# millions of states cloned, hashed and compared a run, nearly all of it in
+# these crates' code. The level alone, as above.
+[profile.test.package.meridian-sim]
+opt-level = 3
+
+[profile.test.package.stateright]
+opt-level = 3
+
 [profile.release]
 debug = false

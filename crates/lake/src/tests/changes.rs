@@ -152,28 +152,27 @@ async fn the_tail_beside_the_row_events_is_measured() {
     for (per_batch, followed) in [(1i64, true), (10, true), (1, false)] {
         let h = harness();
         h.lake.configured(&live_configuration());
-        if followed {
-            ask(&h, "control", i64::MAX as u64, 1).unwrap();
-        }
+        // What is queued once every batch is recorded, each publish made
+        // before its record answers: no wait, so no load ends it early.
         let drain = |mut heard: meridian_bus::Subscription| {
-            tokio::spawn(async move {
-                let (mut messages, mut bytes) = (0u64, 0u64);
-                while let Ok(Some(delivery)) =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), heard.recv()).await
-                {
-                    messages += 1;
-                    bytes += delivery.envelope.encoded_len() as u64;
-                }
-                (messages, bytes)
-            })
+            let (mut messages, mut bytes) = (0u64, 0u64);
+            while let Some(delivery) = heard.try_recv() {
+                messages += 1;
+                bytes += delivery.envelope.encoded_len() as u64;
+            }
+            assert_eq!(heard.dropped(), 0);
+            (messages, bytes)
         };
-        let events = drain(
-            h.bus
-                .subscribe_every("platform.lake.coinbase-1:live.event.quotes-recorded"),
-        );
-        let tail = drain(h.bus.subscribe_every("platform.lake.internal.changes.*"));
+        let events = h
+            .bus
+            .subscribe_every("platform.lake.coinbase-1:live.event.quotes-recorded");
+        let tail = h.bus.subscribe_every("platform.lake.internal.changes.*");
         let batches = 300i64;
         for at in 0..batches {
+            // A follower asks all the while it follows.
+            if followed {
+                ask(&h, "control", i64::MAX as u64, 1).unwrap();
+            }
             let quotes: Vec<Observation> = (0..per_batch)
                 .map(|i| {
                     Observation::Quote(Box::new(quote(
@@ -187,8 +186,8 @@ async fn the_tail_beside_the_row_events_is_measured() {
             record_rows(&h, "quotes", quotes).unwrap();
         }
         let rows = (batches * per_batch) as u64;
-        let (event_messages, event_bytes) = events.await.unwrap();
-        let (tail_messages, tail_bytes) = tail.await.unwrap();
+        let (event_messages, event_bytes) = drain(events);
+        let (tail_messages, tail_bytes) = drain(tail);
         println!(
             "tail traffic, {} follower, {per_batch} quote(s) a batch, {batches} batches: row events \
              {event_messages} messages, {event_bytes} bytes enveloped ({:.0} a row); change-log tail \

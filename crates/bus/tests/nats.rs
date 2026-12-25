@@ -22,7 +22,7 @@ fn topic(tail: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("platform.test-{now}-{seq}.{tail}")
+    format!("platform.test-{now}-{}-{seq}.{tail}", std::process::id())
 }
 
 async fn backend() -> NatsBackend {

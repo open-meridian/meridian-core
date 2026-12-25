@@ -1,6 +1,12 @@
 SHELL := /bin/bash
 PY     := python3
 
+# git sets these for a hook, and from a linked worktree GIT_DIR is absolute:
+# a target's own `git init` or `git commit`, a self-test's in its temporary
+# directory, would then be the pushing repository's (2026-12-21). No target
+# needs them: each runs in the tree, where git finds the same repository.
+unexport GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
 RUST_VERSION := 1.90
 COMPOSE := docker compose
 # The gate's suites that start a database, use it and throw it away start it
@@ -10,7 +16,7 @@ COMPOSE_TEST := $(COMPOSE) -f docker-compose.yaml -f e2e/postgres-for-tests.yaml
 DOCKER := DOCKER_BUILDKIT=1 docker
 
 .PHONY: check-structure check-structure-selftest check-layers report-build check-interims check-pins check-licences check-size check-failing-first check-quarantine check-blocking check-transactions check-conformance check-write-paths check-baselines bench-book ci-tier-check migrate test-broker test-jetstream test-reference-fuzz serve-home-page test-by-hand nats-permissions check-nats-permissions help ci-local ci-local-deep pre-push pre-push-run fast-rust install-hooks ci-mirror-check licence-check-test gate-start check-leftovers check-leftovers-end \
-        gate-mark-tests gate-mark-stores ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
+        gate-mark-broker gate-mark-tests gate-mark-stores-1 gate-mark-stores-2 ci-stage images runtime-images test-images ci-images runtime-image analytics-image harness-image interop-image version-check-image tests-image settings-binary-image backup-cli-image stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint \
         e2e-first-run-brought e2e-first-run-oidc e2e-cluster e2e-cluster-external e2e-cluster-backup e2e-cluster-reconfigure \
         test-directory e2e-dashboard-oidc e2e-dashboard-ldap e2e-dashboard-accounts e2e-plugin-page e2e-settings-page harness-check e2e-tickets e2e-activity e2e-access-per-role e2e-archive e2e-plugin-area e2e-prepared e2e-service-account e2e-lake e2e-recorded e2e-orders e2e-one-id e2e-harness \
         build test test-store test-database store-suites check-store-leftovers check-image-version chart-check check-crate-boundaries check-one-clock check-test-targets check-local-storage \
@@ -114,8 +120,8 @@ help:
 GATE := $(PY) tools/gate.py
 #                    stage=GB: the most each stage may hold above where the gate started
 #                    (after the compile: above where the compile left the disk)
-GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores=13 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
-GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores=15 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
+GATE_BUDGETS_LOCAL ?= checks=4 images=9  compile=9  stores-1=13 stores-2=13 sim-1=4 sim-2=4 broker=13 tests=13 settings-page=7  sdk=7  dashboards=7  harness=7  first-run=7  image=7  lint=7
+GATE_BUDGETS_CI    ?= checks=7 images=12 compile=12.5 stores-1=15 stores-2=15 sim-1=7 sim-2=7 broker=15 tests=15 settings-page=15 sdk=13 dashboards=13 harness=13 first-run=13 image=14 lint=13
 # CI's compile budget is 12.5 (the product owner, 2026-11-10): contract 30
 # adds about 0.1 GB to a compile measured at 12.1 on ubuntu-24.04, past the
 # 12.0 it had.
@@ -146,7 +152,7 @@ endif
 # are pushed, each pulling what it runs (.github/workflows/ci.yaml); the
 # harness stage's suites are the e2e-harness jobs. ci-mirror-check holds
 # that to this list: every stage in exactly one CI job.
-ci-local: gate-start stage-checks stage-images stage-compile stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
+ci-local: gate-start stage-checks stage-images stage-compile stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint
 	@$(GATE) finish
 	@echo
 	@echo "ci-local: GREEN"
@@ -160,7 +166,7 @@ ci-stage: gate-start $(addprefix stage-,$(STAGE))
 # and build none again, a submake included (IMAGES, above). Only within
 # ci-local: a stage run alone, or by CI, says where its images come from.
 ifneq ($(filter ci-local ci-local-deep,$(MAKECMDGOALS)),)
-stage-stores stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
+stage-stores-1 stage-stores-2 stage-sim-1 stage-sim-2 stage-broker stage-tests stage-settings-page stage-sdk stage-dashboards stage-harness stage-first-run stage-image stage-lint: export IMAGES = built
 endif
 
 stage-checks:     gate-begin-checks check-leftovers contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage check-contract check-breaking advisories chart-check claims-check e2e-harness-check
@@ -175,15 +181,36 @@ stage-images:     gate-begin-images
 	@$(GATE) end images
 stage-compile:    gate-begin-compile test-images build
 	@$(GATE) end compile
-# The stores' Postgres suites (test-store), a stage of their own beside the
-# tests stage and before it, so the test binaries' image it runs is still
-# there: the tests stage drops that image as it ends. Its budget is the tests
-# stage's, which held test-store before: the most a stage may hold does not
-# grow.
-stage-stores:     gate-begin-stores gate-mark-stores test-store
-	@$(GATE) release stores
-	@$(GATE) end stores
-stage-tests:      gate-begin-tests gate-mark-tests test test-broker test-jetstream test-directory
+# The ownership model's heavy searches (test-sim-ownership), from the tests
+# image, in two stages, SIM_LEG_1's and SIM_LEG_2's: CI's sim-1 and sim-2
+# legs, side by side, each on a runner of its own. By a submake each, since
+# one make runs a target once.
+stage-sim-1:      gate-begin-sim-1
+	@$(MAKE) --no-print-directory test-sim-ownership SIM_LEG=1
+	@$(GATE) end sim-1
+stage-sim-2:      gate-begin-sim-2
+	@$(MAKE) --no-print-directory test-sim-ownership SIM_LEG=2
+	@$(GATE) end sim-2
+# The stores' Postgres suites (test-store), beside the tests stage and before
+# it, so the test binaries' image they run is still there: the tests stage
+# drops that image as it ends. Two stages, STORE_LEG_1's and STORE_LEG_2's, as
+# the searches above. The budget of each is the tests stage's, which held
+# test-store before: the most a stage may hold does not grow.
+stage-stores-1:   gate-begin-stores-1 gate-mark-stores-1
+	@$(MAKE) --no-print-directory test-store STORE_LEG=1
+	@$(GATE) release stores-1
+	@$(GATE) end stores-1
+stage-stores-2:   gate-begin-stores-2 gate-mark-stores-2
+	@$(MAKE) --no-print-directory test-store STORE_LEG=2
+	@$(GATE) release stores-2
+	@$(GATE) end stores-2
+# The broker's suite, a stage of its own so CI runs it beside the tests stage
+# and not after it (tools/ci_tier.py STAGE_LEGS), and before it here, for the
+# tests image, as the stores' are. Its budget is the tests stage's too.
+stage-broker:     gate-begin-broker gate-mark-broker test-broker
+	@$(GATE) release broker
+	@$(GATE) end broker
+stage-tests:      gate-begin-tests gate-mark-tests test test-jetstream test-directory
 	@$(GATE) release tests
 	@$(GATE) end tests --drop $(GATE_DROP_tests)
 stage-settings-page: gate-begin-settings-page e2e-settings-page
@@ -346,6 +373,8 @@ pre-push-run: gate-start $(addprefix pre-push-,$(PRE_PUSH_STAGES))
 pre-push-checks:   gate-begin-checks contract-diff check-structure ci-mirror-check ci-tier-check licence-check-test check-crate-boundaries check-one-clock check-test-targets session-script check-local-storage claims-check e2e-harness-check advisories
 	@$(GATE) end checks
 pre-push-rust:     gate-begin-rust fast-rust
+	@case '$(PRE_PUSH_TESTS)' in *'package(meridian-sim)'*) \
+		$(MAKE) --no-print-directory test-sim-ownership SIM_FROM=fast ;; esac
 	@$(GATE) end rust
 pre-push-store:    gate-begin-store gate-mark-store store-suites
 	@$(GATE) release store
@@ -421,17 +450,19 @@ gate-begin-%:
 # test binaries in a fresh run, 2.5 before the runtime's integration tests
 # were one binary and it kept only the programs a test starts, ruling 354)
 # beside the services they need, and frees, as it ends, the binaries and the
-# Postgres, NATS and OpenLDAP containers it started, with their data; the
+# Postgres, JetStream and OpenLDAP containers it started, with their data; the
 # images stay, for the stages that start them again. e2e-settings-page,
 # which builds the settings page's server and pulls its browser, is a stage
 # of its own after it (ruling 354): on v26's CI run it was the tests stage's
 # peak, 13.7 GB of 15, after the binaries had been freed. It takes the one
 # binary it serves from Dockerfile.rust's settings-binary, compiled over the
 # cargo caches the gate keeps, not from the whole set.
+gate-mark-broker:
+	@$(GATE) mark broker postgres nats
 gate-mark-tests:
-	@$(GATE) mark tests postgres nats jetstream-a jetstream-b jetstream-c ldap ldap-tls
-gate-mark-stores:
-	@$(GATE) mark stores postgres
+	@$(GATE) mark tests postgres jetstream-a jetstream-b jetstream-c ldap ldap-tls
+gate-mark-stores-1 gate-mark-stores-2: gate-mark-%:
+	@$(GATE) mark $* postgres
 gate-mark-store:
 	@$(GATE) mark store postgres
 
@@ -730,8 +761,9 @@ build:
 # Everything that needs nothing but a toolchain: the unit tests, and the
 # integration tests that stand up their own world in-process -- the conductor
 # binary crate's wiring module on its own run, since a filter after -- applies to every
-# binary a run selects, the unit tests' too -- run from the test binaries'
-# image, which nothing compiles again (ruling 1068).
+# binary a run selects, the unit tests' too, and the store binaries' refused
+# starts (tests/start.rs) -- run from the test binaries' image, which nothing
+# compiles again (ruling 1068).
 #
 # The run's own output is kept, and on a failure the failing tests' is
 # printed from it: a run on CI is not repeatable at will, and a test that
@@ -743,7 +775,9 @@ build:
 UNIT_TESTS ?= all
 UNIT_TESTS_SOME = $(filter-out all,$(or $(strip $(UNIT_TESTS)),all))
 WIRING := run-tests -p meridian-conductor-bin --test it -- wiring::
-UNIT_TESTS_RUN = $(if $(UNIT_TESTS_SOME),$(if $(filter none,$(UNIT_TESTS)),true,run-tests $(addprefix -p ,$(UNIT_TESTS)) --lib$(if $(filter meridian-conductor-bin,$(UNIT_TESTS)), && $(WIRING))),run-tests --workspace --lib && $(WIRING))
+STARTED := meridian-bor-bin meridian-lake-bin
+STARTS = run-tests $(addprefix -p ,$(or $(filter $(STARTED),$(UNIT_TESTS)),$(STARTED))) --test start
+UNIT_TESTS_RUN = $(if $(UNIT_TESTS_SOME),$(if $(filter none,$(UNIT_TESTS)),true,run-tests $(addprefix -p ,$(UNIT_TESTS)) --lib$(if $(filter meridian-conductor-bin,$(UNIT_TESTS)), && $(WIRING))$(if $(filter $(STARTED),$(UNIT_TESTS)), && $(STARTS))),run-tests --workspace --lib && $(WIRING) && $(STARTS))
 test: tests-image
 	@log=$$(mktemp); \
 	mkdir -p .junit; \
@@ -757,6 +791,84 @@ test: tests-image
 		echo "-- the last 120 lines:" >&2; tail -n 120 $$log | cut -c1-400 >&2; \
 		rm -f $$log; exit 1; \
 	fi
+
+# The ownership model's heavy searches (crates/sim/src/ownership/tests.rs,
+# each `#[ignore]` naming this target; decisions log 2026-12-19, "RULING (A):
+# the ownership model's heavy PR searches get their own named target"): at
+# their PR budgets each takes every thread it is given, so they run here, one
+# at a time, under nextest's sim-ownership profile (.config/nextest.toml),
+# within that profile's limit a test. The sim-1 and sim-2 stages run them
+# from the tests image, a leg each; the fast gate's rust stage, where a
+# change reaches meridian-sim, every one from its own build (SIM_FROM=fast:
+# Dockerfile.rust's sim-tests). Each search's states, depth and time are in
+# the log, and printed from it where all pass.
+#
+# `make test-sim-ownership` runs every search; SIM_LEG=1 or SIM_LEG=2, that
+# leg's alone. Each search is in exactly one leg (ci-tier-check fails on one
+# in neither or in both), and a leg that ran another number of tests than it
+# names fails. One after another they took up to 26.1 minutes of the CI job's
+# 28, and more than 28 once (run 51527790962). The legs are balanced by each
+# search's time in the quiet build VM on 2026-12-25: 456 s and 470 s of 926.
+# A search added joins the shorter leg; one over a minute there is split
+# (crates/sim/src/ownership/tests/parts.rs), its parts in one leg: a slow
+# runner has taken 2.3 times as long.
+SIM_LEG_1 := \
+	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red_item_0 \
+	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red_item_1 \
+	ownership::tests::record_control \
+	ownership::tests::record_control_one_group \
+	ownership::tests::record_control_twice \
+	ownership::tests::record_control_twice_one_group \
+	ownership::tests::record_lost_move_one_db \
+	ownership::tests::record_restore_item_0 \
+	ownership::tests::record_restore_item_1 \
+	ownership::tests::record_restore_twice \
+	ownership::tests::record_restore_twice_one_group_member_0 \
+	ownership::tests::record_restore_twice_one_group_member_1
+SIM_LEG_2 := \
+	ownership::tests::record_lost_move_item_0 \
+	ownership::tests::record_lost_move_item_1 \
+	ownership::tests::review2::record_control_twice_shared \
+	ownership::tests::review2::record_lost_move_one_db_shared \
+	ownership::tests::review2::record_lost_move_shared_item_0 \
+	ownership::tests::review2::record_lost_move_shared_item_1 \
+	ownership::tests::review2::record_restore_shared_item_0 \
+	ownership::tests::review2::record_restore_shared_item_1 \
+	ownership::tests::review2::the_fence_finds_the_other_head_let_go_and_open_item_0 \
+	ownership::tests::review2::the_fence_finds_the_other_head_let_go_and_open_item_1 \
+	ownership::tests::review2::the_undo_side_fence_alone_is_red
+SIM_LEG ?=
+SIM_LEG_SEARCHES = $(SIM_LEG_$(SIM_LEG))
+SIM_LOG = .test-sim-ownership$(SIM_LEG:%=-%).log
+SIM_FROM ?= tests
+SIM_TESTS_IMAGE := meridian-core-sim-tests:local
+# Under --exact, `ownership::` is no test's whole name and selects none.
+test-sim-ownership: $(if $(filter fast,$(SIM_FROM)),sim-tests-image,tests-image)
+	@[ -z "$(SIM_LEG)" ] || [ $(words $(SIM_LEG_SEARCHES)) -gt 0 ] \
+		|| { echo "test-sim-ownership FAILED: SIM_LEG=$(SIM_LEG) is no leg; they are 1 and 2, and none runs every search" >&2; exit 1; }
+	@mkdir -p .junit
+	@began=$$(date +%s); \
+	if docker run --rm -e NEXTEST_PROFILE=sim-ownership -e MERIDIAN_JUNIT_DIR=/junit -e MERIDIAN_JUNIT_RUN=$(SIM_LEG) -v "$(CURDIR)/.junit:/junit" \
+	    $(if $(filter fast,$(SIM_FROM)),$(SIM_TESTS_IMAGE),$(TESTS_IMAGE)) \
+	    run-tests -p meridian-sim --lib -- --ignored ownership:: $(if $(SIM_LEG),--exact $(SIM_LEG_SEARCHES)) >$(SIM_LOG) 2>&1; then \
+		echo "test-sim-ownership OK: the ownership model's heavy searches$(SIM_LEG:%=, leg %,) pass, each alone, in $$(( $$(date +%s) - began ))s"; \
+		grep -E -e ' PASS \[' -e '^ *ownership .* states \(' $(SIM_LOG) | cut -c1-200; \
+	else \
+		echo "test-sim-ownership FAILED after $$(( $$(date +%s) - began ))s; what failed, and the whole of it in $(SIM_LOG):" >&2; \
+		grep -E -A12 -e ' (FAIL|TIMEOUT) \[' -e 'panicked at' -e 'run-tests:' -e 'error:' $(SIM_LOG) \
+			| cut -c1-400 | head -200 >&2; \
+		echo "-- the last 30 lines:" >&2; tail -n 30 $(SIM_LOG) | cut -c1-400 >&2; exit 1; \
+	fi
+	@[ -z "$(SIM_LEG)" ] || grep -qE "Summary .* $(words $(SIM_LEG_SEARCHES)) tests? run: $(words $(SIM_LEG_SEARCHES)) passed" $(SIM_LOG) \
+		|| { echo "test-sim-ownership FAILED: leg $(SIM_LEG) names $(words $(SIM_LEG_SEARCHES)) searches, and the run was:" >&2; grep Summary $(SIM_LOG) >&2; exit 1; }
+
+# meridian-sim's lib test binary from the fast gate's build (Dockerfile.rust's
+# sim-tests), for test-sim-ownership in the rust stage.
+sim-tests-image:
+	@$(DOCKER) build -f Dockerfile.rust $(FETCHED) --target sim-tests --progress=plain -t $(SIM_TESTS_IMAGE) . >.sim-tests-image.log 2>&1 \
+		|| { echo "sim-tests-image FAILED: meridian-sim's tests did not compile. What cargo said, and the whole of it in .sim-tests-image.log:" >&2; \
+		     grep -E -A12 -e 'error(\[E[0-9]+\])?:' .sim-tests-image.log | cut -c1-400 | head -160 >&2; \
+		     echo "-- the last 30 lines:" >&2; tail -n 30 .sim-tests-image.log | cut -c1-400 >&2; exit 1; }
 
 # The store's tests need a database. A build stage has none, and a lightweight
 # in-process substitute is exactly what must not exist: a store that behaves
@@ -780,20 +892,35 @@ test: tests-image
 # fast gate's store stage runs too (decisions log 2026-12-08): one after
 # another, on the one test database, under the default test groups, every
 # test; here every suite, from the tests image.
+#
+# `make test-store` runs every suite; STORE_LEG=1 or STORE_LEG=2, that leg's
+# alone, which CI runs side by side. Each suite is in exactly one leg
+# (ci-tier-check fails on one in neither or in both). One after another they
+# took up to 23.7 minutes of the CI job's 30 (run 51584223733), and more than
+# 30 once a hundred tests each had joined the book's and the lake's (run
+# 51691676917). A suite added joins the shorter leg.
+STORE_LEG_1 := meridian-instrument meridian-street meridian-bor meridian-config meridian-dashboard-bin meridian-member meridian-conductor-bin
+STORE_LEG_2 := meridian-lake
+STORE_LEG ?=
+STORE_LEG_SUITES = $(STORE_LEG_$(STORE_LEG))
+STORE_LOG = .test-store$(STORE_LEG:%=-%).log
 test-store: network tests-image test-database
+	@[ -z "$(STORE_LEG)" ] || [ $(words $(STORE_LEG_SUITES)) -gt 0 ] \
+		|| { echo "test-store FAILED: STORE_LEG=$(STORE_LEG) is no leg; they are 1 and 2, and none runs every suite" >&2; exit 1; }
 	@mkdir -p .junit
 	@status=0; \
-	$(COMPOSE_TEST) run --rm -T tests store-suites >.test-store.log 2>&1 || status=$$?; \
-	grep -h '^store-suites: ' .test-store.log || true; \
+	$(COMPOSE_TEST) run --rm -T tests store-suites $(STORE_LEG_SUITES) >$(STORE_LOG) 2>&1 || status=$$?; \
+	grep -h '^store-suites: ' $(STORE_LOG) || true; \
 	if [ $$status != 0 ]; then \
-		echo "test-store FAILED. The last 40 lines, and the whole of it in .test-store.log:" >&2; \
-		tail -40 .test-store.log >&2; \
+		echo "test-store FAILED. The last 40 lines, and the whole of it in $(STORE_LOG):" >&2; \
+		tail -40 $(STORE_LOG) >&2; \
 	fi; \
 	$(MAKE) --no-print-directory check-store-leftovers STORE_BEFORE=.test-store-before || status=1; \
 	$(COMPOSE_TEST) down >/dev/null 2>&1 \
 		|| { echo "test-store FAILED: its test database could not be taken down after the run" >&2; status=1; }; \
 	exit $$status
-	@echo "test-store OK: the five stores and the dashboard's tables pass against Postgres, the migration grants the serving role what it made, a component started before its database or its migration waits for it, the upgrade preflight reads every store as ready and a newer one as blocked, a failed test's schemas and databases are dropped as it unwinds, and the tests left no schema or database behind"
+	@[ -z "$(STORE_LEG)" ] || echo "test-store OK, leg $(STORE_LEG): $(STORE_LEG_SUITES) pass against Postgres, and the tests left no schema or database behind"
+	@[ -n "$(STORE_LEG)" ] || echo "test-store OK: the five stores and the dashboard's tables pass against Postgres, the migration grants the serving role what it made, a component started before its database or its migration waits for it, the upgrade preflight reads every store as ready and a newer one as blocked, a failed test's schemas and databases are dropped as it unwinds, and the tests left no schema or database behind"
 
 # A fresh test database, and what it held before the run in
 # .test-store-before: test-store's, and the fast gate's store stage's.
@@ -2233,6 +2360,11 @@ test-jetstream: network runtime-image tests-image
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
 	@grep -q 'a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest' .test-jetstream.log \
 		|| { echo "test-jetstream FAILED: a_lower_age_bound_is_refused_while_another_writer_group_has_not_recorded_the_streams_oldest did not run (.test-jetstream.log)" >&2; exit 1; }
+	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-owed-open tests \
+		run-tests -p meridian-lake --test postgres -- --ignored --exact moves::closes::age_bound::a_lower_age_bound_drops_no_write_an_open_still_owed_takes_again \
+		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
+	@grep -q 'a_lower_age_bound_drops_no_write_an_open_still_owed_takes_again' .test-jetstream.log \
+		|| { echo "test-jetstream FAILED: a_lower_age_bound_drops_no_write_an_open_still_owed_takes_again did not run (.test-jetstream.log)" >&2; exit 1; }
 	@$(COMPOSE_TEST) run --rm -T -e MERIDIAN_JUNIT_RUN=jetstream-byte-bound-ages tests \
 		run-tests -p meridian-lake --lib -- --ignored --exact write_ahead::guard::tests::a_stream_the_lake_recorded_whole_refuses_writes_at_its_byte_bound_until_they_age_out \
 		>>.test-jetstream.log 2>&1 || $(JETSTREAM_FAILED)
@@ -4166,6 +4298,9 @@ chart-check:
 		|| { echo "chart-check FAILED: the lake's writer group 1 in ha does not take a Lease of its own, check-meridian-runtime-lake-group-1" >&2; exit 1; }; \
 	$(HELM_TEMPLATE) check deploy/chart $$base --set bor.writerGroups=0 >/dev/null 2>&1 \
 		&& { echo "chart-check FAILED: bor.writerGroups=0 rendered; a store has one writer group at least" >&2; exit 1; }; true
+	@# A store's counts lowered (decided 2026-12-23): refused in ha, and with
+	@# several databases in every profile (tools/chart_counts.py).
+	@$(PY) tools/chart_counts.py .chart-scratch $(HELM_TEMPLATE)
 	@# Step 3d, stage B (section 6.3; MERIDIAN_BOR_PARTITIONS ruled
 	@# 2026-11-13): bor.partitions, 1 by default, told to every bor member
 	@# and the migrate Job, which makes the partitions' head rows; 0 and 65

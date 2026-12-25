@@ -1261,6 +1261,10 @@ def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_n
                       ("a restart of the upgraded release's replacement", {"image": OURS})):
         s = again(**how)
         holds(len(restarted(s)) == 1, True, f"planted: {what} fails ({s.failed()})")
+    s = again(said=[])
+    holds(any("nor shown to be its store's crash loop on a schema ahead of it since the rollback: its last words were not "
+              "read" in what for what in restarted(s)), True,
+          f"and the fault ends on the condition not shown ({s.failed()})")
     # The kubelet no longer has the ended container's words (5 of 7gjkm's 7
     # restarts): shown then by what the watch read of that pod at the count
     # before, and by nothing else.
@@ -1272,7 +1276,7 @@ def the_second_upgrade_allows_a_moved_stores_published_copy_its_crash_loop_and_n
     def shown(said, words, uid="u1", count=4):
         roll = {"first": {"pods": {who: {"uid": "u1", "runs": {"conductor": (3, 1)}}}}, "words": {who: words}}
         return rolls.ended_ahead(roll, {"who": who, "container": "conductor", "by": 1, "exit": 1, "count": count,
-                                        "said": said}, {"component": "conductor", "uid": uid}, ["conductor"])
+                                        "said": said}, {"component": "conductor", "uid": uid}, ["conductor"])[0]
     gone, other = [rolls.UNRETRIEVABLE + " for containerd://be16"], ["ERROR the key could not be read"]
     holds(shown(ahead, []) == "last" and shown(gone, [("u1", 3, [*other, *ahead, ""])]) == "kept", True,
           "the two ways a published copy's end on the schema is shown")

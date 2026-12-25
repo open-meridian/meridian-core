@@ -160,6 +160,7 @@ FIGURES = os.environ.get("E2E_FAILOVER_FIGURES", ".e2e-failover-figures.jsonl")
 # so the run and CI's claims-check judge a line by one rule.
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import claims as claims_tool  # noqa: E402
+import second_database  # noqa: E402
 import shard_accounts  # noqa: E402
 import chart_restricted  # noqa: E402
 # Whether a release's workloads rolled out, judged as the CLI judges it: the
@@ -2347,22 +2348,32 @@ def driver_acked():
 
 
 # What the stores hold of the driver, by kind: the store, and its read --
-# each key, and whether this database is its partition's or range's home:
-# 'left' where its head here is one a move let go (LET_GO), so the
-# key is a copy the move left behind, never read (the review's M1: a lake
-# move keeps the source's rows).
+# each key, and whether this database is its home: 'left' where the key is
+# a copy a move left behind, never read (the review's M1: a lake move keeps
+# the source's rows).
+#
+# The book's (kept_book.sql, which says why): by where the key's account is
+# placed in that database, never by the partition its row was written
+# under, which a move between databases copies as it was (PR 257, run
+# 51527790962). The lake's: by its row's range, whose head here a move let
+# go (LET_GO).
+def kept_book_sql(table, key):
+    """kept_book.sql's read of `table`, each row named by `key`: one
+    statement on one line."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kept_book.sql"), encoding="utf-8") as held:
+        said = " ".join(line.strip() for line in held if not line.startswith("--"))
+    return " ".join(said.split()).replace("{table}", table).replace("{key}", key)
+
+
 KEPT_SQL = {
-    "order": ("book", "select o.order_id || '|' || case when exists (select 1 from book_partition_head h "
-                      "where h.partition = o.partition and h.state = 'let-go') then 'left' else 'home' end "
-                      "from book_order o where o.account_id like 'ACC-DRIVE-%'"),
-    "placement": ("book", "select p.placement_id || '|' || case when exists (select 1 from book_partition_head h "
-                          "where h.partition = p.partition and h.state = 'let-go') then 'left' else 'home' end "
-                          "from book_placement p where p.account_id like 'ACC-DRIVE-%'"),
+    "order": ("book", kept_book_sql("book_order", "order_id")),
+    "placement": ("book", kept_book_sql("book_placement", "placement_id")),
     # A row's range: its `partition`, or its dataset's whole range where
     # it names none (kept before 3d).
     "price": ("lake", "select r.row_key || '|' || case when exists (select 1 from lake_partition p "
                       "where p.dataset = coalesce(nullif(r.partition, ''), r.dataset) and p.state = 'let-go') "
-                      "then 'left' else 'home' end from lake_row r where r.dataset = 'drive-data:drive'"),
+                      "then 'left' else 'home' end from lake_row r "
+                      "where r.dataset in ('drive-data:drive', 'drive-data:unsplit')"),
 }
 KEPT_KINDS = {"book": ("order", "placement"), "lake": ("price",)}
 
@@ -2413,6 +2424,29 @@ def where_kept(ids, each):
     return {(kind, i): tuple(d for d, held in enumerate(each[kind]) if i in held) for kind, i in ids}
 
 
+# How many times a loss is read again before it fails a run, and how long
+# between two reads.
+LOSS_READ_AGAIN = 3
+LOSS_READ_EVERY_S = 2
+
+
+def kept_read_again(ids, each, pod=None):
+    """`each` (driver_kept_each), read again while one of `ids` ((kind, id)
+    pairs) is at home in none of its store's databases: a loss is read
+    again before it fails the run. Each database is read on its own, so an
+    account between its close in one and its open in another, or opened
+    between the two reads, is at home in neither for that read (the review
+    of PR 257's hand-on). A key found at home in a later read is counted
+    where that read found it; what an earlier read found stays."""
+    for _ in range(LOSS_READ_AGAIN):
+        if all(where_kept(ids, each).values()):
+            break
+        time.sleep(LOSS_READ_EVERY_S)
+        again = driver_kept_each(pod)
+        each = {kind: [held | more for held, more in zip(each[kind], again[kind])] for kind in each}
+    return each
+
+
 def kept_by_database(acked, each):
     """Per store, how many of the acknowledged writes each of its databases
     holds, and how many none holds: counts only."""
@@ -2443,7 +2477,7 @@ def moved_and_kept(s, what, sampled):
     left behind in a database it left counts for nothing (the review's M2)
     -- and some are in database 1: the run shows writes moving, none
     vanishing (CI 43788516279 read the first database alone)."""
-    now = where_kept(set(sampled), driver_kept_each())
+    now = where_kept(set(sampled), kept_read_again({key for key, was in sampled.items() if was}, driver_kept_each()))
     for store, kinds in KEPT_KINDS.items():
         mine = [key for key in sampled if key[0] in kinds]
         shifts = {}
@@ -2474,9 +2508,12 @@ def store_rpo(since_ms=0, pod=None, each=None):
     for in the book's and the lake's own rows, in every database of each
     (read after what was acknowledged, so nothing acknowledged after is
     counted). Says the acknowledgements since `since_ms`, what is newly
-    lost (in none of them), and how many each database holds."""
+    lost (in none of them, read again before it is counted:
+    kept_read_again), and how many each database holds."""
     acked = driver_acked()
     each = each if each is not None else driver_kept_each(pod)
+    each = kept_read_again({(kind, i) for kind in KEPT_SQL for i in acked.get(kind, {})
+                            if i not in DRIVER_LOST[kind]}, each, pod)
     kept = driver_kept(each=each)
     said = {}
     for name, kinds in (("book", ("order", "placement")), ("lake", ("price",))):
@@ -4389,18 +4426,35 @@ def made_again_since(s, began, what):
             f"({', '.join(said) or 'no lake pod said so'})")
 
 
+TAKES_BACK = " takes back "
+
+
+def least_kept(kept):
+    """The least sequence `lake_write_ahead` holds under each stream
+    identity, of the rows whose key and sequence are `kept`."""
+    least = {}
+    for line in psql("select stream, sequence from lake_write_ahead "
+                     f"where stream like '{WRITE_AHEAD_STREAM}.%'", quiet=True).splitlines():
+        key, _, sequence = line.rpartition("|")
+        identity = key.partition(TAKES_BACK)[0].split(".")[1]
+        if identity.isdigit() and kept(key, int(sequence)):
+            least[identity] = min(least.get(identity, int(sequence)), int(sequence))
+    return least
+
+
 def write_ahead_places():
     """The lake's committed places in its write-ahead streams, by stream
     identity (item 191: kept under `LAKE_WRITE_AHEAD.<identity>`, and
     `.group-<g>` past group 0): each identity's slowest group's sequence."""
-    places = {}
-    for line in psql("select stream, sequence from lake_write_ahead "
-                     f"where stream like '{WRITE_AHEAD_STREAM}.%'", quiet=True).splitlines():
-        key, _, sequence = line.partition("|")
-        identity = key.split(".")[1]
-        if identity.isdigit():
-            places[identity] = min(places.get(identity, int(sequence)), int(sequence))
-    return places
+    return least_kept(lambda key, sequence: TAKES_BACK not in key)
+
+
+def write_ahead_points():
+    """The take-back points kept beside those places, by stream identity:
+    `<a group's key> takes back <range>`, where a move between databases
+    takes its target back to at an open it still owes. The least of each
+    identity's; -1 takes nothing back, and is none."""
+    return least_kept(lambda key, sequence: TAKES_BACK in key and sequence >= 0)
 
 
 # The generation floor a raise wrote, held over every upgrade the move makes
@@ -4562,11 +4616,14 @@ def reconfigure(s):
                 # retry already sent again, is in it too (the review of item
                 # 191's finding 10).
                 places = write_ahead_places()
-                place = places[max(places, key=int)] if places else 0
-                past = max(0, max(reached) - place)
+                newest = max(places, key=int) if places else None
+                place = places.get(newest, 0)
+                # A range's open still owed takes again from its point.
+                point = write_ahead_points().get(newest)
+                past = max(0, max(reached) - (place if point is None else min(place, point)))
                 figure("reconfigure: writes the write-ahead stream held past the lake's slowest group's "
                        "place leaving ha (at most this many stranded)",
-                       stranded_at_most=past, reached=max(reached), place=place)
+                       stranded_at_most=past, reached=max(reached), place=place, takes_back_to=point)
                 extra["stranded_at_most"] = past
                 identities_before = set(places)
                 left_ha_ns = time.time_ns()
@@ -5013,14 +5070,21 @@ def groups_lowering_refused(s, what):
     prove one store's (review c5s, L4) -- and nothing changes: no revision,
     and no store member's pod, epoch, partition's group or place in the
     write-ahead stream moves, through the upgrades and a while after."""
+    lowering_refused(s, what, [((f"{store}.writerGroups=1",), f"{store}.writerGroups is 1")
+                               for store in ("lake", "bor")])
+
+
+def lowering_refused(s, what, asked):
+    """Each upgrade of `asked`, (its settings, what its refusal says), refused
+    by the chart, and nothing changed by any (groups_lowering_refused)."""
     print(f"T: {what}", flush=True)
     before_revision = revision()
     members, rows, partitions = groups_held()
-    for store in ("lake", "bor"):
-        upgraded = upgrade(f"{store}.writerGroups=1")
+    for sets, says in asked:
+        upgraded = upgrade(*sets)
         said = upgraded.stderr.decode(errors="replace")
-        s.check(upgraded.returncode != 0 and f"{store}.writerGroups is 1" in said and "can't lower them yet" in said,
-                f"{what}: {store}.writerGroups lowered alone, the upgrade refused, saying why"
+        s.check(upgraded.returncode != 0 and says in said and "can't lower them yet" in said,
+                f"{what}: an upgrade to {' '.join(sets)} refused, saying why"
                 + (" (it applied)" if upgraded.returncode == 0 else f": {said[-400:]}"))
     time.sleep(30)
     s.check(revision() == before_revision, f"{what}: the release's revision unchanged")
@@ -5589,7 +5653,7 @@ def moved_between():
         store, _, item = what.removeprefix("assignment:").partition("/")
         here = re.match(r"\d+/(\d+)@", became)
         homes[store, item] = int(here[1]) if here else None
-        left, to = re.match(r"\d+/(\d+)@", was), re.fullmatch(r"\d+/(\d+)@(\d+)", became)
+        left, to = re.match(r"\d+/(\d+)@", was), re.fullmatch(r"\d+/(\d+)@(\d+)(?: closed at \d+)?", became)
         if cause != "PartitionMoved" or not left or not to or left[1] == to[1]:
             continue
         again = any(left[1] in re.findall(r"(?:^| to )\d+/(\d+)", said) for later in rows[at + 1:] if later[0] == what
@@ -5716,7 +5780,8 @@ def properties(s, after):
     for said in gone:
         print(f"      properties after {after}: not judged: the moves' closes: {said}", flush=True)
     closes = {**let_go_closes(moved, {RECORD_STORE.get(store, store): pods for store, pods in several.items()}), **closes}
-    broken += [f"{'book' if store == 'bor' else store}: {said}" for store, said in opened_below(closes, opens)]
+    broken += [f"{'book' if store == 'bor' else store}: {said}" for store, said in
+               (*closes_differ(MOVES_SAID), *opened_below(closes, opens))]
     moves = {(store, item, token) for token, items in given.items() for store, item in items}
     if moves and not moves & set(closes):
         # Not one close known: said of each below, and a fault where a mover
@@ -5792,7 +5857,7 @@ def items_moved():
     given = {}
     for row in filter(None, said.splitlines()):
         what, became = row.rsplit("|", 1)
-        opened = re.fullmatch(r"\d+/\d+@(\d+)", became)
+        opened = re.fullmatch(r"\d+/\d+@(\d+)(?: closed at \d+)?", became)
         if opened:
             store, _, item = what.removeprefix("assignment:").partition("/")
             given.setdefault(int(opened[1]), []).append((store, item))
@@ -5824,9 +5889,10 @@ def closes_said():
     run (MOVES_SAID): no row keeps a
     close once the item is open again. The mover's line alone is the close:
     a target that lost the source's last says a lower one, and would be
-    judged by it (the review of 2026-12-22, B). The least said at a token is
-    its move's: a later move that was undone lets the item go again, further
-    on, and leaves its token.
+    judged by it (the review of 2026-12-22, B). The least open said at a
+    token is its move's: a later move that was undone opens the item again,
+    further on, at that token. A token has one close: another said at it is
+    a fault (`closes_differ`).
 
     `unread` names each pod that runs, ready and not going, whose log was
     not answered, nor when asked again for as long as a call for one may
@@ -5849,7 +5915,7 @@ def closes_said():
                 for previous in ((), ("--previous",)) if container.get("restartCount") else ((),):
                     said = kubectl("logs", name, "-c", container["name"], "--tail=-1", *previous,
                                    check=False, quiet=True)
-                    closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID["closes"], MOVES_SAID["opens"])
+                    closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID)
                     if said.returncode == 0 and not said.stdout.strip() and not previous:
                         gone.append(f"{name}'s log: read, and empty")
                     if said.returncode != 0:
@@ -5871,7 +5937,7 @@ def closes_said():
                 continue
             said = kubectl("logs", name, "-c", container, "--tail=-1", check=False, quiet=True)
             if said.returncode == 0:
-                closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID["closes"], MOVES_SAID["opens"])
+                closes_in(store, said.stdout.decode(errors="replace"), MOVES_SAID)
                 missed.remove(each)
         return not missed
     if missed:
@@ -5890,7 +5956,7 @@ def movers_running(moves):
     below the token the switch minted; its container began before the
     switch, by the record's `at`."""
     at = {}
-    for row in psql("select substring(became from '@([0-9]+)$') || '|' || extract(epoch from at) || '|' || substr(what, 12) "
+    for row in psql("select substring(became from '@([0-9]+)') || '|' || extract(epoch from at) || '|' || substr(what, 12) "
                     "from ownership_change where cause = 'PartitionMoved' and what like 'assignment:%'").splitlines():
         token, when, what = row.split("|", 2)
         store, _, item = what.partition("/")
@@ -5915,14 +5981,27 @@ def movers_running(moves):
     return running, unnamed
 
 
-def closes_in(store, said, closes, opens):
+def closes_in(store, said, kept):
     """What `said`, a log of `store`'s member, says of its moves, added to
-    `closes` and `opens` (`closes_said`)."""
+    `kept`: its `closes` and `opens` (`closes_said`), the least at each
+    token, and every close said, `each` (`closes_differ`)."""
+    closes, opens, each = kept["closes"], kept["opens"], kept.setdefault("each", {})
     for line in re.sub(r"\x1b\[[0-9;]*m", "", said).splitlines():
         of = opens if OPENED_WORDS in line else closes if any(words in line for words in CLOSED_WORDS) else None
         for item, sequence, epoch in CLOSE_SAID.findall(line) if of is not None else ():
             key = (store, item, int(epoch))
+            if of is closes:
+                each.setdefault(key, set()).add(int(sequence))
             of[key] = min(of.get(key, int(sequence)), int(sequence))
+
+
+def closes_differ(kept):
+    """Each move whose movers said more than one close at its token, `(store,
+    what)`: a switch gives one token at one close (M2 4.2 step 4), so the
+    source committed past the one it was switched at, or its end was lost."""
+    return [(store, f"{item}'s move at epoch {epoch} closed at {' and at '.join(map(str, sorted(said)))}, as its movers "
+                    f"said it: a token has one close")
+            for (store, item, epoch), said in sorted(kept.get("each", {}).items()) if len(said) > 1]
 
 
 def opened_below(closes, opens):
@@ -8308,7 +8387,7 @@ def started_again(member, before, began, run):
     return None
 
 
-def none_restarted(s, what, before):
+def none_restarted(s, what, before, of="rebalance", under="its moves"):
     """No container of a lake or book writer started again while a phase's
     moves ran, against its counts `before` them (`writers_restarts`): a
     move is never a fence (section 6.8), so no writer steps down on one. A
@@ -8321,24 +8400,25 @@ def none_restarted(s, what, before):
     whose run before ended after the phase began, started again in it
     too (`started_again`). The class fails, each named, and every
     member's logs, the readers' too, are kept with each one's run before
-    -- also where the runs never settled, the last read named."""
+    -- also where the runs never settled, the last read named. `of`
+    is the class it is said for, `under` what the phase put them under."""
     if before is None:
-        s.check(False, f"rebalance: {what}: the stores' writers' restarts read before its moves")
+        s.check(False, f"{of}: {what}: the stores' writers' restarts read before {under}")
         return
     (before, began), (now, settled) = before, settled_restarts()
     if not settled:
-        keep_store_logs(f"rebalance: the stores' writers' restarts did not settle, {what}")
+        keep_store_logs(f"{of}: the stores' writers' restarts did not settle, {what}")
         last = "no listing answered" if now is None else ", ".join(
             f"{member} {count}{f' ({doing})' if doing else ''}" for member, (count, doing, _) in sorted(now.items()))
-        s.check(False, f"rebalance: {what}: the stores' writers' restarts read the same for "
-                       f"{RESTARTS_SETTLED_SECONDS} s within {RESTARTS_SETTLED_WITHIN} s after its moves "
+        s.check(False, f"{of}: {what}: the stores' writers' restarts read the same for "
+                       f"{RESTARTS_SETTLED_SECONDS} s within {RESTARTS_SETTLED_WITHIN} s after {under} "
                        f"(the last read: {last}; the members' logs in {STORE_LOGS})")
         return
     again = sorted(filter(None, (started_again(member, before.get(member, 0), began, run)
                                  for member, run in now.items())))
     if again:
-        keep_store_logs(f"rebalance: a store's container started again, {what}")
-    s.check(not again, f"rebalance: {what}: no container of a store's writer started again while its moves ran "
+        keep_store_logs(f"{of}: a store's container started again, {what}")
+    s.check(not again, f"{of}: {what}: no container of a store's writer started again under {under} "
                        f"({len(again)}: {again}; its run before in {STORE_LOGS})")
 
 
@@ -8618,6 +8698,43 @@ def an_abort(s, dash, store, name, target, cause):
 
 BOOK_PARTITIONS = 4
 
+# The driver's second dataset (driver.py, UNSPLIT_KEY), never split: writer
+# group 1's by rendezvous, as its first is. A split dataset's range is not
+# moved to another database (ruled 2026-12-23), so this one is.
+UNSPLIT = "drive-data:unsplit"
+UNSPLIT_FILE = "/tmp/unsplit"
+
+
+def unsplit_written(s, when):
+    """The driver told to write its second dataset too, and its rows there
+    since. Told again after an upgrade, which may have replaced its pod."""
+    since_ns = time.time_ns()
+    kubectl("exec", driver_pod("drive-data"), "-c", "plugin", "--", "touch", UNSPLIT_FILE)
+    sql = f"select count(*) from lake_row where dataset = '{UNSPLIT}' and recorded_at_ns >= {since_ns}"
+
+    def rows():
+        return sum(int(psql(sql, pod=database_pod("lake", d) if d else None) or 0)
+                   for d, _ in store_databases("lake"))
+    written = happens(lambda: rows() > 0, 120, every=3)
+    s.check(written, f"rebalance: the driver writes {UNSPLIT} too, {when}")
+
+
+def refused_another_database(s, dash, name, target):
+    """A split dataset's range asked to a writer group of another database:
+    refused by name, saying where it may go, with no move begun."""
+    since_ns = time.time_ns()
+    owner = lake_owner(name)
+    answer = dash.call("dashboard__move_partition", {
+        "partition": name, "target_group": target, "note": "rebalance: a half asked to another database"})
+    words = json.dumps(answer)
+    s.check(answer.get("outcome") == "refused" and name in words
+            and "is not moved to another database" in words,
+            f"rebalance: lake range {name} to group {target}, of another database: refused by name ({answer})")
+    began = lake_records("meridian.v1.PartitionMoved", name, since_ns) + \
+        lake_records("meridian.v1.PartitionMoveAborted", name, since_ns)
+    s.check(not began and lake_owner(name) == owner,
+            f"rebalance: lake range {name}: no move of it, and group {owner} owns it still ({lake_owner(name)})")
+
 
 def rebalance(s):
     """The rebalance class (step 3d; section 15), after writer_groups."""
@@ -8684,43 +8801,47 @@ def lake_named_as_recorded(s):
 
 def moves(s, dash):
     dataset = "drive-data:drive"
-    # INTERIM(v32): the rebalance class splits no range and moves the driver's dataset whole, as the ownership record holds no row of a split's child and refuses its move by name, and split_faults reads no split range here, until rows PR 1b has the split write its children's rows and the class halves the dataset and moves the driver's half again
-    since_ns = time.time_ns()
-    whole = happens(lambda: int(psql(
-        f"select count(*) from lake_row where dataset = '{dataset}' and coalesce(partition, dataset) = '{dataset}' "
-        f"and recorded_at_ns >= {since_ns}") or 0) > 0, 120)
-    s.check(whole, f"rebalance: the driver writes into its dataset, held whole ({dataset})")
-    if not whole:
+    unsplit_written(s, "at one database")
+    # The driver's dataset halved, its rows (one instrument's) in one half:
+    # that half is what moves under load within one database.
+    answer = dash.call("dashboard__split_partition", {"partition": dataset, "note": "rebalance: halves to move"})
+    s.check(answer.get("outcome") == "made", f"rebalance: {dataset} split by dashboard__split_partition ({answer})")
+    halves = [f"{dataset}/0000-7fff", f"{dataset}/8000-ffff"]
+    loaded = ""
+
+    def newest_half():
+        nonlocal loaded
+        loaded = psql(f"select partition from lake_row where dataset = '{dataset}' and partition is not null "
+                      "order by sequence desc limit 1")
+        return loaded in halves
+    s.check(happens(newest_half, 120), f"rebalance: the driver writes into a half ({loaded})")
+    if loaded not in halves:
         return
     accounts = [a for a in DRIVER_ACCOUNTS if psql(
         f"select partition from book_account where account_id = '{a}'") == "P0"]
     owners = {p: str(book_owner(p)) for p in book_partitions()}
-    # Within one database: the driver's dataset (group 1's by rendezvous) and
-    # the book's P0 to the other group; an account to a partition of the group
-    # P0 left; and the dataset back, for the databases' count to move home:
-    # in tolerant group 1 holds no other lake range.
-    held_by = lake_owner(dataset)
+    # Within one database: the driver's half and the book's P0 to the other
+    # group; an account to a partition of the group P0 left.
+    half_from = lake_owner(loaded)
     p0_from = int(owners.get("P0", "-1"))
-    s.check(held_by == 1 and p0_from in (0, 1),
-            f"rebalance: the driver's dataset held by group 1 and P0 by a group ({held_by} and {p0_from})")
-    if held_by != 1 or p0_from not in (0, 1) or len(accounts) < 2:
+    s.check(half_from in (0, 1) and p0_from in (0, 1),
+            f"rebalance: the driver's half and P0 each held by a group ({half_from} and {p0_from})")
+    if half_from not in (0, 1) or p0_from not in (0, 1) or len(accounts) < 2:
         return
     phase = len(WINDOWS)
     restarts_before = writers_restarts()
-    away = a_move(s, dash, "lake", "range", dataset, 0, (0, 0))
+    a_move(s, dash, "lake", "range", loaded, 1 - half_from, (0, 0))
     a_move(s, dash, "book", "partition", "P0", 1 - p0_from, (0, 0), by_dialog=True)
     others = sorted(p for p, g in owners.items() if p != "P0" and int(g) == p0_from) or \
         sorted(p for p in owners if p != "P0")
     a_move(s, dash, "book", "account", accounts[0], others[0], (0, 0))
-    if away:
-        a_move(s, dash, "lake", "range", dataset, 1, (0, 0))
     refused_between(s, "within one database", WINDOWS[phase:])
     none_restarted(s, "within one database", restarts_before)
     # Across two databases: each store's second database brought by an
     # upgrade, group 1 writing to it; its partitions moved there by the
-    # count's change, the driver's dataset among them; then that dataset
-    # moved to group 0's database, and it, P0 and an account from group 0's
-    # database to group 1's.
+    # count's change, the halves left where they are; then the dataset never
+    # split moved back from group 1's database to group 0's, and P0 and an
+    # account from group 0's to group 1's.
     upgraded = upgrade_kept("lake.databases=2", "bor.databases=2")
     s.check(upgraded.returncode == 0, "rebalance: the lake and the book at two databases")
     if upgraded.returncode != 0:
@@ -8755,6 +8876,7 @@ def moves(s, dash):
     # tool call, "Remote end closed connection without response"). Her
     # client's grant is the dashboard's record, not the pod's.
     s.check(dash.forwarded(), "rebalance: the dashboard, restarted with the chart's new values, answers her again")
+    unsplit_written(s, "at two databases")
     # The writers' restarts before the count's moves home, which begin as
     # the rollout ends: read before the wait for the driver's writes, in
     # which they already run (the review of 9c382a7f, finding 5).
@@ -8773,13 +8895,13 @@ def moves(s, dash):
     in_one = happens(lambda: int(psql("select count(*) from book_entry where account_id <> '~control'",
                                       pod=database_pod("bor", 1)) or 0) > 0, 300, every=5)
     s.check(in_one, "rebalance: group 1's book partitions moved to database 1 by the count's change")
-    # The driver's dataset is home once its row in database 1 is group 1's
-    # and open: let go, it is still owed its open.
+    # A range is home once its row is in database 1, named group 1's and
+    # open there.
     lake_in_one = happens(lambda: int(psql(
-        f"select count(*) from lake_partition where dataset = '{dataset}' and writer_group = 1 "
-        f"and closed_at is null and state <> '{LET_GO}'",
+        f"select count(*) from lake_partition where dataset = '{UNSPLIT}' and writer_group = 1 "
+        "and closed_at is null and state = 'open'",
         pod=database_pod("lake", 1)) or 0) > 0, 300, every=5)
-    s.check(lake_in_one, "rebalance: group 1's lake ranges moved to database 1 by the count's change")
+    s.check(lake_in_one, f"rebalance: {UNSPLIT}, group 1's, moved to database 1 by the count's change")
     # Written where each head is until moved home (ruled 2026-11-14): from
     # the driver acknowledged again at two databases until the moves home
     # are done, the driver's writes within the hold, none refused.
@@ -8795,12 +8917,20 @@ def moves(s, dash):
         a_move(s, dash, "book", "account", held[0], ones[0], (0, 1))
     else:
         s.check(False, f"rebalance: an account in group 0's database to move ({held}, {ones})")
-    if lake_in_one:
-        a_move(s, dash, "lake", "range", dataset, 0, (1, 0))
-    if lake_owner(dataset) == 0:
-        a_move(s, dash, "lake", "range", dataset, 1, (0, 1))
+    moved_back = lake_in_one and a_move(s, dash, "lake", "range", UNSPLIT, 0, (1, 0))
+    # And home again, by hand: the lake's second database holds the driver's
+    # own work when the next class loses it (second_database.py, assertion 1).
+    moved_home = moved_back and a_move(s, dash, "lake", "range", UNSPLIT, 1, (0, 1))
+    # Neither half left the first database: group 1's was not moved by the
+    # count's change, and the driver's, group 0's, is refused by hand.
+    in_one = psql(f"select dataset from lake_partition where dataset like '{dataset}/%'", pod=database_pod("lake", 1))
+    let_go = psql(f"select dataset from lake_partition where dataset like '{dataset}/%' and state = 'let-go'")
+    s.check(not in_one and not let_go,
+            f"rebalance: {dataset}'s halves stay in database 0 ({in_one or let_go or 'both'})")
+    if lake_owner(loaded) == 0:
+        refused_another_database(s, dash, loaded, 1)
     else:
-        s.check(False, f"rebalance: the driver's dataset in group 0's database to move ({lake_owner(dataset)})")
+        s.check(False, f"rebalance: the driver's half group 0's, to be refused ({lake_owner(loaded)})")
     moved_p0 = "P0" in zeros and a_move(s, dash, "book", "partition", "P0", 1, (0, 1))
     if "P0" not in zeros:
         s.check(False, f"rebalance: P0 in group 0's database to move ({owners})")
@@ -8809,10 +8939,17 @@ def moves(s, dash):
     # The aborts, from group 1's database back towards group 0's: the
     # lake's range by an injected digest mismatch, the book's P0 by an
     # injected lag (the gate held shut for moves.switchSeconds).
-    if lake_owner(dataset) == 1:
-        an_abort(s, dash, "lake", dataset, 0, "digest")
+    if moved_home:
+        an_abort(s, dash, "lake", UNSPLIT, 0, "digest")
     if moved_p0:
         an_abort(s, dash, "bor", "P0", 0, "lag")
+    # With several databases a store's counts are not lowered yet, in either
+    # profile: the chart reads both from the running lake. Asked once the
+    # writers' restarts have settled, which the moves above may have caused.
+    writers_restarts()
+    lowering_refused(s, "rebalance: the lake's counts lowered at two databases", [(
+        ("lake.writerGroups=1", "lake.databases=1"),
+        "lake.writerGroups is 1 and lake.databases 1, but this deployment's lake runs 2 writer groups on 2 databases")])
 
 
 FAILURES = {
@@ -10340,6 +10477,11 @@ def handed_on_counts():
 # gate's and the switch's bound each").
 SWEEP_EVERY_S = 60
 SWITCH_SECONDS = 30
+# The lake's own sweep, as its service runs it (meridian_bus::SWEEP_EVERY;
+# the lake's service.rs, `serve_grouped`): group 0's writer records each
+# range's writer group where it changed (`Lake::assign`) as it starts and at
+# each of these after.
+ASSIGN_EVERY_S = 15
 
 
 def sweep_moves_within(in_turn):
@@ -10391,6 +10533,44 @@ def lake_moved_by_the_count(s, dataset, group=1):
     there = happens(moved, within)
     s.check(there, f"writer groups: the lake's sweep has {dataset} open at writer group {group}, its own by the "
             f"count, before it is read (its row: {said[0] or 'none'}; {round(time.time() - began)} s of {within})")
+    return there
+
+
+def owner_record(partition, group):
+    """What a `PartitionOwner` naming `partition` at writer group `group`
+    holds, as the lake writes it in its `control` partition (prost, fields
+    in number order): `partition` (field 2), then `group` (field 3), side by
+    side. Group 0 is proto3's default and is not written, so only a group
+    past it is asked; the name and the group each fit one length byte."""
+    name = partition.encode()
+    assert 0 < group < 128 and len(name) < 128, (partition, group)
+    return bytes([0x12, len(name)]) + name + bytes([0x18, group])
+
+
+def lake_owner_recorded(s, partition, group=1):
+    """The lake's `control` partition holds `partition`'s `PartitionOwner`
+    at writer group `group` (the resilience spec's section 6.1 and its
+    names: "a partition's assignment to its group", kept in `control`),
+    waited for as the product writes it: by group 0's writer at its start
+    and at each of its sweeps after (`Lake::assign`), never in the move's
+    own transaction. A range the count's sweep moved after that writer
+    started is recorded at its next sweep, ASSIGN_EVERY_S on; one more is
+    allowed for a sweep that met a new timeline's raise and recorded none.
+    PR CI 51584223733 read once, 14.0 s after group 0's writer served, and
+    counted none; the two records were written 1.0 s later."""
+    within = 2 * ASSIGN_EVERY_S
+    held = owner_record(partition, group).hex()
+    count = [""]
+
+    def recorded():
+        count[0] = psql("select count(*) from lake_control_change where kind = 'meridian.v1.PartitionOwner' "
+                        f"and position(decode('{held}', 'hex') in body) > 0").strip()
+        return count[0].isdigit() and int(count[0]) > 0
+    began = time.time()
+    there = happens(recorded, within)
+    s.check(there, f"writer groups: the lake's {partition} recorded at writer group {group} in its control "
+            f"partition, by its writer's next sweep ({count[0] or 'no'} record(s); "
+            f"{round(time.time() - began)} s of {within})")
     return there
 
 
@@ -10504,9 +10684,9 @@ def writer_groups(s):
     s.check(by_one.isdigit() and int(by_one) > 0,
             f"writer groups: the driver's prices committed by the lake's group 1 since, at that epoch "
             f"({by_one} rows)")
-    owners = psql("select count(*) from lake_control_change where kind = 'meridian.v1.PartitionOwner'").strip()
-    s.check(owners.isdigit() and int(owners) > 0,
-            f"writer groups: the lake's datasets' groups recorded in its control partition ({owners} records)")
+    # The driver's dataset's own record, at group 1, waited for: group 0's
+    # writer writes it at a sweep, not as the count's move commits.
+    lake_owner_recorded(s, "drive-data:drive")
     # The book: P0 group 1's, control group 0's, each its own epoch. Read
     # in one statement and once settled, as the lake's.
     def book_groups():
@@ -10699,6 +10879,13 @@ def main():
                     asked_after()
                 except SystemExit as stopped:
                     s.check(False, f"after rebalance: {stopped}")
+            # Each store's second database lost, once every move has
+            # settled: in ha, where a standby is there to be promoted.
+            if PROFILE == "ha":
+                try:
+                    second_database.lost_each(s, sys.modules[__name__])
+                except SystemExit as stopped:
+                    s.check(False, f"second database: {stopped}")
         try:
             driver_history(s)
         except SystemExit as stopped:

@@ -110,21 +110,21 @@ fn the_map_is_corrected_only_upward_by_token() {
     assert_eq!(map.read_position(), None, "a seed is no listing");
     // Lower and equal change nothing.
     assert_eq!(
-        map.correct("bor", "P3", false, "g2", Token::new(1, 3), 9),
+        map.correct("bor", "P3", "g2", Token::new(1, 3), 9),
         Corrected::Unchanged
     );
     assert_eq!(
-        map.correct("bor", "P3", false, "g2", Token::new(1, 4), 9),
+        map.correct("bor", "P3", "g2", Token::new(1, 4), 9),
         Corrected::Unchanged
     );
     assert_eq!(map.item("bor", "P3").unwrap().segment, "g1");
     // A higher epoch, and a higher generation over any epoch, are taken.
     assert_eq!(
-        map.correct("bor", "P3", false, "g2", Token::new(1, 5), 9),
+        map.correct("bor", "P3", "g2", Token::new(1, 5), 9),
         Corrected::Raised
     );
     assert_eq!(
-        map.correct("bor", "P3", false, "g0", Token::new(2, 1), 11),
+        map.correct("bor", "P3", "g0", Token::new(2, 1), 11),
         Corrected::Raised
     );
     let owner = map.item("bor", "P3").unwrap();
@@ -135,7 +135,7 @@ fn the_map_is_corrected_only_upward_by_token() {
     assert_eq!(map.read_position(), None, "nor is a correction");
     // A segment that could not stand is never taken.
     assert_eq!(
-        map.correct("bor", "P3", false, "G9", Token::new(9, 9), 12),
+        map.correct("bor", "P3", "G9", Token::new(9, 9), 12),
         Corrected::Unchanged
     );
     // The stores are kept apart.
@@ -181,17 +181,14 @@ fn each_rows_routing_key_reads_as_one_of_the_four_forms() {
 #[test]
 fn a_one_item_request_is_addressed_to_its_owner_with_its_token_and_a_miss_to_any() {
     let map = OwnerMap::new();
-    map.seed(&[entry("lake", "control", "g1", 1, 3)], 7);
-    map.seed_account(
-        "bor",
-        "ACC-1",
-        Owner {
-            segment: "g2".into(),
-            read_segment: String::new(),
-            token: Token::new(1, 8),
-            map_position: 7,
-        },
+    map.seed(
+        &[
+            entry("lake", "control", "g1", 1, 3),
+            entry("bor", "P3", "g2", 1, 8),
+        ],
+        7,
     );
+    map.seed_account("bor", "ACC-1", "P3");
     let write = row_of("platform.lake.command.register-wants");
     let read = row_of("platform.lake.query.list-prices");
     assert_eq!(read.answerer, Answerer::Readers);
@@ -203,7 +200,8 @@ fn a_one_item_request_is_addressed_to_its_owner_with_its_token_and_a_miss_to_any
     assert_eq!(order.key, Key::Account);
     let to_account = address(&map, &order, "ACC-1", true);
     assert_eq!(to_account.owner, "g2");
-    assert_eq!(to_account.routed.unwrap().epoch, 8);
+    // Its partition's token, under the partition's name.
+    assert_eq!(to_account.routed, Some(Token::new(1, 8).routed("P3")));
     // Not in the map: `any`, no token.
     assert_eq!(address(&map, &order, "ACC-9", true), Address::any());
     // A row answered by any member: `any` whatever the map holds.
@@ -242,7 +240,7 @@ fn a_read_is_addressed_by_its_entrys_read_segment_and_without_one_by_its_owner()
     }
     // A refusal's facts name no read segment: the writer serves reads too.
     map.seed(&[named("control", "g1", 6, "readers-7")], 7);
-    map.correct("lake", "control", false, "g2", Token::new(1, 7), 9);
+    map.correct("lake", "control", "g2", Token::new(1, 7), 9);
     assert_eq!(to(&read), "g2");
     // Over every owner, a group's is the one any entry of it names, whichever
     // the map holds first: two entries, each in turn the one that names it.
@@ -519,4 +517,66 @@ fn fenced_is_known_in_one_place_by_its_value_or_its_prefix_and_not_the_owner_by_
     }
     // Contract 32's value, once a member sends it.
     assert!(is_ownership_refusal(&crate::refusal(59, "fenced")));
+}
+
+/// M5 5.3: a store reads the route of a request addressed to an owner value
+/// and of no other, and what it says of the owner reaches the asker, on
+/// "not the owner" and on "fenced" alike.
+#[test]
+fn an_addressed_requests_route_and_facts_are_its_own() {
+    use super::asked::{self, Asked};
+    assert_eq!(asked::now(), None);
+    let facts = OwnershipFacts {
+        item: "P1".into(),
+        owner_segment: "g1".into(),
+        owner_generation: 1,
+        owner_epoch: 9,
+        ..Default::default()
+    };
+    let asked = Asked::new("g0", &[Token::new(1, 7).routed("P1")]);
+    let (missed, fenced) = asked::within(asked, || {
+        let now = asked::now().unwrap();
+        assert_eq!(now.owner, "g0");
+        assert_eq!(now.routed("P1"), Some(Token::new(1, 7)));
+        assert_eq!(now.routed("P2"), None);
+        asked::note(facts.clone());
+        (
+            asked::not_the_owner("P1 is writer group 1's"),
+            crate::refusal_status_with_facts(
+                crate::RefusalStatus::Unavailable,
+                1,
+                &asked::noted().unwrap(),
+                "fenced: a newer writer",
+            ),
+        )
+    });
+    for said in [&missed, &fenced] {
+        assert!(is_ownership_refusal(said), "{said}");
+        assert_eq!(
+            crate::backend::refusal_facts(said).and_then(|facts| facts.kind),
+            Some(meridian_pb::v1::refusal_facts::Kind::Ownership(
+                facts.clone()
+            ))
+        );
+    }
+    assert_eq!(crate::backend::refusal_retry_after(&fenced), Some(1));
+    assert_eq!(asked::now(), None);
+    assert_eq!(asked::noted(), None);
+}
+
+/// T18 for the components without writer groups: every request the
+/// conductor, the instrument master and the street answer is any member's,
+/// so none of theirs is ever answered "not the owner".
+#[test]
+fn every_request_of_a_component_without_writer_groups_is_any_members() {
+    for component in ["conductor", "instrument", "street"] {
+        let rows: Vec<_> = crate::bus_tables::REQUESTS
+            .iter()
+            .filter(|row| row.queue_group == Some(component))
+            .collect();
+        assert!(!rows.is_empty(), "{component} answers no request");
+        for row in rows {
+            assert_eq!(row.owner_form, "any", "{component}'s {}", row.name);
+        }
+    }
 }

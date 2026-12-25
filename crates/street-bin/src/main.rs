@@ -163,11 +163,14 @@ fn run() -> Result<(), String> {
                         .map(|_| ())
                         .map_err(|failed| format!("the street store's database: {failed}"))
                 },
-                |by| {
-                    postgres
-                        .take_over(by)
-                        .map_err(|failed| format!("the street store could not take over: {failed}"))
-                },
+                (
+                    |by| {
+                        postgres.take_over(by).map_err(|failed| {
+                            format!("the street store could not take over: {failed}")
+                        })
+                    },
+                    || postgres.forget_taken(),
+                ),
             )
         })?;
         let Some(epoch) = adopted else {

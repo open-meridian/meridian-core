@@ -50,12 +50,10 @@ const SCHEMA_LOCK: i64 = 0x6b65_726e_656c_0001_u64 as i64;
 
 pub struct PostgresStore {
     pool: Pool,
-    /// The epoch this writer's commits are fenced by (step 3a); none until
-    /// it adopts one, as the migration Job never does.
-    fence: meridian_changes::Fence,
-    /// Its database's identity as its connections found it (contract v30,
-    /// stage C): a new timeline raises the epoch before a commit there.
-    watch: std::sync::Arc<meridian_changes::timeline::Watch>,
+    /// Its writer: the token its commits are fenced by and the database
+    /// identity that token is good on (step 3a; M2 3.3). Neither until it
+    /// adopts one, as the migration Job never does.
+    writer: meridian_changes::captured::Writer,
 }
 
 /// The street store's change log (step 3a): its one partition's sequence,
@@ -98,19 +96,13 @@ impl PostgresStore {
             config,
             meridian_changes::tls::database_tls().map_err(unavailable)?,
         );
-        let watch = std::sync::Arc::new(meridian_changes::timeline::Watch::default());
+        let writer = meridian_changes::captured::Writer::new(&CHANGES);
         let pool = meridian_changes::pool(pool_size)
-            .connection_customizer(Box::new(meridian_changes::timeline::Watching(
-                std::sync::Arc::clone(&watch),
-            )))
+            .connection_customizer(Box::new(writer.watching()))
             .build(manager)
             .map_err(unavailable)?;
 
-        Ok(Self {
-            pool,
-            fence: meridian_changes::Fence::new(),
-            watch,
-        })
+        Ok(Self { pool, writer })
     }
 
     /// Whether the migrate has stamped the record's generation on this
@@ -126,66 +118,62 @@ impl PostgresStore {
     /// it serves (step 3a; ruling 1060).
     pub fn adopt(&self) -> Result<u64> {
         let mut conn = self.conn()?;
-        let token = CHANGES.adopt(&mut *conn).map_err(unavailable)?;
-        Ok(self.fence.adopt_once_token(token).epoch)
+        self.writer
+            .adopt(&mut conn)
+            .map_err(StoreError::Unavailable)
     }
 
     /// Take the store over: raise its epoch, record who took it over and
     /// why, and adopt it (step 3b). Every commit under the old one is
     /// refused in its own transaction.
     pub fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64> {
-        let mut conn = self.conn()?;
-        let token = CHANGES.take_over(&mut conn, by).map_err(unavailable)?;
-        self.fence.adopt_token(token);
-        Ok(token.epoch)
+        // As the pool gives it: a look first would raise under the token before.
+        let mut conn = self.pool.get().map_err(unavailable)?;
+        self.writer
+            .take_over(&mut conn, by)
+            .map_err(StoreError::Unavailable)
+    }
+
+    /// Hold nothing of a take whose attempt did not come through
+    /// ([`meridian_changes::captured::Writer::forget_taken`]).
+    pub fn forget_taken(&self) {
+        self.writer.forget_taken();
     }
 
     /// The epoch this writer commits under; 0 before it adopts one.
     pub fn epoch(&self) -> u64 {
-        self.fence.epoch()
+        self.writer.epoch()
     }
+
     /// The store's watch on its database's identity: what a test marks
     /// moved, as a connection reaching a new timeline does.
     #[doc(hidden)]
     pub fn timeline_watch(&self) -> &meridian_changes::timeline::Watch {
-        &self.watch
+        self.writer.watch()
     }
 
-    /// Follow the database's timeline (contract v30, stage C; the
-    /// resilience spec's section 3): on a new one the epoch is raised, as a
-    /// takeover raises it, and adopted, the takeover recorded with that
-    /// cause. Nothing where this store writes under no epoch.
+    /// What this writer knows its database by, made `identity`: what a
+    /// failover leaves it holding (tests).
+    #[doc(hidden)]
+    pub fn known_by(&self, identity: &str) {
+        self.writer.known_by(identity);
+    }
+
+    /// Hold the record's answer to a take before its raise here (tests).
+    #[doc(hidden)]
+    pub fn hold_taken(&self, by: &meridian_changes::TookOver) {
+        self.writer.hold_taken(by);
+    }
+
+    /// Follow the database's timeline (contract v30, stage C; M2 4.6): on a
+    /// new one the seat is taken again and the epoch raised, the takeover
+    /// recorded with that cause. Nothing where this store writes under no
+    /// token.
     pub fn follow_timeline(&self) -> Result<meridian_changes::timeline::Timeline> {
         let mut conn = self.pool.get().map_err(unavailable)?;
-        self.follow_on(&mut conn)
-    }
-
-    fn follow_on(&self, conn: &mut Connection) -> Result<meridian_changes::timeline::Timeline> {
-        use meridian_changes::timeline::Timeline;
-        let _alone = self.watch.alone();
-        let mine = self.fence.epoch();
-        if mine == 0 {
-            return Ok(Timeline::Same);
-        }
-        let (found, identity) = CHANGES
-            .follow_timeline(conn, &self.fence, meridian_changes::member())
-            .map_err(unavailable)?;
-        if let Timeline::Moved(epoch) = found {
-            tracing::warn!(
-                epoch,
-                identity,
-                "the database is on a new timeline: the epoch is raised, and followers past it reload"
-            );
-        }
-        if let Timeline::NotRetaken(why) = &found {
-            // Unsettled: every connection taken looks again, and refuses
-            // until the seat is taken again (M2 4.6).
-            tracing::warn!(%why, "{}", meridian_changes::timeline::NOT_RETAKEN);
-            self.watch.unsettled();
-            return Ok(found);
-        }
-        self.watch.settled(&identity);
-        Ok(found)
+        self.writer
+            .follow(&mut conn)
+            .map_err(StoreError::Unavailable)
     }
 
     /// The store's epoch now, as its head row says (step 3b): a writer
@@ -275,26 +263,11 @@ impl PostgresStore {
     /// ([`Self::write_named`]).
     fn conn(&self) -> Result<Connection> {
         let mut conn = self.pool.get().map_err(unavailable)?;
-        // A connection opened on a new database timeline: the epoch raised
-        // before this one commits anything there (contract v30, stage C).
-        if self.watch.moved() {
-            match self.follow_on(&mut conn) {
-                Err(failed) => {
-                    self.watch.unsettled();
-                    return Err(failed);
-                }
-                // Not taken again through the record: nothing committed on
-                // the new timeline (M2 4.6), and the next connection looks
-                // again.
-                Ok(meridian_changes::timeline::Timeline::NotRetaken(why)) => {
-                    return Err(StoreError::Unavailable(format!(
-                        "{}: {why}",
-                        meridian_changes::timeline::NOT_RETAKEN
-                    )));
-                }
-                Ok(_) => {}
-            }
-        }
+        // The database may have moved since the last look: what this writer
+        // holds is made good there before this one commits anything.
+        self.writer
+            .ready(&mut conn)
+            .map_err(StoreError::Unavailable)?;
         Ok(conn)
     }
 
@@ -308,13 +281,7 @@ impl PostgresStore {
         conn: &mut postgres::Client,
         run: impl FnOnce(&mut transaction::Tx<'_>) -> Result<T>,
     ) -> Result<T> {
-        let token = self.fence.token();
-        transaction::write(conn, unavailable, |tx| {
-            CHANGES
-                .prepare(&mut **tx, token, meridian_changes::now_ns())
-                .map_err(unavailable)?;
-            run(tx)
-        })
+        self.writer.write(conn, unavailable, run)
     }
 }
 
@@ -2791,7 +2758,11 @@ pub fn apply_each(
         transaction::write(&mut *client, unavailable, |tx| {
             let at_ns = clock.now_ns();
             CHANGES
-                .prepare(&mut **tx, meridian_changes::token::Token::default(), at_ns)
+                .prepare(
+                    &mut **tx,
+                    &meridian_changes::captured::Named::NO_WRITER,
+                    at_ns,
+                )
                 .map_err(unavailable)?;
             tx.batch_execute(migration.sql).map_err(unavailable)?;
             CHANGES.capture_new_tables(&mut **tx).map_err(unavailable)?;

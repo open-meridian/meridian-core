@@ -22,6 +22,15 @@ pub enum StoreError {
     #[error("the lake's store is unavailable: {0}")]
     Unavailable(String),
 
+    /// A write to a range this store holds and does not serve, for a reason
+    /// read that may last until a person acts: placed in another writer group
+    /// by the ownership record, short of its last move's close, open in two
+    /// databases, or its place in the stream lost
+    /// ([`meridian_changes::Fence::hold_stated`]). Said as
+    /// [`StoreError::Unavailable`] is; never a store that did not answer.
+    #[error("the lake's store is unavailable: {0}")]
+    Unserved(String),
+
     #[error("{0}")]
     SchemaAhead(String),
 
@@ -43,13 +52,43 @@ pub enum StoreError {
     #[error("dataset {partition} is writer group {group}'s to write; this member's group does not own it")]
     NotOwned { partition: String, group: u32 },
 
+    /// A write routed here by an owner value (M5 5.3), of a range the record
+    /// gives this member's group under a token this writer does not hold:
+    /// its seat another's, or a newer owner known to the asker alone.
+    #[error(
+        "range {partition} is writer group {group}'s, under a token this member does not hold"
+    )]
+    NotThisWriters { partition: String, group: u32 },
+
+    /// A write routed here by an owner value (M5 5.3), of a range this
+    /// writer holds no token for, or one below the asker's, the record
+    /// unread: "not the owner", naming none.
+    #[error(
+        "range {partition} is not held here under the token asked by, and its owner is not known: \
+         {unread}"
+    )]
+    OwnerUnread { partition: String, unread: String },
+
     /// A write to a range a move is switching (step 3d; section 6.8, the
     /// hold): tried again until the switch ends, at most
-    /// `moves.holdSeconds`, then refused OVERLOADED with a retry-after.
-    /// And a batch refused twice for more month tables than its
-    /// transaction makes (v31a.17): they are made before it is asked again.
+    /// `moves.holdSeconds`, then refused with a retry-after: UNAVAILABLE
+    /// where it was addressed to an owner value (M5 5.5), else OVERLOADED.
     #[error("{0}")]
     Held(String),
+
+    /// Refused since the ownership record did not answer for the write's item,
+    /// its seat: nothing said of whose it is, and
+    /// nothing recorded (M2 6.1). In words, and UNAVAILABLE with a
+    /// retry-after where it was addressed to an owner value (M5 5.3).
+    #[error("the lake's store is unavailable: {0}")]
+    RecordUnread(String),
+
+    /// Refused for load, OVERLOADED with a retry-after whatever it was
+    /// addressed to: a batch refused twice for more month tables than its
+    /// transaction makes (v31a.17), made before it is asked again; and a
+    /// count of the listing that is being read or could not be.
+    #[error("{0}")]
+    Overloaded(String),
 
     /// A restatement that changes its row key's valid time or first subject
     /// (step 3d; the-lake rule 5, ruled 2026-11-12): refused
@@ -84,10 +123,36 @@ pub enum StoreError {
     FailedPrecondition { field: &'static str, words: String },
 }
 
+/// What a write is refused with where its rows' ranges could not be read
+/// ([`crate::service::ranges_of_rows`]).
+const RANGE_UNREAD: &str = "the ranges its rows go to could not be read";
+
 impl StoreError {
+    /// A write of `dataset` whose rows' ranges were not read, to be asked
+    /// again. Why is said in the log, not here: the bus reads a cancelled
+    /// query's words as a write refused for load.
+    pub(crate) fn range_unread(dataset: &str, failed: &StoreError) -> StoreError {
+        tracing::warn!(dataset, %failed, "{RANGE_UNREAD}");
+        StoreError::Unavailable(format!(
+            "dataset {dataset}: {RANGE_UNREAD}, so nothing says which writer group records them: \
+             ask again"
+        ))
+    }
+
+    /// As a look or a raise says it, no one request's to be answered: its
+    /// callers read an ownership record that is silent as a database that is.
+    pub(crate) fn at_a_raise(self) -> Self {
+        match self {
+            StoreError::RecordUnread(words) => StoreError::Unavailable(words),
+            failed => failed,
+        }
+    }
+
     /// As the bus carries it to the writer's caller: held past the hold,
-    /// OVERLOADED with its retry-after (section 6.8), UNAVAILABLE naming
-    /// it where it needs an item its move has not opened; a plugin shard's
+    /// UNAVAILABLE with a retry-after where it was addressed to an owner
+    /// value (M5 5.5), else OVERLOADED with one (section 6.8), or in plain
+    /// words where it needs an item its move has not opened; refused for
+    /// load, OVERLOADED with a retry-after; a plugin shard's
     /// epoch passed, SHARD_FENCED, and its sidecar exits (step 3d,
     /// checkpoint 5, item 32); this writer fenced, UNAVAILABLE with
     /// retry-after 1, to be asked again (items 110 and 120; review-c5n5
@@ -95,18 +160,54 @@ impl StoreError {
     /// other failure as the store said it.
     pub fn on_the_bus(self) -> String {
         match self {
+            // A request addressed to an owner value, its hold ended first
+            // (M5 5.5).
+            StoreError::Held(words) if meridian_bus::routing::asked::now().is_some() => {
+                meridian_bus::refusal_status_retrying(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    meridian_changes::moves::HELD_RETRY_SECONDS,
+                    words,
+                )
+            }
+            // Addressed to an owner value, and the ownership record unread
+            // (M2 6.1): UNAVAILABLE, its retry-after.
+            StoreError::RecordUnread(_) if meridian_bus::routing::asked::now().is_some() => {
+                meridian_bus::refusal_status_retrying(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    meridian_changes::moves::HELD_RETRY_SECONDS,
+                    self,
+                )
+            }
             // An item its move let go and has not opened, past the hold:
             // refused naming it and why (M2 4.2 step 5; DL 2026-12-19).
             StoreError::Held(words) if meridian_changes::is_not_served(&words) => words,
-            StoreError::Held(words) => meridian_bus::refusal_retrying(
-                meridian_pb::v1::RefusalReason::Overloaded as i32,
-                meridian_changes::moves::HELD_RETRY_SECONDS,
-                words,
-            ),
+            StoreError::Held(words) | StoreError::Overloaded(words) => {
+                meridian_bus::refusal_retrying(
+                    meridian_pb::v1::RefusalReason::Overloaded as i32,
+                    meridian_changes::moves::HELD_RETRY_SECONDS,
+                    words,
+                )
+            }
             StoreError::ShardFenced(fenced) => {
                 meridian_bus::refusal(meridian_pb::v1::RefusalReason::ShardFenced as i32, fenced)
             }
             StoreError::Fenced(fenced) => fenced.on_the_bus(),
+            // A row's range not read: refused naming the dataset, to be
+            // asked again (M2 section 5 rule 8).
+            StoreError::Unavailable(words) if words.contains(RANGE_UNREAD) => {
+                meridian_bus::refusal_with_status(
+                    meridian_bus::RefusalStatus::Unavailable,
+                    &[],
+                    words,
+                )
+            }
+            // Routed here and not this writer's (M5 5.3): never handed on.
+            StoreError::NotThisWriters { .. } | StoreError::OwnerUnread { .. } => {
+                meridian_bus::routing::asked::not_the_owner(self)
+            }
+            StoreError::NotOwned { .. } if meridian_bus::routing::asked::now().is_some() => {
+                meridian_bus::routing::asked::not_the_owner(self)
+            }
             StoreError::FailedPrecondition { field, words } => meridian_bus::refusal_with_status(
                 meridian_bus::RefusalStatus::FailedPrecondition,
                 &[field.to_string()],
@@ -467,6 +568,14 @@ impl Recorded {
             .iter()
             .find(|(range, _)| range == partition)
             .map(|(_, epoch)| *epoch)
+    }
+
+    /// Where this commit left `dataset`, written in its own whole range:
+    /// its one item, so its place in the change log entire. None where a
+    /// range split from it was written, whose siblings stand elsewhere.
+    pub fn left_at(&self, dataset: &str) -> Option<u64> {
+        let whole = self.epochs.iter().all(|(range, _)| range == dataset);
+        (whole && !self.epochs.is_empty() && self.head > 0).then_some(self.head)
     }
 
     /// `partition`'s rows of this batch were committed under `epoch`.
@@ -854,6 +963,18 @@ pub struct Listed {
     pub listed_type: meridian_domain::v1::InstrumentType,
 }
 
+/// What the ranges' moves between databases say of the write-ahead stream,
+/// as one read finds it ([`Store::least_point`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeastPoint {
+    /// The least point, or place of a group past the count that a range's
+    /// row still names; none where there is neither.
+    pub at: Option<u64>,
+    /// Every range's group, state and token in each database: another where
+    /// a range was let go or opened since.
+    pub ranges: Vec<String>,
+}
+
 pub trait Store: Send + Sync {
     /// Record a batch of one dataset whole (W10.4, W10.5): each row a new
     /// row key, a restatement, or unchanged; recorded at `now_ns`.
@@ -1131,6 +1252,31 @@ pub trait Store: Send + Sync {
     /// Each partition's head.
     fn heads(&self) -> Result<BTreeMap<String, u64>>;
 
+    /// The heads of `datasets`' partitions, each dataset's own and its
+    /// ranges'. A store of several databases asks those the datasets are in
+    /// and no other.
+    fn heads_of(&self, datasets: &[String]) -> Result<BTreeMap<String, u64>> {
+        let mut heads = self.heads()?;
+        heads.retain(|partition, _| crate::range::is_of_any(partition, datasets));
+        Ok(heads)
+    }
+
+    /// [`Store::heads_of`], and each dataset whose heads were not read, with
+    /// why: a store of several databases answers for those that do.
+    fn heads_apart(
+        &self,
+        datasets: &[String],
+    ) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
+        match self.heads_of(datasets) {
+            Ok(heads) => (heads, BTreeMap::new()),
+            Err(failed) => {
+                let failed = failed.to_string();
+                let unread = datasets.iter().map(|of| (of.clone(), failed.clone()));
+                (BTreeMap::new(), unread.collect())
+            }
+        }
+    }
+
     /// Rows kept per dataset, and of them those carrying a value as reported:
     /// every row kept is read to count it, in every month of every dataset,
     /// so never on a timer (v31a.17) -- [`Store::rows_in_force`] is.
@@ -1228,6 +1374,18 @@ pub trait Store: Send + Sync {
     /// behind it never read a move (PR CI 43684440785).
     fn read_owners_again(&self) -> Result<()>;
 
+    /// What this member answers a write addressed to an owner value about
+    /// `range`, before any work on it (M5 5.3's table): served, or refused
+    /// "not the owner" with the facts said ([`meridian_bus::routing::asked`]).
+    /// `tried` is the group a try of this write was told the range is, this
+    /// member's own where the range was held; none before the first. Every
+    /// store says its own, as [`Store::read_owners_again`].
+    fn answers_as_routed(&self, range: &str, tried: Option<u32>) -> Result<()>;
+
+    /// The facts of a routed write of `ranges` this store refused as
+    /// fenced, said for its refusal (M5 5.3).
+    fn says_owner(&self, ranges: &[String]);
+
     /// Writer group `group`'s position in the write-ahead stream, kept as
     /// `key` in the database it writes (step 3d): how far that group has
     /// committed its own rows of the stream's writes.
@@ -1235,6 +1393,14 @@ pub trait Store: Send + Sync {
         let _ = group;
         self.write_ahead_position(key)
     }
+
+    /// The least place a take-back point holds in the write-ahead stream
+    /// kept as `stream`, and how the ranges stand as it is read, over every range, writer group and database: where
+    /// a move between databases takes its target back to at an open it may
+    /// still owe (spec 6.1). None where none is kept; an error where a
+    /// database does not answer, never less than all of them. Every store
+    /// says its own, as [`Store::read_owners_again`].
+    fn least_point(&self, stream: &str) -> Result<LeastPoint>;
 
     /// Whether a range of `dataset` is between two databases (step 3d;
     /// sections 6.4 and 6.8): a move's switch has let it go where it was,
@@ -1378,6 +1544,16 @@ pub trait Store: Send + Sync {
     /// and why (step 3b, `WriterTookOver`), and adopt it. Every batch
     /// another writer commits under the old one is refused.
     fn take_over(&self, by: &meridian_changes::TookOver) -> Result<u64>;
+
+    /// Hold no token and no identity of a take from here: what a member's
+    /// store does where its attempt at the seat did not come through (the
+    /// take-over's rule A, CTO 2026-12-24), whichever of its databases'
+    /// raises committed. Called in one place, where the attempt is given up
+    /// (`seated_and_raised`, crates/member/src/member/taking.rs): a failed
+    /// [`Store::take_over`] keeps its take, for a raise sent and not
+    /// answered. Until its next take it follows no timeline and re-takes
+    /// nothing.
+    fn forget_taken(&self);
 
     /// The `control` partition's epoch now, as the record says (step 3b): a
     /// writer steps down once it moves past its own.

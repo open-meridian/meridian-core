@@ -50,7 +50,7 @@ async fn an_account_is_looked_up_as_the_name_of_its_partition() {
     assert_eq!((&*owner.segment, &*owner.read_segment), ("g1", "r1"));
     assert_eq!(map.read_position(), at(5, 1), "as the listing left it");
 
-    map.correct("bor", "P1", false, "g2", Token::new(1, 9), 50);
+    map.correct("bor", "P1", "g2", Token::new(1, 9), 50);
     conductor.says(held_in_p1(4));
     let found = reader.look_up("bor", "ACC-2", &by).await.unwrap();
     assert_eq!(found.as_deref(), Some("P1"));

@@ -194,7 +194,7 @@ fn deployed(tag: &str) -> Deployed {
         .unwrap()
         .as_nanos();
     let made = Made {
-        name: format!("rights_{tag}_{nanos}_{seq}"),
+        name: format!("rights_{tag}_{nanos}_{}_{seq}", std::process::id()),
     };
     let base: postgres::Config = base_url().parse().expect("a postgres url");
     let host = match &base.get_hosts()[0] {
@@ -879,10 +879,10 @@ fn a_seat_holders_login_reads_the_owner_map() {
     };
     for component in ["bor", "instrument"] {
         let map = read(component).unwrap_or_else(|unread| panic!("{component}: {unread}"));
-        let owner = map.owner("lake", "control", false).expect("the lake's");
+        let owner = map.item("lake", "control").expect("the lake's");
         assert_eq!(owner.segment, "g0", "{component}");
         assert!(map.shape("lake").is_some() && map.read_position().is_some());
-        assert!(map.owner("bor", "P0", false).is_none(), "{component}");
+        assert!(map.item("bor", "P0").is_none(), "{component}");
     }
     let refused = read("dashboard").err().expect("no seat holder's login");
     assert!(refused.contains("permission denied"), "{refused}");

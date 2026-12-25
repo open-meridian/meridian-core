@@ -608,7 +608,7 @@ def self_test() -> int:
     # A docs-only pull request: the fast tier alone.
     docs = plan("pull_request", ["INSTALL.md"])
     assert docs["full"] == "false"
-    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests dashboards", "stores"]
+    assert [leg["stage"] for leg in json.loads(docs["stages"])["include"]] == ["tests", "broker dashboards", "stores-1", "stores-2"]
     assert [cluster_name(r) for r in json.loads(docs["clusters"])["include"]] == ["e2e-cluster-k3d (e2e-cluster)"]
     assert docs["harness_any"] == "false" and docs["clusters_left_any"] == "true"
     assert docs["clusters_first_any"] == "false" and docs["clusters_short"] == docs["clusters"]
@@ -761,14 +761,14 @@ def self_test() -> int:
     makefile = (here / "Makefile").read_text(encoding="utf-8")
     needed = stage_images(makefile)
     assert legs_check(workflow, needed) == [], legs_check(workflow, needed)
-    assert "analytics" in needed["sdk first-run image"] and "analytics" not in needed["stores"], needed
-    planted = makefile.replace("\nstage-stores:", "\nstage-stores: harness-image", 1)
-    assert planted != makefile and any("the stage leg stores loads ['tests'], and its stages run ['harness', 'tests']" in m
+    assert "analytics" in needed["sdk first-run image"] and "analytics" not in needed["stores-1"], needed
+    planted = makefile.replace("\nstage-stores-1:", "\nstage-stores-1: harness-image", 1)
+    assert planted != makefile and any("the stage leg stores-1 loads ['tests'], and its stages run ['harness', 'tests']" in m
                                        for m in legs_check(workflow, stage_images(planted)))
-    by_make = makefile.replace("\nstage-stores:", "\nstage-stores:\n\t@$(MAKE) --no-print-directory harness-image\nstage-stores:", 1)
-    assert "harness" in stage_images(by_make)["stores"], stage_images(by_make)
-    assert any("the stage leg stores loads ['tests'], and its stages run []" in m
-               for m in legs_check(workflow, needed | {"stores": set()}))
+    by_make = makefile.replace("\nstage-stores-1:", "\nstage-stores-1:\n\t@$(MAKE) --no-print-directory harness-image\nstage-stores-1:", 1)
+    assert "harness" in stage_images(by_make)["stores-1"], stage_images(by_make)
+    assert any("the stage leg stores-1 loads ['tests'], and its stages run []" in m
+               for m in legs_check(workflow, needed | {"stores-1": set()}))
     planted = workflow.replace("            artifacts: images cluster-images\n", "            artifacts: images\n", 1)
     assert planted != workflow and any("ci.yaml's stage leg sdk first-run image does not load" in m
                                        for m in legs_check(planted, needed))
@@ -778,6 +778,32 @@ def self_test() -> int:
     planted = workflow.replace('tools/ci-images.sh save "$RUNNER_TEMP/cluster-images" analytics\n', "", 1)
     assert planted != workflow and any("loads ['analytics'], which ci.yaml saves in no artifact" in m
                                        for m in legs_check(planted, needed))
+    # Each heavy search of the ownership model in exactly one leg: one added
+    # to the model and to no leg, one in both, a name no search has, and a
+    # leg no stage runs, or that another leg's stage runs, each refused.
+    searches = sim_searches(here)
+    assert len(searches) > 1 and sim_check(makefile, searches, stages) == [], sim_check(makefile, searches, stages)
+    assert any("ownership::tests::added is in no leg" in m
+               for m in sim_check(makefile, [*searches, "ownership::tests::added"], stages))
+    first = re.search(r"^SIM_LEG_1 := \\\n\t(\S+)", makefile, re.M).group(1)
+    planted = makefile.replace("SIM_LEG_2 := ", f"SIM_LEG_2 := {first} ", 1)
+    assert any(f"{first} is in SIM_LEG_1 and SIM_LEG_2" in m for m in sim_check(planted, searches, stages))
+    assert any(f"SIM_LEG_1 names {first}, which is no heavy search" in m
+               for m in sim_check(makefile, [s for s in searches if s != first], stages))
+    assert any("SIM_LEG_2 is not run" in m for m in sim_check(makefile, searches, [s for s in stages if s != "sim-2"]))
+    planted = makefile.replace("test-sim-ownership SIM_LEG=2", "test-sim-ownership SIM_LEG=1", 1)
+    assert planted != makefile and any("SIM_LEG_2 is not run" in m for m in sim_check(planted, searches, stages))
+    assert {"sim-1", "sim-2"} <= set(select(["crates/sim/src/ownership/tests.rs"])["stages"])
+    # The stores' suites by leg, by the same check: one in no leg, one in
+    # both, and a leg another leg's stage runs, each refused.
+    suites = store_suites(here)
+    assert len(suites) > 1 and store_check(makefile, suites, stages) == [], store_check(makefile, suites, stages)
+    assert any("the store suite meridian-added is in no leg" in m
+               for m in store_check(makefile, [*suites, "meridian-added"], stages))
+    planted = makefile.replace("STORE_LEG_2 := ", "STORE_LEG_2 := meridian-bor ", 1)
+    assert any("meridian-bor is in STORE_LEG_1 and STORE_LEG_2" in m for m in store_check(planted, suites, stages))
+    planted = makefile.replace("test-store STORE_LEG=2", "test-store STORE_LEG=1", 1)
+    assert planted != makefile and any("STORE_LEG_2 is not run" in m for m in store_check(planted, suites, stages))
     for job in ("ci-local", "release-candidate"):
         for gate in GATING:
             block = jobs_of(workflow)[job]

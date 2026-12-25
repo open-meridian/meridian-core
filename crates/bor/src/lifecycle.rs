@@ -70,12 +70,11 @@ fn debt_kind(kind: LifecycleEventKind) -> bool {
     )
 }
 
-fn type_of(ctx: &Context, instrument: &str) -> InstrumentType {
-    ctx.records
-        .get(instrument)
-        .map(|said| said.instrument_type)
-        .and_then(|kind| InstrumentType::try_from(kind).ok())
-        .unwrap_or(InstrumentType::Unspecified)
+/// The type an instrument's record states: refused where the record was not
+/// read, never taken for a record of no type.
+fn type_of(ctx: &Context, instrument: &str) -> Result<InstrumentType> {
+    let said = ctx.said(instrument)?;
+    Ok(InstrumentType::try_from(said.instrument_type).unwrap_or(InstrumentType::Unspecified))
 }
 
 fn date_or_refused(path: &str, text: &str, words: &str) -> Result<()> {
@@ -103,7 +102,7 @@ fn checked(book: &Book, ctx: &Context, event: &LifecycleEvent, at: &str) -> Resu
         ));
     }
     crate::order_decide::in_scope(ctx, &event.account_id)?;
-    let kind = type_of(ctx, &event.instrument_id);
+    let kind = type_of(ctx, &event.instrument_id)?;
     let option = matches!(
         kind,
         InstrumentType::ListedOption | InstrumentType::FutureOption
@@ -362,14 +361,12 @@ fn debt_checked(
                 ));
             }
             let tba = ctx
-                .records
-                .get(&event.instrument_id)
-                .and_then(|said| said.debt.clone())
+                .said(&event.instrument_id)?
+                .debt
+                .clone()
                 .unwrap_or_default();
             for (i, delivery) in event.deliveries.iter().enumerate() {
-                let pool = ctx
-                    .records
-                    .get(&delivery.instrument_id)
+                let pool = Some(ctx.said(&delivery.instrument_id)?)
                     .filter(|said| said.instrument_type == InstrumentType::MbsPool as i32)
                     .and_then(|said| said.debt.clone());
                 let matches = pool.as_ref().is_some_and(|pool| {
@@ -416,9 +413,9 @@ fn debt_checked(
             let strip = event_kind == LifecycleEventKind::Strip;
             for (i, delivery) in event.deliveries.iter().enumerate() {
                 let component = ctx
-                    .records
-                    .get(&delivery.instrument_id)
-                    .and_then(|said| said.debt.as_ref())
+                    .said(&delivery.instrument_id)?
+                    .debt
+                    .as_ref()
                     .is_some_and(|said| said.stripped_from == event.instrument_id);
                 if !component {
                     return Err(malformed(
@@ -756,12 +753,9 @@ fn debt_moved(
     let mut moved = Moved::default();
     // Cash derived where the custodian states none is in the record's
     // currency, its cash instrument as the lots' cost names it.
+    let said = ctx.said(&event.instrument_id)?;
     let template = |_: Option<&Money>| -> Money {
-        let code = ctx
-            .records
-            .get(&event.instrument_id)
-            .map(|said| said.code.clone())
-            .unwrap_or_default();
+        let code = said.code.clone();
         let instrument = landing(book, &event.instrument_id);
         let key: Key = (instrument, HoldingSide::Long as i32, String::new());
         book.positions
@@ -1052,7 +1046,7 @@ fn option_lines(book: &Book, ctx: &Context, event: &LifecycleEvent) -> Result<Ve
                 let part = crate::orders::multiply(
                     "premium",
                     crate::orders::multiply("premium", take, unit)?,
-                    ctx.multiplier(&event.instrument_id),
+                    ctx.multiplier(&event.instrument_id)?,
                 )?;
                 let signed = if side == HoldingSide::Long {
                     part
@@ -1407,14 +1401,16 @@ pub fn release(
 }
 
 /// W9.19: an account's events by instrument, kinds and dates, after a
-/// watermark, in the account's sequence.
+/// watermark, in the account's sequence. Each is held against the mark of
+/// the partition its own last change is in, never the one its account is in
+/// now: the two are numbered apart (DL 2026-12-25 05:02, 1).
 pub fn listed(
     book: &Book,
     instrument_id: &str,
     kinds: &[i32],
     from: &str,
     to: &str,
-    since: u64,
+    since: &crate::store::Mark,
 ) -> Vec<LifecycleEvent> {
     let kinds: BTreeSet<i32> = kinds.iter().copied().collect();
     let mut events: Vec<LifecycleEvent> = book
@@ -1424,12 +1420,7 @@ pub fn listed(
         .filter(|event| kinds.is_empty() || kinds.contains(&event.kind))
         .filter(|event| from.is_empty() || event.event_date.as_str() >= from)
         .filter(|event| to.is_empty() || event.event_date.as_str() <= to)
-        .filter(|event| {
-            event
-                .last_change
-                .as_ref()
-                .is_some_and(|change| change.sequence > since)
-        })
+        .filter(|event| crate::reads::above(event.last_change.as_ref(), since))
         .cloned()
         .collect();
     events.sort_by_key(|event| {

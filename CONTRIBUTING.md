@@ -39,4 +39,7 @@ which tests the merged tree again, is the only authority for `main`; it
 merges as a merge commit, which keeps the branch's commit SHAs that other
 repositories pin. Reproduce a failing CI job with `make ci-stage
 STAGE=<stage>` before pushing again; `make ci-local` runs every stage, for
-when CI is down.
+when CI is down. A heavy search added to the ownership model
+(`make test-sim-ownership`) joins one of the Makefile's `SIM_LEG_1` and
+`SIM_LEG_2`, and a store's Postgres suite (`make test-store`) one of
+`STORE_LEG_1` and `STORE_LEG_2`: CI runs each pair side by side.

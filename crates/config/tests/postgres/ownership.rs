@@ -1275,7 +1275,8 @@ fn a_members_take_answers_the_records_token_and_a_take_again_is_its_holders_only
         "the writer's database is on a new timeline",
         won.epoch,
     )
-    .expect("its own seat, taken again");
+    .expect("its own seat, taken again")
+    .token;
     assert!(again > won, "{again:?} after {won:?}");
     assert_eq!(
         now(&mut client(&url), &bor(0)).unwrap().holder.as_deref(),
@@ -1375,7 +1376,9 @@ fn a_captured_takeover_raises_to_the_records_token_and_mints_none() {
             .get(0)
     };
     assert_eq!(recorded(&url), 1);
-    let refused = standby
+    // Another process's store holds nothing of it: the database compares.
+    let another = PostgresStore::connect(&url, 1).unwrap();
+    let refused = another
         .take_over(&by(30))
         .expect_err("a head above the token");
     assert!(
@@ -1383,6 +1386,7 @@ fn a_captured_takeover_raises_to_the_records_token_and_mints_none() {
         "{refused}"
     );
     assert_eq!(head_epochs(&url), vec![40, 40], "nothing written");
+    assert_eq!(another.take_over(&by(40)).unwrap(), 40);
     assert_eq!(standby.take_over(&by(40)).unwrap(), 40);
     assert_eq!(recorded(&url), 1, "equal: raised already, recorded once");
 }
@@ -1439,16 +1443,8 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
     use meridian_changes::token::Token;
     let (url, store) = store_at("own_retake");
     let epoch = store.adopt().unwrap();
-    assert_eq!(store.follow_timeline().unwrap(), Timeline::First);
-    let moved = |identity: &str| {
-        client(&url)
-            .execute(
-                "UPDATE config_change_head SET database_identity = $1 WHERE partition = 'control'",
-                &[&identity],
-            )
-            .unwrap();
-    };
-    moved("another/00000001");
+    assert_eq!(store.follow_timeline().unwrap(), Timeline::Same);
+    store.known_by("another/00000001");
     retake_through(
         "conductor",
         std::sync::Arc::new(|_: &meridian_changes::TookOver, _: u64| {
@@ -1482,7 +1478,8 @@ fn a_new_timeline_re_takes_the_seat_through_the_record_before_the_raise() {
             Ok(Token {
                 generation: 1,
                 epoch: 77,
-            })
+            }
+            .into())
         }),
     );
     assert_eq!(store.follow_timeline().unwrap(), Timeline::Moved(77));

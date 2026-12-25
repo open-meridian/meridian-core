@@ -399,38 +399,37 @@ fn a_swallowed_statement_error_is_never_reported_kept(client: &mut Client) {
     assert!(!transaction::left_open(client));
 }
 
-/// A writer's epoch and clock, named in its transaction the way the store
+/// A writer's token, its identity and its clock, named in its transaction the way the store
 /// names them, are gone from its connection once the transaction ends: a
 /// pooler in transaction mode hands the next transaction any backend, and a
 /// name left on a session would fence another writer's commits by it.
 fn a_writers_names_last_its_transaction_only(client: &mut Client, spec: &captured::Spec) {
+    let fence = crate::Fence::new();
+    fence.adopt(7);
+    fence.known_by("another/00000001");
+    let named = captured::Named::held(&fence);
     transaction::write(
         client,
         |e| e,
-        |tx| {
-            spec.prepare(
-                &mut **tx,
-                crate::token::Token {
-                    generation: 1,
-                    epoch: 7,
-                },
-                1_700_000_000_000_000_000,
-            )
-        },
+        |tx| spec.prepare(&mut **tx, &named, 1_700_000_000_000_000_000),
     )
-    .expect("conformance: a writer names its epoch and clock");
-    let left: (String, String) = {
-        let row = client
+    .expect("conformance: a writer names its token, identity and clock");
+    for setting in [
+        spec.epoch_setting(),
+        spec.generation_setting(),
+        spec.identity_setting(),
+        spec.now_setting(),
+    ] {
+        let left: String = client
             .query_one(
-                "SELECT coalesce(current_setting($1, true), ''), coalesce(current_setting($2, true), '')",
-                &[&spec.epoch_setting(), &spec.now_setting()],
+                "SELECT coalesce(current_setting($1, true), '')",
+                &[&setting],
             )
-            .expect("conformance: the session's settings are read");
-        (row.get(0), row.get(1))
-    };
-    assert_eq!(
-        left,
-        (String::new(), String::new()),
-        "conformance (3.7): a writer's epoch and clock outlived its transaction, on the session"
-    );
+            .expect("conformance: the session's settings are read")
+            .get(0);
+        assert_eq!(
+            left, "",
+            "conformance (3.7): {setting} outlived its transaction, on the session"
+        );
+    }
 }

@@ -13,7 +13,7 @@ fn reader_at(
 ) -> (OwnerMapReader, Arc<OwnerMap>) {
     let open = move || open().map_err(Unread::Failed);
     let map = Arc::new(OwnerMap::new());
-    map.correct("lake", "control", false, "g0", Token::new(1, 3), 1);
+    map.correct("lake", "control", "g0", Token::new(1, 3), 1);
     (on_the_record("bor", Arc::new(open), Arc::clone(&map)), map)
 }
 
@@ -80,7 +80,7 @@ async fn a_silent_record_is_given_up_in_5_s_and_holds_one_session() {
     assert!(beats.load(Ordering::SeqCst) > 30, "the runtime went on");
     assert_eq!(opened.load(Ordering::SeqCst), 1, "one session");
     assert_eq!(map.read_position(), None);
-    assert_eq!(map.owner("lake", "control", false).unwrap().segment, "g0");
+    assert_eq!(map.item("lake", "control").unwrap().segment, "g0");
 }
 
 /// A component's map is asked of the conductor over the bus from its start,

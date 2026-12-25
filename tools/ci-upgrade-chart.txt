@@ -1,6 +1,7 @@
 # The published chart the upgrade runs start from on this stage branch, read
 # by tools/ci-upgrade-chart.sh for ci's tier job. The newest one whose commit
-# the branch holds: 0.1.983 is main at 6e3712d8, built from 3fd8fd2e.
+# the branch holds: 0.1.1011 is main at cc1a7857, built from 9a0ac66f, whose
+# tree is that commit's.
 #
 # INTERIM(v32): the upgrade runs of a pull request into the stage start from this chart, not from the one published last, whose databases are ahead of the stage's; moved only by the commit that merges main into the stage, to the chart published from the commit it takes, whose pull request then proves that upgrade; deleted by the stage's last merge of main before it lands
-0.1.983
+0.1.1011

@@ -301,9 +301,10 @@ async fn only_a_listing_moves_the_position_read_to() {
     let (reader, map, conductor) = having_read().await;
     // A refusal's facts or a tail event, and an account looked up.
     let token = Token::new(1, 9);
-    let raised = map.correct("lake", "a", false, "g3", token, 40);
+    let raised = map.correct("lake", "a", "g3", token, 40);
     assert_eq!(raised, Corrected::Raised);
-    map.correct("bor", "ACC-1", true, "g3", token, 41);
+    map.correct("bor", "P1", "g3", token, 41);
+    map.seed_account("bor", "ACC-1", "P1");
     assert_eq!(map.read_position(), at(5, 1));
     reader.read().await.unwrap();
     assert_eq!(conductor.asked(), [(5, 1)], "read on from the listing's");
@@ -312,7 +313,7 @@ async fn only_a_listing_moves_the_position_read_to() {
 #[tokio::test]
 async fn a_listing_takes_a_higher_token_or_an_equal_one_at_a_later_position() {
     let (reader, map, conductor) = having_read().await;
-    map.correct("lake", "b", false, "g3", Token::new(1, 9), 5);
+    map.correct("lake", "b", "g3", Token::new(1, 9), 5);
     let entries = [
         ("a", "g0", 1, 6), // moving: its token as it was
         ("b", "g2", 8, 7), // below what a refusal said since
@@ -329,7 +330,7 @@ async fn a_listing_takes_a_higher_token_or_an_equal_one_at_a_later_position() {
 #[tokio::test]
 async fn a_listing_keeps_each_entrys_read_segment() {
     let (reader, map, conductor) = having_read().await;
-    map.correct("lake", "a", false, "g2", Token::new(1, 9), 40);
+    map.correct("lake", "a", "g2", Token::new(1, 9), 40);
     let mut listed = page(9, 1, &[("a", "g2", 9, 8), ("b", "g2", 9, 8)], &SHAPES);
     for entry in &mut listed.entries {
         entry.read_segment = "readers-2".into();
@@ -345,14 +346,14 @@ async fn a_listing_keeps_each_entrys_read_segment() {
 #[tokio::test]
 async fn another_generation_replaces_the_map_whole_its_accounts_too() {
     let (reader, map, conductor) = having_read().await;
-    map.correct("bor", "ACC-1", true, "g3", Token::new(1, 9), 5);
+    map.seed_account("bor", "ACC-1", "P1");
     // `b` is not in the record that went back.
     conductor.says(page(2, 7, &[("a", "g2", 1, 2)], &SHAPES));
     conductor.says(page(4, 7, &[("c", "g0", 1, 4)], &SHAPES));
     reader.read().await.unwrap();
     assert_eq!(conductor.asked(), [(5, 1), (2, 7), (4, 7)]);
     assert_eq!(held(&map), owns(&[("a", "g2"), ("c", "g0")]));
-    assert!(map.owner("bor", "ACC-1", true).is_none());
+    assert!(map.account("bor", "ACC-1").is_none());
     assert_eq!(map.read_position(), at(4, 7));
 }
 
@@ -424,13 +425,13 @@ async fn an_answer_that_says_no_generation_is_not_taken() {
 #[tokio::test]
 async fn a_change_of_scope_reads_from_the_first_entry_and_replaces() {
     let (reader, map, conductor) = having_read().await;
-    map.correct("bor", "ACC-1", true, "g3", Token::new(1, 9), 5);
+    map.seed_account("bor", "ACC-1", "P1");
     reader.scope_changed();
     conductor.says(page(5, 1, &[("b", "g1", 1, 5), ("c", "g0", 1, 2)], &SHAPES));
     reader.read().await.unwrap();
     assert_eq!(conductor.asked(), [(0, 0), (5, 1)]);
     assert_eq!(held(&map), owns(&[("b", "g1"), ("c", "g0")]));
-    assert!(map.owner("bor", "ACC-1", true).is_some());
+    assert!(map.account("bor", "ACC-1").is_some());
     reader.read().await.unwrap();
     assert_eq!(conductor.asked(), [(5, 1)], "and once for each change");
 }
@@ -483,7 +484,7 @@ async fn a_split_read_on_drops_the_parent_and_a_correction_does_not() {
     let (reader, map, conductor) = asker();
     conductor.says(page(3, 1, &[("d/0000-7fff", "g0", 1, 3)], &SHAPES));
     reader.read().await.unwrap();
-    map.correct("lake", "d/0000-3fff", false, "g0", Token::new(1, 1), 5);
+    map.correct("lake", "d/0000-3fff", "g0", Token::new(1, 1), 5);
     assert!(map.item("lake", "d/0000-7fff").is_some());
     let children = [("d/0000-3fff", "g0", 1, 5), ("d/4000-7fff", "g0", 1, 6)];
     conductor.says(page(6, 1, &children, &SHAPES));
@@ -725,11 +726,11 @@ async fn a_higher_generation_seen_a_scope_or_a_reconnect_reads_at_once() {
     meridian_clock::wait(FIRST_WITHIN).await;
     settle().await;
     assert_eq!(conductor.asked(), [(5, 1)]);
-    map.correct("lake", "a", false, "g3", Token::new(1, 9), 40);
+    map.correct("lake", "a", "g3", Token::new(1, 9), 40);
     settle().await;
     assert_eq!(conductor.asked(), []);
     conductor.says(page(2, 7, &[("a", "g4", 1, 2)], &SHAPES));
-    map.correct("lake", "a", false, "g4", Token::new(7, 1), 40);
+    map.correct("lake", "a", "g4", Token::new(7, 1), 40);
     settle().await;
     assert_eq!(
         conductor.asked(),

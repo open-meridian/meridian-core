@@ -645,7 +645,7 @@ def lease_kept(before, now, raised):
     serving through, was not kept; nothing when it was. `before` and `now`
     are who held it and the epoch the store answered at, read before the
     rollback and after; `raised` is every takeover the store recorded above
-    `before`'s epoch up to `now`'s, `{epoch: "member|why"}`.
+    `before`'s epoch up to `now`'s, `{epoch: "member|why|at_ns"}`.
 
     Kept: the same holder, no takeover of the store recorded since but that
     holder's on a new database timeline (ON_A_NEW_TIMELINE), and the epoch
