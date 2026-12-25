@@ -189,6 +189,19 @@ const LAKE: Store = Store {
                     1,
                     "a row naming no group, given its owner's name",
                 ),
+                (
+                    "postgres/moves/latest.rs",
+                    "hold_row",
+                    1,
+                    "the key of a range with no row here, held by a row its own transaction \
+                     deletes: nobody sees it, and no head is changed",
+                ),
+                (
+                    "postgres/moves/latest.rs",
+                    "release_row",
+                    1,
+                    "the row `hold_row` made, deleted before its transaction ends",
+                ),
             ],
         },
         Table {
@@ -231,6 +244,13 @@ const LAKE: Store = Store {
                     "copy_range_from",
                     2,
                     "the copy's latest versions, before its row is let go here",
+                ),
+                (
+                    "postgres/moves/latest.rs",
+                    "let_latest_go",
+                    1,
+                    "after the lock `hold_row` takes, which holds a range with no row here too, \
+                     and the record and the mover's seat asked again under it",
                 ),
             ],
         },
