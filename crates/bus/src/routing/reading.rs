@@ -5,9 +5,11 @@
 //!   entry, and is then applied whole. Its position is kept beside the map
 //!   and moved by nothing else.
 //! - **From the first entry**, a run replaces the map and never merges: the
-//!   first, one after a change of what this asker may see, one where the map
-//!   lacks a store's shape, and one every [`WHOLE_EVERY`]. So does one the
-//!   conductor answers from the first, for a record that went back.
+//!   first, one after a change of what this asker may see, one where a store
+//!   newly needed has no shape in the map, and one every [`WHOLE_EVERY`]. So
+//!   does one the conductor answers from the first, for a record that went
+//!   back. A store such a run needed and was told no shape of is not
+//!   answered to this asker, and is settled until the next.
 //! - **Otherwise** it takes each entry whose token is higher, or equal at a
 //!   later position.
 //! - **After either**, a held range that strictly contains one read is
@@ -15,7 +17,7 @@
 //! - **No answer changes nothing.** A map held is routed by, and corrected by
 //!   refusals, until a read answers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -229,6 +231,10 @@ struct Whole {
     scope: u64,
     /// When the next is due.
     due: Deadline,
+    /// The stores it needed and was told no shape of. A listing is refused
+    /// until the seed of every store it answers has passed, so these are not
+    /// answered to this asker at all.
+    left_out: BTreeSet<String>,
 }
 
 impl OwnerMapReader {
@@ -304,20 +310,38 @@ impl OwnerMapReader {
     async fn run_to_end(&self, whole: &mut Option<Whole>) -> Result<(), Unread> {
         loop {
             let scope = self.scope.load(Ordering::SeqCst);
-            let good = whole
-                .as_ref()
-                .is_some_and(|last| last.scope == scope && !last.due.left().is_zero())
-                && (self.needs)()
-                    .iter()
-                    .all(|store| self.map.shape(store).is_some());
+            let needed = (self.needs)();
+            let good = whole.as_ref().is_some_and(|last| {
+                last.scope == scope
+                    && !last.due.left().is_zero()
+                    && needed.iter().all(|store| {
+                        self.map.shape(store).is_some() || last.left_out.contains(store)
+                    })
+            });
             let from = self.map.read_position().filter(|_| good);
             let Some(run) = self.run(from, scope).await? else {
                 continue;
             };
             if run.whole {
+                let left_out: BTreeSet<String> = needed
+                    .into_iter()
+                    .filter(|store| !run.shapes.contains_key(store))
+                    .collect();
+                for store in &left_out {
+                    let said = whole
+                        .as_ref()
+                        .is_some_and(|last| last.left_out.contains(store));
+                    if !said {
+                        tracing::warn!(
+                            "the owner map names nothing of {store}, which requests from here \
+                             are routed to: the conductor does not answer it to this process"
+                        );
+                    }
+                }
                 *whole = Some(Whole {
                     scope,
                     due: Deadline::after(drawn(WHOLE_EVERY * 3 / 4, WHOLE_EVERY)),
+                    left_out,
                 });
             }
             self.map.take(run);

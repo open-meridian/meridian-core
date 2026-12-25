@@ -176,17 +176,18 @@ fn a_shape_is_told_from_the_first_read_after_its_stores_seed_passed() {
 }
 
 /// A store an asker needs and may not see is never told a shape, whatever
-/// has passed: each of its reads is a whole one. What an asker needs is to
-/// be of the stores the conductor answers it.
+/// has passed. One whole read finds that out, and those after it are read
+/// on.
 #[test]
-fn a_store_needed_and_never_answered_keeps_each_read_whole() {
+fn a_store_needed_and_never_answered_is_settled_by_one_whole_read() {
     let (_url, store, _record) = mapped("map_reader_not_told");
     let (reader, map, asked) = asker(store, &["bor", "street"]);
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    for _ in 0..2 {
-        runtime.block_on(reader.read()).unwrap();
-        let read = map.read_position().unwrap().sequence;
-        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), [0, read]);
-        assert_eq!(map.shape("street"), None);
-    }
+    runtime.block_on(reader.read()).unwrap();
+    let read = map.read_position().unwrap().sequence;
+    assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), [0, read]);
+    runtime.block_on(reader.read()).unwrap();
+    assert_eq!(*asked.lock().unwrap(), [read], "read on, not whole");
+    assert!(map.shape("bor").is_some());
+    assert_eq!(map.shape("street"), None);
 }

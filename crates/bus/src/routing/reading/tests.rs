@@ -109,6 +109,13 @@ impl Backend for Over {
 
 /// An asker of the lake and the book, and the conductor it asks.
 fn asker() -> (Arc<OwnerMapReader>, Arc<OwnerMap>, Arc<Conductor>) {
+    asker_needing(Arc::new(Mutex::new(vec!["lake", "bor"])))
+}
+
+/// One whose stores change as `needs` does.
+fn asker_needing(
+    needs: Arc<Mutex<Vec<&'static str>>>,
+) -> (Arc<OwnerMapReader>, Arc<OwnerMap>, Arc<Conductor>) {
     let conductor = Arc::new(Conductor::default());
     let bus = Bus::single(
         "sidecar-a",
@@ -116,7 +123,14 @@ fn asker() -> (Arc<OwnerMapReader>, Arc<OwnerMap>, Arc<Conductor>) {
         Arc::new(ManualClock::at(1)),
     );
     let map = Arc::new(OwnerMap::new());
-    let needs = || vec!["lake".to_string(), "bor".to_string()];
+    let needs = move || {
+        needs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    };
     let reader = OwnerMapReader::new(Arc::new(bus), Arc::clone(&map), Box::new(needs));
     (Arc::new(reader), map, conductor)
 }
@@ -456,20 +470,80 @@ async fn nothing_new_is_told_by_position_and_generation_and_never_by_an_empty_li
     assert_eq!((held(&map), map.read_position()), (vec![], at(8, 2)));
 }
 
-#[tokio::test]
-async fn a_needed_shape_that_is_missing_means_a_read_from_the_first_entry() {
+/// What is logged while it is held.
+#[derive(Clone, Default)]
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logged {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(line);
+        Ok(line.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logged {
+    fn lines_naming(&self, what: &str) -> usize {
+        let held = self.0.lock().unwrap();
+        String::from_utf8_lossy(&held)
+            .lines()
+            .filter(|line| line.contains(what))
+            .count()
+    }
+}
+
+/// A needed store a whole listing left out is settled: the reads after it
+/// are read on, until the next whole one is due or the scope changes, and it
+/// is named once in the log, whatever whole ones follow.
+#[tokio::test(start_paused = true)]
+async fn a_needed_store_left_out_of_a_whole_listing_is_settled_until_the_next() {
+    let logged = Logged::default();
+    let writer = logged.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
     let (reader, map, conductor) = asker();
-    conductor.says(page(5, 1, &[("a", "g0", 1, 5)], &[("lake", 1)]));
+    let lake_only = || page(5, 1, &[("a", "g0", 1, 5)], &[("lake", 1)]);
+    conductor.says(lake_only());
     reader.read().await.unwrap();
     assert_eq!(conductor.asked(), [(0, 0), (5, 1)]);
     assert_eq!(map.shape("bor"), None);
+    for _ in 0..3 {
+        reader.read().await.unwrap();
+        assert_eq!(conductor.asked(), [(5, 1)], "settled");
+    }
+    reader.scope_changed();
+    conductor.says(lake_only());
+    reader.read().await.unwrap();
+    assert_eq!(conductor.asked(), [(0, 0), (5, 1)], "the scope changed");
+    meridian_clock::wait(WHOLE_EVERY).await;
+    // Answered now, and no longer left out.
     conductor.says(page(5, 1, &[("a", "g0", 1, 5)], &SHAPES));
     reader.read().await.unwrap();
-    assert_eq!(
-        conductor.asked(),
-        [(0, 0), (5, 1)],
-        "never read on without it"
-    );
+    assert_eq!(conductor.asked(), [(0, 0), (5, 1)], "the next is due");
+    assert_eq!(map.shape("bor"), Some(1));
+    assert_eq!(logged.lines_naming("names nothing of bor"), 1);
+}
+
+/// A store newly needed, of which nothing was told, brings one whole read,
+/// and one more only where the needs change again.
+#[tokio::test]
+async fn a_store_newly_needed_brings_one_read_from_the_first_entry() {
+    let needs = Arc::new(Mutex::new(vec!["lake"]));
+    let (reader, map, conductor) = asker_needing(Arc::clone(&needs));
+    conductor.says(page(5, 1, &[], &[("lake", 1)]));
+    reader.read().await.unwrap();
+    reader.read().await.unwrap();
+    assert_eq!(conductor.asked(), [(0, 0), (5, 1)]);
+    needs.lock().unwrap().push("bor");
+    conductor.says(page(5, 1, &[], &SHAPES));
+    reader.read().await.unwrap();
+    assert_eq!(conductor.asked(), [(0, 0)], "never read on without it");
+    assert_eq!(map.shape("bor"), Some(1));
     reader.read().await.unwrap();
     assert_eq!(conductor.asked(), [(5, 1)]);
 }
