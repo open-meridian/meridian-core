@@ -14,11 +14,13 @@ use std::sync::Arc;
 
 use meridian_changes::as_read::{in_time, AsRead, Asks};
 use meridian_changes::assignment::{Assigned, Seated};
-use meridian_changes::reach::{out_of_reach, Out, Reach};
+use meridian_changes::reach::Reach;
 use meridian_changes::seat::{silent, silent_where_cancelled};
 
 use super::*;
 use crate::partition_moves::OpenRecord;
+
+mod reach;
 
 /// The space of the locks on a partition's copied accounts
 /// ([`PostgresStore::lock_copies`]): this with the partition's hash in its
@@ -36,15 +38,6 @@ const PLACES_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 /// The key of the lock on `partition`'s copied accounts.
 fn copy_lock_key(partition: &str) -> i64 {
     COPY_LOCKS | (partition_lock(partition) & 0xffff_ffff)
-}
-
-/// `failed`, a read of the record over many items, named as its silence
-/// whatever it is.
-fn named_silent(failed: String) -> String {
-    match failed.contains(meridian_changes::seat::CONTROL_SILENT) {
-        true => failed,
-        false => silent(&failed),
-    }
 }
 
 /// The record's store name for the book's partitions.
@@ -112,169 +105,6 @@ impl PostgresStore {
     /// How many databases this store's member runs.
     fn databases_run(&self) -> u32 {
         self.databases.get().map_or(1, |linked| linked.len() as u32)
-    }
-
-    /// The record followed for the partitions this member does not reach
-    /// ([`meridian_changes::reach`]): as it starts and every few seconds.
-    /// Nothing where no record is wired.
-    pub fn look_out_of_reach(&self) -> std::result::Result<(), String> {
-        let Some(placing) = self.placing.get() else {
-            return Ok(());
-        };
-        let mut client = (placing.open)()?;
-        placing
-            .reach
-            .look(&mut client, self.databases_run())
-            .map(|_| ())
-    }
-
-    /// The partitions in a database this member does not run, by the record
-    /// as last followed; none where every one is in reach, or no record is
-    /// wired.
-    fn out_of_reach(&self) -> Result<Option<Arc<Out>>> {
-        let Some(placing) = self.placing.get() else {
-            return Ok(None);
-        };
-        let (reach, databases) = (Arc::clone(&placing.reach), self.databases_run());
-        let out = match placing.reach.known() {
-            Some(out) => Ok(out),
-            None => placing.asked(move |client| reach.out(|| Ok(client), databases)),
-        }
-        .map_err(|failed| {
-            StoreError::Unavailable(format!(
-                "where the book's partitions are could not be read: {}: ask again",
-                named_silent(failed)
-            ))
-        })?;
-        Ok(Some(out).filter(|out| !out.is_empty()))
-    }
-
-    /// Refused where `account_id` is in a partition out of this member's
-    /// reach: never answered as an account the book does not hold, nor from
-    /// a row of it here.
-    pub(super) fn reaches(&self, account_id: &str) -> Result<()> {
-        // The book's own keys have no row in the record, and are read with
-        // it silent.
-        if !crate::store::is_account(account_id) {
-            return Ok(());
-        }
-        match self.out_of_reach()? {
-            Some(out) => self.reached_by(&out, account_id),
-            None => Ok(()),
-        }
-    }
-
-    /// [`Self::reaches`] for a write: by what is known, never making the
-    /// first read of the record ([`Reach::known`]).
-    pub(super) fn writes_reach(&self, account_id: &str) -> Result<()> {
-        let known = self.placing.get().and_then(|placing| placing.reach.known());
-        match known.filter(|out| !out.is_empty()) {
-            Some(out) if crate::store::is_account(account_id) => self.reached_by(&out, account_id),
-            _ => Ok(()),
-        }
-    }
-
-    /// Where some partition is out of reach, an account's is the record's:
-    /// a row here may be of a book an older binary began again. One the
-    /// record does not answer for is its row's here, where it has one.
-    fn reached_by(&self, out: &Out, account_id: &str) -> Result<()> {
-        let partition = match self.recorded(account_id) {
-            Ok(Some(Some(partition))) => Some(partition),
-            Ok(_) => self.account_row(account_id)?,
-            Err(silent) => Some(self.account_row(account_id)?.ok_or(silent)?),
-        };
-        match partition.and_then(|partition| out.refuses(&partition)) {
-            Some(why) => Err(StoreError::Unavailable(format!(
-                "account {account_id} is not reached: {why}"
-            ))),
-            None => Ok(()),
-        }
-    }
-
-    /// Refused where `partition` is out of this member's reach.
-    pub(super) fn reaches_partition(&self, partition: &str) -> Result<()> {
-        match self.out_of_reach()?.and_then(|out| out.refuses(partition)) {
-            Some(why) => Err(StoreError::Unavailable(why)),
-            None => Ok(()),
-        }
-    }
-
-    /// Refused where a read over every account would leave one out for a
-    /// partition out of this member's reach (M2 section 5 rule 4: whole, or
-    /// refused).
-    pub(super) fn reaches_every_account(&self) -> Result<()> {
-        match self
-            .out_of_reach()?
-            .and_then(|out| out.refuses_among(|_| true))
-        {
-            Some(why) => Err(StoreError::Unavailable(why)),
-            None => Ok(()),
-        }
-    }
-
-    /// Every account with a row in this database.
-    pub(super) fn accounts_here(&self) -> Result<Vec<String>> {
-        if stamping() || sharing() {
-            return self.reading(|tx| accounts_of(tx));
-        }
-        accounts_of(&mut *self.conn()?)
-    }
-
-    /// The accounts here that this member reaches, and how many partitions
-    /// it does not. One the record places in a partition out of reach is
-    /// left, though an older binary began it again here.
-    pub(super) fn reached_accounts(&self) -> Result<crate::store::InReach> {
-        let mut accounts = self.accounts_here()?;
-        let Some((placing, out)) = self.placing.get().zip(self.out_of_reach()?) else {
-            return Ok(crate::store::InReach { accounts, left: 0 });
-        };
-        let asked = accounts.clone();
-        let placed = placing
-            .asked(move |mut client| meridian_changes::account::among(&mut client, &asked))
-            .map_err(|failed| {
-                StoreError::Unavailable(format!(
-                    "where the book's accounts are could not be read: {}: ask again",
-                    named_silent(failed)
-                ))
-            })?;
-        accounts.retain(|account| {
-            placed
-                .get(account)
-                .is_none_or(|partition| out.refuses(partition).is_none())
-        });
-        Ok(crate::store::InReach {
-            accounts,
-            left: out.len(),
-        })
-    }
-
-    /// `scope` admits `account_id`, and every account the read answers for
-    /// is in this member's reach: the one it names, else its scope's.
-    pub(super) fn admits(&self, scope: &crate::store::Scope, account_id: &str) -> Result<()> {
-        scope.admit(account_id)?;
-        match scope {
-            _ if !account_id.is_empty() => self.reaches(account_id),
-            crate::store::Scope::Everything => self.reaches_every_account(),
-            crate::store::Scope::Within(accounts) => accounts
-                .iter()
-                .try_for_each(|account| self.reaches(account)),
-        }
-    }
-
-    /// Refused where the record's `held` places its account in a database
-    /// this member does not run, read now: never placed again here.
-    fn placed_in_reach(
-        &self,
-        account_id: &str,
-        held: &meridian_changes::account::Recorded,
-    ) -> Result<()> {
-        match held.database.filter(|d| *d >= self.databases_run()) {
-            Some(past) => Err(StoreError::Unavailable(format!(
-                "account {account_id} is not reached: {}",
-                out_of_reach(BOOK, &held.partition, past)
-            ))),
-            None => Ok(()),
-        }
     }
 
     /// `account_id` placed in `partition` in the record first (M2 4.5):
