@@ -38,12 +38,18 @@ fn read_while<T>(
 /// Moved whole -- closed, switched, opened and let go -- once database 0 has
 /// answered and before database 1 has: from 1 to 0, both were read without
 /// it; from 0 to 1, both with it. Before, every read answered so.
+///
+/// Not the look for orders due (`expiring`): it asks each database at once
+/// and for itself, with no look between them. Each order it gives is decided
+/// again under its account's lock, and one it missed is due at its next pass
+/// ([`Store::expiring`]).
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn every_read_an_account_moves_within_gives_it_once_or_is_refused() {
     let h = Arc::new(blocking(two_databases));
     let (account, from, to) = placed(&h, "ACC-CROSSED-ITSELF").await;
     let mut wrong = Vec::new();
-    for (name, read) in every_read() {
+    let between = every_read().into_iter();
+    for (name, read) in between.filter(|(name, _)| *name != "expiring") {
         for (group, target) in [(1, &to), (0, &from)] {
             let before = blocking(|| read(h.zero.1.as_ref())).unwrap();
             let runtime = tokio::runtime::Handle::current();
