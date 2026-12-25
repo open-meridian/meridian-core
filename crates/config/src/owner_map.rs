@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use meridian_bus::bus_tables::Request;
+use meridian_bus::routed::{component_stores, routed_stores};
 use meridian_bus::sender::{verified, Class, Verified};
 use meridian_bus::{refusal_status_retrying, refusal_with_status, Bus, RefusalStatus};
 use meridian_changes::owner_map::{
@@ -76,16 +76,6 @@ struct Scope {
     accounts: Option<BTreeSet<String>>,
 }
 
-/// The stores a request is routed to by an item of theirs, of those `sent`
-/// admits.
-fn routed_stores(sent: impl Fn(&Request) -> bool) -> BTreeSet<&'static str> {
-    meridian_bus::bus_tables::REQUESTS
-        .iter()
-        .filter(|request| request.routing_key != "none" && sent(request))
-        .filter_map(|request| request.queue_group)
-        .collect()
-}
-
 /// What `sender` may see, as `configuration` holds it. One of the
 /// deployment's own components sees each store its request rows name, every
 /// dataset of the lake, and any account it looks up; the conductor itself,
@@ -99,14 +89,7 @@ fn scope(configuration: &Snapshot, sender: &Verified) -> Result<Scope, String> {
     let instance = match sender {
         Verified::Here => return Ok(of(routed_stores(|_| true))),
         Verified::Sender(sender) if sender.class == Class::Component => {
-            // `dashboard-1` is the dashboard's credential.
-            let component = sender
-                .name
-                .trim_end_matches(|c: char| c.is_ascii_digit())
-                .trim_end_matches('-');
-            return Ok(of(routed_stores(|request| {
-                request.sender.contains(&component)
-            })));
+            return Ok(of(component_stores(&sender.name)));
         }
         Verified::Sender(sender) => &sender.name,
         Verified::Unnamed => {
@@ -118,17 +101,8 @@ fn scope(configuration: &Snapshot, sender: &Verified) -> Result<Scope, String> {
             "{instance} is no plugin of this deployment"
         )));
     };
-    let grants = &meridian_grants::broker_tables::TOPICS;
     Ok(Scope {
-        stores: routed_stores(|request| {
-            grants.iter().any(|row| {
-                row.topic == request.topic
-                    && row
-                        .publisher
-                        .iter()
-                        .any(|who| *who == "sidecar" || roles.iter().any(|role| role == who))
-            })
-        }),
+        stores: meridian_grants::role_stores(roles),
         datasets: Some(datasets_of(configuration, instance)),
         accounts: Some(accounts_of(configuration, instance)),
     })
