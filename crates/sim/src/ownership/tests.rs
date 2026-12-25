@@ -1348,6 +1348,8 @@ fn the_target_first_switch_is_red() {
     planted(Design::TargetFirst, moving(), "I8 every move ends");
 }
 
+/// This and the next were one test,
+/// `a_lost_moving_commit_served_without_reconcile_is_red`, split by item.
 #[test]
 #[ignore = "a search too big for the lib tier at its PR budget, each run alone: make test-sim-ownership"]
 fn a_lost_moving_commit_served_without_reconcile_is_red_item_0() {
