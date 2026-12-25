@@ -720,6 +720,12 @@ def self_test():
     holds(none_serving(["config"], config["deployments"], ruled_stores(False)), False,
           "the switch off: nothing is ruled to stop")
     holds(none_serving(["dashboard"], config["deployments"]) == ["dashboard"], True, "one dashboard: none serving")
+    try:
+        told = none_serving(["config"], [], on)
+    except SystemExit as stopped:
+        told = str(stopped)
+    holds("copy of conductor serving: no Deployment of it was read" in str(told), True,
+          f"the Deployments not read: no copy is taken to serve ({told})")
     # The rollback's read names the StatefulSets excused (the ha arm's broker
     # set across NATS's one-way step), never the moved stores' workloads in
     # their place.

@@ -218,9 +218,14 @@ def none_serving(moved, deployments, ruled=None):
     """The moved stores' workloads (`moved`, each in the ruled map) that a
     rollback across their migrations leaves with no copy serving, their
     strategy keeping none (`left_by_a_stalled_rollout`): from the release's
-    Deployments as the API answers them."""
+    Deployments as the API answers them. Where one of them is not among
+    those, the run stops and says so: it would pass for serving."""
     ruled = RULED_AHEAD if ruled is None else ruled
     workloads = {ruled[store] for store in moved if store in ruled}
+    unread = workloads - {d["metadata"].get("labels", {}).get("meridian.dev/component") for d in deployments}
+    if unread:
+        raise SystemExit(f"not told whether a rollback leaves a copy of {', '.join(sorted(unread))} serving: "
+                         f"no Deployment of it was read")
     return sorted(d["metadata"].get("labels", {}).get("meridian.dev/component") for d in deployments
                   if d["metadata"].get("labels", {}).get("meridian.dev/component") in workloads
                   and not left_by_a_stalled_rollout(d)[0])
