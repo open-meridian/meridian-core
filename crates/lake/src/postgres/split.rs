@@ -13,12 +13,12 @@
 //!   answered, the record silent, the row under a move -- the split is
 //!   *owed*: the next write to the range's dataset, its next split or the
 //!   next take of the seat makes it, the store asked whether it has the
-//!   split and the row read afresh each time. None of those fails for it.
-//!   Until then a child
-//!   is written on as its parent was
+//!   split and the row read afresh each time, and after it each split of
+//!   its children the store has. None of those fails for it. Until then a
+//!   child is written on as its parent was
 //!   ([`PostgresStore::learn_from_record`]), and neither moves nor splits.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use meridian_changes::assignment::{self, Assigned, Change, Item, Mover, NotSet};
 use meridian_changes::moves::points;
@@ -219,24 +219,25 @@ impl PostgresStore {
         self.owed_splits.owe(parent, false, &why.to_string());
     }
 
-    /// Which of `ranges` this database holds split; refused while another
-    /// session holds one of their rows, as a split does whose commit is
-    /// under way, its connection lost.
+    /// The ranges this database holds split. Refused while another session
+    /// holds the row of one of `due`, as a split does whose commit is under
+    /// way, its connection lost.
     fn split_here(
         &self,
         conn: &mut Connection,
-        ranges: &[String],
+        due: &[String],
     ) -> std::result::Result<BTreeSet<String>, postgres::Error> {
-        let held = conn.query(
-            "SELECT dataset, closed_at IS NOT NULL FROM lake_partition
-              WHERE dataset = ANY($1) FOR KEY SHARE NOWAIT",
-            &[&ranges],
+        if !due.is_empty() {
+            conn.execute(
+                "SELECT 1 FROM lake_partition WHERE dataset = ANY($1) FOR KEY SHARE NOWAIT",
+                &[&due],
+            )?;
+        }
+        let split = conn.query(
+            "SELECT dataset FROM lake_partition WHERE closed_at IS NOT NULL",
+            &[],
         )?;
-        Ok(held
-            .iter()
-            .filter(|row| row.get(1))
-            .map(|row| row.get(0))
-            .collect())
+        Ok(split.iter().map(|row| row.get(0)).collect())
     }
 
     /// Each split owed of a range of `datasets`, due again, made in the
@@ -288,19 +289,19 @@ impl PostgresStore {
                 .retain(|owed, at| *owed != parent || *at != next);
         }
         if let Some(by) = (placing.seated)() {
-            self.finish(placing, made, &by);
+            self.finish(placing, made, &split, &by);
         }
     }
 
     /// The ranges split in this database whose row the take `by` still
-    /// answered with: the ownership record owes the split of each, whoever
-    /// made it. Asked of this database alone. None where it is not read,
-    /// which is said.
+    /// answered with, beside every one split here: the ownership record owes
+    /// the split of each, whoever made it. Asked of this database alone.
+    /// None where it is not read, which is said.
     fn taken_unsplit(
         &self,
         conn: &mut Connection,
         by: &meridian_changes::TookOver,
-    ) -> BTreeSet<String> {
+    ) -> (Vec<String>, BTreeSet<String>) {
         let held: BTreeSet<&str> = by
             .items
             .iter()
@@ -308,25 +309,20 @@ impl PostgresStore {
             .map(|held| held.item.as_str())
             .collect();
         if held.is_empty() {
-            return BTreeSet::new();
+            return Default::default();
         }
-        let ranges = conn.query(
-            "SELECT dataset FROM lake_partition WHERE closed_at IS NULL AND parent IS NOT NULL",
-            &[],
-        );
-        match ranges {
-            Ok(ranges) => ranges
-                .iter()
-                .flat_map(|row| crate::range::lineage(row.get(0)).into_iter().skip(1))
-                .filter(|above| held.contains(above.as_str()))
-                .collect(),
+        match self.split_here(conn, &[]) {
+            Ok(split) => {
+                let owed = split.iter().filter(|range| held.contains(range.as_str()));
+                (owed.cloned().collect(), split)
+            }
             Err(failed) => {
                 tracing::warn!(
                     %failed,
                     "the ranges split here were not read at the take: a split the ownership \
                      record does not hold is made at the next take"
                 );
-                BTreeSet::new()
+                Default::default()
             }
         }
     }
@@ -336,7 +332,7 @@ impl PostgresStore {
     /// and with the record not asked: every writer waits for the look (DL
     /// 2026-12-24 22:37, 4).
     pub(super) fn owe_taken_splits(&self, conn: &mut Connection, by: &meridian_changes::TookOver) {
-        for parent in self.taken_unsplit(conn, by) {
+        for parent in self.taken_unsplit(conn, by).0 {
             self.owed_splits
                 .owe(&parent, false, "found at this writer's raise");
         }
@@ -352,10 +348,10 @@ impl PostgresStore {
         mut conn: Connection,
         by: &meridian_changes::TookOver,
     ) {
-        let split = self.taken_unsplit(&mut conn, by);
+        let (owed, split) = self.taken_unsplit(&mut conn, by);
         // Not held while the record is asked.
         drop(conn);
-        if split.is_empty() {
+        if owed.is_empty() {
             return;
         }
         let seated = self
@@ -364,9 +360,9 @@ impl PostgresStore {
             .and_then(|placing| Some((placing, (placing.seated)()?)))
             .filter(|(_, seated)| by.token == Some(seated.seat));
         match seated {
-            Some((placing, seated)) => self.finish(placing, split.into_iter().collect(), &seated),
+            Some((placing, seated)) => self.finish(placing, owed, &split, &seated),
             None => {
-                for parent in split {
+                for parent in owed {
                     self.owed_splits.owe(
                         &parent,
                         false,
@@ -377,11 +373,21 @@ impl PostgresStore {
         }
     }
 
-    /// Each of `parents`' splits made in the record by `by`, those not made
-    /// left owed: every one after a record that did not answer, untried.
-    fn finish(&self, placing: &Placing, parents: Vec<String>, by: &Mover) {
+    /// Each of `parents`' splits made in the record by `by`, and after each
+    /// that of a range it made which is in `split`, those split here, until
+    /// none is: a record restored to before several splits holds the
+    /// outermost range alone. Those not made are left owed: every one after
+    /// a record that did not answer, untried.
+    fn finish(
+        &self,
+        placing: &Placing,
+        parents: Vec<String>,
+        split: &BTreeSet<String>,
+        by: &Mover,
+    ) {
         let mut unanswered: Option<String> = None;
-        for parent in parents {
+        let mut left = VecDeque::from(parents);
+        while let Some(parent) = left.pop_front() {
             if let Some(why) = &unanswered {
                 self.owed_splits.owe(&parent, true, why);
                 continue;
@@ -390,6 +396,15 @@ impl PostgresStore {
                 Ok(()) => {
                     self.owed_splits.held().remove(&parent);
                     tracing::info!(range = parent, "a range's split is in the ownership record");
+                    for child in children_of(&parent).into_iter().flatten() {
+                        if split.contains(&child) && !left.contains(&child) {
+                            left.push_back(child);
+                        }
+                    }
+                    // What a test arms to silence the record between two.
+                    if let Err(silenced) = points::reached("lake.split.recorded", &parent) {
+                        unanswered = Some(silenced);
+                    }
                 }
                 Err(not) => {
                     let why = not.to_string();

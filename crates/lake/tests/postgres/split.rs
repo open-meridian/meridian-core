@@ -1053,6 +1053,88 @@ fn a_split_whose_commit_is_under_way_stays_owed_until_it_lands() {
     lake.written_until_recorded();
 }
 
+/// The dataset split, and its low half split again, with the record alone
+/// then restored to before both. The ranges the store has open.
+fn split_twice_and_the_record_restored(lake: &Lake) -> Vec<String> {
+    let before = now(&lake.record, &lake.dataset);
+    let [low, high] = lake.halves();
+    lake.split(&lake.dataset).unwrap();
+    let mut open = lake.split(&low).unwrap();
+    open.push(high);
+    let mut record = client_of(&lake.record);
+    let ranges = "DELETE FROM ownership_assignment WHERE parent IS NOT NULL";
+    assert_eq!(record.execute(ranges, &[]).unwrap(), 3);
+    assignment::seed(
+        &mut record,
+        &item(&lake.dataset),
+        0,
+        0,
+        before.token.epoch as i64,
+    )
+    .unwrap();
+    assert_eq!(
+        names(&lake.record, &lake.dataset),
+        std::slice::from_ref(&lake.dataset)
+    );
+    open
+}
+
+impl Lake {
+    /// Group 0's seat taken again by its own writer.
+    fn taken_again(&self) {
+        let (zero, held) = (&self.zero, Some(&self.held));
+        taken_over(zero, &self.record, (0, 2), "lake-0_a1", held);
+    }
+}
+
+/// Two splits, one inside the other, and the record alone restored to before
+/// both: one take makes the two, the outer first. Before, it made the outer
+/// alone, and the inner one's ranges waited for another take.
+#[test]
+fn a_take_makes_a_split_and_the_split_inside_it() {
+    let lake = lake("nested");
+    let open = split_twice_and_the_record_restored(&lake);
+    lake.taken_again();
+    assert_eq!(names(&lake.record, &lake.dataset), open);
+    lake.moved(&open[0]);
+}
+
+/// The same after an upgrade's seed, which gives each open range a row
+/// beside the outermost's.
+#[test]
+fn a_take_after_a_seed_makes_a_split_and_the_split_inside_it() {
+    let lake = lake("nestedseed");
+    let open = split_twice_and_the_record_restored(&lake);
+    let mut record = client_of(&lake.record);
+    for head in lake.zero.seed_heads(2, 0, 1).unwrap() {
+        if meridian_lake::range::dataset_of(&head.item) == lake.dataset {
+            assignment::seed_head(&mut record, "lake", 0, &head).unwrap();
+        }
+    }
+    assert_eq!(names(&lake.record, &lake.dataset).len(), 4, "seeded beside");
+    lake.taken_again();
+    assert_eq!(names(&lake.record, &lake.dataset), open);
+}
+
+/// The outer split made by a take whose record goes silent before the
+/// inner: the inner one is owed, and a later write makes it.
+#[test]
+fn a_split_inside_one_made_is_owed_where_the_record_falls_silent_between() {
+    let lake = lake("nestedsilent");
+    let open = split_twice_and_the_record_restored(&lake);
+    let silenced = Arc::new(|_: &str| Err("the record fell silent".into()));
+    points::arm("lake.split.recorded", &lake.dataset, silenced);
+    lake.taken_again();
+    points::disarm("lake.split.recorded", &lake.dataset);
+    assert_eq!(names(&lake.record, &lake.dataset), lake.halves());
+    let by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while names(&lake.record, &lake.dataset) != open {
+        assert!(std::time::Instant::now() < by, "its split stays owed");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        lake.write("later");
+    }
+}
+
 fn client_of(url: &str) -> postgres::Client {
     postgres::Client::connect(url, postgres::NoTls).unwrap()
 }
