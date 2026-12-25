@@ -523,34 +523,41 @@ impl PostgresStore {
         }
     }
 
-    /// Of the accounts `tx`'s database places in `partition`, those closed
-    /// here toward it by a move whose open is not in `written`, the database
-    /// that holds `partition`'s entries whole.
-    pub(super) fn waiting_for_opens(
-        tx: &mut impl GenericClient,
+    /// Whether `account`, its row in `tx`'s database locked, closed here
+    /// toward `partition` by a move whose open is not in `written`, the
+    /// database that holds `partition`'s entries whole. That one not
+    /// answering in time is refused, never taken for one that opened it.
+    pub(super) fn waits_for_its_open(
+        tx: &mut Transaction<'_>,
+        account: &str,
         partition: &str,
         written: &PostgresStore,
-    ) -> Result<Vec<String>> {
+    ) -> Result<bool> {
         let moves = tx
             .query(
                 &format!(
-                    "SELECT {ENTRY_COLUMNS} FROM book_entry
-                      WHERE kind = $2 AND account_id IN (
-                            SELECT account_id FROM book_account WHERE partition = $1)"
+                    "SELECT {ENTRY_COLUMNS} FROM book_entry WHERE kind = $2 AND account_id = $1"
                 ),
-                &[&partition, &crate::journal::ACCOUNT_MOVED],
+                &[&account, &crate::journal::ACCOUNT_MOVED],
             )
             .map_err(unavailable)?;
-        let mut waits = std::collections::BTreeSet::new();
+        let mut opens = Vec::new();
         for row in &moves {
-            let entry = entry_of(row)?;
-            if let Some(open) = Self::opens_toward(&entry, partition) {
-                if !written.holds_entry(&entry.account_id, &open)? {
-                    waits.insert(entry.account_id);
-                }
-            }
+            opens.extend(Self::opens_toward(&entry_of(row)?, partition));
         }
-        Ok(waits.into_iter().collect())
+        if opens.is_empty() {
+            return Ok(false);
+        }
+        let (of, asked) = (account.to_string(), opens.clone());
+        let held: i64 = written.asked(account, move |tx| {
+            tx.query_one(
+                "SELECT count(DISTINCT idempotency_key) FROM book_entry
+                  WHERE account_id = $1 AND idempotency_key = ANY($2) AND sender IN ('book', '')",
+                &[&of, &asked],
+            )
+            .map(|row| row.get(0))
+        })?;
+        Ok(held < opens.len() as i64)
     }
 
     /// `accounts`' rows in `tx`'s database let go where they still name

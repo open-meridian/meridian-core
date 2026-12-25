@@ -527,7 +527,7 @@ impl PostgresStore {
         }) {
             return Ok(0);
         }
-        let mut accounts = self.accounts_in(partition)?;
+        let accounts = self.accounts_in(partition)?;
         meridian_changes::moves::points::reached("book.forget.listed", partition)
             .map_err(StoreError::Unavailable)?;
         let mut conn = self.conn()?;
@@ -558,17 +558,6 @@ impl PostgresStore {
         };
         meridian_changes::moves::points::reached("book.forget.marked", partition)
             .map_err(StoreError::Unavailable)?;
-        // Under no lock: an open made there since keeps its account here
-        // until the next sweep, and lets go of nothing.
-        let waits = Self::waiting_for_opens(&mut *conn, partition, whole)?;
-        if !waits.is_empty() {
-            tracing::info!(
-                accounts = ?waits,
-                partition,
-                "accounts closed toward a partition written elsewhere are kept for their opens"
-            );
-            accounts.retain(|account| !waits.contains(account));
-        }
         let mut gone = 0;
         for (nth, account) in accounts.iter().enumerate() {
             let its = transaction::write(&mut conn, unavailable, |tx| {
@@ -583,24 +572,34 @@ impl PostgresStore {
                     tx.undo();
                     return Ok(None);
                 }
-                if !named_by(tx, account, partition)? {
+                // Under its row's lock: a close made here since the accounts
+                // were listed is seen, and none is made before this ends.
+                let kept = if !named_by(tx, account, partition)? {
+                    Some("placed in another partition here since")
+                } else if Self::waits_for_its_open(tx, account, partition, whole)? {
+                    Some("closed toward the partition here, and not opened there yet")
+                } else {
+                    None
+                };
+                if kept.is_some() {
                     tx.undo();
-                    return Ok(Some(false));
+                    return Ok(Some(kept));
                 }
                 meridian_changes::moves::points::reached("book.forget.account", partition)
                     .map_err(StoreError::Unavailable)?;
                 Self::forget_account(tx, account)?;
-                Ok(Some(true))
+                Ok(Some(None))
             })?;
             match its {
-                Some(true) => {
+                Some(None) => {
                     gone += 1;
                     self.unplace(account);
                 }
-                Some(false) => tracing::info!(
+                Some(Some(kept)) => tracing::info!(
                     partition,
                     account,
-                    "an account placed in another partition here since is not let go with this one"
+                    kept,
+                    "an account is not let go with its partition"
                 ),
                 None => {
                     tracing::info!(
