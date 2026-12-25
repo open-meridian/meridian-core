@@ -577,7 +577,8 @@ pub enum NotSet {
     /// back unchanged, under its caller's seat still.
     Refused(String),
     /// Not known: nothing the record said of the row, or an answer lost and
-    /// the row changed since, so that it may have landed.
+    /// the row changed since, so that it may have landed. Or nothing was
+    /// sent, its caller having given up by then: its words say so.
     Failed(String),
 }
 

@@ -4,7 +4,8 @@
 //! [`crate::as_read::LISTS_WITHIN`], and no later than its caller's own time
 //! ([`crate::answering::until`]). What it was given up on is read back in a
 //! second ask of the same form, the session it was sent on ended first: cut
-//! short, it is not known.
+//! short, it is not known. One given up on before it was sent is never sent:
+//! nothing is read back, and its words say so.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -21,20 +22,39 @@ pub(crate) enum Came<T> {
     NotKnown(String),
 }
 
+/// How far a change has come, settled under one lock by the thread that
+/// sends it and the caller that waits.
+#[derive(Default)]
+enum Sending {
+    #[default]
+    NotSent,
+    /// Sent, or about to be, on this session.
+    On(Session),
+    /// Its caller gave up before it was sent: it never is.
+    GivenUp,
+}
+
 /// `call` made in a session `open` makes, then, its answer not known, what
 /// `read` says of the record in another, given why: the change made, known
-/// not made, or neither ([`NotSet::Failed`]).
+/// not made, or neither ([`NotSet::Failed`]). Given up on before it was sent,
+/// it is [`NotSet::Failed`] too, and known not made.
 pub(crate) fn changed<T: Send + 'static>(
     asks: &Asks,
     open: &Arc<OpenRecord>,
     call: impl FnOnce(&mut postgres::Client) -> Result<Came<T>, NotSet> + Send + 'static,
     read: impl FnOnce(&mut postgres::Client, &str) -> Result<Result<T, NotSet>, String> + Send + 'static,
 ) -> Result<T, NotSet> {
-    let sent: Arc<Mutex<Option<Session>>> = Arc::default();
-    let sends = Arc::clone(&sent);
+    let sending: Arc<Mutex<Sending>> = Arc::default();
+    let sends = Arc::clone(&sending);
     let called = asks.list_in_time(open, move |client| {
         let on = session(client)?;
-        *sends.lock().unwrap_or_else(PoisonError::into_inner) = Some(on);
+        {
+            let mut sending = sends.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(*sending, Sending::GivenUp) {
+                return Err("given up on before it was sent".into());
+            }
+            *sending = Sending::On(on);
+        }
         Ok(call(client))
     });
     let words = match called {
@@ -43,10 +63,14 @@ pub(crate) fn changed<T: Send + 'static>(
         Ok(Err(not)) => return Err(not),
         Err(given_up) => given_up,
     };
-    let sent = sent.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let Some(lost) = sent else {
-        // Given up on before anything was sent.
-        return Err(NotSet::Failed(words));
+    let before = std::mem::replace(
+        &mut *sending.lock().unwrap_or_else(PoisonError::into_inner),
+        Sending::GivenUp,
+    );
+    let Sending::On(lost) = before else {
+        return Err(NotSet::Failed(format!(
+            "{words}; not made: nothing was sent"
+        )));
     };
     let why = words.clone();
     asks.list_in_time(open, move |client| {

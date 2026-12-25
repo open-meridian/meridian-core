@@ -1,6 +1,8 @@
 //! M2 2.3, 6.1: a change to the record is given up on in time by a record
 //! that stops answering, as not known; one that is slow is not.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::account::moving_accounts;
@@ -147,6 +149,79 @@ fn each_change_whose_commit_waits_two_seconds_is_made() {
                 let asks = Asks::default();
                 meridian_changes::account::move_to(&asks, open, "ACC-1", "P0", "P1", &zero)
                     .unwrap();
+            });
+        });
+    });
+}
+
+/// Every row of the record a change of an item or an account writes.
+fn rows(url: &Scratch) -> Vec<String> {
+    let mut record = client(url);
+    [
+        "ownership_assignment",
+        "ownership_account",
+        "ownership_change",
+    ]
+    .iter()
+    .flat_map(|table| {
+        record
+            .query(&format!("SELECT t::text FROM {table} t ORDER BY 1"), &[])
+            .unwrap()
+    })
+    .map(|row| row.get(0))
+    .collect()
+}
+
+/// The record at `url` answers its first statement once `ask` has given up
+/// and its thread, not ended yet, goes on: nothing is sent, then or for as
+/// long as a change has, and the words say so.
+fn sent_nothing(url: &Scratch, ask: impl FnOnce(&Arc<OpenRecord>) -> Result<(), NotSet>) {
+    let (answers, late) = mpsc::channel::<()>();
+    let (late, connects, opened) = (Mutex::new(late), opener(url), Arc::new(AtomicUsize::new(0)));
+    let opens = Arc::clone(&opened);
+    let open: Arc<OpenRecord> = Arc::new(move || {
+        opens.fetch_add(1, Ordering::SeqCst);
+        let client = connects();
+        let _ = late.lock().unwrap().recv();
+        client
+    });
+    let before = rows(url);
+    let answer = ask(&open);
+    answers.send(()).unwrap();
+    let until = Instant::now() + LISTS_WITHIN + Duration::from_secs(1);
+    while Instant::now() < until {
+        assert_eq!(rows(url), before, "sent after its caller gave up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        Arc::strong_count(&open),
+        1,
+        "its thread went on and is over"
+    );
+    assert_eq!(opened.load(Ordering::SeqCst), 1, "nothing to read back");
+    match answer {
+        Err(NotSet::Failed(words)) if words.contains("nothing was sent") => {}
+        other => panic!("not said as not sent: {other:?}"),
+    }
+}
+
+/// M2 2.3: a change its caller gave up on before it was sent is never sent.
+#[test]
+fn a_change_its_caller_gave_up_on_before_it_was_sent_is_never_sent() {
+    std::thread::scope(|threads| {
+        for (url, _kept, of, change, mover) in each_change() {
+            threads.spawn(move || {
+                sent_nothing(&url, |open| {
+                    assignment::set(&Asks::default(), open, &of, &change, &mover).map(|_| ())
+                });
+            });
+        }
+        threads.spawn(|| {
+            let (url, _store, [zero, _]) = moving_accounts("own_unsent_acc");
+            sent_nothing(&url, |open| {
+                let asks = Asks::default();
+                meridian_changes::account::move_to(&asks, open, "ACC-1", "P0", "P1", &zero)
+                    .map(|_| ())
             });
         });
     });
