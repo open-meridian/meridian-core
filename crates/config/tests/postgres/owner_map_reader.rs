@@ -1,12 +1,17 @@
 //! An asker's reader over the conductor's own answers (M5 5.1; v32 item 3):
 //! a listing of several answers, with a split committed between two of them.
 
-use super::super::ownership::{client, take};
+use super::super::assignment::item;
+use super::super::ownership::{client, seed, take};
+use super::super::store_at;
 use super::mapped;
 use meridian_bus::routing::{OwnerMap, OwnerMapReader, READ_OWNER_MAP};
 use meridian_bus::sender::Verified;
 use meridian_changes::owner_map::HEADROOM;
+use meridian_changes::scratch::answered_here;
+use meridian_changes::{assignment, seat};
 use meridian_config::owner_map::answered;
+use meridian_config::PostgresStore;
 use meridian_domain::v1::ReadOwnerMapRequest;
 use prost::Message;
 use std::sync::{Arc, Mutex};
@@ -109,4 +114,79 @@ fn a_reader_lists_across_answers_with_a_split_between_two() {
         assert_eq!(map.item("lake", item).unwrap().token.epoch, epoch as u64);
     }
     assert_eq!(map.read_position().unwrap().sequence, before.sequence + 2);
+}
+
+/// An asker of the record `store` keeps that needs `needs`, its map, and the
+/// position each of its requests named since the last look.
+fn asker(
+    store: PostgresStore,
+    needs: &'static [&'static str],
+) -> (OwnerMapReader, Arc<OwnerMap>, Arc<Mutex<Vec<u64>>>) {
+    let bus = Arc::new(meridian_bus::Bus::single(
+        "conductor-1",
+        Arc::new(meridian_bus::MemoryBackend::new()),
+        Arc::new(meridian_clock::SystemClock),
+    ));
+    let asked: Arc<Mutex<Vec<u64>>> = Arc::default();
+    let heard = Arc::clone(&asked);
+    bus.serve(READ_OWNER_MAP, move |envelope| {
+        let request = ReadOwnerMapRequest::decode(envelope.payload.as_slice()).unwrap();
+        heard.lock().unwrap().push(request.after_map_position);
+        let reply = answered(&store, &Verified::Here, &request, 1024 * 1024)?;
+        Ok((
+            "meridian.v1.ReadOwnerMapReply".into(),
+            reply.encode_to_vec(),
+        ))
+    });
+    let map = Arc::new(OwnerMap::new());
+    let needs = move || needs.iter().map(|store| store.to_string()).collect();
+    let reader = OwnerMapReader::new(bus, Arc::clone(&map), Box::new(needs));
+    (reader, map, asked)
+}
+
+/// Until each store it may see has its seed passed, an asker is told no
+/// shape, nor anything else: every read is refused, and asks from the first
+/// entry. The first after the seed is read whole, and the next is read on.
+#[test]
+fn a_shape_is_told_from_the_first_read_after_its_stores_seed_passed() {
+    let (url, store) = store_at("map_reader_unseeded");
+    let mut record = client(&url);
+    answered_here(&mut record);
+    seed(&mut record, "bor", 1, 0, 4).unwrap();
+    assignment::seed(&mut record, &item("bor", "P0"), 0, 0, 3).unwrap();
+    record
+        .execute("SELECT ownership_seed_seat('lake', 1, 0, 2::bigint)", &[])
+        .unwrap();
+    let (reader, map, asked) = asker(store, &["bor", "lake"]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for _ in 0..2 {
+        let unread = runtime.block_on(reader.read()).unwrap_err().to_string();
+        assert!(unread.contains("seed for lake has not passed"), "{unread}");
+        assert_eq!(map.read_position(), None);
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), [0]);
+    }
+
+    seat::pass_seed(&mut record, "lake").unwrap();
+    runtime.block_on(reader.read()).unwrap();
+    assert!(map.shape("lake").is_some() && map.shape("bor").is_some());
+    let read = map.read_position().unwrap().sequence;
+    assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), [0, read]);
+    runtime.block_on(reader.read()).unwrap();
+    assert_eq!(*asked.lock().unwrap(), [read], "read on, not whole");
+}
+
+/// A store an asker needs and may not see is never told a shape, whatever
+/// has passed: each of its reads is a whole one. What an asker needs is to
+/// be of the stores the conductor answers it.
+#[test]
+fn a_store_needed_and_never_answered_keeps_each_read_whole() {
+    let (_url, store, _record) = mapped("map_reader_not_told");
+    let (reader, map, asked) = asker(store, &["bor", "street"]);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for _ in 0..2 {
+        runtime.block_on(reader.read()).unwrap();
+        let read = map.read_position().unwrap().sequence;
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), [0, read]);
+        assert_eq!(map.shape("street"), None);
+    }
 }
