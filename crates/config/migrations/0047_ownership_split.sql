@@ -255,8 +255,8 @@ $body$);
 END
 $do$;
 
--- 0045's, with one case more: an item whose ranges the record holds gets no
--- row.
+-- 0045's, with two cases more: an item whose ranges the record holds gets no
+-- row, and a range naming no group is given its nearest ancestor's.
 DO $do$
 BEGIN
     EXECUTE
@@ -433,6 +433,24 @@ BEGIN
             -- -1: a pointer head here and no open head here. Its open head
             -- can be in a database a later container seeds; the row is made
             -- with no database, for ownership_check_seed to decide (M2 2.5).
+            -- A range naming no group itself came of a split: it is where
+            -- the nearest range it was split from is, whatever its
+            -- dataset's owner at the count, so a split still owed is made.
+            IF NOT named AND item ~ '/[0-9a-f]{4}-[0-9a-f]{4}$' THEN
+                writer_group := coalesce(
+                    (SELECT a.writer_group
+                       FROM ownership_assignment a
+                      WHERE a.store = store
+                        AND (a.item = left(item, -10)
+                             OR a.item ~ '/[0-9a-f]{4}-[0-9a-f]{4}$'
+                                AND left(a.item, -9) = left(item, -9)
+                                AND left(right(a.item, 9), 4) COLLATE "C" <= left(right(item, 9), 4)
+                                AND right(a.item, 4) COLLATE "C" >= right(item, 4))
+                      ORDER BY length(a.item) DESC,
+                               left(right(a.item, 9), 4) COLLATE "C" DESC,
+                               right(a.item, 4) COLLATE "C"
+                      LIMIT 1), writer_group);
+            END IF;
             INSERT INTO ownership_assignment (store, item, writer_group, database, epoch, written)
             VALUES (store, item, writer_group, CASE WHEN epoch = -1 THEN NULL ELSE database END,
                     greatest(epoch, 0), epoch = -1 OR written);

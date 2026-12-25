@@ -477,3 +477,37 @@ fn a_seed_gives_an_item_never_split_its_row() {
         assert_eq!(seeded.epoch, epoch as u64, "{name}");
     }
 }
+
+/// A range whose head names no group of its own is seeded in the group of
+/// the nearest range it was split from that the record holds, the dataset
+/// last, whatever group its caller gives it by the count; one that names a
+/// group, and one no ancestor is held of, in the group given.
+#[test]
+fn a_seed_gives_a_range_naming_no_group_its_nearest_ancestors() {
+    let (url, _store, _zero) = movable("own_split_unnamed", "lake");
+    let mut record = client(&url);
+    let mut seed = |name: &str, group: u32, named: bool| {
+        let head = assignment::Head {
+            writer_group: group,
+            named,
+            ..head_of(name, 3)
+        };
+        assignment::seed_head(&mut record, "lake", 0, &head).unwrap();
+        assignment::now(&mut record, &item("lake", name))
+            .unwrap()
+            .expect("a row")
+            .writer_group
+    };
+    // Held, as nested splits still owed leave them.
+    assert_eq!(seed("quotes", 0, true), 0);
+    assert_eq!(seed("quotes/0000-7fff", 1, true), 1);
+    for (name, given, named, held) in [
+        ("quotes/0000-3fff", 0, false, 1),
+        ("quotes/4000-5fff", 0, false, 1),
+        ("quotes/8000-ffff", 1, false, 0),
+        ("quotes/6000-7fff", 0, true, 0),
+        ("bars/0000-7fff", 1, false, 1),
+    ] {
+        assert_eq!(seed(name, given, named), held, "{name}");
+    }
+}

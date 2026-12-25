@@ -753,12 +753,21 @@ impl Lake {
 /// A lake of one writer group, its writer seated and wired, `dataset`
 /// written before the record's seed where `seeds`, and after it otherwise.
 fn one_group(tag: &str, seeds: bool) -> (Scratch, Arc<PostgresStore>, String, Scratch) {
+    one_group_of(tag, seeds, 0)
+}
+
+/// The same, its dataset's owner at two groups `owner`.
+fn one_group_of(
+    tag: &str,
+    seeds: bool,
+    owner: u32,
+) -> (Scratch, Arc<PostgresStore>, String, Scratch) {
     let (url, store) = isolated(&format!("lake-split-{tag}"));
     let store = Arc::new(store);
     store.adopt().unwrap();
     let dataset = (0..)
         .map(|n| unique(&format!("coinbase-1:{tag}{n}")))
-        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == 0)
+        .find(|dataset| meridian_changes::groups::owner(dataset, 2) == owner)
         .unwrap();
     let begin = || {
         store
@@ -777,6 +786,20 @@ fn one_group(tag: &str, seeds: bool) -> (Scratch, Arc<PostgresStore>, String, Sc
         begin();
     }
     (url, store, dataset, record)
+}
+
+/// The lake's count raised to two: its migrate seeds the record again.
+fn raised_to_two(store: &PostgresStore, record: &Scratch) {
+    let mut client = postgres::Client::connect(record, postgres::NoTls).unwrap();
+    for group in 0..2 {
+        client
+            .execute("SELECT ownership_seed_seat('lake', 2, $1, 1)", &[&group])
+            .unwrap();
+    }
+    for head in store.seed_heads(2, 0, 1).unwrap() {
+        assignment::seed_head(&mut client, "lake", 0, &head).unwrap();
+    }
+    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
 }
 
 /// Ruling 1(b) of rows PR 1b session 3's traces (DL 2026-12-22; M2 2.1,
@@ -876,17 +899,7 @@ fn a_one_group_lakes_seeded_dataset_is_split_in_the_record_and_moves_at_two_grou
         .unwrap()
         .children;
     assert_eq!(names(&record, &dataset), children);
-    // The lake's count raised to two: its migrate seeds the record again.
-    let mut client = postgres::Client::connect(&record, postgres::NoTls).unwrap();
-    for group in 0..2 {
-        client
-            .execute("SELECT ownership_seed_seat('lake', 2, $1, 1)", &[&group])
-            .unwrap();
-    }
-    for head in store.seed_heads(2, 0, 1).unwrap() {
-        assignment::seed_head(&mut client, "lake", 0, &head).unwrap();
-    }
-    meridian_changes::seat::pass_seed(&mut client, "lake").unwrap();
+    raised_to_two(&store, &record);
     assert_eq!(names(&record, &dataset), children, "the same rows");
     drop(store);
     let zero = Arc::new(
@@ -918,6 +931,51 @@ fn a_one_group_lakes_seeded_dataset_is_split_in_the_record_and_moves_at_two_grou
     match assignment::set(&*opener(&record), &item(&dataset), &begun, &by) {
         Err(assignment::NotSet::Refused(words)) => assert!(words.contains("was split"), "{words}"),
         other => panic!("begun again beside its ranges: {other:?}"),
+    }
+}
+
+/// A one-group lake's dataset begun before the lake asked the record names
+/// no writer group, and nor do its halves. Split, the record's half of it
+/// still owed as the count is raised to two: the seed gives the halves rows
+/// in the group the record holds the dataset in, whatever its owner at two,
+/// and the next take makes the split there. Before, they were seeded with
+/// that owner, and the record refused the split at each ask.
+#[test]
+fn a_split_owed_at_one_group_is_made_after_a_seed_at_two() {
+    let (url, store, dataset, record) = one_group_of("oneowed", true, 1);
+    points::arm(
+        "lake.split.committed",
+        &dataset,
+        Arc::new(|_| Err("a test's writer stopped here".into())),
+    );
+    let split = store.split_partition(&dataset, "tests", "one group", 1_500);
+    points::disarm("lake.split.committed", &dataset);
+    let children = split.expect("split in the store").children;
+    assert_eq!(names(&record, &dataset), std::slice::from_ref(&dataset));
+    let mut client = client_of(&url);
+    let unnamed: i64 = client
+        .query_one(
+            "SELECT count(*) FROM lake_partition WHERE writer_group IS NULL
+               AND (dataset = $1 OR parent = $1)",
+            &[&dataset],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(unnamed, 3, "the dataset and its halves name no group");
+    raised_to_two(&store, &record);
+    drop(store);
+    let zero = PostgresStore::connect(&url, 4)
+        .unwrap()
+        .with_groups(Groups::new(0, 2).unwrap());
+    let held = Held::default();
+    wired(&zero, opener(&record), &held);
+    // As a member starts: the halves named by the record's rows, then the take.
+    zero.pin_owners().unwrap();
+    taken_over(&zero, &record, (0, 2), "lake-0_b2", Some(&held));
+    assert_eq!(names(&record, &dataset), children, "the split is made");
+    for (child, row) in rows(&record, &dataset) {
+        assert_eq!(row.writer_group, 0, "{child}");
+        assert_eq!(range_row(&url, &child).0, 0, "{child}");
     }
 }
 
