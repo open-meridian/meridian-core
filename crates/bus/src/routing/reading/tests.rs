@@ -8,6 +8,8 @@ use super::*;
 use crate::backend::{refusal_status_retrying, Answer, Backend, RefusalStatus, Subscription};
 use crate::routing::Corrected;
 
+mod on_demand;
+
 type Answered = Box<dyn FnOnce() -> Result<ReadOwnerMapReply, BusError> + Send>;
 
 /// The conductor as a script: each request is kept, and answered by the next
@@ -18,6 +20,8 @@ struct Conductor {
     script: Mutex<VecDeque<Answered>>,
     asked: Mutex<Vec<(ReadOwnerMapRequest, tokio::time::Instant)>>,
     last: Mutex<ReadOwnerMapReply>,
+    /// How long each answer takes.
+    takes: Mutex<Duration>,
     /// Requests being answered now, and the most there ever were.
     now: Mutex<(u32, u32)>,
 }
@@ -45,13 +49,11 @@ impl Conductor {
     }
 
     fn answer(&self, request: ReadOwnerMapRequest) -> Result<ReadOwnerMapReply, BusError> {
-        let at = meridian_clock::moment();
         let shapes: &[_] = if request.after_map_position == 0 {
             &SHAPES
         } else {
             &[]
         };
-        self.asked.lock().unwrap().push((request, at));
         let next = self.script.lock().unwrap().pop_front();
         let mut last = self.last.lock().unwrap();
         let reply = match next {
@@ -78,6 +80,9 @@ impl Backend for Over {
     fn request<'a>(&'a self, topic: &'a str, envelope: Envelope, _: Duration) -> Answer<'a> {
         assert_eq!(topic, READ_OWNER_MAP);
         let request = ReadOwnerMapRequest::decode(envelope.payload.as_slice()).unwrap();
+        let asked = (request.clone(), meridian_clock::moment());
+        self.0.asked.lock().unwrap().push(asked);
+        let takes = *self.0.takes.lock().unwrap();
         Box::pin(async move {
             {
                 let mut now = self.0.now.lock().unwrap();
@@ -85,6 +90,9 @@ impl Backend for Over {
                 now.1 = now.1.max(now.0);
             }
             tokio::task::yield_now().await;
+            if !takes.is_zero() {
+                meridian_clock::wait(takes).await;
+            }
             let answered = self.0.answer(request);
             self.0.now.lock().unwrap().0 -= 1;
             answered.map(|reply| Envelope {

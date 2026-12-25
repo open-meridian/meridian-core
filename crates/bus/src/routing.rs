@@ -25,7 +25,7 @@ use crate::bus_tables::REQUESTS;
 
 pub mod range;
 mod reading;
-pub use reading::{OwnerMapReader, ReadPosition, Unread, READ_OWNER_MAP};
+pub use reading::{LookedUp, OwnerMapReader, ReadPosition, Unread, READ_OWNER_MAP};
 
 /// The owner value every member of a component serves: a request about no
 /// owned item (4.2).

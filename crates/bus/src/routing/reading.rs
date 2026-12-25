@@ -27,6 +27,9 @@ use prost::Message;
 use super::{is_owner, range, Owner, OwnerMap, Token};
 use crate::{Bus, BusError};
 
+mod on_demand;
+pub use on_demand::LookedUp;
+
 /// The owner map's read, answered by any member of the conductor.
 pub const READ_OWNER_MAP: &str = "platform.config.query.read-owner-map";
 
@@ -78,6 +81,9 @@ pub enum Unread {
          the one held"
     )]
     Behind { held: u32, answered: u32 },
+    /// The request that asked it had no time left to wait.
+    #[error("the owner map was not read before the deadline of the request that asked it")]
+    GivenUp,
 }
 
 impl Unread {
@@ -201,7 +207,20 @@ pub struct OwnerMapReader {
     scope: AtomicU64,
     wanted: tokio::sync::Notify,
     /// Held for the length of a run, so two never interleave.
-    whole: tokio::sync::Mutex<Option<Whole>>,
+    runs: tokio::sync::Mutex<Runs>,
+    /// How many runs have ended, whatever they read: one that has is told by
+    /// it to those that waited for it.
+    ended: AtomicU64,
+    /// The accounts being looked up.
+    lookups: on_demand::Lookups,
+}
+
+/// The runs that ended.
+#[derive(Default)]
+struct Runs {
+    whole: Option<Whole>,
+    /// Whether the last was answered, and applied.
+    read: bool,
 }
 
 /// The last run from the first entry.
@@ -220,7 +239,9 @@ impl OwnerMapReader {
             needs,
             scope: AtomicU64::new(0),
             wanted: tokio::sync::Notify::new(),
-            whole: tokio::sync::Mutex::new(None),
+            runs: tokio::sync::Mutex::default(),
+            ended: AtomicU64::new(0),
+            lookups: on_demand::Lookups::default(),
         }
     }
 
@@ -269,7 +290,18 @@ impl OwnerMapReader {
 
     /// One run, applied to the map; or why there was none.
     pub async fn read(&self) -> Result<(), Unread> {
-        let mut whole = self.whole.lock().await;
+        let mut runs = self.runs.lock().await;
+        self.read_in(&mut runs).await
+    }
+
+    async fn read_in(&self, runs: &mut Runs) -> Result<(), Unread> {
+        let read = self.run_to_end(&mut runs.whole).await;
+        runs.read = read.is_ok();
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        read
+    }
+
+    async fn run_to_end(&self, whole: &mut Option<Whole>) -> Result<(), Unread> {
         loop {
             let scope = self.scope.load(Ordering::SeqCst);
             let good = whole
@@ -301,7 +333,13 @@ impl OwnerMapReader {
         let mut newest = self.map.read_position().map_or(0, |held| held.generation);
         let mut cursor = String::new();
         loop {
-            let reply = self.ask(run.at, cursor).await?;
+            let request = ReadOwnerMapRequest {
+                after_map_position: run.at.map_or(0, |held| held.sequence),
+                after_generation: run.at.map_or(0, |held| held.generation),
+                cursor,
+                ..Default::default()
+            };
+            let reply = self.ask(request, newest).await?;
             if self.scope.load(Ordering::SeqCst) != scope {
                 return Ok(None);
             }
@@ -309,15 +347,6 @@ impl OwnerMapReader {
                 sequence: reply.map_position,
                 generation: reply.generation,
             };
-            if told.generation == 0 {
-                return Err(Unread::NoGeneration);
-            }
-            if told.generation < newest {
-                return Err(Unread::Behind {
-                    held: newest,
-                    answered: told.generation,
-                });
-            }
             newest = told.generation;
             // Of another generation, or behind the position named: the
             // record went back, and was answered from its first entry.
@@ -344,17 +373,12 @@ impl OwnerMapReader {
         }
     }
 
+    /// The answer to `request`, of no generation below `newest`.
     async fn ask(
         &self,
-        after: Option<ReadPosition>,
-        cursor: String,
+        request: ReadOwnerMapRequest,
+        newest: u32,
     ) -> Result<ReadOwnerMapReply, Unread> {
-        let request = ReadOwnerMapRequest {
-            after_map_position: after.map_or(0, |held| held.sequence),
-            after_generation: after.map_or(0, |held| held.generation),
-            cursor,
-            ..Default::default()
-        };
         let (_, reply) = self
             .bus
             .call(
@@ -366,7 +390,15 @@ impl OwnerMapReader {
             )
             .await
             .map_err(Unread::NotAnswered)?;
-        ReadOwnerMapReply::decode(reply.as_slice()).map_err(Unread::Malformed)
+        let reply = ReadOwnerMapReply::decode(reply.as_slice()).map_err(Unread::Malformed)?;
+        match reply.generation {
+            0 => Err(Unread::NoGeneration),
+            answered if answered < newest => Err(Unread::Behind {
+                held: newest,
+                answered,
+            }),
+            _ => Ok(reply),
+        }
     }
 }
 
