@@ -778,16 +778,17 @@ test: tests-image
 # from the tests image, a leg each; the fast gate's rust stage, where a
 # change reaches meridian-sim, every one from its own build (SIM_FROM=fast:
 # Dockerfile.rust's sim-tests). Each search's states, depth and time are in
-# the log.
+# the log, and printed from it where all pass.
 #
 # `make test-sim-ownership` runs every search; SIM_LEG=1 or SIM_LEG=2, that
 # leg's alone. Each search is in exactly one leg (ci-tier-check fails on one
 # in neither or in both), and a leg that ran another number of tests than it
 # names fails. One after another they took up to 26.1 minutes of the CI job's
 # 28, and more than 28 once (run 51527790962). The legs are balanced by each
-# search's time in the build VM on 2026-12-23, CI's log giving only their
-# sum: 567 s and 566 s of 1133 (and 407 and 423 of 2026-12-19's 830). A
-# search added joins the shorter leg.
+# search's time in the quiet build VM on 2026-12-25: 456 s and 470 s of 926.
+# A search added joins the shorter leg; one over a minute there is split
+# (crates/sim/src/ownership/tests/parts.rs), its parts in one leg: a slow
+# runner has taken 2.3 times as long.
 SIM_LEG_1 := \
 	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red_item_0 \
 	ownership::tests::a_lost_moving_commit_served_without_reconcile_is_red_item_1 \
@@ -828,6 +829,7 @@ test-sim-ownership: $(if $(filter fast,$(SIM_FROM)),sim-tests-image,tests-image)
 	    $(if $(filter fast,$(SIM_FROM)),$(SIM_TESTS_IMAGE),$(TESTS_IMAGE)) \
 	    run-tests -p meridian-sim --lib -- --ignored ownership:: $(if $(SIM_LEG),--exact $(SIM_LEG_SEARCHES)) >$(SIM_LOG) 2>&1; then \
 		echo "test-sim-ownership OK: the ownership model's heavy searches$(SIM_LEG:%=, leg %,) pass, each alone, in $$(( $$(date +%s) - began ))s"; \
+		grep -E -e ' PASS \[' -e '^ *ownership .* states \(' $(SIM_LOG) | cut -c1-200; \
 	else \
 		echo "test-sim-ownership FAILED after $$(( $$(date +%s) - began ))s; what failed, and the whole of it in $(SIM_LOG):" >&2; \
 		grep -E -A12 -e ' (FAIL|TIMEOUT) \[' -e 'panicked at' -e 'run-tests:' -e 'error:' $(SIM_LOG) \
