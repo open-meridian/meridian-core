@@ -75,10 +75,6 @@ const SERVED_WITHIN: Duration = Duration::from_secs(10);
 /// items the record names there are affected; items in other databases are
 /// served). Before, every act read every database's heads for the control
 /// partition's, database 0's, and waited for the silent one.
-///
-/// A read naming the account is not held to it here: it asks the heads of
-/// its partition's owner's home and of every other database first
-/// (`Spread::follow_owner`, an interim), and waits for the silent one.
 #[test]
 fn an_item_in_the_first_database_is_served_while_its_owners_home_is_silent() {
     // A runtime of the test's own, left without waiting: its members hold

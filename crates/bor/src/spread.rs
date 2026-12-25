@@ -309,89 +309,75 @@ impl Spread {
             .retain(|(held, _)| held != partition);
     }
 
-    /// The database a read naming an account of `partition` is sent to, by
-    /// the heads it has just read, where this member's view of the
-    /// partition's owner was read before a move (step 3d; sections 5 and
-    /// 6.4; merge-queue run 45104369464, Elle). A member reads the writer
-    /// groups at its start, every few seconds and on each write handed back
-    /// to it, and a reader is handed none: until its next look, a read
-    /// naming an account went by the view to the partition's source, which
-    /// holds what it closed with until it lets its accounts go, while the
-    /// read's `read_after` had passed on the target's head.
+    /// `account_id`'s entries, each partition's read in the database the
+    /// ownership record places it in now, never where this member's view
+    /// does: an account's move decides from them, and a partition moved
+    /// since the view was read holds an open the view's database never saw.
+    /// Refused UNAVAILABLE where the record or one of those databases does
+    /// not answer, or that database does not hold the partition as far as
+    /// the record says it went there: never taken for no entry.
     ///
-    /// - **One head asked** where the partition's owner's home, by the
-    ///   view, writes it: there. On that database's pool's own wait, as
-    ///   the read itself is (the review of 2026-11-23 of this routing,
-    ///   finding 2).
-    /// - **Every other's** only where that head is a move's pointer, or the
-    ///   database has not begun the partition: the written head furthest
-    ///   on, where it is at or past every pointer read with it. A head
-    ///   left written behind a move's pointers -- a move home whose
-    ///   source's commit failed leaves one for good -- is never the
-    ///   partition's (the same review, finding 1).
-    /// - **No written head at or past every pointer**: the database of the
-    ///   pointer furthest on, which holds what the partition closed with
-    ///   there until its accounts are let go; the owner's home where its
-    ///   own pointer is as far on, or none is. Two moves between two of a
-    ///   member's looks, the second not yet opened, leave the owner's home
-    ///   by the view with the first's pointer, behind what the first's
-    ///   target wrote (the second review of 2026-11-23, N3).
-    /// - **Never by [`Self::of`]**, which asks every database where the
-    ///   partition stands, each on its pool's 30 s, until it is found at
-    ///   its owner's home: a member's first read of a partition waited
-    ///   that long on a database out of reach (the same review, finding 3).
-    /// - **Refused UNAVAILABLE** where a database that may write it cannot
-    ///   be asked within [`crate::postgres::PostgresStore::head_at`]'s
-    ///   bound: never answered from a copy a move let go, nor held for a
-    ///   pool's 30 s by another database's outage (the review of
-    ///   2026-11-23, finding 4).
-    /// - **This read's alone**: the view is never written here (the same
-    ///   review, finding 3). A reader's replicas share it with its own
-    ///   stores, and one behind a move would write the owner before it.
-    ///
-    /// INTERIM(v32): a stop-gap for a view of the owners read on a timer, with one caller left, an account's `journal`, which reads every database the member's partitions are in: while any is silent no account's journal is read and the sweep opens no close owed its open, until PR 1c reads it where the record names it
-    fn follow_owner(&self, partition: &str) -> Result<u32> {
-        if self.stores.len() == 1 || partition == crate::store::CONTROL_PARTITION {
-            return Ok(self.of(partition));
-        }
-        let sent =
-            meridian_changes::databases::of_group(self.groups.owner(partition), self.count());
-        let head = |d: u32| {
-            self.database(d)
-                .head_at(partition, d == sent)
-                .map_err(|failed| {
-                    StoreError::Unavailable(format!(
-                        "partition {partition}'s head in database {d}, which may write it, could not be read ({failed}): ask again"
+    /// INTERIM(v32): an account's journal reads every database the book's partitions are in: while any is silent no account's journal is read and the sweep opens no close owed its open, until PR 1c reads only the partitions the account was in
+    fn journal_where_recorded(
+        &self,
+        account_id: &str,
+        rows: &std::collections::BTreeMap<String, meridian_changes::assignment::Assigned>,
+    ) -> Result<Vec<crate::journal::Entry>> {
+        let unread = |what: String| {
+            StoreError::Unavailable(format!(
+                "account {account_id}'s entries cannot be read: {what}: ask again"
+            ))
+        };
+        let mut placed = vec![Vec::new(); self.stores.len()];
+        for partition in (0..self.partition_count()).map(crate::store::partition_named) {
+            let row = rows.get(&partition).ok_or_else(|| {
+                unread(format!(
+                    "the ownership record holds no row of partition {partition}"
+                ))
+            })?;
+            let d = row.database.unwrap_or_else(|| {
+                meridian_changes::databases::of_group(row.writer_group, self.count())
+            });
+            placed
+                .get_mut(d as usize)
+                .ok_or_else(|| {
+                    unread(format!(
+                        "the ownership record names database {d} for partition {partition}, which \
+                         this member does not run"
                     ))
-                })
-        };
-        // The furthest pointer read, and its database: where a move let
-        // the partition go. The owner's home's first, so its own on a tie.
-        let mut pointed = match head(sent)? {
-            Some((at, true)) if at > 0 => return Ok(sent),
-            Some((at, false)) => (at, sent),
-            _ => (0, sent),
-        };
-        let mut furthest: Option<(u64, u32)> = None;
-        for d in (0..self.count()).filter(|d| *d != sent) {
-            match head(d)? {
-                Some((at, true)) => {
-                    if at > 0 && furthest.is_none_or(|(held, _)| at > held) {
-                        furthest = Some((at, d));
-                    }
-                }
-                Some((at, false)) => {
-                    if at > pointed.0 {
-                        pointed = (at, d);
-                    }
-                }
-                None => {}
-            }
+                })?
+                .push(partition);
         }
-        Ok(match furthest {
-            Some((at, d)) if at >= pointed.0 => d,
-            _ => pointed.1,
-        })
+        let mut entries = Vec::new();
+        for (d, partitions) in placed.iter().enumerate() {
+            if partitions.is_empty() {
+                continue;
+            }
+            // Its heads first, in bounded time: an entry committed since is
+            // read with the rest.
+            let heads = self.stores[d]
+                .heads_in_time(partitions)
+                .map_err(|failed| unread(format!("database {d}: {failed}")))?;
+            for partition in partitions {
+                let row = &rows[partition];
+                // As far as its last move's close, opened there yet or not;
+                // one that never moved, raised as the record's row says.
+                let whole = heads.get(partition).is_some_and(|(sequence, epoch)| {
+                    match row.closed_sequence {
+                        Some(closed) => *sequence >= closed,
+                        None => *epoch >= row.token.epoch,
+                    }
+                });
+                if !whole {
+                    return Err(unread(format!(
+                        "database {d} does not hold partition {partition} as the ownership \
+                         record places it there"
+                    )));
+                }
+            }
+            entries.extend(self.stores[d].journal_written_in(account_id, partitions)?);
+        }
+        Ok(crate::journal::in_order(entries))
     }
 
     /// The partition `account_id` is placed in, else its first; refused
@@ -840,18 +826,12 @@ impl Store for Spread {
         if self.stores.len() == 1 || account_id == CONTROL_ACCOUNT {
             return self.home().journal(account_id);
         }
-        // Its partition moved since this member last read the writer
-        // groups: by its heads, not the view, for this read alone.
-        let partition = self.placed_or_first(account_id)?;
-        let routed = self.follow_owner(&partition)? as usize;
-        let mut written = self.written(&shares::Found::new());
-        for (d, partitions) in written.iter_mut().enumerate() {
-            partitions.retain(|held| *held != partition);
-            if d == routed {
-                partitions.push(partition.clone());
-            }
+        if let Some(rows) = self.own().partitions_in_record()? {
+            return self.journal_where_recorded(account_id, &rows);
         }
+        // No record wired: where this member's map places each.
         let mut entries = Vec::new();
+        let written = self.written(&shares::Found::new());
         for (store, partitions) in self.stores.iter().zip(&written) {
             entries.extend(store.journal_written_in(account_id, partitions)?);
         }

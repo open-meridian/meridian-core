@@ -20,6 +20,7 @@ use meridian_changes::seat::{silent, silent_where_cancelled};
 use super::*;
 use crate::partition_moves::OpenRecord;
 
+mod entries;
 mod reach;
 
 /// The space of the locks on a partition's copied accounts

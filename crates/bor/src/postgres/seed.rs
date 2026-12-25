@@ -93,8 +93,7 @@ impl PostgresStore {
     /// Every database of the book holds a head row of every partition
     /// (`make_partitions`): a head no one has written (sequence 0) is this
     /// database's only where it is the home of the group the row names,
-    /// and is otherwise left out, as the book's own reads leave it
-    /// (`spread::follow_owner`); where it is kept it says so, and a written
+    /// and is otherwise left out; where it is kept it says so, and a written
     /// head of the item in another database outranks it (v31's furthest
     /// head, `read_owner`). `control` is database 0's alone, group 0's.
     pub fn seed_heads(&self, count: u32, database: u32, databases: u32) -> Result<Vec<Head>> {

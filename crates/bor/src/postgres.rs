@@ -5490,9 +5490,8 @@ impl PostgresStore {
     /// ([`Self::asked_or`]): one whose sessions are open and never answer
     /// refuses the read, as one that takes no session does.
     ///
-    /// Asked by [`crate::spread::Spread`]'s `follow_owner`, an interim whose
-    /// register line says what ends it, and before a read naming an account
-    /// is made again in another database.
+    /// Asked before a read naming an account is made again in another
+    /// database.
     pub fn head_at(&self, partition: &str, sent: bool) -> Result<Option<(u64, bool)>> {
         self.head_asks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
