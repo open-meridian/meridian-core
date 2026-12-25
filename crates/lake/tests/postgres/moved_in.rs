@@ -959,3 +959,45 @@ fn a_move_between_databases_to_the_group_the_record_names_already_is_refused_abo
         )
         .expect("group 0 writes on in database 0");
 }
+
+/// The same with no row of the range in database 1, and the source's own
+/// row above the record's token (raised here by hand; row 23 of rows PR
+/// 1b's list): the move is refused by name before the source lets go. Before,
+/// only the target's row was read, and there was none: the source was let
+/// go and the range opened in database 1 under the record's token, below the
+/// one its rows were written at.
+#[test]
+fn a_move_between_databases_to_the_group_the_record_names_already_is_refused_from_above_its_token()
+{
+    let a = across("lake-named-from", false);
+    let partition = a.dataset.clone();
+    let record = record_of("lake_named_from_record", &partition, 2, (1, 1));
+    let mover = a.mover().through_record(opener(&record), mover_of(&record));
+    let named = now(&record, &partition);
+    let held = Token {
+        generation: named.token.generation,
+        epoch: named.token.epoch + 5,
+    };
+    postgres::Client::connect(&a.urls[0], postgres::NoTls)
+        .unwrap()
+        .execute(
+            "UPDATE lake_partition SET generation = $2, epoch = $3 WHERE dataset = $1",
+            &[&partition, &(held.generation as i32), &(held.epoch as i64)],
+        )
+        .unwrap();
+    let source = range_row(&a.urls[0], &partition);
+    let ended = mover.run(&partition, 1, &Asked::default());
+    assert_eq!(
+        (range_row(&a.urls[0], &partition), now(&record, &partition)),
+        (source, named.clone()),
+        "nothing is let go, and the record is as it was: {ended:?}"
+    );
+    assert!(
+        refused_by_name(&ended, &partition, (1, 0), (named.token, held)),
+        "refused by name, never as fenced: {ended:?}"
+    );
+    assert!(
+        a.zeros[1].range_tip(&partition).unwrap().is_none(),
+        "no row is made in database 1"
+    );
+}

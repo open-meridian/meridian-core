@@ -605,9 +605,11 @@ impl PostgresStore {
         // refused by the open, as fenced, its source let go.
         if let Some(token) = switching.and_then(|switch| switch.named) {
             let d = to.database_number();
-            match same {
-                true => named::guard(&mut tx, partition, d, target, token)?,
-                false => named::guard(&mut *to.conn()?, partition, d, target, token)?,
+            // The source's own row first, under its lock, in either case: a
+            // target with no row would be opened below what the source wrote.
+            named::guard(&mut tx, partition, self.database, target, token)?;
+            if !same {
+                named::guard(&mut *to.conn()?, partition, d, target, token)?;
             }
         }
         let source = range_tip_of(&mut tx, partition)?.unwrap_or_default();
