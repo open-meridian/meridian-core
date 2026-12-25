@@ -244,17 +244,20 @@ fn a_read_is_addressed_by_its_entrys_read_segment_and_without_one_by_its_owner()
     map.seed(&[named("control", "g1", 6, "readers-7")], 7);
     map.correct("lake", "control", false, "g2", Token::new(1, 7), 9);
     assert_eq!(to(&read), "g2");
-    // Over every owner, a group's is the one any entry of it names.
-    let mut group: Vec<OwnerMapEntry> = (0..20)
-        .map(|at| named(&format!("a-{at}"), "g1", 1, ""))
-        .collect();
-    group[7].read_segment = "readers-7".into();
-    map.seed(&group, 7);
-    let sent: Vec<String> = every_owner(&map, &every)
-        .into_iter()
-        .map(|address| address.owner)
-        .collect();
-    assert_eq!(sent, ["readers-7", "g2"]);
+    // Over every owner, a group's is the one any entry of it names, whichever
+    // the map holds first: two entries, each in turn the one that names it.
+    // The map may be laid out anew by the first rounds, never by the last.
+    for epoch in 1..=6 {
+        let mut said = ["", "readers-7"];
+        said.rotate_left(epoch as usize % 2);
+        let group = [("a-0", said[0]), ("a-1", said[1])];
+        map.seed(&group.map(|(item, read)| named(item, "g1", epoch, read)), 7);
+        let sent: Vec<String> = every_owner(&map, &every)
+            .into_iter()
+            .map(|address| address.owner)
+            .collect();
+        assert_eq!(sent, ["readers-7", "g2"], "round {epoch}, {said:?}");
+    }
 }
 
 #[test]
