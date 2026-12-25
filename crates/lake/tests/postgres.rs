@@ -16909,3 +16909,6 @@ mod split;
 
 #[path = "postgres/silent.rs"]
 mod silent;
+
+#[path = "postgres/sums.rs"]
+mod sums;

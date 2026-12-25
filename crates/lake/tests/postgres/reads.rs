@@ -20,7 +20,7 @@ use meridian_lake::store::StoreError;
 /// [`across`]'s dataset, the record holding it at group 0 in database 0,
 /// moved through the record to group 1 in database 1: the lake, the
 /// record, its mover and the mover's seat.
-fn moved_away(tag: &str) -> (Across, Scratch, Arc<Mover>, Arc<Seated>) {
+pub(super) fn moved_away(tag: &str) -> (Across, Scratch, Arc<Mover>, Arc<Seated>) {
     let a = across(tag, false);
     let record = record_of(&format!("{tag}_record"), &a.dataset, 2, (0, 0));
     let seated = mover_of(&record);
@@ -37,7 +37,7 @@ fn moved_away(tag: &str) -> (Across, Scratch, Arc<Mover>, Arc<Seated>) {
 
 /// A reader of group 0 over both databases, its own view, the record
 /// `open` reads wired into its stores.
-fn reader(a: &Across, open: Arc<OpenRecord>, seated: &Arc<Seated>) -> Spread {
+pub(super) fn reader(a: &Across, open: Arc<OpenRecord>, seated: &Arc<Seated>) -> Spread {
     let groups = Groups::new(0, 2).unwrap();
     let stores = stores_of(&a.urls, groups, 4);
     for store in &stores {
@@ -227,7 +227,7 @@ fn with_the_record_wired_a_read_asks_no_database_the_record_does_not_name() {
 /// Group 1's seat taken in the record by `holder` -- a failover -- and the
 /// lake's heads in database 1 raised to its items' tokens by group 1's
 /// store there, as its writer's take does (M2 4.1 steps 1 and 2).
-fn failed_over(record: &Scratch, store: &PostgresStore, holder: &str) {
+pub(super) fn failed_over(record: &Scratch, store: &PostgresStore, holder: &str) {
     let seat = meridian_changes::seat::Seat {
         store: "lake".into(),
         writer_group: 1,

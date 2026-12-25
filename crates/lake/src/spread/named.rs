@@ -120,7 +120,7 @@ impl Answered {
     /// Why a read is refused, asked again or not, where a range of it whose
     /// writer group is past the count is above the token the record routed
     /// it by: the group the count places it in raised it.
-    // INTERIM(v32): past a lowered count of writer groups, in a lake of several databases, a range that the group the count places it in has raised is refused to every read while its head is above the token of the record's row for it, until the count is raised again or the record's seed at the lowered count, an upgrade's migrate, brings the row to the head, and from that group's next raise again; ended by rows part 6, a lowering refused while a going group holds an item (M2 4.3 step 8)
+    // INTERIM(v32): past a lowered count of writer groups, in a lake of several databases, a range that the group the count places it in has raised is refused to every read, and every sum over the lake's datasets with it, while its head is above the token of the record's row for it, until the count is raised again or the record's seed at the lowered count, an upgrade's migrate, brings the row to the head, and from that group's next raise again; ended by rows part 6, a lowering refused while a going group holds an item (M2 4.3 step 8)
     pub(super) fn raised_past(&self, routed: &Routed) -> Option<StoreError> {
         let rows = self.0.borrow();
         routed.past_the_count.iter().find_map(|(item, way_back)| {
@@ -242,9 +242,11 @@ impl Spread {
     /// Each database's counts, a dataset's summed across them (step 3d):
     /// each database counts what is read there, so nothing twice. Where the
     /// ownership record is wired, each item is counted in the database it
-    /// names or the sum is refused, made once more first with the map
-    /// followed ([`Answered::where_named`]); and one whose row that database
-    /// lost is refused by name, never left out ([`Answered::none_lost`]).
+    /// names, open there under the token the map holds it at, or the sum is
+    /// refused by name, made once more first with the map followed: held to
+    /// what a read is ([`Answered::stands`]; M2 section 5 rule 4; DL
+    /// 2026-12-25 02:12, 1). A range that moves between two databases'
+    /// answers is in neither's count, and its let-go row says so.
     pub(super) fn summed<V: Default>(
         &self,
         each: impl Fn(&PostgresStore) -> Result<BTreeMap<String, V>>,
@@ -255,6 +257,11 @@ impl Spread {
             for d in 0..self.count() {
                 for (dataset, counted) in self.asked(d, answered, &each)? {
                     add(out.entry(dataset).or_default(), counted);
+                }
+                // A test moves a range here, between two databases' answers.
+                if cfg!(debug_assertions) {
+                    meridian_changes::moves::points::reached("lake.sum.database", &d.to_string())
+                        .map_err(StoreError::Unavailable)?;
                 }
             }
             Ok(out)
@@ -268,47 +275,26 @@ impl Spread {
             let routed = self.every_item(&*open, fresh)?;
             let answered = Answered::default();
             let out = sum(&answered)?;
-            // A lost row first: its move's source, let go or not, answers
-            // for it in the other databases, which says less.
-            match answered
-                .none_lost(&routed)
-                .and_then(|()| answered.where_named(&routed.items))
-            {
+            match answered.stands(&routed) {
                 Ok(()) => return Ok(out),
                 Err(_) if !fresh => fresh = true,
-                Err(crossed) => return Err(crossed),
+                Err(crossed) => return Err(answered.raised_past(&routed).unwrap_or(crossed)),
             }
         }
     }
 
-    /// Every item the record places in a database, at it and its token: by
-    /// the map held, followed first where `fresh` or never read. One in a
-    /// database this member does not reach is refused by name, as a read of
-    /// it is.
+    /// Every item the record holds, at its database and its token: by the
+    /// map held, followed first where `fresh` or never read. One in a
+    /// database this member does not reach, or in none, refuses the sum by
+    /// name, as it does a read of it ([`Self::route`]).
     fn every_item(&self, open: &crate::partition_moves::OpenRecord, fresh: bool) -> Result<Routed> {
         let mut owners = self.owners.lock().expect("owners poisoned");
         if fresh || owners.follower.is_none() {
             Self::followed(&mut owners, open)?;
         }
-        let mut routed = Routed {
-            followed: BTreeMap::new(),
-            items: BTreeMap::new(),
-            begun: Default::default(),
-            past_the_count: BTreeMap::new(),
-        };
+        let mut routed = Routed::default();
         for (item, held) in &owners.by_item {
-            let Some(database) = held.database else {
-                continue;
-            };
-            if database >= self.count() {
-                return Err(StoreError::Unavailable(
-                    meridian_changes::reach::out_of_reach(LAKE, item, database),
-                ));
-            }
-            if rows_were_there(item, held) {
-                routed.begun.insert(item.clone());
-            }
-            routed.items.insert(item.clone(), (database, held.token));
+            self.route(&mut routed, item.clone(), held)?;
         }
         Ok(routed)
     }

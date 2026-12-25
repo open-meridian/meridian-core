@@ -104,6 +104,7 @@ const LAKE: &str = "lake";
 /// Where one read goes by the ownership record's map ([`Spread::by_record`]):
 /// each dataset's databases, and each item routed, at the database the
 /// record names for it and the token it holds it under.
+#[derive(Default)]
 struct Routed {
     followed: BTreeMap<String, std::collections::BTreeSet<u32>>,
     items: BTreeMap<String, (u32, meridian_changes::token::Token)>,
@@ -243,6 +244,20 @@ impl Answered {
 }
 
 impl Answered {
+    /// Whether what the databases answered stands, for a read or a sum
+    /// routed by the ownership record's map: each item answered by the
+    /// database the record names, open there under the token it was routed
+    /// by, and each range once ([`Self::none_lost`], [`Self::where_named`],
+    /// [`Self::whole`], [`Self::under`]). A lost row first: its move's
+    /// source, let go or not, answers for it in the other databases, which
+    /// says less.
+    fn stands(&self, routed: &Routed) -> Result<()> {
+        self.none_lost(routed)?;
+        self.where_named(&routed.items)?;
+        self.whole()?;
+        self.under(routed)
+    }
+
     /// Whether each item a read went to by the ownership record's map was
     /// open, in its read's own snapshot, in the database the record names
     /// for it, under the token the map routed it by (M2 section 5 rules 3
@@ -253,7 +268,6 @@ impl Answered {
     /// with no row there was never written, unless its row was lost
     /// ([`Self::none_lost`]).
     fn under(&self, routed: &Routed) -> Result<()> {
-        self.none_lost(routed)?;
         let rows = self.0.borrow();
         for (item, (database, held)) in &routed.items {
             let Some(row) = rows
@@ -905,11 +919,7 @@ impl Spread {
             }
             let answered = Answered::default();
             let answer = read(&routed.followed, &answered)?;
-            match answered
-                .where_named(&routed.items)
-                .and_then(|()| answered.whole())
-                .and_then(|()| answered.under(&routed))
-            {
+            match answered.stands(&routed) {
                 Ok(()) => return Ok(answer),
                 Err(_) if again && !fresh => fresh = true,
                 Err(crossed) => {
@@ -936,37 +946,11 @@ impl Spread {
         datasets: &[String],
         fresh: bool,
     ) -> Result<Routed> {
-        let mut routed = Routed {
-            followed: BTreeMap::new(),
-            items: BTreeMap::new(),
-            begun: Default::default(),
-            past_the_count: BTreeMap::new(),
-        };
+        let mut routed = Routed::default();
         for (dataset, items) in self.owner_map(open, datasets, fresh)? {
             let mut databases = std::collections::BTreeSet::new();
             for (item, assigned) in items {
-                let database = match assigned.database {
-                    Some(database) if database < self.count() => database,
-                    Some(past) => {
-                        return Err(StoreError::Unavailable(
-                            meridian_changes::reach::out_of_reach(LAKE, &item, past),
-                        ))
-                    }
-                    None => {
-                        return Err(StoreError::Unavailable(format!(
-                            "range {item} is in no database the ownership record names: ask again"
-                        )))
-                    }
-                };
-                databases.insert(database);
-                let group = Some(assigned.writer_group);
-                if let Some(words) = self.past_the_count(&item, (group, database)) {
-                    routed.past_the_count.insert(item.clone(), words);
-                }
-                if named::rows_were_there(&item, &assigned) {
-                    routed.begun.insert(item.clone());
-                }
-                routed.items.insert(item, (database, assigned.token));
+                databases.insert(self.route(&mut routed, item, &assigned)?);
             }
             if databases.is_empty() {
                 let home = meridian_changes::databases::of_group(
@@ -978,6 +962,40 @@ impl Spread {
             routed.followed.insert(dataset, databases);
         }
         Ok(routed)
+    }
+
+    /// `item` routed where `assigned`, the record's row for it, places it:
+    /// that database. One in a database this member does not run, or in
+    /// none, is refused by name, by a read of it (M2 T22) and by a sum,
+    /// which would lack its rows without saying so (DL 2026-12-25 02:12, 5).
+    fn route(
+        &self,
+        routed: &mut Routed,
+        item: String,
+        assigned: &meridian_changes::assignment::Assigned,
+    ) -> Result<u32> {
+        let database = match assigned.database {
+            Some(database) if database < self.count() => database,
+            Some(past) => {
+                return Err(StoreError::Unavailable(
+                    meridian_changes::reach::out_of_reach(LAKE, &item, past),
+                ))
+            }
+            None => {
+                return Err(StoreError::Unavailable(format!(
+                    "range {item} is in no database the ownership record names: ask again"
+                )))
+            }
+        };
+        let group = Some(assigned.writer_group);
+        if let Some(words) = self.past_the_count(&item, (group, database)) {
+            routed.past_the_count.insert(item.clone(), words);
+        }
+        if named::rows_were_there(&item, assigned) {
+            routed.begun.insert(item.clone());
+        }
+        routed.items.insert(item, (database, assigned.token));
+        Ok(database)
     }
 
     /// `owners` followed to the record's last change, listed where it was
