@@ -304,10 +304,11 @@ fn a_split_whose_writer_stopped_before_the_record_is_made_by_the_next_take() {
 /// lost: the split is owed still, and the record isn't asked under the
 /// look, which every writer waits for. Its rows are read whole meanwhile,
 /// and the next write of this process makes it in the record (DL 2026-12-24
-/// 22:37, 4). The same by a raise held, and by a connection's own look.
+/// 22:37, 4). The same by a raise held, and by a connection's own look; and
+/// by either whose session is lost as its raise is made, asked again.
 #[test]
 fn a_split_owed_past_a_raise_made_by_a_look_is_made_by_the_next_write() {
-    for by_connection in [false, true] {
+    for (by_connection, lost) in [(false, false), (true, false), (false, true), (true, true)] {
         let lake = lake("looked");
         lake.write("held");
         lake.split_and_stopped();
@@ -338,11 +339,34 @@ fn a_split_owed_past_a_raise_made_by_a_look_is_made_by_the_next_write() {
             items: taken.items,
             ..meridian_changes::TookOver::unnamed("a look's")
         };
+        if lost {
+            let url = lake.url.to_string();
+            points::arm(
+                "lake.hold.look",
+                &lake.dataset,
+                Arc::new(move |of: &str| {
+                    points::disarm("lake.hold.look", of);
+                    crate::moves::raises::owed::sessions_ended(&url);
+                    Ok(())
+                }),
+            );
+        }
         if by_connection {
             next.hold_taken(&by);
+            if lost {
+                next.follow_timeline().expect_err("its session lost");
+            }
             let looked = next.follow_timeline().expect("looked");
-            assert!(matches!(looked, Timeline::First), "{looked:?}");
+            let found = if lost {
+                Timeline::Same
+            } else {
+                Timeline::First
+            };
+            assert_eq!(looked, found);
         } else {
+            if lost {
+                next.raise_held(&by).expect_err("its session lost");
+            }
             assert!(next.raise_held(&by).expect("raised"));
         }
         assert_eq!(

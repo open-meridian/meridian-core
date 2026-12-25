@@ -1492,4 +1492,4 @@ pub(super) mod closes;
 pub(super) mod raised;
 
 #[path = "moves/raises.rs"]
-mod raises;
+pub(crate) mod raises;

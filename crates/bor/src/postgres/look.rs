@@ -130,6 +130,7 @@ impl PostgresStore {
         };
         let by = match decided {
             Look::Same | Look::InRecovery => {
+                self.make_holds(conn)?;
                 if decided == Look::Same {
                     self.fence.still_good();
                 }
@@ -173,6 +174,7 @@ impl PostgresStore {
                         // finds the later take brings the look forward.
                         Err(why) if found == Look::Same => {
                             tracing::warn!(%why, "the seat is not taken again: served as raised here");
+                            self.make_holds(conn)?;
                             self.fence.still_good();
                             self.watch.settled(&now);
                             return Ok(Timeline::Same);
@@ -249,11 +251,16 @@ impl PostgresStore {
                 Looked::NotMine(epoch) => Ok(Timeline::NotMine(epoch)),
                 Looked::Raised(token, identity) => {
                     // Its own raise is its pair, both parts as the raise
-                    // answered them, before the raise can be read (R9).
+                    // answered them, before the raise can be read (R9). From
+                    // before it, every connection taken waits for this look,
+                    // which settles only once the holds are made; one taken
+                    // already writes nothing short, by its own compare (the
+                    // batch's, of a head below its writer's token).
+                    self.watch.unsettled();
                     self.fence
                         .adopt_committing_on(token, identity.clone(), || commit.commit())
                         .map_err(unavailable)?;
-                    self.watch.settled(&identity);
+                    self.fence.owe_holds(token, unanswered.with(&by));
                     if !moved {
                         tracing::info!(
                             epoch = token.epoch,
@@ -273,9 +280,34 @@ impl PostgresStore {
             },
         )?;
         if matches!(looked, Timeline::First | Timeline::Moved(_)) {
-            self.hold_short(conn, &unanswered.with(&by))?;
+            self.make_holds(conn)?;
+            self.settled_as_raised();
         }
         Ok(looked)
+    }
+
+    /// What the raise made here passed by, held (M2 4.2 step 5): each
+    /// partition short of its last move's close. Kept where its session is
+    /// lost, and made before any look settles.
+    fn make_holds(&self, conn: &mut Connection) -> Result<()> {
+        let Some(by) = self.fence.holds_owed() else {
+            return Ok(());
+        };
+        let made = self.hold_short(conn, &by);
+        match &made {
+            Ok(()) => self.fence.holds_made(),
+            Err(_) => self.watch.unsettled(),
+        }
+        made
+    }
+
+    /// The watch settled on the identity this writer's raise here was made
+    /// good on, its holds made. Where a later take is held here since,
+    /// nothing is: the next connection looks.
+    fn settled_as_raised(&self) {
+        if let (_, Some(good_on)) = self.fence.pair() {
+            self.watch.settled(&good_on);
+        }
     }
 
     /// Raise `by`, a take not raised here yet, or the one held here since,
@@ -330,9 +362,13 @@ impl PostgresStore {
             Ok(raised)
         })?;
         // With the identity it was made good on, and a token per item, as
-        // the record answered them (M2 2.3, 4.6).
+        // the record answered them (M2 2.3, 4.6). As after a look's raise,
+        // nothing is settled before its holds are made.
+        self.watch.unsettled();
         self.fence.adopt_raised(by, token, identity);
-        self.hold_short(conn, &unanswered.with(by))?;
+        self.fence.owe_holds(token, unanswered.with(by));
+        self.make_holds(conn)?;
+        self.settled_as_raised();
         Ok(token.epoch)
     }
 

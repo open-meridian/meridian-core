@@ -11,6 +11,8 @@ use meridian_changes::timeline::Timeline;
 
 #[path = "raises/children.rs"]
 mod children;
+#[path = "raises/owed.rs"]
+pub(crate) mod owed;
 #[path = "raises/own.rs"]
 mod own;
 #[path = "raises/repairs.rs"]
