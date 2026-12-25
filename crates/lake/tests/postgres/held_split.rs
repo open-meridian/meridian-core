@@ -196,6 +196,15 @@ impl Halves {
     /// Each half written, by the group that owns it, with a new key and with
     /// a key of before the split restated: what each write answered.
     fn written(&mut self, members: &[Member]) -> Vec<Result<Recorded, StoreError>> {
+        self.written_or(members, &|_| false)
+    }
+
+    /// [`Self::written`], a write refused as `again` says sent again once.
+    fn written_or(
+        &mut self,
+        members: &[Member],
+        again: &dyn Fn(&StoreError) -> bool,
+    ) -> Vec<Result<Recorded, StoreError>> {
         for member in members {
             member.lake.read_owners_again().unwrap();
         }
@@ -211,9 +220,11 @@ impl Halves {
                 trade(&self.dataset, &key, subject, 20),
                 super::moved_reads::priced_at(&self.dataset, old, subject, self.at as u64, from),
             ];
-            let done = members[to as usize]
-                .lake
-                .record(&self.dataset, rows, self.at);
+            let to = &members[to as usize].lake;
+            let mut done = to.record(&self.dataset, rows.clone(), self.at);
+            if done.as_ref().is_err_and(again) {
+                done = to.record(&self.dataset, rows, self.at);
+            }
             if done.is_ok() {
                 self.keys[half].push(key);
                 self.keys[half].sort();
@@ -415,9 +426,10 @@ fn a_raised_database_count_leaves_a_split_dataset_which_moves_by_hand_to_split_a
 }
 
 /// Groups lowered 3 to 2 before the going group's halves are moved: their
-/// writes are refused where their owner by the count holds an item of its
-/// own (`holds`), and their reads where it holds none, each naming why and
-/// the way back; the count raised to 3 again, both are written and read
+/// writes are taken by the group the count places them in (Addition 3; DL
+/// 2026-12-24 22:37, 3), which `holds` an item of its own or none; their
+/// reads are refused where it holds none, and a move of either whatever it
+/// holds, naming why and the way back; the count raised to 3 again, both are written and read
 /// rightly, and moved and lowered as the words say.
 fn lowered(tag: &str, holds: bool) {
     clocked();
@@ -455,17 +467,26 @@ fn lowered(tag: &str, holds: bool) {
                 says(&asked(&mover, range, target).unwrap_err().words, &way_back);
             }
         }
-        for done in split.written(&members) {
-            match done {
-                Err(refused) if holds => says(&refused.to_string(), &way_back),
-                done => assert!(!holds && done.is_ok(), "{done:?}"),
-            }
+        // The placed group's writer holds no pair for a database it wrote
+        // nothing in: its next look raises there (M2 4.6).
+        let looks = |refused: &StoreError| {
+            holds
+                && refused
+                    .to_string()
+                    .contains(meridian_changes::timeline::NOT_GOOD_HERE)
+        };
+        for done in split.written_or(&members, &looks) {
+            let done = done.expect("taken by the group the count places it in");
+            assert_eq!((done.recorded, done.restated), (1, 1), "start {start}");
         }
         for member in &members {
             for (subject, keys) in split.subjects.iter().zip(&split.keys) {
                 match latest_keys(&member.lake, &split.dataset, subject) {
                     Err(refused) if !holds => says(&refused.to_string(), &way_back),
-                    read => assert!(holds && read.as_ref().is_ok_and(|read| read == keys)),
+                    read => assert!(
+                        holds && read.as_ref().is_ok_and(|read| read == keys),
+                        "start {start}: {read:?}, not {keys:?}"
+                    ),
                 }
             }
         }
@@ -487,7 +508,7 @@ fn lowered(tag: &str, holds: bool) {
 }
 
 #[test]
-fn a_half_whose_writes_a_lowered_count_refuses_says_the_way_back_which_recovers_it() {
+fn a_half_past_a_lowered_count_is_written_and_read_by_the_group_it_places_it_in() {
     lowered("lake-heldwrite", true);
 }
 
