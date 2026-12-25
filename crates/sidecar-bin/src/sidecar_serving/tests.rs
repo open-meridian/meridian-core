@@ -393,6 +393,10 @@ fn a_wait_for_the_owner_map_is_said_once_and_then_seldom() {
     let subscriber = tracing_subscriber::fmt()
         .with_writer(move || writer.clone())
         .finish();
+    // A second one, alive throughout: with one alone, tracing keeps for a line
+    // the answer of the first thread to reach it, and a test beside this one,
+    // on a thread with none, answers that nobody listens.
+    let _beside = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
     let _said = tracing::subscriber::set_default(subscriber);
     local(async {
         let owners = meridian_bus::routing::OwnerMap::new();
