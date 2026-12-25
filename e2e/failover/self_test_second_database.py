@@ -57,6 +57,21 @@ class TheSecondDatabaseIsHeldToEachOfTheTen(unittest.TestCase):
         self.assertEqual(second.away_faults("lake", away, heads), [])
         self.assertEqual(second.away_faults("book", [("bor", "control", 0, 1, "open")], {0: {}, 1: {"control": (5, 1, "open")}}), [])
 
+    def test_a_splits_range_at_its_parents_close_is_not_yet_written(self):
+        # PR 261's run 51790398317: drive-data:drive closed at 843, its half
+        # 0000-7fff, group 1's, held in database 0 with no row of its own.
+        half = "drive-data:drive/0000-7fff"
+        away, begun = PLACED + [("lake", half, 1, 0, "open")], {0: {half: 843}, 1: {}}
+        heads = {0: {half: (843, 18, "open")}, 1: {}}
+        self.names(second.away_faults("lake", away, heads), half, "home 1", "database 0")
+        self.assertEqual(second.away_faults("lake", away, heads, begun), [])
+        self.assertIn(half, second.unwritten_away("lake", away, heads, begun)[0])
+        heads[0][half] = (844, 18, "open")
+        self.names(second.away_faults("lake", away, heads, begun), half, "home 1", "database 0")
+        self.assertEqual(second.unwritten_away("lake", away, heads, begun), [])
+        self.assertIn("drive-data:unsplit", second.written_sql("lake"))
+        self.assertEqual(second.moved_in_read("843|" + half), {half: 843})
+
     # 2
     def test_a_restart_or_no_promotion_fails(self):
         self.assertEqual(second.promotion_faults("db-0", "db-1", BEFORE, AFTER), [])

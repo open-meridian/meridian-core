@@ -8915,6 +8915,9 @@ def moves(s, dash):
     else:
         s.check(False, f"rebalance: an account in group 0's database to move ({held}, {ones})")
     moved_back = lake_in_one and a_move(s, dash, "lake", "range", UNSPLIT, 0, (1, 0))
+    # And home again, by hand: the lake's second database holds the driver's
+    # own work when the next class loses it (second_database.py, assertion 1).
+    moved_home = moved_back and a_move(s, dash, "lake", "range", UNSPLIT, 1, (0, 1))
     # Neither half left the first database: group 1's was not moved by the
     # count's change, and the driver's, group 0's, is refused by hand.
     in_one = psql(f"select dataset from lake_partition where dataset like '{dataset}/%'", pod=database_pod("lake", 1))
@@ -8930,11 +8933,11 @@ def moves(s, dash):
         s.check(False, f"rebalance: P0 in group 0's database to move ({owners})")
     refused_between(s, "across two databases", WINDOWS[phase:])
     none_restarted(s, "across two databases", restarts_before)
-    # The aborts, back towards the database each came from: the lake's
-    # range by an injected digest mismatch, the book's P0 by an injected
-    # lag (the gate held shut for moves.switchSeconds).
-    if moved_back:
-        an_abort(s, dash, "lake", UNSPLIT, 1, "digest")
+    # The aborts, from group 1's database back towards group 0's: the
+    # lake's range by an injected digest mismatch, the book's P0 by an
+    # injected lag (the gate held shut for moves.switchSeconds).
+    if moved_home:
+        an_abort(s, dash, "lake", UNSPLIT, 0, "digest")
     if moved_p0:
         an_abort(s, dash, "bor", "P0", 0, "lag")
     # With several databases a store's counts are not lowered yet, in either

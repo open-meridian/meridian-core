@@ -1351,10 +1351,10 @@ class TheRebalanceClassMovesAHalfAndADatasetNeverSplit(unittest.TestCase):
                 self.assertEqual(stores.moves(), [])
                 self.assertEqual(stores.tools, ["dashboard__split_partition", "dashboard__move_partition"])
                 self.assertEqual([asked for asked in stores.asked if asked[0].startswith("drive-data:")],
-                                 [(half, 0, (0, 0)), (run.UNSPLIT, 0, (1, 0))])
+                                 [(half, 0, (0, 0)), (run.UNSPLIT, 0, (1, 0)), (run.UNSPLIT, 1, (0, 1))])
                 self.assertEqual([(target, where) for name, target, where in stores.asked if name == "P0"],
                                  [(0, (0, 0)), (1, (0, 1))])
-                self.assertEqual(stores.aborts, [(run.UNSPLIT, 1, "digest"), ("P0", 0, "lag")])
+                self.assertEqual(stores.aborts, [(run.UNSPLIT, 0, "digest"), ("P0", 0, "lag")])
                 self.assertEqual(stores.lowered, [("lake.writerGroups=1", "lake.databases=1")])
 
     def test_a_lake_that_moves_a_half_to_another_database_fails_the_class(self):

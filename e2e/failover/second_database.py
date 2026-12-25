@@ -178,7 +178,17 @@ def written_sql(store):
                 "union all select 'placement|' || partition || '|' || placement_id from book_placement "
                 "where account_id like 'ACC-DRIVE-%'")
     return ("select 'price|' || coalesce(nullif(partition, ''), dataset) || '|' || row_key from lake_row "
-            "where dataset = 'drive-data:drive'")
+            "where dataset in ('drive-data:drive', 'drive-data:unsplit')")
+
+
+def begun_sql(store):
+    """Where each open range of a split begins in a store's database: the
+    sequence its parent closed at, which its head numbers on from
+    (`split_partition`): `sequence|item`. The book splits nothing."""
+    if store == "book":
+        return "select '' where false"
+    return ("select p.closed_at || '|' || c.dataset from lake_partition c join lake_partition p on p.dataset = c.parent "
+            "where c.closed_at is null and p.closed_at is not null")
 
 
 def standby_sql(member):
@@ -353,7 +363,14 @@ def home_of(group, databases):
     return group % max(databases, 1)
 
 
-def away_faults(store, placed, heads):
+def written_there(heads, begun, at, item):
+    """Whether `item` was written in database `at`: its head there is past
+    where it began, a split's range at its parent's close (`begun`,
+    `{d: moved_in_read's of begun_sql}`) and any other at 0."""
+    return heads.get(at, {}).get(item, (0, 0, ""))[0] > (begun or {}).get(at, {}).get(item, 0)
+
+
+def away_faults(store, placed, heads, begun=None):
     """1: no item of the store sits written away from its owner's home.
     `heads` is each database's heads, `{d: heads_read's}`. One that does is
     due to move home: a kill would find its move, and its copy, in the
@@ -363,7 +380,7 @@ def away_faults(store, placed, heads):
     away = [f"{item} (writer group {group}'s, home {home_of(group, len(heads))}) in database {at}"
             for of, item, group, at, _ in placed
             if of == STORES[store]["component"] and item != "control" and at != home_of(group, len(heads))
-            and heads.get(at, {}).get(item, (0, 0, ""))[0] > 0]
+            and written_there(heads, begun, at, item)]
     return [f"wanted every written item of the {store} in its owner's home database, read {named(away)}"] if away else []
 
 
@@ -642,13 +659,13 @@ def timed_out(said, began_ms, ended_ms):
     return late, len(failed) - late
 
 
-def unwritten_away(store, placed, heads):
+def unwritten_away(store, placed, heads, begun=None):
     """The items of the store placed away from their owner's home and never
     written there: not asserted (`away_faults`), so said by name."""
     return [f"{item} (writer group {group}'s, home {home_of(group, len(heads))}) in database {at}"
             for of, item, group, at, _ in placed
             if of == STORES[store]["component"] and item != "control" and at != home_of(group, len(heads))
-            and heads.get(at, {}).get(item, (0, 0, ""))[0] == 0]
+            and not written_there(heads, begun, at, item)]
 
 
 def kept_faults(acked, each, counted_once):
@@ -758,10 +775,11 @@ def holds_work(h, store, since_ms):
         if key in acked:
             written[item] = written.get(item, 0) + 1
     heads = {d: heads_read(h.psql(heads_sql(store), pod=pod))[1] for d, pod in h.store_databases(store)}
-    faults = moving_faults(placed) + away_faults(store, placed, heads)
+    begun = {d: moved_in_read(h.psql(begun_sql(store), pod=pod)) for d, pod in h.store_databases(store)}
+    faults = moving_faults(placed) + away_faults(store, placed, heads, begun)
     faults += work_faults(store, placed, written, rows, seats)
     return {"victim": victim, "placed": placed, "feed": feed, "seats": seats, "identity": identity, "rows": rows,
-            "written": written, "unwritten_away": unwritten_away(store, placed, heads)}, faults
+            "written": written, "unwritten_away": unwritten_away(store, placed, heads, begun)}, faults
 
 
 def killed(h, store, victim, others, served):
