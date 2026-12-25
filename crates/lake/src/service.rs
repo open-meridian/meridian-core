@@ -4800,7 +4800,7 @@ impl Lake {
         // it is given it, a second time perhaps, and never misses it.
         let mut marks = crate::pages::Marks::before(
             self.store.as_ref(),
-            read::marked(&config, &reader, request.data_type, &sources, &when),
+            crate::pages::marked(&config, &reader, request.data_type, &sources, &when),
         );
         // The cut-off, carried by the cursor so every page reads as one.
         let (as_of, offset) = match cursor_of(&request.cursor)? {

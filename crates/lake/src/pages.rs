@@ -29,8 +29,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use meridian_domain::v1::SourceChoice;
+
+use crate::config::{DataConfig, Reader};
 use crate::read::{NotServed, Place};
-use crate::row::Observation;
+use crate::row::{DataType, Observation};
+use crate::store::When;
 
 /// How long an answer is held for its next page.
 pub const HELD_FOR: Duration = Duration::from_secs(30);
@@ -102,6 +106,40 @@ pub struct Marks {
     /// Those of them whose heads were not read, and why: an answer of one is
     /// refused by it, and no other.
     unread: BTreeMap<String, String>,
+}
+
+/// The datasets a read's answer may name, which its mark is of: those it
+/// chooses from, those it names that the lake knows, and those it catches up
+/// on.
+pub fn marked(
+    config: &DataConfig,
+    reader: &Reader,
+    data_type: DataType,
+    sources: &SourceChoice,
+    when: &When,
+) -> Vec<String> {
+    let mut of = if sources.named_datasets.is_empty() {
+        config.readable(reader, data_type)
+    } else {
+        let known = |dataset: &&String| config.datasets.contains_key(*dataset);
+        sources
+            .named_datasets
+            .iter()
+            .filter(known)
+            .cloned()
+            .collect()
+    };
+    if let When::After(watermark) = when {
+        let named = crate::range::datasets_of(watermark.keys());
+        of.extend(
+            named
+                .into_iter()
+                .filter(|dataset| config.datasets.contains_key(dataset)),
+        );
+    }
+    of.sort_unstable();
+    of.dedup();
+    of
 }
 
 impl Marks {
