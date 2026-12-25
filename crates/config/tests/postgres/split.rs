@@ -457,6 +457,46 @@ fn a_seed_makes_no_row_for_an_item_whose_ranges_the_record_holds() {
     assert!(minted(&mut record) >= 42, "the sequence is past both");
 }
 
+/// A range moved from database 0 to 1 and split there under the release
+/// before: database 0 lists it let go, database 1 its two halves open. The
+/// check passes and the record holds the halves alone, whichever database's
+/// container runs first, and after each runs again. Before, with database
+/// 0's first, the range kept a row in no database and the check stopped the
+/// upgrade. A range that names a database keeps its row.
+#[test]
+fn a_seed_of_a_range_split_where_it_was_moved_passes_in_either_order() {
+    let halves = ["quotes/0000-7fff", "quotes/8000-ffff"];
+    for order in [[0, 1, 0, 1], [1, 0, 1, 0], [0, 0, 1, 1], [1, 1, 0, 0]] {
+        let (url, _store, _zero) = movable("own_split_moved", "lake");
+        let mut record = client(&url);
+        record
+            .batch_execute("UPDATE ownership_shape SET seed_passed = NULL WHERE store = 'lake'")
+            .unwrap();
+        assignment::seed_head(&mut record, "lake", 0, &head_of("bars", 2)).unwrap();
+        assignment::seed_head(&mut record, "lake", 0, &head_of("bars/0000-7fff", 2)).unwrap();
+        for database in order {
+            let listed = match database {
+                0 => vec![head_of("quotes", -1)],
+                _ => halves.iter().map(|half| head_of(half, 3)).collect(),
+            };
+            for head in listed {
+                assignment::seed_head(&mut record, "lake", database, &head).unwrap();
+            }
+        }
+        meridian_changes::seat::check_seed(&mut record, "lake")
+            .unwrap_or_else(|stopped| panic!("{order:?}: {stopped}"));
+        let held = assignment::list(&mut record, "lake", None).unwrap().items;
+        let held: Vec<_> = held
+            .iter()
+            .map(|held| (held.item.as_str(), held.assigned.database))
+            .filter(|(item, _)| item.starts_with("quotes") || item.starts_with("bars"))
+            .collect();
+        let mut expected = vec![("bars", Some(0)), ("bars/0000-7fff", Some(0))];
+        expected.extend(halves.map(|half| (half, Some(1))));
+        assert_eq!(held, expected, "{order:?}");
+    }
+}
+
 /// Its twin: an open head never split is seeded as before, whatever ranges
 /// of others the record holds -- a name that only begins with its own, or
 /// another range of its dataset.

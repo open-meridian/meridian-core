@@ -34,6 +34,10 @@
 --   and one range, the sequence is moved past the head's epoch, nothing
 --   else is written, and the migrate goes on (DL 2026-12-25 00:19, 1).
 --   Before, the item's writer raised and wrote it beside its ranges.
+--   Nor is a row left that names no database, once a range of its item is
+--   seeded in one: the item was let go where a container listed it first,
+--   and split where it was moved to (DL 2026-12-25 03:56, 4). Before, that
+--   order of the containers stopped the upgrade at ownership_check_seed.
 --
 -- Same rules as 0043's: SECURITY DEFINER, search path pinned to this schema
 -- with pg_temp last, REVOKE FROM PUBLIC; each serving migrate's narrowing
@@ -283,6 +287,7 @@ DECLARE
     called      boolean;
     range_held  text;
     sequence    bigint;
+    ancestor    record;
 BEGIN
     IF store IS NULL OR store = '' THEN
         RAISE EXCEPTION 'item seed refused: a seed names its store';
@@ -426,8 +431,12 @@ BEGIN
             range_held := NULL;
         END IF;
         IF range_held IS NOT NULL THEN
-            differs := format('%s''s item %s: database %s holds a head of it as if it was never split, and the record holds its range %s: the split is lost in that database. The record''s ranges are kept and the item gets no row, so nothing is written in it. Next: reconcile that database with the record after its restore',
-                              store, item, database, range_held);
+            differs := CASE WHEN epoch = -1 THEN
+                format('%s''s item %s: database %s let its head go, and the record holds its range %s: it was split where a move took it, or the split is lost in that database. The record''s ranges are kept and the item gets no row',
+                              store, item, database, range_held)
+                ELSE
+                format('%s''s item %s: database %s holds a head of it as if it was never split, and the record holds its range %s: the split is lost in that database. The record''s ranges are kept and the item gets no row, so nothing is written in it. Next: reconcile that database with the record after its restore',
+                              store, item, database, range_held) END;
             held_at := 0;
         ELSIF held_group IS NULL THEN
             -- -1: a pointer head here and no open head here. Its open head
@@ -474,6 +483,33 @@ BEGIN
             held_group := writer_group;
             held_in := database;
             held_at := greatest(held_at, epoch);
+            -- A range it was split from, made with no database by a
+            -- container that ran before: let go there, and moved to where it
+            -- was split since, so it is none now, in either order. Never one
+            -- that names a database, nor any while the store's pass stands:
+            -- the row is the record's then.
+            IF NOT pass_stands AND item ~ '/[0-9a-f]{4}-[0-9a-f]{4}$' THEN
+                FOR ancestor IN
+                    DELETE FROM ownership_assignment a
+                     WHERE a.store = store AND a.item <> item
+                       AND a.database IS NULL AND a.state = 'open'
+                       AND (a.item = left(item, -10)
+                            OR a.item ~ '/[0-9a-f]{4}-[0-9a-f]{4}$'
+                               AND left(a.item, -9) = left(item, -9)
+                               AND left(right(a.item, 9), 4) COLLATE "C" <= left(right(item, 9), 4)
+                               AND right(a.item, 4) COLLATE "C" >= right(item, 4))
+                 RETURNING a.item, a.writer_group, a.epoch
+                LOOP
+                    UPDATE ownership_change_head h SET last_sequence = h.last_sequence + 1
+                     RETURNING h.last_sequence INTO STRICT sequence;
+                    INSERT INTO ownership_change (sequence, at, what, was, became, who, cause,
+                                                  backfilled, valid_from_ns)
+                    VALUES (sequence, clock_timestamp(),
+                            'assignment:' || store || '/' || ancestor.item,
+                            ancestor.writer_group || '/none@' || ancestor.epoch, 'split',
+                            session_user, 'seed', true, NULL);
+                END LOOP;
+            END IF;
         END IF;
     END IF;
 
