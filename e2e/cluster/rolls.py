@@ -231,8 +231,18 @@ DATABASE = "database"
 FIRST_LOOK_WITHIN = 30
 
 
+def turned_at(condition):
+    """A condition's `lastTransitionTime` as the clock's seconds: whole
+    seconds, as Kubernetes keeps it. None where it gives none."""
+    try:
+        return calendar.timegm(time.strptime(condition.get("lastTransitionTime") or "", "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return None
+
+
 def seen(pod):
-    """What a roll keeps of a pod as the API answers it."""
+    """What a roll keeps of a pod as the API answers it. `since` is when
+    its Ready condition last turned, by the condition's own time."""
     meta, status = pod["metadata"], pod.get("status", {})
     spec = pod.get("spec", {}).get("initContainers", []) + pod.get("spec", {}).get("containers", [])
     statuses = (status.get("initContainerStatuses") or []) + (status.get("containerStatuses") or [])
@@ -241,6 +251,7 @@ def seen(pod):
             "runtime": sorted(c["name"] for c in spec if RUNTIME in c.get("image", "")),
             "ready": any(c.get("type") == "Ready" and c.get("status") == "True"
                          for c in status.get("conditions") or []),
+            "since": next((turned_at(c) for c in status.get("conditions") or [] if c.get("type") == "Ready"), None),
             "going": bool(meta.get("deletionTimestamp")),
             "job": meta.get("labels", {}).get(JOB, ""), "done": status.get("phase") == "Succeeded",
             "runs": {c["name"]: (c.get("restartCount", 0),
@@ -263,7 +274,8 @@ def changed(before, now):
     container of it ended with exit 0); a container restarted, by how many
     and how it last ended; a Lease's holder. A StatefulSet's pod
     made again under its name, between two looks, is one made. `after` is
-    the look before."""
+    the look before. A pod's turn ready or not carries `since`, when its
+    Ready condition says it turned (`ready_at`): the look only saw it."""
     at, events = now["at"], []
     for name, pod in sorted(now["pods"].items()):
         was = before["pods"].get(name)
@@ -273,10 +285,11 @@ def changed(before, now):
             events.append({"at": at, "what": "made", "who": name, "images": pod["images"],
                            "after": before["at"]})
         elif was["images"] != pod["images"]:
-            events.append({"at": at, "what": "image", "who": name, "images": pod["images"]})
+            events.append({"at": at, "what": "image", "who": name, "images": pod["images"], "after": before["at"],
+                           "since": pod.get("since")})
         if pod["ready"] != (was or {"ready": False})["ready"]:
             events.append({"at": at, "what": "ready" if pod["ready"] else "not ready", "who": name,
-                           "going": pod["going"], "after": before["at"]})
+                           "going": pod["going"], "after": before["at"], "since": pod.get("since")})
         if pod["going"] and not (was or {}).get("going"):
             events.append({"at": at, "what": "going", "who": name})
         if pod.get("done") and not (was or {}).get("done"):
@@ -290,7 +303,8 @@ def changed(before, now):
                for name in sorted(set(before["pods"]) - set(now["pods"]))]
     for lease in sorted(set(before["holders"]) | set(now["holders"])):
         if before["holders"].get(lease, "") != now["holders"].get(lease, ""):
-            events.append({"at": at, "what": "holder", "who": lease, "held": now["holders"].get(lease, "")})
+            events.append({"at": at, "what": "holder", "who": lease, "held": now["holders"].get(lease, ""),
+                           "after": before["at"]})
     return events
 
 
@@ -324,26 +338,59 @@ def went_first(roll, component):
     return next((e["who"] for e in roll["events"] if e["what"] in ("going", "gone") and e["who"] in old), "")
 
 
-def brokers_rolled_at(roll, ours, back=True):
-    """When the roll first saw every server of the broker rolled: each of
-    its pods there ready, not going and off this checkout's image (`ours`),
-    or on it for an upgrade (`back` false). None where it never did."""
+def ready_at(event):
+    """When a pod turned ready, of the event that saw it: its Ready
+    condition's own time, whole seconds, where it gives one no later than
+    the look; the look's own time where it gives none."""
+    since = event.get("since")
+    return event["at"] if since is None or since > event["at"] else since
+
+
+def brokers_rolled(roll, ours, back=True):
+    """`(at, seen, by_look)`: when every server of the broker was rolled,
+    and the look that first saw it; None where none did. Rolled: as many of
+    its pods there as at the first look, each ready, not going and off
+    this checkout's image (`ours`), or on it for an upgrade (`back` false).
+    Fewer are a roll not done: a server gone and not yet made again left
+    the others to answer early (the review of the harness, 2026-12-25,
+    finding 5). `at` is the latest of their Ready conditions' transitions,
+    whole seconds, not when the watch looked; `by_look` names each server
+    whose condition gave no time, taken at the look that saw it ready."""
     pods = {name: dict(pod) for name, pod in roll["first"]["pods"].items() if pod["component"] == BROKER}
+    first, servers = roll["first"]["at"], len(pods)
+    for pod in pods.values():
+        pod["at"] = ready_at({"at": first, "since": pod.get("since")})
+        pod["by_look"] = pod["at"] == first
     events = [e for e in roll["events"] if roll["pods"].get(e["who"], {}).get("component") == BROKER]
-    for at in [roll["first"]["at"]] + sorted({e["at"] for e in events}):
+    for at in [first] + sorted({e["at"] for e in events}):
         for event in (e for e in events if e["at"] == at):
             pod = pods.setdefault(event["who"], {"images": [], "ready": False, "going": False})
             if event["what"] in ("made", "image"):
-                pod.update(images=event["images"], going=False, **({"ready": False} if event["what"] == "made" else {}))
+                # An image changed in place: ready from its condition's
+                # time where that is since the look before, else this look.
+                since = event.get("since") if event["what"] == "image" else None
+                since = at if since is None or since <= event["after"] - 1 else ready_at(event)
+                pod.update(images=event["images"], going=False, at=since, by_look=since == at,
+                           **({"ready": False} if event["what"] == "made" else {}))
             elif event["what"] in ("ready", "not ready"):
-                pod["ready"] = event["what"] == "ready"
+                pod.update(ready=event["what"] == "ready", at=ready_at(event), by_look=ready_at(event) == event["at"])
             elif event["what"] == "going":
                 pod["going"] = True
             elif event["what"] == "gone":
                 del pods[event["who"]]
-        if pods and all(pod["ready"] and not pod["going"] and (ours in pod["images"]) != back for pod in pods.values()):
-            return at
+        if pods and len(pods) >= servers and all(
+                pod["ready"] and not pod["going"] and (ours in pod["images"]) != back for pod in pods.values()):
+            return (max(pod["at"] for pod in pods.values()), at,
+                    sorted(name for name, pod in pods.items() if pod["by_look"]))
     return None
+
+
+def brokers_rolled_at(roll, ours, back=True, seen=False):
+    """When every server of the broker was rolled (`brokers_rolled`): the
+    latest Ready transition of its servers, a whole second; or, `seen`,
+    the look that first saw it. None where the roll never saw it."""
+    rolled = brokers_rolled(roll, ours, back)
+    return rolled and rolled[1 if seen else 0]
 
 
 def counted_at(roll, full):
@@ -483,17 +530,21 @@ def uncounted_once_written(roll, leased, ours, full):
 
 def taken_once_the_broker_rolled(roll, leased, ours, full):
     """`(faults, rolled)`: each time a pod on this checkout's image (`ours`)
-    took a leased store's Lease after the roll saw every server of the
-    broker rolled back (`rolled`, `brokers_rolled_at`). No server takes its
-    ask then, so the gate holds it off: a take is the step-down loop, or a
-    refusal read as taken (the register's late refusal)."""
-    rolled = brokers_rolled_at(roll, ours)
+    took a leased store's Lease after every server of the broker was
+    rolled back (`rolled`, `brokers_rolled_at`: their Ready conditions'
+    second). No server takes its ask then, so the gate holds it off: a take
+    is the step-down loop, or a refusal read as taken (the register's late
+    refusal). A take is seen at a look and made since the look before
+    (`after`): it is after the roll where that look was past the roll's
+    second, or was the one that saw the servers ready, or a later one."""
+    rolled = brokers_rolled(roll, ours)
     if rolled is None:
         return [], None
+    rolled, past = rolled[0], min(rolled[0] + 1, rolled[1])
     began = roll["first"]["at"]
     return [f"{e['held']}, on the upgraded release, took the {e['who'].removeprefix(full + '-')}'s Lease "
             f"+{round(e['at'] - began)}s, after every server of the broker was rolled back (+{round(rolled - began)}s)"
-            for e in roll["events"] if e["what"] == "holder" and e["at"] > rolled
+            for e in roll["events"] if e["what"] == "holder" and e.get("after", e["at"]) >= past
             and e["who"].removeprefix(f"{full}-") in leased
             and ours in roll["pods"].get(e["held"], {}).get("images", [])], rolled
 
@@ -835,8 +886,11 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
     readiness: another's, the launcher's, is ready where it stands by. Of a
     store in `nobody` (allowed no holder at the roll's start) a turn beside
     nobody is timed too: no writer gave that Lease up in this roll."""
-    faults, waited, rolled = [], [], brokers_rolled_at(roll, ours, back=False)
-    counted = counted_at(roll, full)
+    # A bound that begins at the broker's roll begins at the end of its
+    # Ready second, where the transition may be, or at the look that saw
+    # it where that came sooner: never later than the look, as it was.
+    faults, waited, rolled = [], [], brokers_rolled(roll, ours, back=False)
+    rolled, counted = rolled and min(rolled[0] + 1, rolled[1]), counted_at(roll, full)
     began, last = roll["first"]["at"], roll["last"]
     for who, pod in sorted(roll["pods"].items()):
         if pod["component"] not in leased or ours not in pod["images"]:
@@ -867,8 +921,10 @@ def slow_to_be_ready(roll, leased, ours, full, asking=None, nobody=()):
                 # held when the roll began; and a turn with no word is the
                 # other rule's (`unready_beside_a_published_holder`).
                 continue
-            ends = [(e["at"], e["what"]) for e in mine if e["what"] in ("ready", "going", "gone")
-                    and (e["at"] > seen_at or not turned)]
+            # Ready from its condition's own time, not the look's (the
+            # review of the harness, 2026-12-25, finding 2).
+            ends = [(max(ready_at(e), start) if e["what"] == "ready" else e["at"], e["what"]) for e in mine
+                    if e["what"] in ("ready", "going", "gone") and (e["at"] > seen_at or not turned)]
             ends += [(e["at"], "held") for e in roll["events"] if e["what"] == "holder" and e["who"] == lease
                      and e["at"] >= start and e["held"] and ours in roll["pods"].get(e["held"], {}).get("images", [])]
             # A Lease taken at the look that saw it ready ended the time.
@@ -1314,9 +1370,12 @@ class Rolls:
         if others:
             s.note(f"{what}: containers not the runtime's restarted, not judged here: {'; '.join(others)}")
         if upgrade or across:
-            rolled = brokers_rolled_at(roll, self.ours, back=across)
+            rolled = brokers_rolled(roll, self.ours, back=across)
             seen_rolled = (f"{what}: the watch saw every server of the broker rolled and ready"
-                           + (f" (+{round(rolled - roll['first']['at'])}s)" if rolled is not None else
+                           + (f" ({rolled[0] - roll['first']['at']:+.0f}s by the latest of their Ready conditions, whole "
+                              f"seconds; seen {rolled[1] - roll['first']['at']:+.0f}s"
+                              + (f"; by the look's own time, its condition giving none: {', '.join(rolled[2])}"
+                                 if rolled[2] else "") + ")" if rolled is not None else
                               " (never: no take, refusal or wait was held to it)"))
             if broker or rolled is not None:
                 s.check(rolled is not None, seen_rolled)

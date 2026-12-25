@@ -138,7 +138,7 @@ def lease_free(component, was, holder, raised, roll, ours, full):
                                      else "on the upgraded release, still holds its Lease past the rollout's bound"
                                      if ours in pod["images"] else "of the published release, holds its Lease")
                     + "; nobody wanted until the release is applied again")
-    rolled, took = brokers_rolled_at(roll, ours) if roll.get("first", {}).get("pods") else None, set()
+    rolled, took = brokers_rolled_at(roll, ours, seen=True) if roll.get("first", {}).get("pods") else None, set()
     for event in roll.get("events") or []:
         if event["what"] != "holder" or event["who"] != lease or not event["held"]:
             continue
