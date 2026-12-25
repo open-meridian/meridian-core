@@ -161,3 +161,27 @@ fn a_partition_past_a_lowered_count_seeded_waits_for_a_new_writers_raise() {
     assert!(book.head_against_row().is_gt(), "raised above its row");
     book.swept_and_written_by(&next);
 }
+
+/// A read of every account, refused while the partition's head is above the
+/// token the record holds for it, is answered at the lowered count once the
+/// seed has brought its row to its head's.
+#[test]
+fn a_read_of_every_account_past_a_lowered_count_is_answered_after_the_seed() {
+    let book = three_lowered("bor_seeded_every", 2, 2, 1);
+    let (_, by) = super::super::super::super::placing::seat_taken(&book.record, 1, 2);
+    let stores = stores_of(&book.members[1], 2);
+    stores[0].take_over(&by).expect("raised");
+    book.written_by(&book.members[1]);
+    assert!(book.head_against_row().is_gt(), "raised above its row");
+    for member in &book.members {
+        PostgresStore::read_owners_from(&stores_of(member, 2)).unwrap();
+        let refused = member.accounts().expect_err("read above its token");
+        let ends = "an upgrade's migrate seeds the record at this count";
+        assert!(refused.to_string().contains(ends), "{refused}");
+    }
+    book.seeded();
+    assert!(book.head_against_row().is_eq(), "seeded to its head's");
+    for member in &book.members {
+        assert_eq!(member.accounts().unwrap(), vec![book.account.clone()]);
+    }
+}

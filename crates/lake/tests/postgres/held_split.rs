@@ -516,6 +516,49 @@ fn a_half_whose_reads_a_lowered_count_refuses_says_the_way_back_which_recovers_i
     lowered("lake-heldread", false);
 }
 
+/// A half past a lowered count, written by the group the count places it
+/// in, is read again at the lowered count once the record's seed has brought
+/// its row to its head's token; and refused again from that group's next
+/// raise until the next seed.
+#[test]
+fn a_half_past_a_lowered_count_is_read_once_the_record_is_seeded() {
+    clocked();
+    let urls = databases(2);
+    let record = recorded("lake-heldseeded", &urls, 3);
+    let first = all(&urls, 3, &record);
+    let dataset = owned("heldseeded", &[(3, 2), (2, 1)]);
+    let mut split = Halves::split("lake-heldseeded", dataset, &first[2].lake);
+    drop(first);
+    migrated(&record, &urls, 2);
+    for start in 0..2 {
+        let members = all(&urls, 2, &record);
+        let looks = |refused: &StoreError| {
+            refused
+                .to_string()
+                .contains(meridian_changes::timeline::NOT_GOOD_HERE)
+        };
+        for done in split.written_or(&members, &looks) {
+            let done = done.expect("taken by the group the count places it in");
+            assert_eq!((done.recorded, done.restated), (1, 1), "start {start}");
+        }
+        for member in &members {
+            for subject in &split.subjects {
+                let read = latest_keys(&member.lake, &split.dataset, subject);
+                let refused = read.expect_err("read above its row's token");
+                let named = [
+                    "is above the token the ownership record holds for it",
+                    "an upgrade's migrate seeds the record at this count",
+                    "set lake.writerGroups to 3 or more again",
+                ];
+                says(&refused.to_string(), &named);
+            }
+        }
+        migrated(&record, &urls, 2);
+        split.right(&members, &format!("start {start}, seeded"));
+        split.stands_in(&urls, &record, (2, 0));
+    }
+}
+
 /// A half's move to the going group switched in the record, its open lost
 /// with a failover, and the count lowered: the open is owed to a group past
 /// the count from a copy whole at its close, which a range never split is

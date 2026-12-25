@@ -199,14 +199,15 @@ impl Spread {
     /// count: the group the count places it in raised it above that token,
     /// and asking again does not help. None where it is not, or the record
     /// does not say.
-    // INTERIM(v32): past a lowered count of writer groups, in a book of several databases, every read of every account is refused, by name, while a partition that the group the count places it in has raised is above the token of the record's row for it, until the count is raised again; ended by rows part 6, a lowering refused while a going group holds an item (M2 4.3 step 8)
+    // INTERIM(v32): past a lowered count of writer groups, in a book of several databases, every read of every account is refused, by name, while a partition that the group the count places it in has raised is above the token of the record's row for it, until the count is raised again or the record's seed at the lowered count, an upgrade's migrate, brings the row to the head, and from that group's next raise again; ended by rows part 6, a lowering refused while a going group holds an item (M2 4.3 step 8)
     fn past_the_count(&self, partition: &str) -> Option<String> {
         let row = self.own().row_in_record(partition).ok().flatten()?;
         (row.writer_group >= self.groups.count()).then(|| {
             format!(
                 "every account is not read: the ownership record names writer group {} for \
                  partition {partition}, past the count of them, and its head is not at the token \
-                 the record holds for it: {}",
+                 the record holds for it, until an upgrade's migrate seeds the record at this \
+                 count, or: {}",
                 row.writer_group,
                 crate::postgres::raised_again(&row)
             )

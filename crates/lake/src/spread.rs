@@ -110,9 +110,9 @@ struct Routed {
     /// ([`named::rows_were_there`]): no row of one there is its place lost
     /// or not copied yet, never one not written.
     begun: std::collections::BTreeSet<String>,
-    /// Why a split dataset's range among them is refused, and the way back,
-    /// where its writer group is past the count.
-    past_the_count: Option<String>,
+    /// Each split dataset's range among them whose writer group is past the
+    /// count: why its moves are refused, and the way back.
+    past_the_count: BTreeMap<String, String>,
 }
 
 /// What the databases one read asked answered of its datasets' ranges,
@@ -932,11 +932,7 @@ impl Spread {
                         let _ = self.owner_map(open, datasets, true);
                     }
                     // Lowered past its group, asking again does not help.
-                    // INTERIM(v32): past a lowered count of writer groups, in a lake of several databases, a range that the group the count places it in has written is refused to every read until the count is raised again, its head above the token of the record's row for it; ended by rows part 6, a lowering refused while a going group holds an item (M2 4.3 step 8)
-                    return Err(match routed.past_the_count {
-                        Some(words) => StoreError::Unavailable(words),
-                        None => crossed,
-                    });
+                    return Err(answered.raised_past(&routed).unwrap_or(crossed));
                 }
             }
         }
@@ -958,7 +954,7 @@ impl Spread {
             followed: BTreeMap::new(),
             items: BTreeMap::new(),
             begun: Default::default(),
-            past_the_count: None,
+            past_the_count: BTreeMap::new(),
         };
         for (dataset, items) in self.owner_map(open, datasets, fresh)? {
             let mut databases = std::collections::BTreeSet::new();
@@ -977,9 +973,9 @@ impl Spread {
                     }
                 };
                 databases.insert(database);
-                if routed.past_the_count.is_none() {
-                    routed.past_the_count =
-                        self.past_the_count(&item, (Some(assigned.writer_group), database));
+                let group = Some(assigned.writer_group);
+                if let Some(words) = self.past_the_count(&item, (group, database)) {
+                    routed.past_the_count.insert(item.clone(), words);
                 }
                 if named::rows_were_there(&item, &assigned) {
                     routed.begun.insert(item.clone());

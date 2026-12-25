@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use meridian_changes::assignment::Assigned;
 
-use super::{Answered, Spread};
+use super::{Answered, Routed, Spread};
 use crate::postgres::PostgresStore;
 use crate::row::{DataType, Observation};
 use crate::store::{Result, Store, StoreError};
@@ -66,6 +66,25 @@ impl Answered {
             )));
         }
         Ok(())
+    }
+
+    /// Why a read is refused, asked again or not, where a range of it whose
+    /// writer group is past the count is above the token the record routed
+    /// it by: the group the count places it in raised it.
+    // INTERIM(v32): past a lowered count of writer groups, in a lake of several databases, a range that the group the count places it in has raised is refused to every read while its head is above the token of the record's row for it, until the count is raised again or the record's seed at the lowered count, an upgrade's migrate, brings the row to the head, and from that group's next raise again; ended by rows part 6, a lowering refused while a going group holds an item (M2 4.3 step 8)
+    pub(super) fn raised_past(&self, routed: &Routed) -> Option<StoreError> {
+        let rows = self.0.borrow();
+        routed.past_the_count.iter().find_map(|(item, way_back)| {
+            let (named, held) = routed.items.get(item)?;
+            rows.iter()
+                .find(|row| row.database == *named && row.partition == *item)
+                .filter(|row| row.written && !row.closed && row.token > *held)?;
+            Some(StoreError::Unavailable(format!(
+                "range {item} is not read: its head in database {named} is above the token the \
+                 ownership record holds for it, until the count of writer groups is raised again \
+                 or an upgrade's migrate seeds the record at this count: {way_back}"
+            )))
+        })
     }
 }
 
