@@ -2415,6 +2415,7 @@ dependencies = [
  "bcrypt",
  "libc",
  "meridian-analytics",
+ "meridian-bor",
  "meridian-budget",
  "meridian-bus",
  "meridian-changes",

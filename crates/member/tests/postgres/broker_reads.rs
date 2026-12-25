@@ -13,6 +13,8 @@ use std::time::Duration;
 use meridian_bus::{Bus, NatsBackend};
 use prost::Message as _;
 
+mod owners;
+
 async fn runtime_bus(name: &str, sender: &str) -> Bus {
     let url = std::env::var("MERIDIAN_TEST_BROKER_URL_RUNTIME")
         .expect("MERIDIAN_TEST_BROKER_URL_RUNTIME is not set; run `make test-broker`.");
