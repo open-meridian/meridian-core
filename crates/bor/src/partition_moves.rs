@@ -620,6 +620,8 @@ impl Mover {
         }
         // Let go: unserved on either side until it opens again or there
         // (M2 4.2 step 5 and Abort).
+        // Asked first: the move's own hold takes the place of the one before.
+        let unreconciled = Self::unreconciled(source, partition);
         source.hold_moving(partition);
         to.hold_moving(partition);
         meridian_changes::moves::points::reached("book.finish.held", partition)
@@ -671,7 +673,7 @@ impl Mover {
             }
             let abort = Change::Abort { read: read.clone() };
             assignment::set(&**open, &item, &abort, &mover).map_err(not_set)?;
-            if across {
+            if across && !unreconciled {
                 self.let_go_aborted(
                     source,
                     to,

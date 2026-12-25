@@ -75,14 +75,15 @@ fn refused_with_nothing_let_go(tag: &str, d: usize) {
         (row.writer_group, row.database) == (0, Some(0)) && held > row.token,
         "the head above the record's token as seeded: {held}, {row:?}"
     );
-    let before = heads(&urls, &partition);
     let mover = mover_over(
         stores.clone(),
         stores[0].groups(),
         &record,
         mover_of(&record),
     );
-    // The mover's own take raised the record's token for group 0's items.
+    // The mover's own take raised the record's token for group 0's items,
+    // and the head the record names.
+    let before = heads(&urls, &partition);
     let row = now(&record, &partition);
     let ended = mover.run(&partition, 0, &Asked::default());
     assert!(

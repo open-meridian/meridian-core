@@ -535,6 +535,10 @@ pub(super) fn seated_databases(
         store
     };
     let zeros: Vec<Arc<PostgresStore>> = urls.iter().map(|url| store(url, 0)).collect();
+    // As a member's are: each knows which database it is.
+    for zero in &zeros {
+        zero.link_databases(&zeros);
+    }
     Store::adopt(zeros[0].as_ref()).unwrap();
     Store::adopt(store(&urls[1], 1).as_ref()).unwrap();
     let record = Scratch::ownership_record(&super::url(), &unique(tag).replace('-', "_"));

@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 
+use super::copies::aborted_with_its_copies_left;
 use super::moved_in::left::{held_whole, moved_and_never_let_go};
 use super::moved_in::swept;
 use super::moves::{
@@ -57,13 +58,22 @@ fn whole_where_the_record_names_it(
     );
 }
 
-/// The first window: the sweep read the row open in database 0; the next
-/// mover then moved the partition to database 1, opened there; and the
-/// sweep's delete lands there.
+/// A let-go decided on a row the record no longer holds: refused by name.
+fn refused_as_changed(gone: meridian_bor::store::Result<usize>) {
+    let refused = gone.expect_err("let go on what the record no longer says");
+    let words = refused.to_string();
+    assert!(words.contains("changed since it was read"), "{words}");
+}
+
+/// The first window: the sweep, letting go what an aborted move copied into
+/// database 1, read the row open in database 0; the next mover then moved
+/// the partition to database 1, opened there; and the sweep's delete lands
+/// there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_deposed_movers_sweep_leaves_what_a_new_movers_finished_move_placed() {
     let h = Arc::new(blocking(two_databases_handing_opens));
     let (partition, account, held) = written(&h, "ACC-SWEEP-OPENED").await;
+    blocking(|| aborted_with_its_copies_left(&h.mover, &partition));
     let ran = Arc::new(AtomicBool::new(false));
     let (inner, then) = (Arc::downgrade(&h), ran.clone());
     points::arm(
@@ -78,7 +88,7 @@ async fn a_deposed_movers_sweep_leaves_what_a_new_movers_finished_move_placed() 
             Ok(())
         }),
     );
-    blocking(|| swept(&h));
+    refused_as_changed(blocking(|| h.mover.let_go_copies(&partition)));
     points::disarm("book.forget.listed", &partition);
     assert!(ran.load(Ordering::SeqCst), "moved within the sweep");
     blocking(|| whole_where_the_record_names_it(&h, &partition, &account, 1, &held));
@@ -87,11 +97,12 @@ async fn a_deposed_movers_sweep_leaves_what_a_new_movers_finished_move_placed() 
 
 /// The second window: the sweep's delete lands once the next mover's copy
 /// has committed in database 1, and before its switch. The target's head is
-/// still the one its database was made with, open, all the while.
+/// let go all the while: by the aborted move, and by this one's copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_deposed_movers_sweep_leaves_what_a_new_mover_copied_and_has_not_switched() {
     let h = Arc::new(blocking(two_databases_handing_opens));
     let (partition, account, held) = written(&h, "ACC-SWEEP-COPIED").await;
+    blocking(|| aborted_with_its_copies_left(&h.mover, &partition));
     let (read, has_read) = mpsc::channel::<()>();
     let (go, may_go) = mpsc::channel::<()>();
     let (done, is_done) = mpsc::channel::<()>();
@@ -109,9 +120,9 @@ async fn a_deposed_movers_sweep_leaves_what_a_new_mover_copied_and_has_not_switc
         }),
     );
     let sweep = {
-        let h = h.clone();
+        let (h, partition) = (h.clone(), partition.clone());
         std::thread::spawn(move || {
-            swept(&h);
+            refused_as_changed(h.mover.let_go_copies(&partition));
             let _ = done.send(());
         })
     };
@@ -185,6 +196,16 @@ async fn an_account_moved_into_another_partition_here_since_it_was_listed_keeps_
     let account = accounts_in("ACC-SWEEP-LISTED", &first, 1, &h.zero.0, h.zero.1.as_ref())
         .await
         .remove(0);
+    // Database 0 a source of `left` once: its head there let go, which is
+    // what a sweep lets accounts go beside.
+    blocking(|| {
+        for group in [0, 1] {
+            let ran = h.mover.run(&left, group, &Asked::default());
+            assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+        }
+        let _ = h.one.1.database(1).open_from_record(&left);
+        assert!(h.zero.1.database(0).tip(&left).unwrap().unwrap().let_go);
+    });
     moved_and_never_let_go(&h, &account, &left).await;
     let ran = Arc::new(AtomicBool::new(false));
     let (inner, then) = (Arc::downgrade(&h), ran.clone());
@@ -212,14 +233,13 @@ async fn an_account_moved_into_another_partition_here_since_it_was_listed_keeps_
     blocking(move || drop(h));
 }
 
-/// How many of the sessions asking for an advisory lock in the database at
-/// `url` wait for it.
+/// How many sessions in the database at `url` wait for a lock.
 fn waiting_at(url: &str) -> i64 {
     postgres::Client::connect(url, postgres::NoTls)
         .unwrap()
         .query_one(
-            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
-               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+            "SELECT count(*) FROM pg_stat_activity
+              WHERE wait_event_type = 'Lock' AND datname = current_database()",
             &[],
         )
         .unwrap()
@@ -242,6 +262,7 @@ fn a_move_begun_while_an_aborted_moves_copies_are_let_go_keeps_what_it_places() 
         &record,
         mover_of(&record),
     );
+    aborted_with_its_copies_left(&first, &partition);
     let begun = Arc::new(Mutex::new(None));
     let (second, target) = (begun.clone(), urls[1].to_string());
     let next = {
@@ -253,14 +274,13 @@ fn a_move_begun_while_an_aborted_moves_copies_are_let_go_keeps_what_it_places() 
     };
     let ran = AtomicBool::new(false);
     points::arm(
-        "book.forget.listed",
+        "book.forget.account",
         &partition,
         Arc::new(move |partition: &str| {
             // The second move lets its own source go here too.
             if ran.swap(true, Ordering::SeqCst) {
                 return Ok(());
             }
-            points::disarm("book.switch.copied", partition);
             let (next, partition) = (next(), partition.to_string());
             let moving = std::thread::spawn(move || next.run(&partition, 1, &Asked::default()));
             let within = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -272,10 +292,13 @@ fn a_move_begun_while_an_aborted_moves_copies_are_let_go_keeps_what_it_places() 
             Ok(())
         }),
     );
-    stopped_at(&first, "book.switch.copied", &partition);
-    points::disarm("book.forget.listed", &partition);
+    let gone = first.let_go_copies(&partition);
+    points::disarm("book.forget.account", &partition);
     let moved = begun.lock().unwrap().take().expect("begun").join().unwrap();
-    assert!(matches!(moved, Ok(Ended::Moved(_))), "{moved:?}");
+    assert!(
+        matches!(moved, Ok(Ended::Moved(_))),
+        "{moved:?}; let go: {gone:?}"
+    );
     let row = now(&record, &partition);
     assert_eq!((row.database, row.moving_to), (Some(1), None));
     assert_eq!(stores[1].accounts_in(&partition).unwrap(), [account]);
@@ -289,10 +312,47 @@ fn a_let_go_that_cannot_read_the_record_again_lets_nothing_go() {
     let partition = group_zeros(&record, 0);
     let account = placed_in(stores[0].as_ref(), &partition, 8);
     super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
+    let (mover, silent) = silenced_mover(&stores, &record);
+    let reached = Arc::new(AtomicBool::new(false));
+    let then = reached.clone();
+    points::arm(
+        "book.forget.listed",
+        &partition,
+        Arc::new(move |_: &str| {
+            silent();
+            then.store(true, Ordering::SeqCst);
+            Ok(())
+        }),
+    );
+    stopped_at(&mover, "book.switch.copied", &partition);
+    points::disarm("book.forget.listed", &partition);
+    assert!(reached.load(Ordering::SeqCst), "silent within the let-go");
+    let held = |d: usize| stores[d].accounts_in(&partition).unwrap();
+    assert_eq!(
+        (held(0), held(1)),
+        (vec![account.clone()], vec![account.clone()])
+    );
+    // The next holder of the seat, the record answering: undone, and let go.
+    let seat = taken_by(&record, "bor-0-next");
+    let next = mover_over(stores.clone(), stores[0].groups(), &record, seat);
+    assert!(next.finish_or_undo().is_empty(), "nothing moved");
+    assert_eq!((held(0), held(1)), (vec![account], vec![]));
+}
+
+/// Group 0's mover over `stores`, and what silences its record from then
+/// on: no connection made to it, and none it holds left.
+pub(super) fn silenced_mover(
+    stores: &[Arc<PostgresStore>],
+    record: &Scratch,
+) -> (Mover, impl Fn() + Send + Sync + 'static) {
     let silent = Arc::new(AtomicBool::new(false));
-    let (seat, url, said) = (mover_of(&record), record.to_string(), silent.clone());
+    // Its own sessions' name: the record's database is other tests' too.
+    let named = unique("mover");
+    let its = named.clone();
+    let (seat, url, said) = (mover_of(record), record.to_string(), silent.clone());
+    super::moves::movers::take_raised(stores, record, &seat);
     let mover = Mover::new(
-        stores.clone(),
+        stores.to_vec(),
         stores[0].groups(),
         meridian_bor::partition_moves::Settings::default(),
         Arc::new(meridian_clock::SystemClock),
@@ -302,24 +362,27 @@ fn a_let_go_that_cannot_read_the_record_again_lets_nothing_go() {
             if said.load(Ordering::SeqCst) {
                 return Err("the control database does not answer".into());
             }
-            postgres::Client::connect(&url, postgres::NoTls).map_err(|failed| failed.to_string())
+            url.parse::<postgres::Config>()
+                .and_then(|mut to| to.application_name(&its).connect(postgres::NoTls))
+                .map_err(|failed| failed.to_string())
         }),
         Arc::new(move || Some(seat.clone())),
     );
-    let then = silent.clone();
-    points::arm(
-        "book.forget.listed",
-        &partition,
-        Arc::new(move |_: &str| {
-            then.store(true, Ordering::SeqCst);
-            Ok(())
-        }),
-    );
-    stopped_at(&mover, "book.switch.copied", &partition);
-    points::disarm("book.forget.listed", &partition);
-    assert!(silent.load(Ordering::SeqCst), "silent within the let-go");
-    let held = |d: usize| stores[d].accounts_in(&partition).unwrap();
-    assert_eq!((held(0), held(1)), (vec![account.clone()], vec![account]));
+    let url = record.to_string();
+    let silence = move || {
+        if silent.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        postgres::Client::connect(&url, postgres::NoTls)
+            .unwrap()
+            .execute(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+                  WHERE application_name = $1",
+                &[&named],
+            )
+            .unwrap();
+    };
+    (mover, silence)
 }
 
 /// A takeover in a move's target, by the group the partition's head there

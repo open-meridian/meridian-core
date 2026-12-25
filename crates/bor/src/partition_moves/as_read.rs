@@ -63,8 +63,27 @@ impl Mover {
             .map_err(StoreError::Unavailable)?
     }
 
+    /// The words `partition` is held unserved with at `home`, the database
+    /// that is to hold it whole, until it is reconciled there (M2 4.7), said
+    /// where it is: it is not known to be whole there, and no copy of it
+    /// elsewhere is let go. A hold of its own move's, not opened yet, says
+    /// nothing against what `home` holds.
+    pub(super) fn unreconciled(home: &PostgresStore, partition: &str) -> bool {
+        let held = home.serves(partition).err();
+        let Some(why) = held.filter(|why| !meridian_changes::moves::is_opened_not_yet(why)) else {
+            return false;
+        };
+        tracing::warn!(
+            partition,
+            %why,
+            "a partition is held unserved at its home: its accounts elsewhere are kept"
+        );
+        true
+    }
+
     /// `partition`'s accounts let go in `source`, which it moved out of,
-    /// where `to` has it open at least as far (4.2 step 5).
+    /// where `to` has it open at least as far (4.2 step 5), and does not
+    /// hold it unserved ([`Self::unreconciled`]).
     pub(super) fn let_go_moved(
         &self,
         source: &PostgresStore,
@@ -73,6 +92,9 @@ impl Mover {
     ) -> Result<usize> {
         let read = self.reading_now(partition)?;
         source.forget_partition(partition, read.as_ref(), &|at| {
+            if Self::unreconciled(to, partition) {
+                return Ok(None);
+            }
             let tip = Self::tip_elsewhere(to, partition)?;
             Ok(tip
                 .filter(|tip| !tip.let_go && tip.head >= at)
@@ -134,8 +156,9 @@ impl Mover {
     /// go there, where its head is let go (the review's M4, C5). Kept where
     /// `source` is not known to hold the partition through its last move's
     /// close, `closed`, or as far as `to` does: `to`'s may be the one whole
-    /// copy. Kept too where either head was not read, or the record says
-    /// otherwise by now than `read`.
+    /// copy. Kept too where either head was not read, the record says
+    /// otherwise by now than `read`, or `source` holds it unserved
+    /// ([`Self::unreconciled`]).
     pub(super) fn let_go_aborted(
         &self,
         source: &Arc<PostgresStore>,
@@ -145,6 +168,9 @@ impl Mover {
         read: Option<&AsRead>,
     ) {
         let gone = to.forget_partition(partition, read, &|there| {
+            if Self::unreconciled(source, partition) {
+                return Ok(None);
+            }
             let holds = Self::tip_elsewhere(source, partition)?.map(|tip| tip.head);
             let whole = holds.is_some_and(|holds| holds >= closed.unwrap_or(0).max(there));
             if !whole {

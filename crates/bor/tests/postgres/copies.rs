@@ -8,8 +8,9 @@ use super::moves::{
     group_zeros, mover_of, mover_over, now, placed_in, seated_databases, stopped_at,
 };
 use super::*;
-use meridian_bor::partition_moves::{Asked, Ended};
+use meridian_bor::partition_moves::{Asked, Ended, Mover};
 use meridian_bor::spread::Spread;
+use meridian_changes::moves::points;
 
 /// The accounts whose row in the database at `url` names `partition`.
 fn naming(url: &Scratch, partition: &str) -> Vec<String> {
@@ -58,6 +59,18 @@ fn aborted_move(
     (urls, stores, record, partition, account)
 }
 
+/// `mover`'s move of `partition` to group 1 stopped once its copies are
+/// made, aborted in the record, and stopped again before it lets them go.
+pub(super) fn aborted_with_its_copies_left(mover: &Mover, partition: &str) {
+    points::arm(
+        "book.forget.listed",
+        partition,
+        Arc::new(|_: &str| Err("the mover stopped here".into())),
+    );
+    stopped_at(mover, "book.switch.copied", partition);
+    points::disarm("book.forget.listed", partition);
+}
+
 /// Two databases: the target was never written, its head of the partition
 /// as its database was made. Before, that head, open and naming the
 /// partition's owner, was taken for one written there: the copies stayed,
@@ -77,6 +90,15 @@ fn an_aborted_moves_copies_are_let_go_in_a_target_never_written() {
     );
     let ran = mover.run(&partition, 1, &Asked::default());
     assert!(matches!(ran, Ok(Ended::Moved(_))), "{ran:?}");
+    assert_eq!(naming(&urls[1], &partition), std::slice::from_ref(&account));
+    // Its source keeps them until the target's own writer opened it (M2 4.2
+    // step 5), and the sweep after lets them go.
+    assert_eq!(mover.let_go_copies(&partition).unwrap(), 0);
+    assert_eq!(naming(&urls[0], &partition), std::slice::from_ref(&account));
+    let of: Vec<&str> = urls.iter().map(|url| &**url).collect();
+    let (_, opened) = super::moved_in::open_asked_of_its_writer(&of, &record, &partition);
+    assert!(matches!(opened, Ok(Some(_))), "{opened:?}");
+    assert_eq!(mover.let_go_copies(&partition).unwrap(), 1);
     assert_eq!(naming(&urls[1], &partition), [account]);
     assert_eq!(naming(&urls[0], &partition), [] as [String; 0]);
 }
@@ -90,25 +112,21 @@ fn a_move_undone_from_the_record_lets_its_copies_go_in_a_target_never_written() 
     let partition = group_zeros(&record, 0);
     let account = placed_in(stores[0].as_ref(), &partition, 8);
     super::seats::act_once(stores[0].as_ref(), &account).expect("written before the move");
-    let first = mover_over(
-        stores.clone(),
-        stores[0].groups(),
-        &record,
-        mover_of(&record),
+    let (first, silent) = super::sweep::silenced_mover(&stores, &record);
+    // Stopped with its copies made, and nothing said in the record since.
+    points::arm(
+        "book.forget.listed",
+        &partition,
+        Arc::new(move |_: &str| {
+            silent();
+            Err("the mover stopped here".into())
+        }),
     );
-    stopped_at(&first, "book.move.intended", &partition);
-    // What its copy had made when it stopped.
-    stores[1]
-        .copy_partition_from(&stores[0], &partition, 0)
-        .expect("copied");
-    postgres::Client::connect(&urls[1], postgres::NoTls)
-        .unwrap()
-        .execute(
-            "INSERT INTO book_account (account_id, partition) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
-            &[&account, &partition],
-        )
-        .unwrap();
+    stopped_at(&first, "book.switch.copied", &partition);
+    points::disarm("book.forget.listed", &partition);
+    let row = now(&record, &partition);
+    assert!(row.moving_to.is_some(), "left moving: {row:?}");
+    assert_eq!(naming(&urls[1], &partition), std::slice::from_ref(&account));
     let next = mover_over(
         stores.clone(),
         stores[0].groups(),
