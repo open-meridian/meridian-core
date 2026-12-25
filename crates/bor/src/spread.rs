@@ -598,6 +598,7 @@ impl Store for Spread {
         let cut_short = held_for < meridian_changes::moves::hold();
         let mut routed = 0;
         let mut raised_again = false;
+        let mut read_again = false;
         while routed < ROUTED_AGAIN {
             // Its partition's head's database (step 3d; ruled 2026-11-14):
             // where its group writes it until it moves home.
@@ -644,6 +645,12 @@ impl Store for Spread {
                 // again, to the partition the store names.
                 Err(StoreError::NotOwned { partition, group }) if group == self.groups.mine() => {
                     self.route_again(&partition);
+                    // The map read again from the record, once an act (DL
+                    // 2026-12-25).
+                    if !read_again && self.own().looks_up_in_record() {
+                        read_again = true;
+                        PostgresStore::read_owners_from(&self.stores)?;
+                    }
                     placed = Some(partition);
                     routed += 1;
                     false
