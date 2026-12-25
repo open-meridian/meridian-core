@@ -1,5 +1,6 @@
 //! The asker's reading of the owner map (M5 5.1, 7.1): the one reader that
-//! keeps an [`OwnerMap`] as the conductor answers it.
+//! keeps an [`OwnerMap`] as the conductor answers it, or for a member with a
+//! login to the control database, as the record itself does.
 //!
 //! - **A run** reads on by position and generation until an answer holds no
 //!   entry, and is then applied whole. Its position is kept beside the map
@@ -18,6 +19,8 @@
 //!   refusals, until a read answers.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -72,6 +75,9 @@ pub enum Unread {
     /// Refused, or not answered: silence is one too.
     #[error("the owner map was not read: {0}")]
     NotAnswered(BusError),
+    /// The record itself refused, or could not be read.
+    #[error("{0}")]
+    NotRead(String),
     #[error("the owner map was not read: its answer does not decode: {0}")]
     Malformed(prost::DecodeError),
     /// An answer whose generation is not said can't be read on after.
@@ -94,10 +100,9 @@ impl Unread {
     /// nobody answered, or a member with an older record did.
     fn again(&self) -> Duration {
         match self {
-            Unread::NotAnswered(BusError::HandlerFailed { detail, .. }) => {
-                crate::refusal_retry_after(detail)
-                    .map_or(READ_EVERY, |seconds| Duration::from_secs(seconds.into()))
-            }
+            Unread::NotAnswered(BusError::HandlerFailed { detail, .. })
+            | Unread::NotRead(detail) => crate::refusal_retry_after(detail)
+                .map_or(READ_EVERY, |seconds| Duration::from_secs(seconds.into())),
             _ => ASK_AGAIN,
         }
     }
@@ -200,9 +205,29 @@ impl OwnerMap {
 /// to. Read at each run, since its roles may change.
 pub type Needs = Box<dyn Fn() -> Vec<String> + Send + Sync>;
 
+/// The record asked where it is: a request, and its answer or its refusal,
+/// as the conductor would give each.
+pub type Record = Box<
+    dyn Fn(
+            ReadOwnerMapRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ReadOwnerMapReply, String>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Whom the map is asked of (M5 5.1). Everything else a reader does is the
+/// same for both.
+enum Source {
+    /// Any member of the conductor, over the bus: an asker with no login to
+    /// the control database.
+    Conductor(Arc<Bus>),
+    /// The record itself: a member with one.
+    Record(Record),
+}
+
 /// The one reader of an asker's map.
 pub struct OwnerMapReader {
-    bus: Arc<Bus>,
+    source: Source,
     map: Arc<OwnerMap>,
     needs: Needs,
     /// How many changes of this asker's scope it has heard.
@@ -238,9 +263,20 @@ struct Whole {
 }
 
 impl OwnerMapReader {
+    /// One that asks the conductor over `bus`.
     pub fn new(bus: Arc<Bus>, map: Arc<OwnerMap>, needs: Needs) -> Self {
+        Self::of(Source::Conductor(bus), map, needs)
+    }
+
+    /// One that asks `record`, by its process's own login to the control
+    /// database.
+    pub fn on_the_record(record: Record, map: Arc<OwnerMap>, needs: Needs) -> Self {
+        Self::of(Source::Record(record), map, needs)
+    }
+
+    fn of(source: Source, map: Arc<OwnerMap>, needs: Needs) -> Self {
         Self {
-            bus,
+            source,
             map,
             needs,
             scope: AtomicU64::new(0),
@@ -334,7 +370,7 @@ impl OwnerMapReader {
                     if !said {
                         tracing::warn!(
                             "the owner map names nothing of {store}, which requests from here \
-                             are routed to: the conductor does not answer it to this process"
+                             are routed to: it is not answered to this process"
                         );
                     }
                 }
@@ -403,18 +439,22 @@ impl OwnerMapReader {
         request: ReadOwnerMapRequest,
         newest: u32,
     ) -> Result<ReadOwnerMapReply, Unread> {
-        let (_, reply) = self
-            .bus
-            .call(
-                READ_OWNER_MAP,
-                "meridian.v1.ReadOwnerMapRequest",
-                request.encode_to_vec(),
-                None,
-                None,
-            )
-            .await
-            .map_err(Unread::NotAnswered)?;
-        let reply = ReadOwnerMapReply::decode(reply.as_slice()).map_err(Unread::Malformed)?;
+        let reply = match &self.source {
+            Source::Conductor(bus) => {
+                let (_, reply) = bus
+                    .call(
+                        READ_OWNER_MAP,
+                        "meridian.v1.ReadOwnerMapRequest",
+                        request.encode_to_vec(),
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_err(Unread::NotAnswered)?;
+                ReadOwnerMapReply::decode(reply.as_slice()).map_err(Unread::Malformed)?
+            }
+            Source::Record(record) => record(request).await.map_err(Unread::NotRead)?,
+        };
         match reply.generation {
             0 => Err(Unread::NoGeneration),
             answered if answered < newest => Err(Unread::Behind {

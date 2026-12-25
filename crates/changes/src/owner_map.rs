@@ -27,6 +27,8 @@ use prost::Message;
 
 use crate::generation::said;
 
+pub mod request;
+
 /// Where the record announces a change a map entry can show, once it
 /// commits.
 const CHANGES_CHANNEL: &str = "ownership_changes";

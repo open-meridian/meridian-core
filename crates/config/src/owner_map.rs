@@ -20,10 +20,9 @@ use std::sync::Arc;
 
 use meridian_bus::routed::{component_stores, routed_stores};
 use meridian_bus::sender::{verified, Class, Verified};
-use meridian_bus::{refusal_status_retrying, refusal_with_status, Bus, RefusalStatus};
-use meridian_changes::owner_map::{
-    self as record, After, Alone, Asked, Inside, NotRead, Page, Position, BOOK, HEADROOM,
-};
+use meridian_bus::{refusal_with_status, Bus, RefusalStatus};
+use meridian_changes::owner_map::request::{invalid, named, reply};
+use meridian_changes::owner_map::{self as record, Alone, Asked, BOOK, HEADROOM};
 use meridian_domain::v1::{
     OwnerMapChangedEvent, OwnerMapEntry, ReadOwnerMapReply, ReadOwnerMapRequest,
 };
@@ -34,6 +33,8 @@ use crate::store::{Snapshot, Store};
 mod whose;
 pub use whose::Whose;
 
+pub(crate) use meridian_changes::owner_map::request::refused as unread;
+
 pub use meridian_bus::routing::READ_OWNER_MAP;
 
 /// The lake's store name.
@@ -43,9 +44,6 @@ const LAKE: &str = "lake";
 /// its control partition, and the reserved dataset's ranges its kept state
 /// is in (M5 4.4). Neither names anyone's data.
 const EVERY_ASKERS: [&str; 2] = [meridian_changes::CONTROL, "kept-state"];
-
-/// How long an asker waits before it asks a silent record again.
-const ASK_AGAIN_SECONDS: u32 = 2;
 
 /// How long an answer waits for a connection of the pool's to be free and
 /// for its statements, together: for a lock, a slow read, a busy pool. Inside
@@ -140,14 +138,6 @@ fn denied(words: impl std::fmt::Display) -> String {
     refusal_with_status(RefusalStatus::PermissionDenied, &[], words)
 }
 
-fn invalid(field: &str, words: &str) -> String {
-    refusal_with_status(RefusalStatus::InvalidArgument, &[field.to_string()], words)
-}
-
-fn silent(why: &str) -> String {
-    refusal_status_retrying(RefusalStatus::Unavailable, ASK_AGAIN_SECONDS, why)
-}
-
 /// `request` as the record is asked it, inside `scope`; refused where it
 /// asks for what the sender may not see. Its answer fits `payload_most`, the
 /// broker's largest message.
@@ -213,65 +203,6 @@ fn asked(
     })
 }
 
-/// Where `request` says its asker has read to: the position and the
-/// generation it was read under, and its cursor, each as the answer before
-/// gave them. None where the sequence is 0 with no cursor, before any change
-/// of the record's, or where the cursor is of another generation than the
-/// one beside it: answered whole. A cursor of another position, or that no
-/// answer gave, is refused.
-fn named(request: &ReadOwnerMapRequest) -> Result<Option<After>, String> {
-    let position = Position {
-        sequence: request.after_map_position,
-        generation: request.after_generation,
-    };
-    if request.cursor.is_empty() {
-        return Ok((position.sequence > 0).then(|| position.into()));
-    }
-    let Some(given) = given(&request.cursor) else {
-        return Err(invalid(
-            "cursor",
-            "not a cursor the owner map gave: start again without one",
-        ));
-    };
-    if given.position.sequence != position.sequence {
-        return Err(invalid(
-            "cursor",
-            "given with another position: start again without one",
-        ));
-    }
-    Ok((given.position.generation == position.generation).then_some(given))
-}
-
-/// The cursor of an answer complete to `position` that stopped `inside` the
-/// next change. Its item stands last, so no character of one ends it.
-fn cursor(position: Position, inside: &Inside) -> String {
-    let Position {
-        sequence,
-        generation,
-    } = position;
-    let Inside { at, store, item } = inside;
-    format!("{sequence}:{generation}:{at}:{store}:{item}")
-}
-
-/// [`cursor`] read back; none where it is not one.
-fn given(cursor: &str) -> Option<After> {
-    let mut parts = cursor.splitn(5, ':');
-    let position = Position {
-        sequence: parts.next()?.parse().ok()?,
-        generation: parts.next()?.parse().ok()?,
-    };
-    let inside = Inside {
-        at: parts.next()?.parse().ok()?,
-        store: parts.next()?.into(),
-        item: parts.next()?.into(),
-    };
-    // No item of the record's holds a NUL, nor can the record be asked one.
-    (inside.at > position.sequence && !cursor.contains('\0')).then_some(After {
-        position,
-        inside: Some(inside),
-    })
-}
-
 /// The answer to `request` from `sender`, inside `payload_most` bytes: what
 /// changed after the position it names, read on by the position, the
 /// generation and the cursor this one gives until an answer holds no entry.
@@ -293,33 +224,10 @@ pub fn answered(
         account: &request.account_id,
         item: &request.item,
     };
-    let Page {
-        entries,
-        position,
-        inside,
-        shapes,
-    } = store.owner_map(whose, named(request)?, ANSWERS_WITHIN, &|configuration| {
+    let page = store.owner_map(whose, named(request)?, ANSWERS_WITHIN, &|configuration| {
         asked(request, scope(configuration, sender)?, payload_most)
     })?;
-    Ok(ReadOwnerMapReply {
-        entries,
-        map_position: position.sequence,
-        generation: position.generation,
-        shapes,
-        next_cursor: inside.map_or_else(String::new, |inside| cursor(position, &inside)),
-    })
-}
-
-/// The refusal an asker is given where the map was not read.
-pub(crate) fn unread(why: NotRead) -> String {
-    match why {
-        NotRead::TooLong { .. } => refusal_with_status(RefusalStatus::FailedPrecondition, &[], why),
-        NotRead::Silent(_)
-        | NotRead::NotRaised
-        | NotRead::Behind { .. }
-        | NotRead::Lost { .. }
-        | NotRead::NotSeeded(_) => silent(&why.to_string()),
-    }
+    Ok(reply(page))
 }
 
 struct Serving {

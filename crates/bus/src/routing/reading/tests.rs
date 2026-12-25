@@ -232,6 +232,41 @@ async fn a_run_reads_to_the_answer_that_holds_none_and_is_applied_whole() {
     assert_eq!(map.read_position(), at(5, 1));
 }
 
+/// A member that asks the record itself reads by the same rules: a run to
+/// the answer that holds none, applied whole, read on after; and a refusal
+/// keeps the map, and says when to ask again.
+#[tokio::test]
+async fn a_reader_on_the_record_reads_as_one_over_the_bus_does() {
+    let conductor = Arc::new(Conductor::default());
+    let asked = Arc::clone(&conductor);
+    let record = move |request: ReadOwnerMapRequest| {
+        let now = (request.clone(), meridian_clock::moment());
+        asked.asked.lock().unwrap().push(now);
+        let answer = match asked.answer(request) {
+            Err(BusError::HandlerFailed { detail, .. }) => Err(detail),
+            other => Ok(other.unwrap()),
+        };
+        Box::pin(async move { answer }) as _
+    };
+    let map = Arc::new(OwnerMap::new());
+    let needs = Box::new(|| vec!["lake".to_string()]);
+    let reader = OwnerMapReader::on_the_record(Box::new(record), Arc::clone(&map), needs);
+    conductor.says(page(5, 1, &[("a", "g0", 1, 5)], &SHAPES));
+    conductor.says(page(6, 1, &[("b", "g1", 1, 6)], &SHAPES));
+    reader.read().await.unwrap();
+    assert_eq!(conductor.asked(), [(0, 0), (5, 1), (6, 1)]);
+    assert_eq!(held(&map), owns(&[("a", "g0"), ("b", "g1")]));
+
+    let silent = refusal_status_retrying(RefusalStatus::Unavailable, 3, "the record is silent");
+    let detail = silent.clone();
+    let topic = String::new();
+    conductor.answers(move || Err(BusError::HandlerFailed { topic, detail }));
+    let unread = reader.read().await.unwrap_err();
+    assert_eq!(unread.to_string(), silent);
+    assert_eq!(unread.again(), Duration::from_secs(3));
+    assert_eq!((held(&map).len(), map.read_position()), (2, at(6, 1)));
+}
+
 #[tokio::test]
 async fn an_answer_cut_inside_a_position_is_read_on_by_its_cursor() {
     let (reader, map, conductor) = having_read().await;
